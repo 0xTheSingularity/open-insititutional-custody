@@ -64,8 +64,11 @@ lives. Citations marked **[branch]** point at open pull requests, not `main`.
   `services/chain-rpc/src/evm.rs:62`): one node's answers are the evidence.
 * **Threshold ECDSA is an open decision.** RFC 0002 §3 decision 1
   (`spec/rfc-0002-product-completion.md:44`) requires an audited backend and
-  forbids improvised wrappers; until it is made, EVM EOAs cannot be
-  threshold-signed here. The vault (scope item 7) is the interim route.
+  forbids improvised wrappers. `crates/crypto-provider-cggmp24-secp256k1`
+  threshold-signs EVM payloads with cggmp24 0.7.0, which has no published
+  audit (Kudelski's 2023-09-21 report covered cggmp21 commit `d2b8494a`,
+  before cggmp21 0.1.0): not audited; never use with real funds. Until the
+  decision is made, the vault (scope item 7) is the interim route.
 
 ## 3. Evidence inventory
 
