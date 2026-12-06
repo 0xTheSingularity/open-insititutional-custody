@@ -1196,6 +1196,199 @@ fn backup_holder() -> String {
 }
 
 #[test]
+fn ac1_same_share_secret_yields_an_identical_solana_address() {
+    let (vs, dkg) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    // W signs M(W) again on a new device: the same secret gives the same share.
+    let (first, _) = wallet_secret(11);
+    let (again, _) = wallet_secret(11);
+    let k1 = UserShareKey::derive(&root(), &first).unwrap();
+    let k2 = UserShareKey::derive(&root(), &again).unwrap();
+    assert_eq!(k1.user_point(), k2.user_point());
+    let view = enroll(&all, &k1);
+
+    // Independent: X_u = a_u*G + X_net + tau_u*G, and the Solana address is its base58.
+    let a = share_scalar(first.as_bytes());
+    let tau = h_c("SW/tweak/v1", &[root().as_bytes()]);
+    let x_net = point(dkg.descriptor.public_key.bytes.as_slice());
+    let x_u = EdwardsPoint::mul_base(&a) + x_net + EdwardsPoint::mul_base(&tau);
+    let address = bs58_encode(view.address_key.as_slice().try_into().unwrap());
+    assert_eq!(address, bs58_encode(&x_u.compress().to_bytes()));
+    for v in &all {
+        assert_eq!(bs58_encode(v.user_view(&net(), &root()).unwrap().address_key.as_slice().try_into().unwrap()), address);
+    }
+    // The re-derived share signs for that address.
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(k2, &view, 1)), "again", b"m", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"m", &out.signature));
+    // A different secret gives a different address.
+    let other = share_scalar(wallet_secret(12).0.as_bytes());
+    assert_ne!(EdwardsPoint::mul_base(&other) + x_net + EdwardsPoint::mul_base(&tau), x_u);
+}
+
+#[test]
+fn ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered() {
+    // A hedged Ed25519 signer: one key, a fresh random nonce per signature.
+    let w = Scalar::from_bytes_mod_order([33; 32]);
+    let hedged = frost::SigningKey::deserialize(&w.to_bytes()).unwrap();
+    let pk = EdwardsPoint::mul_base(&w).compress().to_bytes();
+    let m = enrollment_message(RP, ORIGIN, "Solana", &bs58_encode(&pk), "devnet").unwrap();
+    let s1 = hedged.sign(rng(1), m.as_bytes()).serialize().unwrap();
+    let s2 = hedged.sign(rng(2), m.as_bytes()).serialize().unwrap();
+    assert_ne!(s1, s2);
+    for s in [&s1, &s2] {
+        assert!(dalek_verify(&pk, m.as_bytes(), &SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(s.clone()) }), "both are valid signatures");
+    }
+    let err = share_secret_from_ed25519_wallet(&pk, m.as_bytes(), &s1, &s2).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.detail.contains("passkey PRF") && err.detail.contains("delegation"), "{}", err.detail);
+
+    // The offered sources work: a passkey PRF share co-signs...
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(9));
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(prf_key(9), &view, 1)), "prf", b"prf", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"prf", &out.signature));
+    // ...and so does an agent holding the share under a capability (delegation).
+    let cap = AgentCapability { networks: vec![NetworkId::unchecked(DEVNET)], max_sessions: 1 };
+    let sig = prf_key(9).sign_agent_capability(&root(), &cap, &mut rng(2)).unwrap();
+    for v in &all {
+        v.grant_agent_capability(&net(), &root(), &cap, &sig).unwrap();
+    }
+    let out = sign(&all[1..], Some(&signer(prf_key(9), &view, 2)), "agent", b"agent", &slot(1), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"agent", &out.signature));
+}
+
+#[test]
+fn ac4_user_plus_5_of_7_committee_sign_and_verify_strict_accepts() {
+    let (vs, dkg) = network(7, 5);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    assert_eq!((view.threshold, view.committee.len()), (5, 7));
+    let user = signer(prf_key(1), &view, 1);
+    let mut ledgers = Ledgers::new();
+    for (n, subset) in [[0usize, 1, 2, 3, 4], [2, 3, 4, 5, 6], [0, 2, 4, 5, 6]].iter().enumerate() {
+        let chosen: Vec<&FrostEd25519Provider> = subset.iter().map(|i| &vs[*i]).collect();
+        let msg = format!("5-of-7 message {n}");
+        let out = sign(&chosen, Some(&user), &format!("s{n}"), msg.as_bytes(), &slot(n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), msg.as_bytes(), &out.signature), "verify_strict under X_u, subset {subset:?}");
+        assert!(!dalek_verify(dkg.descriptor.public_key.bytes.as_slice(), msg.as_bytes(), &out.signature));
+        assert_eq!(out.record.verify(&identities(&all), &out.package).unwrap(), chosen.iter().map(|v| v.participant().clone()).collect::<Vec<_>>());
+    }
+    // Four validators are below the threshold.
+    assert!(sign(&all[..4], Some(&user), "four", b"m", &slot(9), &mut ledgers).is_err());
+}
+
+#[test]
+fn ac7_after_rotation_the_old_user_share_and_the_quorum_cannot_sign() {
+    let (vs, _) = network(7, 5);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let mut ledgers = Ledgers::new();
+    sign(&all[..5], Some(&signer(prf_key(1), &view, 1)), "before", b"before", &slot(0), &mut ledgers).unwrap();
+
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    let views: Vec<UserKeyView> = all.iter().map(|v| v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(views[0].address_key, view.address_key);
+
+    // The old share with any 5 validators: refused at aggregation, naming the user.
+    for (n, range) in [0..5usize, 2..7].into_iter().enumerate() {
+        let old = signer(prf_key(1), &view, 10 + n as u64);
+        let err = sign(&all[range], Some(&old), &format!("old{n}"), b"old", &slot(1 + n as u64), &mut ledgers).err().unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidSignature);
+        assert!(err.detail.contains(old.participant().as_str()), "{}", err.detail);
+    }
+    // The old share cannot be paired with the new view.
+    assert_eq!(FrostEd25519UserSigner::new(prf_key(1), views[0].clone(), Box::new(rng(4))).err().unwrap().code, ErrorCode::ScopeMismatch);
+    // The whole committee without the user: refused.
+    assert_eq!(sign(&all, None, "quorum", b"q", &slot(5), &mut ledgers).err().unwrap().code, ErrorCode::ScopeMismatch);
+    // The new share signs.
+    let out = sign(&all[2..], Some(&signer(prf_key(2), &views[0], 3)), "new", b"new", &slot(6), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"new", &out.signature));
+}
+
+#[test]
+fn ac6_ac26_reshare_to_5_of_9_keeps_addresses_and_old_shares_no_longer_sign() {
+    let (vs, dkg) = network(7, 5);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    // A second user who never rotates.
+    let root2 = RootId::from_canonical_address("second-wallet").unwrap();
+    let k2 = UserShareKey::derive(&root2, &ShareSecret::from_prf_output([5; 32])).unwrap();
+    let reg2 = k2.register(&root2, &mut rng(8)).unwrap();
+    let view2 = agreed(all.iter().map(|v| v.register_user(&net(), &reg2).unwrap()).collect());
+    // Rotate the first user, so the validators hold a rotation offset for it.
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+    let rotated = vs[0].user_view(&net(), &root()).unwrap();
+    assert!(!rotated.addend_commitment.as_slice().is_empty());
+    let old_pkp = vs[0].network_public_package(&net()).unwrap();
+
+    // v1..v5 deal to the new 5-of-9 committee {v1, v2, n1..n7}; v3..v7 leave.
+    let news: Vec<FrostEd25519Provider> = (1..=7).map(|i| provider(&format!("n{i}"), 600 + i)).collect();
+    let mut names = vec!["v1".to_string(), "v2".to_string()];
+    names.extend((1..=7).map(|i| format!("n{i}")));
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let new_committee: Vec<ParticipantId> = names.iter().map(|n| pid(n)).collect();
+    let dealers: Vec<ParticipantId> = (1..=5).map(|i| pid(&format!("v{i}"))).collect();
+    let deals: Vec<ReshareDeal> = vs[..5].iter().map(|v| v.reshare_deal(&net(), &dealers, &new_committee, 5).unwrap()).collect();
+    let new_ceremony = ceremony(&name_refs, 5, 2);
+    let receivers: Vec<&FrostEd25519Provider> = vs[..2].iter().chain(news.iter()).collect();
+    let descriptors: Vec<KeyDescriptor> =
+        receivers.iter().map(|r| r.reshare_receive(&new_ceremony, &dkg.descriptor, &old_pkp, &deals).unwrap().0).collect();
+    assert!(descriptors.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(descriptors[0].public_key, dkg.descriptor.public_key, "X_net does not change");
+    assert_eq!((descriptors[0].threshold, descriptors[0].participants.len()), (5, 9));
+    for v in &vs[2..] {
+        v.erase_key(&net()).unwrap();
+    }
+    introduce(&receivers);
+
+    // Both addresses stay; the rotation offset is reshared under the new committee.
+    let views: Vec<UserKeyView> = receivers.iter().map(|r| r.user_view(&net(), &root()).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(views[0].address_key, view.address_key);
+    assert_eq!(views[0].committee, new_committee);
+    assert_eq!(&views[0].addend_commitment.as_slice()[..32], &rotated.addend_commitment.as_slice()[..32], "same offset E = A_old - A_new");
+    assert_ne!(views[0].addend_commitment, rotated.addend_commitment, "dealt again for the new committee");
+    for r in &receivers {
+        assert_eq!(r.user_view(&net(), &root2).unwrap().address_key, view2.address_key);
+    }
+
+    // The rotated share signs with 5 of the new committee, also with new members only.
+    let user = signer(prf_key(2), &views[0], 2);
+    let mut ledgers = Ledgers::new();
+    for (n, range) in [0..5usize, 4..9].into_iter().enumerate() {
+        let out = sign(&receivers[range], Some(&user), &format!("new{n}"), b"after reshare", &slot(n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), b"after reshare", &out.signature));
+    }
+    // The old shares no longer sign: the departed validators erased theirs...
+    let err = vs[2]
+        .start_user_signing_session(&SigningSessionId::unchecked("x"), &net(), &payload(b"m"), &dealers[2..], &party(&slot(10)), &InMemoryLedger::new(), Epoch(1))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    // ...the user refuses a signing set of old members, and new members refuse them as peers...
+    let old_set: Vec<ParticipantId> = (3..=7).map(|i| pid(&format!("v{i}"))).collect();
+    let err = user.start_session(&SigningSessionId::unchecked("old"), &payload(b"m"), &old_set, &slot(11), &op_for(&slot(11)), None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    let mut mixed: Vec<ParticipantId> = vec![pid("v3"), pid("n1"), pid("n2"), pid("n3"), pid("n4")];
+    mixed.push(user.participant().clone());
+    let err = news[0]
+        .start_user_signing_session(&SigningSessionId::unchecked("mixed"), &net(), &payload(b"m"), &mixed, &party(&slot(12)), &InMemoryLedger::new(), Epoch(1))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    // ...and the pre-rotation user share fits neither view.
+    assert_eq!(FrostEd25519UserSigner::new(prf_key(1), views[0].clone(), Box::new(rng(9))).err().unwrap().code, ErrorCode::ScopeMismatch);
+    let stale = signer(prf_key(1), &view, 10);
+    let err = stale.start_session(&SigningSessionId::unchecked("stale"), &payload(b"m"), &new_committee[..5], &slot(13), &op_for(&slot(13)), None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+}
+
+#[test]
 fn ac31_first_committed_rotation_wins_and_a_concurrent_second_is_refused() {
     // No backup, so no exit authority record: rotations apply at once.
     let (vs, _) = network(3, 2);
