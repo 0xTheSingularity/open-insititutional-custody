@@ -15,11 +15,14 @@ const clash = localFont({
 // The request CSP nonce must cover Next's inline hydration scripts.
 export const dynamic = "force-dynamic";
 
+/** Page title and description. */
 export const metadata: Metadata = {
   title: "Open Institutional Custody",
   description: "Setup and watch-only treasury discovery. No signing authority.",
 };
 
+/** Root layout: fonts, theme provider, and the per-request CSP nonce from
+ * the `x-nonce` header that `src/proxy.ts` sets. */
 export default async function RootLayout({
   children,
 }: {

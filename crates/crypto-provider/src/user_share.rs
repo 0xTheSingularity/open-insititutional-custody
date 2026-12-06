@@ -178,7 +178,9 @@ fn scheme_tag(scheme: SchemeId) -> &'static str {
 /// [`ErrorCode::InvalidRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UserKeyId {
+    /// The super wallet's root id.
     pub root_id: RootId,
+    /// The signature scheme of this user share.
     pub scheme: SchemeId,
 }
 
@@ -229,8 +231,11 @@ impl UserKeyId {
 /// or durable-nonce account).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NativeNonceSlot {
+    /// Chain the payload is for.
     pub network: NetworkId,
+    /// Native account string whose nonce is spent.
     pub account: String,
+    /// Nonce (or sequence) value spent.
     pub nonce: u64,
 }
 
@@ -266,8 +271,11 @@ pub fn is_user_participant(participant: &ParticipantId) -> bool {
 pub struct UserParty {
     /// Always [`user_participant_id`] of `key.root_id`.
     pub participant: ParticipantId,
+    /// User key being signed for.
     pub key: UserKeyId,
+    /// Native replay slot the payload spends.
     pub nonce_slot: NativeNonceSlot,
+    /// Operation the payload carries out.
     pub operation: OperationFamilyId,
 }
 
@@ -431,7 +439,10 @@ pub const MIN_ESCROW_DELAY_SECONDS: u64 = 86_400;
 /// least [`MIN_ESCROW_DELAY_SECONDS`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowConsent {
+    /// Escrow holder's name.
     pub holder: String,
+    /// Delay before an escrow recovery completes; at least
+    /// [`MIN_ESCROW_DELAY_SECONDS`].
     pub delay_seconds: u64,
 }
 
@@ -502,7 +513,9 @@ pub enum KeyPower {
 /// full list with each user key view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyHolder {
+    /// Who holds the powers: the user participant id, the validator quorum, or an escrow holder.
     pub holder: String,
+    /// Powers this holder has.
     pub powers: Vec<KeyPower>,
 }
 
@@ -516,7 +529,9 @@ pub struct KeyHolder {
 /// separate, opt-in step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapability {
+    /// Networks the agent may co-sign for.
     pub networks: Vec<NetworkId>,
+    /// Most signing sessions validators accept under this capability.
     pub max_sessions: u32,
 }
 

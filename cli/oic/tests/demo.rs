@@ -1,9 +1,15 @@
 //! End-to-end test: run the real `oic` binary's `demo` subcommand and assert the
 //! full custody flow ran — both chains settled, the theft was blocked, and a
 //! non-empty signed audit journal was produced.
+//!
+//! Run with `cargo test -p oic-cli --test demo`. Each test spawns the binary
+//! Cargo built for this package, so it exercises argument parsing, output,
+//! and exit codes exactly as a user or the custody-check action sees them.
 
 use std::process::Command;
 
+/// `oic demo` exits 0 and prints both settlement sections, THEFT BLOCKED,
+/// and an audit journal line with at least one entry.
 #[test]
 fn oic_demo_runs_full_flow_and_blocks_theft() {
     let output = Command::new(env!("CARGO_BIN_EXE_oic"))

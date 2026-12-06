@@ -1,7 +1,32 @@
 //! RFC002 development HTTP contract. Intake never holds chain keys, signs an
 //! arbitrary digest, or skips the builder, policy, authority, and signer path.
+//! # oic-service-api
+//!
+//! RFC002 development HTTP contract. Intake never holds chain keys, signs an
+//! arbitrary digest, or skips the builder, policy, authority, and signer path.
 //! Mount behind institution-controlled TLS; bearer credentials are explicit,
 //! scoped capabilities, not approval grants. No production launcher is implied.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it: fill an [`Api`] with its stores, the coordinator,
+//! broadcaster and reconciler, a trusted [`Catalog`], the [`ApiCredential`]
+//! roster and the enrolled approvers, then serve [`router`] (every route
+//! needs a bearer; `services/api/openapi.json` lists them). A transfer goes
+//! `POST /v1/intents` ([`Api::create`]), `POST /v1/intents/{id}/approvals`
+//! ([`Api::approve`]), `POST /v1/intents/{id}/submit` ([`Api::submit`]), then
+//! `POST /v1/operations/{id}/refresh` until the operation is final.
+//! Configuration changes start at [`Api::propose_policy`] and its siblings
+//! (see [`ConfigurationProposal`]); webhooks at [`WebhookRequest`].
+//!
+//! HTTP status mapping, with the `OicError` as the JSON body: a missing or
+//! unknown bearer 401; `NotFound` 404; `ScopeMismatch`/`InvalidSignature`
+//! 403; `InvalidRequest`/`UnsupportedCapability`/`UnverifiableTransaction`
+//! 400; `AuthorityUnavailable`/`RecoveryRequired` 503; `Internal` 500; every
+//! other code (conflicts, policy and approval refusals, freezes,
+//! `IssuanceUncertain`) 409. Tests: `tests/http_flow.rs`
+//! (`evm_http_approval_native_signature_execution_and_restart`,
+//! `solana_http_approval_frost_execution_and_rent_budget`, the lost-ack,
+//! racing and recovery cases) and `tests/governance.rs`.
 mod governance;
 mod http;
 mod store;
@@ -45,14 +70,24 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
+    /// Plain read access.
     Read,
+    /// Create and cancel intents.
     Propose,
+    /// Record signed approval grants.
     Approve,
+    /// Dispatch approved intents; also satisfies `Broadcast`.
     Submit,
+    /// Poll chain evidence for operations.
     Broadcast,
+    /// Create vaults; propose and sign configuration changes.
     Administer,
+    /// Read everything, replay and export events, manage webhooks; also
+    /// satisfies `Read`.
     Audit,
+    /// Post signed journal corrections.
     Reconcile,
+    /// Freeze vaults and propose key ceremonies.
     Recover,
 }
 
@@ -68,55 +103,103 @@ impl Scope {
 /// Store only a SHA-256 digest of a randomly generated bearer token. Token
 /// provisioning/offboarding is domain-local, not an unauthenticated route.
 #[derive(Clone)]
+///
+/// Put one per caller in [`Api::credentials`]; [`Api::authenticate`] matches
+/// the presented bearer by digest and [`Api::authorize`] checks vault and
+/// scope on every call.
 pub struct ApiCredential {
+    /// SHA-256 of the bearer token.
     pub token_hash: Hash32,
+    /// Stable id recorded as proposer/actor.
     pub credential_id: CredentialId,
+    /// Vaults this credential covers (more via [`Api::provision_vault`]).
     pub vaults: Vec<VaultId>,
+    /// Capabilities it holds on those vaults.
     pub scopes: Vec<Scope>,
 }
 
 /// Trusted deployment catalog, not caller-supplied builder inputs. Destinations
 /// and active policy still require their normal administrative signatures.
 #[derive(Default)]
+///
+/// Fill it at startup from enrolled configuration; the API builds every
+/// candidate only from these objects, never from request bodies.
 pub struct Catalog {
+    /// Vaults by id.
     pub vaults: BTreeMap<VaultId, Vault>,
+    /// Chain wallets by id.
     pub wallets: BTreeMap<ChainWalletId, ChainWallet>,
+    /// Key descriptors by id.
     pub keys: BTreeMap<KeyId, KeyDescriptor>,
+    /// Registry assets by id.
     pub assets: BTreeMap<AssetId, Asset>,
+    /// Destinations by id and version.
     pub destinations: BTreeMap<(DestinationId, u32), CounterpartyDestination>,
+    /// Chain profiles by id.
     pub profiles: BTreeMap<ChainProfileId, ChainProfile>,
+    /// Pinned adapters by id.
     pub adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+    /// Evidence source per chain profile (see `oic_service_builder`).
     pub evidence: BTreeMap<ChainProfileId, Arc<dyn EvidenceSource>>,
+    /// Signing participant set per key, in envelope order.
     pub participants: BTreeMap<KeyId, Vec<ParticipantId>>,
 }
 
+/// Where an intent is in dispatch, as stored in its [`IntentRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchState {
+    /// Built and accepting approvals; not yet submitted.
     Ready,
+    /// `submit` claimed it and the coordinator may be signing. Another
+    /// `submit` returns `IssuanceUncertain` instead of signing again.
     Dispatching,
+    /// Signed; `issuance` holds the signed transaction.
     Signed,
+    /// Cancelled before dispatch. After signing, cancel is only a request the
+    /// broadcaster records (see [`Api::cancel`]).
     Cancelled,
 }
 
+/// The API's stored view of one intent: what `GET /v1/intents/{id}` returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentRecord {
+    /// The intent as created.
     pub intent: Intent,
+    /// The candidate built for it, with its approval package.
     pub built: BuiltCandidate,
+    /// Verified grants recorded so far.
     pub approvals: Vec<ApprovalGrant>,
+    /// Dispatch progress.
     pub dispatch: DispatchState,
+    /// The coordinator's issuance once signed.
     pub issuance: Option<Issuance>,
+    /// The last dispatch error saved, if any.
     pub last_error: Option<OicError>,
 }
 
+/// The API service: every route handler calls one of its methods.
+///
+/// Construct it with a struct literal (see `tests/http_flow.rs` or
+/// `oic-service-local-stack`), wrap it in an `Arc`, and pass it to
+/// [`router`].
 pub struct Api<S: AuthorityStore> {
+    /// Intent records, configuration proposals, vault grants and webhook
+    /// subscriptions (SQLite).
     pub store: Arc<ApiStore>,
+    /// Signs authorized jobs; also exposes the authority.
     pub coordinator: Arc<Coordinator<S>>,
+    /// Submits signed transactions and polls chain evidence.
     pub broadcaster: Arc<Broadcaster<S>>,
+    /// Event log, balances and journal.
     pub reconciler: Arc<Reconciler>,
+    /// Trusted builder inputs.
     pub catalog: Catalog,
+    /// The bearer credential roster.
     pub credentials: Vec<ApiCredential>,
+    /// Enrolled approver credentials grants are verified against.
     pub approvers: Vec<ApproverCredential>,
+    /// Time source for freshness and events.
     pub clock: Arc<dyn Clock>,
 }
 

@@ -70,6 +70,7 @@ pub const BPF_LOADER_UPGRADEABLE_PROGRAM_ID: Pubkey = [
 pub const PDA_MARKER: &[u8] = b"ProgramDerivedAddress";
 /// Maximum number of seeds and maximum seed length accepted by the runtime.
 pub const MAX_SEEDS: usize = 16;
+/// Maximum length of one seed, in bytes.
 pub const MAX_SEED_LEN: usize = 32;
 
 /// Base58 display form of an address.

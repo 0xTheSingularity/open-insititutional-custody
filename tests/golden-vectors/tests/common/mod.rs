@@ -12,6 +12,13 @@
 //! releases, the real signer independently verifies the envelope, opens a
 //! session, accepts the release receipt, and aborts. The vectors are taken
 //! from that run.
+//!
+//! How to use it: [`build_domain_vectors`] and [`build_native_vectors`]
+//! return every vector file keyed by file name; `tests/generate.rs` writes
+//! them and `tests/conformance.rs` compares them with the committed files.
+//! To add a vector, add its fixture here and push a [`make_vector`] result
+//! into the right file in [`build_domain_vectors`]. Keys and seeds are fixed
+//! test values, never for real funds.
 #![allow(dead_code)]
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -38,33 +45,46 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// Unix seconds at which the fixtures' evidence is observed.
 pub const T0: u64 = 1_700_000_000;
+/// The fixed "now" of every flow: 20 s after [`T0`].
 pub const NOW: u64 = T0 + 20;
+/// One day in seconds.
 pub const DAY: u64 = 86_400;
+/// Issuance deadline of the EVM envelope: 300 s after [`NOW`].
 pub const DEADLINE: u64 = NOW + 300;
+/// Signing session id of the EVM flow.
 pub const SESSION: &str = "session-evm-1";
 
+/// [`NOW`] as `UnixSeconds`.
 pub fn now() -> UnixSeconds {
     UnixSeconds(NOW)
 }
+/// Institution id `inst`.
 pub fn inst() -> InstitutionId {
     InstitutionId::unchecked("inst")
 }
+/// Environment id `dev`.
 pub fn env_id() -> EnvironmentId {
     EnvironmentId::unchecked("dev")
 }
+/// Vault id `vault-1`.
 pub fn vault_id() -> VaultId {
     VaultId::unchecked("vault-1")
 }
+/// Policy id `pol-1`.
 pub fn policy_id() -> PolicyId {
     PolicyId::unchecked("pol-1")
 }
+/// Signer participant `signer-<n>`.
 pub fn pid(n: u8) -> ParticipantId {
     ParticipantId::unchecked(format!("signer-{n}"))
 }
+/// Key id of the authorization-state authority.
 pub fn authority_key_id() -> KeyId {
     KeyId::unchecked("authority-key-1")
 }
+/// Key id of the audit log.
 pub fn audit_key_id() -> KeyId {
     KeyId::unchecked("audit-key-1")
 }
@@ -119,6 +139,8 @@ impl rand_core::CryptoRng for DetRng {}
 // Authority, admins, approvers, audit
 // ---------------------------------------------------------------------------
 
+/// The real authority, administrators, approvers, freeze responder, manual
+/// clock, and audit log that [`evm_flow`] runs against.
 pub struct World {
     pub authority: Authority<InMemoryAuthorityStore>,
     pub authority_sk: SigningKey,
@@ -130,6 +152,8 @@ pub struct World {
     pub audit: Arc<MemoryAuditLog>,
 }
 
+/// Authority configuration for [`inst`]/[`env_id`] with `admins` and one
+/// freeze `responder`.
 pub fn authority_config(admins: &[(CredentialId, SigningKey)], responder: &(CredentialId, SigningKey)) -> AuthorityConfig {
     AuthorityConfig {
         institution_id: inst(),
@@ -192,6 +216,7 @@ impl World {
     }
 }
 
+/// Every admin in `admins` signs the 32-byte `h`.
 pub fn admin_signatures(admins: &[(CredentialId, SigningKey)], h: Hash32) -> Vec<CredentialSignature> {
     admins
         .iter()
@@ -202,6 +227,8 @@ pub fn admin_signatures(admins: &[(CredentialId, SigningKey)], h: Hash32) -> Vec
         .collect()
 }
 
+/// Policy rule `r-1` over [`vault_id`] and `asset` requiring
+/// `required_approvals` approvals.
 pub fn rule(asset: &AssetId, required_approvals: u8) -> PolicyRule {
     PolicyRule {
         rule_id: "r-1".into(),
@@ -226,6 +253,8 @@ pub fn rule(asset: &AssetId, required_approvals: u8) -> PolicyRule {
     }
 }
 
+/// Policy [`policy_id`] at `epoch` with `rules`, unsigned; callers add the
+/// administrative signatures.
 pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
     PolicyBundle {
         policy_id: policy_id(),
@@ -243,6 +272,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
     }
 }
 
+/// The operating vault [`vault_id`] governed by [`policy_id`].
 pub fn vault() -> Vault {
     Vault {
         vault_id: vault_id(),
@@ -254,6 +284,8 @@ pub fn vault() -> Vault {
     }
 }
 
+/// An asset-transfer intent `id` of `amount` to `dest` from `wallet`, with
+/// maximum fee `max_fee` and approval `mode`.
 pub fn intent_for(id: &str, wallet: &ChainWallet, asset: &Asset, dest: &CounterpartyDestination, amount: u128, max_fee: u128, mode: ApprovalMode) -> Intent {
     Intent {
         schema_version: 1,
@@ -281,11 +313,14 @@ pub fn intent_for(id: &str, wallet: &ChainWallet, asset: &Asset, dest: &Counterp
 // EVM (Sepolia, ERC-20) fixtures
 // ---------------------------------------------------------------------------
 
+/// Sepolia's chain id, bound by [`evm_profile`].
 pub const EVM_CHAIN_ID: u64 = 11_155_111;
 /// Genesis hash the EVM test profile binds (with the chain id).
 pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
+/// Account nonce in the EVM evidence.
 pub const EVM_NONCE: u64 = 5;
 
+/// The `evm-sepolia-v1` chain profile.
 pub fn evm_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
@@ -301,10 +336,12 @@ pub fn evm_profile() -> ChainProfile {
     }
 }
 
+/// Address of the fixture ERC-20 contract.
 pub fn token_contract() -> [u8; 20] {
     [0xc0; 20]
 }
 
+/// The `sepolia-usdc` ERC-20 asset.
 pub fn erc20_asset() -> Asset {
     Asset {
         asset_id: AssetId::unchecked("sepolia-usdc"),
@@ -316,6 +353,7 @@ pub fn erc20_asset() -> Asset {
     }
 }
 
+/// Registry destination `dest-1` v3 at `addr`, unsigned.
 pub fn evm_destination(addr: [u8; 20]) -> CounterpartyDestination {
     CounterpartyDestination {
         destination_id: DestinationId::unchecked("dest-1"),
@@ -331,6 +369,7 @@ pub fn evm_destination(addr: [u8; 20]) -> CounterpartyDestination {
     }
 }
 
+/// Development-simulator EVM evidence for `sender` at `nonce`.
 pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
     use oic_adapter_evm::evidence::*;
     let mut items = BTreeMap::new();
@@ -374,6 +413,8 @@ pub fn evm_provider() -> Arc<DevSingleKeyProvider> {
     Arc::new(DevSingleKeyProvider::new(SchemeId::EcdsaSecp256k1Keccak256Prehashed, [9; 32], Box::new(DetRng::new("oic-golden-vectors/evm-key"))).expect("dev provider"))
 }
 
+/// Generate the EVM key for participant `p` with the reproducible dev
+/// provider; returns the descriptor and the participant's sealed share.
 pub fn evm_key(dev: &DevSingleKeyProvider, p: &ParticipantId) -> (KeyDescriptor, Bytes) {
     let r = dev
         .generate_distributed_key(&KeygenCeremony {
@@ -390,6 +431,7 @@ pub fn evm_key(dev: &DevSingleKeyProvider, p: &ParticipantId) -> (KeyDescriptor,
     (r.descriptor, r.sealed_shares[0].1.clone())
 }
 
+/// The EVM chain wallet whose address the adapter derives from `key`.
 pub fn evm_wallet(key: &KeyDescriptor) -> ChainWallet {
     let (address, address_display) = oic_adapter_evm::EvmAdapter.derive_address(&key.public_key).unwrap();
     ChainWallet {
@@ -409,9 +451,12 @@ pub fn evm_wallet(key: &KeyDescriptor) -> ChainWallet {
 // Solana (devnet, native SOL) fixtures
 // ---------------------------------------------------------------------------
 
+/// Genesis hash the Solana test profile binds.
 pub const SOL_GENESIS: [u8; 32] = [0x6e; 32];
+/// Recent blockhash in the Solana evidence.
 pub const SOL_BLOCKHASH: [u8; 32] = [0xbb; 32];
 
+/// The `solana-devnet-v1` chain profile.
 pub fn sol_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
@@ -427,6 +472,7 @@ pub fn sol_profile() -> ChainProfile {
     }
 }
 
+/// Native SOL on devnet.
 pub fn sol_asset() -> Asset {
     Asset {
         asset_id: AssetId::unchecked("devnet-sol"),
@@ -438,10 +484,12 @@ pub fn sol_asset() -> Asset {
     }
 }
 
+/// The Solana registry destination's owner key.
 pub fn sol_dest_owner() -> [u8; 32] {
     SigningKey::from_bytes(&[0x77; 32]).verifying_key().to_bytes()
 }
 
+/// Registry destination `dest-sol` v2, unsigned.
 pub fn sol_destination() -> CounterpartyDestination {
     CounterpartyDestination {
         destination_id: DestinationId::unchecked("dest-sol"),
@@ -457,6 +505,7 @@ pub fn sol_destination() -> CounterpartyDestination {
     }
 }
 
+/// Development-simulator Solana evidence for the fixture wallet.
 pub fn sol_evidence() -> EvidenceBundle {
     use oic_adapter_solana::evidence::*;
     let le = |v: u64| Bytes(v.to_le_bytes().to_vec());
@@ -485,6 +534,7 @@ pub fn sol_signing_key() -> SigningKey {
     SigningKey::from_bytes(&[0x5a; 32])
 }
 
+/// Key descriptor `key-sol` for [`sol_signing_key`].
 pub fn sol_key() -> KeyDescriptor {
     let pk = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sol_signing_key().verifying_key().to_bytes().to_vec()) };
     KeyDescriptor {
@@ -503,6 +553,7 @@ pub fn sol_key() -> KeyDescriptor {
     }
 }
 
+/// The Solana chain wallet whose address the adapter derives from `key`.
 pub fn sol_wallet(key: &KeyDescriptor) -> ChainWallet {
     let (address, address_display) = oic_adapter_solana::SolanaAdapter.derive_address(&key.public_key).unwrap();
     ChainWallet {
@@ -571,6 +622,8 @@ pub enum LedgerCall {
     Tombstone { key_id: KeyId, generation: Epoch },
 }
 
+/// An in-memory one-time-state ledger that records every call, so the
+/// conformance tests can compare the signer's fence derivations.
 pub struct RecordingLedger {
     pub inner: InMemoryLedger,
     pub calls: Mutex<Vec<LedgerCall>>,
@@ -600,6 +653,8 @@ impl OneTimeStateLedger for RecordingLedger {
 // The EVM end-to-end flow
 // ---------------------------------------------------------------------------
 
+/// Everything [`evm_flow`] produced: the materials, grant, envelope,
+/// release receipt, issuance record, and ledger calls the vectors use.
 pub struct EvmFlow {
     pub world: World,
     pub profile: ChainProfile,
@@ -819,10 +874,12 @@ pub fn evm_flow() -> EvmFlow {
 // RFC 0002 operational objects
 // ---------------------------------------------------------------------------
 
+/// A finalized state reference at `height` whose hash is 32 bytes of `fill`.
 pub fn state_ref(height: u64, fill: u8) -> StateReference {
     StateReference { height, hash: Bytes(vec![fill; 32]), commitment: "finalized".into() }
 }
 
+/// Observed inbound movement `mov-1`.
 pub fn observed_movement() -> ObservedMovement {
     ObservedMovement {
         movement_id: MovementId::unchecked("mov-1"),
@@ -849,6 +906,7 @@ pub fn observed_movement() -> ObservedMovement {
     }
 }
 
+/// Outbound movement `mov-2`, the reorganized case.
 pub fn reorged_movement() -> ObservedMovement {
     ObservedMovement {
         movement_id: MovementId::unchecked("mov-2"),
@@ -864,6 +922,7 @@ pub fn reorged_movement() -> ObservedMovement {
     }
 }
 
+/// Journal entry `je-1`.
 pub fn journal_entry_body() -> JournalEntryBody {
     JournalEntryBody {
         entry_id: JournalEntryId::unchecked("je-1"),
@@ -882,6 +941,7 @@ pub fn journal_entry_body() -> JournalEntryBody {
     }
 }
 
+/// Journal entry `je-2`, an internal transfer.
 pub fn journal_entry_internal() -> JournalEntryBody {
     JournalEntryBody {
         entry_id: JournalEntryId::unchecked("je-2"),
@@ -899,10 +959,12 @@ pub fn journal_entry_internal() -> JournalEntryBody {
     }
 }
 
+/// `SHA-256(tag || canonical(v))`; panics on an encoding error.
 pub fn domain_hash_of<T: serde::Serialize>(tag: &str, v: &T) -> Hash32 {
     oic_canonical_encoding::domain_hash(tag, v).unwrap()
 }
 
+/// Reconciliation checkpoint `chk-1`.
 pub fn reconciliation_body() -> ReconciliationCheckpointBody {
     ReconciliationCheckpointBody {
         checkpoint_id: CheckpointId::unchecked("chk-1"),
@@ -926,10 +988,12 @@ pub fn reconciliation_body() -> ReconciliationCheckpointBody {
     }
 }
 
+/// Workflow trigger: deposit `mov-1` accepted.
 pub fn trigger_deposit() -> WorkflowTrigger {
     WorkflowTrigger::DepositAccepted { movement_id: MovementId::unchecked("mov-1") }
 }
 
+/// Workflow trigger: a wallet balance fell below its minimum.
 pub fn trigger_balance() -> WorkflowTrigger {
     WorkflowTrigger::BalanceBelowMinimum {
         chain_wallet_id: ChainWalletId::unchecked("wallet-evm"),
@@ -938,10 +1002,12 @@ pub fn trigger_balance() -> WorkflowTrigger {
     }
 }
 
+/// Workflow trigger: a manual request by `operator-1`.
 pub fn trigger_manual() -> WorkflowTrigger {
     WorkflowTrigger::Manual { external_reference: "ops-2026-10-20".into(), requested_by: CredentialId::unchecked("operator-1") }
 }
 
+/// Lifecycle event `ev-7`.
 pub fn lifecycle_event_body() -> LifecycleEventBody {
     LifecycleEventBody {
         event_id: EventId::unchecked("ev-7"),
@@ -961,6 +1027,7 @@ pub fn lifecycle_event_body() -> LifecycleEventBody {
     }
 }
 
+/// Lifecycle event `ev-8`, a workflow paused at its fee ceiling.
 pub fn lifecycle_event_workflow() -> LifecycleEventBody {
     LifecycleEventBody {
         event_id: EventId::unchecked("ev-8"),
@@ -973,6 +1040,7 @@ pub fn lifecycle_event_workflow() -> LifecycleEventBody {
     }
 }
 
+/// Deposit cases, starting with the open critical case `case-1`.
 pub fn deposit_cases() -> Vec<DepositCase> {
     let open = DepositCase {
         case_id: CaseId::unchecked("case-1"),
@@ -1009,6 +1077,7 @@ pub fn deposit_cases() -> Vec<DepositCase> {
     vec![open, resolved]
 }
 
+/// Gas-funding workflow record `wf-1`.
 pub fn workflow_record() -> WorkflowRecord {
     WorkflowRecord {
         workflow_id: WorkflowId::unchecked("wf-1"),
@@ -1257,6 +1326,7 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
     files
 }
 
+/// The audit event-id preimage of `b` (every field except `event_id`).
 pub fn event_id_preimage(b: &AuditEventBody) -> AuditEventIdPreimageOwned {
     AuditEventIdPreimageOwned {
         sequence: b.sequence,
@@ -1519,6 +1589,7 @@ pub fn btc_signing_key() -> k256::ecdsa::SigningKey {
     k256::ecdsa::SigningKey::from_bytes(&[0x21u8; 32].into()).unwrap()
 }
 
+/// Key descriptor `key-btc` for [`btc_signing_key`].
 pub fn btc_key() -> KeyDescriptor {
     let pk = btc_signing_key().verifying_key().to_encoded_point(true).as_bytes().to_vec();
     external_key(&btc_profile(), oic_adapter_bitcoin::SCHEME, pk, "key-btc")
@@ -1578,6 +1649,7 @@ pub fn xrpljs_vectors() -> Value {
     serde_json::from_str(include_str!("../../../../crates/adapter-xrpl/tests/vectors/xrpljs.json")).unwrap()
 }
 
+/// The `xrpl-mainnet-v1` chain profile of the xrpl.js reference vectors.
 pub fn xrpl_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("xrpl-mainnet-v1"),

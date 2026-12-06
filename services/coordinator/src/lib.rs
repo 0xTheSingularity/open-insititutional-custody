@@ -55,6 +55,19 @@
 //!   rules above to every candidate the log shows in flight: before release
 //!   it aborts and frees the exposure, after release it records
 //!   `ISSUANCE_UNKNOWN`. `oic-service-local-stack` does this at startup.
+//!
+//! ## How to use it
+//!
+//! Build a [`SigningCoordinator`] with [`SigningCoordinator::new`] over the
+//! authority (the local `Authority` or an `AuthorityRpcClient`), one
+//! [`SignerEndpoint`] per participant ([`InProcessSigner`] in-process), the
+//! chain adapters, a clock and an [`OperationStore`]. Call
+//! [`SigningCoordinator::recover`] once, then [`SigningCoordinator::execute`]
+//! with a [`SigningJob`] whose evaluation is `Allow`, and hand
+//! [`Issuance::signed`] to the broadcaster. `tests/coordinator.rs` shows every
+//! backend end to end (`evm_erc20_end_to_end_*`, `solana_frost_2_of_3_*`,
+//! `evm_cggmp24_2_of_3_*`) and each failure rule above (the `a_` to `e_`
+//! cases, `lost_authority_release_reply_*` and `coordinator_restart_*`).
 
 mod driver;
 mod endpoint;
@@ -81,23 +94,39 @@ pub const MAX_PRE_RELEASE_DELIVERIES: usize = 4096;
 
 /// One authorized candidate to sign.
 #[derive(Clone, Debug)]
+///
+/// Fill it from the builder's output: `built` and `evaluation` from
+/// `oic_service_builder::build` and `evaluate`, with the same `policy` and
+/// `grants`.
 pub struct SigningJob {
+    /// The built and re-verified candidate.
     pub built: BuiltCandidate,
+    /// The candidate's chain profile; its adapter must be registered.
     pub profile: ChainProfile,
+    /// The policy the candidate was built and evaluated under.
     pub policy: PolicyBundle,
+    /// The approval grants the evaluation counted; bound into the envelope.
     pub grants: Vec<ApprovalGrant>,
     /// Must be `Allow`.
     pub evaluation: Evaluation,
+    /// The signers to use, in envelope order; each needs a registered
+    /// [`SignerEndpoint`]. Its size must meet the key's threshold (cggmp24
+    /// needs exactly the threshold).
     pub participant_set: Vec<ParticipantId>,
+    /// Latest time the authority may release the reservation.
     pub issuance_deadline: UnixSeconds,
 }
 
 /// A completed issuance.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Issuance {
+    /// The complete envelope every signer verified.
     pub envelope: AuthorizationEnvelope,
+    /// The authority's release receipt the signers were shown.
     pub release_receipt: AuthorityReceipt,
+    /// The authority's record of the issuance.
     pub issuance_record: IssuanceRecord,
+    /// The adapter-verified signed transaction, ready for the broadcaster.
     pub signed: VerifiedSignedTransaction,
 }
 
@@ -141,8 +170,11 @@ struct JobRecordParts {
 /// call retries the candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveredCandidate {
+    /// The candidate's operation family.
     pub family: OperationFamilyId,
+    /// The candidate id.
     pub candidate_id: CandidateId,
+    /// The candidate revision.
     pub candidate_revision: u32,
     /// State the previous process left the candidate in.
     pub from: LifecycleState,
@@ -181,7 +213,8 @@ fn exposure_limits(rule: &PolicyRule, claims: &ResourceClaims) -> Vec<(AssetId, 
 
 impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// Endpoints are keyed by their participant id and adapters by their
-    /// manifest id; duplicates are refused.
+    /// manifest id; duplicates are refused with `InvalidRequest`. Nothing is
+    /// recovered here: call [`Self::recover`] next.
     pub fn new(
         authority: Arc<A>,
         signers: Vec<Arc<dyn SignerEndpoint>>,
@@ -212,10 +245,13 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         self
     }
 
+    /// The lifecycle log this coordinator appends to; read it to show an
+    /// operation's history.
     pub fn store(&self) -> &Arc<dyn OperationStore> {
         &self.store
     }
 
+    /// The authority seam this coordinator reserves and releases through.
     pub fn authority(&self) -> &Arc<A> {
         &self.authority
     }
@@ -336,6 +372,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     }
 
     /// Sign one job. See the crate docs for the steps and failure semantics.
+    ///
+    /// Returns the [`Issuance`] on success. Refuses before the authority is
+    /// called with `ApprovalRequired`/`PolicyDenied` for a decision other than
+    /// `Allow`, `StalePolicy` when `job.policy` is not the build policy, the
+    /// [`AttestationGate`]'s error, `UnsupportedCapability` for an
+    /// unconfigured adapter or mixed drivers, and `NotFound` for a participant
+    /// without an endpoint (see
+    /// `misconfigured_jobs_fail_before_anything_is_reserved`). After release
+    /// any failure is `IssuanceUncertain`: do not retry the job; let the
+    /// broadcaster resolve the family from chain evidence.
     pub fn execute(&self, job: SigningJob) -> OicResult<Issuance> {
         let built = &job.built;
         let c = &built.candidate;

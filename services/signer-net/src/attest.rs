@@ -174,8 +174,11 @@ impl Attestor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuarantineRecord {
+    /// The inputs both attestations cover.
     pub inputs: VerificationInputs,
+    /// One attestation.
     pub first: VerificationAttestation,
+    /// The attestation that disagrees with it.
     pub second: VerificationAttestation,
 }
 
@@ -193,6 +196,8 @@ pub struct QuarantineStore {
 }
 
 impl QuarantineStore {
+    /// Open (or start) the JSON-lines file at `path`; see the type docs for
+    /// what a missing or malformed file means.
     pub fn open(path: impl Into<PathBuf>) -> OicResult<Self> {
         let path = path.into();
         let records = match fs::read_to_string(&path) {

@@ -7,6 +7,26 @@
 //! protocol step until the authorization-state authority's *release* receipt
 //! for that exact envelope and session is presented (§5.4 steps 5–6).
 //!
+//! ## How to use it
+//!
+//! 1. Configure a [`SignerIdentity`] and [`TrustRoots`] out of band, pick
+//!    the pinned adapters and one `CryptoProvider` backend, and call
+//!    [`Signer::open`] with a one-time-state ledger and a
+//!    [`GenerationStore`].
+//! 2. [`Signer::load_key`] each sealed share this participant holds.
+//! 3. Per operation: [`Signer::open_session`] (runs every check below),
+//!    [`Signer::receive`] each peer message, [`Signer::release`] with the
+//!    authority's `Release` receipt, and [`Signer::aggregate`] on one
+//!    participant. With a replicated authority use the `*_finalized`
+//!    methods instead (see [`FinalizedAuthorityConfig`]).
+//! 4. To check envelopes without a share, for example to attest them, use
+//!    [`PolicyVerifier`].
+//!
+//! `tests/evm.rs`, `tests/solana.rs`, `tests/xrpl.rs` and
+//! `tests/evm_threshold.rs` run the whole sequence with the dev, FROST and
+//! cggmp24 backends, and each A-numbered test shows one refusal;
+//! `tests/generation.rs` covers generations and rollback.
+//!
 //! ## Verification ([`Signer::verify_envelope`])
 //!
 //! In order, failing closed with stable [`ErrorCode`]s:
@@ -218,20 +238,35 @@ fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
     KeyId::new(format!("oic-signer-fence/{}", &h.to_hex()[..32])).ok_or_else(|| OicError::internal("fence key id"))
 }
 
+/// Who this signer instance is: its participant id and the institution and
+/// environment it serves. Configure it out of band and pass it to
+/// [`Signer::open`]; envelopes for another institution or environment fail
+/// with `ScopeMismatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerIdentity {
+    /// This signer's participant id; it must be in the key's participant set.
     pub participant_id: ParticipantId,
+    /// Institution this signer serves.
     pub institution_id: InstitutionId,
+    /// Environment this signer serves.
     pub environment_id: EnvironmentId,
 }
 
 /// Everything the signer trusts, configured out of band (never from the coordinator).
 #[derive(Clone, Debug)]
 pub struct TrustRoots {
+    /// Key id of the D1 authorization-state authority.
     pub authority_key_id: KeyId,
+    /// Ed25519 key that signs D1 `Reserved` and `Release` receipts; receipts
+    /// signed by any other key fail with `InvalidSignature`.
     pub authority_pubkey: VerifyingKey,
+    /// Administrative keys that sign policies, destinations and the material
+    /// enrollment.
     pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// Administrative signatures required; at least 1 and at most
+    /// `admin_keys.len()`, or [`Signer::open`] refuses.
     pub admin_quorum: u8,
+    /// Approver credentials grants are verified against (the D1 profile).
     pub approvers: Vec<ApproverCredential>,
     /// adapter id -> accepted verifier build hashes (the signer's own adapter must be one of them)
     pub accepted_verifier_builds: BTreeMap<AdapterId, Vec<Hash32>>,
@@ -248,20 +283,31 @@ pub struct TrustRoots {
     /// can also sign a new enrollment. [`Signer::open`] verifies the quorum.
     /// `None` fails closed.
     pub enrolled_materials: Option<MaterialEnrollment>,
+    /// Tolerated clock difference when checking receipt `issued_at` and
+    /// finalized log timestamps.
     pub max_clock_skew_seconds: u64,
 }
 
 /// The objects an envelope commits to, delivered alongside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningMaterials {
+    /// The intent the envelope's `intent_hash` commits to.
     pub intent: Intent,
+    /// The candidate whose bytes are signed.
     pub candidate: Candidate,
+    /// The vault the wallet belongs to.
     pub vault: Vault,
+    /// The sending chain wallet.
     pub wallet: ChainWallet,
+    /// The key descriptor; must equal the key loaded with [`Signer::load_key`].
     pub key: KeyDescriptor,
+    /// The registered asset.
     pub asset: Asset,
+    /// The admin-quorum-signed destination.
     pub destination: CounterpartyDestination,
+    /// The admin-quorum-signed policy in force.
     pub policy: PolicyBundle,
+    /// The chain evidence the candidate was built from.
     pub evidence: EvidenceBundle,
 }
 
@@ -359,9 +405,13 @@ impl PolicyVerifier {
 /// Result of a successful [`Signer::verify_envelope`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedEnvelope {
+    /// [`envelope_body_hash`] of the verified body.
     pub envelope_body_hash: Hash32,
+    /// The pinned adapter's own decoding of the candidate.
     pub verified: VerifiedOperation,
+    /// The policy kernel decision; always `Allow` here.
     pub decision: Decision,
+    /// Approvers whose grants were verified.
     pub approvers: Vec<CredentialId>,
     /// The single payload this key signs.
     pub payload: NativeSigningPayload,
@@ -371,15 +421,24 @@ pub struct VerifiedEnvelope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignerEvent {
+    /// The instance opened under `generation`.
     Opened { generation: SignerGeneration },
+    /// An envelope passed every check for `session`.
     EnvelopeVerified { envelope_body_hash: Hash32, session: SigningSessionId },
+    /// An envelope failed a check; `code` is the stable error code.
     EnvelopeRejected { code: ErrorCode, detail: String },
+    /// A signing session started, with its one-time record.
     SessionOpened { session: SigningSessionId, envelope_body_hash: Hash32, record_id: Option<String> },
+    /// A release was accepted and buffered messages fed to the backend.
     Released { session: SigningSessionId, release_commit_sequence: u64 },
+    /// A share or signature left the signer after its record was consumed.
     ShareProduced { session: SigningSessionId, record_id: Option<String> },
+    /// A session aborted; its record is burned.
     Aborted { session: SigningSessionId, reason: String },
 }
 
+/// Callback that receives every [`SignerEvent`]; install it with
+/// [`Signer::with_event_sink`] and forward events to the audit log.
 pub type EventSink = Arc<dyn Fn(SignerEvent) + Send + Sync>;
 
 struct SessionRecord {
@@ -429,6 +488,24 @@ impl OneTimeStateLedger for CapturingLedger<'_> {
 }
 
 /// One participant's signer instance. See the crate docs.
+///
+///
+/// How to use it: [`Signer::open`] with the identity, trust roots, pinned
+/// adapters, backend, ledger and generation store; [`Signer::load_key`] for
+/// each sealed share; then per operation [`Signer::open_session`] with the
+/// envelope (which carries the `Reserved` receipt) and the materials,
+/// [`Signer::receive`] each peer
+/// message, [`Signer::release`] with the `Release` receipt, and on one
+/// participant [`Signer::aggregate`]. For a replicated (D2) authority, call
+/// [`Signer::with_finalized_authority`] first and use
+/// [`Signer::open_finalized_session`] and [`Signer::release_finalized`].
+///
+/// Tests: `happy_path_signs_after_release_and_evm_accepts_signature` in
+/// `tests/evm.rs` (and the A-numbered refusals beside it),
+/// `frost_2_of_3_happy_path_produces_solana_accepted_signature` in
+/// `tests/solana.rs`, and
+/// `cggmp24_round_3_waits_for_release_and_the_evm_adapter_accepts_the_signature`
+/// in `tests/evm_threshold.rs`.
 pub struct Signer {
     identity: SignerIdentity,
     roots: TrustRoots,
@@ -522,13 +599,20 @@ impl Signer {
         }
     }
 
-    /// Raise the rollback-protected floor `name` to `value`; see
-    /// [`ratchet_floor`]. Used by the signer domain for state kept outside
-    /// the signer, such as the local halt sequence.
+    /// Raise the rollback-protected floor `name` to `value`. Used by the
+    /// signer domain for state kept outside the signer, such as the local
+    /// halt sequence.
+    ///
+    /// The floor lives in the one-time-state ledger, which detects restore,
+    /// so restoring older local configuration or state cannot lower it.
+    /// Fails with `RecoveryRequired` when `value` is below the floor already
+    /// reached.
     pub fn ratchet_floor(&self, name: &str, value: u64) -> OicResult<()> {
         ratchet_floor(self.ledger.as_ref(), &self.identity.participant_id, self.generation, name, value)
     }
 
+    /// This instance's generation, bumped and persisted by [`Signer::open`];
+    /// peers fence messages from older generations.
     pub fn generation(&self) -> Epoch {
         self.generation
     }

@@ -66,6 +66,29 @@
 //! * Participant ids map to FROST identifiers via [`participant_identifier`]
 //!   (`Identifier::derive(participant_id bytes)`).
 //!
+//! ## How to use it
+//!
+//! 1. Create one instance per participant with
+//!    [`FrostEd25519Provider::with_os_rng`] (its participant id and a 32-byte
+//!    sealing key), and set peers' generations with
+//!    [`FrostEd25519Provider::set_roster_generation`].
+//! 2. Generate the key with the DKG: each participant runs
+//!    [`FrostEd25519Provider::dkg_part1`], `dkg_part2` and `dkg_part3`,
+//!    exchanging packages over the transports above; [`run_dkg`] does this
+//!    in-process for tests. Later processes load their sealed share with
+//!    [`CryptoProvider::load_share`].
+//! 3. Sign through `oic_signer::Signer` (or directly):
+//!    `start_signing_session` on `t` or more participants, broadcast their
+//!    round-1 commitments, send each a [`build_signing_package`] message
+//!    through `advance_protocol`, and [`CryptoProvider::aggregate`] the
+//!    shares.
+//!
+//! `tests/frost_provider.rs` shows each step (for example
+//! `dkg_2_of_3_every_subset_verifies_with_ed25519_dalek`) and each refusal
+//! (`malicious_share_is_detected_and_no_signature`,
+//! `replayed_round2_produces_no_second_share`,
+//! `coordinator_substitution_rejected_before_consumption`).
+//!
 //! ## User share (super wallet keys)
 //!
 //! [`user_share`] adds a non-validator user party, so validators cannot sign
@@ -94,6 +117,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::{Zeroize, Zeroizing};
 
+/// `BackendDescriptor.backend_id` of this provider; also bound into every
+/// sealed share, so a share sealed by another backend does not load.
 pub const BACKEND_ID: &str = "frost-ed25519";
 /// `PeerMessage.protocol_version` for both signing rounds.
 pub const PROTOCOL_VERSION: &str = "frost-ed25519/2";
@@ -101,8 +126,13 @@ pub const PROTOCOL_VERSION: &str = "frost-ed25519/2";
 pub const DEALER_PROFILE: &str = "dev-trusted-dealer";
 /// Pinned upstream crate versions (as resolved in the workspace `Cargo.lock`).
 pub const PINNED_VERSIONS: &str = "frost-ed25519=2.2.0;frost-core=2.2.0;ed25519-dalek=2.2.0;chacha20poly1305=0.10.1";
+/// Largest committee `n` a ceremony may have; larger ones are refused by
+/// `check_topology`.
 pub const MAX_PARTICIPANTS: u16 = 16;
+/// Smallest threshold `t`; 1-of-n is refused (test
+/// `topology_rejects_1_of_1_and_oversize`).
 pub const MIN_THRESHOLD: u16 = 2;
+/// `BackendDescriptor.security_note`; operator tooling must show it.
 pub const SECURITY_NOTE: &str = "FROST(Ed25519, SHA-512) t-of-n threshold signing (RFC 9591) via frost-ed25519 2.x. \
 Signatures are standard Ed25519. Use distributed key generation; the trusted-dealer profile is development only. \
 No share refresh or recover/replace. Requires authenticated broadcast and encrypted point-to-point transport.";
@@ -277,6 +307,7 @@ impl FrostEd25519Provider {
         Self::new(participant, sealing_key, Box::new(OsRng))
     }
 
+    /// The participant this instance holds a share for.
     pub fn participant(&self) -> &ParticipantId {
         &self.participant
     }

@@ -27,6 +27,7 @@ use oic_domain_types::{OicError, OicResult};
 /// `wpkh(KEY)` over one compressed secp256k1 key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalletDescriptor {
+    /// The wallet's compressed SEC1 public key.
     pub public_key: [u8; 33],
 }
 

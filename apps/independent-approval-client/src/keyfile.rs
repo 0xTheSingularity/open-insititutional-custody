@@ -20,6 +20,17 @@
 //! id, role, public key, and KDF parameters), so editing any header field
 //! makes the file refuse to open. After decryption the derived public key
 //! must equal `public_key_hex`. The file is created with mode `0600`.
+//!
+//! How to use it: `oic-approve keygen` calls [`ApproverKeyFile::seal`] and
+//! [`ApproverKeyFile::save`]; `oic-approve approve` calls
+//! [`ApproverKeyFile::load`] and [`ApproverKeyFile::open`] with the
+//! passphrase from [`passphrase_from_env`]. A wrong passphrase or any edit to
+//! the file is refused with `InvalidSignature`; unsupported or weak
+//! parameters with `InvalidRequest`.
+//!
+//! `seal_open_round_trip_and_tamper_detection` (unit test below) and
+//! `keygen_writes_encrypted_0600_key_that_only_the_passphrase_opens` in
+//! `tests/approval_client.rs` show both refusals.
 
 use crate::{ClientError, ClientResult};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -34,51 +45,92 @@ use sha2::Sha256;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
+/// The `format` field of every key file this client writes and opens; any
+/// other value is refused by [`ApproverKeyFile::open`].
 pub const KEYFILE_FORMAT: &str = "oic-approver-key/v1";
+/// The only accepted `kdf.algorithm`.
 pub const KDF_ALGORITHM: &str = "pbkdf2-hmac-sha256";
+/// The only accepted `cipher.algorithm`.
 pub const CIPHER_ALGORITHM: &str = "chacha20poly1305";
 /// Minimum (and default) PBKDF2 iteration count; files below it are refused.
 pub const MIN_PBKDF2_ITERATIONS: u32 = 600_000;
 /// Upper bound accepted when opening, so a hostile file cannot hang the client.
 pub const MAX_PBKDF2_ITERATIONS: u32 = 100_000_000;
+/// Length in bytes of the random PBKDF2 salt (`kdf.salt_hex`).
 pub const SALT_LEN: usize = 16;
+/// Length in bytes of the random ChaCha20-Poly1305 nonce (`cipher.nonce_hex`).
 pub const NONCE_LEN: usize = 12;
-/// Minimum passphrase length in bytes.
+/// Minimum passphrase length in bytes; [`ApproverKeyFile::seal`] refuses a
+/// shorter one with `InvalidRequest`, which `keygen` reports as exit 2.
 pub const MIN_PASSPHRASE_LEN: usize = 12;
 
+/// The `kdf` object of a key file: how the passphrase becomes the 32-byte
+/// encryption key. Authenticated as associated data, so editing it makes the
+/// file refuse to open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KdfParams {
+    /// Must be [`KDF_ALGORITHM`].
     pub algorithm: String,
+    /// PBKDF2 iteration count, within
+    /// [`MIN_PBKDF2_ITERATIONS`]..=[`MAX_PBKDF2_ITERATIONS`].
     pub iterations: u32,
+    /// Hex of the [`SALT_LEN`]-byte salt.
     pub salt_hex: String,
 }
 
+/// The `cipher` object of a key file: the sealed Ed25519 seed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CipherParams {
+    /// Must be [`CIPHER_ALGORITHM`].
     pub algorithm: String,
+    /// Hex of the [`NONCE_LEN`]-byte nonce.
     pub nonce_hex: String,
+    /// Hex of the 32-byte seed's ciphertext followed by the 16-byte tag.
     pub ciphertext_hex: String,
 }
 
 /// On-disk approver credential; see the module docs.
+///
+/// How to use it: create one with [`ApproverKeyFile::seal`] and write it
+/// with [`ApproverKeyFile::save`]; read it back with
+/// [`ApproverKeyFile::load`] and decrypt it with [`ApproverKeyFile::open`].
+/// The header fields are public and readable without the passphrase, but
+/// every one of them is authenticated, so changing any of them makes
+/// [`ApproverKeyFile::open`] refuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproverKeyFile {
+    /// Must be [`KEYFILE_FORMAT`].
     pub format: String,
+    /// The credential id an administrator enrolls for this approver.
     pub credential_id: CredentialId,
+    /// The approval role the credential signs grants as.
     pub role: ApprovalRole,
+    /// Lowercase hex of the 32-byte Ed25519 public key; the decrypted seed
+    /// must derive this key.
     pub public_key_hex: String,
+    /// Key-derivation parameters.
     pub kdf: KdfParams,
+    /// The sealed seed.
     pub cipher: CipherParams,
 }
 
 /// A decrypted approver credential. The signing key zeroizes on drop.
+///
+/// Returned by [`ApproverKeyFile::open`]. `oic-approve approve` passes the
+/// credential id, role, and signing key to the verifier's `approve` and
+/// drops the value when the command ends.
 pub struct UnlockedApproverKey {
+    /// The credential id from the key file header.
     pub credential_id: CredentialId,
+    /// The role from the key file header.
     pub role: ApprovalRole,
+    /// The decrypted Ed25519 signing key.
     pub signing_key: SigningKey,
 }
 
 impl UnlockedApproverKey {
+    /// The public half of [`UnlockedApproverKey::signing_key`], the key an
+    /// administrator enrolls and `verify-grant --approver` checks against.
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
@@ -86,6 +138,11 @@ impl UnlockedApproverKey {
 
 /// PBKDF2 (RFC 8018 §5.2) with HMAC-SHA256 as the PRF, filling `out`.
 /// The HMAC is keyed once; each iteration clones the keyed state.
+///
+/// How to call it: pass a buffer of the key length you need; it may span
+/// several 32-byte blocks. Panics when `iterations` is 0. The unit test
+/// `pbkdf2_hmac_sha256_known_answers` checks it against RFC 7914 §11
+/// vectors.
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     assert!(iterations > 0, "PBKDF2 requires at least one iteration");
     let prf = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC accepts keys of any length");
@@ -127,6 +184,12 @@ fn derive_key(passphrase: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8;
 
 impl ApproverKeyFile {
     /// Encrypt `signing_key` under `passphrase` with a fresh random salt and nonce.
+    ///
+    /// Pass [`MIN_PBKDF2_ITERATIONS`] unless you need more. A passphrase
+    /// shorter than [`MIN_PASSPHRASE_LEN`] or an iteration count outside
+    /// [`MIN_PBKDF2_ITERATIONS`]..=[`MAX_PBKDF2_ITERATIONS`] is refused with
+    /// `InvalidRequest`. The result is not written; call
+    /// [`ApproverKeyFile::save`].
     pub fn seal(credential_id: CredentialId, role: ApprovalRole, signing_key: &SigningKey, passphrase: &[u8], iterations: u32) -> OicResult<ApproverKeyFile> {
         if passphrase.len() < MIN_PASSPHRASE_LEN {
             return Err(OicError::invalid_request(format!("passphrase must be at least {MIN_PASSPHRASE_LEN} bytes")));
@@ -157,13 +220,17 @@ impl ApproverKeyFile {
         Ok(file)
     }
 
-    /// Bytes authenticated (not encrypted) alongside the seed.
+    /// Bytes authenticated (not encrypted) alongside the seed: the JSON
+    /// encoding of format, credential id, role, public key, and KDF
+    /// parameters. Used by both [`ApproverKeyFile::seal`] and
+    /// [`ApproverKeyFile::open`]; you do not need to call it directly.
     pub fn associated_data(&self) -> OicResult<Vec<u8>> {
         serde_json::to_vec(&(&self.format, &self.credential_id, &self.role, &self.public_key_hex, &self.kdf))
             .map_err(|e| OicError::internal(format!("key file header encoding: {e}")))
     }
 
-    /// The public key recorded in the header.
+    /// The public key recorded in the header, readable without the
+    /// passphrase. A malformed key is refused with `InvalidRequest`.
     pub fn verifying_key(&self) -> OicResult<VerifyingKey> {
         crate::trust::parse_verifying_key(&self.public_key_hex)
     }
@@ -194,6 +261,8 @@ impl ApproverKeyFile {
         Ok(UnlockedApproverKey { credential_id: self.credential_id.clone(), role: self.role, signing_key })
     }
 
+    /// Read a key file without decrypting it. A missing or malformed file
+    /// is [`ClientError::Io`] (exit 5); call [`ApproverKeyFile::open`] next.
     pub fn load(path: &Path) -> ClientResult<ApproverKeyFile> {
         crate::read_json(path)
     }
@@ -206,6 +275,10 @@ impl ApproverKeyFile {
 
 /// Read a passphrase from the environment variable `var` (never from argv,
 /// where it would be visible to other users).
+///
+/// The bytes are taken as-is (not trimmed) and zeroize on drop. An unset
+/// variable is a [`ClientError::Usage`] (exit 2), as
+/// `binary_keygen_approve_verify_and_inspect_end_to_end` checks.
 pub fn passphrase_from_env(var: &str) -> ClientResult<Zeroizing<Vec<u8>>> {
     match std::env::var_os(var) {
         Some(v) => Ok(Zeroizing::new(v.into_encoded_bytes())),
@@ -214,7 +287,8 @@ pub fn passphrase_from_env(var: &str) -> ClientResult<Zeroizing<Vec<u8>>> {
 }
 
 /// Parse an approval role (`treasury_approver`, `security_approver`,
-/// `administrator`, `automated`).
+/// `administrator`, `automated`). Any other value is a
+/// [`ClientError::Usage`] (exit 2).
 pub fn parse_role(s: &str) -> ClientResult<ApprovalRole> {
     serde_json::from_value(serde_json::Value::String(s.to_string()))
         .map_err(|_| ClientError::Usage(format!("unknown role `{}`", oic_approval_verifier::sanitize_display_text(s))))

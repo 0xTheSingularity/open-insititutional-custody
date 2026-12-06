@@ -6,6 +6,11 @@
 //! reopened store still shows the pending attempt, which
 //! [`crate::Broadcaster::recover`] turns into `SUBMISSION_UNKNOWN` — never into
 //! "not sent".
+//!
+//! How to use it: pass a [`FileSubmissionStore`] to the broadcaster in a
+//! deployment (reopen the same path after a restart) and a
+//! [`MemorySubmissionStore`] in tests. Records are written only by the
+//! broadcaster; read them with `Broadcaster::record`.
 
 use crate::durable::JsonLines;
 use oic_adapter_api::SignedTransaction;
@@ -22,18 +27,26 @@ pub enum AttemptOutcome {
     /// Durably recorded, chain call in flight (or the process died here).
     Pending,
     /// The client acknowledged acceptance into its mempool/queue. Not inclusion.
+    /// `tx_id` is the id the client returned; `at` is when it was recorded.
     Acknowledged { tx_id: ChainTxId, at: UnixSeconds },
     /// The client reported an error. An RPC error is not proof the bytes
     /// were not accepted (A18), so the submission is unknown, not failed.
+    /// `code` and `detail` are the client's; `at` is when it was recorded.
     ErrorReported { code: ErrorCode, detail: String, at: UnixSeconds },
     /// Found `Pending` after a restart: the outcome is unknown.
+    /// `recovered_at` is when `recover` found it.
     Interrupted { recovered_at: UnixSeconds },
 }
 
+/// One hand-off of a candidate's signed bytes to a chain client, recorded
+/// before the call and updated with its outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionAttempt {
+    /// 1-based attempt number within the candidate.
     pub attempt: u32,
+    /// When the pending attempt was durably recorded.
     pub started_at: UnixSeconds,
+    /// What the client reported, or `Pending` / `Interrupted`.
     pub outcome: AttemptOutcome,
 }
 
@@ -42,21 +55,31 @@ pub struct SubmissionAttempt {
 /// proved against exactly what may exist (§5.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionRecord {
+    /// The family this record tracks (the store key).
     pub operation_family_id: OperationFamilyId,
+    /// The profile the candidate was built for.
     pub chain_profile_id: ChainProfileId,
+    /// The profile's network.
     pub network_id: NetworkId,
+    /// The current candidate (the highest submitted revision, unless the
+    /// chain included a superseded one).
     pub candidate: Candidate,
+    /// The current candidate's signed bytes.
     pub signed: SignedTransaction,
+    /// The current candidate's hand-offs, oldest first.
     pub attempts: Vec<SubmissionAttempt>,
     /// Lifecycle as last reported by the authority, or `SUBMISSION_UNKNOWN` /
     /// `ISSUANCE_UNKNOWN` while the broadcaster cannot know the outcome.
     pub lifecycle: LifecycleState,
     /// Inclusion block of the last agreeing observation, cleared by a reorg.
     pub last_inclusion: Option<StateReference>,
+    /// The last observation fed to the authority.
     pub last_observation: Option<ChainObservation>,
     /// Conflicting sources were observed; nothing is fed to the authority any more.
     pub quarantined: bool,
+    /// When the record was first written.
     pub created_at: UnixSeconds,
+    /// When the record was last written.
     pub updated_at: UnixSeconds,
     /// Earlier candidates of this family that [`crate::Broadcaster::submit`]
     /// replaced with a higher revision (RFC 0001 §9.4), oldest first. Their
@@ -77,7 +100,9 @@ pub struct SubmissionRecord {
 /// A replaced candidate whose signed bytes may still be on the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupersededCandidate {
+    /// The replaced candidate.
     pub candidate: Candidate,
+    /// Its signed bytes.
     pub signed: SignedTransaction,
     /// Its own hand-offs to the chain, kept when it was replaced.
     pub attempts: Vec<SubmissionAttempt>,
@@ -109,7 +134,9 @@ impl SubmissionRecord {
 pub trait SubmissionStore: Send + Sync {
     /// Insert or replace the record for its family. Durable when `Ok`.
     fn put(&self, record: &SubmissionRecord) -> OicResult<()>;
+    /// The latest record for `family`, or `None`.
     fn get(&self, family: &OperationFamilyId) -> OicResult<Option<SubmissionRecord>>;
+    /// Every record, one per family.
     fn list(&self) -> OicResult<Vec<SubmissionRecord>>;
 }
 
@@ -118,6 +145,7 @@ pub trait SubmissionStore: Send + Sync {
 pub struct MemorySubmissionStore(Mutex<BTreeMap<OperationFamilyId, SubmissionRecord>>);
 
 impl MemorySubmissionStore {
+    /// An empty store; everything is lost when it is dropped.
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,6 +171,11 @@ pub struct FileSubmissionStore {
 }
 
 impl FileSubmissionStore {
+    /// Open (or create) the file at `path` and load the last snapshot of
+    /// every family. A torn last line (a crash mid-append) is truncated away;
+    /// a complete line that does not parse is `RecoveryRequired`, and an I/O
+    /// failure `AuthorityUnavailable`. Test:
+    /// `tests/evm.rs::crash_before_ack_reopens_as_submission_unknown_then_resolves`.
     pub fn open(path: impl AsRef<Path>) -> OicResult<Self> {
         let (file, rows) = JsonLines::open::<SubmissionRecord>(path)?;
         let mut map = BTreeMap::new();
@@ -152,6 +185,7 @@ impl FileSubmissionStore {
         Ok(FileSubmissionStore { inner: Mutex::new((file, map)) })
     }
 
+    /// The file this store appends to.
     pub fn path(&self) -> std::path::PathBuf {
         self.inner.lock().0.path().to_path_buf()
     }

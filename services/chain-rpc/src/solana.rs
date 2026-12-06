@@ -47,11 +47,19 @@ pub const CHAIN_PROFILE_ID: &str = "solana-rpc-v1";
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
 
 /// Configuration for [`SolanaRpcClient::connect`].
+///
+/// Start from [`SolanaRpcConfig::development`] and override fields as needed.
 pub struct SolanaRpcConfig {
+    /// JSON-RPC HTTP URL of the node. May embed an API key; errors redact it.
     pub url: String,
+    /// Evidence source identity recorded in bundles and movements.
     pub source_id: EvidenceSourceId,
+    /// Human-readable name recorded in the profile.
     pub display_name: String,
+    /// End-to-end timeout for each RPC call.
     pub timeout: Duration,
+    /// Trust level declared for this endpoint's evidence. Declaring
+    /// `ValidatingNode` does not make it true (RFC 0001 §12.3).
     pub trust_level: EvidenceTrustLevel,
     /// `Included -> Finalized` confirmations recorded in the profile.
     pub finality_depth: u64,
@@ -84,7 +92,9 @@ pub struct SolanaRpcClient {
 
 impl SolanaRpcClient {
     /// Connect and bind to the node's genesis hash, the network identity the
-    /// adapter re-checks on every verification.
+    /// adapter re-checks on every verification. The network id is
+    /// `solana-<first 8 base58 chars of the genesis hash>`. Fails with
+    /// `StaleEvidence` when the node does not answer.
     pub fn connect(cfg: SolanaRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let genesis: String = rpc.call("getGenesisHash", json!([]))?;
@@ -93,10 +103,15 @@ impl SolanaRpcClient {
         Ok(SolanaRpcClient { rpc, cfg, genesis_hash, network_id })
     }
 
+    /// The node's genesis hash, as bound into [`Self::profile`].
     pub fn genesis_hash(&self) -> [u8; 32] {
         self.genesis_hash
     }
 
+    /// The chain profile to enroll for this node: profile id
+    /// [`CHAIN_PROFILE_ID`], the Solana adapter, legacy and v0 messages,
+    /// `finalized` as finality commitment, and the genesis hash as network
+    /// binding.
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),

@@ -5,6 +5,11 @@
 //! observations; disagreement is a `Conflict` that quarantines the family
 //! (RFC 0001 §12.3, A30). Two endpoints of one provider may share a failure
 //! domain; the source list is a declaration, not a proof of independence.
+//!
+//! How to use it: implement [`ChainClient`] for a real network, or use the
+//! simulator clients (`new` for one honest source, `with_sources` to read
+//! several named sources from one simulator, including lying ones) in tests
+//! and the local stack. Pass the client to `Broadcaster::register_network`.
 
 use oic_adapter_api::SignedTransaction;
 use oic_adapter_bitcoin::psbt::Psbt;
@@ -34,12 +39,18 @@ pub enum Commitment {
 /// A candidate that may have produced a signature, with its signed bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PossiblyIssued {
+    /// The candidate the signature would be for.
     pub candidate: Candidate,
+    /// Its signed native bytes, exactly as they may exist on the network.
     pub signed: SignedTransaction,
 }
 
 /// Broadcast target and evidence provider for one network.
+///
+/// Every evidence method takes one of [`Self::sources`] and must refuse any
+/// other with `InvalidRequest`.
 pub trait ChainClient: Send + Sync {
+    /// The network this client serves; must match the registered profile.
     fn network_id(&self) -> NetworkId;
     /// Evidence sources this client can query; never empty.
     fn sources(&self) -> Vec<EvidenceSourceId>;
@@ -49,7 +60,9 @@ pub trait ChainClient: Send + Sync {
     fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle>;
     /// Evidence for `ChainAdapter::prove_invalidation` over possibly issued candidates.
     fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle>;
+    /// The newest block or ledger the client knows.
     fn head(&self) -> StateReference;
+    /// The newest state at the profile's finality commitment.
     fn finalized(&self) -> StateReference;
 }
 
@@ -80,7 +93,8 @@ impl EvmSimulatorClient {
         EvmSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(EVM_SOURCE_ID)] }
     }
 
-    /// Cross-checked sources (each read through `evidence_from`).
+    /// Cross-checked sources (each read through `evidence_from`);
+    /// `InvalidRequest` when `sources` is empty.
     pub fn with_sources(sim: Arc<EvmSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
         Ok(EvmSimulatorClient { sim, sources: non_empty(sources)? })
     }
@@ -133,10 +147,13 @@ pub struct SolanaSimulatorClient {
 }
 
 impl SolanaSimulatorClient {
+    /// Single honest source.
     pub fn new(sim: Arc<SolanaSimulator>) -> Self {
         SolanaSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(SOLANA_SOURCE_ID)] }
     }
 
+    /// Cross-checked sources (each read through `evidence_from`);
+    /// `InvalidRequest` when `sources` is empty.
     pub fn with_sources(sim: Arc<SolanaSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
         Ok(SolanaSimulatorClient { sim, sources: non_empty(sources)? })
     }

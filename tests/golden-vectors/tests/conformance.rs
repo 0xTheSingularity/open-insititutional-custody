@@ -7,9 +7,16 @@
 //!   input's signed view);
 //! * (c) native payloads are re-derived by the real adapters and
 //!   cross-checked against the dev-only differential implementations
-//!   (`alloy-consensus`, `solana-message`, `solana-transaction`);
+//!   (`alloy-consensus`, `solana-message`, `solana-transaction`,
+//!   `rust-bitcoin`, and the committed xrpl.js reference vectors);
+//!   `native_gate_e.rs` covers Cosmos, Sui, and Aptos;
 //! * the files are exactly what the generator produces from the fixtures
 //!   today, and every domain tag the workspace defines has vectors.
+//!
+//! Run with `cargo test -p oic-golden-vectors --test conformance`. When
+//! `vector_files_are_exactly_what_the_generator_produces` fails after an
+//! intended change, regenerate with `OIC_REGENERATE_VECTORS=1 cargo test -p
+//! oic-golden-vectors --test generate` and review the diff.
 
 mod common;
 

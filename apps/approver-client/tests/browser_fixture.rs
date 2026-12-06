@@ -1,4 +1,16 @@
 //! Development fixture bridge, not a node API or production consensus service.
+//!
+//! `tests/browser.mjs` runs it as the `browser-fixture` example:
+//!
+//! ```text
+//! cargo run -p oic-approver-client --example browser-fixture -- generate evm|solana <dir>
+//! cargo run -p oic-approver-client --example browser-fixture -- order evm|solana <command.json> <out.json>
+//! ```
+//!
+//! `generate` writes `provision.json`, `initial.json`, `package.json`, and
+//! `virtual-credential.json` for the test committee. `order` finalizes an
+//! `Approve` command (and refuses anything else) and writes a checkpoint
+//! whose ancestors carry no certificates of their own.
 mod common;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::*;

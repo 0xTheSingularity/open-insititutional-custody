@@ -185,6 +185,7 @@ fn fresh_rng(rng: &Mutex<Box<dyn CryptoRngCore + Send>>) -> ChaCha20Rng {
 pub struct CeremonyMessage {
     /// Ceremony key id and epoch; the receiver refuses any other.
     pub key_id: KeyId,
+    /// Epoch of that key.
     pub key_epoch: Epoch,
     /// Which of the two protocols the payload belongs to.
     pub phase: CeremonyPhase,

@@ -91,13 +91,21 @@ pub fn sign_payment(sk: &SigningKey, p: &mut Payment) -> Vec<u8> {
     p.encode_signed()
 }
 
+/// Settings for [`XrplSimulator::new`]. Start from `XrplSimConfig::default()`
+/// or [`XrplSimConfig::with_seed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XrplSimConfig {
+    /// Seeds the faucet key and the genesis hash.
     pub seed: [u8; 32],
+    /// XRPL `NetworkID`; the profile's network binding.
     pub network_id: u32,
+    /// Minimum transaction cost, in drops.
     pub base_fee: u64,
+    /// Base account reserve, in drops.
     pub reserve_base: u64,
+    /// Reserve per owned object, in drops.
     pub reserve_increment: u64,
+    /// Ledgers that must close after a ledger before it is validated.
     pub validation_lag: u32,
 }
 
@@ -124,29 +132,45 @@ impl XrplSimConfig {
 /// An account root (also the simulator's query result).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct XrplAccount {
+    /// Balance, in drops.
     pub balance: u64,
+    /// Next sequence number.
     pub sequence: u32,
+    /// Owned ledger objects.
     pub owner_count: u32,
+    /// AccountRoot flags (`lsf*`).
     pub flags: u32,
 }
 
+/// A payment as applied in an [`XrplLedger`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XrplIncludedTx {
+    /// Transaction hash.
     pub hash: [u8; 32],
+    /// The signed payment.
     pub payment: Payment,
+    /// Engine result, such as `tesSUCCESS` or a `tec*` code.
     pub result: String,
+    /// Drops delivered (0 unless `tesSUCCESS`).
     pub delivered: u64,
 }
 
+/// A closed ledger; read it with [`XrplSimulator::ledger`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XrplLedger {
+    /// Ledger index.
     pub index: u32,
+    /// Ledger hash.
     pub hash: [u8; 32],
+    /// Parent ledger hash.
     pub parent_hash: [u8; 32],
+    /// Clock time when it closed.
     pub close_time: UnixSeconds,
+    /// Applied transactions, in order.
     pub transactions: Vec<XrplIncludedTx>,
 }
 
+/// Which ledger an [`XrplEvidenceQuery`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum XrplCommitment {
     /// Last closed (not yet validated) ledger.
@@ -159,6 +183,7 @@ pub enum XrplCommitment {
 /// What a bundle contains beyond `network_id` and `ledger`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct XrplEvidenceQuery {
+    /// Ledger to read.
     pub commitment: XrplCommitment,
     /// `account:<address>` from the validated ledger.
     pub accounts: Vec<[u8; 20]>,

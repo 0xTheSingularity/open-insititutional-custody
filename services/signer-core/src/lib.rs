@@ -1,6 +1,30 @@
+//! # oic-service-signer-core
+//!
 //! Signer-core owns participant authentication keys and chain shares. The net
 //! process gets only named-recipient MPC frames and release-gated public results.
 //! Gateway requests cannot supply the core clock or sign arbitrary messages.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it: fill a [`CoreConfig`] from the node's provisioned files and
+//! call [`SignerCore::open`] with the `oic_signer::Signer`, the participant
+//! key and a clock (add [`SignerCore::with_finalized_log`] for D2). Serve it
+//! to the co-located net process with [`ipc::Server::bind`] and
+//! [`ipc::Server::serve`]; the net process talks to it through
+//! [`ipc::Client`]. Gateway session controls arrive at
+//! [`SignerCore::control`], peer MPC frames at [`SignerCore::deliver`], and the
+//! net process drains frames to send with [`SignerCore::outbound_at`]. A
+//! coordinator drives a networked core through [`remote::RemoteSigner`].
+//! `oic-node run` (signer role) spawns the core as its own process.
+//!
+//! What it refuses: `open` refuses a node that is not an admitted signer with
+//! this participant key and generation (`PeerNotAdmitted` / `StaleGeneration`),
+//! an unlisted verifier build (`UnsupportedCapability`), an audit key reused
+//! for another purpose (`InvalidRequest`), and a halt file below
+//! `minimum_halt_sequence` (`RecoveryRequired`). Tests: `tests/network.rs`
+//! (`frost_private_ipc_to_native_solana_with_reordered_rounds`,
+//! `tampered_open_and_gateway_mpc_forgery_produce_no_output`, the
+//! `local_halt_*` cases, `core_refuses_to_start_on_an_unlisted_build`) and
+//! `tests/finalized.rs` for the D2 path.
 
 pub mod ceremony;
 pub mod ipc;
@@ -32,11 +56,20 @@ const HALT_DOMAIN: &str = "OIC/NODE_HALT/v1";
 /// administrators of this node's own trust domain, with public keys from
 /// `admins`; there is no separate operator key (RFC 0003 §10.1).
 pub struct CoreConfig {
+    /// This node's roster id; it must be an admitted signer.
     pub node_id: NodeId,
+    /// The active signed roster.
     pub roster: SignedRoster,
+    /// The roster it replaced, for the linked-epoch and fencing checks;
+    /// `None` at genesis.
     pub previous_roster: Option<SignedRoster>,
+    /// Administrator trust the roster is validated against; also the keys
+    /// that verify halt commands.
     pub admins: AdminTrust,
+    /// The roster hash the trusted authority committed (or the genesis
+    /// ceremony hash); `open` validates the roster against it.
     pub committed_roster_hash: Hash32,
+    /// File holding the latest applied halt command (created on first halt).
     pub halt_state_path: PathBuf,
     /// The highest halt sequence the halt issuer delivered to this node, read
     /// from a floor the issuer retains outside this node's storage (for
@@ -53,8 +86,11 @@ pub struct CoreConfig {
 /// (20 for `mpc.sign`, [`CEREMONY_CHANNEL`] for `mpc.ceremony`).
 /// These bytes have exactly one permitted recipient. No general serde/debug.
 pub struct Outbound {
+    /// The only node allowed to receive `frame`.
     pub to: NodeId,
+    /// Transport channel to send it on.
     pub channel: u64,
+    /// The signed peer-wire frame.
     pub frame: Vec<u8>,
 }
 
@@ -107,14 +143,20 @@ struct State {
 /// `GET /v1/node/health` returns the whole value. Contains no Class C or S data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreStatus {
+    /// This signer instance's generation, bumped on every open.
     pub generation: Epoch,
     /// First of [`SignerCore::measured_builds`]; every measured build is in
     /// this node's roster `approved_build_hashes` or the core would not have opened.
     pub build_hash: Hash32,
+    /// Whether a local emergency halt is in force.
     pub halted: bool,
+    /// Sequence of the last applied halt or unhalt (0 if none).
     pub halt_sequence: u64,
+    /// Sessions this core currently holds.
     pub open_sessions: u64,
+    /// Sessions aborted since start (halt, abort, deadline, equivocation).
     pub sessions_aborted: u64,
+    /// Session opens refused since start.
     pub opens_rejected: u64,
 }
 
@@ -122,10 +164,15 @@ pub struct CoreStatus {
 /// `GET /v1/node/sessions/{signer_session_id}`. Carries hashes and states only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    /// Hash of the envelope the session signs.
     pub envelope_hash: Hash32,
+    /// Policy epoch the envelope commits to.
     pub policy_epoch: Epoch,
+    /// The key being used.
     pub key_id: KeyId,
+    /// The key's epoch.
     pub key_epoch: Epoch,
+    /// Issuance deadline; the session is swept after it.
     pub deadline: UnixSeconds,
     /// `waiting`, `prepared`, `share_released`, `complete`, or `aborted`.
     pub state: String,
@@ -139,13 +186,21 @@ pub struct SessionSummary {
 /// node's trust domain. See [`SignedHalt`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HaltBody {
+    /// The node's institution.
     pub institution_id: InstitutionId,
+    /// The node's environment.
     pub environment_id: EnvironmentId,
+    /// The node to halt or unhalt.
     pub node_id: NodeId,
+    /// The active roster epoch.
     pub roster_epoch: u64,
+    /// Current halt sequence plus one.
     pub sequence: u64,
+    /// `true` to halt, `false` to resume.
     pub halted: bool,
+    /// Issue time; the core refuses a command not yet valid.
     pub issued_at: UnixSeconds,
+    /// Expiry, at most 120 seconds after `issued_at`.
     pub expires_at: UnixSeconds,
 }
 
@@ -159,7 +214,9 @@ pub struct HaltBody {
 /// sequence and every refusal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedHalt {
+    /// The signed content.
     pub body: HaltBody,
+    /// Ed25519 signature over [`halt_hash`] of `body`.
     pub signature: CredentialSignature,
 }
 
@@ -223,6 +280,9 @@ fn verify_halt_signature(command: &SignedHalt, admins: &AdminTrust, domain_admin
     key.verify_strict(halt_hash(&command.body)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))
 }
 
+/// One signer's share-holding core: verifies session opens, runs the MPC
+/// backend, and releases shares only against a valid release (see the crate
+/// docs for how to open and drive it).
 pub struct SignerCore {
     signer: Arc<Signer>,
     config: CoreConfig,
@@ -252,6 +312,9 @@ fn rejected(code: ErrorCode) -> OicError {
 }
 
 impl SignerCore {
+    /// Validate `config` against `signer` and `participant_key` and open the
+    /// core. Refusals are listed in the crate docs; every refusal carries a
+    /// stable code and no detail.
     pub fn open(config: CoreConfig, signer: Arc<Signer>, participant_key: SigningKey, clock: Arc<dyn Clock>) -> OicResult<Self> {
         let identity = signer.identity();
         validate_roster(
@@ -379,6 +442,7 @@ impl SignerCore {
         Ok(log)
     }
 
+    /// This core's roster node id.
     pub fn node_id(&self) -> &NodeId {
         &self.config.node_id
     }

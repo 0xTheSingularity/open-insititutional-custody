@@ -124,17 +124,22 @@ pub fn network_binding_for_genesis(genesis: &[u8; 32]) -> Bytes {
 pub struct BitcoinInputDetail {
     /// `<display txid>:<vout>`.
     pub outpoint: String,
+    /// Value of the spent output, taken from `utxo:` evidence, not from the PSBT.
     pub value_sats: u64,
+    /// Input sequence; always the RBF value `0xfffffffd`.
     pub sequence: u32,
 }
 
 /// One output and the role the verifier assigned it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitcoinOutputDetail {
+    /// Output index in the transaction.
     pub index: u32,
     /// `"destination"` or `"change"`.
     pub role: String,
+    /// Output script: the destination's registered script or the wallet's own.
     pub script_pubkey: Bytes,
+    /// Output value in satoshis.
     pub value_sats: u64,
 }
 
@@ -144,15 +149,22 @@ pub struct BitcoinOutputDetail {
 pub struct BitcoinNativeDetail {
     /// Display-order txid; identical before and after signing (SegWit).
     pub txid: String,
+    /// Transaction version; always [`TX_VERSION`].
     pub version: i32,
+    /// Lock time; always 0.
     pub lock_time: u32,
     /// `wpkh(<key>)#<checksum>` of the spending wallet.
     pub descriptor: String,
+    /// Spent inputs in transaction order.
     pub inputs: Vec<BitcoinInputDetail>,
+    /// Outputs in transaction order, each with its role.
     pub outputs: Vec<BitcoinOutputDetail>,
+    /// `sum(inputs) - sum(outputs)` from evidence values: the fee this
+    /// transaction pays.
     pub fee_sats: u64,
     /// Upper bound on the signed transaction's virtual size.
     pub max_vsize: u64,
+    /// Always `"SIGHASH_ALL"`.
     pub sighash_type: String,
 }
 

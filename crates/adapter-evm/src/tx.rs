@@ -15,53 +15,93 @@ use crate::address::{keccak256, Address};
 use crate::rlp::{self, RlpError, RlpItem, MAX_RLP_INPUT};
 use oic_domain_types::{OicError, OicResult};
 
+/// EIP-2718 type byte of access-list transactions; refused with
+/// `UnsupportedCapability`.
 pub const TYPE_EIP2930: u8 = 0x01;
+/// EIP-2718 type byte of EIP-1559 transactions, the only typed envelope
+/// accepted.
 pub const TYPE_EIP1559: u8 = 0x02;
+/// EIP-2718 type byte of blob transactions; refused with
+/// `UnsupportedCapability`.
 pub const TYPE_EIP4844: u8 = 0x03;
+/// EIP-2718 type byte of set-code transactions; refused with
+/// `UnsupportedCapability`.
 pub const TYPE_EIP7702: u8 = 0x04;
 
+/// One EIP-2930 access-list entry. The model can decode it, but the adapter
+/// refuses any non-empty access list (test:
+/// `access_list_and_contract_creation_denied`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessListItem {
+    /// Account the transaction pre-declares.
     pub address: Address,
+    /// Storage slots of that account it pre-declares.
     pub storage_keys: Vec<[u8; 32]>,
 }
 
+/// An unsigned EIP-1559 (type 2) transaction; the only shape the builder
+/// produces. Encode with [`Eip1559Tx::encode_unsigned`], sign
+/// [`Eip1559Tx::signing_digest`], then [`Eip1559Tx::encode_signed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Eip1559Tx {
+    /// EIP-155 chain id.
     pub chain_id: u64,
+    /// Sender nonce.
     pub nonce: u64,
+    /// Priority fee per gas, in wei.
     pub max_priority_fee_per_gas: u128,
+    /// Fee cap per gas, in wei.
     pub max_fee_per_gas: u128,
+    /// Gas limit.
     pub gas_limit: u64,
+    /// Call target; contract creation (empty `to`) is not representable.
     pub to: Address,
+    /// Wei sent.
     pub value: u128,
+    /// Calldata.
     pub data: Vec<u8>,
+    /// Access list; must be empty for the adapter to accept the transaction.
     pub access_list: Vec<AccessListItem>,
 }
 
+/// An unsigned EIP-155 legacy transaction. Accepted only when the profile
+/// enables `eip155-legacy`; pre-EIP-155 signatures (`v` of 27 or 28) are
+/// refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyTx {
+    /// EIP-155 chain id; must be non-zero.
     pub chain_id: u64,
+    /// Sender nonce.
     pub nonce: u64,
+    /// Gas price, in wei.
     pub gas_price: u128,
+    /// Gas limit.
     pub gas_limit: u64,
+    /// Call target.
     pub to: Address,
+    /// Wei sent.
     pub value: u128,
+    /// Calldata.
     pub data: Vec<u8>,
 }
 
 /// secp256k1 signature components. `y_parity` is the recovery id (0/1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawSignature {
+    /// Recovery id, 0 or 1.
     pub y_parity: u8,
+    /// Signature `r`, 32 bytes big-endian.
     pub r: [u8; 32],
+    /// Signature `s`, 32 bytes big-endian; the adapter requires low `s`.
     pub s: [u8; 32],
 }
 
 /// Either supported transaction shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvmTx {
+    /// An EIP-1559 transaction.
     Type2(Eip1559Tx),
+    /// An EIP-155 legacy transaction.
     Legacy(LegacyTx),
 }
 
@@ -206,16 +246,19 @@ impl Eip1559Tx {
         ]
     }
 
+    /// `0x02 || rlp([9 fields])`, the candidate's `native_unsigned_bytes`.
     pub fn encode_unsigned(&self) -> Vec<u8> {
         let mut out = vec![TYPE_EIP1559];
         rlp::encode_into(&mut out, &RlpItem::List(self.unsigned_items()));
         out
     }
 
+    /// Keccak-256 of the unsigned encoding: the digest the key signs.
     pub fn signing_digest(&self) -> [u8; 32] {
         keccak256(&self.encode_unsigned())
     }
 
+    /// `0x02 || rlp([9 fields, y_parity, r, s])`, the bytes to broadcast.
     pub fn encode_signed(&self, sig: &RawSignature) -> Vec<u8> {
         let mut items = self.unsigned_items();
         items.push(RlpItem::uint(sig.y_parity as u128));
@@ -249,6 +292,10 @@ impl Eip1559Tx {
         decode_list(&bytes[1..])
     }
 
+    /// Strictly decode `0x02 || rlp([9 fields])`. Refuses other type bytes,
+    /// non-canonical RLP, a wrong field count, and oversized integers with
+    /// `UnverifiableTransaction` (`UnsupportedCapability` for known but disabled
+    /// types).
     pub fn decode_unsigned(bytes: &[u8]) -> OicResult<Self> {
         let items = Self::payload(bytes)?;
         if items.len() != 9 {
@@ -257,6 +304,8 @@ impl Eip1559Tx {
         Self::from_items(&items)
     }
 
+    /// Strictly decode a signed type-2 transaction (12 fields); `InvalidSignature`
+    /// when `y_parity` is not 0 or 1.
     pub fn decode_signed(bytes: &[u8]) -> OicResult<(Self, RawSignature)> {
         let items = Self::payload(bytes)?;
         if items.len() != 12 {
@@ -293,14 +342,17 @@ impl LegacyTx {
         rlp::encode(&RlpItem::List(items))
     }
 
+    /// Keccak-256 of the EIP-155 preimage: the digest the key signs.
     pub fn signing_digest(&self) -> [u8; 32] {
         keccak256(&self.encode_unsigned())
     }
 
+    /// EIP-155 `v = chain_id * 2 + 35 + y_parity`.
     pub fn eip155_v(&self, y_parity: u8) -> u128 {
         (self.chain_id as u128) * 2 + 35 + y_parity as u128
     }
 
+    /// `rlp([6 fields, v, r, s])`, the bytes to broadcast.
     pub fn encode_signed(&self, sig: &RawSignature) -> Vec<u8> {
         let mut items = self.base_items();
         items.push(RlpItem::uint(self.eip155_v(sig.y_parity)));
@@ -337,6 +389,8 @@ impl LegacyTx {
         Ok(items)
     }
 
+    /// Strictly decode an EIP-155 preimage; `UnverifiableTransaction` unless it
+    /// ends with `(chain_id, 0, 0)` and `chain_id` is non-zero.
     pub fn decode_unsigned(bytes: &[u8]) -> OicResult<Self> {
         let items = Self::payload(bytes)?;
         let chain_id = u64_field(&items[6], "chain_id")?;
@@ -349,6 +403,9 @@ impl LegacyTx {
         Self::base_from_items(&items, chain_id)
     }
 
+    /// Strictly decode a signed legacy transaction and recover `chain_id` and
+    /// `y_parity` from `v`; refuses `v` of 27 or 28 with `UnsupportedCapability`
+    /// and other invalid `v` with `InvalidSignature`.
     pub fn decode_signed(bytes: &[u8]) -> OicResult<(Self, RawSignature)> {
         let items = Self::payload(bytes)?;
         let vb = items[6].as_bytes().map_err(|e| rlp_err("v", e))?;
@@ -370,6 +427,11 @@ impl LegacyTx {
 impl EvmTx {
     /// Strictly decode an unsigned candidate. Typed envelopes other than 0x02
     /// are rejected with `UnsupportedCapability`.
+    ///
+    ///
+    /// Use it on `Candidate.native_unsigned_bytes`. Input above
+    /// [`MAX_RLP_INPUT`] is refused before parsing (test:
+    /// `a37_oversized_and_deeply_nested_bounded`).
     pub fn decode_unsigned(bytes: &[u8]) -> OicResult<Self> {
         check_size(bytes)?;
         check_type_byte(bytes[0])?;
@@ -380,6 +442,8 @@ impl EvmTx {
         }
     }
 
+    /// Strictly decode signed bytes of either shape, with the same type gating as
+    /// [`EvmTx::decode_unsigned`].
     pub fn decode_signed(bytes: &[u8]) -> OicResult<(Self, RawSignature)> {
         check_size(bytes)?;
         check_type_byte(bytes[0])?;
@@ -392,6 +456,7 @@ impl EvmTx {
         }
     }
 
+    /// Unsigned encoding of either shape.
     pub fn encode_unsigned(&self) -> Vec<u8> {
         match self {
             EvmTx::Type2(t) => t.encode_unsigned(),
@@ -399,6 +464,7 @@ impl EvmTx {
         }
     }
 
+    /// Signed encoding of either shape.
     pub fn encode_signed(&self, sig: &RawSignature) -> Vec<u8> {
         match self {
             EvmTx::Type2(t) => t.encode_signed(sig),
@@ -406,40 +472,47 @@ impl EvmTx {
         }
     }
 
+    /// Keccak-256 of the unsigned encoding.
     pub fn signing_digest(&self) -> [u8; 32] {
         keccak256(&self.encode_unsigned())
     }
 
+    /// Chain id of either shape.
     pub fn chain_id(&self) -> u64 {
         match self {
             EvmTx::Type2(t) => t.chain_id,
             EvmTx::Legacy(t) => t.chain_id,
         }
     }
+    /// Sender nonce.
     pub fn nonce(&self) -> u64 {
         match self {
             EvmTx::Type2(t) => t.nonce,
             EvmTx::Legacy(t) => t.nonce,
         }
     }
+    /// Call target.
     pub fn to(&self) -> &Address {
         match self {
             EvmTx::Type2(t) => &t.to,
             EvmTx::Legacy(t) => &t.to,
         }
     }
+    /// Wei sent.
     pub fn value(&self) -> u128 {
         match self {
             EvmTx::Type2(t) => t.value,
             EvmTx::Legacy(t) => t.value,
         }
     }
+    /// Calldata.
     pub fn data(&self) -> &[u8] {
         match self {
             EvmTx::Type2(t) => &t.data,
             EvmTx::Legacy(t) => &t.data,
         }
     }
+    /// Gas limit.
     pub fn gas_limit(&self) -> u64 {
         match self {
             EvmTx::Type2(t) => t.gas_limit,
@@ -466,12 +539,16 @@ impl EvmTx {
             .checked_mul(self.fee_cap_per_gas())
             .ok_or_else(|| OicError::unverifiable("gas_limit * max fee per gas overflows u128"))
     }
+    /// The profile version string of this shape: [`crate::VERSION_TYPE2`] or
+    /// [`crate::VERSION_LEGACY`].
     pub fn type_name(&self) -> &'static str {
         match self {
             EvmTx::Type2(_) => crate::VERSION_TYPE2,
             EvmTx::Legacy(_) => crate::VERSION_LEGACY,
         }
     }
+    /// The signing-payload context of this shape:
+    /// [`crate::SIGNING_CONTEXT_TYPE2`] or [`crate::SIGNING_CONTEXT_LEGACY`].
     pub fn signing_context(&self) -> &'static str {
         match self {
             EvmTx::Type2(_) => crate::SIGNING_CONTEXT_TYPE2,

@@ -1,3 +1,16 @@
+/**
+ * Server side of `/console-api/v1/*` (`src/app/console-api/v1/[...path]/route.ts`).
+ *
+ * {@link handle} checks the origin boundary, sends sign-in, people, policy,
+ * migration, freshness, and case routes to `console-routes.ts`, and serves
+ * the setup routes itself: `GET setup` and `GET export`, `POST
+ * inventory/preview` (CSV of public addresses), and `PUT workspace` and `PUT
+ * inventory`. Commands need `Content-Type: application/json` and exactly the
+ * documented keys; refusals are JSON `{ error }` with a 4xx status. With
+ * `OIC_CONSOLE_DEMO=1` it serves only the sample and refuses writes; without
+ * `OIC_CONSOLE_STATE_DIR` it refuses with 503. Tests:
+ * `tests/console.test.ts`.
+ */
 import type { DatabaseSync } from "node:sqlite";
 import { openStore } from "./store";
 import { handleConsoleRoute, isConsoleRoute } from "./console-routes";

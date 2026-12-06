@@ -1,6 +1,13 @@
 //! Bounded local IPC. The private DTOs cannot be reused as broadcast encoders.
 //! The socket directory must be provisioned privately for the core/net pair;
 //! neither participant nor chain private keys cross this interface.
+//!
+//! How to use it: in the core process, [`Server::bind`] a socket path inside
+//! a private (mode 0700) directory and run [`Server::serve`] until a stop
+//! flag is set; in the net process, build a [`Client`] on the same path.
+//! Every failure (connect, timeout, oversize or malformed frame, unexpected
+//! reply) is `AuthorityUnavailable` with no detail. Shown by
+//! `tests/network.rs::frost_private_ipc_to_native_solana_with_reordered_rounds`.
 
 use crate::{CeremonyStatus, CoreStatus, Outbound, SessionSummary, SignedHalt, SignerCore};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
@@ -87,6 +94,8 @@ fn accepted(stream: &UnixStream) -> OicResult<()> {
 
 /// Only a private, pre-existing directory is accepted. An existing socket is
 /// never unlinked automatically: a second core must not steal its endpoint.
+///
+/// The socket file is created with mode 0600 and removed on drop.
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
@@ -94,6 +103,8 @@ pub struct Server {
 }
 
 impl Server {
+    /// Bind `path` for `core`. Refuses when the parent is not a directory or
+    /// is group/other accessible, or when `path` already exists.
     pub fn bind(path: impl AsRef<Path>, core: Arc<SignerCore>) -> OicResult<Self> {
         let path = path.as_ref();
         let parent = path.parent().ok_or_else(failure)?;
@@ -107,6 +118,9 @@ impl Server {
         Ok(Self { listener, path: path.to_owned(), core })
     }
 
+    /// Answer one request per connection until `stop` is set. A malformed
+    /// client loses only its connection; a listener failure ends the loop
+    /// with an error.
     pub fn serve(&self, stop: &AtomicBool) -> OicResult<()> {
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
@@ -144,12 +158,15 @@ impl Drop for Server {
     }
 }
 
+/// The net process's handle to its core. Each call opens one connection,
+/// sends one request and reads one reply.
 #[derive(Clone)]
 pub struct Client {
     path: PathBuf,
 }
 
 impl Client {
+    /// A client for the socket at `path`; nothing connects until a call.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
@@ -172,6 +189,8 @@ impl Client {
         }
     }
 
+    /// Hand a peer MPC frame received from transport peer `from` to the
+    /// core. See `SignerCore::deliver`.
     pub fn deliver(&self, from: &NodeId, frame: Vec<u8>) -> OicResult<()> {
         match self.call(Request::Deliver { from: from.clone(), frame: Bytes(frame) })? {
             Reply::Done => Ok(()),

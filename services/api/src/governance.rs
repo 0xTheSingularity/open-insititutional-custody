@@ -50,11 +50,17 @@ pub enum RecoveryCeremonyKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryCeremony {
+    /// The key the ceremony changes.
     pub key_id: KeyId,
+    /// Recovery, share replacement or rotation.
     pub kind: RecoveryCeremonyKind,
+    /// Participant set after the ceremony.
     pub new_participants: Vec<ParticipantId>,
+    /// Threshold after the ceremony.
     pub new_threshold: u16,
+    /// Name of the recovery profile the ceremony follows.
     pub recovery_profile: String,
+    /// Why, recorded in the proposal.
     pub reason: String,
 }
 
@@ -92,22 +98,32 @@ pub enum ProposalState {
 /// the before/after diff, collected signatures, and state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigurationProposal {
+    /// `cfg-<hex>`, derived from `signed_hash`.
     pub proposal_id: String,
+    /// The proposed change.
     pub change: ConfigurationChange,
     /// Administrators sign these 32 bytes with Ed25519.
     pub signed_hash: Hash32,
+    /// Before/after diff and whether the change widens or narrows.
     pub diff: ConfigDiff,
+    /// The API credential that proposed it.
     pub proposed_by: CredentialId,
+    /// When it was proposed.
     pub proposed_at: UnixSeconds,
+    /// Valid administrative signatures collected so far.
     pub signatures: Vec<CredentialSignature>,
+    /// Lifecycle state.
     pub state: ProposalState,
 }
 
 /// A wallet enrolled through the API, with its key, waiting for or past activation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrolledWallet {
+    /// The wallet; inactive until its proposal activates.
     pub wallet: ChainWallet,
+    /// Its key descriptor.
     pub key: KeyDescriptor,
+    /// The configuration proposal that activates it.
     pub proposal_id: String,
 }
 
@@ -117,8 +133,11 @@ pub struct EnrolledWallet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeRequest {
+    /// The freeze responder's credential id.
     pub by: CredentialId,
+    /// Why, bound into the signed proposal.
     pub reason: String,
+    /// The responder's Ed25519 signature over the proposal hash.
     pub signature: SignatureBytes,
 }
 
@@ -127,8 +146,11 @@ pub struct FreezeRequest {
 /// administrative quorum signs (Ed25519) to lift exactly this freeze.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeReceipt {
+    /// What is frozen (a vault, or everything for a halt).
     pub scope: FreezeScope,
+    /// The authority commit sequence of the freeze.
     pub commit_sequence: u64,
+    /// The hash administrators sign to lift it.
     pub unfreeze_hash: Hash32,
 }
 
@@ -136,6 +158,7 @@ pub struct FreezeReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnfreezeRequest {
+    /// Administrative quorum signatures over the receipt's `unfreeze_hash`.
     pub signatures: Vec<CredentialSignature>,
 }
 
@@ -144,7 +167,9 @@ pub struct UnfreezeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalletEnrollmentRequest {
+    /// The wallet to enroll.
     pub wallet: ChainWallet,
+    /// Its key descriptor from the completed ceremony.
     pub key: KeyDescriptor,
 }
 
@@ -153,7 +178,9 @@ pub struct WalletEnrollmentRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorrectionRequest {
+    /// The exact correction to apply.
     pub correction: JournalCorrection,
+    /// Administrative signatures over `correction.hash()`.
     pub signatures: Vec<CredentialSignature>,
 }
 

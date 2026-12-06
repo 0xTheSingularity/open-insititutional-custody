@@ -1,4 +1,11 @@
 //! Coordinator adapter for cores that exchange MPC rounds themselves.
+//!
+//! How to use it: wrap each signer as a [`RemoteSigner`] over a
+//! [`ControlClient`] ([`LocalClient`] for a co-located core, or signer-net's
+//! gateway client for a remote one) and pass it to the coordinator as a
+//! `SignerEndpoint`. A reply bound to another request id is
+//! `SessionRejected`. Shown by `tests/network.rs` and, over the network, by
+//! signer-net's `tests/network.rs`.
 
 use oic_crypto_provider::{PeerMessage, ProtocolStep};
 use oic_domain_types::*;
@@ -24,12 +31,16 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// the gateway's sealed content store for the signer to fetch by hash; a
 /// [`LocalClient`] hands them to the core over local IPC.
 pub trait ControlClient: Send + Sync {
+    /// Send `control` (with `materials` for an open) to the core and return
+    /// its reply.
     fn request(&self, control: SessionControl, materials: Option<&SigningMaterials>) -> OicResult<SessionReply>;
 }
 
 /// A gateway co-located with the core: materials go over the private IPC.
 pub struct LocalClient {
+    /// IPC client for the core's socket.
     pub ipc: crate::ipc::Client,
+    /// The gateway node id the core admits controls from.
     pub gateway: NodeId,
 }
 
@@ -39,6 +50,8 @@ impl ControlClient for LocalClient {
     }
 }
 
+/// A [`SignerEndpoint`] for a core that runs its MPC rounds over the network
+/// itself: the coordinator only opens, waits for preparation, and releases.
 pub struct RemoteSigner {
     participant: ParticipantId,
     generation: Epoch,
@@ -47,6 +60,9 @@ pub struct RemoteSigner {
 }
 
 impl RemoteSigner {
+    /// A signer endpoint for `participant` at `generation` (the roster's
+    /// pinned generation), reached through `client`. `prepare_timeout` bounds
+    /// how long `await_prepared` waits for the core's MPC rounds.
     pub fn new(participant: ParticipantId, generation: Epoch, client: Arc<dyn ControlClient>, prepare_timeout: Duration) -> Self {
         Self { participant, generation, client, prepare_timeout }
     }
@@ -71,6 +87,9 @@ impl RemoteSigner {
         self.call(|request_id| SessionControl::Status { request_id, session_id: session_id.clone() })
     }
 
+    /// Ask the core to release its share for a D2 session; the core checks
+    /// its own finalized log, not anything the gateway sends. Anything but
+    /// one share or signature is `IssuanceUncertain`.
     pub fn release_finalized(&self, session_id: &SigningSessionId) -> OicResult<Vec<ProtocolStep>> {
         match self.call(|request_id| SessionControl::ReleaseFinalized { request_id, session_id: session_id.clone() })? {
             SessionResult::Share(bytes) => Ok(vec![ProtocolStep::Share(bytes)]),

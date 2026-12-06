@@ -15,8 +15,10 @@ export const roles = [
   "domain_operator",
   "auditor",
 ] as const;
+/** One of {@link roles}. */
 export type Role = (typeof roles)[number];
 
+/** Display name of each role. */
 export const roleLabels: Record<Role, string> = {
   viewer: "Viewer",
   treasury_operator: "Treasury operator",
@@ -44,4 +46,5 @@ export const capabilities = {
   "migration.approve": ["security_admin"],
   "freshness.configure": ["security_admin"],
 } as const satisfies Record<string, readonly Role[]>;
+/** One console capability name, such as `transfer.propose`. */
 export type Capability = keyof typeof capabilities;

@@ -1,6 +1,29 @@
+//! # oic-service-signer-net
+//!
 //! D1 process bridge. This process has a transport key, never chain shares,
 //! participant authentication keys or a generic signer operation. Run blocking
 //! coordinator/client calls in `spawn_blocking`, not on this bridge's reactor.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it: start an `oic_node::Transport` for the active roster
+//! epoch, then [`Bridge::new`] with it, the epoch, the local signer-core
+//! [`ipc::Client`] (signers only) and an [`AuthorityHandler`] (the authority
+//! only, wrapping `AuthorityRpcServer::handle`). Add the optional roles
+//! ([`Bridge::with_content`] on a gateway, [`Bridge::with_verifier`] on a
+//! verifier, [`Bridge::with_extensions`] for public extensions) and spawn
+//! [`Bridge::run`]. The returned [`Gateway`] handle is the blocking client
+//! side: [`Gateway::signer`] gives a coordinator `ControlClient` per signer,
+//! it implements `AuthorityRpcTransport` for an `AuthorityRpcClient`, and
+//! [`Gateway::verify`] asks verifiers for attestations. The node HTTP APIs
+//! are in [`operator`] and [`http`]; D2 consensus in [`consensus`] and [`d2`];
+//! witness traffic in [`witness`].
+//!
+//! Tests: `tests/network.rs` (real sockets and processes, for example
+//! `real_process_frost_2_of_3_native_solana_transfer` and
+//! `networked_lifecycle_reaches_chain_finality`), `tests/consensus.rs`,
+//! `tests/finalized.rs`, `tests/operator.rs`, `tests/witness.rs` and
+//! `tests/extensions.rs`. `examples/approver_network.rs` is a local-only
+//! browser approval harness with test keys.
 
 pub mod attest;
 pub mod consensus;
@@ -99,6 +122,11 @@ fn unavailable() -> OicError {
     OicError::new(ErrorCode::AuthorityUnavailable, "network RPC unavailable")
 }
 
+/// The blocking request side of a [`Bridge`], returned by [`Bridge::new`].
+/// Clone it freely; every call queues on the bridge's reactor and waits up
+/// to the RPC timeout (10 seconds), returning `AuthorityUnavailable` when
+/// the bridge is stopped, the queue is full or no correlated reply arrives.
+/// Call it from blocking threads only.
 #[derive(Clone)]
 pub struct Gateway {
     commands: mpsc::Sender<Command>,
@@ -132,6 +160,10 @@ impl Gateway {
         Ok(reply)
     }
 
+    /// A session-control client for signer `node`, for
+    /// `oic_service_signer_core::remote::RemoteSigner`. With a content store
+    /// installed ([`Bridge::with_content`]), an open's materials go into the
+    /// store and only their hashes cross the network.
     pub fn signer(&self, node: NodeId) -> Arc<dyn ControlClient> {
         Arc::new(SignerClient { gateway: self.clone(), node })
     }
@@ -220,6 +252,10 @@ fn request_id(control: &SessionControl) -> u64 {
     }
 }
 
+/// The reactor that owns one node's transport: routes signer controls and
+/// MPC frames to the local core, authority frames to the handler, content
+/// and verification traffic, and the [`Gateway`]'s outgoing requests.
+/// Build it with [`Bridge::new`] and run it with [`Bridge::run`].
 pub struct Bridge {
     transport: Transport,
     epoch: u64,
@@ -310,6 +346,10 @@ impl Bridge {
         Ok(self)
     }
 
+    /// Serve until `stop` fires (or its sender is dropped), then shut down
+    /// extensions and the transport. Returns `AuthorityUnavailable` if the
+    /// transport's event stream ends first. Spawn it on the Tokio runtime
+    /// that owns the transport.
     pub async fn run(mut self, mut stop: oneshot::Receiver<()>) -> OicResult<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);

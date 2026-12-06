@@ -29,8 +29,14 @@ impl fmt::Display for SignerGeneration {
 
 /// Durable, monotonic storage for the signer generation. `store` must return
 /// only after the value is durable and must refuse to move backwards.
+///
+///
+/// Use [`FileGenerationStore`] in a deployment and [`InMemoryGenerationStore`]
+/// in tests; `tests/generation.rs` shows both.
 pub trait GenerationStore: Send + Sync {
+    /// The last stored generation, or `None` before the first open.
     fn load(&self) -> OicResult<Option<Epoch>>;
+    /// Durably store `g`; refuses a value below the stored one with `Conflict`.
     fn store(&self, g: Epoch) -> OicResult<()>;
 }
 
@@ -44,6 +50,7 @@ fn backwards(cur: Epoch, g: Epoch) -> OicError {
 pub struct InMemoryGenerationStore(Mutex<Option<Epoch>>);
 
 impl InMemoryGenerationStore {
+    /// An empty store; the first open runs as generation 1.
     pub fn new() -> Self {
         Self::default()
     }
@@ -82,10 +89,12 @@ struct GenerationFile {
 pub struct FileGenerationStore(pub PathBuf);
 
 impl FileGenerationStore {
+    /// A store at `path`; the file is created on the first open.
     pub fn new(path: impl AsRef<Path>) -> Self {
         FileGenerationStore(path.as_ref().to_path_buf())
     }
 
+    /// The file this store reads and writes.
     pub fn path(&self) -> &Path {
         &self.0
     }

@@ -51,8 +51,11 @@ pub const FRAMEWORK: [u8; 32] = {
 /// An entry-function call with no type arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryFunction {
+    /// Address of the module, `0x1` for `aptos_account`.
     pub module_address: [u8; 32],
+    /// Module name, such as `aptos_account`.
     pub module_name: String,
+    /// Function name, such as `transfer`.
     pub function: String,
     /// Each argument is its own BCS encoding.
     pub args: Vec<Vec<u8>>,
@@ -94,12 +97,19 @@ impl EntryFunction {
 /// `aptos_types::transaction::RawTransaction` with an `EntryFunction` payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawTransaction {
+    /// Sender address.
     pub sender: [u8; 32],
+    /// Sender sequence number.
     pub sequence_number: u64,
+    /// The entry-function payload.
     pub payload: EntryFunction,
+    /// Maximum gas units.
     pub max_gas_amount: u64,
+    /// Octas per gas unit.
     pub gas_unit_price: u64,
+    /// Unix expiration time, in seconds.
     pub expiration_timestamp_secs: u64,
+    /// Chain id the signature commits to.
     pub chain_id: u8,
 }
 
@@ -197,8 +207,11 @@ const AUTH_ED25519: u32 = 0;
 /// A signed transaction: `bcs(RawTransaction) || TransactionAuthenticator::Ed25519 { key, signature }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedTransaction {
+    /// BCS of the signed `RawTransaction`.
     pub raw_bcs: Vec<u8>,
+    /// Ed25519 public key of the sender.
     pub public_key: [u8; 32],
+    /// Ed25519 signature over [`signing_message`] of `raw_bcs`.
     pub signature: [u8; 64],
 }
 

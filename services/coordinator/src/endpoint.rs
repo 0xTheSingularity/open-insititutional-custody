@@ -31,6 +31,9 @@ pub trait SignerEndpoint: Send + Sync {
         false
     }
 
+    /// For endpoints that exchange peer messages: block until this core has
+    /// buffered the share-producing round of `session_id`. The default
+    /// refuses with `UnsupportedCapability`.
     fn await_prepared(&self, _session_id: &SigningSessionId) -> OicResult<()> {
         Err(OicError::unsupported("endpoint does not exchange peer messages"))
     }
@@ -101,6 +104,7 @@ impl SignerEndpoint for InProcessSigner {
 /// `oic_service_signer_net::attest::NetworkAttestationGate` asks the roster's
 /// verification committee over channels 10 and 11.
 pub trait AttestationGate: Send + Sync {
+    /// Pass (`Ok(())`) or refuse the job about to reserve `body`.
     fn require(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials) -> OicResult<()>;
 }
 
