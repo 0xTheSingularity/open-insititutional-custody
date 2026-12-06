@@ -22,15 +22,21 @@ oic-node provision --out /var/lib/oic \
 Six directories result: `node-0..2` (signers), `node-3` (gateway),
 `node-4` (authority), `node-5` (witness). Each holds the signed roster, the admin set, and
 that node's secrets (0600, directory 0700). Move each directory to its
-host; nothing outside it is needed. The DKG runs inside `provision`, so
-the machine that runs it briefly holds all shares — acceptable for
-development, not for production ceremonies.
+host; nothing outside it is needed. `provision` generates no chain key and
+never holds a share. Once the topology converges, run
+`oic-node ceremony --base <topology>` (with access to each signer's
+`core.sock`): the running signer cores generate the key among themselves
+over `mpc.ceremony` (channel 21), each keeping only its own sealed share in
+`<node>/keys/`, and the development admins enroll it (material enrollment
+epoch 2, written to each signer's `roots.bin`). Signer cores load the key at
+every later start. Run it once; a second run for the same key is refused.
 
 ## Run
 
 - **Docker (one host, one IP per node):** `deploy/docker/qualify.sh`
   provisions, starts the topology with distinct container IPs, proves
-  convergence from the gateway's view, and tears down. `compose.yaml` is
+  convergence from the gateway's view, runs the key ceremony (the
+  `ceremony` service), and tears down. `compose.yaml` is
   the long-running variant of the same topology.
 - **systemd (one or more hosts):** install `deploy/systemd/oic-node@.service`
   and start `oic-node@<node-dir>` per host, one instance per provisioned

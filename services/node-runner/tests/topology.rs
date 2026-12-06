@@ -1,7 +1,8 @@
 //! The provisioned reference topology runs as real OS processes: three
 //! signer nodes (each with a separate share-holding core child), one
 //! authority, one gateway and one witness, over the production transport
-//! profile, from nothing but the files `provision` wrote.
+//! profile, from nothing but the files `provision` wrote. The chain key is
+//! generated among the running signers with `oic-node ceremony`.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -69,6 +70,14 @@ fn retained_checkpoint_changes(base: &Path, old: &[u8]) -> Vec<u8> {
         assert!(Instant::now() < deadline, "the witness never retained a newer authority checkpoint");
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The descriptor bytes signer `index` stored for the networked chain key:
+/// `<node>/keys/<key dir>/descriptor.bin`, the only key directory there.
+fn stored_descriptor(base: &Path, index: usize) -> Vec<u8> {
+    let keys: Vec<_> = std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(keys.len(), 1, "node-{index} must hold exactly one generated key");
+    std::fs::read(keys[0].join("descriptor.bin")).unwrap()
 }
 
 /// Copy the authority store (snapshot and high-water mark) between directories.
@@ -142,6 +151,22 @@ fn provisioned_topology_converges_across_real_processes() {
     assert!(status == 200 && metrics.contains("oic_transport_handshake_failures_total"), "{metrics}");
     let snapshot = std::fs::read(base.join("node-4/authority.json")).unwrap();
     assert!(snapshot.starts_with(b"OIC/SEALED"), "the authority snapshot is not sealed at rest");
+    // RFC 0003 §8.3: provisioning generated no chain key. The running signer
+    // cores generate it over mpc.ceremony, every one stores the same
+    // descriptor, and the admins enroll it at epoch 2.
+    for index in 0..3 {
+        assert_eq!(std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().count(), 0);
+    }
+    let roots_before = std::fs::read(base.join("node-0/roots.bin")).unwrap();
+    let generated = Instant::now();
+    let ceremony = oic_node().args(["ceremony", "--base"]).arg(&base).status().expect("run the key ceremony");
+    assert!(ceremony.success(), "the networked key ceremony failed");
+    println!("networked DKG among the running signers completed in {}ms", generated.elapsed().as_millis());
+    let descriptor = stored_descriptor(&base, 0);
+    assert!((1..3).all(|index| stored_descriptor(&base, index) == descriptor));
+    assert_ne!(std::fs::read(base.join("node-0/roots.bin")).unwrap(), roots_before, "the generated key was not enrolled");
+    let again = oic_node().args(["ceremony", "--base"]).arg(&base).status().expect("rerun the key ceremony");
+    assert!(!again.success(), "a second ceremony for the same key was accepted");
 
     // Loss drill, part 1: a cleanly stopped signer must NOT be able to
     // rejoin on its own. Signer::open bumps the persisted instance
@@ -231,6 +256,10 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the post-readmission check");
     assert!(full.success(), "the readmitted topology did not reach full 3-signer convergence");
     println!("readmission: full 3-signer convergence on roster epoch 1 in {}ms", readmitted.elapsed().as_millis());
+    // Every restarted core (including the readmitted one) loaded the
+    // networked key from its store and accepted the epoch-2 enrollment; a
+    // failed load or enrollment check would have stopped its core.
+    assert!((0..3).all(|index| stored_descriptor(&base, index) == descriptor));
     // The witness, now on roster epoch 1, keeps following the reopened authority.
     retained_checkpoint_changes(&base, &restarted);
 

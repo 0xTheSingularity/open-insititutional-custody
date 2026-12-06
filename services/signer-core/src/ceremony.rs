@@ -115,7 +115,8 @@ impl Ceremony {
 /// Where a completed ceremony stores its output under `key_store`:
 /// `(descriptor file, sealed share file)`.
 ///
-/// The directory is `<key_store>/<hex SHA-256 of key_id>-<key_epoch>`. The
+/// The directory is `<key_store>/<hex SHA-256 of key_id>-<key_epoch>`, mode
+/// 0700, and both files are mode 0600. The
 /// descriptor is canonical bytes of the [`KeyDescriptor`]; the share is sealed
 /// under the participant's sealing key. Load them at the next start with
 /// `oic_signer::Signer::load_key`.
@@ -467,7 +468,10 @@ impl SignerCore {
         }
         let (descriptor_path, share_path) = ceremony_key_paths(&keys.key_store, &descriptor.key_id, descriptor.key_epoch);
         let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
-        std::fs::create_dir(dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        // Private like the key store itself: only this core may read the share.
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(dir)
+            .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
         write_private(&share_path, sealed.as_slice())?;
         // The descriptor is written last: its presence marks a complete key.
         write_private(&descriptor_path, &canonical_bytes(&descriptor)?)?;

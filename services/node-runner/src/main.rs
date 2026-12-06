@@ -12,6 +12,7 @@
 //! one machine generates every secret, so these are not independent domains
 //! (RFC 0002 §9) — and the chain, which remains the development simulator.
 
+mod ceremony;
 mod corerun;
 mod files;
 mod halt;
@@ -122,6 +123,17 @@ enum Cmd {
         #[arg(long)]
         base: PathBuf,
     },
+    /// DEVELOPMENT ONLY: generate the chain key among the running signers
+    /// over `mpc.ceremony` (RFC 0003 §8.3) and enroll it. Run once after the
+    /// topology first converges; signers load the key at every later start.
+    Ceremony {
+        /// The topology directory `provision --out` created.
+        #[arg(long)]
+        base: PathBuf,
+        /// Seconds to wait for every signer to complete.
+        #[arg(long, default_value_t = 300)]
+        budget: u64,
+    },
     /// Internal: the signer-core child entrypoint. Spawned by `run`.
     #[command(hide = true)]
     Core {
@@ -153,6 +165,7 @@ fn main() -> std::process::ExitCode {
         ),
         Cmd::Halt { base, node, unhalt } => halt::issue(&base, node, !unhalt, wall_clock()),
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
+        Cmd::Ceremony { base, budget } => ceremony::generate(&base, wall_clock(), Duration::from_secs(budget)).map(|_| ()),
         Cmd::Core { dir, halt_floor } => corerun::run(&dir, &halt_floor),
     };
     match result {

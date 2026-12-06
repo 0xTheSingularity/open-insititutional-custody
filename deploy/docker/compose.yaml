@@ -8,6 +8,7 @@
 #
 #   docker compose -f deploy/docker/compose.yaml up -d
 #   docker compose -f deploy/docker/compose.yaml run --rm qualify
+#   docker compose -f deploy/docker/compose.yaml run --rm ceremony
 #
 # deploy/docker/qualify.sh runs the same sequence end to end.
 
@@ -116,6 +117,26 @@ services:
     networks:
       custody:
         ipv4_address: 172.28.90.13
+
+  # RFC 0003 §8.3: generate the chain key among the running signers once
+  # they converged (`qualify` first). It reaches each signer core through the
+  # core socket in that signer's directory on the shared volume.
+  ceremony:
+    image: oic-node
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.node
+    restart: "no"
+    profiles: [qualify]
+    command: ["ceremony", "--base", "/topology"]
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+    volumes:
+      - state:/topology
+    networks:
+      custody:
+        ipv4_address: 172.28.90.3
 
 volumes:
   state:

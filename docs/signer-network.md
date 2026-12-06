@@ -245,8 +245,14 @@ participants. This is this repository's answer to RFC 0003 §19.5. A core
 stores the key under `ceremony_key_paths(key_store, ..)` and loads it only
 when all participants report the same descriptor. An equivocating peer, a
 dealing that does not decrypt, disagreeing results, a local halt, or the
-ceremony deadline abort it and wipe the round secrets. `oic-node` still
-provisions its reference key offline; it does not run ceremonies yet.
+ceremony deadline abort it and wipe the round secrets.
+
+`oic-node` uses it for the reference topology: `provision` generates no chain
+key, every signer core runs with ceremonies enabled and a private
+`<node>/keys/` store, and `oic-node ceremony --base <topology>`, run once the
+topology converges, generates the key among the running signers and has the
+development admins enroll it at material-enrollment epoch 2. Cores load the
+key from their store at every later start.
 
 ## Public extensions are bounded host capabilities
 

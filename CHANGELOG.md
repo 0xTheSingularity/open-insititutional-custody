@@ -60,6 +60,12 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   `deliver_ceremony`, `ceremony_status`, also over `ipc::Client`). The
   bridge relays channel 21. `Outbound` gained a `channel` field.
   `FrostEd25519Provider::dkg_abort` drops an in-progress DKG.
+- Signer network: `oic-node provision` no longer generates the chain key.
+  Run `oic-node ceremony --base <topology>` once the topology converges: the
+  running signers generate it over `mpc.ceremony` and the development admins
+  enroll it at material-enrollment epoch 2. Signer directories now hold the
+  key under `keys/` instead of `descriptor.bin` and `share.sealed`; existing
+  node-runner directories must be provisioned again.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer

@@ -9,8 +9,8 @@
 use crate::files::{self, NodeConfig, ProvisionedRoots, Role};
 use ed25519_dalek::SigningKey;
 use oic_adapter_api::ChainAdapter as _;
-use oic_crypto_provider::{CryptoProvider as _, KeygenCeremony};
-use oic_crypto_provider_frost_ed25519::{run_dkg, FrostEd25519Provider};
+use oic_crypto_provider::CryptoProvider as _;
+use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{Activation, AdminTrust, ChannelSpec, Committee, CommitteeKind, Node, PeerClass, RosterBody, SignedRoster, TrustDomain, roster_hash};
 use rand::rngs::OsRng;
@@ -44,6 +44,12 @@ fn public(key: &SigningKey) -> PublicKey {
 /// Write one directory per node under `out`. `addresses` must name one
 /// listen address per node; the roster is signed over exactly those.
 ///
+/// No chain key is generated here. The roster lists the `dev-chain-key`
+/// committee and grants `mpc.ceremony` (channel 21) between signers; each
+/// signer gets a sealing key and an empty private `keys/` store, and
+/// `roots.bin` enrolls no key yet. Generate the key among the running
+/// signers with `oic-node ceremony` (see `ceremony.rs`).
+///
 /// Also writes `out/admin-ceremony/` (the dev admin keys; signer domain `i`
 /// is administered by `dev-admin-{i % 3 + 1}`), `out/halt-floors/node-N`
 /// (each signer's halt floor, initially 0) for `oic-node halt` and
@@ -71,23 +77,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     let admin_keys: Vec<(CredentialId, SigningKey)> =
         (1..=3u8).map(|n| (CredentialId::unchecked(format!("dev-admin-{n}")), random_key())).collect();
 
-    // Distributed key generation across the three signer providers. The
-    // sealing keys are per-signer secrets; the group key never exists.
+    // Each signer's sealing key. The chain key itself is generated later,
+    // over the network, by the running signer cores (`oic-node ceremony`).
     let sealing: Vec<[u8; 32]> = (0..SIGNERS).map(|_| random_secret()).collect();
-    let providers: Vec<FrostEd25519Provider> = (0..SIGNERS)
-        .map(|i| FrostEd25519Provider::with_os_rng(files::participant(i), sealing[i]))
-        .collect::<OicResult<Vec<_>>>()?;
-    let ceremony = KeygenCeremony {
-        key_id: files::key_id(),
-        key_epoch: Epoch(1),
-        institution_id: files::institution(),
-        environment_id: files::environment(),
-        participants: (0..SIGNERS).map(files::participant).collect(),
-        threshold: 2,
-        networks: vec![NetworkId::unchecked("dev-reference")],
-        recovery_profile: "development-only".into(),
-    };
-    let dkg = run_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony)?;
+    let backend = FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities();
 
     let adapter = oic_adapter_solana::SolanaAdapter;
     let build_hash = adapter.manifest().verifier_build_hash;
@@ -139,7 +132,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
                     key_id: files::key_id(),
                     key_epoch: Epoch(1),
                     participants: (0..SIGNERS).map(files::participant).collect(),
-                    backend: providers[0].capabilities(),
+                    backend,
                 },
                 members: (0..SIGNERS).map(files::node_id).collect(),
                 threshold: 2,
@@ -156,6 +149,8 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             acl(10, vec![oic_membership::Role::Gateway, oic_membership::Role::Signer], vec![oic_membership::Role::Gateway, oic_membership::Role::Signer]),
             acl(12, vec![oic_membership::Role::Gateway, oic_membership::Role::Authority], vec![oic_membership::Role::Gateway, oic_membership::Role::Authority]),
             acl(20, vec![oic_membership::Role::Signer], vec![oic_membership::Role::Signer]),
+            // RFC 0003 §8.3: signers generate the chain key among themselves.
+            acl(21, vec![oic_membership::Role::Signer], vec![oic_membership::Role::Signer]),
             // RFC 0003 §6.2: the authority publishes checkpoints to the witness.
             acl(30, vec![oic_membership::Role::Authority], vec![oic_membership::Role::Witness]),
         ],
@@ -183,10 +178,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         admins: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key().to_bytes())).collect(),
         quorum: 2,
         builds: BTreeMap::from([(adapter.manifest().adapter_id, vec![build_hash])]),
-        // This topology provisions a key, but no payment records. Empty
-        // asset/wallet/vault sets keep those records unenrolled.
+        // Nothing is enrolled yet: `oic-node ceremony` enrolls the chain key
+        // at epoch 2 once the signers generated it. No payment records exist.
         material_enrollment: oic_policy_kernel::sign_material_enrollment(
-            oic_policy_kernel::material_enrollment(files::institution(), files::environment(), Epoch(1), [], [], [], [&dkg.descriptor], [])?,
+            oic_policy_kernel::material_enrollment(files::institution(), files::environment(), Epoch(1), [], [], [], [], [])?,
             &admin_keys[..2],
         )?,
         skew: 30,
@@ -217,8 +212,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
                 files::write_secret(&dir.join("sealing.key"), &sealing[index])?;
                 files::write_secret(&dir.join("peer.key"), &peer_keys[index].to_bytes())?;
                 files::write_secret(&dir.join("audit.key"), &audit_keys[index].to_bytes())?;
-                files::write_secret(&dir.join("share.sealed"), dkg.sealed_shares[index].1.as_slice())?;
-                files::write_canonical(&dir.join("descriptor.bin"), &dkg.descriptor)?;
+                files::private_dir(&dir.join("keys"))?;
                 files::write_canonical(&dir.join("roots.bin"), &roots)?;
             }
             Role::Authority => {
@@ -304,20 +298,49 @@ mod tests {
         .map_err(|e| e.code)
     }
 
+    /// Provisioning enrolls no chain key (it is generated over the network),
+    /// grants signers `mpc.ceremony`, and `ceremony::enroll` later enrolls the
+    /// generated key one epoch higher, under the provisioned admin quorum.
     #[test]
-    fn provisioned_roots_preserve_the_signed_key_enrollment() {
+    fn provisioned_roots_enroll_the_networked_key_only_after_the_ceremony() {
         let out = provisioned();
+        let roster: SignedRoster = files::read_canonical(&out.path().join("node-0"), "roster.bin").unwrap();
+        assert!(roster.allows(21, &files::node_id(0), &files::node_id(1)));
+        assert!(!roster.allows(21, &files::node_id(0), &files::node_id(GATEWAY)));
+        assert_eq!(crate::ceremony::chain_key_epoch(&roster).unwrap(), Epoch(1));
         for index in 0..SIGNERS {
             let dir = out.path().join(format!("node-{index}"));
+            assert!(!dir.join("descriptor.bin").exists() && !dir.join("share.sealed").exists());
+            assert_eq!(std::fs::read_dir(dir.join("keys")).unwrap().count(), 0);
             let provisioned: ProvisionedRoots = files::read_canonical(&dir, "roots.bin").unwrap();
-            let descriptor: KeyDescriptor = files::read_canonical(&dir, "descriptor.bin").unwrap();
-            let enrollment = provisioned.material_enrollment.clone();
-            let roots = provisioned.into_roots().unwrap();
-            assert_eq!(roots.enrolled_materials.as_ref(), Some(&enrollment));
+            let enrollment = provisioned.material_enrollment;
+            assert_eq!(enrollment.enrollment_epoch, Epoch(1));
+            assert!(enrollment.keys.is_empty() && enrollment.assets.is_empty() && enrollment.wallets.is_empty() && enrollment.vaults.is_empty());
+        }
+        // A real descriptor, as a ceremony would return it.
+        let providers: Vec<_> = (0..SIGNERS).map(|i| FrostEd25519Provider::with_os_rng(files::participant(i), [i as u8; 32]).unwrap()).collect();
+        let ceremony = oic_crypto_provider::KeygenCeremony {
+            key_id: files::key_id(),
+            key_epoch: Epoch(1),
+            institution_id: files::institution(),
+            environment_id: files::environment(),
+            participants: (0..SIGNERS).map(files::participant).collect(),
+            threshold: 2,
+            networks: vec![NetworkId::unchecked("dev-reference")],
+            recovery_profile: "development-only".into(),
+        };
+        let descriptor = oic_crypto_provider_frost_ed25519::run_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony).unwrap().descriptor;
+        crate::ceremony::enroll(out.path(), &descriptor).unwrap();
+        for index in 0..SIGNERS {
+            let dir = out.path().join(format!("node-{index}"));
+            let enrolled: ProvisionedRoots = files::read_canonical(&dir, "roots.bin").unwrap();
+            let enrollment = enrolled.material_enrollment.clone();
+            assert_eq!(enrollment.enrollment_epoch, Epoch(2));
             assert_eq!(enrollment.keys, [oic_policy_kernel::key_descriptor_hash(&descriptor).unwrap()].into());
-            assert!(enrollment.assets.is_empty() && enrollment.wallets.is_empty() && enrollment.vaults.is_empty());
+            let roots = enrolled.into_roots().unwrap();
             oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &roots.admin_keys, roots.admin_quorum).unwrap();
         }
+        assert_eq!(open(files::read_canonical(&out.path().join("node-0"), "roots.bin").unwrap()), Ok(()));
     }
 
     #[test]
