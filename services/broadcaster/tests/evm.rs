@@ -363,7 +363,7 @@ fn bindings_and_registration_are_checked() {
 fn replacement(f: &Fixture) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
     let sender = address_of(&key()).unwrap();
     let gas_call = EvmGasCall { from: sender, to: DEST, value: AMOUNT, data: vec![] };
-    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).gas_call(gas_call)).unwrap();
+    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).gas_call(gas_call)).unwrap();
     let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
     ctx.candidate_revision = 2;
     let candidate = EvmAdapter.build_fee_replacement(&ctx, &f.candidate).unwrap();
@@ -473,6 +473,7 @@ fn cancel_request_stops_rebroadcast_and_replacement_but_not_observation() {
     let at = first.cancel_requested_at.expect("recorded");
     assert_eq!(b.request_cancel(&fam).unwrap().cancel_requested_at, Some(at), "idempotent");
     assert_eq!(b.rebroadcast(&fam).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap_err().code, ErrorCode::Conflict, "a same-bytes retry is a broadcast too");
     let (cand2, ver2, _) = replacement(&f);
     assert_eq!(b.submit(&fam, &cand2, &ver2, &profile).unwrap_err().code, ErrorCode::Conflict);
     // A request is not a guarantee: exposure stays, and the already sent

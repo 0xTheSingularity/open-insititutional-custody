@@ -1527,6 +1527,18 @@ fn policy_diff_classifies_widening_and_narrowing() {
     assert_eq!((d.direction, d.entries[0].path.as_str()), (Widening, "rules.order"));
     let d = policy_diff(Some(&base), &base);
     assert!(d.entries.is_empty() && d.direction == Narrowing);
+    // First match wins: dropping r-1 exposes r-2 to what r-1 matched, while
+    // dropping the last rule only falls through to deny.
+    let mut only_second = two.clone();
+    only_second.rules.remove(0);
+    assert_eq!(policy_diff(Some(&two), &only_second).direction, Widening, "removing a shadowing rule widens");
+    let mut only_first = two.clone();
+    only_first.rules.pop();
+    assert_eq!(policy_diff(Some(&two), &only_first).direction, Narrowing, "removing the last rule narrows");
+    let mut pinned = base.clone();
+    pinned.rules[0].allowed_authenticator_aaguids = vec![Bytes(vec![7; 16])];
+    assert_eq!(policy_diff(Some(&pinned), &base).direction, Widening, "clearing the AAGUID allowlist admits every authenticator");
+    assert_eq!(policy_diff(Some(&base), &pinned).direction, Narrowing);
 
     let dest = CounterpartyDestination {
         destination_id: DestinationId::unchecked("dest-1"),

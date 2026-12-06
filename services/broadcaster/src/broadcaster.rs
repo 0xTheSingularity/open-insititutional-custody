@@ -205,6 +205,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                 if existing.lifecycle.terminal_released() || existing.last_inclusion.is_some() {
                     return Ok(existing);
                 }
+                // A retry of the same bytes is still a new broadcast: after
+                // request_cancel it is refused like rebroadcast.
+                if existing.cancel_requested_at.is_some() {
+                    return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not broadcast again"));
+                }
                 existing
             }
             Some(mut existing) => {

@@ -124,6 +124,13 @@ fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
     );
     push(out, p("required_approvals"), &b.required_approvals, &a.required_approvals, a.required_approvals < b.required_approvals);
     push(out, p("approval_roles"), &b.approval_roles, &a.approval_roles, a.approval_roles.iter().any(|r| !b.approval_roles.contains(r)));
+    push(
+        out,
+        p("allowed_authenticator_aaguids"),
+        &b.allowed_authenticator_aaguids,
+        &a.allowed_authenticator_aaguids,
+        scope_widens(&b.allowed_authenticator_aaguids, &a.allowed_authenticator_aaguids),
+    );
     push(out, p("exclude_proposer"), &b.exclude_proposer, &a.exclude_proposer, b.exclude_proposer && !a.exclude_proposer);
     // Adding a window narrows; removing or moving one may open new hours.
     push(out, p("operating_window"), &b.operating_window, &a.operating_window, b.operating_window.is_some());
@@ -132,9 +139,11 @@ fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
 /// Diff a proposed policy bundle against the active one (`None` before the
 /// first activation, where every rule is new and so widening).
 ///
-/// Rules are matched by `rule_id`. A new rule widens; a removed rule narrows;
-/// a change in the relative order of surviving rules widens, because the
-/// kernel applies the first matching rule. Removed hard denials, a longer
+/// Rules are matched by `rule_id`. A new rule widens. A removed rule narrows
+/// only when no surviving rule came after it: the kernel applies the first
+/// matching rule, so removing a rule that shadowed a later, broader one lets
+/// that one match instead, and that removal widens. A change in the relative
+/// order of surviving rules widens for the same reason. Removed hard denials, a longer
 /// evidence age, a shorter expansion delay, and a different `policy_id` also
 /// widen. Epochs, `allowlist_version`, and signatures are not compared.
 pub fn policy_diff(before: Option<&PolicyBundle>, after: &PolicyBundle) -> ConfigDiff {
@@ -175,8 +184,9 @@ pub fn policy_diff(before: Option<&PolicyBundle>, after: &PolicyBundle) -> Confi
             None => out.push(DiffEntry { path: format!("rules[{}]", a.rule_id), before: None, after: Some(show(a)), widens: true }),
         }
     }
-    for b in before_rules.iter().filter(|b| !after.rules.iter().any(|a| a.rule_id == b.rule_id)) {
-        out.push(DiffEntry { path: format!("rules[{}]", b.rule_id), before: Some(show(b)), after: None, widens: false });
+    for (i, b) in before_rules.iter().enumerate().filter(|(_, b)| !after.rules.iter().any(|a| a.rule_id == b.rule_id)) {
+        let shadowed_later = before_rules[i + 1..].iter().any(|later| kept_before.contains(&later.rule_id.as_str()));
+        out.push(DiffEntry { path: format!("rules[{}]", b.rule_id), before: Some(show(b)), after: None, widens: shadowed_later });
     }
     ConfigDiff::from_entries(out)
 }

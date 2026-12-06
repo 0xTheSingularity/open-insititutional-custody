@@ -195,6 +195,17 @@ impl<S: AuthorityStore> Api<S> {
         Ok((e.wallet, e.key))
     }
 
+    /// Every wallet this deployment knows: the catalog plus API-enrolled
+    /// wallets (active or not). Use it wherever a per-wallet view, such as
+    /// `GET /v1/wallets/{id}/balances`, must also cover enrolled wallets.
+    pub fn wallets(&self) -> OicResult<Vec<ChainWallet>> {
+        let mut out: BTreeMap<ChainWalletId, ChainWallet> = self.catalog.wallets.clone().into_iter().collect();
+        for e in self.store.records::<EnrolledWallet>("wallet")? {
+            out.entry(e.wallet.chain_wallet_id.clone()).or_insert(e.wallet);
+        }
+        Ok(out.into_values().collect())
+    }
+
     /// Every enrolled version of `id`, oldest first, from the catalog and
     /// from activated destination proposals.
     pub fn destination_versions(&self, id: &DestinationId) -> OicResult<Vec<CounterpartyDestination>> {

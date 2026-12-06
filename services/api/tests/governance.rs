@@ -358,6 +358,8 @@ async fn enrolled_wallet_is_inactive_until_its_proposal_activates() {
     let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
     assert_eq!(state(&done), "active", "{done}");
     assert_eq!(call(&app, "GET", "/v1/wallets/wallet-enrolled-2", "only-read", None).await.1["active"], json!(true));
+    let (status, balances) = call(&app, "GET", "/v1/wallets/wallet-enrolled-2/balances", "only-read", None).await;
+    assert_eq!((status, &balances["chain_wallet_id"]), (StatusCode::OK, &json!("wallet-enrolled-2")), "an enrolled wallet has balances: {balances}");
     let (status, created) = call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(&intent).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["built"]["package"]["wallet"]["chain_wallet_id"], json!("wallet-enrolled-2"));

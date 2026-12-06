@@ -473,11 +473,12 @@ async fn balances<S: AuthorityStore + 'static>(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let p = principal(&api, &headers)?;
     blocking(move || {
-        let wallet = api.catalog.wallets.get(&ChainWalletId::unchecked(id)).ok_or_else(|| missing("wallet"))?;
+        // Catalog and API-enrolled wallets alike (see Api::wallet).
+        let (wallet, _) = api.wallet(&ChainWalletId::unchecked(id))?;
         api.authorize(&p, &wallet.vault_id, Scope::Read)?;
         let data = api.reconciler.export()?;
         let native = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
-        let wallets: Vec<_> = api.catalog.wallets.values().cloned().collect();
+        let wallets = api.wallets()?;
         let reserved = oic_service_reconciler::outstanding_reservations(api.coordinator.authority().store().as_ref(), &wallets, &native)?;
         let balances: Vec<_> = data.assets.values().filter(|a| a.network_id == wallet.network_id).map(|a| api.reconciler.holdings(&wallet.chain_wallet_id, &a.asset_id, reserved.get(&(wallet.chain_wallet_id.clone(), a.asset_id.clone())).copied().unwrap_or_default())).collect::<OicResult<_>>()?;
         Ok(json!({ "chain_wallet_id": wallet.chain_wallet_id, "balances": balances, "cursor": data.cursors.get(&wallet.chain_profile_id) }))
