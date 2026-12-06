@@ -2,7 +2,7 @@
 
 use oic_crypto_provider::{PeerMessage, ProtocolStep};
 use oic_domain_types::*;
-use oic_peer_wire::{SessionControl, SessionReply, SessionResult};
+use oic_peer_wire::{MaterialRefs, SessionControl, SessionReply, SessionResult};
 use oic_service_coordinator::SignerEndpoint;
 use oic_signer::SigningMaterials;
 use std::{
@@ -17,18 +17,25 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Implementations bind the response to the named, authenticated remote node.
 /// Calls block and must run outside the async networking reactor.
+///
+/// `materials` is `Some` only with an `Open`/`OpenFinalized` whose
+/// `MaterialRefs` name them. The client decides how they reach the core: a
+/// network client (`oic_service_signer_net::Gateway::signer`) puts them in
+/// the gateway's sealed content store for the signer to fetch by hash; a
+/// [`LocalClient`] hands them to the core over local IPC.
 pub trait ControlClient: Send + Sync {
-    fn request(&self, control: SessionControl) -> OicResult<SessionReply>;
+    fn request(&self, control: SessionControl, materials: Option<&SigningMaterials>) -> OicResult<SessionReply>;
 }
 
+/// A gateway co-located with the core: materials go over the private IPC.
 pub struct LocalClient {
     pub ipc: crate::ipc::Client,
     pub gateway: NodeId,
 }
 
 impl ControlClient for LocalClient {
-    fn request(&self, control: SessionControl) -> OicResult<SessionReply> {
-        self.ipc.control(&self.gateway, control)
+    fn request(&self, control: SessionControl, materials: Option<&SigningMaterials>) -> OicResult<SessionReply> {
+        self.ipc.control(&self.gateway, control, materials.cloned())
     }
 }
 
@@ -47,7 +54,8 @@ impl RemoteSigner {
     /// The gateway supplies no D1 receipt or claimed finalized state. The
     /// receiving core checks its own locally re-executed D2 log.
     pub fn open_finalized(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials) -> OicResult<ProtocolStep> {
-        match self.call(|request_id| SessionControl::OpenFinalized { request_id, body: body.clone(), materials: materials.clone() })? {
+        let refs = MaterialRefs::of(materials)?;
+        match self.call_with(Some(materials), |request_id| SessionControl::OpenFinalized { request_id, body: body.clone(), materials: refs })? {
             SessionResult::Accepted | SessionResult::Waiting => Ok(ProtocolStep::Waiting),
             _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected finalized signer open result")),
         }
@@ -62,8 +70,12 @@ impl RemoteSigner {
     }
 
     fn call(&self, make: impl FnOnce(u64) -> SessionControl) -> OicResult<SessionResult> {
+        self.call_with(None, make)
+    }
+
+    fn call_with(&self, materials: Option<&SigningMaterials>, make: impl FnOnce(u64) -> SessionControl) -> OicResult<SessionResult> {
         let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let reply = self.client.request(make(id))?;
+        let reply = self.client.request(make(id), materials)?;
         if reply.request_id != id {
             return Err(OicError::new(ErrorCode::SessionRejected, "misbound signer reply"));
         }
@@ -83,7 +95,8 @@ impl SignerEndpoint for RemoteSigner {
     }
 
     fn open_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, _now: UnixSeconds) -> OicResult<ProtocolStep> {
-        match self.call(|request_id| SessionControl::Open { request_id, envelope: envelope.clone(), materials: materials.clone() })? {
+        let refs = MaterialRefs::of(materials)?;
+        match self.call_with(Some(materials), |request_id| SessionControl::Open { request_id, envelope: envelope.clone(), materials: refs })? {
             SessionResult::Accepted | SessionResult::Waiting => Ok(ProtocolStep::Waiting),
             _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer open result")),
         }

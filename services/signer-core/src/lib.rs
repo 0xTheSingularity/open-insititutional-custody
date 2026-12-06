@@ -14,7 +14,7 @@ use oic_domain_types::*;
 use oic_membership::{roster_hash, validate_roster, AdminTrust, CommitteeKind, Role, SignedRoster};
 use oic_peer_wire::{ExpectedPeerMessage, FrameKind, MessageScope, SessionControl, SessionReply, SessionResult, SignedPeerMessage, MAX_BODY_LEN};
 use oic_replicated_authority::VerifiedLog;
-use oic_signer::Signer;
+use oic_signer::{Signer, SigningMaterials};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
@@ -396,7 +396,16 @@ impl SignerCore {
         Ok(())
     }
 
-    pub fn control(&self, from: &NodeId, control: &SessionControl) -> SessionReply {
+    /// Apply one session control from gateway `from`.
+    ///
+    /// `Open` and `OpenFinalized` name their materials by content hash
+    /// (`oic_peer_wire::MaterialRefs`); the caller passes the resolved
+    /// objects in `materials`, and this refuses (`ScopeMismatch`) when they
+    /// are absent or do not hash to those references, before any
+    /// verification. Other controls ignore `materials`. The signer net
+    /// process resolves them from the gateway's content store; see
+    /// `oic_service_signer_net::Bridge`.
+    pub fn control(&self, from: &NodeId, control: &SessionControl, materials: Option<&SigningMaterials>) -> SessionReply {
         let request_id = match control {
             SessionControl::Open { request_id, .. }
             | SessionControl::Release { request_id, .. }
@@ -439,11 +448,13 @@ impl SignerCore {
             }
             match control {
                 SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } => {
-                    let (body, materials, legacy) = match control {
+                    let (body, refs, legacy) = match control {
                         SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope)),
                         SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None),
                         _ => unreachable!(),
                     };
+                    let materials = materials.ok_or_else(|| rejected(ErrorCode::ScopeMismatch))?;
+                    refs.check(materials).map_err(|_| rejected(ErrorCode::ScopeMismatch))?;
                     let id = &body.signer_session_id;
                     if state.sessions.contains_key(id) {
                         return Err(rejected(ErrorCode::SessionRejected));

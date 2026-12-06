@@ -11,12 +11,17 @@ pub mod witness;
 use oic_canonical_encoding::from_canonical_bytes;
 use oic_domain_types::*;
 use oic_node::{Event, Extension, ExtensionHandle, ExtensionHost, Transport};
-use oic_peer_wire::{AuthorityReply, FrameKind, MAX_BODY_LEN, PeerFrameV1, SessionControl, SessionReply};
+use oic_peer_wire::{AuthorityReply, ContentMessage, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, SessionReply};
+use oic_signer::SigningMaterials;
 use oic_service_authority_rpc::AuthorityRpcTransport;
 use oic_service_signer_core::{ipc, remote::ControlClient};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, mpsc as sync},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc as sync,
+    },
     time::Duration,
 };
 use tokio::{
@@ -26,6 +31,11 @@ use tokio::{
 
 const MAX_PENDING: usize = 128;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+static CONTENT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The gateway's sealed content store, set once by [`Bridge::with_content`]
+/// and shared with every [`Gateway`] handle of that bridge.
+type SharedContent = Arc<OnceLock<Arc<content::ContentStore>>>;
 
 /// The configured authority handler accepts authenticated node identities. It
 /// must apply AuthorityRpcServer admission and existing authority transitions.
@@ -84,6 +94,7 @@ pub struct Gateway {
     commands: mpsc::Sender<Command>,
     publications: mpsc::Sender<Publication>,
     epoch: u64,
+    content: SharedContent,
 }
 
 impl Gateway {
@@ -123,7 +134,17 @@ struct SignerClient {
 }
 
 impl ControlClient for SignerClient {
-    fn request(&self, control: SessionControl) -> OicResult<SessionReply> {
+    /// Session opens carry their materials by hash: they are first put in
+    /// this gateway's sealed content store (`Bridge::with_content`), from
+    /// which the signer fetches them. Without a store an open is refused
+    /// (`UnsupportedCapability`), so materials never travel inline.
+    fn request(&self, control: SessionControl, materials: Option<&SigningMaterials>) -> OicResult<SessionReply> {
+        if let Some(materials) = materials {
+            let store = self.gateway.content.get().ok_or_else(|| OicError::unsupported("gateway has no content store for signing materials"))?;
+            if Some(&store.put_materials(materials)?) != opened_refs(&control) {
+                return Err(OicError::scope("session control names other materials"));
+            }
+        }
         let id = request_id(&control);
         let frame = PeerFrameV1::encode_confidential(&control, self.gateway.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
         let bytes = self.gateway.request(&self.node, 10, id, frame)?;
@@ -133,6 +154,31 @@ impl ControlClient for SignerClient {
             return Err(unavailable());
         }
         Ok(reply)
+    }
+}
+
+fn opened_refs(control: &SessionControl) -> Option<&MaterialRefs> {
+    match control {
+        SessionControl::Open { materials, .. } | SessionControl::OpenFinalized { materials, .. } => Some(materials),
+        _ => None,
+    }
+}
+
+/// Fetch the materials `refs` names from gateway `from` over the content
+/// channel and check every hash. Blocking; run it off the reactor.
+fn fetch_materials(fetcher: &Gateway, from: &NodeId, refs: &MaterialRefs) -> OicResult<SigningMaterials> {
+    let id = CONTENT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let get = ContentMessage::Get { request_id: id, refs: refs.clone() };
+    let frame = PeerFrameV1::encode_confidential(&get, fetcher.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
+    let bytes = fetcher.request(from, 10, id, frame)?;
+    let frame = PeerFrameV1::decode(&bytes, fetcher.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
+    match from_canonical_bytes::<ContentMessage>(frame.body()).map_err(|_| unavailable())? {
+        ContentMessage::Materials { request_id, result } if request_id == id => {
+            let materials = result?;
+            refs.check(&materials)?;
+            Ok(materials)
+        }
+        _ => Err(unavailable()),
     }
 }
 
@@ -158,6 +204,9 @@ pub struct Bridge {
     extensions: Option<Extensions>,
     pending: BTreeMap<(NodeId, u64, u64), Pending>,
     outbound_offset: usize,
+    content: SharedContent,
+    /// This bridge's own request handle, used by a signer to fetch materials.
+    fetcher: Gateway,
 }
 
 impl Bridge {
@@ -166,10 +215,39 @@ impl Bridge {
     pub fn new(transport: Transport, epoch: u64, core: Option<ipc::Client>, authority: Option<AuthorityHandler>) -> (Self, Gateway) {
         let (send, commands) = mpsc::channel(MAX_PENDING);
         let (publish, publications) = mpsc::channel(MAX_PENDING);
+        let content: SharedContent = Arc::new(OnceLock::new());
+        let gateway = Gateway { commands: send, publications: publish, epoch, content: content.clone() };
         (
-            Self { transport, epoch, core, authority, commands, publications, extensions: None, pending: BTreeMap::new(), outbound_offset: 0 },
-            Gateway { commands: send, publications: publish, epoch },
+            Self {
+                transport,
+                epoch,
+                core,
+                authority,
+                commands,
+                publications,
+                extensions: None,
+                pending: BTreeMap::new(),
+                outbound_offset: 0,
+                content,
+                fetcher: gateway.clone(),
+            },
+            gateway,
         )
+    }
+
+    /// Give a gateway bridge its sealed content store (RFC 0003 §2, §7).
+    ///
+    /// With it, every [`Gateway::signer`] client puts an open's signing
+    /// materials in the store and sends only their [`MaterialRefs`], and this
+    /// bridge answers signers' `ContentMessage::Get` from the store. A
+    /// bridge with a signer-core client is refused (`PolicyDenied`): signers
+    /// fetch content, they do not serve it. A second call is a `Conflict`.
+    pub fn with_content(self, store: Arc<content::ContentStore>) -> OicResult<Self> {
+        if self.core.is_some() {
+            return Err(OicError::policy_denied("signer bridges do not serve content"));
+        }
+        self.content.set(store).map_err(|_| OicError::new(ErrorCode::Conflict, "content store already configured"))?;
+        Ok(self)
     }
 
     /// Opt-in public-only extension startup on the active Tokio runtime. Bind
@@ -287,12 +365,59 @@ impl Bridge {
                     }
                     return;
                 }
+                if let Ok(message) = from_canonical_bytes::<ContentMessage>(frame.body()) {
+                    match message {
+                        ContentMessage::Materials { request_id, .. } => {
+                            if let Some(pending) = self.pending.remove(&(event.from, 10, request_id)) {
+                                let _ = pending.reply.send(Ok(event.bytes));
+                            }
+                        }
+                        // Gateway: serve signing materials from the sealed store.
+                        ContentMessage::Get { request_id, refs } => {
+                            let Some(store) = self.content.get().cloned() else { return };
+                            let Ok(result) = tokio::task::spawn_blocking(move || store.materials(&refs)).await else { return };
+                            // Error details stay generic: never echo stored content.
+                            let result = result.map_err(|e| OicError::new(e.code, "signing materials unavailable"));
+                            if let Ok(frame) =
+                                PeerFrameV1::encode_confidential(&ContentMessage::Materials { request_id, result }, self.epoch, FrameKind::Content, MAX_BODY_LEN)
+                            {
+                                let _ = self.transport.send(&event.from, 10, frame).await;
+                            }
+                        }
+                    }
+                    return;
+                }
                 let (Some(core), Ok(control)) = (self.core.clone(), from_canonical_bytes::<SessionControl>(frame.body())) else {
                     return;
                 };
                 let from = event.from.clone();
-                if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || core.control(&from, control)).await
-                    && let Ok(frame) = PeerFrameV1::encode_confidential(&reply, self.epoch, FrameKind::Content, MAX_BODY_LEN)
+                let epoch = self.epoch;
+                if let Some(refs) = opened_refs(&control).cloned() {
+                    // Fetching the materials needs this loop to deliver the
+                    // gateway's reply, so the open completes on its own task.
+                    let fetcher = self.fetcher.clone();
+                    let sender = self.transport.sender();
+                    tokio::spawn(async move {
+                        let id = request_id(&control);
+                        let gateway = from.clone();
+                        let Ok(reply) = tokio::task::spawn_blocking(move || match fetch_materials(&fetcher, &gateway, &refs) {
+                            Ok(materials) => core.control(&gateway, control, Some(materials)),
+                            Err(e) => Ok(SessionReply { request_id: id, result: Err(OicError::new(e.code, "signing materials unavailable")) }),
+                        })
+                        .await
+                        else {
+                            return;
+                        };
+                        if let Ok(reply) = reply
+                            && let Ok(frame) = PeerFrameV1::encode_confidential(&reply, epoch, FrameKind::Content, MAX_BODY_LEN)
+                        {
+                            let _ = sender.send(&from, 10, frame).await;
+                        }
+                    });
+                    return;
+                }
+                if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || core.control(&from, control, None)).await
+                    && let Ok(frame) = PeerFrameV1::encode_confidential(&reply, epoch, FrameKind::Content, MAX_BODY_LEN)
                 {
                     let _ = self.transport.send(&event.from, 10, frame).await;
                 }

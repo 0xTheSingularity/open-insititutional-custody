@@ -1,4 +1,4 @@
-use crate::{AuthorityReply, AuthorityRequest, SessionControl, SessionReply, WireError, WitnessMessage};
+use crate::{AuthorityReply, AuthorityRequest, ContentMessage, SessionControl, SessionReply, WireError, WitnessMessage};
 use oic_canonical_encoding::{canonical_bytes, is_canonical};
 use oic_domain_types::{ApprovalGrant, AuthorityReceipt, AuthorizationEnvelope, Candidate, Epoch, EvidenceBundle, Hash32, Intent, IssuanceRecord, KeyDescriptor};
 use serde::{Deserialize, Serialize};
@@ -252,7 +252,8 @@ confidential_body!(FrameKind::Content | FrameKind::AuthorityRpc =>
     ApprovalGrant,
     AuthorizationEnvelope,
     SessionControl,
-    SessionReply
+    SessionReply,
+    ContentMessage
 );
 confidential_body!(FrameKind::AuthorityRpc => AuthorityRequest, AuthorityReply);
 

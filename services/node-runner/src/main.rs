@@ -183,6 +183,18 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, op
             Arc::new(SystemClock),
         ),
     )?);
+    // A gateway's sealed content store: the bridge serves signing materials
+    // from it by hash and the operator API takes intake into it.
+    let content = match config.role {
+        Role::Gateway => Some(Arc::new(oic_service_signer_net::content::ContentStore::open(
+            dir.join("content"),
+            oic_at_rest::AtRestKey::load(dir.join("storage.key"))?,
+            roster.clone(),
+            node_id.clone(),
+            journal.clone(),
+        )?)),
+        _ => None,
+    };
     let runtime_dir = dir.join("runtime");
     let cfg = cruntime::Config::default().with_storage_directory(&runtime_dir);
     let role = config.role;
@@ -208,10 +220,14 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, op
         )?;
         let sender = transport.sender();
         let operator = match operator_listen {
-            Some(address) => Some(operator_api(&dir, role, address, transport.stats_reader(), journal, operator_core.clone()).await?),
+            Some(address) => Some(operator_api(&dir, address, transport.stats_reader(), journal, operator_core.clone(), content.clone()).await?),
             None => None,
         };
         let (bridge, gateway) = Bridge::new(transport, 0, core_client, authority_handler);
+        let bridge = match content {
+            Some(store) => bridge.with_content(store)?,
+            None => bridge,
+        };
         let (stop, stopped) = oneshot::channel();
         let bridge_task = tokio::spawn(bridge.run(stopped));
         eprintln!("oic-node: {node_id} up as {role:?} (DEVELOPMENT topology)");
@@ -275,7 +291,7 @@ fn converged(gateway: &oic_service_signer_net::Gateway, sender: &oic_node::SendH
                 request_id: 90_000 + index as u64,
                 session_id: SigningSessionId::unchecked("oic-node-check-no-session"),
             };
-            match client.request(probe) {
+            match client.request(probe, None) {
                 Ok(reply) => {
                     let code = reply.result.err().map(|e| e.code);
                     if code == Some(ErrorCode::NotFound) {
@@ -366,30 +382,23 @@ fn authority_handler(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, nod
 }
 
 /// Start the operator node API for this node on `address`. A signer serves
-/// its signer-core's status, sessions, and halt; a gateway also opens its
-/// sealed content store under `storage.key`.
+/// its signer-core's status, sessions, and halt; a gateway also serves its
+/// sealed content store (the same one its bridge serves materials from).
 async fn operator_api(
     dir: &Path,
-    role: Role,
     address: std::net::SocketAddr,
     stats: oic_node::StatsReader,
     journal: Arc<dyn oic_audit::AuditLog>,
     core: Option<ipc::Client>,
+    content: Option<Arc<oic_service_signer_net::content::ContentStore>>,
 ) -> OicResult<tokio::task::JoinHandle<()>> {
     let token = files::read_private(dir, "operator.token")?;
-    let mut api = oic_service_signer_net::operator::OperatorApi::new(stats.clone(), journal.clone(), vec![oic_canonical_encoding::sha256(&token)])?;
+    let mut api = oic_service_signer_net::operator::OperatorApi::new(stats, journal, vec![oic_canonical_encoding::sha256(&token)])?;
     if let Some(core) = core {
         api = api.with_signer_core(core);
     }
-    if role == Role::Gateway {
-        let store = oic_service_signer_net::content::ContentStore::open(
-            dir.join("content"),
-            oic_at_rest::AtRestKey::load(dir.join("storage.key"))?,
-            stats.roster().clone(),
-            stats.node_id().clone(),
-            journal,
-        )?;
-        api = api.with_content(Arc::new(store));
+    if let Some(store) = content {
+        api = api.with_content(store);
     }
     let listener = tokio::net::TcpListener::bind(address)
         .await

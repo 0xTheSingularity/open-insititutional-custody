@@ -1,8 +1,93 @@
+use oic_canonical_encoding::domain_hash;
 use oic_domain_types::{
-    AuthorityReceipt, AuthorizationEnvelope, AuthorizationEnvelopeBody, Bytes, OicResult, ParticipantId, SignatureBytes, SigningSessionId,
+    domains, AuthorityReceipt, AuthorizationEnvelope, AuthorizationEnvelopeBody, Bytes, Candidate, Hash32, OicError, OicResult, ParticipantId,
+    SignatureBytes, SigningSessionId,
 };
+use oic_policy_kernel::{asset_hash, chain_wallet_hash, destination_hash, intent_hash, key_descriptor_hash, policy_hash, vault_hash};
 use oic_signer::SigningMaterials;
 use serde::{Deserialize, Serialize};
+
+/// `SHA256("OIC/CANDIDATE/v1" || CanonicalEncode(candidate))`: the content
+/// hash of a candidate, the `{candidate_hash}` of the node API.
+pub fn candidate_hash(candidate: &Candidate) -> OicResult<Hash32> {
+    domain_hash(domains::CANDIDATE, candidate)
+}
+
+/// Content hashes of the nine objects a signing session needs (RFC 0003 §7:
+/// "content is fetched over `content` before evaluation, checked against
+/// the bound hashes, and passed in").
+///
+/// Use: the gateway stores the [`SigningMaterials`] in its sealed content
+/// store and sends [`MaterialRefs::of`] in `SessionControl::Open` or
+/// `OpenFinalized` instead of the objects. The signer's net process fetches
+/// them with [`ContentMessage::Get`], and both it and signer-core call
+/// [`MaterialRefs::check`] before use. Each hash is the one the envelope
+/// binds (intent, vault, wallet, key descriptor, asset, destination,
+/// policy, evidence), plus [`candidate_hash`], so a substituted object fails
+/// here and again in signer verification.
+///
+/// ```
+/// # use oic_peer_wire::MaterialRefs;
+/// # fn demo(materials: &oic_signer::SigningMaterials) -> oic_domain_types::OicResult<()> {
+/// let refs = MaterialRefs::of(materials)?;
+/// refs.check(materials)?; // Ok: every object hashes to its reference
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialRefs {
+    pub intent: Hash32,
+    pub candidate: Hash32,
+    pub vault: Hash32,
+    pub wallet: Hash32,
+    pub key: Hash32,
+    pub asset: Hash32,
+    pub destination: Hash32,
+    pub policy: Hash32,
+    pub evidence: Hash32,
+}
+
+impl MaterialRefs {
+    /// The content hash of each object in `materials`.
+    pub fn of(materials: &SigningMaterials) -> OicResult<Self> {
+        Ok(Self {
+            intent: intent_hash(&materials.intent)?,
+            candidate: candidate_hash(&materials.candidate)?,
+            vault: vault_hash(&materials.vault)?,
+            wallet: chain_wallet_hash(&materials.wallet)?,
+            key: key_descriptor_hash(&materials.key)?,
+            asset: asset_hash(&materials.asset)?,
+            destination: destination_hash(&materials.destination)?,
+            policy: policy_hash(&materials.policy)?,
+            evidence: oic_adapter_api::evidence_hash(&materials.evidence)?,
+        })
+    }
+
+    /// `ScopeMismatch` unless every object in `materials` hashes to its reference.
+    pub fn check(&self, materials: &SigningMaterials) -> OicResult<()> {
+        if &Self::of(materials)? != self {
+            return Err(OicError::scope("signing materials do not match their content hashes"));
+        }
+        Ok(())
+    }
+}
+
+/// Class C content-channel messages (channel 10) between a signer's net
+/// process and the gateway that opened a session.
+///
+/// Use: on receiving `SessionControl::Open { materials: refs, .. }` from a
+/// gateway, the signer's net process sends `Get { request_id, refs }` to
+/// that gateway; the gateway answers `Materials { request_id, result }`
+/// from its sealed content store (`NotFound` when it holds no such
+/// content). The receiver checks the result with [`MaterialRefs::check`].
+/// Debug output is redacted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum ContentMessage {
+    Get { request_id: u64, refs: MaterialRefs },
+    Materials { request_id: u64, result: OicResult<SigningMaterials> },
+}
 
 /// Class C gateway/core requests. No clock or raw MPC frame is supplied by a
 /// gateway: signer-core uses its own Clock and verifies the envelope/release.
@@ -11,10 +96,11 @@ use serde::{Deserialize, Serialize};
 // Keep the agreed by-value IPC schema; Open is infrequent and frame-bounded.
 #[allow(clippy::large_enum_variant)]
 pub enum SessionControl {
+    /// The materials travel by content hash; see [`MaterialRefs`].
     Open {
         request_id: u64,
         envelope: AuthorizationEnvelope,
-        materials: SigningMaterials,
+        materials: MaterialRefs,
     },
     Release {
         request_id: u64,
@@ -26,7 +112,7 @@ pub enum SessionControl {
     OpenFinalized {
         request_id: u64,
         body: AuthorizationEnvelopeBody,
-        materials: SigningMaterials,
+        materials: MaterialRefs,
     },
     ReleaseFinalized {
         request_id: u64,
@@ -76,4 +162,4 @@ macro_rules! redacted_debug {
     )+ };
 }
 
-redacted_debug!(SessionControl, SessionReply, SessionResult);
+redacted_debug!(SessionControl, SessionReply, SessionResult, ContentMessage);

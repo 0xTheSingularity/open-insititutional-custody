@@ -16,7 +16,12 @@
 //!    three content hashes. The node API's `POST /v1/node/requests` calls it.
 //! 3. Read content back by hash with [`ContentStore::intent`],
 //!    [`ContentStore::candidate`], and [`ContentStore::evidence`].
-//! 4. Record an attestation received from a verifier with
+//! 4. For a signing session, [`ContentStore::put_materials`] stores the
+//!    nine objects and returns their [`MaterialRefs`]; the gateway sends
+//!    those refs in `SessionControl::Open`, and the signer fetches the
+//!    objects back with [`ContentStore::materials`] over the content channel
+//!    (`crate::Bridge` does both).
+//! 5. Record an attestation received from a verifier with
 //!    [`ContentStore::record_attestation`]; list them with
 //!    [`ContentStore::attestations`] (`GET /v1/node/requests/{candidate_hash}/attestations`).
 //!
@@ -26,10 +31,12 @@
 use oic_adapter_api::evidence_hash;
 use oic_at_rest::AtRestKey;
 use oic_audit::AuditLog;
-use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes};
+use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_domain_types::*;
 use oic_membership::{Role, SignedRoster, VerificationAttestation, attestation_hash, roster_hash, verify_attestation};
-use oic_policy_kernel::intent_hash;
+use oic_peer_wire::MaterialRefs;
+use oic_policy_kernel::{asset_hash, chain_wallet_hash, destination_hash, intent_hash, key_descriptor_hash, policy_hash, vault_hash};
+use oic_signer::SigningMaterials;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -45,11 +52,7 @@ use std::{
 /// Purpose label authenticated into every sealed content record.
 pub const CONTENT_PURPOSE: &str = "OIC/AT_REST/gateway-content/v1";
 
-/// `SHA256("OIC/CANDIDATE/v1" || CanonicalEncode(candidate))`: the
-/// `{candidate_hash}` of the node API.
-pub fn candidate_hash(candidate: &Candidate) -> OicResult<Hash32> {
-    domain_hash(domains::CANDIDATE, candidate)
-}
+pub use oic_peer_wire::candidate_hash;
 
 /// Gateway intake body (`POST /v1/node/requests`). Class C: never logged.
 #[derive(Clone, Serialize, Deserialize)]
@@ -171,6 +174,47 @@ impl ContentStore {
     /// The stored evidence bundle whose evidence hash is `hash`, if any.
     pub fn evidence(&self, hash: Hash32) -> OicResult<Option<EvidenceBundle>> {
         self.read(&format!("evidence-{hash}"), hash, evidence_hash)
+    }
+
+    /// Store every object of a signing session under its content hash and
+    /// return the hashes. Idempotent; journals `gateway.materials_stored`
+    /// with the candidate, intent, and policy hashes.
+    pub fn put_materials(&self, materials: &SigningMaterials) -> OicResult<MaterialRefs> {
+        let refs = MaterialRefs::of(materials)?;
+        let _writes = self.writes.lock().map_err(|_| recovery("poisoned"))?;
+        self.write(&format!("intent-{}", refs.intent), &materials.intent)?;
+        self.write(&format!("candidate-{}", refs.candidate), &materials.candidate)?;
+        self.write(&format!("vault-{}", refs.vault), &materials.vault)?;
+        self.write(&format!("wallet-{}", refs.wallet), &materials.wallet)?;
+        self.write(&format!("key-{}", refs.key), &materials.key)?;
+        self.write(&format!("asset-{}", refs.asset), &materials.asset)?;
+        self.write(&format!("destination-{}", refs.destination), &materials.destination)?;
+        self.write(&format!("policy-{}", refs.policy), &materials.policy)?;
+        self.write(&format!("evidence-{}", refs.evidence), &materials.evidence)?;
+        self.journal(
+            "gateway.materials_stored",
+            BTreeMap::from([("candidate".into(), refs.candidate), ("intent".into(), refs.intent), ("policy".into(), refs.policy)]),
+            "",
+        )?;
+        Ok(refs)
+    }
+
+    /// The signing materials named by `refs`, each read back and checked
+    /// against its hash. `NotFound` when any object is not stored;
+    /// `RecoveryRequired` when a stored record does not open or match.
+    pub fn materials(&self, refs: &MaterialRefs) -> OicResult<SigningMaterials> {
+        let missing = || OicError::new(ErrorCode::NotFound, "signing material is not stored");
+        Ok(SigningMaterials {
+            intent: self.intent(refs.intent)?.ok_or_else(missing)?,
+            candidate: self.candidate(refs.candidate)?.ok_or_else(missing)?,
+            vault: self.read(&format!("vault-{}", refs.vault), refs.vault, vault_hash)?.ok_or_else(missing)?,
+            wallet: self.read(&format!("wallet-{}", refs.wallet), refs.wallet, chain_wallet_hash)?.ok_or_else(missing)?,
+            key: self.read(&format!("key-{}", refs.key), refs.key, key_descriptor_hash)?.ok_or_else(missing)?,
+            asset: self.read(&format!("asset-{}", refs.asset), refs.asset, asset_hash)?.ok_or_else(missing)?,
+            destination: self.read(&format!("destination-{}", refs.destination), refs.destination, destination_hash)?.ok_or_else(missing)?,
+            policy: self.read(&format!("policy-{}", refs.policy), refs.policy, policy_hash)?.ok_or_else(missing)?,
+            evidence: self.evidence(refs.evidence)?.ok_or_else(missing)?,
+        })
     }
 
     /// Verify and store an attestation about the stored candidate `candidate_hash`.

@@ -21,6 +21,7 @@ oic-at-rest.workspace = true
 oic-audit.workspace = true
 oic-policy-kernel.workspace = true
 oic-adapter-api.workspace = true
+oic-signer.workspace = true
 commonware-runtime = "=2026.9.0"
 commonware-actor = "=2026.9.0"
 commonware-p2p = "=2026.9.0"
@@ -40,7 +41,6 @@ rand.workspace = true
 oic-service-coordinator.workspace = true
 oic-service-builder.workspace = true
 oic-service-broadcaster.workspace = true
-oic-signer.workspace = true
 oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true
 oic-crypto-provider-frost-ed25519.workspace = true

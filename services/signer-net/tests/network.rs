@@ -20,13 +20,13 @@ use oic_membership::{
 };
 use oic_node::{Config, PaddingProfile, Transport};
 use oic_one_time_state_ledger::FileLedger;
-use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, PeerFrameV1, SessionControl};
+use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl};
 use oic_service_authority_rpc::{AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer};
 use oic_service_coordinator::{
     InMemoryOperationStore, OperationStore, SignerEndpoint, SigningCoordinator,
 };
 use oic_service_signer_core::{CoreConfig, SignerCore, ipc, remote::RemoteSigner};
-use oic_service_signer_net::{AuthorityHandler, Bridge, Gateway};
+use oic_service_signer_net::{AuthorityHandler, Bridge, Gateway, content::ContentStore};
 use oic_signer::{
     FileGenerationStore, GenerationStore, Signer, SignerEvent, SignerIdentity,
     TrustRoots,
@@ -517,12 +517,14 @@ struct Network {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Network {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         world: &World,
         roster: SignedRoster,
         admins: AdminTrust,
         placeholders: Vec<TcpListener>,
         clients: Vec<ipc::Client>,
+        content: Arc<ContentStore>,
         fault: Fault,
         calls: Arc<Mutex<Vec<&'static str>>>,
     ) -> Self {
@@ -624,6 +626,8 @@ impl Network {
                         .filter(|_| !(index == 1 && fault == Fault::DropSignerControl))
                         .cloned();
                     let (bridge, gateway) = Bridge::new(transport, 0, core, handler);
+                    // The gateway serves signing materials by hash from its sealed store.
+                    let bridge = if index == GATEWAY { bridge.with_content(content.clone()).unwrap() } else { bridge };
                     let (stop, stopped) = oneshot::channel();
                     stops.push(stop);
                     tasks.push(tokio::spawn(bridge.run(stopped)));
@@ -678,7 +682,7 @@ impl Network {
                 let result = client.request(SessionControl::Status {
                     request_id: 90_000 + index as u64,
                     session_id: SigningSessionId::unchecked("startup-no-session"),
-                });
+                }, None);
                 match result {
                     Ok(reply) => {
                         assert_eq!(reply.result.unwrap_err().code, ErrorCode::NotFound);
@@ -805,12 +809,25 @@ impl Harness {
             })
             .collect::<Vec<_>>();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let gateway_journal = Arc::new(
+            FileAuditLog::open(
+                dir.path().join("gateway-audit"),
+                Some(0),
+                AuditLogConfig::new(KeyId::unchecked("gateway-audit"), key(241), Arc::new(ManualClock::new(NOW))),
+            )
+            .unwrap(),
+        );
+        let content = Arc::new(
+            ContentStore::open(dir.path().join("gateway-content"), oic_at_rest::AtRestKey::from_bytes([5; 32]), roster.clone(), node_id(GATEWAY), gateway_journal)
+                .unwrap(),
+        );
         let network = Network::start(
             world,
             roster.clone(),
             admins,
             placeholders,
             cores.iter().map(CoreProcess::client).collect(),
+            content,
             fault,
             calls.clone(),
         );
@@ -953,6 +970,7 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
             .message_or_digest
             .as_slice(),
     );
+    materials_are_fetched_by_hash(&harness, &issued.envelope);
     operator_api_reads_and_halts_the_idle_signer(&harness, &issued.envelope.body.signer_session_id);
     let reports = harness.finish();
     // The halt over the node API reached signer-core's own journal.
@@ -1098,6 +1116,44 @@ fn lost_committed_release_reply_times_out_without_retry_abort_or_signer_output()
         outstanding(&world, &sol.chain.asset.asset_id).0,
         reports.iter().map(shares).collect::<Vec<_>>()
     );
+}
+
+/// RFC 0003 §2, §7: the opens above carried only `MaterialRefs`; each
+/// signer fetched the materials from the gateway's sealed store by hash. Here
+/// the idle signer 2 is sent opens whose content the gateway does not hold,
+/// or holds tampered: both are refused before signer-core sees them.
+fn materials_are_fetched_by_hash(harness: &Harness, envelope: &AuthorizationEnvelope) {
+    let content = harness._dir.path().join("gateway-content");
+    let mut stored = BTreeMap::new();
+    for entry in fs::read_dir(&content).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert!(oic_at_rest::is_sealed(&bytes), "{path:?} is not sealed");
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let (kind, hash) = name.rsplit_once('-').unwrap();
+        stored.insert(kind.to_owned(), Hash32::from_hex(hash).unwrap());
+    }
+    assert_eq!(stored.len(), 9, "{stored:?}");
+    let refs = MaterialRefs {
+        intent: stored["intent"],
+        candidate: stored["candidate"],
+        vault: stored["vault"],
+        wallet: stored["wallet"],
+        key: stored["key"],
+        asset: stored["asset"],
+        destination: stored["destination"],
+        policy: stored["policy"],
+        evidence: stored["evidence"],
+    };
+    let client = harness.network.gateway.signer(node_id(2));
+    let open = |request_id, materials| SessionControl::Open { request_id, envelope: envelope.clone(), materials };
+    let missing = MaterialRefs { candidate: Hash32([9; 32]), ..refs.clone() };
+    assert_eq!(client.request(open(77_001, missing), None).unwrap().result.unwrap_err().code, ErrorCode::NotFound);
+    fs::write(content.join(format!("policy-{}", refs.policy)), b"tampered").unwrap();
+    assert_eq!(client.request(open(77_002, refs), None).unwrap().result.unwrap_err().code, ErrorCode::RecoveryRequired);
 }
 
 /// RFC 0003 §13.2 over the D1 operator API of signer node 2, which did not

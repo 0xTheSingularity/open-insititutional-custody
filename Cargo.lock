@@ -4771,6 +4771,7 @@ name = "oic-peer-wire"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "oic-adapter-api",
  "oic-audit",
  "oic-authorization-state",
  "oic-canonical-encoding",

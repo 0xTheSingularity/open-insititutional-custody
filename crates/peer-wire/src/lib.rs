@@ -52,7 +52,7 @@ mod witness;
 
 pub use authority::{AuthorityReply, AuthorityRequest, AuthorityResult};
 pub use consensus::ConsensusFrame;
-pub use control::{SessionControl, SessionReply, SessionResult};
+pub use control::{ContentMessage, MaterialRefs, SessionControl, SessionReply, SessionResult, candidate_hash};
 pub use frame::{ConfidentialBody, FrameKind, HEADER_LEN, Hello, MAX_BODY_LEN, PADDING_BUCKETS_V1, PaddingProfile, PeerFrameV1, PublicBody, RosterState, WIRE_VERSION};
 pub use message::{ExpectedPeerMessage, MAX_PAYLOAD_LEN, MAX_PROTOCOL_VERSION_LEN, MessageScope, SignedPeerMessage};
 pub use witness::WitnessMessage;

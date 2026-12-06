@@ -315,7 +315,17 @@ fn tampered_open_and_gateway_mpc_forgery_produce_no_output() {
     let (envelope, materials) = authorization(&world, &sol.chain, "tamper");
     let mut changed = materials.clone();
     changed.candidate.native_unsigned_bytes.0[0] ^= 1;
-    let reply = network.clients[0].control(&node_id(3), SessionControl::Open { request_id: 1, envelope: envelope.clone(), materials: changed }).unwrap();
+    let refs = |m: &oic_signer::SigningMaterials| oic_peer_wire::MaterialRefs::of(m).unwrap();
+    // A net process that passes an object other than the one the gateway
+    // named by hash is refused before verification.
+    let reply = network.clients[0]
+        .control(&node_id(3), SessionControl::Open { request_id: 1, envelope: envelope.clone(), materials: refs(&materials) }, Some(changed.clone()))
+        .unwrap();
+    assert_eq!(reply.result.unwrap_err().code, ErrorCode::ScopeMismatch);
+    let reply = network.clients[0].control(&node_id(3), SessionControl::Open { request_id: 1, envelope: envelope.clone(), materials: refs(&materials) }, None).unwrap();
+    assert_eq!(reply.result.unwrap_err().code, ErrorCode::ScopeMismatch);
+    // Consistently referenced but tampered materials fail signer verification.
+    let reply = network.clients[0].control(&node_id(3), SessionControl::Open { request_id: 1, envelope: envelope.clone(), materials: refs(&changed) }, Some(changed)).unwrap();
     assert!(reply.result.is_err());
     // Audit 0003-11: the refused open is journaled with its reason code.
     let rejected: Vec<_> = network.audits[0]
@@ -324,17 +334,17 @@ fn tampered_open_and_gateway_mpc_forgery_produce_no_output() {
         .into_iter()
         .filter(|event| event.body.action == "signer.session_rejected")
         .collect();
-    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected.len(), 2, "refused opens 1 and 2 are journaled, 3 is not a power of two");
     // The attacker-chosen session id is committed by hash, never as text.
     let session_hash = oic_canonical_encoding::sha256(envelope.body.signer_session_id.as_str().as_bytes());
     assert_eq!(rejected[0].body.object_commitments.get("session"), Some(&session_hash));
     assert!(!rejected[0].body.detail.contains(envelope.body.signer_session_id.as_str()));
-    assert!(rejected[0].body.detail.contains("code=") && rejected[0].body.detail.contains("refused_from_sender=1"));
+    assert!(rejected[0].body.detail.contains("code=ScopeMismatch") && rejected[0].body.detail.contains("refused_from_sender=1"));
     // Senders outside the roster share one counter, so invented identities
     // cannot each start a fresh count; the detail never names them.
     for outsider in ["outsider-1", "outsider-2"] {
         let reply = network.clients[0]
-            .control(&NodeId::unchecked(outsider), SessionControl::Open { request_id: 9, envelope: envelope.clone(), materials: materials.clone() })
+            .control(&NodeId::unchecked(outsider), SessionControl::Open { request_id: 9, envelope: envelope.clone(), materials: refs(&materials) }, Some(materials.clone()))
             .unwrap();
         assert!(reply.result.is_err());
     }
@@ -352,13 +362,13 @@ fn tampered_open_and_gateway_mpc_forgery_produce_no_output() {
     let mut replay = envelope.clone();
     replay.body.signer_session_id = SigningSessionId::unchecked("different-session-same-reservation");
     assert!(network.clients[0]
-        .control(&node_id(3), SessionControl::Open { request_id: 2, envelope: replay, materials: materials.clone() })
+        .control(&node_id(3), SessionControl::Open { request_id: 2, envelope: replay, materials: refs(&materials) }, Some(materials.clone()))
         .unwrap()
         .result
         .is_err());
     assert!(network.clients[0].outbound_at(0).unwrap().is_none());
     for client in &network.clients[..2] {
-        client.control(&node_id(3), SessionControl::Open { request_id: 3, envelope: envelope.clone(), materials: materials.clone() }).unwrap().result.unwrap();
+        client.control(&node_id(3), SessionControl::Open { request_id: 3, envelope: envelope.clone(), materials: refs(&materials) }, Some(materials.clone())).unwrap().result.unwrap();
     }
 
     // Even the authenticated sender's own transport key cannot impersonate
@@ -399,7 +409,8 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
     let network = Harness::new(&world, &sol.chain);
     let (envelope, materials) = authorization(&world, &sol.chain, "halt");
     let id = envelope.body.signer_session_id.clone();
-    network.clients[0].control(&node_id(3), SessionControl::Open { request_id: 1, envelope, materials }).unwrap().result.unwrap();
+    let refs = oic_peer_wire::MaterialRefs::of(&materials).unwrap();
+    network.clients[0].control(&node_id(3), SessionControl::Open { request_id: 1, envelope, materials: refs }, Some(materials)).unwrap().result.unwrap();
     assert!(network.clients[0].outbound_at(0).unwrap().is_some());
     let body = HaltBody {
         institution_id: inst(),
@@ -437,7 +448,7 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
     assert_eq!(network.clients[0].halt(command).unwrap_err().code, ErrorCode::InvalidRequest);
     assert!(network.clients[0].outbound_at(0).unwrap().is_none());
     assert_eq!(
-        network.clients[0].control(&node_id(3), SessionControl::Status { request_id: 2, session_id: id }).unwrap().result.unwrap_err().code,
+        network.clients[0].control(&node_id(3), SessionControl::Status { request_id: 2, session_id: id }, None).unwrap().result.unwrap_err().code,
         ErrorCode::NodeHalted
     );
     assert!(sol.chain.nodes[0].aborted(&SigningSessionId::unchecked("session-halt")));
@@ -462,7 +473,7 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
     .unwrap();
     assert!(reopened.outbound_at(0).is_none());
     assert_eq!(
-        reopened.control(&node_id(3), &SessionControl::Status { request_id: 3, session_id: SigningSessionId::unchecked("missing") }).result.unwrap_err().code,
+        reopened.control(&node_id(3), &SessionControl::Status { request_id: 3, session_id: SigningSessionId::unchecked("missing") }, None).result.unwrap_err().code,
         ErrorCode::NodeHalted
     );
     drop(reopened);

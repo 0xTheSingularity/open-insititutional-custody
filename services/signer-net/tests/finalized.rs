@@ -242,7 +242,8 @@ async fn prepare_over_tcp(hosts: &mut [ConsensusHost], harness: &Arc<Harness>, s
                             SessionControl::Status {
                                 request_id: 1,
                                 session_id: session.clone()
-                            }
+                            },
+                            None
                         )
                         .unwrap()
                         .result,
