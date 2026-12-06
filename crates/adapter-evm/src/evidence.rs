@@ -33,12 +33,19 @@ use crate::address::Address;
 use oic_domain_types::{Amount, Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{Deserialize, Serialize};
 
+/// Key of the 8-byte big-endian chain id the source's node reports.
 pub const KEY_CHAIN_ID: &str = "chain_id";
+/// Key of the 16-byte big-endian base fee per gas at the evidence block.
 pub const KEY_BASE_FEE: &str = "base_fee";
+/// Key of the 16-byte big-endian priority fee per gas the builder offers.
 pub const KEY_PRIORITY_FEE: &str = "priority_fee";
+/// Key of the 32-byte hash of block 0.
 pub const KEY_GENESIS_HASH: &str = "genesis_hash";
+/// Key of the canonical [`GasEstimate`].
 pub const KEY_GAS_ESTIMATE: &str = "gas_estimate";
+/// Key of the canonical [`L1FeeParams`]; required on OP Stack profiles.
 pub const KEY_L1_FEE_PARAMS: &str = "l1_fee_params";
+/// Key of the canonical [`L2SafetyHeads`]; read by `l2_settlement`.
 pub const KEY_L2_SAFETY_HEADS: &str = "l2_safety_heads";
 
 /// EIP-1967 implementation slot: `keccak256("eip1967.proxy.implementation") - 1`.
@@ -112,8 +119,11 @@ pub const APPROVAL_TOPIC0: [u8; 32] = [
 /// may move up to `value` of `owner`'s `token` balance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalLog {
+    /// Token contract that emitted the log (20 bytes).
     pub token: Bytes,
+    /// Account that granted the allowance (20 bytes).
     pub owner: Bytes,
+    /// Account allowed to spend (20 bytes).
     pub spender: Bytes,
     /// The full `uint256` value as 32 big-endian bytes (unlimited approvals
     /// exceed `u128`).
@@ -154,7 +164,9 @@ pub fn parse_approval_log(address: &Address, topics: &[[u8; 32]], data: &[u8]) -
 /// owner.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AllowanceEntry {
+    /// Token contract (20 bytes).
     pub token: Bytes,
+    /// Spender (20 bytes).
     pub spender: Bytes,
     /// Last approved `uint256` value, 32 big-endian bytes, never zero.
     pub amount: Bytes,
@@ -182,9 +194,15 @@ pub struct AllowanceEntry {
 /// approvals (`ApprovalForAll`) are not covered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowanceInventory {
+    /// Account the inventory covers; must equal the key's owner.
     pub owner: Bytes,
+    /// Indexed block height; must be at least the evidence state height.
     pub as_of_height: u64,
+    /// Hash of that block (32 bytes); at the evidence height it must equal the
+    /// evidence block hash.
     pub as_of_hash: Bytes,
+    /// Outstanding allowances, strictly sorted by `(token, spender)`; the adapter
+    /// signs only when this is empty.
     pub entries: Vec<AllowanceEntry>,
 }
 
@@ -227,10 +245,14 @@ pub const EMPTY_CODE_HASH: [u8; 32] = [
     0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 ];
 
+/// Key `nonce:<sender hex>` of the sender's next nonce (8 bytes big-endian);
+/// read it with [`get_u64`].
 pub fn nonce_key(sender: &Address) -> String {
     format!("nonce:{}", hex::encode(sender))
 }
 
+/// Key `code:<address hex>` of the account's 32-byte code hash; the sender
+/// must have [`EMPTY_CODE_HASH`].
 pub fn code_key(contract: &Address) -> String {
     format!("code:{}", hex::encode(contract))
 }
@@ -247,10 +269,14 @@ pub fn storage_key(contract: &Address, slot: &[u8; 32]) -> String {
     format!("storage:{}:{}", hex::encode(contract), hex::encode(slot))
 }
 
+/// Key `tx:<tx hash hex>` of a [`TxObservation`]; read it with
+/// [`get_tx_observation`].
 pub fn tx_key(hash: &[u8; 32]) -> String {
     format!("tx:{}", hex::encode(hash))
 }
 
+/// Key `signed_tx:<candidate_id>:<revision>` of the signed bytes of a
+/// possibly issued candidate; `prove_invalidation` needs one per candidate.
 pub fn signed_tx_key(candidate_id: &str, revision: u32) -> String {
     format!("signed_tx:{candidate_id}:{revision}")
 }
@@ -268,10 +294,15 @@ pub fn signed_tx_key(candidate_id: &str, revision: u32) -> String {
 /// `gas_limit_is_bound_to_the_estimated_call` in `tests/adapter.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GasEstimate {
+    /// Sender of the estimated call.
     pub from: Bytes,
+    /// Target of the estimated call.
     pub to: Bytes,
+    /// Wei sent with the estimated call.
     pub value: Amount,
+    /// Calldata of the estimated call.
     pub data: Bytes,
+    /// Gas the node estimated; at least the intrinsic 21,000.
     pub gas: u64,
 }
 
@@ -295,9 +326,13 @@ pub struct GasEstimate {
 /// no such method; the live client then fails instead of reporting zero.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L1FeeParams {
+    /// `GasPriceOracle.l1BaseFee()`.
     pub l1_base_fee: Amount,
+    /// `GasPriceOracle.baseFeeScalar()`.
     pub base_fee_scalar: u32,
+    /// `GasPriceOracle.blobBaseFee()`.
     pub blob_base_fee: Amount,
+    /// `GasPriceOracle.blobBaseFeeScalar()`.
     pub blob_base_fee_scalar: u32,
     /// Gas amount `operator_fee` was computed for; must be at least the
     /// transaction's gas limit.
@@ -317,20 +352,36 @@ pub struct L1FeeParams {
 /// `crate::l2_settlement`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L2SafetyHeads {
+    /// Height of the node's `safe` L2 head.
     pub safe_height: u64,
+    /// Hash of that block (32 bytes).
     pub safe_hash: Bytes,
+    /// Height of the node's `finalized` L2 head; never above `safe_height`.
     pub finalized_height: u64,
+    /// Hash of that block (32 bytes).
     pub finalized_hash: Bytes,
 }
 
 /// Receipt-level observation of one transaction hash at the evidence block.
+///
+///
+/// Insert it under [`tx_key`] of the transaction hash. `observe` maps it to
+/// `Submitted`, `Included` or `Finalized`; `prove_invalidation` reads
+/// `nonce_consumed_by`. Test: `observe_maps_lifecycle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Whether the transaction is in a block on the canonical chain.
     pub included: bool,
+    /// Inclusion height; must not exceed the evidence state height.
     pub block_height: u64,
+    /// Inclusion block hash (32 bytes when `included`).
     pub block_hash: Bytes,
+    /// Receipt status; a reverted transaction is still included and still pays
+    /// its fee.
     pub success: bool,
+    /// Receipt `gasUsed`.
     pub gas_used: u64,
+    /// Receipt `effectiveGasPrice`.
     pub effective_gas_price: Amount,
     /// L1 data fee charged on an OP Stack chain (receipt `l1Fee`); zero on L1.
     pub l1_fee: Amount,
@@ -344,6 +395,7 @@ pub struct TxObservation {
     pub nonce_consumed_by: Option<Bytes>,
 }
 
+/// Raw bytes of evidence item `key`; `StaleEvidence` when it is missing.
 pub fn get_item<'a>(ev: &'a EvidenceBundle, key: &str) -> OicResult<&'a [u8]> {
     ev.items
         .get(key)
@@ -357,14 +409,19 @@ fn fixed<const N: usize>(ev: &EvidenceBundle, key: &str) -> OicResult<[u8; N]> {
         .map_err(|_| OicError::stale_evidence(format!("evidence item `{key}` must be {N} bytes")))
 }
 
+/// Item `key` as an 8-byte big-endian `u64`; `StaleEvidence` when missing or
+/// not 8 bytes.
 pub fn get_u64(ev: &EvidenceBundle, key: &str) -> OicResult<u64> {
     Ok(u64::from_be_bytes(fixed::<8>(ev, key)?))
 }
 
+/// Item `key` as a 16-byte big-endian `u128`; `StaleEvidence` when missing or
+/// not 16 bytes.
 pub fn get_u128(ev: &EvidenceBundle, key: &str) -> OicResult<u128> {
     Ok(u128::from_be_bytes(fixed::<16>(ev, key)?))
 }
 
+/// Item `key` as 32 bytes; `StaleEvidence` when missing or not 32 bytes.
 pub fn get_hash(ev: &EvidenceBundle, key: &str) -> OicResult<[u8; 32]> {
     fixed::<32>(ev, key)
 }
@@ -395,6 +452,9 @@ pub fn get_l1_fee_params(ev: &EvidenceBundle) -> OicResult<L1FeeParams> {
         .map_err(|e| OicError::stale_evidence(format!("evidence item `{KEY_L1_FEE_PARAMS}` is not canonical L1FeeParams: {}", e.detail)))
 }
 
+/// Read the [`TxObservation`] of `hash`; `StaleEvidence` when it is missing,
+/// not canonical, or has a block hash or `nonce_consumed_by` that is not 32
+/// bytes.
 pub fn get_tx_observation(ev: &EvidenceBundle, hash: &[u8; 32]) -> OicResult<TxObservation> {
     let key = tx_key(hash);
     let raw = get_item(ev, &key)?;
