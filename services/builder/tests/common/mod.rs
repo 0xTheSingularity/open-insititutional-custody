@@ -260,6 +260,8 @@ pub fn rule(asset: &AssetId, required_approvals: u8, daily_limit: u128) -> Polic
         },
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
     }
 }
 

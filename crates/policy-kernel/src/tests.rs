@@ -51,6 +51,8 @@ fn rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::TreasuryApprover, ApprovalRole::SecurityApprover],
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
     }
 }
 
@@ -68,6 +70,8 @@ fn permissive_rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::Automated],
         exclude_proposer: false,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
     }
 }
 
@@ -188,6 +192,12 @@ impl Fx {
             now: NOW,
             exposure: ExposureView {
                 windows: vec![WindowExposure { asset_id: usdc(), window_seconds: 86_400, settled: Amount(1000), outstanding: Amount(2000) }],
+                native_fee_windows: vec![NativeFeeWindowExposure {
+                    network_id: net(),
+                    window_seconds: 86_400,
+                    settled: Amount(100),
+                    outstanding: Amount(60),
+                }],
             },
             candidate_id,
             candidate_revision: 1,
@@ -658,6 +668,67 @@ fn missing_exposure_data_and_overflow() {
     let mut fx = Fx::new();
     fx.exposure.windows[0].settled = Amount(u128::MAX);
     assert!(denied_with(&fx.eval(), &ReasonCode::ExposureOverflow));
+}
+
+#[test]
+fn vault_tier_restricts_rule_matching() {
+    // A low-approval operating rule must not match a treasury vault even when
+    // the vault id is listed; the next rule (two approvals) applies instead.
+    let mut fx = Fx::new();
+    let mut ops_only = rule();
+    ops_only.rule_id = "r-ops-tier".into();
+    ops_only.vault_tiers = vec![VaultTier::Operating];
+    ops_only.required_approvals = 0;
+    ops_only.approval_roles = vec![ApprovalRole::Automated];
+    fx.policy.rules.insert(0, ops_only);
+    fx.grants.clear();
+    assert_eq!(fx.eval(), Decision::Allow { rule_id: "r-ops-tier".into() });
+    fx.vault.tier = VaultTier::Treasury;
+    let d = fx.eval();
+    assert!(matches!(&d, Decision::RequireApprovals { rule_id, .. } if rule_id == "r-ops"), "{d:?}");
+    // With no fallback rule, a tier mismatch is no match at all.
+    fx.policy.rules.remove(1);
+    assert!(denied_with(&fx.eval(), &ReasonCode::NoMatchingRule));
+    assert!(match_rule(&fx.policy, &fx.vault, &fx.intent).is_err());
+}
+
+#[test]
+fn rolling_native_fee_limit_counts_settled_and_outstanding() {
+    // 100 settled + 60 outstanding + 40 this op's maximum fee == 200.
+    let mut fx = Fx::new();
+    fx.policy.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: 86_400, max_outflow_base_units: Amount(200) }];
+    assert!(allowed(&fx.eval()), "{:?}", fx.eval());
+    fx.exposure.native_fee_windows[0].outstanding = Amount(61);
+    let exceeded = ReasonCode::RollingNativeFeeLimitExceeded { rule_id: "r-ops".into(), network_id: net(), window_seconds: 86_400 };
+    assert!(denied_with(&fx.eval(), &exceeded));
+
+    // The adapter's claimed fee counts when it exceeds the decoded maximum.
+    let mut fx2 = fx.clone();
+    fx2.exposure.native_fee_windows[0].outstanding = Amount(60);
+    fx2.verified.claims.native_fees.push(NativeFee { network_id: net(), amount_base_units: Amount(1) });
+    assert!(denied_with(&fx2.eval(), &exceeded));
+
+    // A missing window fails closed; overflow fails closed.
+    fx.exposure.native_fee_windows.clear();
+    assert!(denied_with(&fx.eval(), &ReasonCode::MissingNativeFeeExposureData { network_id: net(), window_seconds: 86_400 }));
+    let mut fx3 = Fx::new();
+    fx3.policy.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: 86_400, max_outflow_base_units: Amount(200) }];
+    fx3.exposure.native_fee_windows[0].settled = Amount(u128::MAX);
+    assert!(denied_with(&fx3.eval(), &ReasonCode::ExposureOverflow));
+}
+
+#[test]
+fn empty_tier_and_fee_fields_keep_policy_hash_stable() {
+    // Empty optional fields are omitted from the canonical encoding, so a
+    // bundle written before these fields existed hashes the same; a set
+    // field changes the hash.
+    let fx = Fx::new();
+    let encoded = oic_canonical_encoding::canonical_bytes(&fx.policy.rules[0]).unwrap();
+    assert!(!encoded.windows(11).any(|w| w == b"vault_tiers"));
+    assert!(!encoded.windows(25).any(|w| w == b"rolling_native_fee_limits"));
+    let mut tiered = fx.policy.clone();
+    tiered.rules[0].vault_tiers = vec![VaultTier::Operating];
+    assert_ne!(policy_hash(&fx.policy).unwrap(), policy_hash(&tiered).unwrap());
 }
 
 #[test]

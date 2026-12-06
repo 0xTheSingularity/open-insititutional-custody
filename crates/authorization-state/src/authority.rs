@@ -7,7 +7,7 @@ use crate::store::AuthorityStore;
 use crate::transition::*;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oic_domain_types::*;
-use oic_policy_kernel::{ExposureView, WindowExposure};
+use oic_policy_kernel::{ExposureView, NativeFeeWindowExposure, WindowExposure};
 use std::sync::Arc;
 
 pub trait AuditSink: Send + Sync {
@@ -188,8 +188,49 @@ impl<S: AuthorityStore> Authority<S> {
                     out.push(WindowExposure { asset_id: asset.clone(), window_seconds: *window, settled, outstanding });
                 }
             }
-            Ok(ExposureView { windows: out })
+            Ok(ExposureView { windows: out, native_fee_windows: Vec::new() })
         })
+    }
+
+    /// Exposure for every rolling window `policy` declares, ready to pass to
+    /// the policy kernel's `evaluate`.
+    ///
+    /// How to use: pass the active policy, the asset ids of the candidate's
+    /// outflows, and the networks it pays fees on (the asset's network and any
+    /// `claims.native_fees` network). The view holds one asset window per
+    /// (asset, `rolling_limits` window) and one fee window per (network,
+    /// `rolling_native_fee_limits` window) across all rules, so whichever rule
+    /// matches finds its data. Returns `BudgetExceeded` on arithmetic
+    /// overflow and `AuthorityUnavailable` when this writer is fenced. Used by
+    /// `oic_service_api::Api::submit`; see the
+    /// `native_fee_budget_counts_outstanding_reservations` test.
+    pub fn policy_exposure_view(
+        &self,
+        vault_id: &VaultId,
+        policy: &PolicyBundle,
+        asset_ids: &[AssetId],
+        fee_networks: &[NetworkId],
+        now: UnixSeconds,
+    ) -> OicResult<ExposureView> {
+        let windows = |f: fn(&PolicyRule) -> &[ExposureLimit]| -> Vec<u64> {
+            let set: std::collections::BTreeSet<u64> = policy.rules.iter().flat_map(|r| f(r).iter().map(|l| l.window_seconds)).collect();
+            set.into_iter().collect()
+        };
+        let mut view = self.exposure_view(vault_id, asset_ids, &windows(|r| &r.rolling_limits), now)?;
+        let fee_windows = windows(|r| &r.rolling_native_fee_limits);
+        view.native_fee_windows = self.view(|state| {
+            let mut out = Vec::new();
+            for network_id in fee_networks {
+                let budget = BudgetKey::NativeFee { network_id: network_id.clone() };
+                let outstanding = state.outstanding(vault_id, &budget).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                for window in &fee_windows {
+                    let settled = state.settled_in_window(vault_id, &budget, *window, now).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                    out.push(NativeFeeWindowExposure { network_id: network_id.clone(), window_seconds: *window, settled, outstanding });
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(view)
     }
 
     pub fn exposure(&self, vault_id: &VaultId, budget: &BudgetKey, window_seconds: u64) -> OicResult<Amount> {

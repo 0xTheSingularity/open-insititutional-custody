@@ -289,6 +289,8 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             approval_roles: vec![ApprovalRole::TreasuryApprover],
             exclude_proposer: true,
             operating_window: None,
+            vault_tiers: vec![],
+            rolling_native_fee_limits: vec![],
         })
         .collect();
     let mut policy = PolicyBundle {

@@ -185,6 +185,31 @@ pub struct PolicyRule {
     pub exclude_proposer: bool,
     /// Operating window as seconds-of-day UTC; `None` = always.
     pub operating_window: Option<(u32, u32)>,
+    /// Vault risk tiers this rule may match (RFC 0001 §3.1, §4.1).
+    ///
+    /// How to use: list the tiers a rule is for, such as
+    /// `vec![VaultTier::Operating]` for a low-approval operating rule, so a
+    /// treasury or reserve vault listed in `vaults` by mistake still cannot
+    /// match it. Empty matches every tier. The policy kernel's `match_rule`
+    /// skips a rule whose list omits the vault's tier, so the next rule in
+    /// bundle order applies or the operation is denied with
+    /// `NO_MATCHING_RULE`. Left empty, the field is omitted from the
+    /// canonical encoding, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_tiers: Vec<VaultTier>,
+    /// Rolling budgets on native-unit network fees, per (vault, fee network)
+    /// and window (RFC 0001 §4.1, §5.3).
+    ///
+    /// How to use: add `ExposureLimit { window_seconds: 86_400,
+    /// max_outflow_base_units }` to cap the fees one vault may spend on a
+    /// network per day, counting settled fees in the window plus the maximum
+    /// fee of every outstanding reservation. The kernel denies with
+    /// `ROLLING_NATIVE_FEE_LIMIT_EXCEEDED` when this operation's maximum fee
+    /// would cross a limit, and the authority enforces the same limits
+    /// atomically when it reserves. Left empty, the field is omitted from
+    /// the canonical encoding, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolling_native_fee_limits: Vec<ExposureLimit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

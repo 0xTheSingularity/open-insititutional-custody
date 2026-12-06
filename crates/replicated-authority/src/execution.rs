@@ -5,7 +5,7 @@ use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
 use oic_policy_kernel::{
     asset_hash, chain_wallet_hash, destination_hash, evaluate, intent_hash, key_descriptor_hash, policy_hash, preview_hash, vault_hash,
-    verify_grants, ExposureView, PolicyInput, WindowExposure,
+    verify_grants, ExposureView, NativeFeeWindowExposure, PolicyInput, WindowExposure,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -194,6 +194,23 @@ impl Executor {
                             .ok_or_else(|| OicError::policy_denied("settled exposure overflow"))?,
                         outstanding: accounting.outstanding(&p.vault.vault_id, &budget)
                             .ok_or_else(|| OicError::policy_denied("outstanding exposure overflow"))?,
+                    });
+                }
+            }
+        }
+        let fee_networks: std::collections::BTreeSet<&NetworkId> =
+            verified.claims.native_fees.iter().map(|f| &f.network_id).chain([&p.asset.network_id]).collect();
+        for rule in &policy.rules {
+            for limit in &rule.rolling_native_fee_limits {
+                for network_id in &fee_networks {
+                    if exposure.find_native_fee(network_id, limit.window_seconds).is_some() { continue; }
+                    let budget = BudgetKey::NativeFee { network_id: (*network_id).clone() };
+                    exposure.native_fee_windows.push(NativeFeeWindowExposure {
+                        network_id: (*network_id).clone(), window_seconds: limit.window_seconds,
+                        settled: accounting.settled_in_window(&p.vault.vault_id, &budget, limit.window_seconds, now)
+                            .ok_or_else(|| OicError::policy_denied("settled fee exposure overflow"))?,
+                        outstanding: accounting.outstanding(&p.vault.vault_id, &budget)
+                            .ok_or_else(|| OicError::policy_denied("outstanding fee exposure overflow"))?,
                     });
                 }
             }

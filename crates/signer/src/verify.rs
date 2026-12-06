@@ -9,7 +9,7 @@ use oic_domain_types::*;
 use oic_policy_kernel::{
     asset_hash, chain_wallet_hash, destination_hash, evaluate, intent_hash, key_descriptor_hash, policy_hash, preview_hash, vault_hash,
     verify_destination_admin_signatures, verify_policy_admin_signatures,
-    Decision, ExposureView, PolicyInput, ReasonCode, WindowExposure,
+    Decision, ExposureView, NativeFeeWindowExposure, PolicyInput, ReasonCode, WindowExposure,
 };
 use std::collections::BTreeSet;
 
@@ -380,7 +380,9 @@ impl Signer {
         }
 
         // ---- 7. Policy kernel (local rules) -------------------------------------
-        let exposure = local_exposure_view(pol, it);
+        let fee_networks: BTreeSet<NetworkId> =
+            verified.claims.native_fees.iter().map(|f| f.network_id.clone()).chain([m.asset.network_id.clone()]).collect();
+        let exposure = local_exposure_view(pol, it, &fee_networks);
         let decision = evaluate(&PolicyInput {
             policy: pol,
             policy_hash: b.policy_hash,
@@ -444,14 +446,25 @@ fn deny_error(reasons: &[ReasonCode]) -> OicError {
 /// exposure for every rolling window any rule declares for the intent's
 /// asset, so the kernel still checks that this one operation alone fits
 /// every window; the cumulative check (I4) is the authority's, proven by its
-/// receipt.
-pub(crate) fn local_exposure_view(policy: &PolicyBundle, intent: &Intent) -> ExposureView {
+/// receipt. Native-fee windows for `fee_networks` get the same treatment.
+pub(crate) fn local_exposure_view(policy: &PolicyBundle, intent: &Intent, fee_networks: &BTreeSet<NetworkId>) -> ExposureView {
     let IntentOperation::AssetTransfer { asset_id, .. } = &intent.operation;
     let windows: BTreeSet<u64> = policy.rules.iter().flat_map(|r| r.rolling_limits.iter().map(|l| l.window_seconds)).collect();
+    let fee_windows: BTreeSet<u64> = policy.rules.iter().flat_map(|r| r.rolling_native_fee_limits.iter().map(|l| l.window_seconds)).collect();
     ExposureView {
         windows: windows
             .into_iter()
             .map(|window_seconds| WindowExposure { asset_id: asset_id.clone(), window_seconds, settled: Amount::ZERO, outstanding: Amount::ZERO })
+            .collect(),
+        native_fee_windows: fee_networks
+            .iter()
+            .flat_map(|n| fee_windows.iter().map(move |w| (n, *w)))
+            .map(|(network_id, window_seconds)| NativeFeeWindowExposure {
+                network_id: network_id.clone(),
+                window_seconds,
+                settled: Amount::ZERO,
+                outstanding: Amount::ZERO,
+            })
             .collect(),
     }
 }

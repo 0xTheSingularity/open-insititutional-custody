@@ -62,6 +62,32 @@ pub struct PolicyInput<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureView {
     pub windows: Vec<WindowExposure>,
+    /// Native-fee exposure per (fee network, window), one entry for every
+    /// window in a matched rule's `rolling_native_fee_limits`. The
+    /// authorization-state authority fills it from its `NativeFee` budgets
+    /// (`Authority::policy_exposure_view`); a missing entry denies with
+    /// `MISSING_NATIVE_FEE_EXPOSURE_DATA`. Omitted from encodings when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_fee_windows: Vec<NativeFeeWindowExposure>,
+}
+
+/// Settled and outstanding native-unit fees for one vault on one fee
+/// network over one rolling window.
+///
+/// How to use: build one per `(network_id, window_seconds)` a rule's
+/// `rolling_native_fee_limits` names and push it onto
+/// [`ExposureView::native_fee_windows`]; the kernel adds this operation's
+/// maximum fee to `settled + outstanding` and compares the total with the
+/// limit. See `rolling_native_fee_limit_counts_settled_and_outstanding` in
+/// this crate's tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeFeeWindowExposure {
+    pub network_id: NetworkId,
+    pub window_seconds: u64,
+    /// Fees of finalized operations settled inside the window.
+    pub settled: Amount,
+    /// Maximum fees of reserved or issued operations; never expires by time.
+    pub outstanding: Amount,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +103,10 @@ pub struct WindowExposure {
 impl ExposureView {
     pub fn find(&self, asset_id: &AssetId, window_seconds: u64) -> Option<&WindowExposure> {
         self.windows.iter().find(|w| &w.asset_id == asset_id && w.window_seconds == window_seconds)
+    }
+    /// The native-fee exposure for `network_id` over `window_seconds`, if supplied.
+    pub fn find_native_fee(&self, network_id: &NetworkId, window_seconds: u64) -> Option<&NativeFeeWindowExposure> {
+        self.native_fee_windows.iter().find(|w| &w.network_id == network_id && w.window_seconds == window_seconds)
     }
 }
 
@@ -123,6 +153,8 @@ pub enum ReasonCode {
     OutsideOperatingWindow,
     RollingLimitExceeded { rule_id: String, window_seconds: u64 },
     MissingExposureData { asset_id: AssetId, window_seconds: u64 },
+    RollingNativeFeeLimitExceeded { rule_id: String, network_id: NetworkId, window_seconds: u64 },
+    MissingNativeFeeExposureData { network_id: NetworkId, window_seconds: u64 },
     ExposureOverflow,
     AutomatedApprovalNotPermitted,
     // grants
@@ -334,19 +366,22 @@ fn matches_list<T: PartialEq>(list: &[T], v: &T) -> bool {
 /// First rule (in bundle order) whose vault/asset/destination/purpose scope
 /// matches. Empty lists match anything.
 fn select_rule<'p>(input: &PolicyInput<'p>) -> Result<&'p PolicyRule, Vec<ReasonCode>> {
-    match_rule(input.policy, &input.vault.vault_id, input.intent)
+    match_rule(input.policy, input.vault, input.intent)
 }
 
-/// The rule [`evaluate`] would consult for `intent` in `vault_id`: the first
-/// rule (in bundle order) whose vault/asset/destination/purpose scope
-/// matches, with the same reasons on failure. Performs no binding, hard
+/// The rule [`evaluate`] would consult for `intent` in `vault`: the first
+/// rule (in bundle order) whose vault, vault tier, asset, destination, and
+/// purpose scope matches, with the same reasons on failure. Performs no binding, hard
 /// denial, limit, or approval check; callers use it to explain what a policy
 /// requires (e.g. which approvals are still missing), never to decide.
-pub fn match_rule<'p>(policy: &'p PolicyBundle, vault_id: &VaultId, intent: &Intent) -> Result<&'p PolicyRule, Vec<ReasonCode>> {
+pub fn match_rule<'p>(policy: &'p PolicyBundle, vault: &Vault, intent: &Intent) -> Result<&'p PolicyRule, Vec<ReasonCode>> {
     let (asset_id, _, destination_id, _) = intent_transfer(intent);
     let mut purpose_blocked = false;
     for rule in &policy.rules {
-        let scope = matches_list(&rule.vaults, vault_id) && matches_list(&rule.assets, asset_id) && matches_list(&rule.destinations, destination_id);
+        let scope = matches_list(&rule.vaults, &vault.vault_id)
+            && matches_list(&rule.vault_tiers, &vault.tier)
+            && matches_list(&rule.assets, asset_id)
+            && matches_list(&rule.destinations, destination_id);
         if !scope {
             continue;
         }
@@ -391,6 +426,21 @@ fn operation_outflow(input: &PolicyInput, asset_id: &AssetId) -> Option<Amount> 
     Some(claimed.max(input.verified.decoded.amount()))
 }
 
+/// This operation's worst-case native fee per fee network: the adapter's
+/// claimed fees per network, and on the asset's network at least the decoded
+/// maximum fee. `None` amounts mean arithmetic overflow.
+fn operation_native_fees(input: &PolicyInput) -> std::collections::BTreeMap<NetworkId, Option<Amount>> {
+    let mut fees: std::collections::BTreeMap<NetworkId, Option<Amount>> = std::collections::BTreeMap::new();
+    for f in &input.verified.claims.native_fees {
+        let entry = fees.entry(f.network_id.clone()).or_insert(Some(Amount::ZERO));
+        *entry = entry.and_then(|a| a.checked_add(f.amount_base_units));
+    }
+    let decoded = input.verified.decoded.max_native_fee();
+    let entry = fees.entry(input.asset.network_id.clone()).or_insert(Some(Amount::ZERO));
+    *entry = entry.map(|a| a.max(decoded));
+    fees
+}
+
 fn check_rule(input: &PolicyInput, rule: &PolicyRule) -> Vec<ReasonCode> {
     let mut r = Vec::new();
     let (asset_id, amount, _, _) = intent_transfer(input.intent);
@@ -416,6 +466,23 @@ fn check_rule(input: &PolicyInput, rule: &PolicyRule) -> Vec<ReasonCode> {
                 r.push(ReasonCode::RollingLimitExceeded { rule_id: rule.rule_id.clone(), window_seconds: limit.window_seconds })
             }
             Some(_) => {}
+        }
+    }
+    for limit in &rule.rolling_native_fee_limits {
+        for (network_id, fee) in operation_native_fees(input) {
+            let Some(w) = input.exposure.find_native_fee(&network_id, limit.window_seconds) else {
+                r.push(ReasonCode::MissingNativeFeeExposureData { network_id, window_seconds: limit.window_seconds });
+                continue;
+            };
+            match fee.and_then(|f| w.settled.checked_add(w.outstanding)?.checked_add(f)) {
+                None => r.push(ReasonCode::ExposureOverflow),
+                Some(t) if t > limit.max_outflow_base_units => r.push(ReasonCode::RollingNativeFeeLimitExceeded {
+                    rule_id: rule.rule_id.clone(),
+                    network_id,
+                    window_seconds: limit.window_seconds,
+                }),
+                Some(_) => {}
+            }
         }
     }
     if rule.required_approvals == 0 && !rule.approval_roles.contains(&ApprovalRole::Automated) {

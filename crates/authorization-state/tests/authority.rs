@@ -72,6 +72,8 @@ fn rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::Automated],
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
     }
 }
 
@@ -1334,4 +1336,53 @@ fn ledger_marks_only_rise_and_survive_reopen() {
     drop(a);
     let reopened = file_authority(&path, fence, clock).unwrap();
     assert_eq!(reopened.ledger_mark("signer-1").unwrap(), 7);
+}
+
+fn resign(mut b: PolicyBundle, signers: &[u8]) -> PolicyBundle {
+    let h = policy_hash(&b).unwrap();
+    b.administrative_signatures = signers.iter().map(|n| sign_cred(&admin(*n), &h)).collect();
+    b
+}
+
+#[test]
+fn native_fee_budget_counts_outstanding_reservations() {
+    let e = setup();
+    let mut p = policy(2, &[]);
+    p.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(100) }];
+    e.auth.set_policy(&resign(p.clone(), &[1, 2])).unwrap();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 10, 60));
+    e.auth.reserve(r1.clone()).unwrap();
+    // 60 outstanding + 50 > 100: refused even though the asset budget has room.
+    let f2 = e.register(2);
+    assert_eq!(code(e.auth.reserve(e.request(&f2, "c2", 1, evm_claims(2, 10, 50)))), ErrorCode::BudgetExceeded);
+    // Fees on another network draw on that network's own budget.
+    e.auth.reserve(e.request(&f2, "c2s", 1, solana_claims(7, 10))).unwrap();
+    let f3 = e.register(3);
+    e.auth.reserve(e.request(&f3, "c3", 1, evm_claims(3, 10, 40))).unwrap();
+    let sol = NetworkId::unchecked("solana-devnet");
+    let view = e.auth.policy_exposure_view(&vault(), &p, &[usdc()], &[net(), sol.clone()], e.clock.now()).unwrap();
+    let evm = view.native_fee_windows.iter().find(|w| w.network_id == net()).unwrap();
+    assert_eq!((evm.settled, evm.outstanding, evm.window_seconds), (Amount(0), Amount(100), DAY));
+    assert_eq!(view.native_fee_windows.iter().find(|w| w.network_id == sol).unwrap().outstanding, Amount(50));
+    // Finalization settles the fee actually paid and frees the rest.
+    e.auth.release(e.release_req(&r1)).unwrap();
+    e.auth
+        .record_observation(
+            &f1.operation_family_id,
+            &r1.candidate_id,
+            ChainObservation::Finalized {
+                tx_id: ChainTxId::unchecked("0xfee"),
+                state: StateReference { height: 3, hash: Bytes(vec![3; 32]), commitment: "finalized".into() },
+                execution_success: true,
+                fee_paid: Amount(30),
+                effects_hash: Hash32::ZERO,
+            },
+        )
+        .unwrap();
+    let view = e.auth.policy_exposure_view(&vault(), &p, &[usdc()], &[net()], e.clock.now()).unwrap();
+    assert_eq!((view.native_fee_windows[0].settled, view.native_fee_windows[0].outstanding), (Amount(30), Amount(40)));
+    let f4 = e.register(4);
+    assert_eq!(code(e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 31)))), ErrorCode::BudgetExceeded);
+    e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 30))).unwrap();
 }

@@ -574,6 +574,21 @@ impl Transition<'_> {
                     )));
                 }
             }
+            // Native-fee budgets (§5.3): derived from the active rule, not the
+            // request, so the reserve wire format and receipt are unchanged.
+            let fee_networks: BTreeSet<&NetworkId> = req.claims.native_fees.iter().map(|f| &f.network_id).collect();
+            for limit in &rule.rolling_native_fee_limits {
+                for network_id in &fee_networks {
+                    let budget = BudgetKey::NativeFee { network_id: (*network_id).clone() };
+                    let total = st.exposure(&req.vault_id, &budget, limit.window_seconds, now).ok_or_else(|| OicError::budget("fee exposure arithmetic overflow"))?;
+                    if total > limit.max_outflow_base_units {
+                        return Err(OicError::budget(format!(
+                            "native fee exposure {total} would exceed limit {} over {}s on {network_id}",
+                            limit.max_outflow_base_units, limit.window_seconds
+                        )));
+                    }
+                }
+            }
 
             // 4. persist reservation and family state.
             let family = st.families.get_mut(&req.family_id).ok_or_else(|| err(ErrorCode::NotFound, "operation family not found"))?;

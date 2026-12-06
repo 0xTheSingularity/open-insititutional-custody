@@ -303,7 +303,7 @@ pub fn evaluate(
 /// rule matches (the kernel denies) or the matched rule is the automated
 /// zero-approval path. This explains a requirement; it never decides.
 pub fn required_approvals(policy: &PolicyBundle, built: &BuiltCandidate) -> Option<(String, u8, Vec<ApprovalRole>)> {
-    let rule = match_rule(policy, &built.package.vault.vault_id, &built.package.intent).ok()?;
+    let rule = match_rule(policy, &built.package.vault, &built.package.intent).ok()?;
     if rule.required_approvals == 0 {
         return None;
     }

@@ -152,6 +152,8 @@ impl Env {
                 approval_roles: vec![],
                 exclude_proposer: false,
                 operating_window: None,
+                vault_tiers: vec![],
+                rolling_native_fee_limits: vec![],
             }],
             denied_destinations: vec![],
             denied_assets: vec![],

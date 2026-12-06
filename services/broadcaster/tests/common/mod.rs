@@ -169,6 +169,8 @@ fn rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::Automated],
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
     }
 }
 
