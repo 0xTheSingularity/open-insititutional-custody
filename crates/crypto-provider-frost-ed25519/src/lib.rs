@@ -65,8 +65,18 @@
 //!   roster entry have floor 0).
 //! * Participant ids map to FROST identifiers via [`participant_identifier`]
 //!   (`Identifier::derive(participant_id bytes)`).
+//!
+//! ## User share (super wallet keys)
+//!
+//! [`user_share`] adds a non-validator user party, so validators cannot sign
+//! for a user's key without the user: `CryptoProvider::start_user_signing_session`,
+//! the user-side [`user_share::FrostEd25519UserSigner`], rotation, opt-in
+//! network delegation, agent capabilities and committee resharing. User
+//! sessions use `protocol_version` [`user_share::USER_PROTOCOL_VERSION`].
+//! Not audited; never use with real funds.
 
 mod seal;
+pub mod user_share;
 
 use frost_ed25519 as frost;
 use frost::keys::dkg;
@@ -175,6 +185,8 @@ struct Session {
     last_sequence: BTreeMap<ParticipantId, u64>,
     signing_package: Option<SigningPackage>,
     state: SessionState,
+    /// Present for user-party sessions: ad-hoc packages, user party, peers' identity keys.
+    user: Option<user_share::UserSessionCtx>,
 }
 
 impl Session {
@@ -234,6 +246,10 @@ pub struct FrostEd25519Provider {
     sessions: Mutex<BTreeMap<SigningSessionId, Session>>,
     roster: Mutex<BTreeMap<ParticipantId, Epoch>>,
     dkg: Mutex<BTreeMap<KeyId, DkgState>>,
+    /// Ed25519 identity key attesting round-1 commitments in user sessions.
+    identity: Mutex<Option<ed25519_dalek::SigningKey>>,
+    peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
+    users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
 }
 
 impl FrostEd25519Provider {
@@ -250,6 +266,9 @@ impl FrostEd25519Provider {
             sessions: Mutex::new(BTreeMap::new()),
             roster: Mutex::new(BTreeMap::new()),
             dkg: Mutex::new(BTreeMap::new()),
+            identity: Mutex::new(None),
+            peer_identities: Mutex::new(BTreeMap::new()),
+            users: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -316,6 +335,9 @@ impl FrostEd25519Provider {
         let mut ids = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for p in &ceremony.participants {
+            if is_user_participant(p) {
+                return Err(OicError::scope(format!("{p} is a user party; it can never hold or repair a network key share")));
+            }
             let id = participant_identifier(p)?;
             if ids.insert(p.clone(), id).is_some() || !seen.insert(id) {
                 return Err(OicError::invalid_request(format!("duplicate participant {p}")));
@@ -673,6 +695,7 @@ impl CryptoProvider for FrostEd25519Provider {
                 last_sequence: BTreeMap::new(),
                 signing_package: None,
                 state: SessionState::AwaitingPackage,
+                user: None,
             },
         );
         Ok(ProtocolStep::Send(vec![PeerMessage {
@@ -689,6 +712,27 @@ impl CryptoProvider for FrostEd25519Provider {
         }]))
     }
 
+    /// See [`user_share`]: signs for `X_u = A_u + X_net + tau_u*G` with a
+    /// registered user ([`FrostEd25519Provider::register_user`]). Refuses an
+    /// unregistered user (`NotFound`), no identity key (`UnsupportedCapability`),
+    /// a peer validator without an identity key, a validator-only set unless
+    /// the user opted in to network delegation, fewer than `t` validators, an
+    /// agent capability that does not cover the slot's network or is spent,
+    /// and public user state that does not add up to the address key. Round
+    /// 2 claims the nonce slot before consuming the one-time record.
+    fn start_user_signing_session(
+        &self,
+        session_id: &SigningSessionId,
+        key_id: &KeyId,
+        payload: &NativeSigningPayload,
+        participants: &[ParticipantId],
+        user: &UserParty,
+        ledger: &dyn OneTimeStateLedger,
+        signer_generation: Epoch,
+    ) -> OicResult<ProtocolStep> {
+        self.start_user_session(session_id, key_id, payload, participants, user, ledger, signer_generation)
+    }
+
     fn advance_protocol(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
         let mut sessions = self.sessions.lock();
         let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
@@ -703,8 +747,9 @@ impl CryptoProvider for FrostEd25519Provider {
         if message.session_id != *session_id || message.key_id != s.key_id || message.key_epoch != s.key_epoch {
             return Err(OicError::scope("peer message session/key/epoch does not match the session"));
         }
-        if message.protocol_version != PROTOCOL_VERSION {
-            return Err(OicError::invalid_request(format!("protocol_version must be {PROTOCOL_VERSION}")));
+        let version = if s.user.is_some() { user_share::USER_PROTOCOL_VERSION } else { PROTOCOL_VERSION };
+        if message.protocol_version != version {
+            return Err(OicError::invalid_request(format!("protocol_version must be {version}")));
         }
         if message.to.as_ref().is_some_and(|to| *to != self.participant) {
             return Err(OicError::scope("peer message is addressed to another participant"));
@@ -733,7 +778,11 @@ impl CryptoProvider for FrostEd25519Provider {
                 if s.peer_commitments.contains_key(&message.from) {
                     return Err(OicError::resource_conflict(format!("duplicate round-1 commitment from {}", message.from)));
                 }
-                let c = SigningCommitments::deserialize(message.payload.as_slice()).map_err(|e| frost_err("signing commitments", e))?;
+                let bytes = match &s.user {
+                    Some(ctx) => user_share::open_round1(ctx, session_id, &s.key_id, s.payload.message_or_digest.as_slice(), message)?,
+                    None => message.payload.clone(),
+                };
+                let c = SigningCommitments::deserialize(bytes.as_slice()).map_err(|e| frost_err("signing commitments", e))?;
                 s.peer_commitments.insert(message.from.clone(), c);
                 s.last_sequence.insert(message.from.clone(), message.sequence);
                 Ok(ProtocolStep::Waiting)
@@ -759,6 +808,12 @@ impl CryptoProvider for FrostEd25519Provider {
                 }
                 s.last_sequence.insert(message.from.clone(), message.sequence);
 
+                if let Some(ctx) = &s.user {
+                    if let Err(e) = self.spend_user_session(&s.key_id, ctx, s.payload.message_or_digest.as_slice(), ledger) {
+                        s.abort(format!("user session refused: {}", e.detail));
+                        return Err(e);
+                    }
+                }
                 // §6.3: durable consumption precedes the share.
                 let message_hash = sha256(s.payload.message_or_digest.as_slice());
                 if let Err(e) = ledger.consume(&s.record_id, message_hash) {
@@ -770,11 +825,14 @@ impl CryptoProvider for FrostEd25519Provider {
                     return Err(OicError::internal("session nonces missing"));
                 };
                 let mut nonces = nonces;
-                let signed = {
-                    let keys = self.keys.lock();
-                    match keys.get(&s.key_id) {
-                        Some(k) => frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e)),
-                        None => Err(not_found("share unloaded during session")),
+                let signed = match &s.user {
+                    Some(ctx) => frost::round2::sign(&pkg, &nonces, &ctx.adhoc.key_package).map_err(|e| frost_err("round2 sign", e)),
+                    None => {
+                        let keys = self.keys.lock();
+                        match keys.get(&s.key_id) {
+                            Some(k) => frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e)),
+                            None => Err(not_found("share unloaded during session")),
+                        }
                     }
                 };
                 nonces.zeroize();
@@ -802,6 +860,9 @@ impl CryptoProvider for FrostEd25519Provider {
                 .signing_package
                 .clone()
                 .ok_or_else(|| OicError::invalid_request("this instance holds no signing package for the session (it has not signed it)"))?;
+            if let Some(ctx) = &s.user {
+                return user_share::aggregate_adhoc(&pkg, &s.ids, &ctx.adhoc.public, &ctx.address_key, s.payload.message_or_digest.as_slice(), shares);
+            }
             (pkg, s.ids.clone(), s.key_id.clone(), s.payload.message_or_digest.clone())
         };
         let (pkp, public_key) = {

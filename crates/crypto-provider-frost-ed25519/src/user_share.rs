@@ -1,0 +1,1739 @@
+//! # Super wallet user share for FROST(Ed25519)
+//!
+//! **Not audited; never use with real funds.** The ad-hoc key packages below
+//! are new usage of FROST, outside the RFC 9591 analysis; a specialist
+//! cryptography review of this module and the exact `frost-ed25519` release
+//! comes before any funded use.
+//!
+//! A user's Solana key is `X_u = A_u + X_net + tau_u*G`:
+//!
+//! * `a_u = H_c("SW/share/v1" || "ed25519" || root_id || s)`, held only by the
+//!   user ([`UserShareKey::derive`]); `A_u = a_u*G`.
+//! * `x_net`, shared t-of-n among the validators with the existing FROST
+//!   DKG ([`crate::run_dkg`]); `X_net` is the network key.
+//! * `tau_u = H_c("SW/tweak/v1" || "ed25519" || root_id)`, public.
+//!
+//! `H_c` is SHA-512 over `lp(tag) || lp("ed25519") || lp(field)...`
+//! ([`oic_crypto_provider::length_prefixed`]), reduced mod the group order.
+//!
+//! ## Signing: FROST unmodified on ad-hoc key packages
+//!
+//! The signing set is `S' = {user} ∪ T` with `|T| >= t` validators. Each
+//! party `j` has a weight `w_j`: the user's is `a_u + tau_u`, validator `i`'s
+//! is `lambda_i^T * (x_i + e_i)` (`lambda_i^T` its Lagrange coefficient at 0
+//! in `T`, `e_i` its share of any per-user addend from a rotation). The
+//! weights sum to the discrete log of `X_u`. Each party signs with the FROST
+//! signing share `s'_j = w_j * (lambda'_j)^-1`, where `lambda'_j` is its FROST
+//! Lagrange coefficient in `S'`, so `round2::sign` and `aggregate` from
+//! `frost-ed25519` run unchanged and produce a standard Ed25519 signature
+//! under `X_u`. Every verifying share `W_j * (lambda'_j)^-1` is computed from
+//! public points, so FROST cheater detection names a party that signs with
+//! the wrong share. Before signing, each party checks that the public
+//! weights add up to the registered address key.
+//!
+//! Neither side can sign alone: without the user party, validators refuse
+//! the session (unless the user opted in to network delegation) and their
+//! weights sum to `X_net`, not `X_u`; the user side refuses fewer than `t`
+//! validators and its weight alone is `a_u + tau_u`.
+//!
+//! ## Call sequence
+//!
+//! 1. Validators run the network DKG and each calls
+//!    [`crate::FrostEd25519Provider::set_identity_key`] plus
+//!    [`crate::FrostEd25519Provider::set_peer_identity`] for every peer.
+//! 2. The user derives [`ShareSecret`] (wallet signature or passkey PRF),
+//!    then [`UserShareKey::derive`], and sends [`UserShareKey::register`]'s
+//!    [`UserRegistration`] to every validator's
+//!    [`crate::FrostEd25519Provider::register_user`], which returns the
+//!    public [`UserKeyView`] (address key included).
+//! 3. The user builds a [`FrostEd25519UserSigner`] from its key and the view.
+//! 4. Per payload: each validator runs
+//!    `CryptoProvider::start_user_signing_session`, the user runs
+//!    [`FrostEd25519UserSigner::start_session`]; round-1 messages go to every
+//!    party; the coordinator builds the signing package from
+//!    [`user_round1_commitments`] with [`crate::build_signing_package`]; each
+//!    party answers round 2 with a share; a validator or the user aggregates.
+//! 5. The coordinator keeps a [`CoSignRecord`] naming the validators that
+//!    took part, each attested with its identity key.
+//!
+//! Rotation ([`UserShareKey::rotation_deal`]), opt-in network delegation
+//! ([`UserShareKey::network_delegation_deal`]), agent capabilities
+//! ([`crate::FrostEd25519Provider::grant_agent_capability`]) and committee
+//! changes ([`crate::FrostEd25519Provider::reshare_deal`] /
+//! [`crate::FrostEd25519Provider::reshare_receive`]) are below. The test file
+//! `tests/user_share.rs` runs each of them end to end.
+
+use crate::{frost_err, not_found, participant_identifier, FrostEd25519Provider, SessionState};
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
+use frost::keys::{KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
+use frost::round1::{SigningCommitments, SigningNonces};
+use frost::round2::SignatureShare;
+use frost::{Identifier, SigningKey, SigningPackage, VerifyingKey};
+use frost_ed25519 as frost;
+use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
+use oic_crypto_provider::*;
+use oic_domain_types::*;
+use parking_lot::Mutex;
+use rand_core::CryptoRngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Curve id `c` in the derivations.
+pub const CURVE_ID: &str = "ed25519";
+/// `PeerMessage.protocol_version` of user-party sessions (both rounds).
+pub const USER_PROTOCOL_VERSION: &str = "frost-ed25519-user/1";
+/// Context of a rotation authorization.
+pub const ROTATE_CONTEXT: &str = "SW/rotate/v1";
+/// Context of an opt-in network delegation authorization.
+pub const DELEGATE_NETWORK_CONTEXT: &str = "SW/delegate-network/v1";
+/// Context of a validator's round-1 co-sign attestation.
+pub const CO_SIGN_CONTEXT: &str = "SW/co-sign/v1";
+
+// ---------------------------------------------------------------------------
+// Scalar and point helpers (public data travels as 32-byte encodings)
+// ---------------------------------------------------------------------------
+
+fn hash_to_scalar(tag: &str, fields: &[&[u8]]) -> Scalar {
+    let mut all: Vec<&[u8]> = vec![tag.as_bytes(), CURVE_ID.as_bytes()];
+    all.extend_from_slice(fields);
+    let mut input = Zeroizing::new(length_prefixed(&all));
+    let wide: [u8; 64] = Sha512::digest(input.as_slice()).into();
+    input.zeroize();
+    Scalar::from_bytes_mod_order_wide(&wide)
+}
+
+fn scalar_from_bytes(bytes: &[u8]) -> OicResult<Scalar> {
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| OicError::invalid_request("scalar must be 32 bytes"))?;
+    Option::<Scalar>::from(Scalar::from_canonical_bytes(arr)).ok_or_else(|| OicError::invalid_request("scalar is not canonical"))
+}
+
+/// Decode a public point: canonical encoding, not the identity, prime order.
+fn point_from_bytes(bytes: &[u8]) -> OicResult<EdwardsPoint> {
+    let c = CompressedEdwardsY::from_slice(bytes).map_err(|_| OicError::invalid_request("point must be 32 bytes"))?;
+    let p = c.decompress().ok_or_else(|| OicError::invalid_request("point does not decode"))?;
+    if p.compress() != c || p.is_identity() || !p.is_torsion_free() {
+        return Err(OicError::invalid_request("point is non-canonical, the identity, or not in the prime-order subgroup"));
+    }
+    Ok(p)
+}
+
+fn point_bytes(p: &EdwardsPoint) -> [u8; 32] {
+    p.compress().to_bytes()
+}
+
+fn id_scalar(id: &Identifier) -> OicResult<Scalar> {
+    scalar_from_bytes(&id.serialize())
+}
+
+/// Lagrange coefficient at 0 of `me` within `set`.
+fn lagrange_at_zero(set: &BTreeSet<Identifier>, me: &Identifier) -> OicResult<Scalar> {
+    let xj = id_scalar(me)?;
+    let (mut num, mut den) = (Scalar::ONE, Scalar::ONE);
+    for k in set {
+        if k == me {
+            continue;
+        }
+        let xk = id_scalar(k)?;
+        num *= xk;
+        den *= xk - xj;
+    }
+    if den == Scalar::ZERO {
+        return Err(OicError::invalid_request("duplicate identifiers in a signing set"));
+    }
+    Ok(num * den.invert())
+}
+
+fn public_tweak(root_id: &RootId) -> OicResult<Scalar> {
+    let tau = hash_to_scalar(TWEAK_TAG, &[root_id.as_bytes()]);
+    if tau == Scalar::ZERO {
+        return Err(OicError::invalid_request("public tweak is zero for this root id"));
+    }
+    Ok(tau)
+}
+
+/// `tau_u * G` for `root_id` (public), as 32 bytes.
+pub fn public_tweak_point(root_id: &RootId) -> OicResult<[u8; 32]> {
+    Ok(point_bytes(&EdwardsPoint::mul_base(&public_tweak(root_id)?)))
+}
+
+fn verify_user_signature(point: &[u8], statement: &[u8], signature: &[u8]) -> OicResult<()> {
+    let vk = VerifyingKey::deserialize(point).map_err(|e| frost_err("user point", e))?;
+    let sig = frost::Signature::deserialize(signature).map_err(|e| OicError::invalid_signature(format!("user signature: {e}")))?;
+    vk.verify(statement, &sig).map_err(|_| OicError::invalid_signature("user signature does not verify under the user point"))
+}
+
+fn vss_coefficients(commitment: &[u8]) -> OicResult<(VerifiableSecretSharingCommitment, Vec<Vec<u8>>)> {
+    let c = VerifiableSecretSharingCommitment::deserialize_whole(commitment).map_err(|e| frost_err("share commitment", e))?;
+    let coeffs = c.serialize().map_err(|e| frost_err("share commitment", e))?;
+    Ok((c, coeffs))
+}
+
+/// Coefficient-wise sum of two VSS commitments of equal degree.
+fn add_commitments(a: &[u8], b: &[u8]) -> OicResult<Bytes> {
+    let (_, ac) = vss_coefficients(a)?;
+    let (_, bc) = vss_coefficients(b)?;
+    if ac.len() != bc.len() {
+        return Err(OicError::invalid_request("share commitments have different thresholds"));
+    }
+    let mut out = Vec::with_capacity(ac.len() * 32);
+    for (x, y) in ac.iter().zip(&bc) {
+        out.extend_from_slice(&point_bytes(&(point_from_bytes(x)? + point_from_bytes(y)?)));
+    }
+    Ok(Bytes(out))
+}
+
+fn committee_ids(committee: &[ParticipantId]) -> OicResult<BTreeMap<ParticipantId, Identifier>> {
+    committee.iter().map(|p| participant_identifier(p).map(|i| (p.clone(), i))).collect()
+}
+
+/// Each committee member's 32-byte share of one dealt secret.
+type DealtShares = BTreeMap<ParticipantId, Zeroizing<[u8; 32]>>;
+/// Picks one dealer's commitment and this member's sub-share.
+type PickShare<'a> = &'a dyn Fn(&ReshareDeal) -> OicResult<(Bytes, Zeroizing<[u8; 32]>)>;
+
+/// Split `secret` t-of-n over `committee` with FROST's `split`; returns the
+/// whole commitment and each member's share.
+fn deal<R: CryptoRngCore + ?Sized>(
+    secret: &Scalar,
+    committee: &[ParticipantId],
+    threshold: u16,
+    rng: &mut R,
+) -> OicResult<(Bytes, DealtShares)> {
+    let ids = committee_ids(committee)?;
+    let list: Vec<Identifier> = committee.iter().map(|p| ids[p]).collect();
+    let key = SigningKey::deserialize(&secret.to_bytes()).map_err(|e| frost_err("dealt secret", e))?;
+    let mut r = rng;
+    let (shares, _) = frost::keys::split(&key, committee.len() as u16, threshold, frost::keys::IdentifierList::Custom(&list), &mut r)
+        .map_err(|e| frost_err("split", e))?;
+    let mut commitment = None;
+    let mut out = BTreeMap::new();
+    for p in committee {
+        let s = shares.get(&ids[p]).ok_or_else(|| OicError::internal("split omitted a share"))?;
+        commitment = Some(s.commitment().serialize_whole().map_err(|e| frost_err("share commitment", e))?);
+        let bytes: [u8; 32] = s.signing_share().serialize().try_into().map_err(|_| OicError::internal("share is not 32 bytes"))?;
+        out.insert(p.clone(), Zeroizing::new(bytes));
+    }
+    Ok((Bytes(commitment.ok_or_else(|| OicError::invalid_request("empty committee"))?), out))
+}
+
+/// Check a dealt share against its commitment; returns the share scalar.
+fn check_dealt_share(me: Identifier, share: &[u8], commitment: &VerifiableSecretSharingCommitment) -> OicResult<Scalar> {
+    let signing = SigningShare::deserialize(share).map_err(|e| frost_err("dealt share", e))?;
+    SecretShare::new(me, signing, commitment.clone())
+        .verify()
+        .map_err(|_| OicError::scope("dealt share does not match the dealer's commitment"))?;
+    scalar_from_bytes(share)
+}
+
+// ---------------------------------------------------------------------------
+// Share secret sources, derivation, registration
+// ---------------------------------------------------------------------------
+
+/// Root id of a Solana wallet: [`RootId::from_canonical_address`] of the
+/// base58 encoding of its 32-byte Ed25519 public key.
+pub fn solana_root_id(wallet_public_key: &[u8; 32]) -> OicResult<RootId> {
+    RootId::from_canonical_address(&bs58::encode(wallet_public_key).into_string())
+}
+
+/// Wallet share source for an Ed25519 wallet `W` (Solana): verifies both
+/// signatures of `M(W)` with `ed25519-dalek` `verify_strict`, then calls
+/// [`ShareSecret::from_wallet_signatures`], which refuses two different
+/// signatures. A threshold Ed25519 wallet (RFC 9591) signs with fresh nonces
+/// each time and is refused. Test: `share_secret_sources_and_derivation`.
+pub fn share_secret_from_ed25519_wallet(wallet_public_key: &[u8; 32], message: &[u8], first: &[u8], second: &[u8]) -> OicResult<ShareSecret> {
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(wallet_public_key).map_err(|_| OicError::invalid_request("invalid wallet public key"))?;
+    for sig in [first, second] {
+        let sig = ed25519_dalek::Signature::from_slice(sig).map_err(|_| OicError::invalid_signature("wallet signature must be 64 bytes"))?;
+        vk.verify_strict(message, &sig).map_err(|_| OicError::invalid_signature("wallet signature of M(W) does not verify"))?;
+    }
+    ShareSecret::from_wallet_signatures(first, second)
+}
+
+/// The user's Ed25519 share `a_u`. Zeroized on drop; `Debug` is redacted.
+///
+/// Use: [`UserShareKey::derive`] from the root id and the [`ShareSecret`],
+/// then [`UserShareKey::register`] with every validator. Keep it on the
+/// user's device (or the agent under an [`AgentCapability`]); never give it
+/// to the validators except through the opt-in
+/// [`UserShareKey::network_delegation_deal`].
+pub struct UserShareKey {
+    a: Scalar,
+}
+
+impl Drop for UserShareKey {
+    fn drop(&mut self) {
+        self.a.zeroize();
+    }
+}
+
+impl fmt::Debug for UserShareKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserShareKey([REDACTED])")
+    }
+}
+
+impl UserShareKey {
+    /// `a_u = H_c("SW/share/v1" || "ed25519" || root_id || s)`; refuses a zero result.
+    pub fn derive(root_id: &RootId, secret: &ShareSecret) -> OicResult<UserShareKey> {
+        let a = hash_to_scalar(SHARE_TAG, &[root_id.as_bytes(), secret.as_bytes()]);
+        if a == Scalar::ZERO {
+            return Err(OicError::invalid_request("derived user share is zero"));
+        }
+        Ok(UserShareKey { a })
+    }
+
+    /// `A_u = a_u*G`, 32 bytes.
+    pub fn user_point(&self) -> [u8; 32] {
+        point_bytes(&EdwardsPoint::mul_base(&self.a))
+    }
+
+    fn signing_key(&self) -> OicResult<SigningKey> {
+        SigningKey::deserialize(&self.a.to_bytes()).map_err(|e| frost_err("user share", e))
+    }
+
+    fn sign<R: CryptoRngCore + ?Sized>(&self, statement: &[u8], rng: &mut R) -> OicResult<Bytes> {
+        let sig = self.signing_key()?.sign(rng, statement);
+        Ok(Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?))
+    }
+
+    /// The registration: `A_u` plus a Schnorr proof of knowledge of `a_u`
+    /// (an Ed25519 signature by `a_u`) over
+    /// `lp("SW/register/v1") || lp("ed25519") || lp(root_id) || lp(A_u)`.
+    /// The proof stops a rogue point such as `A_u = Y - X_net - tau_u*G`,
+    /// whose discrete log the registrant does not know.
+    pub fn register<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, rng: &mut R) -> OicResult<UserRegistration> {
+        let point = self.user_point();
+        let proof = self.sign(&registration_statement(root_id, &point), rng)?;
+        Ok(UserRegistration { root_id: *root_id, user_point: Bytes(point.to_vec()), proof })
+    }
+
+    /// Sign an [`AgentCapability`] for
+    /// [`crate::FrostEd25519Provider::grant_agent_capability`].
+    pub fn sign_agent_capability<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, capability: &AgentCapability, rng: &mut R) -> OicResult<Bytes> {
+        self.sign(&capability.statement(root_id), rng)
+    }
+
+    /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
+    /// address: deals `d = a_old - a_new` t-of-n to `view.committee` with
+    /// FROST `split`, registers `new` with a fresh proof, and authorizes both
+    /// with a signature by `a_old`. Send [`UserDeal::public`] to every
+    /// validator and each validator only its own entry of
+    /// [`UserDeal::shares`], over an encrypted channel; each calls
+    /// [`crate::FrostEd25519Provider::accept_user_deal`]. Then build a new
+    /// [`FrostEd25519UserSigner`] from `new` and the returned view. Refuses
+    /// `new == self` and users in network delegation. Recovery is this same
+    /// call with `new` derived from a backup factor that passed
+    /// [`check_recovery_factor`].
+    pub fn rotation_deal<R: CryptoRngCore + ?Sized>(&self, new: &UserShareKey, view: &UserKeyView, rng: &mut R) -> OicResult<UserDeal> {
+        if view.network_delegated {
+            return Err(OicError::unsupported("rotation of a network-delegated user is not supported"));
+        }
+        let mut d = self.a - new.a;
+        if d == Scalar::ZERO {
+            return Err(OicError::invalid_request("the new share equals the old share"));
+        }
+        let dealt = deal(&d, &view.committee, view.threshold, rng);
+        d.zeroize();
+        let (commitment, shares) = dealt?;
+        let registration = new.register(&view.root_id, rng)?;
+        let kind = UserDealKind::Rotation { new_registration: registration };
+        let authorization = self.sign(&deal_statement(&view.root_id, &kind, &commitment), rng)?;
+        Ok(UserDeal { public: UserDealPublic { root_id: view.root_id, kind, commitment, authorization }, shares })
+    }
+
+    /// Opt-in network delegation: deals `a_u` t-of-n to `view.committee`, so
+    /// the validators can then sign for `X_u` without the user (the
+    /// quorum-trust model). Delivered and accepted like
+    /// [`UserShareKey::rotation_deal`]. It cannot be undone except by moving
+    /// funds; only call it on an explicit user choice.
+    pub fn network_delegation_deal<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<UserDeal> {
+        if view.network_delegated {
+            return Err(OicError::resource_conflict("network delegation is already active"));
+        }
+        let (commitment, shares) = deal(&self.a, &view.committee, view.threshold, rng)?;
+        let kind = UserDealKind::NetworkDelegation;
+        let authorization = self.sign(&deal_statement(&view.root_id, &kind, &commitment), rng)?;
+        Ok(UserDeal { public: UserDealPublic { root_id: view.root_id, kind, commitment, authorization }, shares })
+    }
+}
+
+fn registration_statement(root_id: &RootId, point: &[u8]) -> Vec<u8> {
+    length_prefixed(&[REGISTER_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), point])
+}
+
+/// A user's registration of `A_u`: see [`UserShareKey::register`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRegistration {
+    pub root_id: RootId,
+    /// `A_u`, 32 bytes.
+    pub user_point: Bytes,
+    /// Ed25519 signature by `a_u` over the registration statement, 64 bytes.
+    pub proof: Bytes,
+}
+
+impl UserRegistration {
+    /// Check the proof of knowledge. Refuses (`InvalidSignature` or
+    /// `InvalidRequest`) a point that is not a valid prime-order point, or a
+    /// proof that does not verify for this root id and point.
+    pub fn verify(&self) -> OicResult<()> {
+        point_from_bytes(self.user_point.as_slice())?;
+        verify_user_signature(self.user_point.as_slice(), &registration_statement(&self.root_id, self.user_point.as_slice()), self.proof.as_slice())
+    }
+}
+
+/// What a [`UserDeal`] does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserDealKind {
+    /// Rotation to the registered new point; the dealt secret is `a_old - a_new`.
+    Rotation { new_registration: UserRegistration },
+    /// Opt-in network delegation; the dealt secret is `a_u`.
+    NetworkDelegation,
+}
+
+fn deal_statement(root_id: &RootId, kind: &UserDealKind, commitment: &Bytes) -> Vec<u8> {
+    match kind {
+        UserDealKind::Rotation { new_registration } => length_prefixed(&[
+            ROTATE_CONTEXT.as_bytes(),
+            CURVE_ID.as_bytes(),
+            root_id.as_bytes(),
+            new_registration.user_point.as_slice(),
+            commitment.as_slice(),
+        ]),
+        UserDealKind::NetworkDelegation => {
+            length_prefixed(&[DELEGATE_NETWORK_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), commitment.as_slice()])
+        }
+    }
+}
+
+/// Public part of a user deal: every validator must receive the same one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDealPublic {
+    pub root_id: RootId,
+    pub kind: UserDealKind,
+    /// FROST VSS commitment of the dealt polynomial (`serialize_whole`).
+    pub commitment: Bytes,
+    /// Signature by the current user share over the deal statement.
+    pub authorization: Bytes,
+}
+
+/// A user deal: the public part and one secret share per committee member.
+/// `Debug` is redacted; there is deliberately no `Serialize`.
+pub struct UserDeal {
+    pub public: UserDealPublic,
+    pub shares: BTreeMap<ParticipantId, Zeroizing<[u8; 32]>>,
+}
+
+impl fmt::Debug for UserDeal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserDeal([REDACTED])")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public per-user state and the ad-hoc packages
+// ---------------------------------------------------------------------------
+
+/// Everything public about one user's key under one network key. Validators
+/// return it from [`crate::FrostEd25519Provider::register_user`] and
+/// [`crate::FrostEd25519Provider::user_view`]; the user builds its
+/// [`FrostEd25519UserSigner`] from it. Fetch it from several validators and
+/// compare before trusting it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserKeyView {
+    pub root_id: RootId,
+    pub network_key_id: KeyId,
+    pub key_epoch: Epoch,
+    pub committee: Vec<ParticipantId>,
+    pub threshold: u16,
+    /// Serialized FROST `PublicKeyPackage` of the network key.
+    pub network_public_package: Bytes,
+    /// Current `A_u`.
+    pub user_point: Bytes,
+    /// `X_u = A_u(at registration) + X_net + tau_u*G`; it never changes.
+    pub address_key: Bytes,
+    /// VSS commitment of the validators' per-user addend (sum of rotation
+    /// deltas and any delegated share); empty when there is none.
+    pub addend_commitment: Bytes,
+    pub network_delegated: bool,
+}
+
+impl UserKeyView {
+    /// The address key as an Ed25519 [`PublicKey`]; the Solana address is its base58.
+    pub fn address_public_key(&self) -> PublicKey {
+        PublicKey { scheme: SchemeId::Ed25519Pure, bytes: self.address_key.clone() }
+    }
+
+    /// The per-user key id (`required_key_id` of this user's payloads).
+    pub fn user_key_id(&self) -> UserKeyId {
+        UserKeyId::new(self.root_id, SchemeId::Ed25519Pure)
+    }
+}
+
+pub(crate) enum OwnWeight<'a> {
+    User(&'a Scalar),
+    Validator { participant: &'a ParticipantId, share: Scalar, addend: Option<Scalar> },
+}
+
+pub(crate) struct Adhoc {
+    pub(crate) key_package: KeyPackage,
+    pub(crate) public: PublicKeyPackage,
+    pub(crate) ids: BTreeMap<ParticipantId, Identifier>,
+}
+
+impl Drop for Adhoc {
+    fn drop(&mut self) {
+        self.key_package.zeroize();
+    }
+}
+
+/// Build this party's ad-hoc FROST key package and the session's ad-hoc
+/// public key package (see the module docs for the math).
+pub(crate) fn build_adhoc(view: &UserKeyView, user: Option<&ParticipantId>, validators: &[ParticipantId], me: OwnWeight<'_>) -> OicResult<Adhoc> {
+    let tau = public_tweak(&view.root_id)?;
+    let net = PublicKeyPackage::deserialize(view.network_public_package.as_slice()).map_err(|e| frost_err("network public key package", e))?;
+    let committee = committee_ids(&view.committee)?;
+    let addend = if view.addend_commitment.as_slice().is_empty() {
+        None
+    } else {
+        let (c, _) = vss_coefficients(view.addend_commitment.as_slice())?;
+        let set: BTreeSet<Identifier> = committee.values().copied().collect();
+        Some(PublicKeyPackage::from_commitment(&set, &c).map_err(|e| frost_err("addend commitment", e))?)
+    };
+
+    let mut ids = BTreeMap::new();
+    let mut t_set = BTreeSet::new();
+    for v in validators {
+        let id = *committee.get(v).ok_or_else(|| OicError::scope(format!("{v} is not in the network committee")))?;
+        if ids.insert(v.clone(), id).is_some() {
+            return Err(OicError::invalid_request(format!("duplicate participant {v}")));
+        }
+        t_set.insert(id);
+    }
+    if t_set.len() < view.threshold as usize {
+        return Err(OicError::invalid_request(format!("{} validators is below the network threshold {}", t_set.len(), view.threshold)));
+    }
+    let user_id = match user {
+        Some(_) if view.network_delegated => {
+            return Err(OicError::scope("this user is network-delegated: the validators already hold its share, so it signs without the user party"))
+        }
+        Some(u) => {
+            if *u != user_participant_id(&view.root_id) {
+                return Err(OicError::scope("user participant does not belong to this root id"));
+            }
+            let id = participant_identifier(u)?;
+            if t_set.contains(&id) {
+                return Err(OicError::scope("user identifier collides with a validator identifier"));
+            }
+            ids.insert(u.clone(), id);
+            Some(id)
+        }
+        None if view.network_delegated => None,
+        None => {
+            return Err(OicError::scope(
+                "validators cannot sign for this user without the user party; network delegation is opt-in and not active",
+            ))
+        }
+    };
+
+    let tau_g = EdwardsPoint::mul_base(&tau);
+    let mut weights: BTreeMap<Identifier, EdwardsPoint> = BTreeMap::new();
+    if let Some(uid) = user_id {
+        weights.insert(uid, point_from_bytes(view.user_point.as_slice())? + tau_g);
+    }
+    for id in &t_set {
+        let lam = lagrange_at_zero(&t_set, id)?;
+        let xi = net.verifying_shares().get(id).ok_or_else(|| OicError::scope("network package lacks a validator's verifying share"))?;
+        let mut p = point_from_bytes(&xi.serialize().map_err(|e| frost_err("verifying share", e))?)?;
+        if let Some(a) = &addend {
+            let ei = a.verifying_shares().get(id).ok_or_else(|| OicError::internal("addend lacks a validator"))?;
+            p += point_from_bytes(&ei.serialize().map_err(|e| frost_err("addend share", e))?)?;
+        }
+        let mut w = p * lam;
+        if user_id.is_none() {
+            w += tau_g * lam;
+        }
+        weights.insert(*id, w);
+    }
+    let sum: EdwardsPoint = weights.values().sum();
+    if point_bytes(&sum).as_slice() != view.address_key.as_slice() {
+        return Err(OicError::scope("public user key state does not add up to the registered address key"));
+    }
+
+    let all: BTreeSet<Identifier> = ids.values().copied().collect();
+    let mut inv = BTreeMap::new();
+    let mut verifying = BTreeMap::new();
+    for id in &all {
+        let l = lagrange_at_zero(&all, id)?.invert();
+        let y = weights[id] * l;
+        verifying.insert(*id, VerifyingShare::deserialize(&point_bytes(&y)).map_err(|e| frost_err("ad-hoc verifying share", e))?);
+        inv.insert(*id, l);
+    }
+    let vk = VerifyingKey::deserialize(view.address_key.as_slice()).map_err(|e| frost_err("address key", e))?;
+    let public = PublicKeyPackage::new(verifying.clone(), vk);
+
+    let (my_id, mut weight) = match me {
+        OwnWeight::User(a) => (user_id.ok_or_else(|| OicError::scope("the user party is not in the signing set"))?, a + tau),
+        OwnWeight::Validator { participant, share, addend } => {
+            let id = *ids.get(participant).ok_or_else(|| OicError::scope("this participant is not in the signing set"))?;
+            let lam = lagrange_at_zero(&t_set, &id)?;
+            let mut x = share + addend.unwrap_or(Scalar::ZERO);
+            if user_id.is_none() {
+                x += tau;
+            }
+            let w = lam * x;
+            x.zeroize();
+            (id, w)
+        }
+    };
+    let mut secret = weight * inv[&my_id];
+    weight.zeroize();
+    let own_public = point_bytes(&EdwardsPoint::mul_base(&secret));
+    let expected = verifying[&my_id].serialize().map_err(|e| frost_err("ad-hoc verifying share", e))?;
+    if own_public.as_slice() != expected.as_slice() {
+        secret.zeroize();
+        return Err(OicError::scope("this party's share does not match the registered public state"));
+    }
+    let signing = SigningShare::deserialize(&secret.to_bytes()).map_err(|e| frost_err("ad-hoc signing share", e));
+    secret.zeroize();
+    let key_package = KeyPackage::new(my_id, signing?, verifying[&my_id], vk, all.len() as u16);
+    Ok(Adhoc { key_package, public, ids })
+}
+
+// ---------------------------------------------------------------------------
+// Round 1 payload and attributable co-signing
+// ---------------------------------------------------------------------------
+
+/// Round-1 payload of a user session: the FROST commitments and, from a
+/// validator, its identity-key attestation (empty from the user).
+#[derive(Serialize, Deserialize)]
+struct UserRound1 {
+    commitments: Bytes,
+    attestation: Bytes,
+}
+
+/// The serialized FROST `SigningCommitments` inside a user-session round-1
+/// message. Coordinator use: collect these from every party's round-1
+/// message and pass them to [`crate::build_signing_package`].
+pub fn user_round1_commitments(message: &PeerMessage) -> OicResult<Bytes> {
+    Ok(decode_round1(message)?.commitments)
+}
+
+fn decode_round1(message: &PeerMessage) -> OicResult<UserRound1> {
+    if message.protocol_version != USER_PROTOCOL_VERSION || message.round != 1 {
+        return Err(OicError::invalid_request(format!("not a {USER_PROTOCOL_VERSION} round-1 message")));
+    }
+    from_canonical_bytes(message.payload.as_slice())
+}
+
+/// Bytes a validator signs with its identity key in round 1:
+/// `lp("SW/co-sign/v1") || lp(session) || lp(network key) || lp(user key id) ||
+/// lp(slot id) || lp(SHA-256(message)) || lp(participant) || lp(commitments)`.
+pub fn co_sign_statement(
+    session_id: &SigningSessionId,
+    network_key_id: &KeyId,
+    user_key: &UserKeyId,
+    slot: &NativeNonceSlot,
+    message_hash: &Hash32,
+    participant: &ParticipantId,
+    commitments: &[u8],
+) -> Vec<u8> {
+    let user_key = user_key.key_id();
+    length_prefixed(&[
+        CO_SIGN_CONTEXT.as_bytes(),
+        session_id.as_str().as_bytes(),
+        network_key_id.as_str().as_bytes(),
+        user_key.as_str().as_bytes(),
+        slot.slot_id().as_bytes(),
+        &message_hash.0,
+        participant.as_str().as_bytes(),
+        commitments,
+    ])
+}
+
+fn verify_identity(identity: &ed25519_dalek::VerifyingKey, statement: &[u8], attestation: &[u8]) -> OicResult<()> {
+    let sig = ed25519_dalek::Signature::from_slice(attestation).map_err(|_| OicError::invalid_signature("attestation must be 64 bytes"))?;
+    identity.verify_strict(statement, &sig).map_err(|_| OicError::invalid_signature("co-sign attestation does not verify"))
+}
+
+/// One validator's attested round-1 commitment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoSignEntry {
+    pub participant: ParticipantId,
+    pub commitments: Bytes,
+    pub attestation: Bytes,
+}
+
+/// Which validators took part in one user signing session. The
+/// destination chain only sees one anonymous Ed25519 signature; this record
+/// names the co-signers, each by an Ed25519 identity-key signature over its
+/// own commitment ([`co_sign_statement`]).
+///
+/// Use: after round 1, [`CoSignRecord::collect`] from the round-1 messages;
+/// after aggregation, [`CoSignRecord::verify`] against the roster's identity
+/// keys and the signing package that produced the signature. Test:
+/// `co_sign_record_names_each_validator_and_refuses_forgery`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoSignRecord {
+    pub session_id: SigningSessionId,
+    pub network_key_id: KeyId,
+    pub user_key: UserKeyId,
+    pub nonce_slot: NativeNonceSlot,
+    pub message_hash: Hash32,
+    pub entries: Vec<CoSignEntry>,
+}
+
+impl CoSignRecord {
+    /// Build the record from a session's round-1 messages (the user's own
+    /// message is skipped). Refuses malformed or duplicate messages.
+    pub fn collect(session_id: &SigningSessionId, network_key_id: &KeyId, user: &UserParty, message: &[u8], round1: &[PeerMessage]) -> OicResult<CoSignRecord> {
+        let mut entries: BTreeMap<ParticipantId, CoSignEntry> = BTreeMap::new();
+        for m in round1.iter().filter(|m| m.from != user.participant) {
+            let r = decode_round1(m)?;
+            let entry = CoSignEntry { participant: m.from.clone(), commitments: r.commitments, attestation: r.attestation };
+            if entries.insert(m.from.clone(), entry).is_some() {
+                return Err(OicError::invalid_request(format!("duplicate round-1 message from {}", m.from)));
+            }
+        }
+        Ok(CoSignRecord {
+            session_id: session_id.clone(),
+            network_key_id: network_key_id.clone(),
+            user_key: user.key,
+            nonce_slot: user.nonce_slot.clone(),
+            message_hash: sha256(message),
+            entries: entries.into_values().collect(),
+        })
+    }
+
+    /// Check every attestation against `identities` (participant → Ed25519
+    /// identity public key), check that the signing package signs this
+    /// message with exactly these commitments plus the user's, and return
+    /// the validators that took part. Refuses (`InvalidSignature` or
+    /// `ScopeMismatch`) a bad attestation, an unknown validator, a commitment
+    /// that differs from the package, or a package participant with no entry.
+    pub fn verify(&self, identities: &BTreeMap<ParticipantId, [u8; 32]>, signing_package: &Bytes) -> OicResult<Vec<ParticipantId>> {
+        let pkg = SigningPackage::deserialize(signing_package.as_slice()).map_err(|e| frost_err("signing package", e))?;
+        if sha256(pkg.message()) != self.message_hash {
+            return Err(OicError::scope("signing package signs a different message than the record"));
+        }
+        let user = user_participant_id(&self.user_key.root_id);
+        let mut expected: BTreeSet<Identifier> = pkg.signing_commitments().keys().copied().collect();
+        expected.remove(&participant_identifier(&user)?);
+        let mut seen = BTreeSet::new();
+        for e in &self.entries {
+            let key = identities.get(&e.participant).ok_or_else(|| OicError::scope(format!("{} has no identity key in the roster", e.participant)))?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| OicError::invalid_request("invalid identity key"))?;
+            let statement =
+                co_sign_statement(&self.session_id, &self.network_key_id, &self.user_key, &self.nonce_slot, &self.message_hash, &e.participant, e.commitments.as_slice());
+            verify_identity(&key, &statement, e.attestation.as_slice())?;
+            let id = participant_identifier(&e.participant)?;
+            let c = SigningCommitments::deserialize(e.commitments.as_slice()).map_err(|err| frost_err("signing commitments", err))?;
+            if pkg.signing_commitment(&id) != Some(c) {
+                return Err(OicError::scope(format!("commitment attested by {} is not the one in the signing package", e.participant)));
+            }
+            seen.insert(id);
+        }
+        if seen != expected {
+            return Err(OicError::scope("a validator in the signing package has no attested commitment"));
+        }
+        Ok(self.entries.iter().map(|e| e.participant.clone()).collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passkey approval (user side)
+// ---------------------------------------------------------------------------
+
+/// An enrolled passkey whose assertion approves each user-side signing
+/// session. The challenge is [`user_session_approval_hash`]; verification is
+/// `oic_webauthn::verify_assertion` (UP and UV required, exact RP id and
+/// origins, ES256).
+///
+/// Use: [`PasskeyApprover::new`] at enrollment (refuses an invalid key or
+/// configuration), then [`FrostEd25519UserSigner::with_passkey`]. This is an
+/// approval passkey; the PRF share source, if used, comes from a separate
+/// `get` call, because `oic-webauthn` refuses authenticator data with
+/// extensions.
+#[derive(Clone, Debug)]
+pub struct PasskeyApprover {
+    public_key_sec1: Vec<u8>,
+    rp_id: String,
+    allowed_origins: Vec<String>,
+}
+
+impl PasskeyApprover {
+    /// Enroll a P-256 passkey (SEC1 public key), its RP id and exact origins.
+    pub fn new(public_key_sec1: Vec<u8>, rp_id: impl Into<String>, allowed_origins: Vec<String>) -> OicResult<PasskeyApprover> {
+        let approver = PasskeyApprover { public_key_sec1, rp_id: rp_id.into(), allowed_origins };
+        let origins: Vec<&str> = approver.allowed_origins.iter().map(String::as_str).collect();
+        oic_webauthn::validate_credential(&approver.credential(&origins))
+            .map_err(|e| OicError::invalid_request(format!("passkey enrollment refused: {e}")))?;
+        Ok(approver)
+    }
+
+    fn credential<'a>(&'a self, origins: &'a [&'a str]) -> oic_webauthn::EnrolledCredential<'a> {
+        oic_webauthn::EnrolledCredential { public_key_sec1: &self.public_key_sec1, rp_id: &self.rp_id, allowed_origins: origins }
+    }
+
+    /// Verify an assertion whose challenge is `statement`. Refuses with
+    /// `InvalidSignature` and the `oic_webauthn::Error` category.
+    pub fn verify(&self, statement: &Hash32, assertion: oic_webauthn::Assertion<'_>) -> OicResult<oic_webauthn::VerifiedAssertion> {
+        let origins: Vec<&str> = self.allowed_origins.iter().map(String::as_str).collect();
+        oic_webauthn::verify_assertion(&self.credential(&origins), &statement.0, assertion)
+            .map_err(|e| OicError::invalid_signature(format!("passkey approval refused: {e}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User side
+// ---------------------------------------------------------------------------
+
+struct UserSession {
+    party: UserParty,
+    message: Bytes,
+    adhoc: Adhoc,
+    nonces: Option<SigningNonces>,
+    own: SigningCommitments,
+    peers: BTreeMap<ParticipantId, SigningCommitments>,
+    last_sequence: BTreeMap<ParticipantId, u64>,
+    package: Option<SigningPackage>,
+    state: SessionState,
+}
+
+impl UserSession {
+    fn abort(&mut self, reason: String) {
+        if let Some(mut n) = self.nonces.take() {
+            n.zeroize();
+        }
+        self.state = SessionState::Aborted(reason);
+    }
+}
+
+impl Drop for UserSession {
+    fn drop(&mut self) {
+        if let Some(mut n) = self.nonces.take() {
+            n.zeroize();
+        }
+    }
+}
+
+/// The user's side of super wallet signing (device or agent): holds `a_u`
+/// and co-signs with any `t` validators.
+///
+/// Use: [`FrostEd25519UserSigner::new`] from the derived [`UserShareKey`]
+/// and the [`UserKeyView`] the validators returned; optionally
+/// [`FrostEd25519UserSigner::with_passkey`]. Per payload:
+/// [`FrostEd25519UserSigner::start_session`] (round-1 message), then
+/// [`FrostEd25519UserSigner::advance`] with every validator's round-1
+/// message and with the coordinator's round-2 signing package (returns the
+/// user's share), then [`FrostEd25519UserSigner::aggregate`] if the user
+/// aggregates. Before its share leaves, it claims the session's
+/// [`NativeNonceSlot`] in its own ledger, so it never co-signs a second
+/// payload for the same `(chain, account, nonce)`.
+pub struct FrostEd25519UserSigner {
+    participant: ParticipantId,
+    key: UserShareKey,
+    view: UserKeyView,
+    passkey: Option<PasskeyApprover>,
+    rng: Mutex<Box<dyn CryptoRngCore + Send>>,
+    sessions: Mutex<BTreeMap<SigningSessionId, UserSession>>,
+}
+
+impl FrostEd25519UserSigner {
+    /// Refuses (`ScopeMismatch`) a key whose point is not `view.user_point`.
+    pub fn new(key: UserShareKey, view: UserKeyView, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<FrostEd25519UserSigner> {
+        if key.user_point().as_slice() != view.user_point.as_slice() {
+            return Err(OicError::scope("this share is not the registered user share"));
+        }
+        Ok(FrostEd25519UserSigner { participant: user_participant_id(&view.root_id), key, view, passkey: None, rng: Mutex::new(rng), sessions: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// Require a verified passkey assertion for every session.
+    pub fn with_passkey(mut self, approver: PasskeyApprover) -> Self {
+        self.passkey = Some(approver);
+        self
+    }
+
+    /// `sw-user:<root hex>`.
+    pub fn participant(&self) -> &ParticipantId {
+        &self.participant
+    }
+
+    /// The public view this signer was built from.
+    pub fn view(&self) -> &UserKeyView {
+        &self.view
+    }
+
+    /// Start the user side of a session. `validators` is the validator part
+    /// of the signing set (at least the network threshold). When a passkey is
+    /// enrolled, `approval` must be an assertion whose challenge is
+    /// [`user_session_approval_hash`] of exactly this session; it is refused
+    /// otherwise. Also refuses: a payload not for this user's key id or not
+    /// `Ed25519Pure`, unknown validators, and a duplicate session id.
+    pub fn start_session(
+        &self,
+        session_id: &SigningSessionId,
+        payload: &NativeSigningPayload,
+        validators: &[ParticipantId],
+        slot: &NativeNonceSlot,
+        approval: Option<oic_webauthn::Assertion<'_>>,
+    ) -> OicResult<PeerMessage> {
+        let party = UserParty::new(self.view.user_key_id(), slot.clone());
+        if payload.scheme_id != SchemeId::Ed25519Pure || payload.required_key_id != party.key.key_id() {
+            return Err(OicError::scope("payload is not an Ed25519Pure payload for this user key"));
+        }
+        match (&self.passkey, approval) {
+            (Some(p), Some(a)) => {
+                let statement = user_session_approval_hash(session_id, &self.view.network_key_id, &party, payload.message_or_digest.as_slice(), validators);
+                p.verify(&statement, a)?;
+            }
+            (Some(_), None) => return Err(OicError::invalid_signature("a passkey approval is required for this session")),
+            (None, Some(_)) => return Err(OicError::invalid_request("no passkey is enrolled to check this approval")),
+            (None, None) => {}
+        }
+        let adhoc = build_adhoc(&self.view, Some(&self.participant), validators, OwnWeight::User(&self.key.a))?;
+        let mut sessions = self.sessions.lock();
+        if sessions.contains_key(session_id) {
+            return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
+        }
+        let (nonces, commitments) = {
+            let mut guard = self.rng.lock();
+            let mut rng: &mut (dyn CryptoRngCore + Send) = &mut **guard;
+            frost::round1::commit(adhoc.key_package.signing_share(), &mut rng)
+        };
+        let c = commitments.serialize().map_err(|e| frost_err("signing commitments", e))?;
+        let payload_bytes = canonical_bytes(&UserRound1 { commitments: Bytes(c), attestation: Bytes(Vec::new()) })?;
+        sessions.insert(
+            session_id.clone(),
+            UserSession {
+                party,
+                message: payload.message_or_digest.clone(),
+                adhoc,
+                nonces: Some(nonces),
+                own: commitments,
+                peers: BTreeMap::new(),
+                last_sequence: BTreeMap::new(),
+                package: None,
+                state: SessionState::AwaitingPackage,
+            },
+        );
+        Ok(PeerMessage {
+            session_id: session_id.clone(),
+            key_id: self.view.network_key_id.clone(),
+            key_epoch: self.view.key_epoch,
+            from: self.participant.clone(),
+            from_generation: Epoch(0),
+            to: None,
+            round: 1,
+            sequence: 1,
+            protocol_version: USER_PROTOCOL_VERSION.into(),
+            payload: Bytes(payload_bytes),
+        })
+    }
+
+    /// Feed a validator's round-1 message (returns `Waiting`) or the
+    /// coordinator's round-2 signing package (returns `Share`). Round 2
+    /// refuses a package whose message, participant set or commitments
+    /// differ from the session, then claims the nonce slot in `ledger`
+    /// (`ResourceConflict` for a second payload at the same nonce aborts the
+    /// session) before signing.
+    pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        match &s.state {
+            SessionState::AwaitingPackage => {}
+            SessionState::ShareReleased => return Ok(ProtocolStep::Aborted("session already released its share".into())),
+            SessionState::Aborted(r) => return Ok(ProtocolStep::Aborted(format!("session aborted: {r}"))),
+        }
+        if message.session_id != *session_id || message.key_id != self.view.network_key_id || message.key_epoch != self.view.key_epoch {
+            return Err(OicError::scope("peer message session/key/epoch does not match the session"));
+        }
+        if message.protocol_version != USER_PROTOCOL_VERSION {
+            return Err(OicError::invalid_request(format!("protocol_version must be {USER_PROTOCOL_VERSION}")));
+        }
+        if message.to.as_ref().is_some_and(|to| *to != self.participant) || message.from == self.participant {
+            return Err(OicError::scope("peer message is not addressed to the user party"));
+        }
+        if s.last_sequence.get(&message.from).is_some_and(|last| message.sequence <= *last) {
+            return Err(OicError::resource_conflict(format!("non-monotonic sequence from {}", message.from)));
+        }
+        match message.round {
+            1 => {
+                if !s.adhoc.ids.contains_key(&message.from) || s.peers.contains_key(&message.from) {
+                    return Err(OicError::scope(format!("unexpected round-1 message from {}", message.from)));
+                }
+                let r = decode_round1(message)?;
+                let c = SigningCommitments::deserialize(r.commitments.as_slice()).map_err(|e| frost_err("signing commitments", e))?;
+                s.peers.insert(message.from.clone(), c);
+                s.last_sequence.insert(message.from.clone(), message.sequence);
+                Ok(ProtocolStep::Waiting)
+            }
+            2 => {
+                let pkg = SigningPackage::deserialize(message.payload.as_slice()).map_err(|e| frost_err("signing package", e))?;
+                if pkg.message().as_slice() != s.message.as_slice() {
+                    return Err(OicError::scope("signing package message differs from the approved payload"));
+                }
+                let pkg_ids: BTreeSet<Identifier> = pkg.signing_commitments().keys().copied().collect();
+                let ids: BTreeSet<Identifier> = s.adhoc.ids.values().copied().collect();
+                if pkg_ids != ids {
+                    return Err(OicError::scope("signing package participant set differs from the session"));
+                }
+                if pkg.signing_commitment(s.adhoc.key_package.identifier()) != Some(s.own) {
+                    return Err(OicError::scope("signing package does not carry the user's round-1 commitment"));
+                }
+                for (p, c) in &s.peers {
+                    if pkg.signing_commitment(&s.adhoc.ids[p]) != Some(*c) {
+                        return Err(OicError::scope(format!("signing package commitment for {p} differs from the one {p} sent")));
+                    }
+                }
+                s.last_sequence.insert(message.from.clone(), message.sequence);
+                if let Err(e) = ledger.claim_native_nonce(&s.party.nonce_slot, sha256(s.message.as_slice())) {
+                    s.abort(format!("native nonce claim refused: {}", e.detail));
+                    return Err(e);
+                }
+                let Some(mut nonces) = s.nonces.take() else {
+                    s.abort("nonces missing".into());
+                    return Err(OicError::internal("session nonces missing"));
+                };
+                let signed = frost::round2::sign(&pkg, &nonces, &s.adhoc.key_package).map_err(|e| frost_err("round2 sign", e));
+                nonces.zeroize();
+                match signed {
+                    Ok(share) => {
+                        s.package = Some(pkg);
+                        s.state = SessionState::ShareReleased;
+                        Ok(ProtocolStep::Share(Bytes(share.serialize())))
+                    }
+                    Err(e) => {
+                        s.abort(e.detail.clone());
+                        Err(e)
+                    }
+                }
+            }
+            r => Err(OicError::invalid_request(format!("FROST signing has rounds 1 and 2; got {r}"))),
+        }
+    }
+
+    /// Aggregate every party's share (after this signer released its own)
+    /// into an Ed25519 signature under the address key, checked with
+    /// `verify_strict`. A wrong share is named and no signature is produced.
+    pub fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        let sessions = self.sessions.lock();
+        let s = sessions.get(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        let pkg = s.package.as_ref().ok_or_else(|| OicError::invalid_request("the user has not signed this session"))?;
+        aggregate_adhoc(pkg, &s.adhoc.ids, &s.adhoc.public, &self.view.address_public_key(), s.message.as_slice(), shares)
+    }
+}
+
+pub(crate) fn aggregate_adhoc(
+    pkg: &SigningPackage,
+    ids: &BTreeMap<ParticipantId, Identifier>,
+    public: &PublicKeyPackage,
+    address_key: &PublicKey,
+    message: &[u8],
+    shares: &[(ParticipantId, Bytes)],
+) -> OicResult<SignatureBytes> {
+    let by_id: BTreeMap<Identifier, &ParticipantId> = ids.iter().map(|(p, i)| (*i, p)).collect();
+    let mut map = BTreeMap::new();
+    for (p, bytes) in shares {
+        let id = ids.get(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
+        let share = SignatureShare::deserialize(bytes.as_slice()).map_err(|e| OicError::invalid_signature(format!("share from {p}: {e}")))?;
+        if map.insert(*id, share).is_some() {
+            return Err(OicError::invalid_request(format!("duplicate share from {p}")));
+        }
+    }
+    if map.len() != ids.len() {
+        return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", ids.len(), map.len())));
+    }
+    let sig = frost::aggregate(pkg, &map, public).map_err(|e| match e.culprit() {
+        Some(c) => OicError::invalid_signature(format!(
+            "invalid signature share from {}; no signature produced",
+            by_id.get(&c).map(|p| p.as_str()).unwrap_or("unknown")
+        )),
+        None => OicError::invalid_signature(format!("aggregation failed: {e}")),
+    })?;
+    let out = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?) };
+    crate::ed25519_verify(address_key, message, &out)?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Validator side
+// ---------------------------------------------------------------------------
+
+/// One user's state at one validator, per network key.
+pub(crate) struct UserRecord {
+    view: UserKeyView,
+    /// This validator's share `e_i` of the per-user addend.
+    addend: Option<Zeroizing<[u8; 32]>>,
+    retired: BTreeSet<[u8; 32]>,
+    agent: Option<(AgentCapability, u32)>,
+}
+
+/// A validator's user-session state, kept in its `Session`.
+pub(crate) struct UserSessionCtx {
+    pub(crate) adhoc: Adhoc,
+    pub(crate) party: UserParty,
+    pub(crate) user_point: Bytes,
+    pub(crate) address_key: PublicKey,
+    pub(crate) identities: BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>,
+}
+
+/// Validator-side round-1 handling: decode the user-session payload and,
+/// for a validator peer, verify its identity attestation.
+pub(crate) fn open_round1(ctx: &UserSessionCtx, session_id: &SigningSessionId, network_key_id: &KeyId, payload_message: &[u8], msg: &PeerMessage) -> OicResult<Bytes> {
+    let r = decode_round1(msg)?;
+    if msg.from != ctx.party.participant {
+        let key = ctx.identities.get(&msg.from).ok_or_else(|| OicError::scope(format!("no identity key for {}", msg.from)))?;
+        let statement =
+            co_sign_statement(session_id, network_key_id, &ctx.party.key, &ctx.party.nonce_slot, &sha256(payload_message), &msg.from, r.commitments.as_slice());
+        verify_identity(key, &statement, r.attestation.as_slice())?;
+    }
+    Ok(r.commitments)
+}
+
+/// One old validator's contribution to moving a network key (and every
+/// per-user addend) to a new committee. See
+/// [`FrostEd25519Provider::reshare_deal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReshareUser {
+    pub root_id: RootId,
+    pub user_point: Bytes,
+    pub address_key: Bytes,
+    pub network_delegated: bool,
+    pub retired: Vec<Bytes>,
+    pub agent: Option<AgentCapability>,
+    pub agent_used: u32,
+    /// The user's addend commitment under the old committee (empty if none).
+    pub old_addend_commitment: Bytes,
+    /// This dealer's commitment to `lambda_i * e_i` (empty if no addend).
+    pub dealt_commitment: Bytes,
+}
+
+impl ReshareUser {
+    fn same_state(&self, other: &ReshareUser) -> bool {
+        (&self.root_id, &self.user_point, &self.address_key, self.network_delegated, &self.retired, &self.agent, &self.old_addend_commitment)
+            == (&other.root_id, &other.user_point, &other.address_key, other.network_delegated, &other.retired, &other.agent, &other.old_addend_commitment)
+    }
+}
+
+/// Public part of a reshare deal; every new member receives every dealer's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResharePublic {
+    pub dealer: ParticipantId,
+    pub dealers: Vec<ParticipantId>,
+    pub new_committee: Vec<ParticipantId>,
+    pub new_threshold: u16,
+    /// This dealer's commitment to `lambda_i * x_i`.
+    pub network_commitment: Bytes,
+    pub users: Vec<ReshareUser>,
+}
+
+/// Secret sub-shares for one new member. `Debug` is redacted.
+pub struct ReshareShare {
+    pub network: Zeroizing<[u8; 32]>,
+    pub users: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
+}
+
+/// One dealer's reshare output: the public part plus one [`ReshareShare`]
+/// per new member (deliver each only to its member, encrypted). `Debug` is
+/// redacted; there is deliberately no `Serialize`.
+pub struct ReshareDeal {
+    pub public: ResharePublic,
+    pub shares: BTreeMap<ParticipantId, ReshareShare>,
+}
+
+impl fmt::Debug for ReshareShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReshareShare([REDACTED])")
+    }
+}
+
+impl fmt::Debug for ReshareDeal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReshareDeal([REDACTED])")
+    }
+}
+
+fn mine<'a>(d: &'a ReshareDeal, me: &ParticipantId) -> OicResult<&'a ReshareShare> {
+    d.shares.get(me).ok_or_else(|| OicError::scope(format!("dealer {} sent no share for this member", d.public.dealer)))
+}
+
+fn identifier_set(participants: &[ParticipantId]) -> OicResult<BTreeSet<Identifier>> {
+    let mut set = BTreeSet::new();
+    for p in participants {
+        if !set.insert(participant_identifier(p)?) {
+            return Err(OicError::invalid_request(format!("duplicate participant {p}")));
+        }
+    }
+    Ok(set)
+}
+
+impl FrostEd25519Provider {
+    /// Install this validator's Ed25519 identity key (32-byte seed). User
+    /// sessions refuse to start without it: every round-1 commitment is
+    /// attested with it, so co-signing is attributable ([`CoSignRecord`]).
+    pub fn set_identity_key(&self, mut seed: [u8; 32]) {
+        *self.identity.lock() = Some(ed25519_dalek::SigningKey::from_bytes(&seed));
+        seed.zeroize();
+    }
+
+    /// The identity public key, for the roster. Refuses before [`Self::set_identity_key`].
+    pub fn identity_public_key(&self) -> OicResult<[u8; 32]> {
+        self.identity.lock().as_ref().map(|k| k.verifying_key().to_bytes()).ok_or_else(|| OicError::unsupported("no identity key set"))
+    }
+
+    /// Record a peer validator's identity public key. User sessions refuse a
+    /// validator set containing a peer without one, and refuse a round-1
+    /// message whose attestation does not verify under it.
+    pub fn set_peer_identity(&self, participant: &ParticipantId, public_key: [u8; 32]) -> OicResult<()> {
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key).map_err(|_| OicError::invalid_request("invalid identity public key"))?;
+        self.peer_identities.lock().insert(participant.clone(), key);
+        Ok(())
+    }
+
+    /// Serialized FROST `PublicKeyPackage` of a loaded network key (public).
+    pub fn network_public_package(&self, key_id: &KeyId) -> OicResult<Bytes> {
+        let keys = self.keys.lock();
+        let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
+        Ok(Bytes(k.public_key_package.serialize().map_err(|e| frost_err("public key package", e))?))
+    }
+
+    /// Register a user's `A_u` under network key `key_id` and return the
+    /// public [`UserKeyView`] with the address key
+    /// `X_u = A_u + X_net + tau_u*G`. Refuses: a proof that does not verify
+    /// (`InvalidSignature`), so a rogue point is never accepted; an
+    /// unloaded key (`NotFound`); a root id already registered under this key
+    /// (`ResourceConflict`; use a rotation). Test:
+    /// `registration_refuses_rogue_points_and_foreign_proofs`.
+    pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
+        registration.verify()?;
+        let (desc, pkp) = {
+            let keys = self.keys.lock();
+            let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
+            (k.descriptor.clone(), k.public_key_package.clone())
+        };
+        let x_net = point_from_bytes(desc.public_key.bytes.as_slice())?;
+        let a = point_from_bytes(registration.user_point.as_slice())?;
+        let address = a + x_net + EdwardsPoint::mul_base(&public_tweak(&registration.root_id)?);
+        if address.is_identity() {
+            return Err(OicError::invalid_request("address key would be the identity"));
+        }
+        let view = UserKeyView {
+            root_id: registration.root_id,
+            network_key_id: key_id.clone(),
+            key_epoch: desc.key_epoch,
+            committee: desc.participants.clone(),
+            threshold: desc.threshold,
+            network_public_package: Bytes(pkp.serialize().map_err(|e| frost_err("public key package", e))?),
+            user_point: registration.user_point.clone(),
+            address_key: Bytes(point_bytes(&address).to_vec()),
+            addend_commitment: Bytes(Vec::new()),
+            network_delegated: false,
+        };
+        let mut users = self.users.lock();
+        let slot = (key_id.clone(), registration.root_id);
+        if users.contains_key(&slot) {
+            return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
+        }
+        users.insert(slot, UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), agent: None });
+        Ok(view)
+    }
+
+    /// The current public view of a registered user (`NotFound` otherwise).
+    pub fn user_view(&self, key_id: &KeyId, root_id: &RootId) -> OicResult<UserKeyView> {
+        self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.view.clone()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))
+    }
+
+    /// Put a user under agent delegation: from now on this validator
+    /// co-signs for the user only on `capability.networks` and at most
+    /// `capability.max_sessions` times. `signature` comes from
+    /// [`UserShareKey::sign_agent_capability`] by the current share. Refuses
+    /// an empty capability, a signature that does not verify, or replacing an
+    /// existing capability (`ResourceConflict`: the agent holds the share and
+    /// could otherwise raise its own cap). Test:
+    /// `agent_capability_caps_sessions_and_networks`.
+    pub fn grant_agent_capability(&self, key_id: &KeyId, root_id: &RootId, capability: &AgentCapability, signature: &Bytes) -> OicResult<()> {
+        if capability.networks.is_empty() || capability.max_sessions == 0 {
+            return Err(OicError::invalid_request("an agent capability needs at least one network and one session"));
+        }
+        let mut users = self.users.lock();
+        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        verify_user_signature(rec.view.user_point.as_slice(), &capability.statement(root_id), signature.as_slice())?;
+        if rec.agent.is_some() {
+            return Err(OicError::resource_conflict("an agent capability is already in force for this user"));
+        }
+        rec.agent = Some((capability.clone(), 0));
+        Ok(())
+    }
+
+    /// Accept a user's rotation or network-delegation deal. `share` is this
+    /// validator's entry of [`UserDeal::shares`]. Checks, all before any
+    /// state changes: the authorization verifies under the current user
+    /// point; the commitment has the network threshold's degree; this share
+    /// matches the commitment; the commitment's constant term is
+    /// `A_old - A_new` (rotation, with a valid registration proof for a new
+    /// point that is not retired) or `A_u` (delegation). Then adds the share
+    /// to this validator's per-user addend, and for a rotation retires the old
+    /// point, so a session with the old share fails at aggregation. Returns
+    /// the updated view. Test: `rotation_keeps_the_address_and_refuses_the_old_share`.
+    pub fn accept_user_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<UserKeyView> {
+        let mut users = self.users.lock();
+        let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
+        verify_user_signature(rec.view.user_point.as_slice(), &deal_statement(&deal.root_id, &deal.kind, &deal.commitment), deal.authorization.as_slice())?;
+        let current = point_from_bytes(rec.view.user_point.as_slice())?;
+        let (commitment, coeffs) = vss_coefficients(deal.commitment.as_slice())?;
+        if coeffs.len() != rec.view.threshold as usize {
+            return Err(OicError::invalid_request("deal commitment degree does not match the network threshold"));
+        }
+        let expected = match &deal.kind {
+            UserDealKind::Rotation { new_registration } => {
+                if rec.view.network_delegated {
+                    return Err(OicError::unsupported("rotation of a network-delegated user is not supported"));
+                }
+                new_registration.verify()?;
+                if new_registration.root_id != deal.root_id {
+                    return Err(OicError::scope("new registration is for another root id"));
+                }
+                let new = point_from_bytes(new_registration.user_point.as_slice())?;
+                if new == current || rec.retired.contains(&point_bytes(&new)) {
+                    return Err(OicError::resource_conflict("the new user point is current or retired"));
+                }
+                current - new
+            }
+            UserDealKind::NetworkDelegation => {
+                if rec.view.network_delegated {
+                    return Err(OicError::resource_conflict("network delegation is already active"));
+                }
+                current
+            }
+        };
+        if coeffs[0].as_slice() != point_bytes(&expected).as_slice() {
+            return Err(OicError::scope("deal commitment does not commit to the expected secret"));
+        }
+        let mut d = check_dealt_share(self.identifier, share, &commitment)?;
+        let mut e = match &rec.addend {
+            Some(prev) => scalar_from_bytes(prev.as_slice())? + d,
+            None => d,
+        };
+        d.zeroize();
+        let new_commitment = if rec.view.addend_commitment.as_slice().is_empty() {
+            deal.commitment.clone()
+        } else {
+            add_commitments(rec.view.addend_commitment.as_slice(), deal.commitment.as_slice())?
+        };
+        rec.addend = Some(Zeroizing::new(e.to_bytes()));
+        e.zeroize();
+        rec.view.addend_commitment = new_commitment;
+        match &deal.kind {
+            UserDealKind::Rotation { new_registration } => {
+                rec.retired.insert(point_bytes(&current));
+                rec.view.user_point = new_registration.user_point.clone();
+            }
+            UserDealKind::NetworkDelegation => rec.view.network_delegated = true,
+        }
+        Ok(rec.view.clone())
+    }
+
+    /// Committee change, dealer side: called by each validator in `dealers`
+    /// (at least the old threshold, all holding the key). Deals
+    /// `lambda_i * x_i` and, for every user with an addend,
+    /// `lambda_i * e_i`, `new_threshold`-of-`new_committee`. Give every
+    /// dealer's deal to every new member's [`Self::reshare_receive`]. The
+    /// network key and every user address stay the same; users do nothing.
+    /// Departing validators must then call [`Self::erase_key`]: their old
+    /// shares stay valid for `X_net`. Refuses a dealer set below the
+    /// threshold or not containing this validator, a new committee outside
+    /// the declared topology, and user participant ids. Test:
+    /// `committee_change_reshares_network_and_per_user_state`.
+    pub fn reshare_deal(&self, key_id: &KeyId, dealers: &[ParticipantId], new_committee: &[ParticipantId], new_threshold: u16) -> OicResult<ReshareDeal> {
+        let (desc, mut x) = {
+            let keys = self.keys.lock();
+            let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
+            (k.descriptor.clone(), scalar_from_bytes(&k.key_package.signing_share().serialize())?)
+        };
+        if dealers.iter().any(|d| !desc.participants.contains(d)) || !dealers.contains(&self.participant) {
+            return Err(OicError::scope("dealers must be current members and include this validator"));
+        }
+        let t_set = identifier_set(dealers)?;
+        if t_set.len() < desc.threshold as usize {
+            return Err(OicError::invalid_request("dealer set is below the current threshold"));
+        }
+        check_topology(&self.capabilities(), new_committee.len(), new_threshold)?;
+        identifier_set(new_committee)?;
+        if new_committee.iter().any(is_user_participant) {
+            return Err(OicError::scope("a user party can never join a network committee"));
+        }
+        let lam = lagrange_at_zero(&t_set, &self.identifier)?;
+        let mut rng = self.rng.lock();
+        let mut secret = lam * x;
+        x.zeroize();
+        let dealt = deal(&secret, new_committee, new_threshold, &mut **rng);
+        secret.zeroize();
+        let (network_commitment, mut network_shares) = dealt?;
+        let mut user_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
+        let mut users_public = Vec::new();
+        for ((k, root), rec) in self.users.lock().iter() {
+            if k != key_id {
+                continue;
+            }
+            let dealt_commitment = match &rec.addend {
+                Some(e) => {
+                    let mut s = lam * scalar_from_bytes(e.as_slice())?;
+                    let r = deal(&s, new_committee, new_threshold, &mut **rng);
+                    s.zeroize();
+                    let (c, shares) = r?;
+                    user_shares.insert(*root, shares);
+                    c
+                }
+                None => Bytes(Vec::new()),
+            };
+            users_public.push(ReshareUser {
+                root_id: *root,
+                user_point: rec.view.user_point.clone(),
+                address_key: rec.view.address_key.clone(),
+                network_delegated: rec.view.network_delegated,
+                retired: rec.retired.iter().map(|p| Bytes(p.to_vec())).collect(),
+                agent: rec.agent.as_ref().map(|(c, _)| c.clone()),
+                agent_used: rec.agent.as_ref().map(|(_, u)| *u).unwrap_or(0),
+                old_addend_commitment: rec.view.addend_commitment.clone(),
+                dealt_commitment,
+            });
+        }
+        let mut shares = BTreeMap::new();
+        for p in new_committee {
+            let network = network_shares.remove(p).ok_or_else(|| OicError::internal("missing network sub-share"))?;
+            let mut users = BTreeMap::new();
+            for (root, per) in user_shares.iter_mut() {
+                users.insert(*root, per.remove(p).ok_or_else(|| OicError::internal("missing user sub-share"))?);
+            }
+            shares.insert(p.clone(), ReshareShare { network, users });
+        }
+        let mut sorted = dealers.to_vec();
+        sorted.sort();
+        Ok(ReshareDeal {
+            public: ResharePublic {
+                dealer: self.participant.clone(),
+                dealers: sorted,
+                new_committee: new_committee.to_vec(),
+                new_threshold,
+                network_commitment,
+                users: users_public,
+            },
+            shares,
+        })
+    }
+
+    /// Committee change, new-member side. `ceremony` names the same key id,
+    /// a higher key epoch, the new committee and threshold;
+    /// `old_descriptor` and `old_public_package` are the key's current
+    /// public state. Checks that each dealer dealt exactly its weighted
+    /// share (constant term `lambda_i * X_i`, and `lambda_i * E_i` per user),
+    /// that this member's sub-shares match the commitments, that every dealer
+    /// reports the same per-user state, and that the new group key equals the
+    /// old one; then installs the new share and per-user records and returns
+    /// the new descriptor and this member's sealed share. Users fetch a
+    /// fresh [`UserKeyView`] with [`Self::user_view`] afterwards.
+    pub fn reshare_receive(
+        &self,
+        ceremony: &KeygenCeremony,
+        old_descriptor: &KeyDescriptor,
+        old_public_package: &Bytes,
+        deals: &[ReshareDeal],
+    ) -> OicResult<(KeyDescriptor, Bytes)> {
+        let new_ids = self.validate_ceremony(ceremony)?;
+        if !ceremony.participants.contains(&self.participant) {
+            return Err(OicError::scope("this participant is not in the new committee"));
+        }
+        if ceremony.key_id != old_descriptor.key_id || ceremony.key_epoch <= old_descriptor.key_epoch {
+            return Err(OicError::invalid_request("reshare must keep the key id and raise the key epoch"));
+        }
+        let old_pkp = PublicKeyPackage::deserialize(old_public_package.as_slice()).map_err(|e| frost_err("old public key package", e))?;
+        let old_key = old_pkp.verifying_key().serialize().map_err(|e| frost_err("verifying key", e))?;
+        if old_key.as_slice() != old_descriptor.public_key.bytes.as_slice() {
+            return Err(OicError::scope("old public key package does not match the old descriptor"));
+        }
+        let first = &deals.first().ok_or_else(|| OicError::invalid_request("no reshare deals"))?.public;
+        let dealer_set: BTreeSet<&ParticipantId> = deals.iter().map(|d| &d.public.dealer).collect();
+        if dealer_set.len() != deals.len() || dealer_set != first.dealers.iter().collect() {
+            return Err(OicError::invalid_request("exactly one deal from every listed dealer is required"));
+        }
+        if first.dealers.iter().any(|d| !old_descriptor.participants.contains(d)) || first.dealers.len() < old_descriptor.threshold as usize {
+            return Err(OicError::scope("dealers must be at least the old threshold of old members"));
+        }
+        for d in deals {
+            let p = &d.public;
+            if p.dealers != first.dealers || p.new_committee != ceremony.participants || p.new_threshold != ceremony.threshold {
+                return Err(OicError::invalid_request(format!("deal from {} disagrees on dealers or the new committee", p.dealer)));
+            }
+            if p.users.len() != first.users.len() || p.users.iter().zip(&first.users).any(|(a, b)| !a.same_state(b)) {
+                return Err(OicError::scope(format!("deal from {} reports different per-user state", p.dealer)));
+            }
+        }
+        let t_set = identifier_set(&first.dealers)?;
+        let old_set = identifier_set(&old_descriptor.participants)?;
+        let new_set: BTreeSet<Identifier> = new_ids.values().copied().collect();
+        let t = ceremony.threshold as usize;
+
+        // Sum this member's sub-shares of one secret over all dealers, checking
+        // each dealer's constant term against `lambda_i * expected_i`.
+        let combine = |pick: PickShare<'_>,
+                       weighted: &dyn Fn(&Identifier) -> OicResult<EdwardsPoint>|
+         -> OicResult<(Zeroizing<[u8; 32]>, Bytes)> {
+            let mut sum = Scalar::ZERO;
+            let mut commitment: Option<Bytes> = None;
+            for d in deals {
+                let id = participant_identifier(&d.public.dealer)?;
+                let (c_bytes, share) = pick(d)?;
+                let (c, coeffs) = vss_coefficients(c_bytes.as_slice())?;
+                if coeffs.len() != t || coeffs[0].as_slice() != point_bytes(&(weighted(&id)? * lagrange_at_zero(&t_set, &id)?)).as_slice() {
+                    return Err(OicError::scope(format!("dealer {} did not deal its own weighted share", d.public.dealer)));
+                }
+                sum += check_dealt_share(self.identifier, share.as_slice(), &c)?;
+                commitment = Some(match commitment {
+                    None => c_bytes,
+                    Some(prev) => add_commitments(prev.as_slice(), c_bytes.as_slice())?,
+                });
+            }
+            let out = Zeroizing::new(sum.to_bytes());
+            sum.zeroize();
+            Ok((out, commitment.ok_or_else(|| OicError::invalid_request("no deals"))?))
+        };
+        let me = &self.participant;
+
+        let (x, net_commitment) = combine(
+            &|d| Ok((d.public.network_commitment.clone(), mine(d, me)?.network.clone())),
+            &|id| {
+                let vs = old_pkp.verifying_shares().get(id).ok_or_else(|| OicError::scope("dealer has no old verifying share"))?;
+                point_from_bytes(&vs.serialize().map_err(|e| frost_err("verifying share", e))?)
+            },
+        )?;
+        let (c, _) = vss_coefficients(net_commitment.as_slice())?;
+        let pkp = PublicKeyPackage::from_commitment(&new_set, &c).map_err(|e| frost_err("new public key package", e))?;
+        if pkp.verifying_key().serialize().map_err(|e| frost_err("verifying key", e))? != old_key {
+            return Err(OicError::scope("reshared group key differs from the old network key"));
+        }
+        let vs = *pkp.verifying_shares().get(&self.identifier).ok_or_else(|| OicError::internal("own verifying share missing"))?;
+        let signing = SigningShare::deserialize(x.as_slice()).map_err(|e| frost_err("reshared share", e))?;
+        let kp = KeyPackage::new(self.identifier, signing, vs, *pkp.verifying_key(), ceremony.threshold);
+        let pkp_bytes = Bytes(pkp.serialize().map_err(|e| frost_err("public key package", e))?);
+
+        let mut records = Vec::new();
+        for (idx, u) in first.users.iter().enumerate() {
+            let (addend, addend_commitment) = if u.old_addend_commitment.as_slice().is_empty() {
+                if deals.iter().any(|d| !d.public.users[idx].dealt_commitment.as_slice().is_empty()) {
+                    return Err(OicError::scope("a dealer dealt an addend for a user without one"));
+                }
+                (None, Bytes(Vec::new()))
+            } else {
+                let (old_c, _) = vss_coefficients(u.old_addend_commitment.as_slice())?;
+                let old_addend = PublicKeyPackage::from_commitment(&old_set, &old_c).map_err(|e| frost_err("old addend commitment", e))?;
+                let root = u.root_id;
+                let (e, c) = combine(
+                    &|d| {
+                        let share = mine(d, me)?.users.get(&root).ok_or_else(|| OicError::scope("dealer sent no user sub-share"))?;
+                        Ok((d.public.users[idx].dealt_commitment.clone(), share.clone()))
+                    },
+                    &|id| {
+                        let vs = old_addend.verifying_shares().get(id).ok_or_else(|| OicError::scope("dealer has no old addend share"))?;
+                        point_from_bytes(&vs.serialize().map_err(|e| frost_err("addend share", e))?)
+                    },
+                )?;
+                (Some(e), c)
+            };
+            let used = deals.iter().map(|d| d.public.users[idx].agent_used).max().unwrap_or(0);
+            let mut retired = BTreeSet::new();
+            for p in &u.retired {
+                retired.insert(point_bytes(&point_from_bytes(p.as_slice())?));
+            }
+            let view = UserKeyView {
+                root_id: u.root_id,
+                network_key_id: ceremony.key_id.clone(),
+                key_epoch: ceremony.key_epoch,
+                committee: ceremony.participants.clone(),
+                threshold: ceremony.threshold,
+                network_public_package: pkp_bytes.clone(),
+                user_point: u.user_point.clone(),
+                address_key: u.address_key.clone(),
+                addend_commitment,
+                network_delegated: u.network_delegated,
+            };
+            records.push((u.root_id, UserRecord { view, addend, retired, agent: u.agent.clone().map(|c| (c, used)) }));
+        }
+
+        let descriptor = Self::descriptor_for(ceremony, &pkp)?;
+        let sealed = self.seal_share(&ceremony.key_id, ceremony.key_epoch, &self.participant, &kp, &pkp)?;
+        self.install(&descriptor, kp, pkp)?;
+        let mut users = self.users.lock();
+        users.retain(|(k, _), _| *k != ceremony.key_id);
+        for (root, rec) in records {
+            users.insert((ceremony.key_id.clone(), root), rec);
+        }
+        Ok((descriptor, sealed))
+    }
+
+    /// Erase a network key's share and every per-user addend for it from this
+    /// instance (memory is zeroized on drop) and abort its open sessions. A
+    /// departing validator calls this after a committee change. Sealed copies
+    /// held elsewhere must be destroyed by the operator. `NotFound` if the key
+    /// is not loaded.
+    pub fn erase_key(&self, key_id: &KeyId) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        if self.keys.lock().remove(key_id).is_none() {
+            return Err(not_found(format!("no share loaded for key {key_id}")));
+        }
+        self.users.lock().retain(|(k, _), _| k != key_id);
+        for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
+            s.abort("key erased".into());
+        }
+        Ok(())
+    }
+
+    /// Validator side of `CryptoProvider::start_user_signing_session`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_user_session(
+        &self,
+        session_id: &SigningSessionId,
+        key_id: &KeyId,
+        payload: &NativeSigningPayload,
+        participants: &[ParticipantId],
+        user: &UserParty,
+        ledger: &dyn OneTimeStateLedger,
+        signer_generation: Epoch,
+    ) -> OicResult<ProtocolStep> {
+        if user.key.scheme != SchemeId::Ed25519Pure || payload.scheme_id != SchemeId::Ed25519Pure {
+            return Err(OicError::unsupported(format!("{} signs only Ed25519Pure user keys", crate::BACKEND_ID)));
+        }
+        if payload.required_key_id != user.key.key_id() {
+            return Err(OicError::scope("payload required_key_id is not the user's key id"));
+        }
+        if user.participant != user_participant_id(&user.key.root_id) {
+            return Err(OicError::scope("user participant does not belong to the user key"));
+        }
+        let (key_epoch, mut x) = {
+            let keys = self.keys.lock();
+            let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
+            (k.descriptor.key_epoch, scalar_from_bytes(&k.key_package.signing_share().serialize())?)
+        };
+        let identity = self.identity.lock().clone().ok_or_else(|| OicError::unsupported("set_identity_key first: user sessions are attributable"));
+        let record = {
+            let users = self.users.lock();
+            users.get(&(key_id.clone(), user.key.root_id)).map(|r| {
+                (r.view.clone(), r.addend.as_ref().map(|e| scalar_from_bytes(e.as_slice())), r.agent.clone())
+            })
+        };
+        let result = (|| {
+            let identity = identity?;
+            let (view, addend, agent) = record.ok_or_else(|| not_found(format!("root {} is not registered under {key_id}", user.key.root_id)))?;
+            if let Some((cap, used)) = &agent {
+                if !cap.allows(&user.nonce_slot.network) {
+                    return Err(OicError::policy_denied("the agent capability does not cover this network"));
+                }
+                if *used >= cap.max_sessions {
+                    return Err(OicError::budget("the agent capability's session budget is spent"));
+                }
+            }
+            let mut validators = Vec::new();
+            let mut user_present = false;
+            for p in participants {
+                if *p == user.participant {
+                    user_present = true;
+                } else if is_user_participant(p) {
+                    return Err(OicError::scope(format!("{p} is another user's party")));
+                } else {
+                    validators.push(p.clone());
+                }
+            }
+            if !validators.contains(&self.participant) {
+                return Err(OicError::scope("this participant is not in the signing set"));
+            }
+            let addend = addend.transpose()?;
+            let adhoc = build_adhoc(
+                &view,
+                user_present.then_some(&user.participant),
+                &validators,
+                OwnWeight::Validator { participant: &self.participant, share: x, addend },
+            )?;
+            let mut identities = BTreeMap::new();
+            {
+                let peers = self.peer_identities.lock();
+                for v in validators.iter().filter(|v| **v != self.participant) {
+                    identities.insert(v.clone(), *peers.get(v).ok_or_else(|| OicError::scope(format!("no identity key for {v}")))?);
+                }
+            }
+            Ok((view, adhoc, identity, identities))
+        })();
+        x.zeroize();
+        let (view, adhoc, identity, identities) = result?;
+        let roster = self.roster.lock().clone();
+        let mut sessions = self.sessions.lock();
+        if sessions.contains_key(session_id) {
+            return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
+        }
+        let rec = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
+        let (nonces, commitments) = {
+            let mut guard = self.rng.lock();
+            let mut rng: &mut (dyn CryptoRngCore + Send) = &mut **guard;
+            frost::round1::commit(adhoc.key_package.signing_share(), &mut rng)
+        };
+        let c = commitments.serialize().map_err(|e| frost_err("signing commitments", e))?;
+        let statement = co_sign_statement(session_id, key_id, &user.key, &user.nonce_slot, &sha256(payload.message_or_digest.as_slice()), &self.participant, &c);
+        let attestation = ed25519_dalek::Signer::sign(&identity, &statement).to_bytes().to_vec();
+        let body = canonical_bytes(&UserRound1 { commitments: Bytes(c), attestation: Bytes(attestation) })?;
+        let ids = adhoc.ids.clone();
+        sessions.insert(
+            session_id.clone(),
+            crate::Session {
+                key_id: key_id.clone(),
+                key_epoch,
+                payload: payload.clone(),
+                ids,
+                roster,
+                record_id: rec.record_id,
+                nonces: Some(nonces),
+                own_commitment: commitments,
+                peer_commitments: BTreeMap::new(),
+                last_sequence: BTreeMap::new(),
+                signing_package: None,
+                state: SessionState::AwaitingPackage,
+                user: Some(UserSessionCtx { adhoc, party: user.clone(), user_point: view.user_point.clone(), address_key: view.address_public_key(), identities }),
+            },
+        );
+        Ok(ProtocolStep::Send(vec![PeerMessage {
+            session_id: session_id.clone(),
+            key_id: key_id.clone(),
+            key_epoch,
+            from: self.participant.clone(),
+            from_generation: signer_generation,
+            to: None,
+            round: 1,
+            sequence: 1,
+            protocol_version: USER_PROTOCOL_VERSION.into(),
+            payload: Bytes(body),
+        }]))
+    }
+
+    /// Round-2 gate of a user session, before the one-time record is
+    /// consumed: the user point must still be current (a rotation since the
+    /// start aborts), an agent capability's budget is charged, and the native
+    /// nonce slot is claimed.
+    pub(crate) fn spend_user_session(&self, key_id: &KeyId, ctx: &UserSessionCtx, message: &[u8], ledger: &dyn OneTimeStateLedger) -> OicResult<()> {
+        {
+            let mut users = self.users.lock();
+            let rec = users.get_mut(&(key_id.clone(), ctx.party.key.root_id)).ok_or_else(|| not_found("user is no longer registered"))?;
+            if rec.view.user_point != ctx.user_point {
+                return Err(OicError::scope("the user rotated since this session started"));
+            }
+            if let Some((cap, used)) = rec.agent.as_mut() {
+                if !cap.allows(&ctx.party.nonce_slot.network) || *used >= cap.max_sessions {
+                    return Err(OicError::budget("the agent capability does not allow another session"));
+                }
+                *used += 1;
+            }
+        }
+        ledger.claim_native_nonce(&ctx.party.nonce_slot, sha256(message))
+    }
+}
