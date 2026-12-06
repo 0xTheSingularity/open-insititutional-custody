@@ -265,6 +265,97 @@ pub struct SigningMaterials {
     pub evidence: EvidenceBundle,
 }
 
+/// Configuration checks shared by [`Signer::open`] and [`PolicyVerifier::new`].
+fn check_roots(
+    institution_id: &InstitutionId,
+    environment_id: &EnvironmentId,
+    roots: &TrustRoots,
+    adapters: &BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+) -> OicResult<()> {
+    if roots.admin_quorum == 0 || roots.admin_keys.len() < usize::from(roots.admin_quorum) {
+        return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
+    }
+    if let Some(e) = &roots.enrolled_materials {
+        if &e.institution_id != institution_id || &e.environment_id != environment_id {
+            return Err(OicError::invalid_request("material enrollment belongs to another institution or environment"));
+        }
+        oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &roots.admin_keys, roots.admin_quorum)?;
+    }
+    for (id, a) in adapters {
+        let m = a.manifest();
+        if &m.adapter_id != id {
+            return Err(OicError::invalid_request(format!("adapter registered as {id} reports id {}", m.adapter_id)));
+        }
+    }
+    Ok(())
+}
+
+/// A keyless verifier: the signer's own envelope checks without a share,
+/// one-time ledger, or authority receipt (RFC 0003 §2 verifier role, §5 step 2).
+///
+/// Use it on a node that signs verification attestations. Build it once with
+/// [`PolicyVerifier::new`] from the same out-of-band [`TrustRoots`] and pinned
+/// adapters a signer would use, then call [`PolicyVerifier::evaluate`] with the
+/// envelope body a coordinator proposes and the objects it commits to. It runs
+/// steps 1 to 7 of [`Signer::verify_envelope`] (the crate docs list them),
+/// except the two that need a signer: the loaded-key check and the
+/// participant-set checks. It returns the kernel decision instead of enforcing
+/// it, so `Deny` and `RequireApprovals` are results, not errors; a body or
+/// materials set that fails any binding check is an error and must not be
+/// attested. It never reserves, releases, or signs, and its result is not an
+/// authorization: signers still verify everything themselves.
+///
+/// Approval grants are verified against `roots.approvers` (the D1 profile).
+///
+/// `oic_service_signer_net::attest::Attestor` wraps it to answer
+/// `VerificationRequest`s; `services/signer-net/tests/attestation.rs` shows
+/// both decisions and a refused forged body.
+pub struct PolicyVerifier {
+    institution_id: InstitutionId,
+    environment_id: EnvironmentId,
+    roots: TrustRoots,
+    adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+}
+
+/// What [`PolicyVerifier::evaluate`] derived from one body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    /// The pinned adapter's own decoding of the candidate bytes.
+    pub verified: VerifiedOperation,
+    /// The kernel's decision, with the body's grants and local exposure only.
+    pub decision: Decision,
+}
+
+impl PolicyVerifier {
+    /// Refuses an unsatisfiable administrative quorum, a material enrollment
+    /// for another institution or without its quorum, and an adapter whose
+    /// manifest id differs from its key, exactly as [`Signer::open`] does.
+    pub fn new(
+        institution_id: InstitutionId,
+        environment_id: EnvironmentId,
+        roots: TrustRoots,
+        adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+    ) -> OicResult<Self> {
+        check_roots(&institution_id, &environment_id, &roots, &adapters)?;
+        Ok(Self { institution_id, environment_id, roots, adapters })
+    }
+
+    /// Run the signer's checks 1 to 7 on `body` and `materials` at `now`.
+    ///
+    /// Errors carry the same stable codes a signer returns for that check,
+    /// such as `ScopeMismatch` for unenrolled materials or `StaleEvidence`.
+    pub fn evaluate(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<PolicyEvaluation> {
+        let derived =
+            verify::derive((&self.institution_id, &self.environment_id), &self.roots, &self.adapters, body, materials, now, &self.roots.approvers)?;
+        Ok(PolicyEvaluation { verified: derived.verified, decision: derived.decision })
+    }
+
+    /// The pinned adapters, keyed by adapter id.
+    pub fn adapters(&self) -> &BTreeMap<AdapterId, Arc<dyn ChainAdapter>> {
+        &self.adapters
+    }
+}
+
 /// Result of a successful [`Signer::verify_envelope`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedEnvelope {
@@ -366,21 +457,7 @@ impl Signer {
         ledger: Arc<dyn OneTimeStateLedger>,
         generation_store: Arc<dyn GenerationStore>,
     ) -> OicResult<Signer> {
-        if roots.admin_quorum == 0 || roots.admin_keys.len() < usize::from(roots.admin_quorum) {
-            return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
-        }
-        if let Some(e) = &roots.enrolled_materials {
-            if e.institution_id != identity.institution_id || e.environment_id != identity.environment_id {
-                return Err(OicError::invalid_request("material enrollment belongs to another institution or environment"));
-            }
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &roots.admin_keys, roots.admin_quorum)?;
-        }
-        for (id, a) in &adapters {
-            let m = a.manifest();
-            if &m.adapter_id != id {
-                return Err(OicError::invalid_request(format!("adapter registered as {id} reports id {}", m.adapter_id)));
-            }
-        }
+        check_roots(&identity.institution_id, &identity.environment_id, &roots, &adapters)?;
         let backend = provider.capabilities();
         let prev = generation_store.load()?;
         let generation = match prev {

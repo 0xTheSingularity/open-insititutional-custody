@@ -1,8 +1,8 @@
 //! Envelope verification (`Signer::verify_envelope`), in the binding order
 //! documented on [`crate::Signer::verify_envelope`]. Every check fails closed.
 
-use crate::{envelope_body_hash, public_key_hash, Signer, SigningMaterials, VerifiedEnvelope};
-use oic_adapter_api::{check_evidence_scope, decoded_operation_hash, evidence_hash, AuthorizationTarget, ChainProfile, VerifyContext};
+use crate::{envelope_body_hash, public_key_hash, Signer, SigningMaterials, TrustRoots, VerifiedEnvelope};
+use oic_adapter_api::{check_evidence_scope, decoded_operation_hash, evidence_hash, AuthorizationTarget, ChainAdapter, ChainProfile, VerifyContext};
 use oic_approval_verifier::verify_grants;
 use oic_authorization_state::{claims_hash, reservation_id_for, verify_receipt, ReceiptExpectation};
 use oic_domain_types::*;
@@ -11,7 +11,8 @@ use oic_policy_kernel::{
     verify_destination_admin_signatures, verify_policy_admin_signatures,
     Decision, ExposureView, NativeFeeWindowExposure, PolicyInput, ReasonCode, WindowExposure,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn ensure(cond: bool, err: impl FnOnce() -> OicError) -> OicResult<()> {
     if cond {
@@ -147,10 +148,8 @@ impl Signer {
         check_reservation: impl FnOnce(&ReservationCommitment<'_>) -> OicResult<()>,
     ) -> OicResult<VerifiedEnvelope> {
         let id = &self.identity;
-        let roots = &self.roots;
-        let cand = &m.candidate;
 
-        // ---- 1. Scope ------------------------------------------------------
+        // ---- 1. Scope: this signer's loaded key and participation -----------
         ensure(
             b.institution_id == id.institution_id && b.environment_id == id.environment_id,
             scope("envelope is for another institution or environment"),
@@ -159,248 +158,15 @@ impl Signer {
         let loaded = self.keys.lock().get(&b.key_id).cloned();
         let loaded = loaded.ok_or_else(|| OicError::scope(format!("key {} is not loaded in this signer", b.key_id)))?;
         ensure(loaded == m.key, scope("key descriptor differs from the descriptor loaded in this signer"))?;
-        ensure(
-            m.key.institution_id == id.institution_id && m.key.environment_id == id.environment_id,
-            scope("key belongs to another institution or environment"),
-        )?;
-        ensure(b.public_key_hash == public_key_hash(&m.key.public_key)?, scope("envelope public_key_hash does not match the key's public key"))?;
-        // The envelope commits to the exact enrolled key descriptor, asset,
-        // wallet, and vault (RFC 0001 §2 I2/I3): a coordinator supplying a
-        // forged-but-internally-consistent materials set fails these hash
-        // checks even when no human approval binds the package.
-        ensure(key_descriptor_hash(&m.key)? == b.key_descriptor_hash, scope("key descriptor does not hash to the envelope key_descriptor_hash"))?;
-        // The envelope hashes must also name records the administrative quorum
-        // enrolled: otherwise a compromised D1 coordinator, which produces the
-        // envelope, could commit to its own forged records and pass the checks
-        // below.
-        let pinned = roots
-            .enrolled_materials
-            .as_ref()
-            .ok_or_else(scope("this signer has no administrative material enrollment"))?;
-        ensure(pinned.keys.contains(&b.key_descriptor_hash), scope("envelope key_descriptor_hash is not an enrolled key descriptor"))?;
-        ensure(pinned.assets.contains(&b.asset_hash), scope("envelope asset_hash is not an enrolled asset"))?;
-        ensure(pinned.wallets.contains(&b.wallet_hash), scope("envelope wallet_hash is not an enrolled wallet"))?;
-        ensure(pinned.vaults.contains(&b.vault_hash), scope("envelope vault_hash is not an enrolled vault"))?;
-        let w = &m.wallet;
-        ensure(chain_wallet_hash(w)? == b.wallet_hash, scope("wallet does not hash to the envelope wallet_hash"))?;
-        ensure(w.chain_wallet_id == b.chain_wallet_id && w.vault_id == b.vault_id, scope("wallet id/vault does not match the envelope"))?;
-        ensure(w.key_id == b.key_id && w.key_epoch == b.key_epoch, scope("wallet is bound to a different key or key epoch"))?;
-        ensure(w.chain_profile_id == b.chain_profile_id, scope("wallet chain profile does not match the envelope"))?;
-        ensure(w.active, scope("chain wallet is not active"))?;
-        ensure(asset_hash(&m.asset)? == b.asset_hash, scope("asset does not hash to the envelope asset_hash"))?;
-        let v = &m.vault;
-        ensure(vault_hash(v)? == b.vault_hash, scope("vault does not hash to the envelope vault_hash"))?;
-        ensure(v.vault_id == b.vault_id, scope("vault does not match the envelope"))?;
-        ensure(
-            v.institution_id == id.institution_id && v.environment_id == id.environment_id,
-            scope("vault belongs to another institution or environment"),
-        )?;
-        ensure(v.policy_id == b.policy_id, scope("vault is governed by a different policy"))?;
-        let it = &m.intent;
-        ensure(it.intent_id == b.intent_id, scope("intent id does not match the envelope"))?;
-        ensure(
-            it.institution_id == id.institution_id && it.environment_id == id.environment_id,
-            scope("intent belongs to another institution or environment"),
-        )?;
-        ensure(
-            it.vault_id == b.vault_id && it.chain_wallet_id == b.chain_wallet_id && it.chain_profile_id == b.chain_profile_id,
-            scope("intent vault/wallet/chain profile does not match the envelope"),
-        )?;
-        ensure(
-            cand.candidate_id == b.candidate_id && cand.candidate_revision == b.candidate_revision,
-            scope("candidate id/revision does not match the envelope"),
-        )?;
-        ensure(
-            cand.intent_id == b.intent_id && cand.operation_family_id == b.operation_family_id,
-            scope("candidate intent/operation family does not match the envelope"),
-        )?;
-        ensure(cand.chain_profile_id == b.chain_profile_id, scope("candidate chain profile does not match the envelope"))?;
-        ensure(cand.adapter_id == b.adapter_id && cand.adapter_version == b.adapter_version, scope("candidate adapter does not match the envelope"))?;
         ensure(b.participant_set.contains(&id.participant_id), scope("this signer is not in the envelope participant set"))?;
         let distinct: BTreeSet<&ParticipantId> = b.participant_set.iter().collect();
         ensure(distinct.len() == b.participant_set.len(), scope("participant set contains duplicates"))?;
         ensure(b.participant_set.iter().all(|p| m.key.participants.contains(p)), scope("participant set includes a non-member of the key"))?;
         ensure(b.participant_set.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
 
-        // ---- 2. Chain profile and evidence -----------------------------------
-        let mut profile: Option<&ChainProfile> = None;
-        for p in &roots.chain_profiles {
-            if p.chain_profile_id == b.chain_profile_id && p.hash()? == b.chain_profile_hash {
-                profile = Some(p);
-                break;
-            }
-        }
-        let profile = profile.ok_or_else(|| OicError::scope("envelope chain profile id/hash is not an enrolled chain profile"))?;
-        ensure(profile.adapter_id == b.adapter_id, scope("enrolled chain profile belongs to a different adapter"))?;
-        check_evidence_scope(profile, &m.evidence, Some(now))?;
-        let eh = evidence_hash(&m.evidence)?;
-        ensure(
-            eh == b.evidence_bundle_hash && eh == cand.evidence_bundle_hash,
-            code(ErrorCode::StaleEvidence, "evidence bundle does not hash to the envelope/candidate evidence hash"),
-        )?;
-
-        // ---- 3. Adapter --------------------------------------------------------
-        let adapter =
-            self.adapters.get(&b.adapter_id).ok_or_else(|| OicError::unsupported(format!("no pinned adapter {} in this signer", b.adapter_id)))?;
-        let manifest = adapter.manifest();
-        ensure(
-            manifest.adapter_id == b.adapter_id && manifest.adapter_version == b.adapter_version,
-            code(ErrorCode::UnsupportedCapability, "pinned adapter version differs from the envelope"),
-        )?;
-        ensure(
-            manifest.verifier_build_hash == b.verifier_build_hash,
-            code(ErrorCode::UnsupportedCapability, "pinned verifier build differs from the envelope"),
-        )?;
-        let accepted = roots.accepted_verifier_builds.get(&b.adapter_id).is_some_and(|v| v.contains(&b.verifier_build_hash));
-        ensure(accepted, code(ErrorCode::UnsupportedCapability, "verifier build hash is not accepted by the trust roots"))?;
-        ensure(
-            cand.native_unsigned_bytes == b.native_unsigned_bytes,
-            code(ErrorCode::UnverifiableTransaction, "candidate native bytes differ from the envelope native bytes"),
-        )?;
-
-        // ---- 4. Policy ---------------------------------------------------------
-        let pol = &m.policy;
-        verify_policy_admin_signatures(pol, &roots.admin_keys, roots.admin_quorum)?;
-        ensure(
-            pol.institution_id == id.institution_id && pol.environment_id == id.environment_id,
-            scope("policy belongs to another institution or environment"),
-        )?;
-        ensure(pol.policy_id == b.policy_id, scope("policy id does not match the envelope"))?;
-        ensure(pol.policy_epoch == b.policy_epoch, || {
-            OicError::new(
-                ErrorCode::StalePolicy,
-                format!("policy bundle epoch {} differs from envelope policy epoch {}", pol.policy_epoch, b.policy_epoch),
-            )
-        })?;
-        ensure(pol.activation_epoch <= pol.policy_epoch, code(ErrorCode::StalePolicy, "policy is not active at its own epoch"))?;
-        ensure(policy_hash(pol)? == b.policy_hash, scope("policy bundle does not hash to the envelope policy_hash"))?;
-        ensure(pol.allowlist_version == b.allowlist_version, code(ErrorCode::StalePolicy, "allowlist version differs from the envelope"))?;
-        let ih = intent_hash(it)?;
-        ensure(ih == b.intent_hash, scope("intent does not hash to the envelope intent_hash"))?;
-
-        // ---- 4b. Destination registry ------------------------------------------
-        // The destination is an admin-quorum-signed object; the envelope commits
-        // to its hash, so neither the coordinator nor a console can substitute an
-        // address under a registered destination id (closes the gap noted in
-        // RFC 0001 §3.3 for zero-approval automated rules).
-        let d = &m.destination;
-        verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
-        ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
-        // An admin-signed but superseded destination version is not in the
-        // current enrollment, so it is no longer signable.
-        ensure(
-            roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
-            scope("envelope destination_hash is not a currently enrolled destination version"),
-        )?;
-        ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
-
-        // ---- 5. Grants ---------------------------------------------------------
-        let approvers = verify_grants(&b.approval_grants, enrolled, now)?;
-        for g in &b.approval_grants {
-            let gb = &g.body;
-            ensure(gb.intent_id == b.intent_id && gb.intent_hash == ih, scope("grant is bound to a different intent"))?;
-            ensure(gb.vault_id == b.vault_id, scope("grant is bound to a different vault"))?;
-            ensure(gb.policy_id == b.policy_id && gb.policy_epoch == b.policy_epoch, scope("grant is bound to a different policy or policy epoch"))?;
-            ensure(
-                gb.institution_id == id.institution_id && gb.environment_id == id.environment_id,
-                scope("grant belongs to another institution or environment"),
-            )?;
-        }
-
-        // ---- 6. Native re-derivation -------------------------------------------
-        let templates: Vec<&BoundedTransferTemplate> = b
-            .approval_grants
-            .iter()
-            .filter_map(|g| match &g.body.scope {
-                GrantScope::BoundedDirectTransfer { template } => Some(template),
-                GrantScope::ExactCandidate { .. } => None,
-            })
-            .collect();
-        let bounded = !b.approval_grants.is_empty()
-            && templates.len() == b.approval_grants.len()
-            && it.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer;
-        let target = if bounded {
-            let first = templates[0];
-            ensure(templates.iter().all(|t| *t == first), scope("bounded grants carry different templates"))?;
-            ensure(
-                first.destination_address == m.destination.address,
-                scope("template destination address differs from the registered destination"),
-            )?;
-            ensure(first.chain_wallet_id == b.chain_wallet_id, scope("template is for a different chain wallet"))?;
-            AuthorizationTarget::Template(first)
-        } else {
-            AuthorizationTarget::Intent(it)
-        };
-        let IntentOperation::AssetTransfer { destination_id, destination_version, .. } = &it.operation;
-        ensure(
-            &m.destination.destination_id == destination_id && m.destination.version == *destination_version,
-            scope("destination id/version differs from the intent"),
-        )?;
-        let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
-        let verified = adapter.verify_candidate(cand, &target, &vctx)?;
-        ensure(
-            decoded_operation_hash(&verified.decoded)? == verified.decoded_operation_hash,
-            code(ErrorCode::UnverifiableTransaction, "adapter decoded-operation hash is inconsistent"),
-        )?;
-        ensure(
-            verified.decoded_operation_hash == b.decoded_operation_hash,
-            code(ErrorCode::UnverifiableTransaction, "decoded operation differs from the envelope decoded_operation_hash"),
-        )?;
-        ensure(
-            verified.signing_payloads == b.native_signing_payloads && verified.signing_payloads == cand.signing_payloads,
-            code(ErrorCode::UnverifiableTransaction, "derived signing payloads differ from the envelope/candidate payloads"),
-        )?;
-        ensure(
-            verified.verifier_build_hash == b.verifier_build_hash
-                && verified.adapter_id == b.adapter_id
-                && verified.adapter_version == b.adapter_version,
-            code(ErrorCode::UnsupportedCapability, "verification ran under a different adapter build than the envelope names"),
-        )?;
-        ensure(verified.claims.resources == b.resource_reservations, scope("native resources differ from the envelope resource reservations"))?;
-        for o in &verified.claims.asset_outflows {
-            let max = b.maximum_asset_outflows.iter().find(|x| x.asset_id == o.asset_id);
-            ensure(max.is_some_and(|x| o.amount_base_units <= x.amount_base_units), || {
-                OicError::scope(format!("asset outflow for {} is not covered by the envelope maximum outflows", o.asset_id))
-            })?;
-        }
-        for f in &verified.claims.native_fees {
-            let max = b.maximum_native_fees.iter().find(|x| x.network_id == f.network_id);
-            ensure(max.is_some_and(|x| f.amount_base_units <= x.amount_base_units), || {
-                OicError::scope(format!("native fee on {} is not covered by the envelope maximum native fees", f.network_id))
-            })?;
-        }
-        let ph = preview_hash(&b.candidate_id, b.candidate_revision, verified.decoded_operation_hash, eh);
-        for g in &b.approval_grants {
-            if let GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash } = &g.body.scope {
-                ensure(
-                    candidate_id == &b.candidate_id && *candidate_revision == b.candidate_revision && *preview_hash == ph,
-                    scope("exact-candidate grant does not cover this candidate preview"),
-                )?;
-            }
-        }
-
-        // ---- 7. Policy kernel (local rules) -------------------------------------
-        let fee_networks: BTreeSet<NetworkId> =
-            verified.claims.native_fees.iter().map(|f| f.network_id.clone()).chain([m.asset.network_id.clone()]).collect();
-        let exposure = local_exposure_view(pol, it, &fee_networks);
-        let decision = evaluate(&PolicyInput {
-            policy: pol,
-            policy_hash: b.policy_hash,
-            expected_policy_epoch: b.policy_epoch,
-            intent: it,
-            intent_hash: ih,
-            verified: &verified,
-            grants: &b.approval_grants,
-            destination: &m.destination,
-            asset: &m.asset,
-            vault: v,
-            evidence: &m.evidence,
-            freshness: FreshnessContext { now },
-            exposure: &exposure,
-            candidate_id: &b.candidate_id,
-            candidate_revision: b.candidate_revision,
-            preview_hash: ph,
-        });
+        // ---- 1 to 7. The checks an independent verifier also runs -------------
+        let Derived { verified, decision, approvers, intent_hash: ih } =
+            derive((&id.institution_id, &id.environment_id), &self.roots, &self.adapters, b, m, now, enrolled)?;
         let rule_id = match &decision {
             Decision::Allow { rule_id } => rule_id.clone(),
             Decision::RequireApprovals { required, satisfied, .. } => {
@@ -427,6 +193,279 @@ impl Signer {
 
         Ok(VerifiedEnvelope { envelope_body_hash: ebh, verified, decision, approvers, payload })
     }
+}
+
+/// Everything steps 1 to 7 derive from a body and its materials, before any
+/// authority evidence, loaded key, or participant check.
+pub(crate) struct Derived {
+    pub verified: VerifiedOperation,
+    pub decision: Decision,
+    pub approvers: Vec<CredentialId>,
+    pub intent_hash: Hash32,
+}
+
+/// Steps 1 to 7 of envelope verification for the institution and environment
+/// in `scope_id`: material, profile, evidence, adapter, policy, destination,
+/// grant, native re-derivation, and kernel checks. The kernel decision is
+/// returned, not enforced. Shared by [`Signer::verify_body`] and the keyless
+/// [`crate::PolicyVerifier`], so a verifier attests with exactly the checks a
+/// signer runs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive(
+    scope_id: (&InstitutionId, &EnvironmentId),
+    roots: &TrustRoots,
+    adapters: &BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+    b: &AuthorizationEnvelopeBody,
+    m: &SigningMaterials,
+    now: UnixSeconds,
+    enrolled: &[oic_approval_verifier::ApproverCredential],
+) -> OicResult<Derived> {
+    let cand = &m.candidate;
+
+    // ---- 1. Scope ------------------------------------------------------
+    ensure(
+        b.institution_id == *scope_id.0 && b.environment_id == *scope_id.1,
+        scope("envelope is for another institution or environment"),
+    )?;
+    ensure(b.key_id == m.key.key_id && b.key_epoch == m.key.key_epoch, scope("envelope key id/epoch does not match the key descriptor"))?;
+    ensure(
+        m.key.institution_id == *scope_id.0 && m.key.environment_id == *scope_id.1,
+        scope("key belongs to another institution or environment"),
+    )?;
+    ensure(b.public_key_hash == public_key_hash(&m.key.public_key)?, scope("envelope public_key_hash does not match the key's public key"))?;
+    // The envelope commits to the exact enrolled key descriptor, asset,
+    // wallet, and vault (RFC 0001 §2 I2/I3): a coordinator supplying a
+    // forged-but-internally-consistent materials set fails these hash
+    // checks even when no human approval binds the package.
+    ensure(key_descriptor_hash(&m.key)? == b.key_descriptor_hash, scope("key descriptor does not hash to the envelope key_descriptor_hash"))?;
+    // The envelope hashes must also name records the administrative quorum
+    // enrolled: otherwise a compromised D1 coordinator, which produces the
+    // envelope, could commit to its own forged records and pass the checks
+    // below.
+    let pinned = roots
+        .enrolled_materials
+        .as_ref()
+        .ok_or_else(scope("this signer has no administrative material enrollment"))?;
+    ensure(pinned.keys.contains(&b.key_descriptor_hash), scope("envelope key_descriptor_hash is not an enrolled key descriptor"))?;
+    ensure(pinned.assets.contains(&b.asset_hash), scope("envelope asset_hash is not an enrolled asset"))?;
+    ensure(pinned.wallets.contains(&b.wallet_hash), scope("envelope wallet_hash is not an enrolled wallet"))?;
+    ensure(pinned.vaults.contains(&b.vault_hash), scope("envelope vault_hash is not an enrolled vault"))?;
+    let w = &m.wallet;
+    ensure(chain_wallet_hash(w)? == b.wallet_hash, scope("wallet does not hash to the envelope wallet_hash"))?;
+    ensure(w.chain_wallet_id == b.chain_wallet_id && w.vault_id == b.vault_id, scope("wallet id/vault does not match the envelope"))?;
+    ensure(w.key_id == b.key_id && w.key_epoch == b.key_epoch, scope("wallet is bound to a different key or key epoch"))?;
+    ensure(w.chain_profile_id == b.chain_profile_id, scope("wallet chain profile does not match the envelope"))?;
+    ensure(w.active, scope("chain wallet is not active"))?;
+    ensure(asset_hash(&m.asset)? == b.asset_hash, scope("asset does not hash to the envelope asset_hash"))?;
+    let v = &m.vault;
+    ensure(vault_hash(v)? == b.vault_hash, scope("vault does not hash to the envelope vault_hash"))?;
+    ensure(v.vault_id == b.vault_id, scope("vault does not match the envelope"))?;
+    ensure(
+        v.institution_id == *scope_id.0 && v.environment_id == *scope_id.1,
+        scope("vault belongs to another institution or environment"),
+    )?;
+    ensure(v.policy_id == b.policy_id, scope("vault is governed by a different policy"))?;
+    let it = &m.intent;
+    ensure(it.intent_id == b.intent_id, scope("intent id does not match the envelope"))?;
+    ensure(
+        it.institution_id == *scope_id.0 && it.environment_id == *scope_id.1,
+        scope("intent belongs to another institution or environment"),
+    )?;
+    ensure(
+        it.vault_id == b.vault_id && it.chain_wallet_id == b.chain_wallet_id && it.chain_profile_id == b.chain_profile_id,
+        scope("intent vault/wallet/chain profile does not match the envelope"),
+    )?;
+    ensure(
+        cand.candidate_id == b.candidate_id && cand.candidate_revision == b.candidate_revision,
+        scope("candidate id/revision does not match the envelope"),
+    )?;
+    ensure(
+        cand.intent_id == b.intent_id && cand.operation_family_id == b.operation_family_id,
+        scope("candidate intent/operation family does not match the envelope"),
+    )?;
+    ensure(cand.chain_profile_id == b.chain_profile_id, scope("candidate chain profile does not match the envelope"))?;
+    ensure(cand.adapter_id == b.adapter_id && cand.adapter_version == b.adapter_version, scope("candidate adapter does not match the envelope"))?;
+
+    // ---- 2. Chain profile and evidence -----------------------------------
+    let mut profile: Option<&ChainProfile> = None;
+    for p in &roots.chain_profiles {
+        if p.chain_profile_id == b.chain_profile_id && p.hash()? == b.chain_profile_hash {
+            profile = Some(p);
+            break;
+        }
+    }
+    let profile = profile.ok_or_else(|| OicError::scope("envelope chain profile id/hash is not an enrolled chain profile"))?;
+    ensure(profile.adapter_id == b.adapter_id, scope("enrolled chain profile belongs to a different adapter"))?;
+    check_evidence_scope(profile, &m.evidence, Some(now))?;
+    let eh = evidence_hash(&m.evidence)?;
+    ensure(
+        eh == b.evidence_bundle_hash && eh == cand.evidence_bundle_hash,
+        code(ErrorCode::StaleEvidence, "evidence bundle does not hash to the envelope/candidate evidence hash"),
+    )?;
+
+    // ---- 3. Adapter --------------------------------------------------------
+    let adapter =
+        adapters.get(&b.adapter_id).ok_or_else(|| OicError::unsupported(format!("no pinned adapter {} in this signer", b.adapter_id)))?;
+    let manifest = adapter.manifest();
+    ensure(
+        manifest.adapter_id == b.adapter_id && manifest.adapter_version == b.adapter_version,
+        code(ErrorCode::UnsupportedCapability, "pinned adapter version differs from the envelope"),
+    )?;
+    ensure(
+        manifest.verifier_build_hash == b.verifier_build_hash,
+        code(ErrorCode::UnsupportedCapability, "pinned verifier build differs from the envelope"),
+    )?;
+    let accepted = roots.accepted_verifier_builds.get(&b.adapter_id).is_some_and(|v| v.contains(&b.verifier_build_hash));
+    ensure(accepted, code(ErrorCode::UnsupportedCapability, "verifier build hash is not accepted by the trust roots"))?;
+    ensure(
+        cand.native_unsigned_bytes == b.native_unsigned_bytes,
+        code(ErrorCode::UnverifiableTransaction, "candidate native bytes differ from the envelope native bytes"),
+    )?;
+
+    // ---- 4. Policy ---------------------------------------------------------
+    let pol = &m.policy;
+    verify_policy_admin_signatures(pol, &roots.admin_keys, roots.admin_quorum)?;
+    ensure(
+        pol.institution_id == *scope_id.0 && pol.environment_id == *scope_id.1,
+        scope("policy belongs to another institution or environment"),
+    )?;
+    ensure(pol.policy_id == b.policy_id, scope("policy id does not match the envelope"))?;
+    ensure(pol.policy_epoch == b.policy_epoch, || {
+        OicError::new(
+            ErrorCode::StalePolicy,
+            format!("policy bundle epoch {} differs from envelope policy epoch {}", pol.policy_epoch, b.policy_epoch),
+        )
+    })?;
+    ensure(pol.activation_epoch <= pol.policy_epoch, code(ErrorCode::StalePolicy, "policy is not active at its own epoch"))?;
+    ensure(policy_hash(pol)? == b.policy_hash, scope("policy bundle does not hash to the envelope policy_hash"))?;
+    ensure(pol.allowlist_version == b.allowlist_version, code(ErrorCode::StalePolicy, "allowlist version differs from the envelope"))?;
+    let ih = intent_hash(it)?;
+    ensure(ih == b.intent_hash, scope("intent does not hash to the envelope intent_hash"))?;
+
+    // ---- 4b. Destination registry ------------------------------------------
+    // The destination is an admin-quorum-signed object; the envelope commits
+    // to its hash, so neither the coordinator nor a console can substitute an
+    // address under a registered destination id (closes the gap noted in
+    // RFC 0001 §3.3 for zero-approval automated rules).
+    let d = &m.destination;
+    verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
+    ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
+    // An admin-signed but superseded destination version is not in the
+    // current enrollment, so it is no longer signable.
+    ensure(
+        roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
+        scope("envelope destination_hash is not a currently enrolled destination version"),
+    )?;
+    ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
+
+    // ---- 5. Grants ---------------------------------------------------------
+    let approvers = verify_grants(&b.approval_grants, enrolled, now)?;
+    for g in &b.approval_grants {
+        let gb = &g.body;
+        ensure(gb.intent_id == b.intent_id && gb.intent_hash == ih, scope("grant is bound to a different intent"))?;
+        ensure(gb.vault_id == b.vault_id, scope("grant is bound to a different vault"))?;
+        ensure(gb.policy_id == b.policy_id && gb.policy_epoch == b.policy_epoch, scope("grant is bound to a different policy or policy epoch"))?;
+        ensure(
+            gb.institution_id == *scope_id.0 && gb.environment_id == *scope_id.1,
+            scope("grant belongs to another institution or environment"),
+        )?;
+    }
+
+    // ---- 6. Native re-derivation -------------------------------------------
+    let templates: Vec<&BoundedTransferTemplate> = b
+        .approval_grants
+        .iter()
+        .filter_map(|g| match &g.body.scope {
+            GrantScope::BoundedDirectTransfer { template } => Some(template),
+            GrantScope::ExactCandidate { .. } => None,
+        })
+        .collect();
+    let bounded = !b.approval_grants.is_empty()
+        && templates.len() == b.approval_grants.len()
+        && it.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer;
+    let target = if bounded {
+        let first = templates[0];
+        ensure(templates.iter().all(|t| *t == first), scope("bounded grants carry different templates"))?;
+        ensure(
+            first.destination_address == m.destination.address,
+            scope("template destination address differs from the registered destination"),
+        )?;
+        ensure(first.chain_wallet_id == b.chain_wallet_id, scope("template is for a different chain wallet"))?;
+        AuthorizationTarget::Template(first)
+    } else {
+        AuthorizationTarget::Intent(it)
+    };
+    let IntentOperation::AssetTransfer { destination_id, destination_version, .. } = &it.operation;
+    ensure(
+        &m.destination.destination_id == destination_id && m.destination.version == *destination_version,
+        scope("destination id/version differs from the intent"),
+    )?;
+    let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
+    let verified = adapter.verify_candidate(cand, &target, &vctx)?;
+    ensure(
+        decoded_operation_hash(&verified.decoded)? == verified.decoded_operation_hash,
+        code(ErrorCode::UnverifiableTransaction, "adapter decoded-operation hash is inconsistent"),
+    )?;
+    ensure(
+        verified.decoded_operation_hash == b.decoded_operation_hash,
+        code(ErrorCode::UnverifiableTransaction, "decoded operation differs from the envelope decoded_operation_hash"),
+    )?;
+    ensure(
+        verified.signing_payloads == b.native_signing_payloads && verified.signing_payloads == cand.signing_payloads,
+        code(ErrorCode::UnverifiableTransaction, "derived signing payloads differ from the envelope/candidate payloads"),
+    )?;
+    ensure(
+        verified.verifier_build_hash == b.verifier_build_hash
+            && verified.adapter_id == b.adapter_id
+            && verified.adapter_version == b.adapter_version,
+        code(ErrorCode::UnsupportedCapability, "verification ran under a different adapter build than the envelope names"),
+    )?;
+    ensure(verified.claims.resources == b.resource_reservations, scope("native resources differ from the envelope resource reservations"))?;
+    for o in &verified.claims.asset_outflows {
+        let max = b.maximum_asset_outflows.iter().find(|x| x.asset_id == o.asset_id);
+        ensure(max.is_some_and(|x| o.amount_base_units <= x.amount_base_units), || {
+            OicError::scope(format!("asset outflow for {} is not covered by the envelope maximum outflows", o.asset_id))
+        })?;
+    }
+    for f in &verified.claims.native_fees {
+        let max = b.maximum_native_fees.iter().find(|x| x.network_id == f.network_id);
+        ensure(max.is_some_and(|x| f.amount_base_units <= x.amount_base_units), || {
+            OicError::scope(format!("native fee on {} is not covered by the envelope maximum native fees", f.network_id))
+        })?;
+    }
+    let ph = preview_hash(&b.candidate_id, b.candidate_revision, verified.decoded_operation_hash, eh);
+    for g in &b.approval_grants {
+        if let GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash } = &g.body.scope {
+            ensure(
+                candidate_id == &b.candidate_id && *candidate_revision == b.candidate_revision && *preview_hash == ph,
+                scope("exact-candidate grant does not cover this candidate preview"),
+            )?;
+        }
+    }
+
+    // ---- 7. Policy kernel (local rules) -------------------------------------
+    let fee_networks: BTreeSet<NetworkId> =
+        verified.claims.native_fees.iter().map(|f| f.network_id.clone()).chain([m.asset.network_id.clone()]).collect();
+    let exposure = local_exposure_view(pol, it, &fee_networks);
+    let decision = evaluate(&PolicyInput {
+        policy: pol,
+        policy_hash: b.policy_hash,
+        expected_policy_epoch: b.policy_epoch,
+        intent: it,
+        intent_hash: ih,
+        verified: &verified,
+        grants: &b.approval_grants,
+        destination: &m.destination,
+        asset: &m.asset,
+        vault: v,
+        evidence: &m.evidence,
+        freshness: FreshnessContext { now },
+        exposure: &exposure,
+        candidate_id: &b.candidate_id,
+        candidate_revision: b.candidate_revision,
+        preview_hash: ph,
+    });
+    Ok(Derived { verified, decision, approvers, intent_hash: ih })
 }
 
 /// Map kernel denial reasons to a stable error code: stale policy binding and

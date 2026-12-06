@@ -193,3 +193,42 @@ fn bounded_template_grant_is_verified_against_the_template() {
     assert_eq!(code(n1.signer.verify_envelope(&env3, &c.setup.m, now())), ErrorCode::UnverifiableTransaction);
     assert!(n1.nothing_consumed());
 }
+
+/// The keyless verifier runs the signer's own checks: it reports the kernel
+/// decision as a result, and refuses a materials set a signer would refuse.
+#[test]
+fn policy_verifier_reports_the_kernel_decision_and_refuses_forged_materials() {
+    let c = sol_case(1);
+    let m = &c.setup.m;
+    let roots = c.world.trust_roots_for(vec![c.setup.profile.clone()], m);
+    let adapters = std::collections::BTreeMap::from([(c.setup.adapter.manifest().adapter_id, c.setup.adapter.clone())]);
+    let verifier = PolicyVerifier::new(inst(), env_id(), roots, adapters).unwrap();
+    let verified = c.setup.verify();
+
+    let grants = c.setup.grants_for(&c.world, m, &verified);
+    let body = c.setup.body_for(m, &verified, grants, "attest-1", vec![pid(1), pid(2)], DEADLINE);
+    let evaluation = verifier.evaluate(&body, m, now()).unwrap();
+    assert!(matches!(evaluation.decision, oic_policy_kernel::Decision::Allow { .. }));
+    assert_eq!(evaluation.verified.decoded_operation_hash, body.decoded_operation_hash);
+
+    // Missing approval: a decision to attest, not a refusal.
+    let ungranted = c.setup.body_for(m, &verified, vec![], "attest-2", vec![pid(1), pid(2)], DEADLINE);
+    assert!(matches!(
+        verifier.evaluate(&ungranted, m, now()).unwrap().decision,
+        oic_policy_kernel::Decision::RequireApprovals { required: 1, satisfied: 0, .. }
+    ));
+
+    // A wallet other than the one the body commits to is refused, as at a signer.
+    let mut forged = m.clone();
+    forged.wallet.active = false;
+    assert_eq!(code(verifier.evaluate(&body, &forged, now())), ErrorCode::ScopeMismatch);
+    // So is a body for another institution.
+    let other = PolicyVerifier::new(
+        InstitutionId::unchecked("other-institution"),
+        env_id(),
+        c.world.trust_roots(vec![c.setup.profile.clone()]),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code(other.evaluate(&body, m, now())), ErrorCode::ScopeMismatch);
+}
