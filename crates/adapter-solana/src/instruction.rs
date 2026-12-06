@@ -14,22 +14,38 @@ pub const DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT: u32 = 200_000;
 /// Maximum compute units per transaction.
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 
+/// System Program `Transfer` tag (4-byte LE), the only System instruction
+/// accepted.
 pub const SYSTEM_IX_TRANSFER: u32 = 2;
+/// System Program `AdvanceNonceAccount` tag: durable nonces are refused.
 pub const SYSTEM_IX_ADVANCE_NONCE: u32 = 4;
+/// Compute Budget `SetComputeUnitLimit` tag.
 pub const COMPUTE_BUDGET_IX_SET_LIMIT: u8 = 2;
+/// Compute Budget `SetComputeUnitPrice` tag.
 pub const COMPUTE_BUDGET_IX_SET_PRICE: u8 = 3;
+/// SPL Token unchecked `Transfer` tag: refused; use `TransferChecked`.
 pub const TOKEN_IX_TRANSFER: u8 = 3;
+/// SPL Token `TransferChecked` tag, the only token instruction accepted.
 pub const TOKEN_IX_TRANSFER_CHECKED: u8 = 12;
+/// Associated Token Account `Create` tag (also the empty-data form).
 pub const ATA_IX_CREATE: u8 = 0;
+/// Associated Token Account `CreateIdempotent` tag; the builder uses it.
 pub const ATA_IX_CREATE_IDEMPOTENT: u8 = 1;
 
 /// A decoded, permission-checked instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolanaInstruction {
+    /// System `Transfer` of `lamports` from `from` (a signer) to `to`.
     SystemTransfer { from: Pubkey, to: Pubkey, lamports: u64 },
+    /// Compute Budget `SetComputeUnitLimit`.
     SetComputeUnitLimit { units: u32 },
+    /// Compute Budget `SetComputeUnitPrice`.
     SetComputeUnitPrice { micro_lamports: u64 },
+    /// SPL Token `TransferChecked` of `amount` at `decimals` from `source` to
+    /// `destination`, signed by `authority`.
     TokenTransferChecked { token_program: Pubkey, source: Pubkey, mint: Pubkey, destination: Pubkey, authority: Pubkey, amount: u64, decimals: u8 },
+    /// Associated token account creation for `owner` and `mint`, paid by
+    /// `payer`.
     CreateAssociatedTokenAccount { idempotent: bool, payer: Pubkey, ata: Pubkey, owner: Pubkey, mint: Pubkey, token_program: Pubkey },
 }
 
@@ -51,24 +67,28 @@ impl SolanaInstruction {
 // data encoders (builder side)
 // ---------------------------------------------------------------------------
 
+/// Instruction data of System `Transfer`.
 pub fn system_transfer_data(lamports: u64) -> Vec<u8> {
     let mut d = SYSTEM_IX_TRANSFER.to_le_bytes().to_vec();
     d.extend_from_slice(&lamports.to_le_bytes());
     d
 }
 
+/// Instruction data of `SetComputeUnitLimit`.
 pub fn set_compute_unit_limit_data(units: u32) -> Vec<u8> {
     let mut d = vec![COMPUTE_BUDGET_IX_SET_LIMIT];
     d.extend_from_slice(&units.to_le_bytes());
     d
 }
 
+/// Instruction data of `SetComputeUnitPrice`.
 pub fn set_compute_unit_price_data(micro_lamports: u64) -> Vec<u8> {
     let mut d = vec![COMPUTE_BUDGET_IX_SET_PRICE];
     d.extend_from_slice(&micro_lamports.to_le_bytes());
     d
 }
 
+/// Instruction data of SPL Token `TransferChecked`.
 pub fn transfer_checked_data(amount: u64, decimals: u8) -> Vec<u8> {
     let mut d = vec![TOKEN_IX_TRANSFER_CHECKED];
     d.extend_from_slice(&amount.to_le_bytes());
@@ -76,6 +96,7 @@ pub fn transfer_checked_data(amount: u64, decimals: u8) -> Vec<u8> {
     d
 }
 
+/// Instruction data of associated token account `CreateIdempotent`.
 pub fn ata_create_idempotent_data() -> Vec<u8> {
     vec![ATA_IX_CREATE_IDEMPOTENT]
 }
@@ -84,6 +105,7 @@ pub fn ata_create_idempotent_data() -> Vec<u8> {
 // names for rejections
 // ---------------------------------------------------------------------------
 
+/// Name of a System Program instruction tag, used in refusal messages.
 pub fn system_instruction_name(tag: u32) -> &'static str {
     match tag {
         0 => "CreateAccount",
@@ -104,6 +126,7 @@ pub fn system_instruction_name(tag: u32) -> &'static str {
     }
 }
 
+/// Name of a Compute Budget instruction tag, used in refusal messages.
 pub fn compute_budget_instruction_name(tag: u8) -> &'static str {
     match tag {
         0 => "RequestUnits (deprecated)",
@@ -115,6 +138,7 @@ pub fn compute_budget_instruction_name(tag: u8) -> &'static str {
     }
 }
 
+/// Name of an SPL Token instruction tag, used in refusal messages.
 pub fn token_instruction_name(tag: u8) -> &'static str {
     match tag {
         0 => "InitializeMint",
