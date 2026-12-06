@@ -52,6 +52,20 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
 - `scripts/local-stack/bootstrap.sh` and `approve.sh` use
   `OIC_LOCAL_APPROVAL_PASSPHRASE` from the environment when set, so approval
   can run without typing inside the evidence window.
+- Policy rules can be limited to vault tiers (`vault_tiers`) and carry rolling
+  native-fee budgets (`rolling_native_fee_limits`); the kernel, authority,
+  signers, and replicated authority enforce them. Empty fields leave existing
+  policy hashes unchanged.
+- Delayed privilege expansion: a policy with `privilege_expansion_delay_seconds`
+  makes the authority schedule widening policies (`Authority::propose_policy`,
+  `activate_scheduled_policy`) while narrowing ones activate at once; with a
+  delay set, `set_policy` refuses widening bundles.
+- API: vaults, wallet enrollment, destination, policy, and recovery-ceremony
+  proposals with before/after diffs and admin-quorum approval, vault freeze
+  and unfreeze, global halt, journal corrections, and pushed signed webhooks
+  (`openapi.json`). New scopes: `broadcast`, `administer`, `audit`,
+  `reconcile`, `recover`. `POST /v1/operations/{id}/refresh` now needs
+  `broadcast`; `submit` credentials still qualify.
 
 ## v0.1.3 — 2026-10-22
 

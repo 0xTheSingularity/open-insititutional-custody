@@ -40,7 +40,7 @@
         {
           "id": "0001-03",
           "section": "§13.1",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "Most public API resources absent: no /v1/vaults, wallets enrollment, destination/policy/configuration proposals, freeze, or recovery-ceremony routes. Freeze exists only as a library call; no SDK directory; CLI has only demo and display-inputs.",
           "evidence": [
@@ -48,7 +48,9 @@
             "services/authority-rpc/src/lib.rs:66",
             "services/node-runner/src/main.rs:308",
             "cli/oic/src/main.rs"
-          ]
+          ],
+          "fixed_in": "services/api routes every RFC 0001 §13.1 resource: POST /v1/vaults, POST /v1/vaults/{vault_id}/wallets, GET /v1/wallets/{wallet_id}, POST /v1/destinations/proposals, POST /v1/policies/proposals, GET /v1/configuration-proposals/{id}, POST /v1/configuration-proposals/{id}/approvals, POST /v1/vaults/{vault_id}/freeze and POST /v1/recovery-ceremonies/proposals, plus POST /v1/configuration-proposals/{id}/activate, POST /v1/vaults/{id}/unfreeze, POST /v1/halt and /v1/halt/lift (global freeze), POST /v1/reconciliation/corrections, and POST/GET /v1/webhooks. services/api/openapi.json documents each; openapi_documents_every_routed_operation fails if the router and the document diverge. Tests: services/api/tests/governance.rs (cargo test -p oic-service-api --test governance).",
+          "note": "Outside this closure: no SDK directory and no CLI subcommands beyond demo (RFC 0002 deliverables). Vaults, wallets, and destination versions activated through the API reach signers only after the administrative quorum signs a new MaterialEnrollment that lists them; until then signers refuse them (fail closed). An active recovery-ceremony proposal authorizes a ceremony but the API does not run it (ceremony support is 0001-04)."
         },
         {
           "id": "0001-04",
@@ -72,7 +74,9 @@
           "evidence": [
             "crates/authorization-state/src/transition.rs:381-401",
             "crates/signer/src/lib.rs:164-175"
-          ]
+          ],
+          "fixed_in": "Policy changes are ordered configuration transactions in the authority: crates/authorization-state/src/config_change.rs computes a before/after ConfigDiff classifying each entry as widening or narrowing; Authority::propose_policy activates a narrowing bundle at once and schedules a widening one for the active policy's privilege_expansion_delay_seconds (signed in policy_hash, omitted when zero), Authority::activate_scheduled_policy applies it when due, set_policy refuses expansion while a delay is set, and PolicyScheduled/PolicyScheduleDiscarded reach the audit log. The API applies the same diff, quorum and delay to destination versions, wallet enrollment, and recovery-ceremony proposals. Tests: widening_policy_waits_for_delay_and_narrowing_is_immediate and policy_diff_classifies_widening_and_narrowing (oic-authorization-state), widening_destination_waits_for_the_delay_and_narrowing_applies_at_once and widening_policy_is_scheduled_and_narrowing_policy_is_immediate (oic-service-api).",
+          "note": "Still open: signer TrustRoots (accepted verifier builds, chain profiles) remain static per-signer settings, not ordered admin-quorum transactions with a diff and delay; MaterialEnrollment updates likewise take effect when a signer loads them, with no delay."
         },
         {
           "id": "0001-06",
@@ -134,19 +138,20 @@
         {
           "id": "0001-11",
           "section": "§13.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "API scopes limited to Read/Propose/Approve/Submit; spec also requires administrator, broadcaster, auditor, recovery roles. Webhooks are pull-only; WebhookSubscription type is unused.",
-          "evidence": ["services/api/src/lib.rs:28-33", "crates/domain-types/src/operations.rs:704"]
+          "evidence": ["services/api/src/lib.rs:28-33", "crates/domain-types/src/operations.rs:704"],
+          "fixed_in": "Scope now has the full RFC 0001 §13.3 role set: read, propose, approve, submit, broadcast (operation refresh), administer (vaults, wallet enrollment, configuration proposals and approvals, unfreeze), audit (superset of read; webhook subscriptions), reconcile (signed journal corrections), and recover (freeze, halt, recovery-ceremony proposals); Scope::grants lets submit satisfy broadcast and audit satisfy read so existing credentials keep their access. Webhooks are pushed: POST /v1/webhooks stores a WebhookSubscription and Api::deliver_webhooks sends each signed LifecycleEvent in sequence order, advancing the cursor only on 2xx, so delivery is at least once and retried. Tests: every_scope_reaches_only_its_routes and webhooks_deliver_signed_events_in_order_and_retry (cargo test -p oic-service-api --test governance)."
         },
         {
           "id": "0001-12",
           "section": "§4.1",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "PolicyRule has no vault-tier dimension; fees have only a per-operation maximum (no rolling native-fee budget applied).",
           "evidence": ["crates/domain-types/src/objects.rs:171-188", "crates/authorization-state/src/transition.rs:153-166"],
-          "fixed_in": "Not fixed in PR #41, on purpose: a rolling native-fee budget changes ReserveRequest.exposure_limits, which the authority commits to and the D2 replica recomputes, so it is a protocol change with golden-vector impact. It needs its own PR with an optional, skipped-when-empty PolicyRule field so existing policy hashes stay stable."
+          "fixed_in": "PolicyRule gained vault_tiers (match_rule skips a rule whose tiers omit the vault's tier) and rolling_native_fee_limits (per fee network and window, counting settled fees plus outstanding maximum fees). Both are omitted from the canonical encoding when empty, so existing policy hashes and golden vectors are unchanged; the new vector policy-bundle-vault-tier-fee-budget-delay covers them. The kernel denies with ROLLING_NATIVE_FEE_LIMIT_EXCEEDED / MISSING_NATIVE_FEE_EXPOSURE_DATA; the authority enforces the same limits atomically in reserve, derived from the active rule, so ReserveRequest and receipts are unchanged; the signer and the D2 replica supply fee windows too. Tests: vault_tier_restricts_rule_matching and rolling_native_fee_limit_counts_settled_and_outstanding (oic-policy-kernel), native_fee_budget_counts_outstanding_reservations (oic-authorization-state)."
         },
         {
           "id": "0001-13",
