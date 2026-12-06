@@ -1,0 +1,383 @@
+//! A33 (RFC 0001 §6.1, §7.4): share refresh and lost-share repair run as
+//! signer-core ceremonies over signed, participant-addressed `mpc.ceremony`
+//! frames, with every secret payload encrypted to its recipient's roster
+//! participant key. Three in-process cores; this test relays the frames.
+//! Not audited; never use with real funds.
+//!
+//! Run: `cargo test -p oic-service-signer-core --test ceremony`.
+
+#[path = "../../coordinator/tests/common/mod.rs"]
+mod common;
+
+use common::*;
+use ed25519_dalek::{Signer as _, SigningKey};
+use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog};
+use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
+use oic_crypto_provider::*;
+use oic_crypto_provider_frost_ed25519::{build_signing_package, FrostEd25519Provider, PROTOCOL_VERSION};
+use oic_domain_types::*;
+use oic_membership::Node;
+use oic_membership::*;
+use oic_one_time_state_ledger::InMemoryLedger;
+use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
+use oic_service_signer_core::{ceremony_key_paths, CeremonyStatus, CoreConfig, SignerCore};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, sync::Arc};
+
+fn node_id(n: usize) -> NodeId {
+    NodeId::unchecked(format!("node-{n}"))
+}
+
+fn public(seed: u8) -> PublicKey {
+    PublicKey { scheme: SchemeId::Ed25519Pure, bytes: SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec().into() }
+}
+
+/// One signer's process state: its provider (with its share), signer and key store.
+struct Member {
+    provider: Arc<FrostEd25519Provider>,
+    signer: Arc<oic_signer::Signer>,
+    keys: PathBuf,
+}
+
+/// A signer for participant `i` (0-based) with a fresh provider; with
+/// `share`, the sealed share is loaded and also stored as a completed
+/// ceremony's output under its key store.
+fn member(dir: &Path, sol: &SolChain, world: &World, i: usize, share: Option<&Bytes>) -> Member {
+    let p = pid(i as u8 + 1);
+    let provider = Arc::new(FrostEd25519Provider::with_os_rng(p.clone(), [0x50 + i as u8; 32]).unwrap());
+    let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
+    roots.enrolled_materials = Some(world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination));
+    let node = open_node(&p, roots, sol.chain.adapter.clone(), provider.clone());
+    let keys = dir.join(format!("keys-{i}-{}", rand::random::<u32>()));
+    std::fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+    if let Some(sealed) = share {
+        node.signer.load_key(&sol.chain.key, sealed).unwrap();
+        let (descriptor_path, share_path) = ceremony_key_paths(&keys, &sol.chain.key.key_id, sol.chain.key.key_epoch);
+        std::fs::DirBuilder::new().mode(0o700).create(descriptor_path.parent().unwrap()).unwrap();
+        std::fs::write(&share_path, sealed.as_slice()).unwrap();
+        std::fs::write(&descriptor_path, canonical_bytes(&sol.chain.key).unwrap()).unwrap();
+    }
+    Member { provider, signer: node.signer, keys }
+}
+
+/// Roster: three signer nodes, a key committee for epochs 1 and 2 of the
+/// chain key (2 is the refreshed share set), and the `mpc.ceremony` channel.
+fn roster(world: &World, sol: &SolChain, members: &[Member]) -> (SignedRoster, AdminTrust) {
+    let backend = members[0].signer.backend().clone();
+    let mut nodes: Vec<Node> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Node {
+            node_id: node_id(i),
+            domain_id: TrustDomainId::unchecked(format!("domain-{i}")),
+            roles: vec![Role::Signer],
+            transport_key: public(120 + i as u8),
+            consensus_key: None,
+            attestation_key: Some(public(140 + i as u8)),
+            address: format!("127.0.0.1:{}", 32000 + i).parse().unwrap(),
+            peer_class: PeerClass::Primary,
+            participant_keys: BTreeMap::from([(pid(i as u8 + 1), public(80 + i as u8))]),
+            approved_build_hashes: vec![sol.chain.adapter.manifest().verifier_build_hash],
+            signer_instance_generation: m.signer.generation(),
+        })
+        .collect();
+    nodes.push(Node {
+        node_id: node_id(4),
+        domain_id: TrustDomainId::unchecked("domain-4"),
+        roles: vec![Role::Authority],
+        transport_key: public(124),
+        consensus_key: None,
+        attestation_key: None,
+        address: "127.0.0.1:32004".parse().unwrap(),
+        peer_class: PeerClass::Primary,
+        participant_keys: BTreeMap::new(),
+        approved_build_hashes: vec![],
+        signer_instance_generation: Epoch(0),
+    });
+    let key_committee = |epoch: u64| Committee {
+        committee_id: CommitteeId::unchecked(format!("chain-key-{epoch}")),
+        kind: CommitteeKind::Key {
+            key_id: sol.chain.key.key_id.clone(),
+            key_epoch: Epoch(epoch),
+            participants: sol.chain.key.participants.clone(),
+            backend: backend.clone(),
+        },
+        members: (0..3).map(node_id).collect(),
+        threshold: 2,
+    };
+    let body = RosterBody {
+        institution_id: inst(),
+        environment_id: env_id(),
+        roster_epoch: 0,
+        previous_roster_hash: Hash32::ZERO,
+        genesis_hash: Hash32::ZERO,
+        commonware_release: COMMONWARE_RELEASE.into(),
+        wire_version: WIRE_VERSION,
+        trust_domains: nodes
+            .iter()
+            .map(|n| TrustDomain {
+                domain_id: n.domain_id.clone(),
+                administrators: vec![world.admins[0].0.clone()],
+                failure_domain_notes: "Independent IAM, hardware, backups and operators".into(),
+            })
+            .collect(),
+        nodes,
+        committees: vec![
+            key_committee(1),
+            key_committee(2),
+            Committee { committee_id: CommitteeId::unchecked("authority"), kind: CommitteeKind::AuthorityD1, members: vec![node_id(4)], threshold: 1 },
+        ],
+        channel_acl: vec![ChannelSpec {
+            channel: 21,
+            sender_roles: vec![Role::Signer],
+            receiver_roles: vec![Role::Signer],
+            max_message_size: 65536,
+            quota: 100,
+        }],
+        tolerated_domain_compromises: 1,
+        activation: Activation { not_before: now(), authority_commit_reference: None },
+    };
+    let hash = roster_hash(&body).unwrap();
+    let signatures = world.admins[..2]
+        .iter()
+        .map(|(id, key)| CredentialSignature {
+            credential_id: id.clone(),
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        })
+        .collect();
+    let admins = AdminTrust {
+        threshold: 2,
+        credentials: world
+            .admins
+            .iter()
+            .map(|(id, key)| (id.clone(), PublicKey { scheme: SchemeId::Ed25519Pure, bytes: key.verifying_key().to_bytes().to_vec().into() }))
+            .collect(),
+    };
+    (SignedRoster { body, signatures }, admins)
+}
+
+struct Core {
+    core: SignerCore,
+    audit: Arc<FileAuditLog>,
+}
+
+fn core(dir: &Path, world: &World, roster: &SignedRoster, admins: &AdminTrust, i: usize, m: &Member, tag: &str) -> Core {
+    let audit = Arc::new(
+        FileAuditLog::open(
+            dir.join(format!("audit-{i}-{tag}")),
+            Some(0),
+            AuditLogConfig::new(KeyId::unchecked(format!("audit-{i}")), SigningKey::from_bytes(&[200 + i as u8; 32]), world.clock.clone()),
+        )
+        .unwrap(),
+    );
+    let core = SignerCore::open(
+        CoreConfig {
+            node_id: node_id(i),
+            roster: roster.clone(),
+            previous_roster: None,
+            admins: admins.clone(),
+            committed_roster_hash: roster_hash(&roster.body).unwrap(),
+            halt_state_path: dir.join(format!("halt-{i}-{tag}")),
+            minimum_halt_sequence: 0,
+            audit: audit.clone(),
+        },
+        m.signer.clone(),
+        SigningKey::from_bytes(&[80 + i as u8; 32]),
+        world.clock.clone(),
+    )
+    .unwrap()
+    .with_ceremonies(m.provider.clone(), m.keys.clone())
+    .unwrap();
+    Core { core, audit }
+}
+
+/// Relay every queued frame to its recipient, newest sweep reversed, until
+/// no core reports `Running` for `id` (a core that never joined reports
+/// `NotFound` and does not count). Returns every party's final status.
+fn run(cores: &[&Core], id: &SigningSessionId) -> Vec<Option<CeremonyStatus>> {
+    for sweep in 0..50 {
+        let mut frames = Vec::new();
+        for (from, c) in cores.iter().enumerate() {
+            let mut offset = 0;
+            while let Some(m) = c.core.outbound_at(offset) {
+                frames.push((node_id(from), m));
+                offset += 1;
+            }
+        }
+        if sweep % 2 == 1 {
+            frames.reverse();
+        }
+        for (from, frame) in frames {
+            let to = (0..cores.len()).find(|i| node_id(*i) == frame.to).unwrap();
+            let _ = cores[to].core.deliver_ceremony(&from, &frame.frame);
+        }
+        let statuses: Vec<Option<CeremonyStatus>> = cores.iter().map(|c| c.core.ceremony_status(id).ok()).collect();
+        if sweep > 0 && statuses.iter().all(|s| !matches!(s, Some(CeremonyStatus::Running))) {
+            return statuses;
+        }
+    }
+    panic!("ceremony {id} did not settle");
+}
+
+fn actions(audit: &FileAuditLog) -> Vec<String> {
+    audit.events_since(0, 256).unwrap().iter().map(|e| e.body.action.clone()).collect()
+}
+
+/// Sign `msg` with two providers' loaded shares and check the result with
+/// `ed25519-dalek` under the descriptor's key. Any refusal on the way
+/// (a peer's commitment, a share, aggregation) is returned as the error.
+fn signs(a: &FrostEd25519Provider, b: &FrostEd25519Provider, descriptor: &KeyDescriptor, name: &str, msg: &[u8]) -> OicResult<()> {
+    let session = SigningSessionId::unchecked(name);
+    let set = vec![a.participant().clone(), b.participant().clone()];
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::Ed25519Pure,
+        message_or_digest: Bytes(msg.to_vec()),
+        required_key_id: descriptor.key_id.clone(),
+        native_signing_context: "solana-message-v0".into(),
+    };
+    let signers = [a, b];
+    let mut round1 = Vec::new();
+    for (s, l) in signers.iter().zip(&ledgers) {
+        match s.start_signing_session(&session, &descriptor.key_id, &payload, &set, l, Epoch(1))? {
+            ProtocolStep::Send(m) => round1.extend(m),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    for m in &round1 {
+        for (s, l) in signers.iter().zip(&ledgers).filter(|(s, _)| *s.participant() != m.from) {
+            s.advance_protocol(&session, m, l)?;
+        }
+    }
+    let pairs: Vec<(ParticipantId, Bytes)> = round1.iter().map(|m| (m.from.clone(), m.payload.clone())).collect();
+    let package = build_signing_package(&pairs, msg)?;
+    let mut shares = Vec::new();
+    for (s, l) in signers.iter().zip(&ledgers) {
+        let round2 = PeerMessage {
+            session_id: session.clone(),
+            key_id: descriptor.key_id.clone(),
+            key_epoch: descriptor.key_epoch,
+            from: ParticipantId::unchecked("coordinator"),
+            from_generation: Epoch(1),
+            to: Some(s.participant().clone()),
+            round: 2,
+            sequence: 2,
+            protocol_version: PROTOCOL_VERSION.into(),
+            payload: package.clone(),
+        };
+        match s.advance_protocol(&session, &round2, l)? {
+            ProtocolStep::Share(share) => shares.push((s.participant().clone(), share)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let signature = a.aggregate(&session, &shares)?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(descriptor.public_key.bytes.as_slice().try_into().unwrap()).unwrap();
+    vk.verify_strict(msg, &ed25519_dalek::Signature::from_slice(signature.bytes.as_slice()).unwrap())
+        .map_err(|_| OicError::invalid_signature("signature does not verify under the group key"))
+}
+
+fn open(sol: &SolChain, id: &str, epoch: u64, procedure: CeremonyProcedure) -> CeremonyOpen {
+    let key = &sol.chain.key;
+    CeremonyOpen {
+        ceremony_id: SigningSessionId::unchecked(id),
+        ceremony: KeygenCeremony {
+            key_id: key.key_id.clone(),
+            key_epoch: Epoch(epoch),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: key.participants.clone(),
+            threshold: key.threshold,
+            networks: key.networks.clone(),
+            recovery_profile: key.recovery_profile.clone(),
+        },
+        procedure,
+        deadline: UnixSeconds(NOW + 300),
+    }
+}
+
+#[test]
+fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let old = sol.chain.key.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "a")).collect();
+
+    // --- Refresh epoch 1 -> 2 over mpc.ceremony. -------------------------
+    let refresh = open(&sol, "refresh-1", 2, CeremonyProcedure::Refresh);
+    // The new epoch must be a roster committee, exactly as listed.
+    let mut unlisted = refresh.clone();
+    unlisted.ceremony.key_epoch = Epoch(3);
+    assert_eq!(cores[0].core.open_ceremony(unlisted).unwrap_err().code, ErrorCode::PeerNotAdmitted);
+    cores[0].core.open_ceremony(refresh.clone()).unwrap();
+    let statuses = run(&cores.iter().collect::<Vec<_>>(), &refresh.ceremony_id);
+    let new = match &statuses[0] {
+        Some(CeremonyStatus::Complete(d)) => (**d).clone(),
+        other => panic!("refresh did not complete: {other:?}"),
+    };
+    assert!(statuses.iter().all(|s| *s == Some(CeremonyStatus::Complete(Box::new(new.clone())))), "{statuses:?}");
+    assert_eq!(new.public_key, old.public_key, "refresh keeps the group key and the address");
+    assert_eq!(new.key_epoch, Epoch(2));
+    let package = members[0].provider.network_public_package(&old.key_id).unwrap();
+    assert!(members.iter().all(|m| m.provider.network_public_package(&old.key_id).unwrap() == package));
+    for (i, m) in members.iter().enumerate() {
+        // The epoch-2 share is stored; the retired epoch-1 copy is erased.
+        let (new_descriptor, _) = ceremony_key_paths(&m.keys, &old.key_id, Epoch(2));
+        let stored: KeyDescriptor = from_canonical_bytes(&std::fs::read(new_descriptor).unwrap()).unwrap();
+        assert_eq!(stored, new);
+        let (old_descriptor, old_share) = ceremony_key_paths(&m.keys, &old.key_id, Epoch(1));
+        assert!(!old_descriptor.exists() && !old_share.exists(), "node-{i} kept its retired share");
+        // Neither the signer nor the provider loads the retired share again.
+        assert_eq!(m.signer.load_key(&old, share(i)).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(m.provider.load_share(&old, &pid(i as u8 + 1), share(i)).unwrap_err().code, ErrorCode::ResourceConflict);
+        let journal = actions(&cores[i].audit);
+        assert_eq!(journal.iter().filter(|a| *a == "signer.ceremony_opened").count(), 1);
+        assert_eq!(journal.iter().filter(|a| *a == "signer.refresh_completed").count(), 1);
+    }
+    signs(&members[0].provider, &members[2].provider, &new, "refreshed", b"after refresh").unwrap();
+    // An old share kept elsewhere (a removed signer's copy) does not combine
+    // with a refreshed one: the refreshed peer refuses its commitment
+    // (crates/crypto-provider-frost-ed25519/tests/refresh.rs shows that the
+    // shares would not aggregate either).
+    let thief = FrostEd25519Provider::with_os_rng(pid(2), [0x51; 32]).unwrap();
+    thief.load_share(&old, &pid(2), share(1)).unwrap();
+    assert_eq!(signs(&members[0].provider, &thief, &new, "mixed", b"mixed epochs").unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    // --- node-1 (participant 2) loses its share; repair it. ---------------
+    // User participants are refused as the target or as a helper.
+    let user = user_participant_id(&RootId::from_canonical_address("7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV").unwrap());
+    let for_user = open(&sol, "repair-user", 2, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: user.clone() });
+    assert_eq!(cores[0].core.open_ceremony(for_user).unwrap_err().code, ErrorCode::ScopeMismatch);
+    let by_user = open(&sol, "repair-by-user", 2, CeremonyProcedure::Repair { helpers: vec![pid(1), user], target: pid(2) });
+    assert_eq!(cores[0].core.open_ceremony(by_user).unwrap_err().code, ErrorCode::ScopeMismatch);
+    // Fewer than t helpers are refused.
+    let one = open(&sol, "repair-one", 2, CeremonyProcedure::Repair { helpers: vec![pid(1)], target: pid(2) });
+    assert_eq!(cores[0].core.open_ceremony(one).unwrap_err().code, ErrorCode::InvalidRequest);
+
+    let replacement = member(dir.path(), &sol, &world, 1, None);
+    assert_eq!(replacement.signer.generation(), members[1].signer.generation());
+    let repaired_core = core(dir.path(), &world, &roster, &admins, 1, &replacement, "b");
+    let repair = open(&sol, "repair-1", 2, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: pid(2) });
+    // A core that still holds the key is not a repair target.
+    assert_eq!(cores[1].core.open_ceremony(repair.clone()).unwrap_err().code, ErrorCode::Conflict);
+    cores[0].core.open_ceremony(repair.clone()).unwrap();
+    let parties = [&cores[0], &repaired_core, &cores[2]];
+    let statuses = run(&parties, &repair.ceremony_id);
+    assert!(statuses.iter().all(|s| *s == Some(CeremonyStatus::Complete(Box::new(new.clone())))), "{statuses:?}");
+    assert_eq!(replacement.provider.network_public_package(&old.key_id).unwrap(), package);
+    let (descriptor_path, _) = ceremony_key_paths(&replacement.keys, &old.key_id, Epoch(2));
+    assert!(descriptor_path.exists());
+    assert!(actions(&repaired_core.audit).iter().any(|a| a == "signer.repair_completed"));
+    for helper in [&cores[0], &cores[2]] {
+        assert!(actions(&helper.audit).iter().any(|a| a == "signer.repair_helped"));
+    }
+    // The repaired share signs with either other member.
+    signs(&replacement.provider, &members[0].provider, &new, "repaired-1", b"after repair").unwrap();
+    signs(&members[2].provider, &replacement.provider, &new, "repaired-3", b"after repair").unwrap();
+}

@@ -22,7 +22,7 @@ use oic_membership::{
 };
 use oic_node::{Config, PaddingProfile, Transport};
 use oic_one_time_state_ledger::{FileLedger, InMemoryLedger};
-use oic_peer_wire::{AuthorityRequest, CeremonyOpen, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
+use oic_peer_wire::{AuthorityRequest, CeremonyOpen, CeremonyProcedure, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
 use oic_service_authority_rpc::{
     AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer, LifecycleEndpoint,
 };
@@ -1263,6 +1263,7 @@ fn networked_dkg_over_real_sockets_yields_one_key_that_signs() {
             networks: chain_key.networks.clone(),
             recovery_profile: chain_key.recovery_profile.clone(),
         },
+        procedure: CeremonyProcedure::Dkg,
         deadline: UnixSeconds(NOW + 300),
     };
     // Only a key committee the roster lists, exactly as listed, can be generated.
