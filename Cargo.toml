@@ -10,6 +10,7 @@ members = [
     "crates/adapter-cosmos",
     "crates/adapter-sui",
     "crates/adapter-aptos",
+    "crates/adapter-bitcoin",
     "crates/policy-kernel",
     "crates/authorization-state",
     "crates/replicated-authority",
@@ -151,6 +152,7 @@ bech32 = { version = "=0.11.0" }
 # Sui reference libraries (differential tests only)
 sui-sdk-types = { version = "=0.5.0", features = ["serde", "hash"] }
 bcs = { version = "=0.1.6" }
+bitcoin = { version = "=0.32.102" }
 # JSON Schema validation of golden-vector inputs (tests/golden-vectors only)
 jsonschema = { version = "=0.58.6", default-features = false }
 
