@@ -223,6 +223,13 @@ fn cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
     })
 }
 
+/// Seed of a cggmp24 signer's Ed25519 identity key (signs its round messages).
+fn cggmp_identity_seed(p: &ParticipantId) -> [u8; 32] {
+    let mut seed = [0x90; 32];
+    seed[..p.as_str().len().min(32)].copy_from_slice(&p.as_str().as_bytes()[..p.as_str().len().min(32)]);
+    seed
+}
+
 /// EVM simulator with a cggmp24 2-of-3 threshold wallet holding ETH and an
 /// ERC-20; three signer nodes, each with a fresh provider instance that
 /// loaded its sealed share.
@@ -247,9 +254,25 @@ fn evm_cggmp_chain(world: &World) -> EvmChain {
     };
     let dest_addr = [0xde; 20];
     let destination = world.sign_destination(destination(&profile, "dest-evm", dest_addr.to_vec(), oic_adapter_evm::address::eip55(&dest_addr)));
+    let providers: Vec<Arc<Cggmp24Secp256k1Provider>> = dkg
+        .sealed_shares
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| {
+            let provider = Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x61 + i as u8; 32]));
+            provider.set_identity_key(cggmp_identity_seed(p));
+            provider
+        })
+        .collect();
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
     let mut nodes = Vec::new();
-    for (i, (p, sealed)) in dkg.sealed_shares.iter().enumerate() {
-        let provider = Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x61 + i as u8; 32]));
+    for ((p, sealed), provider) in dkg.sealed_shares.iter().zip(providers) {
         let mut roots = world.trust_roots(vec![profile.clone()]);
         roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
         let node = open_node(p, roots, adapter.clone(), provider);
