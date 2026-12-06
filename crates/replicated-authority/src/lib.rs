@@ -36,6 +36,7 @@ mod block;
 mod evidence;
 mod execution;
 mod finality;
+mod settlement;
 #[cfg(feature = "runtime")]
 mod follower;
 #[cfg(feature = "runtime")]
@@ -47,5 +48,6 @@ pub use block::*;
 pub use evidence::*;
 pub use execution::*;
 pub use finality::*;
+pub use settlement::*;
 #[cfg(feature = "runtime")]
 pub use follower::*;

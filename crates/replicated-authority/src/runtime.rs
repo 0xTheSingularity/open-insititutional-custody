@@ -1,7 +1,9 @@
 //! Runtime-owned composition of BETA Simplex, full-block marshal and the local
 //! re-executing follower. Supply roster-admitted networks whose peer identities
 //! map to committee vote keys. Transport credentials remain distinct. All storage
-//! partitions contain Class C data and require an encrypted storage deployment.
+//! partitions contain Class C data. The follower journal is sealed when
+//! `FollowerConfig::storage_key` is set; the marshal archives, vote journal and
+//! equivocation journal are not, and require an encrypted storage deployment.
 
 use crate::{
     AuthorityActivity, AuthorityBlock, EquivocationEvidence, FinalityTrust, FinalizedFloor,

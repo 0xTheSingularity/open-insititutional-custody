@@ -30,6 +30,13 @@ pub struct Registry {
     pub assets: Vec<Asset>,
     /// Registry destinations.
     pub destinations: Vec<CounterpartyDestination>,
+    /// Chain observers whose signed quorum settles a reservation
+    /// (`Command::RecordObservation`). Without it D2 refuses every settling
+    /// observation (`Unsupported`). Omitted from the encoding when absent,
+    /// so a registry without observers keeps its genesis hash. See
+    /// [`crate::SettlementTrust`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<crate::SettlementTrust>,
 }
 
 /// Confidential reservation proof. Every derived field is independently
@@ -56,11 +63,10 @@ impl std::fmt::Debug for ReserveCandidate {
 /// The D2 application deliberately refuses raw D1 `Reserve`,
 /// `RecordObservation` and `RecordSignature` commands: neither a proposer's
 /// Allow, an unverified settlement, nor a claimed signature is proof. Submit
-/// [`Command::Reserve`] with native evidence instead of a raw `Reserve`, and
+/// [`Command::Reserve`] with native evidence instead of a raw `Reserve`,
 /// [`Command::RecordSignature`] with the aggregated signatures instead of a
-/// raw `RecordSignature`. Chain-settlement observations have no D2 form:
-/// replicas cannot verify unsigned chain evidence, so a D2 lifecycle stops at
-/// `SIGNATURE_OBSERVED` (docs/rfc-gap-audit.json, 0003-02).
+/// raw `RecordSignature`, and [`Command::RecordObservation`] with an observer
+/// quorum instead of a raw `RecordObservation`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
@@ -88,6 +94,59 @@ pub enum Command {
         /// The aggregated signatures to assemble into the transaction.
         signatures: Vec<SignatureBytes>,
     },
+    /// Order a chain observation for the latest possibly issued revision of
+    /// `candidate_id` in `family_id` (RFC 0003 §5 step 8), applying the same
+    /// `record_observation` transition as D1.
+    ///
+    /// How to build it: read the family's [`ObservationLog::applied`] from
+    /// finalized state and set `sequence` to one more, so each observation
+    /// applies exactly once however often it is resubmitted. Every replica
+    /// then checks:
+    /// - `sequence` is exactly the next one (`Conflict` otherwise: a
+    ///   resubmitted copy of an applied observation, or a stale one);
+    /// - an observation naming a transaction names the one
+    ///   `RecordSignature` ordered for that candidate (`Conflict` before a
+    ///   signature is ordered, `ScopeMismatch` for another transaction);
+    /// - `Finalized` and `DefinitivelyInvalidated` carry `attestations` from
+    ///   at least the pinned [`crate::SettlementTrust`] threshold of distinct
+    ///   observers, each signing exactly this observation
+    ///   (`Unsupported` with no observers pinned, `Unverifiable` below the
+    ///   threshold), and a `Finalized` state uses the chain profile's
+    ///   finality commitment.
+    ///
+    /// `Submitted`, `Included`, `Reorged` and `Conflict` only move the
+    /// lifecycle or quarantine the family and never release or settle
+    /// exposure, so they need no attestations. Accepted settlement
+    /// attestations are kept in [`ObservationLog::settlements`] for
+    /// equivocation checks. `tests/contracts.rs::
+    /// d2_settles_only_on_an_observer_quorum_like_d1` shows each rule.
+    RecordObservation {
+        family_id: OperationFamilyId,
+        candidate_id: CandidateId,
+        sequence: u64,
+        observation: ChainObservation,
+        attestations: Vec<crate::ObservationAttestation>,
+    },
+    /// Order attributable evidence that a pinned observer signed two
+    /// contradicting settlements for one candidate. Every replica checks it
+    /// with [`crate::ObserverEquivocation::verify`], keeps it once in
+    /// [`ReplicatedState::observer_equivocations`] (a repeat is `Conflict`),
+    /// and quarantines the family as D1 does for conflicting chain evidence.
+    /// The family must exist with a possibly issued revision of the
+    /// candidate (`NotFound` otherwise). `tests/contracts.rs::
+    /// observer_equivocation_is_ordered_attributable_evidence` shows it.
+    ReportObserverEquivocation(Box<crate::ObserverEquivocation>),
+}
+
+/// Per-family record of D2 chain observations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationLog {
+    /// How many `Command::RecordObservation`s applied to this family; the
+    /// next one must carry `applied + 1`.
+    pub applied: u64,
+    /// The attestations every applied settling observation carried.
+    pub settlements: Vec<crate::ObservationAttestation>,
 }
 
 /// Ordered D2 state: the authorization-state authority state plus the retained
@@ -101,6 +160,13 @@ pub struct ReplicatedState {
     pub authority: AuthorityState,
     /// Retained so Release is reverified from actual bytes under ordered state.
     pub reservations: BTreeMap<ReservationId, ReserveCandidate>,
+    /// D2 chain observations per family. Omitted while empty so earlier
+    /// states keep their hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observations: BTreeMap<OperationFamilyId, ObservationLog>,
+    /// Ordered observer equivocation evidence, each kept once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observer_equivocations: Vec<crate::ObserverEquivocation>,
 }
 
 impl ReplicatedState {
@@ -177,6 +243,33 @@ impl Executor {
                     reservation_id: reservation_id.clone(),
                     observation: self.verify_signature(&state, reservation_id, signatures)?,
                 },
+                Command::RecordObservation { family_id, candidate_id, sequence, observation, attestations } => {
+                    self.verify_observation(&state, family_id, candidate_id, *sequence, observation, attestations)?;
+                    let log = state.observations.entry(family_id.clone()).or_default();
+                    log.applied = *sequence;
+                    if crate::needs_quorum(observation) {
+                        log.settlements.extend(attestations.iter().cloned());
+                    }
+                    AuthorityCommand::RecordObservation { family_id: family_id.clone(), candidate_id: candidate_id.clone(), observation: observation.clone() }
+                }
+                Command::ReportObserverEquivocation(evidence) => {
+                    let trust = self.registry.settlement.as_ref().ok_or_else(|| OicError::unsupported("no settlement observers pinned"))?;
+                    let observer = evidence.verify(trust, &self.authority.institution_id, &self.authority.environment_id)?;
+                    if state.observer_equivocations.contains(evidence) {
+                        return Err(OicError::new(ErrorCode::Conflict, "observer equivocation already recorded"));
+                    }
+                    let body = &evidence.first.body;
+                    Self::possibly_issued(&state, &body.operation_family_id, &body.candidate_id)?;
+                    state.observer_equivocations.push(*evidence.clone());
+                    AuthorityCommand::RecordObservation {
+                        family_id: body.operation_family_id.clone(),
+                        candidate_id: body.candidate_id.clone(),
+                        observation: ChainObservation::Conflict {
+                            sources: vec![],
+                            detail: format!("settlement observer {} signed contradicting settlements", observer),
+                        },
+                    }
+                }
             };
             let (authority, output, emitted) = apply(&self.authority, state.authority, command, now)?;
             state.authority = authority;
@@ -184,6 +277,75 @@ impl Executor {
             events.extend(emitted);
         }
         Ok((state, outputs, events))
+    }
+
+    /// The reservation of the latest possibly issued revision of
+    /// `candidate_id` in `family_id`, the one D1's `record_observation`
+    /// applies an observation to.
+    fn possibly_issued<'a>(state: &'a ReplicatedState, family_id: &OperationFamilyId, candidate_id: &CandidateId) -> OicResult<&'a ReservationId> {
+        state
+            .authority
+            .families
+            .get(family_id)
+            .ok_or_else(|| OicError::new(ErrorCode::NotFound, "operation family not found"))?
+            .candidates
+            .iter()
+            .rev()
+            .find(|c| &c.candidate_id == candidate_id && c.possibly_issued)
+            .map(|c| &c.reservation_id)
+            .ok_or_else(|| OicError::new(ErrorCode::NotFound, "no possibly issued candidate with this id in the family"))
+    }
+
+    /// The replica-side checks of `Command::RecordObservation`; see its docs.
+    fn verify_observation(
+        &self,
+        state: &ReplicatedState,
+        family_id: &OperationFamilyId,
+        candidate_id: &CandidateId,
+        sequence: u64,
+        observation: &ChainObservation,
+        attestations: &[crate::ObservationAttestation],
+    ) -> OicResult<()> {
+        let applied = state.observations.get(family_id).map_or(0, |log| log.applied);
+        if Some(sequence) != applied.checked_add(1) {
+            return Err(OicError::new(ErrorCode::Conflict, "observation sequence is not the next one for this family"));
+        }
+        let rid = Self::possibly_issued(state, family_id, candidate_id)?;
+        let record = state.authority.reservations.get(rid).ok_or_else(|| OicError::internal("reservation missing"))?;
+        let tx_id = match observation {
+            ChainObservation::Submitted { tx_id, .. }
+            | ChainObservation::Included { tx_id, .. }
+            | ChainObservation::Finalized { tx_id, .. }
+            | ChainObservation::Reorged { tx_id, .. } => Some(tx_id),
+            ChainObservation::DefinitivelyInvalidated { .. } | ChainObservation::Conflict { .. } => None,
+        };
+        if let Some(tx_id) = tx_id {
+            let signed = record
+                .observed_signature
+                .as_ref()
+                .ok_or_else(|| OicError::new(ErrorCode::Conflict, "order RecordSignature before observing its transaction"))?;
+            if &signed.signed_tx_id != tx_id {
+                return Err(OicError::scope("observation names a transaction other than the ordered signature's"));
+            }
+        }
+        if !crate::needs_quorum(observation) {
+            return Ok(());
+        }
+        let trust = self.registry.settlement.as_ref().ok_or_else(|| OicError::unsupported("no settlement observers pinned"))?;
+        trust.verify_quorum(attestations, &self.authority.institution_id, &self.authority.environment_id, family_id, candidate_id, observation)?;
+        if let ChainObservation::Finalized { state: reference, .. } = observation {
+            let proof = state.reservations.get(rid).ok_or_else(|| OicError::unverifiable("reservation lacks native proof"))?;
+            let profile = self
+                .registry
+                .profiles
+                .iter()
+                .find(|p| p.chain_profile_id == proof.package.candidate.chain_profile_id)
+                .ok_or_else(|| OicError::scope("chain profile not pinned"))?;
+            if reference.commitment != profile.finality_commitment {
+                return Err(OicError::stale_evidence("finalized observation is not at the profile's finality commitment"));
+            }
+        }
+        Ok(())
     }
 
     /// Assemble and natively verify the signed transaction for a retained
