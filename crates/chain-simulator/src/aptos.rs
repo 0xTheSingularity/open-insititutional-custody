@@ -72,12 +72,15 @@ pub const FAUCET_GENESIS_BALANCE: u64 = 1_000_000_000_000_000;
 /// Simulator configuration. Use [`AptosSimConfig::with_seed`] and override fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AptosSimConfig {
+    /// Seeds the faucet key and the genesis.
     pub seed: [u8; 32],
+    /// Chain id signed into every transaction.
     pub chain_id: u8,
     /// Mempool minimum and the `gas_unit_price` evidence item.
     pub gas_unit_price: u64,
     /// `max_gas_amount` evidence item the builder writes.
     pub max_gas_amount: u64,
+    /// `max_expiration_secs` of the profile's network binding.
     pub max_expiration_secs: u64,
     /// Blocks the `finalized` view trails the head (0 = final at once).
     pub finality_lag: u64,
@@ -93,22 +96,32 @@ impl AptosSimConfig {
 /// One account: sequence number, authentication key, APT balance in octas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AptosAccount {
+    /// Next sequence number.
     pub sequence_number: u64,
+    /// Current authentication key (changes on rotation).
     pub authentication_key: [u8; 32],
+    /// APT balance, in octas.
     pub balance: u64,
 }
 
 /// A committed user transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AptosTxRecord {
+    /// Transaction hash.
     pub hash: [u8; 32],
+    /// Ledger version it was committed at.
     pub version: u64,
+    /// Sender address.
     pub sender: [u8; 32],
+    /// Recipient address.
     pub recipient: [u8; 32],
     /// Octas moved: the requested amount on success, otherwise 0.
     pub amount: u64,
+    /// Gas units used.
     pub gas_used: u64,
+    /// Octas per gas unit.
     pub gas_unit_price: u64,
+    /// Whether execution succeeded.
     pub success: bool,
 }
 
@@ -126,12 +139,19 @@ impl AptosTxRecord {
 /// A block: its metadata transaction takes `first_version`, user transactions follow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AptosBlock {
+    /// Block height.
     pub height: u64,
+    /// Block hash.
     pub hash: [u8; 32],
+    /// Parent block hash.
     pub parent_hash: [u8; 32],
+    /// Ledger timestamp of the block.
     pub timestamp: UnixSeconds,
+    /// Version of the block's metadata transaction.
     pub first_version: u64,
+    /// Version of its last transaction.
     pub last_version: u64,
+    /// User transactions, in order.
     pub transactions: Vec<AptosTxRecord>,
 }
 

@@ -70,10 +70,13 @@ pub const FAUCET_COIN_BALANCE: u64 = 1_000_000_000_000_000;
 /// Simulator configuration. Use [`SuiSimConfig::with_seed`] and override fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiSimConfig {
+    /// Seeds the faucet key and the genesis checkpoint.
     pub seed: [u8; 32],
+    /// Reference gas price, in MIST per unit.
     pub reference_gas_price: u64,
     /// `gas_budget` evidence item the builder writes into `GasPayment`.
     pub gas_budget: u64,
+    /// `max_expiration_epochs` of the profile's network binding.
     pub max_expiration_epochs: u64,
     /// Checkpoints the `finalized` view trails the head (0 = final at once).
     pub finality_lag: u64,
@@ -89,21 +92,30 @@ impl SuiSimConfig {
 /// One address-owned `Coin<SUI>` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiCoin {
+    /// Current object version.
     pub version: u64,
+    /// Current object digest.
     pub digest: [u8; 32],
+    /// Owning address.
     pub owner: [u8; 32],
+    /// Balance, in MIST.
     pub balance: u64,
 }
 
 /// An executed transaction's effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiTxRecord {
+    /// Transaction digest.
     pub digest: [u8; 32],
+    /// Sender address.
     pub sender: [u8; 32],
+    /// Recipient address.
     pub recipient: [u8; 32],
     /// MIST moved to `recipient`: the requested amount on success, otherwise 0.
     pub amount: u64,
+    /// Net gas charged, in MIST.
     pub gas_charged: u64,
+    /// Whether execution succeeded.
     pub success: bool,
     /// The recipient coin created on success.
     pub created: Option<[u8; 32]>,
@@ -116,13 +128,20 @@ impl SuiTxRecord {
     }
 }
 
+/// A certified checkpoint; indexers scan its transactions for deposits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiCheckpoint {
+    /// Checkpoint sequence number.
     pub sequence: u64,
+    /// Checkpoint digest.
     pub digest: [u8; 32],
+    /// Previous checkpoint digest.
     pub previous_digest: [u8; 32],
+    /// Epoch it belongs to.
     pub epoch: u64,
+    /// Clock time when it was certified.
     pub timestamp: UnixSeconds,
+    /// Executed transactions, in order.
     pub transactions: Vec<SuiTxRecord>,
 }
 
