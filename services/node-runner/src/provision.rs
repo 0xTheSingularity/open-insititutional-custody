@@ -176,12 +176,19 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         skew: 30,
     };
 
+    // Outside every node directory: a node-directory restore cannot roll
+    // the signers' ledger marks back with it.
+    let witness_dir = out.join("ledger-witness");
+    files::private_dir(&witness_dir)?;
+    let witness_dir = witness_dir.canonicalize().map_err(|e| OicError::invalid_request(format!("ledger-witness directory: {e}")))?;
     for index in 0..NODES {
         let dir = out.join(format!("node-{index}"));
         files::private_dir(&dir)?;
+        let role = files::role_of(index);
+        let ledger_witness = (role == Role::Signer).then(|| witness_dir.join(format!("node-{index}.hwm")));
         files::write_json(
             &dir.join("node.json"),
-            &NodeConfig { role: files::role_of(index), index, provisioned_at: now, development_only: true },
+            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness },
         )?;
         files::write_canonical(&dir.join("roster.bin"), &roster)?;
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;

@@ -797,3 +797,24 @@ async fn assert_open_rejected(install: &Installation) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[test]
+fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
+    let install = Installation::new();
+    let open = || oic_service_local_stack::Stack::open(&install.state, false, false);
+    drop(open().unwrap());
+    // Snapshot everything signer 0 keeps locally: its one-time-state ledger,
+    // the ledger's sidecar mark, and its generation store. Restoring all
+    // three together defeats every local check (the sidecar and the
+    // signer's generation probe agree with the restored ledger).
+    let files = ["ledger-0", "ledger-0.hwm", "generation-0.json"].map(|f| install.state.join(f));
+    let snapshot = files.clone().map(|f| fs::read(f).unwrap());
+    // Every start opens the signers again, which advances each ledger (the
+    // generation fence) and the authority-held mark with it.
+    drop(open().unwrap());
+    for (f, bytes) in files.iter().zip(snapshot) {
+        fs::write(f, bytes).unwrap();
+    }
+    let err = open().err().expect("a rolled-back signer ledger must not open");
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
+}

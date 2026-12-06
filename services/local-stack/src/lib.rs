@@ -16,7 +16,7 @@ use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
-use oic_one_time_state_ledger::FileLedger;
+use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
 use oic_service_api::{Api, ApiCredential, ApiStore, Catalog, Scope};
 use oic_service_broadcaster::{Broadcaster, FileSubmissionStore};
 use oic_service_coordinator::{Coordinator, FileOperationStore, InProcessSigner, SignerEndpoint};
@@ -220,7 +220,13 @@ impl Stack {
                         adapter_list[key_index].clone(),
                     )]),
                     provider,
-                    Arc::new(FileLedger::open(state.join(format!("ledger-{i}")), None)?),
+                    Arc::new(FileLedger::open_fenced(
+                        state.join(format!("ledger-{i}")),
+                        Arc::new(AuthorityLedgerMark {
+                            authority: authority.clone(),
+                            ledger_id: format!("local-signer-ledger-{i}"),
+                        }),
+                    )?),
                     Arc::new(FileGenerationStore::new(
                         state.join(format!("generation-{i}.json")),
                     )),
@@ -484,6 +490,28 @@ impl Stack {
             balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"head":source.head(),"wallet_balance":source.balance(&source.head(),&p.wallets[i].address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&p.wallets[i].chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(p.wallets[i].chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
+    }
+}
+
+/// One signer ledger's external high-water mark, kept in the local
+/// authority (RFC 0001 §6.3). [`Stack::open`] opens every signer ledger with
+/// `FileLedger::open_fenced` over one of these, so a ledger file restored to
+/// an older copy refuses to open with `RecoveryRequired` while the
+/// authority remembers the newer sequence. The mark is only as fresh as the
+/// authority's own store: restoring the whole state directory rolls both
+/// back together.
+struct AuthorityLedgerMark {
+    authority: Arc<Authority<FileAuthorityStore>>,
+    ledger_id: String,
+}
+
+impl ExternalHighWater for AuthorityLedgerMark {
+    fn load(&self) -> OicResult<u64> {
+        self.authority.ledger_mark(&self.ledger_id)
+    }
+
+    fn advance(&self, sequence: u64) -> OicResult<()> {
+        self.authority.advance_ledger_mark(&self.ledger_id, sequence).map(|_| ())
     }
 }
 

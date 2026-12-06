@@ -41,6 +41,15 @@ pub struct NodeConfig {
     /// configuration that claims otherwise, so nobody promotes these files
     /// to production by renaming a directory.
     pub development_only: bool,
+    /// Signers only: the file holding the external high-water mark of this
+    /// signer's one-time-state ledger (RFC 0001 §6.3). `corerun` opens the
+    /// ledger with `FileLedger::open_fenced` over it and refuses to start
+    /// without it. `provision` puts it under `<out>/ledger-witness/`,
+    /// outside every node directory, so restoring a node directory from a
+    /// snapshot cannot roll the mark back with it; a deployment points it
+    /// at storage on another volume or host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_witness: Option<std::path::PathBuf>,
 }
 
 /// Trust roots as provisioned bytes; Ed25519 credentials only.

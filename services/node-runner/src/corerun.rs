@@ -14,7 +14,7 @@ use oic_authorization_state::SystemClock;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{roster_hash, AdminTrust, SignedRoster};
-use oic_one_time_state_ledger::FileLedger;
+use oic_one_time_state_ledger::{FileHighWater, FileLedger};
 use oic_service_signer_core::{ipc, CoreConfig, SignerCore};
 use oic_signer::{FileGenerationStore, Signer, SignerIdentity};
 use std::collections::BTreeMap;
@@ -43,7 +43,10 @@ pub fn run(dir: &Path) -> OicResult<()> {
 
     let clock = Arc::new(SystemClock);
     let provider = Arc::new(FrostEd25519Provider::with_os_rng(files::participant(index), sealing)?);
-    let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0))?);
+    let witness = config.ledger_witness.clone().ok_or_else(|| {
+        OicError::invalid_request("node.json names no ledger_witness: re-provision this signer (RFC 0001 §6.3 external ledger fence)")
+    })?;
+    let ledger = Arc::new(FileLedger::open_fenced(dir.join("ledger"), Arc::new(FileHighWater::new(witness)))?);
     let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_solana::SolanaAdapter);
     let signer = Arc::new(Signer::open(
         SignerIdentity {

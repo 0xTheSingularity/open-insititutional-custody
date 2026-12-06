@@ -1313,3 +1313,25 @@ fn expire_due_approvals_commits_only_when_a_reservation_is_due() {
     assert_eq!(e.exposure(), Amount(0), "expired reservation released its exposure");
     assert_eq!(e.auth.family(&f.operation_family_id).unwrap().lifecycle, LifecycleState::ApprovalExpired);
 }
+
+#[test]
+fn ledger_marks_only_rise_and_survive_reopen() {
+    let dir = TempDir::new("ledger-marks");
+    let path = dir.0.join("authority.state");
+    let clock = Arc::new(ManualClock::new(T0));
+    let a = file_authority(&path, 0, clock.clone()).unwrap();
+    let empty_hash = a.checkpoint().unwrap().body.state_hash;
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 0);
+    let seq = a.advance_ledger_mark("signer-1", 7).unwrap();
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 7);
+    assert_ne!(a.checkpoint().unwrap().body.state_hash, empty_hash, "marks are part of checkpointed state");
+    assert_eq!(a.advance_ledger_mark("signer-1", 3).unwrap(), seq, "a lower report commits nothing");
+    assert_eq!(a.advance_ledger_mark("signer-1", 7).unwrap(), seq, "an equal report commits nothing");
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 7);
+    assert_eq!(a.ledger_mark("signer-2").unwrap(), 0, "marks are per ledger");
+    assert_eq!(code(a.advance_ledger_mark("", 1)), ErrorCode::InvalidRequest);
+    let fence = a.fence_token();
+    drop(a);
+    let reopened = file_authority(&path, fence, clock).unwrap();
+    assert_eq!(reopened.ledger_mark("signer-1").unwrap(), 7);
+}

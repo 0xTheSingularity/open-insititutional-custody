@@ -186,6 +186,8 @@ pub enum AuthorityCommand {
     ApprovalExpired { reservation_id: ReservationId },
     ExpireApprovals,
     RecordObservation { family_id: OperationFamilyId, candidate_id: CandidateId, observation: ChainObservation },
+    /// Raise one signer ledger's external high-water mark (RFC 0001 §6.3).
+    AdvanceLedgerMark { ledger_id: String, sequence: u64 },
 }
 
 impl std::fmt::Debug for AuthorityCommand {
@@ -252,6 +254,7 @@ pub fn apply(
         AuthorityCommand::RecordObservation { family_id, candidate_id, observation } => {
             AuthorityOutput::Observed(transition.record_observation(&family_id, &candidate_id, observation)?)
         }
+        AuthorityCommand::AdvanceLedgerMark { ledger_id, sequence } => AuthorityOutput::Committed(transition.advance_ledger_mark(ledger_id, sequence)?),
     };
     Ok((transition.state.into_inner(), output, transition.events.into_inner()))
 }
@@ -752,6 +755,26 @@ impl Transition<'_> {
         })?;
         self.emit(AuthorityEvent::Unfrozen { scope, commit_sequence: seq });
         Ok(seq)
+    }
+
+    // -----------------------------------------------------------------------
+    // Signer ledger marks (§6.3)
+    // -----------------------------------------------------------------------
+
+    /// Raise `ledger_id`'s mark to `sequence`. A mark at or above `sequence`
+    /// is left alone without a commit, so retries and late reports are
+    /// no-ops and the mark never moves backwards.
+    pub fn advance_ledger_mark(&self, ledger_id: String, sequence: u64) -> OicResult<u64> {
+        if ledger_id.is_empty() || ledger_id.len() > 128 {
+            return Err(OicError::invalid_request("ledger id must be 1 through 128 bytes"));
+        }
+        self.tx(|st, _| {
+            if st.ledger_marks.get(&ledger_id).is_some_and(|m| *m >= sequence) {
+                return Ok(st.commit_sequence);
+            }
+            st.ledger_marks.insert(ledger_id, sequence);
+            Ok(Self::commit(st))
+        })
     }
 
     // -----------------------------------------------------------------------

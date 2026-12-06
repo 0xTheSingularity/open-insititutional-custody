@@ -36,6 +36,12 @@ pub struct AuthorityState {
     /// state retains its original encoding/hash and trusted-kernel contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_approvals: Option<crate::OrderedApprovals>,
+    /// External high-water marks of signer one-time-state ledgers, by ledger
+    /// id (RFC 0001 §6.3). Raised only through
+    /// [`crate::Authority::advance_ledger_mark`]; never lowered. Absent when
+    /// no ledger reports here, so older state keeps its encoding and hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ledger_marks: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

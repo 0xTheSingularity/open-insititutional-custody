@@ -89,14 +89,15 @@
         {
           "id": "0001-07",
           "section": "§6.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "One-time-state rollback fencing is local only: production callers open the ledger without an external high-water mark, so a whole-disk snapshot restore rolls back the sidecar too.",
           "evidence": [
             "services/local-stack/src/lib.rs (FileLedger::open .. None)",
             "services/node-runner/src/corerun.rs:46",
             "crates/one-time-state-ledger/src/lib.rs (header)"
-          ]
+          ],
+          "fixed_in": "FileLedger::open_fenced keeps an ExternalHighWater mark outside the ledger's storage: it refuses to open (RecoveryRequired) when the replayed sequence is below the mark, catches a lagging mark up at open, and advances the mark after every allocate/consume/tombstone before returning (AuthorityUnavailable, output withheld, if it cannot). FileHighWater keeps the mark in a file on separate storage; the authority keeps marks as ordered state (AdvanceLedgerMark, Authority::advance_ledger_mark / ledger_mark; only rises; omitted from the state encoding when empty, so golden vectors are unchanged). The local stack fences every signer ledger against the authority-held mark; node-runner signers read ledger_witness from node.json (provision puts it under <out>/ledger-witness/, outside every node directory) and refuse to start without it. Tests: fenced_ledger_* and the open_fenced doctest (oic-one-time-state-ledger), ledger_marks_only_rise_and_survive_reopen (oic-authorization-state), signer_ledger_restored_from_an_older_copy_refuses_to_start (oic-service-local-stack; fails with the unfenced open). Limit: restoring the ledger and its external mark together (e.g. the whole local-stack state directory, authority included) is still undetectable; the mark must live in a separate rollback domain."
         },
         {
           "id": "0001-08",

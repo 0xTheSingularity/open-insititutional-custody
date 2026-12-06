@@ -259,6 +259,31 @@ impl<S: AuthorityStore> Authority<S> {
         if due { self.expire_approvals() } else { Ok(Vec::new()) }
     }
 
+    /// Durably raise the external high-water mark of signer ledger
+    /// `ledger_id` to at least `sequence` (RFC 0001 §6.3: one-time-state
+    /// freshness fenced under the authorization-state boundary).
+    ///
+    /// A signer process keeps its one-time-state ledger on its own disk;
+    /// adapt this method and [`Self::ledger_mark`] to
+    /// `oic_one_time_state_ledger::ExternalHighWater` and open the ledger
+    /// with `FileLedger::open_fenced`, so a disk snapshot restore of the
+    /// signer cannot reopen below what the authority recorded. A lower or
+    /// equal `sequence` is a no-op that commits nothing. Ids must be 1
+    /// through 128 bytes (`InvalidRequest` otherwise); a fenced writer gets
+    /// `AuthorityUnavailable`. Returns the commit sequence. Test:
+    /// `ledger_marks_only_rise_and_survive_reopen` in `tests/authority.rs`.
+    pub fn advance_ledger_mark(&self, ledger_id: &str, sequence: u64) -> OicResult<u64> {
+        let AuthorityOutput::Committed(seq) = self.execute(AuthorityCommand::AdvanceLedgerMark { ledger_id: ledger_id.to_owned(), sequence })? else {
+            unreachable!()
+        };
+        Ok(seq)
+    }
+
+    /// The external high-water mark recorded for `ledger_id`; `0` if none.
+    pub fn ledger_mark(&self, ledger_id: &str) -> OicResult<u64> {
+        self.view(|state| Ok(state.ledger_marks.get(ledger_id).copied().unwrap_or(0)))
+    }
+
     pub fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
         let command = AuthorityCommand::RecordObservation { family_id: family_id.clone(), candidate_id: candidate_id.clone(), observation };
         let AuthorityOutput::Observed(lifecycle) = self.execute(command)? else { unreachable!() };
