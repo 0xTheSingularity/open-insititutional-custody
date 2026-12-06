@@ -49,8 +49,11 @@ pub fn blake2b256(parts: &[&[u8]]) -> [u8; 32] {
 /// A reference to an owned or immutable object at one version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectRef {
+    /// Object id.
     pub object_id: [u8; 32],
+    /// Object version the transaction spends.
     pub version: u64,
+    /// Object digest at that version.
     pub digest: [u8; 32],
 }
 
@@ -80,9 +83,13 @@ pub enum CallArg {
 /// Command argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argument {
+    /// The gas coin.
     Gas,
+    /// Input number `n`.
     Input(u16),
+    /// The result of command number `n`.
     Result(u16),
+    /// Element `m` of the result of command `n`.
     NestedResult(u16, u16),
 }
 
@@ -131,23 +138,31 @@ fn decode_args(r: &mut Reader<'_>) -> OicResult<Vec<Argument>> {
 /// The programmable-transaction commands this release decodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Transfer `objects` to `address`.
     TransferObjects { objects: Vec<Argument>, address: Argument },
+    /// Split `amounts` off `coin`, producing new coins.
     SplitCoins { coin: Argument, amounts: Vec<Argument> },
+    /// Merge `sources` into `destination`; decoded but refused by the adapter.
     MergeCoins { destination: Argument, sources: Vec<Argument> },
 }
 
 /// Gas payment: coins, their owner, price per unit and total budget (MIST).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GasPayment {
+    /// Gas coins, owned by the sender.
     pub objects: Vec<ObjectRef>,
+    /// Gas owner; must equal the sender.
     pub owner: [u8; 32],
+    /// Gas price, MIST per unit.
     pub price: u64,
+    /// Gas budget, MIST.
     pub budget: u64,
 }
 
 /// Transaction expiration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expiration {
+    /// No expiration; refused, because the adapter needs a bound for invalidation.
     None,
     /// Valid while the current epoch is at most this one.
     Epoch(u64),
@@ -156,10 +171,16 @@ pub enum Expiration {
 /// `TransactionData::V1` with a `ProgrammableTransaction` kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionData {
+    /// Programmable-transaction inputs.
     pub inputs: Vec<CallArg>,
+    /// Commands; the adapter accepts exactly `SplitCoins` then
+    /// `TransferObjects`.
     pub commands: Vec<Command>,
+    /// Sender address.
     pub sender: [u8; 32],
+    /// Gas payment.
     pub gas: GasPayment,
+    /// Expiration; must be `Epoch`.
     pub expiration: Expiration,
 }
 
@@ -337,7 +358,9 @@ pub fn ed25519_user_signature(signature: &[u8; 64], public_key: &[u8; 32]) -> Ve
 /// `sui_executeTransactionBlock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedTransaction {
+    /// BCS of the signed [`TransactionData`].
     pub tx_bcs: Vec<u8>,
+    /// User signatures, each `0x00 || 64-byte Ed25519 signature || 32-byte key`.
     pub signatures: Vec<Vec<u8>>,
 }
 
