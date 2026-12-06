@@ -22,6 +22,12 @@ use oic_membership::{roster_hash, Activation, SignedRoster};
 use oic_domain_types::*;
 use std::path::Path;
 
+/// Stage the next roster epoch for the topology under `base` (the
+/// `provision --out` directory), dated `now`. Run by `oic-node readmit
+/// --base <dir>` while the signers are stopped; restart every node
+/// afterwards. Fails when a node directory, the admin keys under
+/// `admin-ceremony/` or a signer's durable store cannot be read. Shown by
+/// `tests/topology.rs::provisioned_topology_converges_across_real_processes`.
 pub fn readmit(base: &Path, now: UnixSeconds) -> OicResult<()> {
     let roster: SignedRoster = files::read_canonical(&base.join("node-0"), "roster.bin")?;
     let prior_hash = roster_hash(&roster.body)?;

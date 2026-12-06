@@ -11,6 +11,27 @@
 //! registered-address checks. What stays development-grade is provisioning —
 //! one machine generates every secret, so these are not independent domains
 //! (RFC 0002 §9) — and the chain, which remains the development simulator.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it (the binary is `oic-node`):
+//!
+//! 1. `oic-node provision --out <dir> --address <six addresses>` writes
+//!    `node-0` to `node-5` (three signers, gateway, authority, witness).
+//! 2. Start each node with `oic-node run --dir <dir>/node-N` plus its
+//!    role's required flag (`--halt-floor` for signers,
+//!    `--witness-checkpoint` for the authority, `--retained` for the
+//!    witness); `oic-node run --check` on the gateway exits 0 once the
+//!    topology converges.
+//! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key.
+//! 4. `halt` stops or resumes one signer; after a signer restart,
+//!    `readmit --base <dir>` stages the next roster epoch and the fleet
+//!    restarts onto it.
+//!
+//! `oic-node --help` lists the exact flags.
+//! `tests/topology.rs::provisioned_topology_converges_across_real_processes`
+//! runs the whole sequence across real processes. A misconfigured directory
+//! (not `development_only`, group/other-readable secrets, a missing required
+//! flag) is refused before the node starts.
 
 mod ceremony;
 mod corerun;

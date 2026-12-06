@@ -19,10 +19,15 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
+/// Number of signers; they are nodes 0 to `SIGNERS - 1`.
 pub const SIGNERS: usize = 3;
+/// Index of the gateway node.
 pub const GATEWAY: usize = 3;
+/// Index of the authority node.
 pub const AUTHORITY: usize = 4;
+/// Index of the witness node.
 pub const WITNESS: usize = 5;
+/// Total nodes in the reference topology.
 pub const NODES: usize = 6;
 
 fn random_key() -> SigningKey {
