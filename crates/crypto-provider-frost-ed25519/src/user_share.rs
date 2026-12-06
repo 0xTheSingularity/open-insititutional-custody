@@ -1013,6 +1013,28 @@ impl PasskeyApprover {
         oic_webauthn::verify_assertion(&self.credential(&origins), &statement.0, assertion)
             .map_err(|e| OicError::invalid_signature(format!("passkey approval refused: {e}")))
     }
+
+    /// [`Self::verify`] for an assertion in the canonical carrier
+    /// (`oic_webauthn::encode_assertion`), the form an approval travels in
+    /// between the user's device and the user signer. Refuses a malformed or
+    /// oversized carrier the same way (`InvalidSignature`).
+    pub fn verify_encoded(&self, statement: &Hash32, encoded: &[u8]) -> OicResult<oic_webauthn::VerifiedAssertion> {
+        let origins: Vec<&str> = self.allowed_origins.iter().map(String::as_str).collect();
+        oic_webauthn::verify_canonical_assertion(&self.credential(&origins), &statement.0, encoded)
+            .map_err(|e| OicError::invalid_signature(format!("passkey approval refused: {e}")))
+    }
+}
+
+/// A passkey approval handed to [`FrostEd25519UserSigner`]: the raw
+/// assertion fields, or the canonical carrier `oic_webauthn::encode_assertion`
+/// produces.
+#[derive(Clone, Copy, Debug)]
+pub enum UserApproval<'a> {
+    /// Raw assertion fields from the browser's WebAuthn `get` response.
+    Assertion(oic_webauthn::Assertion<'a>),
+    /// The canonical carrier from `oic_webauthn::encode_assertion`, as it
+    /// arrives over a channel (for example a `PasskeyPrompt` reply).
+    Encoded(&'a [u8]),
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,6 +1134,22 @@ impl FrostEd25519UserSigner {
         operation: &OperationFamilyId,
         approval: Option<oic_webauthn::Assertion<'_>>,
     ) -> OicResult<PeerMessage> {
+        self.start_approved_session(session_id, payload, validators, slot, operation, approval.map(UserApproval::Assertion))
+    }
+
+    /// [`Self::start_session`] taking the approval in either form of
+    /// [`UserApproval`]; a user endpoint that receives the passkey assertion
+    /// over a channel uses [`UserApproval::Encoded`]. Same checks and
+    /// refusals.
+    pub fn start_approved_session(
+        &self,
+        session_id: &SigningSessionId,
+        payload: &NativeSigningPayload,
+        validators: &[ParticipantId],
+        slot: &NativeNonceSlot,
+        operation: &OperationFamilyId,
+        approval: Option<UserApproval<'_>>,
+    ) -> OicResult<PeerMessage> {
         let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
         if payload.scheme_id != SchemeId::Ed25519Pure || payload.required_key_id != party.key.key_id() {
             return Err(OicError::scope("payload is not an Ed25519Pure payload for this user key"));
@@ -1119,7 +1157,10 @@ impl FrostEd25519UserSigner {
         match (&self.passkey, approval) {
             (Some(p), Some(a)) => {
                 let statement = user_session_approval_hash(session_id, &self.view.network_key_id, &party, payload.message_or_digest.as_slice(), validators);
-                p.verify(&statement, a)?;
+                match a {
+                    UserApproval::Assertion(a) => p.verify(&statement, a)?,
+                    UserApproval::Encoded(bytes) => p.verify_encoded(&statement, bytes)?,
+                };
             }
             (Some(_), None) => return Err(OicError::invalid_signature("a passkey approval is required for this session")),
             (None, Some(_)) => return Err(OicError::invalid_request("no passkey is enrolled to check this approval")),
@@ -1247,6 +1288,20 @@ impl FrostEd25519UserSigner {
             }
             r => Err(OicError::invalid_request(format!("FROST signing has rounds 1 and 2; got {r}"))),
         }
+    }
+
+    /// Abort a session: its nonces are wiped and it never produces a share.
+    /// Idempotent; an unknown session is `NotFound`.
+    ///
+    /// Use: a user endpoint calls it when the coordinator aborts before
+    /// release (for example a validator refused the envelope).
+    pub fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        if matches!(s.state, SessionState::AwaitingPackage) {
+            s.abort("aborted by caller".into());
+        }
+        Ok(())
     }
 
     /// Aggregate every party's share (after this signer released its own)
