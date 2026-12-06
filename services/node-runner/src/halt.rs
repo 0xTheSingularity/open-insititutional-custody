@@ -180,7 +180,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let base = out.path().join("topology");
         let addresses: Vec<_> = (0..provision::NODES).map(|i| SocketAddr::from(([127, 0, 0, 1], 21000 + i as u16))).collect();
-        provision::provision(&base, &addresses, now()).unwrap();
+        provision::provision(&base, &addresses, now(), &provision::ProvisionOptions::default()).unwrap();
         let floor = base.join("halt-floors/node-0");
         assert_eq!(read_floor(&floor).unwrap(), 0);
         assert!(issue(&base, provision::GATEWAY, true, now()).is_err(), "only signers accept a halt");

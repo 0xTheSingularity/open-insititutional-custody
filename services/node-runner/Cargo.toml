@@ -18,6 +18,8 @@ oic-node = { workspace = true }
 oic-signer = { workspace = true }
 oic-audit = { workspace = true }
 oic-at-rest = { workspace = true }
+oic-key-protection-pkcs11 = { workspace = true }
+oic-tee-attestation = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true }
@@ -42,3 +44,4 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+oic-tee-attestation = { workspace = true, features = ["fixtures"] }
