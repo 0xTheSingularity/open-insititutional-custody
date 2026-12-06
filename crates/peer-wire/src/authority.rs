@@ -37,55 +37,84 @@ use serde::{Deserialize, Serialize};
 pub enum AuthorityRequest {
     /// `Authority::register_intent`; answered by [`AuthorityResult::IntentRegistered`].
     RegisterIntent {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The intent to register.
         intent: Intent,
         /// The caller's canonical intent hash; the authority recomputes it.
         intent_hash: Hash32,
+        /// Idempotency key that makes a retried registration safe.
         key: IdempotencyKey,
     },
     /// `Authority::reserve`; answered by [`AuthorityResult::Reserved`].
     Reserve {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The reservation, as `Authority::reserve` takes it.
         #[serde(with = "ReserveRequestDef")]
         request: ReserveRequest,
     },
+    /// `Authority::release`; answered by [`AuthorityResult::Released`].
     Release {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The release, as `Authority::release` takes it.
         #[serde(with = "ReleaseRequestDef")]
         request: ReleaseRequest,
     },
+    /// `Authority::abort_before_issuance`; answered by [`AuthorityResult::Aborted`].
     AbortBeforeIssuance {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The reservation to abort.
         reservation_id: ReservationId,
     },
+    /// `Authority::change_credential`; answered by
+    /// [`AuthorityResult::CredentialChanged`].
     ChangeCredential {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The credential change.
         proposal: CredentialChange,
+        /// Administrator signatures over the change.
         signatures: Vec<CredentialSignature>,
     },
+    /// `Authority::approve`; answered by [`AuthorityResult::Approved`].
     Approve {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The intent the grant approves.
         intent: Intent,
+        /// The approver's signed grant.
         grant: ApprovalGrant,
     },
     /// `Authority::record_signature` (`SIGNATURE_OBSERVED`); answered by
     /// [`AuthorityResult::Observed`].
     RecordSignature {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The reservation whose signature was produced.
         reservation_id: ReservationId,
+        /// What was signed.
         observation: SignatureObservation,
     },
     /// `Authority::record_observation` (chain evidence); answered by
     /// [`AuthorityResult::Observed`].
     Observe {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The operation family observed.
         family_id: OperationFamilyId,
+        /// The candidate observed on chain.
         candidate_id: CandidateId,
+        /// The chain evidence.
         observation: ChainObservation,
     },
     /// Read-only `Authority::family`; answered by [`AuthorityResult::Family`].
     Family {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The operation family to read.
         family_id: OperationFamilyId,
     },
 }
@@ -98,7 +127,9 @@ pub enum AuthorityRequest {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityReply {
+    /// The request's correlation id; drop replies that do not match.
     pub request_id: u64,
+    /// The outcome; errors carry a stable code only.
     pub result: OicResult<AuthorityResult>,
 }
 
@@ -108,14 +139,21 @@ pub struct AuthorityReply {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum AuthorityResult {
+    /// Answer to `Reserve`: the reservation and its signed authority receipt.
     Reserved { reservation: Reservation, receipt: AuthorityReceipt },
+    /// Answer to `Release`: the receipt and the issuance record.
     Released { receipt: AuthorityReceipt, issuance: IssuanceRecord },
+    /// Answer to `AbortBeforeIssuance`, with the commit sequence of the abort.
     Aborted { commit_sequence: u64 },
+    /// Answer to `ChangeCredential`, with the commit sequence of the change.
     CredentialChanged { commit_sequence: u64 },
+    /// Answer to `Approve`, with the commit sequence of the recorded approval.
     Approved { commit_sequence: u64 },
+    /// Answer to `RegisterIntent`: the registered intent.
     IntentRegistered { registration: RegisteredIntent },
     /// The candidate's lifecycle after a `RecordSignature` or `Observe`.
     Observed { lifecycle: LifecycleState },
+    /// Answer to `Family`: the family record.
     Family { family: FamilyRecord },
 }
 
@@ -139,10 +177,13 @@ impl AuthorityRequest {
 macro_rules! framed_body {
     ($($ty:ident),+ $(,)?) => { $(
         impl $ty {
+            /// Encode as one Class C channel-12 frame at `roster_epoch`.
             pub fn encode(&self, roster_epoch: u64, max_body_len: usize) -> Result<Vec<u8>, WireError> {
                 PeerFrameV1::encode_confidential(self, roster_epoch, FrameKind::AuthorityRpc, max_body_len)
             }
 
+            /// Decode one channel-12 frame; any other epoch, kind, size or non-canonical
+            /// body is refused before the body is used.
             pub fn decode(bytes: &[u8], roster_epoch: u64, max_body_len: usize) -> Result<Self, WireError> {
                 let frame = PeerFrameV1::decode(bytes, roster_epoch, FrameKind::AuthorityRpc, max_body_len)?;
                 from_canonical_bytes(frame.body()).map_err(|_| WireError::InvalidBody)

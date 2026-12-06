@@ -47,8 +47,11 @@ pub const CEREMONY_RESULT: u16 = 3;
 /// when every participant gives up and wipes its round secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CeremonyOpen {
+    /// Names this run; must be fresh for the key.
     pub ceremony_id: SigningSessionId,
+    /// Key, epoch, participants, and threshold, matching a roster key committee.
     pub ceremony: KeygenCeremony,
+    /// When every participant gives up and wipes its round secrets.
     pub deadline: UnixSeconds,
 }
 
@@ -57,5 +60,6 @@ pub struct CeremonyOpen {
 /// core reports the ceremony complete only when all of them are identical.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CeremonyResult {
+    /// The public key descriptor this participant derived.
     pub descriptor: KeyDescriptor,
 }

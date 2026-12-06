@@ -36,14 +36,23 @@ pub fn candidate_hash(candidate: &Candidate) -> OicResult<Hash32> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialRefs {
+    /// Intent hash.
     pub intent: Hash32,
+    /// [`candidate_hash`] of the candidate.
     pub candidate: Hash32,
+    /// Vault hash.
     pub vault: Hash32,
+    /// Chain wallet hash.
     pub wallet: Hash32,
+    /// Key descriptor hash.
     pub key: Hash32,
+    /// Asset hash.
     pub asset: Hash32,
+    /// Destination hash.
     pub destination: Hash32,
+    /// Policy hash.
     pub policy: Hash32,
+    /// Evidence bundle hash.
     pub evidence: Hash32,
 }
 
@@ -85,7 +94,11 @@ impl MaterialRefs {
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ContentMessage {
+    /// Signer net process to gateway: send the materials with these `refs`;
+    /// `request_id` is echoed in the answer.
     Get { request_id: u64, refs: MaterialRefs },
+    /// Gateway answer to `Get` with the same `request_id`: the materials, or
+    /// `NotFound`.
     Materials { request_id: u64, result: OicResult<SigningMaterials> },
 }
 
@@ -98,37 +111,60 @@ pub enum ContentMessage {
 pub enum SessionControl {
     /// The materials travel by content hash; see [`MaterialRefs`].
     Open {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The reserved authorization envelope.
         envelope: AuthorizationEnvelope,
+        /// Content hashes of the materials to fetch.
         materials: MaterialRefs,
     },
+    /// Release the session's output with the authority's release receipt.
     Release {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The session to release.
         session_id: SigningSessionId,
+        /// The authority's release receipt.
         receipt: AuthorityReceipt,
     },
     /// No evidence/state is trusted from this request. The core must consult
     /// its own authenticated, synced, re-executed D2 follower.
     OpenFinalized {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The envelope body to look up in the finalized D2 log.
         body: AuthorizationEnvelopeBody,
+        /// Content hashes of the materials to fetch.
         materials: MaterialRefs,
     },
+    /// Release a session whose release the core finds in its own D2 follower.
     ReleaseFinalized {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The session to release.
         session_id: SigningSessionId,
     },
+    /// Combine released signature shares into a final signature.
     Aggregate {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The session the shares belong to.
         session_id: SigningSessionId,
+        /// Each participant's released share.
         shares: Vec<(ParticipantId, Bytes)>,
     },
+    /// Abort a session.
     Abort {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The session to abort.
         session_id: SigningSessionId,
     },
+    /// Ask where a session stands.
     Status {
+        /// Correlation id the reply echoes.
         request_id: u64,
+        /// The session to query.
         session_id: SigningSessionId,
     },
 }
@@ -137,17 +173,26 @@ pub enum SessionControl {
 /// permits public output. Commitments and other MPC rounds never travel here.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReply {
+    /// The request's correlation id; drop replies that do not match.
     pub request_id: u64,
+    /// The outcome, or the core's refusal.
     pub result: OicResult<SessionResult>,
 }
 
+/// Successful outcome of one [`SessionControl`] request. See
+/// `confidential_session_controls_and_replies_roundtrip_without_protocol_frames`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionResult {
+    /// The request was accepted; the session is running.
     Accepted,
+    /// The session is waiting for more rounds, shares, or a release.
     Waiting,
+    /// This core's released signature share.
     Share(Bytes),
+    /// The final aggregated signature.
     Complete(SignatureBytes),
+    /// The session was aborted.
     Aborted,
 }
 
