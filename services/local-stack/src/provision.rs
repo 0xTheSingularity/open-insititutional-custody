@@ -300,6 +300,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: vec![],
         })
         .collect();
     let mut policy = PolicyBundle {

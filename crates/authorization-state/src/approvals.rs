@@ -5,7 +5,9 @@
 use crate::{AuthorityConfig, AuthorityEvent, AuthorityState, ReservationState};
 use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
-use oic_policy_kernel::{count_quorum_signatures, intent_hash, verify_grant_counter, verify_grants, ApproverCredential, ApproverKey};
+use oic_policy_kernel::{
+    check_authenticator_allowlist, count_quorum_signatures, intent_hash, match_rule, verify_grant_counter, verify_grants, ApproverCredential, ApproverKey,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -166,6 +168,10 @@ pub(crate) fn approve(
         || approvals.credentials.get(&intent.proposer_credential_id).is_some_and(|proposer| proposer.person_id == credential.person_id)
     {
         return Err(OicError::policy_denied("proposer cannot approve their own intent"));
+    }
+    // RFC 0003 §15.6: a rule may require a device-bound authenticator.
+    if let Ok(rule) = match_rule(policy, &intent.vault_id, intent) {
+        check_authenticator_allowlist(rule, credential)?;
     }
     let previous = approvals.grants.get(&intent.intent_id);
     if previous.is_some_and(|grants| grants.contains_key(&body.approver_credential_id)) {

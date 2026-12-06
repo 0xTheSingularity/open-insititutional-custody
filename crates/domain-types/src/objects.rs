@@ -210,6 +210,15 @@ pub struct PolicyRule {
     /// the canonical encoding, so existing policy hashes do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rolling_native_fee_limits: Vec<ExposureLimit>,
+    /// Device-bound authenticator allowlist (RFC 0003 §15.6). Empty means no
+    /// requirement. When nonempty, the authority records an approval for an
+    /// intent this rule matches only from a WebAuthn credential whose
+    /// admin-enrolled `aaguid` is listed; Ed25519 approval keys and passkeys
+    /// enrolled without an AAGUID (synced, unattested) are refused with
+    /// `PolicyDenied`. Each entry is a 16-byte AAGUID. Omitted from the
+    /// canonical encoding when empty, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_authenticator_aaguids: Vec<Bytes>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

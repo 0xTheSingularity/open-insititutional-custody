@@ -30,6 +30,15 @@ pub enum ApproverKey {
         /// Authenticated BE must equal the value established at enrollment.
         /// Enrollment/attestation policy is outside assertion verification.
         backup_eligible: bool,
+        /// The authenticator's 16-byte AAGUID from the attestation the admin
+        /// quorum verified at enrollment; `None` for a passkey enrolled
+        /// without attestation (typically synced). Assertions do not carry
+        /// it, so it is trusted only as admin-signed configuration. Checked
+        /// against a rule's `allowed_authenticator_aaguids` by
+        /// [`check_authenticator_allowlist`]. Omitted from the encoding when
+        /// `None`, so existing enrollments keep their hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aaguid: Option<Bytes>,
     },
 }
 
@@ -47,6 +56,7 @@ impl ApproverCredential {
         match &self.verifying_key {
             ApproverKey::Ed25519(key) if key.is_weak() => Err(OicError::invalid_request("weak approval key")),
             ApproverKey::Ed25519(_) => Ok(()),
+            ApproverKey::WebAuthn { aaguid: Some(aaguid), .. } if aaguid.len() != 16 => Err(OicError::invalid_request("AAGUID must be 16 bytes")),
             ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, .. } => {
                 if public_key_sec1.len() != 33 || !matches!(public_key_sec1.0.first(), Some(2 | 3)) {
                     return Err(OicError::invalid_request("approval key must use compressed SEC1"));
@@ -56,6 +66,44 @@ impl ApproverCredential {
                     .map_err(|_| OicError::invalid_request("invalid WebAuthn enrollment"))
             }
         }
+    }
+}
+
+/// Enforce a policy rule's device-bound authenticator allowlist (RFC 0003
+/// §15.6) for one approval credential.
+///
+/// Use: after [`crate::match_rule`] picks the rule for an intent, call this
+/// with the approving credential before recording or counting its grant. An
+/// empty `rule.allowed_authenticator_aaguids` accepts every credential. A
+/// nonempty list accepts only a WebAuthn credential whose enrolled `aaguid`
+/// is listed and returns `PolicyDenied` for anything else (Ed25519 approval
+/// keys, passkeys enrolled without an AAGUID, unlisted AAGUIDs). The
+/// authority calls it in `Approve`; see
+/// `crates/authorization-state/tests/approvals.rs::aaguid_allowlist_refuses_unlisted_and_unattested_authenticators`.
+///
+/// ```
+/// use oic_domain_types::*;
+/// use oic_policy_kernel::{check_authenticator_allowlist, ApproverCredential, ApproverKey};
+/// # let rule = |list: Vec<Bytes>| PolicyRule { rule_id: "r".into(), vaults: vec![], assets: vec![], destinations: vec![], purposes: vec![],
+/// #     max_amount_per_operation: Amount(1), max_native_fee_per_operation: Amount(1), rolling_limits: vec![], required_approvals: 1,
+/// #     approval_roles: vec![], exclude_proposer: true, operating_window: None, allowed_authenticator_aaguids: list };
+/// let credential = |aaguid: Option<Bytes>| ApproverCredential {
+///     credential_id: CredentialId::unchecked("c"), person_id: CredentialId::unchecked("p"), role: ApprovalRole::TreasuryApprover,
+///     verifying_key: ApproverKey::WebAuthn { public_key_sec1: Bytes(vec![2; 33]), rp_id: "approve.example".into(),
+///         allowed_origins: vec!["https://approve.example".into()], backup_eligible: false, aaguid },
+/// };
+/// let listed = Bytes(vec![7; 16]);
+/// assert!(check_authenticator_allowlist(&rule(vec![]), &credential(None)).is_ok());
+/// assert!(check_authenticator_allowlist(&rule(vec![listed.clone()]), &credential(Some(listed.clone()))).is_ok());
+/// assert_eq!(check_authenticator_allowlist(&rule(vec![listed]), &credential(None)).unwrap_err().code, ErrorCode::PolicyDenied);
+/// ```
+pub fn check_authenticator_allowlist(rule: &PolicyRule, credential: &ApproverCredential) -> OicResult<()> {
+    if rule.allowed_authenticator_aaguids.is_empty() {
+        return Ok(());
+    }
+    match &credential.verifying_key {
+        ApproverKey::WebAuthn { aaguid: Some(aaguid), .. } if rule.allowed_authenticator_aaguids.contains(aaguid) => Ok(()),
+        _ => Err(OicError::policy_denied("policy requires an allowlisted device-bound authenticator")),
     }
 }
 
@@ -106,7 +154,7 @@ pub fn verify_grant_counter(grant: &ApprovalGrant, approvers: &[ApproverCredenti
             key.verify_strict(&h.0, &sig).map_err(|_| OicError::invalid_signature("approval signature does not verify"))?;
             Ok(None)
         }
-        (ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, backup_eligible }, SchemeId::WebAuthnEs256) => {
+        (ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, backup_eligible, .. }, SchemeId::WebAuthnEs256) => {
             let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
             let verified = oic_webauthn::verify_canonical_assertion(
                 &oic_webauthn::EnrolledCredential { public_key_sec1: &public_key_sec1.0, rp_id, allowed_origins: &origins },

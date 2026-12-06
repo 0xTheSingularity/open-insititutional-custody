@@ -277,6 +277,7 @@ fn policy() -> PolicyBundle {
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: vec![],
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
