@@ -144,6 +144,19 @@ pub enum MovementDirection {
 /// How the movement was discovered; declared per transfer mechanism so an
 /// operator can see which inflows are covered (§4: EVM internal native
 /// movements need trace APIs, so only trace-enabled sources discover them).
+///
+/// A chain's `BlockSource` sets it on every effect it reports; pick the
+/// variant naming the chain data the amount was read from. It encodes as its
+/// snake_case name, which is part of the protocol:
+///
+/// ```
+/// use oic_domain_types::DiscoveryMechanism::*;
+/// for (m, name) in [(BitcoinUtxoOutput, "bitcoin_utxo_output"), (XrplDeliveredAmount, "xrpl_delivered_amount"),
+///                   (CosmosBankEvent, "cosmos_bank_event"), (SuiBalanceChange, "sui_balance_change"),
+///                   (AptosFungibleAssetEvent, "aptos_fungible_asset_event"), (AptosGasFee, "aptos_gas_fee")] {
+///     assert_eq!(serde_json::to_value(m).unwrap(), name);
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMechanism {
@@ -158,6 +171,36 @@ pub enum DiscoveryMechanism {
     SolanaLamportDelta,
     /// Solana: pre/post token balance delta of a token account.
     SolanaTokenBalanceDelta,
+    /// Bitcoin: a transaction output paying a monitored scriptPubKey
+    /// (inbound value, including change back to the wallet).
+    BitcoinUtxoOutput,
+    /// Bitcoin: a transaction input spending a monitored UTXO (outbound
+    /// value). The fee is `sum(inputs) - sum(outputs)` of such a
+    /// transaction, so it is discovered by this mechanism too.
+    BitcoinUtxoSpend,
+    /// XRPL: `meta.delivered_amount` of a validated Payment. RFC 0001
+    /// §11.5 requires the delivered amount, never the `Amount` field, which
+    /// overstates a partial payment.
+    XrplDeliveredAmount,
+    /// XRPL: `Balance` change of an `AccountRoot` in transaction metadata,
+    /// for effects that are not a delivered payment, such as the fee a
+    /// `tec` result still charges.
+    XrplAccountRootDelta,
+    /// Cosmos SDK: `coin_spent`/`coin_received` events of `x/bank` in a
+    /// committed transaction's results, including fee deduction to the fee
+    /// collector. An IBC transfer leaving the chain is an outbound bank
+    /// event here; its completion on the destination chain is not.
+    CosmosBankEvent,
+    /// Sui: an entry of the transaction effects' `balanceChanges`
+    /// (owner, coin type, signed amount), net of gas.
+    SuiBalanceChange,
+    /// Aptos: a fungible-asset `Deposit`/`Withdraw` event (or the legacy
+    /// coin `DepositEvent`/`WithdrawEvent`) on a monitored store.
+    AptosFungibleAssetEvent,
+    /// Aptos: gas charged to the sender, `gas_used * gas_unit_price` from
+    /// the transaction info (the `FeeStatement` event), which has no
+    /// fungible-asset event of its own.
+    AptosGasFee,
 }
 
 /// Whether the containing block is still on the canonical chain.
