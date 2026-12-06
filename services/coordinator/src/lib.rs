@@ -20,11 +20,17 @@
 //!    Reserved receipt completes the envelope. Lifecycle `RESERVED`.
 //! 4. Every participant opens its session (and re-verifies everything);
 //!    round-1 messages are relayed and the share-round messages delivered,
-//!    which signers buffer. Lifecycle `AUTHORIZED`.
+//!    which signers buffer. Messages a signer sends in reply to a delivery
+//!    (multi-round backends such as cggmp24) are routed by the driver's
+//!    [`BackendDriver::relay_reply`] until nothing is left to deliver, at
+//!    most [`MAX_PRE_RELEASE_DELIVERIES`]. Lifecycle `AUTHORIZED`.
 //! 5. `Authority::release` with a fresh freshness context. Lifecycle
 //!    `ISSUANCE_COMMITTED`: from here on a signature may exist.
 //! 6. The release receipt — exactly the one the authority returned — goes to
-//!    every participant; their outputs are aggregated on one participant;
+//!    every participant, which must answer with exactly one share or
+//!    signature (`Waiting` steps from buffered messages that did not
+//!    complete the round are skipped); their outputs are aggregated on one
+//!    participant;
 //!    the adapter assembles and verifies the signed transaction. Lifecycle
 //!    `SIGNATURE_OBSERVED`.
 //!
@@ -61,8 +67,12 @@ use oic_policy_kernel::{policy_hash, Decision};
 use oic_service_authority_rpc::AuthorityEndpoint;
 use oic_service_builder::{envelope_body, signing_materials, BuiltCandidate, Evaluation};
 use oic_signer::envelope_body_hash;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+
+/// Upper bound on messages the coordinator delivers before release in one
+/// session; a 16-signer cggmp24 session needs 1,200.
+pub const MAX_PRE_RELEASE_DELIVERIES: usize = 4096;
 
 /// One authorized candidate to sign.
 #[derive(Clone, Debug)]
@@ -477,11 +487,17 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             return Ok(());
         }
         let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
-        let deliveries = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?);
-        for d in deliveries {
+        let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?).collect();
+        let mut delivered = 0usize;
+        while let Some(d) = queue.pop_front() {
+            delivered += 1;
+            if delivered > MAX_PRE_RELEASE_DELIVERIES {
+                return Err(OicError::internal(format!("more than {MAX_PRE_RELEASE_DELIVERIES} pre-release deliveries in one session")));
+            }
             let ep = endpoints.iter().find(|(p, _)| *p == d.to).map(|(_, e)| e).ok_or_else(|| OicError::internal(format!("driver addressed non-participant {}", d.to)))?;
             match ep.receive(session_id, &d.message)? {
                 ProtocolStep::Waiting => {}
+                ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(&ctx, &d.to, messages)?),
                 other => return Err(OicError::internal(format!("{} answered a pre-release message with {other:?}", d.to))),
             }
         }
@@ -503,7 +519,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let mut shares = Vec::with_capacity(endpoints.len());
         for (p, ep) in endpoints {
             let steps = ep.release(session_id, release_receipt, now)?;
-            let share = match steps.as_slice() {
+            let outputs: Vec<ProtocolStep> = steps.into_iter().filter(|s| *s != ProtocolStep::Waiting).collect();
+            let share = match outputs.as_slice() {
                 [ProtocolStep::Share(b)] => b.clone(),
                 [ProtocolStep::Complete(sig)] => sig.bytes.clone(),
                 other => return Err(OicError::internal(format!("{p} produced {other:?} on release instead of one share"))),

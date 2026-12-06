@@ -7,12 +7,17 @@ use common::*;
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_authorization_state::{receipt_hash, reservation_id_for, AbortReason, InMemoryAuthorityStore, ReservationState};
 use oic_chain_simulator::solana::SolanaTxStatus;
-use oic_crypto_provider::{PeerMessage, ProtocolStep};
+use oic_adapter_api::ChainAdapter;
+use oic_chain_simulator::evm::{EvmSimConfig, EvmSimulator};
+use oic_chain_simulator::SimClock;
+use oic_crypto_provider::{DistributedKeyResult, KeygenCeremony, PeerMessage, ProtocolStep};
+use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
+use oic_service_builder::EvmSimulatorEvidence;
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_service_coordinator::*;
 use oic_signer::{envelope_body_hash, SigningMaterials};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn code<T: std::fmt::Debug>(r: OicResult<T>) -> ErrorCode {
     r.expect_err("expected an error").code
@@ -179,6 +184,126 @@ fn solana_frost_2_of_3_end_to_end_for_every_signing_pair() {
         }
         assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
     }
+}
+
+// cggmp24 2-of-3 EVM fixture. It lives here, not in `common`, because other
+// crates include `common/mod.rs` without depending on the cggmp24 provider.
+
+/// One cggmp24 2-of-3 key ceremony per test binary (it takes tens of
+/// seconds), enrolled for `network`, the EVM simulator's network.
+fn cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
+    static KEY: OnceLock<DistributedKeyResult> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let primes: Vec<oic_crypto_provider_cggmp24_secp256k1::Primes> =
+            serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+        let providers: Vec<Cggmp24Secp256k1Provider> = (1..=3).map(|i| Cggmp24Secp256k1Provider::with_os_rng(pid(i), [0x60 + i; 32])).collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+        oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+            &refs,
+            &KeygenCeremony {
+                key_id: KeyId::unchecked("key-evm-cggmp"),
+                key_epoch: Epoch(1),
+                institution_id: inst(),
+                environment_id: env_id(),
+                participants: (1..=3).map(pid).collect(),
+                threshold: 2,
+                networks: vec![network.clone()],
+                recovery_profile: "dkg".into(),
+            },
+            primes,
+        )
+        .unwrap()
+    })
+}
+
+/// EVM simulator with a cggmp24 2-of-3 threshold wallet holding ETH and an
+/// ERC-20; three signer nodes, each with a fresh provider instance that
+/// loaded its sealed share.
+fn evm_cggmp_chain(world: &World) -> EvmChain {
+    let sim = Arc::new(EvmSimulator::new(EvmSimConfig::with_seed([7; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let dkg = cggmp_key(&profile.network_id);
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_evm::EvmAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-evm-cggmp");
+    let sender: [u8; 20] = wallet.address.as_slice().try_into().unwrap();
+    sim.fund(sender, 10u128.pow(18)).unwrap();
+    let token = sim.deploy_erc20("USDC", 6, sender, 1_000_000_000_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-usdc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Erc20 { contract: Bytes(token.to_vec()) },
+        decimals: 6,
+        symbol: "USDC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest_addr = [0xde; 20];
+    let destination = world.sign_destination(destination(&profile, "dest-evm", dest_addr.to_vec(), oic_adapter_evm::address::eip55(&dest_addr)));
+    let mut nodes = Vec::new();
+    for (i, (p, sealed)) in dkg.sealed_shares.iter().enumerate() {
+        let provider = Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x61 + i as u8; 32]));
+        let mut roots = world.trust_roots(vec![profile.clone()]);
+        roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+        let node = open_node(p, roots, adapter.clone(), provider);
+        node.signer.load_key(&key, sealed).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let chain = Chain { profile, adapter, source: Arc::new(EvmSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
+    EvmChain { chain, sim, token }
+}
+
+#[test]
+fn evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
+    for set in [[1u8, 2], [2, 3], [3, 1]] {
+        let world = World::new();
+        let evm = evm_cggmp_chain(&world);
+        let c = &evm.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let store = mem_store();
+        let coord = coordinator(&world, c, in_process(&c.nodes), store.clone());
+        let participants: Vec<ParticipantId> = set.iter().map(|n| pid(*n)).collect();
+        let j = job(&world, c, &pol, &intent, "cand-1", 1, participants.clone());
+        let family = j.built.candidate.operation_family_id.clone();
+        let iss = coord.execute(j).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        assert_eq!(iss.envelope.body.participant_set, participants);
+
+        let id = evm.sim.submit(iss.signed.signed.signed_bytes.as_slice()).unwrap();
+        evm.sim.mine().unwrap();
+        assert!(evm.sim.receipt(&id).unwrap().expect("mined").success, "{set:?}");
+        assert_eq!(evm.sim.erc20_balance(&evm.token, &[0xde; 20]).unwrap(), 1_000_000);
+        for n in &c.nodes {
+            let expected = usize::from(participants.contains(&n.id));
+            assert_eq!(n.shares_produced(), expected, "{set:?} {}", n.id);
+        }
+        assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
+}
+
+#[test]
+fn evm_cggmp24_refuses_a_signing_set_other_than_the_threshold() {
+    let world = World::new();
+    let evm = evm_cggmp_chain(&world);
+    let c = &evm.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, c, in_process(&c.nodes), store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-1", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    assert_eq!(code(coord.execute(j)), ErrorCode::InvalidRequest);
+    assert_eq!(states(store.as_ref(), &family), vec![LifecycleState::Rejected], "refused before anything was reserved");
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(0));
 }
 
 #[test]

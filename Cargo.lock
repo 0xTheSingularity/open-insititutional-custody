@@ -4818,6 +4818,7 @@ dependencies = [
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -4846,6 +4847,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5212,6 +5214,7 @@ dependencies = [
  "oic-replicated-authority",
  "parking_lot",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 

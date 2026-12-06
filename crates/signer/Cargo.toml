@@ -21,6 +21,8 @@ serde = { workspace = true }
 [dev-dependencies]
 oic-crypto-provider-dev = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true }
+oic-crypto-provider-cggmp24-secp256k1 = { workspace = true }
+serde_json = { workspace = true }
 oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }

@@ -17,9 +17,18 @@
 //! * [`DevSingleKeyDriver`]: no round-1 traffic; one release message per
 //!   session, attributed to the signer itself at its own generation, whose
 //!   payload is `SHA-256(message_or_digest)`.
+//! * [`Cggmp24Secp256k1Driver`] (threshold ECDSA for EVM; not audited, never
+//!   use with real funds): the signers exchange several rounds themselves.
+//!   The driver routes each message a signer emits, broadcasts to every
+//!   other session participant and point-to-point messages to their
+//!   recipient, through [`BackendDriver::relay_round1`] for the first
+//!   messages and [`BackendDriver::relay_reply`] for every later one. The
+//!   coordinator builds no message of its own; the round-3 messages are the
+//!   share-producing round, which the signers buffer until release.
 
 use oic_canonical_encoding::sha256;
 use oic_crypto_provider::PeerMessage;
+use oic_crypto_provider_cggmp24_secp256k1 as cggmp24_backend;
 use oic_crypto_provider_frost_ed25519::build_signing_package;
 use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +80,18 @@ pub trait BackendDriver: Send + Sync {
     /// The share-producing messages to deliver; signers buffer them until
     /// release.
     fn round2(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>>;
+
+    /// Deliveries for the messages participant `from` sent in reply to a
+    /// pre-release delivery (its `ProtocolStep::Send`).
+    ///
+    /// The coordinator calls it for every such reply until no delivery is
+    /// left, then releases. Backends whose signers only answer `Waiting`
+    /// before release keep this default, which refuses with `Internal`; a
+    /// multi-round backend such as cggmp24 validates and routes the
+    /// messages (see [`Cggmp24Secp256k1Driver`]).
+    fn relay_reply(&self, _ctx: &SessionContext<'_>, from: &ParticipantId, _messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
+        Err(OicError::internal(format!("{from} answered a pre-release message with Send; backend {} has no reply rounds", self.backend_id())))
+    }
 }
 
 fn distinct_members(key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
@@ -224,13 +245,104 @@ impl BackendDriver for DevSingleKeyDriver {
     }
 }
 
+/// Driver for `oic-crypto-provider-cggmp24-secp256k1` (threshold ECDSA;
+/// not audited, never use with real funds).
+///
+/// Use it through [`driver_for`] for keys with scheme
+/// `EcdsaSecp256k1Keccak256Prehashed` on backend `cggmp24-secp256k1`.
+/// [`BackendDriver::check_participants`] requires exactly `threshold`
+/// distinct key members, because cggmp24 signs with exactly `t` signers.
+/// [`BackendDriver::relay_round1`] and [`BackendDriver::relay_reply`]
+/// check that each message is the sender's own, for this session, key, and
+/// epoch, of protocol version `cggmp24-secp256k1/1`, in rounds 1 to 5
+/// (round 6, the partial signature, never travels through the coordinator),
+/// and addressed as its round requires; they route broadcasts to every
+/// other participant and point-to-point messages to their recipient.
+/// [`BackendDriver::round2`] adds nothing. The coordinator test
+/// `evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair` runs it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cggmp24Secp256k1Driver;
+
+impl Cggmp24Secp256k1Driver {
+    fn route(ctx: &SessionContext<'_>, from: &ParticipantId, messages: &[PeerMessage]) -> OicResult<Vec<Delivery>> {
+        use cggmp24_backend::wire;
+        if !ctx.participants.contains(from) {
+            return Err(OicError::scope(format!("{from} is not a session participant")));
+        }
+        let mut out = Vec::new();
+        for m in messages {
+            if &m.from != from {
+                return Err(OicError::invalid_request(format!("{from} emitted a message attributed to {}", m.from)));
+            }
+            if &m.session_id != ctx.session_id || m.key_id != ctx.key.key_id || m.key_epoch != ctx.key.key_epoch {
+                return Err(OicError::scope(format!("{from}'s message is for another session or key")));
+            }
+            if m.protocol_version != cggmp24_backend::PROTOCOL_VERSION {
+                return Err(OicError::invalid_request(format!("{from}'s message has protocol version {}", m.protocol_version)));
+            }
+            if !(wire::ROUND_1A..=wire::ROUND_3).contains(&m.round) {
+                return Err(OicError::invalid_request(format!("{from} emitted a round-{} message before release", m.round)));
+            }
+            match (&m.to, wire::is_p2p_round(m.round)) {
+                (Some(to), true) if to != from && ctx.participants.contains(to) => out.push(Delivery { to: to.clone(), message: m.clone() }),
+                (None, false) => {
+                    for q in ctx.participants.iter().filter(|q| *q != from) {
+                        out.push(Delivery { to: q.clone(), message: m.clone() });
+                    }
+                }
+                _ => return Err(OicError::invalid_request(format!("{from}'s round-{} message is addressed wrongly", m.round))),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl BackendDriver for Cggmp24Secp256k1Driver {
+    fn backend_id(&self) -> &'static str {
+        cggmp24_backend::BACKEND_ID
+    }
+
+    fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
+        if key.backend_id != self.backend_id() || key.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
+            return Err(OicError::unsupported("cggmp24 driver requires an EcdsaSecp256k1Keccak256Prehashed key of the cggmp24-secp256k1 backend"));
+        }
+        distinct_members(key, participants)?;
+        if participants.len() != usize::from(key.threshold) {
+            return Err(OicError::invalid_request(format!("cggmp24 signs with exactly {} participants, got {}", key.threshold, participants.len())));
+        }
+        Ok(())
+    }
+
+    fn relay_round1(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
+        if round1.len() != ctx.participants.len() || ctx.participants.iter().any(|p| !round1.contains_key(p)) {
+            return Err(OicError::invalid_request("round-1 output must come from exactly the session participants"));
+        }
+        let mut out = Vec::new();
+        for p in ctx.participants {
+            out.extend(Self::route(ctx, p, &round1[p])?);
+        }
+        Ok(out)
+    }
+
+    fn round2(&self, _ctx: &SessionContext<'_>, _round1: &Round1) -> OicResult<Vec<Delivery>> {
+        Ok(Vec::new())
+    }
+
+    fn relay_reply(&self, ctx: &SessionContext<'_>, from: &ParticipantId, messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
+        Self::route(ctx, from, &messages)
+    }
+}
+
 /// The driver for a key, chosen by its signature scheme and backend:
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
+/// `EcdsaSecp256k1Keccak256Prehashed` on `cggmp24-secp256k1` →
+/// [`Cggmp24Secp256k1Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `Ed25519Pure` on `dev-single-key`
 /// → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     match (key.scheme, key.backend_id.as_str()) {
         (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
+        (SchemeId::EcdsaSecp256k1Keccak256Prehashed, cggmp24_backend::BACKEND_ID) => Ok(Arc::new(Cggmp24Secp256k1Driver)),
         (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure, oic_crypto_provider_dev::BACKEND_ID) => Ok(Arc::new(DevSingleKeyDriver)),
         (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for scheme {scheme:?} on backend `{backend}`"))),
     }
