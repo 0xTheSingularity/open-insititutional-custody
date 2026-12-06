@@ -16,6 +16,9 @@
 //! 2. Static preparation: adapter, backend driver ([`driver_for`]),
 //!    participant endpoints, a fresh UUID signer session id, and the
 //!    envelope body ([`oic_service_builder::envelope_body`]).
+//!    With an [`AttestationGate`] installed, the gate must pass for that body
+//!    (RFC 0003 §5.1 verification attestations); otherwise the job is refused
+//!    before anything is reserved.
 //! 3. `Authority::reserve` with the matched rule's exposure limits; the
 //!    Reserved receipt completes the envelope. Lifecycle `RESERVED`.
 //! 4. Every participant opens its session (and re-verifies everything);
@@ -108,6 +111,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     clock: Arc<dyn Clock>,
     store: Arc<dyn OperationStore>,
+    attestation: Option<Arc<dyn AttestationGate>>,
 }
 
 /// Fields shared by every transition of one job.
@@ -199,7 +203,13 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None })
+    }
+
+    /// Require `gate` to pass before every reservation; see [`AttestationGate`].
+    pub fn with_attestation_gate(mut self, gate: Arc<dyn AttestationGate>) -> Self {
+        self.attestation = Some(gate);
+        self
     }
 
     pub fn store(&self) -> &Arc<dyn OperationStore> {
@@ -372,6 +382,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             Ok((rule.clone(), adapter, driver, endpoints, body, payload))
         })();
         let (rule, adapter, driver, endpoints, body, payload) = prepared.map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
+        if let Some(gate) = &self.attestation {
+            gate.require(&body, &signing_materials(&built.package)).map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
+        }
         let jr = JobRecord {
             family: c.operation_family_id.clone(),
             candidate_id: c.candidate_id.clone(),

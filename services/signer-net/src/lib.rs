@@ -2,6 +2,7 @@
 //! participant authentication keys or a generic signer operation. Run blocking
 //! coordinator/client calls in `spawn_blocking`, not on this bridge's reactor.
 
+pub mod attest;
 pub mod consensus;
 pub mod content;
 pub mod operator;
@@ -11,7 +12,7 @@ pub mod witness;
 use oic_canonical_encoding::from_canonical_bytes;
 use oic_domain_types::*;
 use oic_node::{Event, Extension, ExtensionHandle, ExtensionHost, Transport};
-use oic_peer_wire::{AuthorityReply, ContentMessage, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, SessionReply};
+use oic_peer_wire::{AuthorityReply, ContentMessage, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, SessionReply, VerificationReply, VerificationRequest};
 use oic_signer::SigningMaterials;
 use oic_service_authority_rpc::AuthorityRpcTransport;
 use oic_service_signer_core::{ipc, remote::ControlClient};
@@ -41,9 +42,16 @@ type SharedContent = Arc<OnceLock<Arc<content::ContentStore>>>;
 /// must apply AuthorityRpcServer admission and existing authority transitions.
 pub type AuthorityHandler = Arc<dyn Fn(&NodeId, &[u8]) -> OicResult<Vec<u8>> + Send + Sync>;
 
+/// Answers one channel-10 `VerificationRequest` frame from an authenticated
+/// node with an encoded channel-11 `VerificationReply` frame; an error sends
+/// nothing. Build one with [`attest::Attestor::handler`].
+pub type VerifierHandler = Arc<dyn Fn(&NodeId, &[u8]) -> OicResult<Vec<u8>> + Send + Sync>;
+
 struct Command {
     to: NodeId,
     channel: u64,
+    /// The channel the correlated reply arrives on.
+    reply_channel: u64,
     request_id: u64,
     frame: Vec<u8>,
     reply: sync::SyncSender<OicResult<Vec<u8>>>,
@@ -98,12 +106,28 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    fn request(&self, to: &NodeId, channel: u64, request_id: u64, frame: Vec<u8>) -> OicResult<Vec<u8>> {
+    fn request(&self, to: &NodeId, channel: u64, reply_channel: u64, request_id: u64, frame: Vec<u8>) -> OicResult<Vec<u8>> {
         let (reply, receive) = sync::sync_channel(1);
         // Queue admission itself is bounded, so a stopped reactor cannot hold a
         // caller indefinitely before its timeout begins.
-        self.commands.try_send(Command { to: to.clone(), channel, request_id, frame, reply }).map_err(|_| unavailable())?;
+        self.commands.try_send(Command { to: to.clone(), channel, reply_channel, request_id, frame, reply }).map_err(|_| unavailable())?;
         receive.recv_timeout(RPC_TIMEOUT).map_err(|_| unavailable())?
+    }
+
+    /// Ask `verifier` for a verification attestation: send `request` on
+    /// channel 10 and return the verifier's correlated channel-11 reply.
+    /// Blocks up to the RPC timeout; a missing or misbound reply is
+    /// `AuthorityUnavailable`. The reply is not checked here: verify its
+    /// attestation with `oic_membership::AttestationQuorum`, as
+    /// [`attest::NetworkAttestationGate`] does.
+    pub fn verify(&self, verifier: &NodeId, request: &VerificationRequest) -> OicResult<VerificationReply> {
+        let frame = request.encode(self.epoch, MAX_BODY_LEN).map_err(|_| OicError::invalid_request("verification request exceeds frame limits"))?;
+        let bytes = self.request(verifier, 10, 11, request.request_id, frame)?;
+        let reply = VerificationReply::decode(&bytes, self.epoch, MAX_BODY_LEN).map_err(|_| unavailable())?;
+        if reply.request_id != request.request_id {
+            return Err(unavailable());
+        }
+        Ok(reply)
     }
 
     pub fn signer(&self, node: NodeId) -> Arc<dyn ControlClient> {
@@ -124,7 +148,7 @@ impl Gateway {
 
 impl AuthorityRpcTransport for Gateway {
     fn request(&self, authority: &NodeId, request_id: u64, frame: Vec<u8>) -> OicResult<Vec<u8>> {
-        self.request(authority, 12, request_id, frame)
+        self.request(authority, 12, 12, request_id, frame)
     }
 }
 
@@ -147,7 +171,7 @@ impl ControlClient for SignerClient {
         }
         let id = request_id(&control);
         let frame = PeerFrameV1::encode_confidential(&control, self.gateway.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
-        let bytes = self.gateway.request(&self.node, 10, id, frame)?;
+        let bytes = self.gateway.request(&self.node, 10, 10, id, frame)?;
         let frame = PeerFrameV1::decode(&bytes, self.gateway.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
         let reply: SessionReply = from_canonical_bytes(frame.body()).map_err(|_| unavailable())?;
         if reply.request_id != id {
@@ -199,6 +223,7 @@ pub struct Bridge {
     epoch: u64,
     core: Option<ipc::Client>,
     authority: Option<AuthorityHandler>,
+    verifier: Option<VerifierHandler>,
     commands: mpsc::Receiver<Command>,
     publications: mpsc::Receiver<Publication>,
     extensions: Option<Extensions>,
@@ -223,6 +248,7 @@ impl Bridge {
                 epoch,
                 core,
                 authority,
+                verifier: None,
                 commands,
                 publications,
                 extensions: None,
@@ -248,6 +274,14 @@ impl Bridge {
         }
         self.content.set(store).map_err(|_| OicError::new(ErrorCode::Conflict, "content store already configured"))?;
         Ok(self)
+    }
+
+    /// Answer channel-10 `VerificationRequest`s from admitted gateways with
+    /// `handler` (RFC 0003 §5 step 2); without one they are dropped. The reply
+    /// goes back to the sender on channel 11.
+    pub fn with_verifier(mut self, handler: VerifierHandler) -> Self {
+        self.verifier = Some(handler);
+        self
     }
 
     /// Opt-in public-only extension startup on the active Tokio runtime. Bind
@@ -281,7 +315,7 @@ impl Bridge {
             tokio::select! {
                 _ = &mut stop => break Ok(()),
                 Some(command) = self.commands.recv() => {
-                    let key = (command.to.clone(), command.channel, command.request_id);
+                    let key = (command.to.clone(), command.reply_channel, command.request_id);
                     if self.pending.len() >= MAX_PENDING || self.pending.contains_key(&key) {
                         let _ = command.reply.send(Err(unavailable()));
                         continue;
@@ -359,6 +393,16 @@ impl Bridge {
                 let Ok(frame) = PeerFrameV1::decode(&event.bytes, self.epoch, FrameKind::Content, MAX_BODY_LEN) else {
                     return;
                 };
+                // A verification request goes to the verifier handler, which
+                // decodes it again with its own admission checks.
+                if from_canonical_bytes::<VerificationRequest>(frame.body()).is_ok() {
+                    let Some(handler) = self.verifier.clone() else { return };
+                    let from = event.from.clone();
+                    if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || handler(&from, &event.bytes)).await {
+                        let _ = self.transport.send(&event.from, 11, reply).await;
+                    }
+                    return;
+                }
                 if let Ok(reply) = from_canonical_bytes::<SessionReply>(frame.body()) {
                     if let Some(pending) = self.pending.remove(&(event.from, 10, reply.request_id)) {
                         let _ = pending.reply.send(Ok(event.bytes));
@@ -420,6 +464,13 @@ impl Bridge {
                     && let Ok(frame) = PeerFrameV1::encode_confidential(&reply, epoch, FrameKind::Content, MAX_BODY_LEN)
                 {
                     let _ = self.transport.send(&event.from, 10, frame).await;
+                }
+            }
+            11 => {
+                if let Ok(reply) = VerificationReply::decode(&event.bytes, self.epoch, MAX_BODY_LEN)
+                    && let Some(pending) = self.pending.remove(&(event.from, 11, reply.request_id))
+                {
+                    let _ = pending.reply.send(Ok(event.bytes));
                 }
             }
             12 => {

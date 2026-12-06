@@ -16,12 +16,13 @@ use oic_crypto_provider::OneTimeStateRecord;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{
-    Activation, AdminTrust, ChannelSpec, Committee, CommitteeKind, Node, PeerClass, Role,
-    RosterBody, SignedRoster, TrustDomain, roster_hash,
+    Activation, AdminTrust, AttestationRequirement, ChannelSpec, Committee, CommitteeKind, Node,
+    PeerClass, Role, RosterBody, SignedRoster, TrustDomain, VerificationDecision, roster_hash,
+    sign_attestation,
 };
 use oic_node::{Config, PaddingProfile, Transport};
 use oic_one_time_state_ledger::FileLedger;
-use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl};
+use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
 use oic_service_authority_rpc::{
     AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer, LifecycleEndpoint,
 };
@@ -29,9 +30,13 @@ use oic_service_coordinator::{
     InMemoryOperationStore, OperationStore, SignerEndpoint, SigningCoordinator,
 };
 use oic_service_signer_core::{CoreConfig, SignerCore, ipc, remote::RemoteSigner};
-use oic_service_signer_net::{AuthorityHandler, Bridge, Gateway, content::ContentStore};
+use oic_service_signer_net::{
+    AuthorityHandler, Bridge, Gateway, VerifierHandler,
+    content::ContentStore,
+    attest::{Attestor, NetworkAttestationGate, QuarantineStore},
+};
 use oic_signer::{
-    FileGenerationStore, GenerationStore, Signer, SignerEvent, SignerIdentity,
+    FileGenerationStore, GenerationStore, PolicyVerifier, Signer, SignerEvent, SignerIdentity,
     TrustRoots,
 };
 use serde::{Deserialize, Serialize};
@@ -380,6 +385,8 @@ enum Fault {
     None,
     DropSignerControl,
     DropReleaseReply,
+    /// Verifier node-2 signs `Deny` for inputs its kernel allows (N22).
+    LyingVerifier,
 }
 
 fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
@@ -453,6 +460,12 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 threshold: 2,
             },
             Committee {
+                committee_id: CommitteeId::unchecked("verifiers"),
+                kind: CommitteeKind::Verification,
+                members: (0..3).map(node_id).collect(),
+                threshold: 2,
+            },
+            Committee {
                 committee_id: CommitteeId::unchecked("authority"),
                 kind: CommitteeKind::AuthorityD1,
                 members: vec![node_id(AUTHORITY)],
@@ -466,6 +479,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 vec![Role::Gateway, Role::Signer],
                 vec![Role::Gateway, Role::Signer],
             ),
+            acl(11, vec![Role::Signer], vec![Role::Gateway]),
             acl(
                 12,
                 vec![Role::Gateway, Role::Authority],
@@ -509,6 +523,44 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
     (SignedRoster { body, signatures }, admins, listeners)
 }
 
+/// The verifier on signer node `index`: the signer's own checks under its
+/// roster attestation key, run in the node's network process.
+fn verifier(
+    world: &World,
+    roster: &SignedRoster,
+    roots: &TrustRoots,
+    chain: &Chain,
+    index: usize,
+    fault: Fault,
+) -> VerifierHandler {
+    let adapters = BTreeMap::from([(chain.adapter.manifest().adapter_id, chain.adapter.clone())]);
+    let policy = PolicyVerifier::new(inst(), env_id(), roots.clone(), adapters).unwrap();
+    let attestor = Attestor::new(
+        roster.clone(),
+        node_id(index),
+        policy,
+        key(140 + index as u8),
+        world.clock.clone(),
+        600,
+    )
+    .unwrap()
+    .handler();
+    if !(index == 2 && fault == Fault::LyingVerifier) {
+        return attestor;
+    }
+    // A compromised or buggy build: a genuine, roster-keyed attestation whose
+    // decision differs from what the kernel decided for the same inputs.
+    Arc::new(move |from: &NodeId, frame: &[u8]| {
+        let mut reply = VerificationReply::decode(&attestor(from, frame)?, 0, MAX_BODY_LEN).unwrap();
+        if let Ok(attestation) = &mut reply.result {
+            let mut body = attestation.body.clone();
+            body.decision = VerificationDecision::Deny;
+            *attestation = sign_attestation(&key(142), body).unwrap();
+        }
+        Ok(reply.encode(0, MAX_BODY_LEN).unwrap())
+    })
+}
+
 struct Network {
     gateway: Gateway,
     sender: oic_node::SendHandle,
@@ -528,6 +580,7 @@ impl Network {
         placeholders: Vec<TcpListener>,
         clients: Vec<ipc::Client>,
         content: Arc<ContentStore>,
+        verifiers: Vec<VerifierHandler>,
         fault: Fault,
         calls: Arc<Mutex<Vec<&'static str>>>,
     ) -> Self {
@@ -634,6 +687,10 @@ impl Network {
                     let (bridge, gateway) = Bridge::new(transport, 0, core, handler);
                     // The gateway serves signing materials by hash from its sealed store.
                     let bridge = if index == GATEWAY { bridge.with_content(content.clone()).unwrap() } else { bridge };
+                    let bridge = match verifiers.get(index) {
+                        Some(verifier) => bridge.with_verifier(verifier.clone()),
+                        None => bridge,
+                    };
                     let (stop, stopped) = oneshot::channel();
                     stops.push(stop);
                     tasks.push(tokio::spawn(bridge.run(stopped)));
@@ -827,6 +884,9 @@ impl Harness {
             ContentStore::open(dir.path().join("gateway-content"), oic_at_rest::AtRestKey::from_bytes([5; 32]), roster.clone(), node_id(GATEWAY), gateway_journal)
                 .unwrap(),
         );
+        let verifiers = (0..3)
+            .map(|index| verifier(world, &roster, &roots, &sol.chain, index, fault))
+            .collect();
         let network = Network::start(
             world,
             roster.clone(),
@@ -834,6 +894,7 @@ impl Harness {
             placeholders,
             cores.iter().map(CoreProcess::client).collect(),
             content,
+            verifiers,
             fault,
             calls.clone(),
         );
@@ -879,6 +940,25 @@ impl Harness {
             store,
         )
         .unwrap()
+    }
+    /// A gate requiring a 2-of-3 `Allow` quorum from the signers' verifiers
+    /// for the test vault, quarantining into `store`.
+    fn attestation_gate(&self, world: &World, store: Arc<QuarantineStore>) -> Arc<NetworkAttestationGate> {
+        let requirement = AttestationRequirement {
+            committee_id: CommitteeId::unchecked("verifiers"),
+            threshold: 2,
+            require_distinct_domains: true,
+        };
+        Arc::new(
+            NetworkAttestationGate::new(
+                self.network.gateway.clone(),
+                self.roster.clone(),
+                BTreeMap::from([(vault_id(), requirement)]),
+                store,
+                world.clock.clone(),
+            )
+            .unwrap(),
+        )
     }
     /// The gateway's channel-12 client for registration, family reads and
     /// chain observations; nothing here calls the authority in-process.
@@ -1270,7 +1350,8 @@ impl oic_authorization_state::Clock for SimTime {
 }
 
 /// RFC 0003 §5 end to end over real TCP and separate signer-core processes:
-/// the gateway registers the intent, the coordinator reserves, signs and
+/// the gateway registers the intent, a 2-of-3 verifier quorum attests `Allow`
+/// over channels 10 and 11, the coordinator reserves, signs and
 /// records SIGNATURE_OBSERVED, and the broadcaster orders chain observations
 /// to FINALIZED_SUCCESS, all through channel 12. Only the admin `SetPolicy`
 /// step runs on the authority host.
@@ -1295,7 +1376,14 @@ fn networked_lifecycle_reaches_chain_finality() {
     let job = job(&world, chain, &policy, &intent, "candidate-networked-lifecycle", 1, vec![pid(1), pid(2)]);
     let candidate = job.built.candidate.clone();
     let store = Arc::new(InMemoryOperationStore::new());
-    let issued = harness.coordinator(&world, chain, store.clone()).execute(job).unwrap();
+    let quarantine_dir = tempfile::tempdir().unwrap();
+    let quarantine = Arc::new(QuarantineStore::open(quarantine_dir.path().join("quarantine")).unwrap());
+    let issued = harness
+        .coordinator(&world, chain, store.clone())
+        .with_attestation_gate(harness.attestation_gate(&world, quarantine.clone()))
+        .execute(job)
+        .unwrap();
+    assert!(quarantine.records().is_empty(), "honest verifiers agree");
     assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
     assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::SignatureObserved);
     let reservation = world.authority.reservation(&issued.envelope.body.budget_reservation_id).unwrap();
@@ -1336,3 +1424,46 @@ fn networked_lifecycle_reaches_chain_finality() {
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
     println!("networked lifecycle: authority calls {calls:?}; final lifecycle FinalizedSuccess; beneficiary={} lamports", sol.sim.lamports(&sol_dest_owner()));
 }
+
+/// N22 over real TCP: one roster verifier signs `Deny` where the others'
+/// kernels allow the same inputs. The gateway quarantines the inputs durably
+/// and refuses the job before the authority sees a reservation; a reopened
+/// store still refuses them.
+#[test]
+fn verifier_disagreement_quarantines_before_reservation() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::LyingVerifier);
+    let job = signing_job(&world, &sol.chain, "verifier-disagreement");
+    let family = job.built.candidate.operation_family_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quarantine");
+    let quarantine = Arc::new(QuarantineStore::open(&path).unwrap());
+    let store = Arc::new(InMemoryOperationStore::new());
+    let coordinator = harness
+        .coordinator(&world, &sol.chain, store.clone())
+        .with_attestation_gate(harness.attestation_gate(&world, quarantine.clone()));
+    let error = coordinator.execute(job.clone()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AttestationDisagreement);
+    assert_eq!(store.lifecycle(&family), LifecycleState::Rejected);
+    let records = quarantine.records();
+    assert_eq!(records.len(), 1);
+    let decisions = [records[0].first.body.decision, records[0].second.body.decision];
+    assert!(decisions.contains(&VerificationDecision::Allow) && decisions.contains(&VerificationDecision::Deny), "{decisions:?}");
+    assert_eq!(records[0].second.body.node_id, node_id(2));
+
+    // The record survives a restart and refuses the same inputs without
+    // asking the verifiers again.
+    let reopened = Arc::new(QuarantineStore::open(&path).unwrap());
+    assert_eq!(reopened.records(), records);
+    let error = harness
+        .coordinator(&world, &sol.chain, store)
+        .with_attestation_gate(harness.attestation_gate(&world, reopened))
+        .execute(job)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::AttestationDisagreement);
+    assert!(harness.calls.lock().unwrap().is_empty(), "nothing reached the authority");
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [0, 0, 0]);
+}
+
