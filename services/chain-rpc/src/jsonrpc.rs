@@ -2,8 +2,13 @@
 //!
 //! Every call is one POST with one request object. Transport failures,
 //! HTTP errors, JSON-RPC error objects and malformed results all map to
-//! `AuthorityUnavailable`-free, source-scoped `OicError`s so a flaky node
-//! can never masquerade as chain evidence.
+//! `StaleEvidence` naming the method and the redacted host (never
+//! `AuthorityUnavailable`), so a flaky node can never masquerade as chain
+//! evidence.
+//!
+//! How to use it: `Endpoint::new(url, timeout)`, then `call::<T>(method,
+//! json!([...]))` for a typed result or `call_value` for raw JSON. The EVM and
+//! Solana clients in this crate are the callers.
 
 use oic_domain_types::{OicError, OicResult};
 use serde::de::DeserializeOwned;
@@ -34,6 +39,8 @@ impl Endpoint {
         Ok(Endpoint { url, redacted, http, next_id: AtomicU64::new(1) })
     }
 
+    /// The full configured URL. It may embed a provider API key: do not log
+    /// it; errors from this endpoint carry only scheme and host.
     pub fn url(&self) -> &str {
         &self.url
     }
