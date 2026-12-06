@@ -206,6 +206,9 @@ fn money_loop(c: Case) {
         destination: t.destination.clone(),
         commitment: EvidenceCommitment::Latest,
         lookup_tables: vec![],
+        amount_base_units: match &t.intent.operation {
+            oic_domain_types::IntentOperation::AssetTransfer { amount_base_units, .. } => *amount_base_units,
+        },
     };
     let ev = c.evidence.evidence(&req).unwrap();
     let candidate = c.adapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", c.clock.now())).unwrap();

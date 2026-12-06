@@ -797,7 +797,7 @@ impl BlockSource for CosmosBlocks {
             let t = NativeTx { tx_id: tx.tx_id(), from: &tx.from, to: &tx.to, fee: tx.fee, amount: tx.amount };
             native_legs(&mut effects, t, DiscoveryMechanism::CosmosBankEvent, DiscoveryMechanism::CosmosBankEvent);
         }
-        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects })
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects, approvals: Vec::new() })
     }
 }
 
@@ -837,7 +837,7 @@ impl BlockSource for SuiBlocks {
             let t = NativeTx { tx_id: tx.tx_id(), from: &tx.sender, to: &tx.recipient, fee: tx.gas_charged as u128, amount: tx.amount as u128 };
             native_legs(&mut effects, t, DiscoveryMechanism::SuiBalanceChange, DiscoveryMechanism::SuiBalanceChange);
         }
-        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(c.digest.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(c.previous_digest.to_vec()), effects })
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(c.digest.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(c.previous_digest.to_vec()), effects, approvals: Vec::new() })
     }
 }
 
@@ -879,6 +879,6 @@ impl BlockSource for AptosBlocks {
             let t = NativeTx { tx_id: tx.tx_id(), from: &tx.sender, to: &tx.recipient, fee: tx.fee() as u128, amount: tx.amount as u128 };
             native_legs(&mut effects, t, DiscoveryMechanism::AptosGasFee, DiscoveryMechanism::AptosFungibleAssetEvent);
         }
-        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects })
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects, approvals: Vec::new() })
     }
 }

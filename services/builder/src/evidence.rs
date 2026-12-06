@@ -207,6 +207,9 @@ impl EvidenceSource for XrplSimulatorEvidence {
             EvidenceCommitment::Finalized => XrplEvidenceQuery::validated(),
         };
         self.0.evidence(&q.account(sender).account(dest))
+    }
+}
+
 /// Refusals shared by the native-asset-only simulators (Cosmos, Sui, Aptos):
 /// no lookup tables, only the native asset, and a wallet address of `len` bytes.
 fn native_only<const N: usize>(req: &EvidenceRequest, chain: &str) -> OicResult<[u8; N]> {
