@@ -322,6 +322,10 @@ async fn transfer(
         .0,
         StatusCode::CONFLICT
     );
+    // After a signature exists the cancel is recorded as a request only.
+    let family = signed["built"]["candidate"]["operation_family_id"].as_str().unwrap().to_owned();
+    let (_, operation) = call(&app, "GET", &format!("/v1/operations/{family}"), "proposer", None).await;
+    assert!(operation["submission"]["cancel_requested_at"].is_number(), "{operation}");
     serde_json::from_value(signed).unwrap()
 }
 

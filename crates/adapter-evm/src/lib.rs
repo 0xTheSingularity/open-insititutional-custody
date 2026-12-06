@@ -334,6 +334,39 @@ fn chain_tx_id(hash: &[u8; 32]) -> ChainTxId {
     ChainTxId::unchecked(format!("0x{}", hex::encode(hash)))
 }
 
+impl EvmAdapter {
+    /// Wrap `tx` as a candidate for `ctx` and self-check it with the same
+    /// verifier the signer runs.
+    fn candidate_for(&self, ctx: &BuildContext, tx: &EvmTx) -> OicResult<Candidate> {
+        let profile = &ctx.profile;
+        let intent = &ctx.intent;
+        let candidate = Candidate {
+            candidate_id: ctx.candidate_id.clone(),
+            candidate_revision: ctx.candidate_revision,
+            intent_id: intent.intent_id.clone(),
+            operation_family_id: ctx.operation_family_id.clone(),
+            chain_profile_id: profile.chain_profile_id.clone(),
+            adapter_id: AdapterId::unchecked(ADAPTER_ID),
+            adapter_version: ADAPTER_VERSION.to_string(),
+            native_unsigned_bytes: Bytes(tx.encode_unsigned()),
+            signing_payloads: payloads_for(tx, &ctx.key),
+            evidence_bundle_hash: evidence_hash(&ctx.evidence)?,
+            built_at: ctx.built_at,
+        };
+        // Builder self-check with the same verifier the signer runs.
+        let vctx = VerifyContext {
+            profile,
+            wallet: &ctx.wallet,
+            key: &ctx.key,
+            asset: &ctx.asset,
+            destination: &ctx.destination,
+            evidence: &ctx.evidence,
+        };
+        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(intent), &vctx)?;
+        Ok(candidate)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ChainAdapter
 // ---------------------------------------------------------------------------
@@ -448,30 +481,49 @@ impl ChainAdapter for EvmAdapter {
             data,
             access_list: vec![],
         });
-        let candidate = Candidate {
-            candidate_id: ctx.candidate_id.clone(),
-            candidate_revision: ctx.candidate_revision,
-            intent_id: intent.intent_id.clone(),
-            operation_family_id: ctx.operation_family_id.clone(),
-            chain_profile_id: profile.chain_profile_id.clone(),
-            adapter_id: AdapterId::unchecked(ADAPTER_ID),
-            adapter_version: ADAPTER_VERSION.to_string(),
-            native_unsigned_bytes: Bytes(tx.encode_unsigned()),
-            signing_payloads: payloads_for(&tx, &ctx.key),
-            evidence_bundle_hash: evidence_hash(&ctx.evidence)?,
-            built_at: ctx.built_at,
+        self.candidate_for(ctx, &tx)
+    }
+
+    /// Same-nonce, higher-fee replacement (RFC 0001 §9.4): see the trait
+    /// docs. The replacement keeps the replaced transaction's nonce, gas
+    /// limit, target, value, and calldata, and pays at least 110% of both
+    /// of its fee fields (the common mempool replacement threshold), or the
+    /// fresh evidence fees when those are higher. Because it spends the same
+    /// `(sender, nonce)`, at most one of the two can ever execute, and the
+    /// authority treats them as mutually exclusive in one operation family.
+    fn build_fee_replacement(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        check_candidate_scope(replaced, &ctx.profile)?;
+        if replaced.operation_family_id != ctx.operation_family_id || replaced.intent_id != ctx.intent.intent_id {
+            return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+        }
+        if ctx.candidate_revision <= replaced.candidate_revision || ctx.candidate_id == replaced.candidate_id {
+            return Err(OicError::invalid_request("a replacement needs a new candidate id and a higher revision than the candidate it replaces"));
+        }
+        // A fresh build validates the intent, registry objects, and evidence,
+        // and supplies the current fee market.
+        let fresh = match EvmTx::decode_unsigned(self.build_candidate(ctx)?.native_unsigned_bytes.as_slice())? {
+            EvmTx::Type2(t) => t,
+            EvmTx::Legacy(_) => return Err(OicError::internal("builder produced a legacy transaction")),
         };
-        // Builder self-check with the same verifier the signer runs.
-        let vctx = VerifyContext {
-            profile,
-            wallet: &ctx.wallet,
-            key: &ctx.key,
-            asset: &ctx.asset,
-            destination: &ctx.destination,
-            evidence: &ctx.evidence,
+        let old = match parse_candidate_tx(replaced.native_unsigned_bytes.as_slice(), &ctx.profile)? {
+            EvmTx::Type2(t) => t,
+            EvmTx::Legacy(_) => return Err(OicError::unsupported("fee replacement of a legacy transaction is not supported")),
         };
-        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(intent), &vctx)?;
-        Ok(candidate)
+        if old.to != fresh.to || old.value != fresh.value || old.data != fresh.data {
+            return Err(OicError::unverifiable("replaced candidate is not the transfer this intent describes"));
+        }
+        let bump = |fee: u128| fee.checked_add(fee.div_ceil(10)).ok_or_else(|| OicError::budget("bumped fee overflows u128"));
+        let priority = bump(old.max_priority_fee_per_gas)?.max(fresh.max_priority_fee_per_gas);
+        let max_fee_per_gas = bump(old.max_fee_per_gas)?.max(fresh.max_fee_per_gas).max(priority);
+        let fee_cap = (old.gas_limit as u128).checked_mul(max_fee_per_gas).ok_or_else(|| OicError::budget("gas_limit * max_fee_per_gas overflows u128"))?;
+        if fee_cap > ctx.intent.constraints.max_network_fee_base_units.0 {
+            return Err(OicError::budget(format!(
+                "replacement worst-case fee {fee_cap} exceeds intent max network fee {}",
+                ctx.intent.constraints.max_network_fee_base_units
+            )));
+        }
+        let tx = EvmTx::Type2(Eip1559Tx { max_priority_fee_per_gas: priority, max_fee_per_gas, ..old });
+        self.candidate_for(ctx, &tx)
     }
 
     fn decode_candidate(&self, candidate: &Candidate, ctx: &VerifyContext<'_>) -> OicResult<DecodedOperation> {

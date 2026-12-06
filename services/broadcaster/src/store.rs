@@ -58,9 +58,47 @@ pub struct SubmissionRecord {
     pub quarantined: bool,
     pub created_at: UnixSeconds,
     pub updated_at: UnixSeconds,
+    /// Earlier candidates of this family that [`crate::Broadcaster::submit`]
+    /// replaced with a higher revision (RFC 0001 §9.4), oldest first. Their
+    /// signed bytes may still execute, so `poll` keeps watching them and
+    /// promotes whichever one the chain includes back to the current fields;
+    /// `resolve_unknown` must account for every one of them. Absent in
+    /// records written before replacement existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<SupersededCandidate>,
+    /// Set by [`crate::Broadcaster::request_cancel`]. A request only: the
+    /// signed bytes may still execute and the exposure stays reserved until
+    /// chain evidence resolves the family (§12.2). Afterwards the broadcaster
+    /// refuses rebroadcasts and replacement candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<UnixSeconds>,
+}
+
+/// A replaced candidate whose signed bytes may still be on the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededCandidate {
+    pub candidate: Candidate,
+    pub signed: SignedTransaction,
+    /// Its own hand-offs to the chain, kept when it was replaced.
+    pub attempts: Vec<SubmissionAttempt>,
 }
 
 impl SubmissionRecord {
+    /// Every candidate whose signed bytes may exist: the current one first,
+    /// then the superseded ones.
+    pub fn possibly_issued(&self) -> Vec<(&Candidate, &SignedTransaction)> {
+        std::iter::once((&self.candidate, &self.signed)).chain(self.superseded.iter().map(|s| (&s.candidate, &s.signed))).collect()
+    }
+
+    /// Make superseded candidate `index` current again (the chain included
+    /// it), moving the current one into its place.
+    pub(crate) fn promote(&mut self, index: usize) {
+        let s = &mut self.superseded[index];
+        std::mem::swap(&mut s.candidate, &mut self.candidate);
+        std::mem::swap(&mut s.signed, &mut self.signed);
+        std::mem::swap(&mut s.attempts, &mut self.attempts);
+    }
+
     /// True when some attempt has no known outcome or reported an error.
     pub fn has_unknown_attempt(&self) -> bool {
         self.attempts.iter().any(|a| !matches!(a.outcome, AttemptOutcome::Acknowledged { .. }))

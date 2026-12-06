@@ -142,6 +142,34 @@ pub trait ChainAdapter: Send + Sync {
 
     fn build_candidate(&self, ctx: &BuildContext) -> OicResult<Candidate>;
 
+    /// Build a replacement for `replaced` that pays a higher network fee and
+    /// can only execute instead of it, never in addition (RFC 0001 §9.4,
+    /// "any gas bump ... is a new candidate with its own exact payload").
+    ///
+    /// How to use: give `ctx` the same intent, registry objects, and
+    /// operation family as `replaced`, fresh evidence, a new `candidate_id`,
+    /// and a `candidate_revision` above `replaced.candidate_revision`; then
+    /// put the result through the normal verify, approve, reserve, release
+    /// path like any other candidate (`oic_service_builder::build_replacement`
+    /// does the builder half). The authority releases it only if it claims
+    /// the same native resource as every possibly issued sibling, so it
+    /// cannot become a second payment.
+    ///
+    /// Adapters whose chain has no same-resource replacement keep this
+    /// default, which returns `UnsupportedCapability`; for them a later
+    /// candidate is an ordinary [`Self::build_candidate`] that the authority
+    /// releases only after the earlier one is definitively invalidated. The
+    /// EVM adapter implements it (same sender and nonce, both fee fields
+    /// bumped to at least 110%); see `fee_replacement_*` in
+    /// `crates/adapter-evm/tests`.
+    fn build_fee_replacement(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        let _ = (ctx, replaced);
+        Err(OicError::unsupported(format!(
+            "adapter {} has no same-resource fee replacement; build a fresh candidate once the earlier one is definitively invalidated",
+            self.manifest().adapter_id
+        )))
+    }
+
     fn decode_candidate(&self, candidate: &Candidate, ctx: &VerifyContext<'_>) -> OicResult<DecodedOperation>;
 
     fn verify_candidate(

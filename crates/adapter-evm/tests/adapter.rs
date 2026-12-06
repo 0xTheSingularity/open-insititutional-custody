@@ -688,3 +688,82 @@ proptest! {
         let _ = EvmAdapter.decode_candidate(&fx.candidate_for(unsigned, 2), &fx.vctx());
     }
 }
+
+fn replacement_ctx(fx: &Fx, revision: u32) -> BuildContext {
+    let mut ctx = fx.build_ctx();
+    ctx.candidate_id = CandidateId::unchecked(format!("cand-1-r{revision}"));
+    ctx.candidate_revision = revision;
+    ctx
+}
+
+fn decode2(c: &Candidate) -> Eip1559Tx {
+    match EvmTx::decode_unsigned(c.native_unsigned_bytes.as_slice()).unwrap() {
+        EvmTx::Type2(t) => t,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn fee_replacement_keeps_the_nonce_and_transfer_and_bumps_both_fees() {
+    let fx = erc20_fixture();
+    let original = fx.build();
+    let old = decode2(&original);
+    let replacement = EvmAdapter.build_fee_replacement(&replacement_ctx(&fx, 2), &original).unwrap();
+    let new = decode2(&replacement);
+    assert_eq!((new.nonce, new.to, new.value, new.data.clone(), new.gas_limit), (old.nonce, old.to, old.value, old.data.clone(), old.gas_limit));
+    // Same evidence, so the bump comes from the 110% rule, rounded up.
+    assert_eq!(new.max_priority_fee_per_gas, old.max_priority_fee_per_gas + old.max_priority_fee_per_gas.div_ceil(10));
+    assert_eq!(new.max_fee_per_gas, old.max_fee_per_gas + old.max_fee_per_gas.div_ceil(10));
+    assert_ne!(replacement.signing_payloads, original.signing_payloads);
+    assert_eq!((replacement.candidate_revision, replacement.operation_family_id.clone()), (2, original.operation_family_id.clone()));
+    // The signer-side verifier accepts it against the same intent, and both
+    // candidates claim the same (sender, nonce) resource.
+    let v_old = EvmAdapter.verify_candidate(&original, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    let v_new = EvmAdapter.verify_candidate(&replacement, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    assert_eq!(v_old.claims.resources, v_new.claims.resources);
+    assert!(v_new.claims.native_fees[0].amount_base_units > v_old.claims.native_fees[0].amount_base_units);
+    // A second bump replaces the first.
+    let third = EvmAdapter.build_fee_replacement(&replacement_ctx(&fx, 3), &replacement).unwrap();
+    assert!(decode2(&third).max_fee_per_gas > new.max_fee_per_gas);
+}
+
+#[test]
+fn fee_replacement_takes_the_fresh_fee_market_when_it_is_higher() {
+    let fx = native_fixture();
+    let original = fx.build();
+    let old = decode2(&original);
+    let mut fresh = fx.build_ctx();
+    fresh.evidence.items.insert(KEY_BASE_FEE.to_string(), Bytes((old.max_fee_per_gas * 3).to_be_bytes().to_vec()));
+    fresh.candidate_id = CandidateId::unchecked("cand-1-r2");
+    fresh.candidate_revision = 2;
+    let new = decode2(&EvmAdapter.build_fee_replacement(&fresh, &original).unwrap());
+    assert!(new.max_fee_per_gas >= old.max_fee_per_gas * 6, "2 x the tripled base fee");
+    assert_eq!(new.nonce, old.nonce);
+}
+
+#[test]
+fn fee_replacement_refuses_a_spent_nonce_a_fee_above_the_intent_and_a_reused_revision() {
+    let fx = native_fixture();
+    let original = fx.build();
+    // The original's nonce was consumed (it or another tx was mined).
+    let mut mined = replacement_ctx(&fx, 2);
+    mined.evidence.items.insert(nonce_key(&fx.sender), Bytes((NONCE + 1).to_be_bytes().to_vec()));
+    assert_eq!(code(EvmAdapter.build_fee_replacement(&mined, &original).unwrap_err()), ErrorCode::ResourceConflict);
+    // The bump would exceed the intent's fee ceiling.
+    let mut tight = replacement_ctx(&fx, 2);
+    let old = decode2(&original);
+    tight.intent.constraints.max_network_fee_base_units = Amount(old.gas_limit as u128 * old.max_fee_per_gas);
+    assert_eq!(code(EvmAdapter.build_fee_replacement(&tight, &original).unwrap_err()), ErrorCode::BudgetExceeded);
+    // Same id or no higher revision.
+    assert_eq!(code(EvmAdapter.build_fee_replacement(&fx.build_ctx(), &original).unwrap_err()), ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn fee_replacement_refuses_a_candidate_of_another_transfer() {
+    let fx = native_fixture();
+    let mut other = fx.build();
+    let mut tx = decode2(&other);
+    tx.value += 1;
+    other = fx.candidate_for(EvmTx::Type2(tx).encode_unsigned(), 1);
+    assert_eq!(code(EvmAdapter.build_fee_replacement(&replacement_ctx(&fx, 2), &other).unwrap_err()), ErrorCode::UnverifiableTransaction);
+}

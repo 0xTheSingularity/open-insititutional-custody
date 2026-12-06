@@ -553,14 +553,32 @@ impl<S: AuthorityStore> Api<S> {
         Ok(signed)
     }
 
-    /// Persist cancellation while an intent is ready, requiring propose access.
-    /// Repeating cancellation returns the cancelled record. Once dispatch has
-    /// started, returns `IssuanceUncertain`; concurrent updates and store or
-    /// access errors propagate. No chain transaction is cancelled here.
+    /// Cancel an intent, requiring propose access (RFC 0001 §12.2).
+    ///
+    /// Before dispatch this is an internal transition: the record becomes
+    /// `Cancelled` and is returned; repeating it returns the same record.
+    ///
+    /// After a signature exists (`Signed`), cancel is only a request: the
+    /// broadcaster durably records it (`Broadcaster::request_cancel`, shown as
+    /// `submission.cancel_requested_at` on `GET /v1/operations/{id}`) and from
+    /// then on refuses rebroadcasts and replacement candidates, but the signed
+    /// bytes may still execute and the exposure stays reserved until chain
+    /// evidence resolves the operation. The call therefore still returns
+    /// `IssuanceUncertain`, never a promise that money cannot move. While
+    /// dispatch is in flight without a stored issuance it also returns
+    /// `IssuanceUncertain` and records nothing. Concurrent updates and store
+    /// or access errors propagate.
     pub fn cancel(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
         if old.dispatch == DispatchState::Cancelled {
             return Ok(old);
+        }
+        if old.issuance.is_some() {
+            self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "cancellation requested: no further broadcast or replacement, but the signed transaction may still execute; follow the operation for the outcome",
+            ));
         }
         if old.dispatch != DispatchState::Ready {
             return Err(OicError::new(

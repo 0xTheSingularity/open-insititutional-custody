@@ -143,7 +143,45 @@ fn bounded_template(i: &BuildInputs, decoded: &DecodedOperation) -> OicResult<Bo
 /// Build, verify, and package one candidate. See the crate docs.
 pub fn build(adapter: &dyn ChainAdapter, inputs: &BuildInputs) -> OicResult<BuiltCandidate> {
     check_scope(adapter, inputs)?;
-    let candidate = adapter.build_candidate(&BuildContext {
+    let candidate = adapter.build_candidate(&build_context(inputs))?;
+    package(adapter, inputs, candidate)
+}
+
+/// Build, verify, and package a higher-fee replacement of `replaced`, the
+/// candidate of an earlier revision in the same operation family (RFC 0001
+/// §9.4, §12.2).
+///
+/// How to use: fill `inputs` exactly as for [`build`] for the same intent
+/// and family, with fresh evidence, a new `candidate_id`, and a
+/// `candidate_revision` above `replaced.candidate_revision`. The adapter's
+/// `ChainAdapter::build_fee_replacement` produces a candidate that spends
+/// the same native resource (EVM: sender and nonce), so the authority
+/// treats the two as mutually exclusive and releases the replacement while
+/// the earlier one is still possibly issued. The result goes through the
+/// same verification, approval package, and policy path as a first build;
+/// exact-candidate approvals of the earlier revision do not cover it.
+///
+/// Errors: `ScopeMismatch` when `replaced` belongs to another intent or
+/// family; `InvalidRequest` for a reused id or a revision that is not
+/// higher; `UnsupportedCapability` from adapters without same-resource
+/// replacement (build a fresh candidate with [`build`] instead, which the
+/// authority releases only after the earlier one is definitively
+/// invalidated); any adapter build or verification error. Test:
+/// `fee_replacement_*` in `tests/builder.rs`.
+pub fn build_replacement(adapter: &dyn ChainAdapter, inputs: &BuildInputs, replaced: &Candidate) -> OicResult<BuiltCandidate> {
+    check_scope(adapter, inputs)?;
+    if replaced.intent_id != inputs.intent.intent_id || replaced.operation_family_id != inputs.operation_family_id {
+        return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+    }
+    if inputs.candidate_revision <= replaced.candidate_revision || inputs.candidate_id == replaced.candidate_id {
+        return Err(OicError::invalid_request("a replacement needs a new candidate id and a higher revision"));
+    }
+    let candidate = adapter.build_fee_replacement(&build_context(inputs), replaced)?;
+    package(adapter, inputs, candidate)
+}
+
+fn build_context(inputs: &BuildInputs) -> BuildContext {
+    BuildContext {
         intent: inputs.intent.clone(),
         wallet: inputs.wallet.clone(),
         key: inputs.key.clone(),
@@ -155,7 +193,18 @@ pub fn build(adapter: &dyn ChainAdapter, inputs: &BuildInputs) -> OicResult<Buil
         candidate_revision: inputs.candidate_revision,
         operation_family_id: inputs.operation_family_id.clone(),
         built_at: inputs.built_at,
-    })?;
+    }
+}
+
+/// Re-verify an adapter-built `candidate` from its bytes and assemble the
+/// approval package (shared by [`build`] and [`build_replacement`]).
+fn package(adapter: &dyn ChainAdapter, inputs: &BuildInputs, candidate: Candidate) -> OicResult<BuiltCandidate> {
+    if candidate.candidate_id != inputs.candidate_id
+        || candidate.candidate_revision != inputs.candidate_revision
+        || candidate.operation_family_id != inputs.operation_family_id
+    {
+        return Err(OicError::unverifiable("adapter built a candidate with another id, revision, or family"));
+    }
     if candidate.evidence_bundle_hash != evidence_hash(&inputs.evidence)? {
         return Err(OicError::unverifiable("adapter bound the candidate to a different evidence bundle"));
     }

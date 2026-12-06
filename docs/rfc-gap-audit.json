@@ -84,7 +84,8 @@
             "services/api/src/lib.rs:311",
             "services/api/src/lib.rs:546-561",
             "services/broadcaster/src/broadcaster.rs:181"
-          ]
+          ],
+          "fixed_in": "Fee replacement after dispatch: ChainAdapter::build_fee_replacement (default UnsupportedCapability; EVM keeps sender, nonce, gas limit, recipient, value and calldata, bumps both fee fields to at least 110% or the fresh fee market, within the intent's max fee), oic_service_builder::build_replacement (new candidate id, higher revision, same family; exact-candidate grants of the earlier revision do not cover it), and Broadcaster::submit of a higher revision, which keeps the earlier candidate in SubmissionRecord.superseded, watches every possibly issued candidate, promotes whichever the chain includes, and makes resolve_unknown account for all of them; the authority already releases a replacement only when it is mutually exclusive with every possibly issued sibling. Cancel after a signature exists is a recorded request (Broadcaster::request_cancel; API cancel records it and still answers IssuanceUncertain): it stops rebroadcasts and replacements and guarantees nothing on chain. Tests: fee_replacement_* (adapter-evm, builder), replacement_is_broadcast_alongside_the_original_and_its_inclusion_invalidates_the_original, replacement_when_the_original_executes_promotes_the_original, cancel_request_stops_rebroadcast_and_replacement_but_not_observation (broadcaster). Remaining: the public API has no replace route (IntentRecord holds one candidate, so revision n+1 with its own approvals needs a new intake record shape), and a same-nonce EVM cancel transaction (self-transfer of 0) needs a new authorization target across adapter-api, signer, policy kernel and approval client."
         },
         {
           "id": "0001-07",

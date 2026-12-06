@@ -422,3 +422,53 @@ fn evidence_sources_refuse_foreign_requests_and_fetch_lookup_tables() {
     // EVM candidates have no lookup tables to ask for.
     assert_eq!(code(solana_lookup_tables(&Candidate { adapter_id: AdapterId::unchecked("evm"), ..built.candidate.clone() })), ErrorCode::UnsupportedCapability);
 }
+
+#[test]
+fn fee_replacement_packages_a_new_revision_that_needs_its_own_exact_grant() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let first = build(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1")).unwrap();
+    let mut inputs = c.inputs(&intent, &pol, "cand-1-r2");
+    inputs.candidate_revision = 2;
+    let second = build_replacement(c.adapter.as_ref(), &inputs, &first.candidate).unwrap();
+    assert_eq!(second.candidate.candidate_revision, 2);
+    assert_eq!(second.verified.claims.resources, first.verified.claims.resources, "same (sender, nonce)");
+    assert!(second.verified.claims.native_fees[0].amount_base_units > first.verified.claims.native_fees[0].amount_base_units);
+    assert_eq!(second.package.candidate, second.candidate);
+    assert_ne!(second.preview_hash, first.preview_hash);
+
+    let approvers = world.approver_credentials();
+    let exposure = world.exposure(&second, &pol);
+    // The first revision's exact grant does not cover the replacement.
+    let old_grant = world.exact_grant(&first, 0);
+    let d = evaluate(&second, &pol, Epoch(1), &[old_grant], &approvers, &exposure, now()).unwrap().decision;
+    assert!(d.reasons().contains(&ReasonCode::GrantScopeMismatch), "{d:?}");
+    let fresh = world.exact_grant(&second, 0);
+    assert!(evaluate(&second, &pol, Epoch(1), &[fresh], &approvers, &exposure, now()).unwrap().decision.is_allow());
+
+    // A reused id, a revision that does not increase, or another intent is refused.
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1"), &first.candidate)), ErrorCode::InvalidRequest);
+    let other = c.intent("intent-2", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    let mut foreign = c.inputs(&other, &pol, "cand-2-r2");
+    foreign.candidate_revision = 2;
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &foreign, &first.candidate)), ErrorCode::ScopeMismatch);
+}
+
+#[test]
+fn fee_replacement_is_unsupported_where_the_chain_has_no_same_resource_replacement() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let first = build(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1")).unwrap();
+    let mut inputs = c.inputs(&intent, &pol, "cand-1-r2");
+    inputs.candidate_revision = 2;
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &inputs, &first.candidate)), ErrorCode::UnsupportedCapability);
+}
+
