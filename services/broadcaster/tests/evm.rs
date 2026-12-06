@@ -361,7 +361,8 @@ fn bindings_and_registration_are_checked() {
 /// candidate at the authority: a second possibly issued sibling.
 fn replacement(f: &Fixture) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
     let sender = address_of(&key()).unwrap();
-    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender)).unwrap();
+    let gas_call = EvmGasCall { from: sender, to: DEST, value: AMOUNT, data: vec![] };
+    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).gas_call(gas_call)).unwrap();
     let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
     ctx.candidate_revision = 2;
     let candidate = EvmAdapter.build_fee_replacement(&ctx, &f.candidate).unwrap();
