@@ -37,14 +37,18 @@ use std::sync::Arc;
 /// One message to deliver to one participant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
+    /// The participant to deliver to.
     pub to: ParticipantId,
+    /// The message, attributed to its sender.
     pub message: PeerMessage,
 }
 
 /// What a driver knows about the session it moves messages for.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionContext<'a> {
+    /// The signer session the messages belong to.
     pub session_id: &'a SigningSessionId,
+    /// The key being used; selects the backend.
     pub key: &'a KeyDescriptor,
     /// The single payload this key signs in the session.
     pub payload: &'a NativeSigningPayload,

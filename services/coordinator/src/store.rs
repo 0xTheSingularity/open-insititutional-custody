@@ -16,6 +16,12 @@
 //! torn final line without its newline was never acknowledged and is
 //! truncated away. A malformed complete line fails the open with
 //! `RecoveryRequired`.
+//!
+//! How to use it: pass a [`FileOperationStore`] (reopened at the same path
+//! after a restart) or an [`InMemoryOperationStore`] to the coordinator; only
+//! the coordinator appends. Read [`OperationStore::operation`] or
+//! `transitions` to show an operation's history. Test:
+//! `tests/coordinator.rs::coordinator_restart_over_a_file_store_recovers_after_reopen`.
 
 use oic_domain_types::*;
 use parking_lot::Mutex;
@@ -28,34 +34,53 @@ use std::path::{Path, PathBuf};
 /// One recorded lifecycle transition of one candidate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transition {
+    /// The candidate's operation family.
     pub operation_family_id: OperationFamilyId,
+    /// The candidate id.
     pub candidate_id: CandidateId,
+    /// The candidate revision.
     pub candidate_revision: u32,
+    /// The state entered.
     pub state: LifecycleState,
+    /// When it was recorded (coordinator clock).
     pub at: UnixSeconds,
+    /// Signer session, once one exists.
     pub session_id: Option<SigningSessionId>,
+    /// Authority reservation, once reserved.
     pub reservation_id: Option<ReservationId>,
+    /// Hash of the envelope body being signed.
     pub envelope_body_hash: Option<Hash32>,
+    /// Authority issuance id, once released.
     pub issuance_id: Option<IssuanceId>,
+    /// Chain transaction id, once a signature was observed.
     pub signed_tx_id: Option<ChainTxId>,
+    /// The error that caused this transition, if any.
     pub error: Option<OicError>,
 }
 
 /// Folded view of one operation family.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRecord {
+    /// The family this record folds.
     pub operation_family_id: OperationFamilyId,
     /// Same as [`OperationStore::lifecycle`].
     pub lifecycle: LifecycleState,
     /// The candidate of the most recent transition.
     pub candidate_id: CandidateId,
+    /// That candidate's revision.
     pub candidate_revision: u32,
     /// Latest value recorded for that candidate.
     pub session_id: Option<SigningSessionId>,
+    /// Latest value recorded for that candidate.
     pub reservation_id: Option<ReservationId>,
+    /// Latest value recorded for that candidate.
     pub envelope_body_hash: Option<Hash32>,
+    /// Latest value recorded for that candidate.
     pub issuance_id: Option<IssuanceId>,
+    /// Latest value recorded for that candidate.
     pub signed_tx_id: Option<ChainTxId>,
+    /// Most recent error recorded for the family; a later transition without
+    /// an error does not clear it.
     pub last_error: Option<OicError>,
     /// Every transition of the family, in append order.
     pub transitions: Vec<Transition>,
@@ -178,6 +203,7 @@ impl Index {
 pub struct InMemoryOperationStore(Mutex<Index>);
 
 impl InMemoryOperationStore {
+    /// An empty store; everything is lost when it is dropped.
     pub fn new() -> Self {
         Self::default()
     }
@@ -246,6 +272,7 @@ impl FileOperationStore {
         Ok(FileOperationStore { path, inner: Mutex::new(FileInner { file, index }) })
     }
 
+    /// The file this store appends to.
     pub fn path(&self) -> &Path {
         &self.path
     }
