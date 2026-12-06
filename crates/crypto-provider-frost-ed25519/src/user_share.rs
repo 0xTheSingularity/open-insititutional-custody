@@ -448,6 +448,7 @@ fn registration_statement(root_id: &RootId, point: &[u8]) -> Vec<u8> {
 /// A user's registration of `A_u`: see [`UserShareKey::register`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRegistration {
+    /// Super wallet root id the point is registered for.
     pub root_id: RootId,
     /// `A_u`, 32 bytes.
     pub user_point: Bytes,
@@ -516,7 +517,9 @@ fn escrow_attempt_statement(context: &str, root_id: &RootId, escrow_point: &Byte
 /// Public part of a company escrow opt-in: see [`UserShareKey::escrow_deal`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowEnrollment {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// The user's consent: escrow holder and delay.
     pub consent: EscrowConsent,
     /// `A_esc = a_esc*G`, the escrow holder's point.
     pub escrow_point: Bytes,
@@ -531,7 +534,10 @@ pub struct EscrowEnrollment {
 /// An escrow opt-in: public part plus one secret share per committee
 /// member. `Debug` is redacted; there is deliberately no `Serialize`.
 pub struct EscrowDeal {
+    /// Public part; every validator receives the same one.
     pub public: EscrowEnrollment,
+    /// One secret share per committee member; deliver each only to its member,
+    /// encrypted.
     pub shares: DealtShares,
 }
 
@@ -545,7 +551,9 @@ impl fmt::Debug for EscrowDeal {
 /// seconds, by the validator's clock) it can complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRecovery {
+    /// Recovery attempt number the request signed.
     pub attempt: u64,
+    /// Unix seconds at which the recovery can complete, unless the user cancels.
     pub ready_at: u64,
 }
 
@@ -553,18 +561,25 @@ pub struct PendingRecovery {
 /// notify the user of a pending recovery while it can still be cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowView {
+    /// Escrow holder's name.
     pub holder: String,
+    /// Delay before a recovery completes.
     pub delay_seconds: u64,
+    /// `A_esc`, the escrow holder's point.
     pub escrow_point: Bytes,
     /// Attempt number the next recovery request must sign.
     pub next_attempt: u64,
+    /// The recovery in progress, if any; the user can cancel it before
+    /// `ready_at`.
     pub pending: Option<PendingRecovery>,
 }
 
 /// Public part of a user deal: every validator must receive the same one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDealPublic {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Rotation or network delegation.
     pub kind: UserDealKind,
     /// FROST VSS commitment of the dealt polynomial (`serialize_whole`).
     pub commitment: Bytes,
@@ -575,7 +590,10 @@ pub struct UserDealPublic {
 /// A user deal: the public part and one secret share per committee member.
 /// `Debug` is redacted; there is deliberately no `Serialize`.
 pub struct UserDeal {
+    /// Public part; every validator receives the same one.
     pub public: UserDealPublic,
+    /// One secret share per committee member; deliver each only to its member,
+    /// encrypted.
     pub shares: BTreeMap<ParticipantId, Zeroizing<[u8; 32]>>,
 }
 
@@ -596,10 +614,15 @@ impl fmt::Debug for UserDeal {
 /// compare before trusting it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserKeyView {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Network key the user key is built on.
     pub network_key_id: KeyId,
+    /// Epoch of the network key.
     pub key_epoch: Epoch,
+    /// Validators holding shares of the network key.
     pub committee: Vec<ParticipantId>,
+    /// Validators needed to co-sign, `t`.
     pub threshold: u16,
     /// Serialized FROST `PublicKeyPackage` of the network key.
     pub network_public_package: Bytes,
@@ -610,6 +633,8 @@ pub struct UserKeyView {
     /// VSS commitment of the validators' per-user addend (sum of rotation
     /// deltas and any delegated share); empty when there is none.
     pub addend_commitment: Bytes,
+    /// Whether the user opted in to network delegation (validators can sign
+    /// without the user).
     pub network_delegated: bool,
     /// Company escrow, when the user opted in at enrollment; `None` otherwise.
     pub escrow: Option<EscrowView>,
@@ -824,8 +849,11 @@ fn verify_identity(identity: &ed25519_dalek::VerifyingKey, statement: &[u8], att
 /// One validator's attested round-1 commitment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoSignEntry {
+    /// Validator that committed.
     pub participant: ParticipantId,
+    /// Its serialized FROST round-1 commitments.
     pub commitments: Bytes,
+    /// Its identity-key signature over [`co_sign_statement`] (64 bytes).
     pub attestation: Bytes,
 }
 
@@ -840,12 +868,19 @@ pub struct CoSignEntry {
 /// `co_sign_record_names_each_validator_and_refuses_forgery`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoSignRecord {
+    /// Signing session.
     pub session_id: SigningSessionId,
+    /// Network key used.
     pub network_key_id: KeyId,
+    /// User key signed for.
     pub user_key: UserKeyId,
+    /// Native replay slot the payload spends.
     pub nonce_slot: NativeNonceSlot,
+    /// Operation the payload carries out.
     pub operation: OperationFamilyId,
+    /// SHA-256 of the signed message.
     pub message_hash: Hash32,
+    /// One entry per validator that co-signed.
     pub entries: Vec<CoSignEntry>,
 }
 
@@ -1342,12 +1377,20 @@ pub(crate) fn open_round1(ctx: &UserSessionCtx, session_id: &SigningSessionId, n
 /// [`FrostEd25519Provider::reshare_deal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReshareUser {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Current `A_u`.
     pub user_point: Bytes,
+    /// `X_u`, the fixed address key.
     pub address_key: Bytes,
+    /// Whether network delegation is on.
     pub network_delegated: bool,
+    /// User points retired by rotation or escrow recovery; rotating back to one
+    /// is refused.
     pub retired: Vec<Bytes>,
+    /// The agent capability in force, if any.
     pub agent: Option<AgentCapability>,
+    /// Sessions already signed under that capability.
     pub agent_used: u32,
     /// The user's addend commitment under the old committee (empty if none).
     pub old_addend_commitment: Bytes,
@@ -1360,8 +1403,11 @@ pub struct ReshareUser {
 /// The escrow part of a [`ReshareUser`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReshareEscrow {
+    /// The user's escrow consent.
     pub consent: EscrowConsent,
+    /// `A_esc`.
     pub escrow_point: Bytes,
+    /// Attempt number the next recovery request must sign.
     pub next_attempt: u64,
     /// Validators' clocks differ, so receivers keep the latest `ready_at`.
     pub pending: Option<PendingRecovery>,
@@ -1393,18 +1439,25 @@ impl ReshareUser {
 /// Public part of a reshare deal; every new member receives every dealer's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResharePublic {
+    /// Old committee member that produced this deal.
     pub dealer: ParticipantId,
+    /// Every old member dealing in this reshare (at least the old threshold).
     pub dealers: Vec<ParticipantId>,
+    /// Members of the new committee.
     pub new_committee: Vec<ParticipantId>,
+    /// Threshold of the new committee.
     pub new_threshold: u16,
     /// This dealer's commitment to `lambda_i * x_i`.
     pub network_commitment: Bytes,
+    /// Per-user state carried over to the new committee.
     pub users: Vec<ReshareUser>,
 }
 
 /// Secret sub-shares for one new member. `Debug` is redacted.
 pub struct ReshareShare {
+    /// Sub-share of the network key.
     pub network: Zeroizing<[u8; 32]>,
+    /// Sub-shares of each user's addend.
     pub users: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
     /// Sub-shares of each opted-in user's escrow dealing.
     pub escrow: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
@@ -1414,7 +1467,9 @@ pub struct ReshareShare {
 /// per new member (deliver each only to its member, encrypted). `Debug` is
 /// redacted; there is deliberately no `Serialize`.
 pub struct ReshareDeal {
+    /// Public part; every new member receives every dealer's.
     pub public: ResharePublic,
+    /// One [`ReshareShare`] per new member.
     pub shares: BTreeMap<ParticipantId, ReshareShare>,
 }
 
