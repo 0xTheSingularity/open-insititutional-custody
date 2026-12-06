@@ -14,7 +14,12 @@ pub const OBSERVED_AT: u64 = 1_700_000_000;
 pub const NONCE: u64 = 5;
 pub const BASE_FEE: u128 = 10_000_000_000;
 pub const PRIORITY_FEE: u128 = 1_000_000_000;
+/// Evidence gas estimate; `gas_limit_for_estimate(GAS_ESTIMATE) == GAS_LIMIT`,
+/// so fee expectations keep the 65,000 limit earlier fixtures used.
+pub const GAS_ESTIMATE: u64 = 54_166;
 pub const GAS_LIMIT: u64 = 65_000;
+pub const GENESIS_HASH: [u8; 32] = [0x25; 32];
+pub const AMOUNT: u128 = 1_000_000;
 
 pub fn token_contract() -> Address {
     [0xc0; 20]
@@ -46,7 +51,7 @@ pub fn profile(versions: &[&str]) -> ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
-        network_binding: network_binding_for_chain_id(CHAIN_ID),
+        network_binding: network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::L1).unwrap(),
         display_name: "Sepolia".into(),
         accepted_versions: versions.iter().map(|s| s.to_string()).collect(),
         finality_commitment: "finalized".into(),
@@ -124,9 +129,14 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
     items.insert(nonce_key(&sender), Bytes(NONCE.to_be_bytes().to_vec()));
     items.insert(KEY_BASE_FEE.to_string(), Bytes(BASE_FEE.to_be_bytes().to_vec()));
     items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(PRIORITY_FEE.to_be_bytes().to_vec()));
-    items.insert(KEY_GAS_LIMIT.to_string(), Bytes(GAS_LIMIT.to_be_bytes().to_vec()));
     items.insert(KEY_CHAIN_ID.to_string(), Bytes(CHAIN_ID.to_be_bytes().to_vec()));
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(GENESIS_HASH.to_vec()));
+    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
     items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+        items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
+    }
+    items.insert(KEY_GAS_ESTIMATE.to_string(), gas_estimate(&sender, &asset.asset, AMOUNT, GAS_ESTIMATE));
     let evidence = EvidenceBundle {
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
@@ -148,7 +158,7 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
         chain_profile_id: profile.chain_profile_id.clone(),
         operation: IntentOperation::AssetTransfer {
             asset_id: asset.asset_id.clone(),
-            amount_base_units: Amount(1_000_000),
+            amount_base_units: Amount(AMOUNT),
             destination_id: destination.destination_id.clone(),
             destination_version: destination.version,
         },
@@ -163,6 +173,14 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
         created_at: UnixSeconds(OBSERVED_AT - 100),
     };
     Fx { sk, sender, profile, wallet, key, asset, destination, evidence, intent }
+}
+
+/// Canonical `gas_estimate` item for transferring `amount` of `asset` from
+/// `sender` to [`dest_address`].
+pub fn gas_estimate(sender: &Address, asset: &AssetKind, amount: u128, gas: u64) -> Bytes {
+    let call = transfer_call(asset, &dest_address(), amount).unwrap();
+    let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas };
+    Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap())
 }
 
 pub fn native_fixture() -> Fx {

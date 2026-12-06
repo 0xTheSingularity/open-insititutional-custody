@@ -28,7 +28,8 @@ use tx::{Eip1559Tx, EvmTx, RawSignature};
 pub const ADAPTER_ID: &str = "evm";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
-pub const VERIFIER_BUILD_ID: &str = concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-v1");
+pub const VERIFIER_BUILD_ID: &str =
+    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-proxy-v2");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 pub const VERSION_TYPE2: &str = "eip1559-type2";
@@ -80,22 +81,217 @@ impl EvmAdapter {
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Chain id from `profile.network_binding` (8-byte big-endian).
-pub fn chain_id_from_profile(profile: &ChainProfile) -> OicResult<u64> {
-    let b: [u8; 8] = profile
-        .network_binding
-        .as_slice()
-        .try_into()
-        .map_err(|_| OicError::scope("EVM profile network_binding must be the 8-byte big-endian chain id"))?;
-    Ok(u64::from_be_bytes(b))
+/// How a network charges fees beyond `gas_used * effective_gas_price`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum EvmFeeModel {
+    /// Execution gas only (Ethereum L1 and chains without a data fee).
+    L1,
+    /// OP Stack (Ecotone and later): an L1 data fee is charged on top of
+    /// execution gas, priced by the `GasPriceOracle` predeploy. Evidence
+    /// must carry `l1_fee_params`.
+    OpStack,
 }
 
-/// Encode a chain id for `ChainProfile.network_binding`.
-pub fn network_binding_for_chain_id(chain_id: u64) -> Bytes {
-    Bytes(chain_id.to_be_bytes().to_vec())
+/// What `ChainProfile.network_binding` holds for an EVM profile: the chain id
+/// together with the genesis block hash and the fee model (RFC 0001 §9.2
+/// "Bind the configured network/chain ID and trusted checkpoint/genesis
+/// profile").
+///
+/// How to use it: enroll a profile with
+/// `network_binding: network_binding(chain_id, genesis_hash, EvmFeeModel::L1)?`
+/// where `genesis_hash` is the hash of block 0 read from a node you trust.
+/// Every evidence bundle must then carry matching `chain_id` and
+/// `genesis_hash` items; `identify_network`, `build_candidate` and
+/// `verify_candidate` refuse a mismatch with `ScopeMismatch`. A chain id alone
+/// is not accepted: two networks can share one (forks, local test chains).
+///
+/// ```
+/// use oic_adapter_evm::{network_binding, network_binding_from_bytes, EvmFeeModel};
+/// let b = network_binding(1, [0xd4; 32], EvmFeeModel::L1).unwrap();
+/// let decoded = network_binding_from_bytes(b.as_slice()).unwrap();
+/// assert_eq!((decoded.chain_id, decoded.fee_model), (1, EvmFeeModel::L1));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EvmNetworkBinding {
+    pub chain_id: u64,
+    pub genesis_hash: Hash32,
+    pub fee_model: EvmFeeModel,
 }
 
-fn check_profile(profile: &ChainProfile) -> OicResult<u64> {
+/// Canonical `ChainProfile.network_binding` bytes for an EVM network; see
+/// [`EvmNetworkBinding`].
+pub fn network_binding(chain_id: u64, genesis_hash: [u8; 32], fee_model: EvmFeeModel) -> OicResult<Bytes> {
+    Ok(Bytes(oic_canonical_encoding::canonical_bytes(&EvmNetworkBinding { chain_id, genesis_hash: Hash32(genesis_hash), fee_model })?))
+}
+
+/// Decode `ChainProfile.network_binding`; `ScopeMismatch` unless it is the
+/// canonical encoding of an [`EvmNetworkBinding`].
+pub fn network_binding_from_bytes(b: &[u8]) -> OicResult<EvmNetworkBinding> {
+    let nb: EvmNetworkBinding = oic_canonical_encoding::from_canonical_bytes(b)
+        .map_err(|e| OicError::scope(format!("EVM profile network_binding is not a canonical EvmNetworkBinding: {}", e.detail)))?;
+    Ok(nb)
+}
+
+/// The profile's decoded [`EvmNetworkBinding`].
+pub fn network_binding_from_profile(profile: &ChainProfile) -> OicResult<EvmNetworkBinding> {
+    network_binding_from_bytes(profile.network_binding.as_slice())
+}
+
+/// Evidence must name the profile's chain id and genesis hash.
+fn check_network_evidence(binding: &EvmNetworkBinding, evidence: &EvidenceBundle) -> OicResult<()> {
+    let observed = get_u64(evidence, KEY_CHAIN_ID)?;
+    if observed != binding.chain_id {
+        return Err(OicError::scope(format!("evidence chain_id {observed} does not match profile chain_id {}", binding.chain_id)));
+    }
+    if get_hash(evidence, KEY_GENESIS_HASH)? != binding.genesis_hash.0 {
+        return Err(OicError::scope("evidence genesis hash does not match the profile network binding"));
+    }
+    Ok(())
+}
+
+/// Headroom added to an evidence gas estimate: the built gas limit is
+/// `estimate + ceil(estimate * GAS_LIMIT_MARGIN_PERCENT / 100)`.
+pub const GAS_LIMIT_MARGIN_PERCENT: u64 = 20;
+/// Intrinsic gas of any transaction; no estimate below it is credible.
+pub const INTRINSIC_GAS: u64 = 21_000;
+
+/// Gas limit the builder sets for an evidence estimate, and the most the
+/// verifier accepts for it. `None` on overflow.
+///
+/// ```
+/// assert_eq!(oic_adapter_evm::gas_limit_for_estimate(51_000), Some(61_200));
+/// assert_eq!(oic_adapter_evm::gas_limit_for_estimate(21_001), Some(25_202));
+/// ```
+pub fn gas_limit_for_estimate(estimate: u64) -> Option<u64> {
+    estimate.checked_add(estimate.checked_mul(GAS_LIMIT_MARGIN_PERCENT)?.div_ceil(100))
+}
+
+/// Check the evidence gas estimate describes exactly this call and return
+/// its gas.
+fn check_gas_estimate(tx: &EvmTx, sender: &Address, evidence: &EvidenceBundle) -> OicResult<u64> {
+    let est = get_gas_estimate(evidence)?;
+    if est.from.as_slice() != sender || est.to.as_slice() != tx.to() || est.value.0 != tx.value() || est.data.as_slice() != tx.data() {
+        return Err(OicError::unverifiable("evidence gas estimate is for a different call than this transaction"));
+    }
+    if est.gas < INTRINSIC_GAS {
+        return Err(OicError::stale_evidence(format!("evidence gas estimate {} is below intrinsic gas {INTRINSIC_GAS}", est.gas)));
+    }
+    let cap = gas_limit_for_estimate(est.gas).ok_or_else(|| OicError::unverifiable("gas estimate overflows"))?;
+    if tx.gas_limit() < est.gas {
+        return Err(OicError::unverifiable(format!("gas_limit {} is below the evidence estimate {}", tx.gas_limit(), est.gas)));
+    }
+    if tx.gas_limit() > cap {
+        return Err(OicError::budget(format!(
+            "gas_limit {} exceeds the evidence estimate {} plus {GAS_LIMIT_MARGIN_PERCENT}% ({cap})",
+            tx.gas_limit(),
+            est.gas
+        )));
+    }
+    Ok(est.gas)
+}
+
+/// Upper bound, in bytes, on the transaction size the OP Stack data fee is
+/// charged for: the signed encoding adds at most `y_parity` (1), `r` and `s`
+/// (33 each) and 2 list-header bytes to the unsigned encoding, and Fjord
+/// charges at least 100 bytes.
+fn signed_size_bound(tx: &EvmTx) -> u128 {
+    (tx.encode_unsigned().len() as u128 + 69).max(100)
+}
+
+/// Worst-case L1 data fee of `tx` under the profile's fee model, in wei;
+/// zero for [`EvmFeeModel::L1`].
+///
+/// What it is for: on an OP Stack chain the sender pays an L1 data fee on
+/// top of `gas_used * effective_gas_price`, so the worst-case fee the
+/// adapter reports (and the intent's `max_network_fee_base_units` must
+/// cover) is `gas_limit * max_fee_per_gas + l1_data_fee_cap(..)`.
+///
+/// How it is computed for [`EvmFeeModel::OpStack`]: with `size` an upper
+/// bound on the signed size in bytes and both L1 prices from
+/// `l1_fee_params` doubled (the same headroom `max_fee_per_gas` gives the L2
+/// base fee),
+/// `ceil(size * (16 * base_fee_scalar * l1_base_fee + blob_base_fee_scalar * blob_base_fee) / 1e6)`.
+/// This bounds both oracle formulas: Ecotone charges
+/// `calldata_gas * (...) / 16e6` with `calldata_gas <= 16 * size`, and Fjord
+/// charges `estimated_size * (...) / 1e6` with a FastLZ-based
+/// `estimated_size <= size`.
+///
+/// Limits, stated so callers do not over-trust it: the data fee has no
+/// on-chain cap, so an L1 price spike past twice the evidence price can
+/// still charge more, which reconciliation records from the receipt `l1Fee`
+/// (`TxObservation::l1_fee`). The Isthmus operator fee is not included; a
+/// chain that sets a non-zero operator fee is not covered by this model.
+///
+/// Errors: `StaleEvidence` when `l1_fee_params` is missing or not canonical,
+/// `UnverifiableTransaction` on overflow. Test:
+/// `op_stack_profile_adds_l1_data_fee_cap` in `tests/adapter.rs`.
+pub fn l1_data_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
+    match binding.fee_model {
+        EvmFeeModel::L1 => Ok(0),
+        EvmFeeModel::OpStack => {
+            let p = get_l1_fee_params(evidence)?;
+            let over = || OicError::unverifiable("L1 data fee bound overflows u128");
+            let base = (16 * u128::from(p.base_fee_scalar)).checked_mul(p.l1_base_fee.0.checked_mul(2).ok_or_else(over)?).ok_or_else(over)?;
+            let blob = u128::from(p.blob_base_fee_scalar).checked_mul(p.blob_base_fee.0.checked_mul(2).ok_or_else(over)?).ok_or_else(over)?;
+            let weighted = base.checked_add(blob).ok_or_else(over)?;
+            Ok(signed_size_bound(tx).checked_mul(weighted).ok_or_else(over)?.div_ceil(1_000_000))
+        }
+    }
+}
+
+/// Worst-case native fee: execution gas plus any L1 data fee.
+fn max_native_fee(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
+    tx.max_fee()?
+        .checked_add(l1_data_fee_cap(binding, tx, evidence)?)
+        .ok_or_else(|| OicError::unverifiable("worst-case native fee overflows u128"))
+}
+
+/// The `(to, value, data)` of the call this adapter builds for a transfer.
+///
+/// Evidence sources use it to ask the node for the gas estimate of exactly
+/// the call `build_candidate` will produce: native transfers call the
+/// recipient with the amount as value; ERC-20 transfers call the contract
+/// with zero value and `transfer(recipient, amount)` calldata. Fails with
+/// `UnsupportedCapability` for non-EVM assets.
+///
+/// ```
+/// use oic_adapter_evm::{transfer_call, TransferCall};
+/// use oic_domain_types::{AssetKind, Bytes};
+/// let call = transfer_call(&AssetKind::Erc20 { contract: Bytes(vec![0xc0; 20]) }, &[0xde; 20], 5).unwrap();
+/// assert_eq!((call.to, call.value, call.data.len()), ([0xc0; 20], 0, 68));
+/// ```
+pub fn transfer_call(asset: &AssetKind, recipient: &Address, amount: u128) -> OicResult<TransferCall> {
+    match asset {
+        AssetKind::Native => Ok(TransferCall { to: *recipient, value: amount, data: Vec::new() }),
+        AssetKind::Erc20 { contract } => Ok(TransferCall {
+            to: address::to_address(contract.as_slice(), "ERC-20 contract")?,
+            value: 0,
+            data: calldata::encode_transfer(recipient, amount),
+        }),
+        other => Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
+    }
+}
+
+/// A call as [`transfer_call`] returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferCall {
+    pub to: Address,
+    pub value: u128,
+    pub data: Vec<u8>,
+}
+
+/// RFC 0001 §9.3: an account with code (an EIP-7702 delegation designator
+/// or a contract) can be driven by that code; refuse to sign for it.
+fn check_sender_has_no_code(evidence: &EvidenceBundle, sender: &Address) -> OicResult<()> {
+    if get_hash(evidence, &code_key(sender))? != EMPTY_CODE_HASH {
+        return Err(OicError::unsupported(
+            "sender account has code (EIP-7702 delegation or contract account); delegated accounts need a dedicated profile",
+        ));
+    }
+    Ok(())
+}
+
+fn check_profile(profile: &ChainProfile) -> OicResult<EvmNetworkBinding> {
     if profile.adapter_id.as_str() != ADAPTER_ID {
         return Err(OicError::scope(format!("profile adapter_id `{}` is not `{ADAPTER_ID}`", profile.adapter_id)));
     }
@@ -107,7 +303,7 @@ fn check_profile(profile: &ChainProfile) -> OicResult<u64> {
             return Err(OicError::unsupported(format!("profile accepted version `{v}` is not supported by this adapter")));
         }
     }
-    chain_id_from_profile(profile)
+    network_binding_from_profile(profile)
 }
 
 fn version_enabled(profile: &ChainProfile, v: &str) -> bool {
@@ -160,7 +356,7 @@ fn check_candidate_scope(candidate: &Candidate, profile: &ChainProfile) -> OicRe
 
 /// Strictly decode candidate bytes and apply profile gating.
 fn parse_candidate_tx(bytes: &[u8], profile: &ChainProfile) -> OicResult<EvmTx> {
-    let chain_id = check_profile(profile)?;
+    let chain_id = check_profile(profile)?.chain_id;
     let tx = EvmTx::decode_unsigned(bytes)?;
     if !version_enabled(profile, tx.type_name()) {
         return Err(OicError::unsupported(format!("transaction version `{}` is not enabled by the chain profile", tx.type_name())));
@@ -224,7 +420,7 @@ fn decode_semantics(tx: &EvmTx, ctx: &VerifyContext<'_>) -> OicResult<(AssetKind
 
 fn decode_tx(tx: &EvmTx, ctx: &VerifyContext<'_>, sender: &Address) -> OicResult<DecodedOperation> {
     let (asset, recipient, amount) = decode_semantics(tx, ctx)?;
-    let max_fee = tx.max_fee()?;
+    let max_fee = max_native_fee(&network_binding_from_profile(ctx.profile)?, tx, ctx.evidence)?;
     let detail = EvmNativeDetail {
         tx_type: tx.type_name().to_string(),
         chain_id: tx.chain_id(),
@@ -249,11 +445,24 @@ fn decode_tx(tx: &EvmTx, ctx: &VerifyContext<'_>, sender: &Address) -> OicResult
     })
 }
 
+/// The registered ERC-20 must have code at the evidence block and must not
+/// be an EIP-1967 proxy: a `Standard` asset claims plain, non-upgradeable
+/// semantics (RFC 0001 §9.2), so an implementation or beacon slot that is
+/// set contradicts the registration. Other proxy patterns (custom slots,
+/// diamonds) are not detected here; registering such a contract as
+/// `Standard` is an onboarding error.
 fn check_code_evidence(evidence: &EvidenceBundle, contract: &[u8]) -> OicResult<()> {
     let contract: Address = address::to_address(contract, "ERC-20 contract")?;
     let code_hash = get_hash(evidence, &code_key(&contract))?;
     if code_hash == EMPTY_CODE_HASH {
         return Err(OicError::unverifiable("evidence shows no code at the registered ERC-20 contract"));
+    }
+    for (slot, what) in [(EIP1967_IMPLEMENTATION_SLOT, "implementation"), (EIP1967_BEACON_SLOT, "beacon")] {
+        if get_hash(evidence, &storage_key(&contract, &slot))? != [0u8; 32] {
+            return Err(OicError::unsupported(format!(
+                "registered ERC-20 is an EIP-1967 proxy ({what} slot set); proxy-upgradeable assets are watch-only"
+            )));
+        }
     }
     Ok(())
 }
@@ -292,9 +501,9 @@ fn check_template_fill(tx: &EvmTx, template: &BoundedTransferTemplate, evidence:
         }
     }
     if !fill(FillableField::EvmGasLimit) {
-        let g = get_u64(evidence, KEY_GAS_LIMIT)?;
+        let g = gas_limit_for_estimate(get_gas_estimate(evidence)?.gas).ok_or_else(|| OicError::unverifiable("gas estimate overflows"))?;
         if tx.gas_limit() != g {
-            return Err(OicError::unverifiable("gas_limit differs from evidence but template does not permit filling EvmGasLimit"));
+            return Err(OicError::unverifiable("gas_limit differs from the evidence estimate but template does not permit filling EvmGasLimit"));
         }
     }
     Ok(())
@@ -340,6 +549,15 @@ impl EvmAdapter {
     fn candidate_for(&self, ctx: &BuildContext, tx: &EvmTx) -> OicResult<Candidate> {
         let profile = &ctx.profile;
         let intent = &ctx.intent;
+        // Worst-case fee under the profile's fee model (including an OP Stack
+        // L1 data fee), checked for fresh builds and fee replacements alike.
+        let fee_cap = max_native_fee(&check_profile(profile)?, tx, &ctx.evidence)?;
+        if fee_cap > intent.constraints.max_network_fee_base_units.0 {
+            return Err(OicError::budget(format!(
+                "worst-case fee {fee_cap} exceeds intent max network fee {}",
+                intent.constraints.max_network_fee_base_units
+            )));
+        }
         let candidate = Candidate {
             candidate_id: ctx.candidate_id.clone(),
             candidate_revision: ctx.candidate_revision,
@@ -387,18 +605,20 @@ impl ChainAdapter for EvmAdapter {
                 "native".to_string(),
                 "erc20 (registered contract instance, behavior=standard)".to_string(),
             ],
-            replay_protection: "chain_id bound in the signing digest (EIP-1559 / EIP-155) and checked against profile network_binding; \
-                per-(sender, nonce) uniqueness"
+            replay_protection: "chain_id bound in the signing digest (EIP-1559 / EIP-155); evidence chain_id and genesis hash checked \
+                against profile network_binding; per-(sender, nonce) uniqueness"
                 .to_string(),
             expiry_behavior: "none: EOA transactions never expire on-chain; envelope deadlines do not limit chain validity".to_string(),
             resource_lock_rules: "reserve (network_id, sender, nonce); nonce must be >= evidence `nonce:<sender>`".to_string(),
-            fee_accounting: "worst-case native fee = gas_limit * max_fee_per_gas (legacy: gas_price), checked u128; \
-                builder sets max_fee_per_gas = 2*base_fee + priority_fee; no L2 data-fee component"
+            fee_accounting: "worst-case native fee = gas_limit * max_fee_per_gas (legacy: gas_price) + OP Stack L1 data-fee bound, \
+                checked u128; builder sets max_fee_per_gas = 2*base_fee + priority_fee and gas_limit = evidence estimate + 20%; \
+                the L1 data fee has no on-chain cap; the OP Stack operator fee (Isthmus) is not modelled"
                 .to_string(),
             replacement_rules: REPLACEMENT_RULE.to_string(),
             known_external_authorities: vec![
                 "ERC-20 contract owner/admin (pause, blocklist, upgrade) for any enrolled token".to_string(),
-                "existing EIP-7702 delegation or token allowances on the sender account (inventory required)".to_string(),
+                "existing token allowances on the sender account (inventory required; not checked by this adapter)".to_string(),
+                "EIP-7702 delegation on the sender (refused: sender must have no code at the evidence block)".to_string(),
             ],
             conformance_vector_set: format!(
                 "oic-adapter-evm/{ADAPTER_VERSION}: rlp classic vectors, published EIP-1559 encodings, alloy-consensus differential (signing hash, signer recovery)"
@@ -407,12 +627,9 @@ impl ChainAdapter for EvmAdapter {
     }
 
     fn identify_network(&self, profile: &ChainProfile, evidence: &EvidenceBundle) -> OicResult<VerifiedNetworkContext> {
-        let chain_id = check_profile(profile)?;
+        let binding = check_profile(profile)?;
         check_evidence_scope(profile, evidence, None)?;
-        let observed = get_u64(evidence, KEY_CHAIN_ID)?;
-        if observed != chain_id {
-            return Err(OicError::scope(format!("evidence chain_id {observed} does not match profile chain_id {chain_id}")));
-        }
+        check_network_evidence(&binding, evidence)?;
         Ok(VerifiedNetworkContext {
             chain_profile_id: profile.chain_profile_id.clone(),
             chain_profile_hash: profile.hash()?,
@@ -423,12 +640,15 @@ impl ChainAdapter for EvmAdapter {
 
     fn build_candidate(&self, ctx: &BuildContext) -> OicResult<Candidate> {
         let profile = &ctx.profile;
-        let chain_id = check_profile(profile)?;
+        let binding = check_profile(profile)?;
+        let chain_id = binding.chain_id;
         if !version_enabled(profile, VERSION_TYPE2) {
             return Err(OicError::unsupported("building requires `eip1559-type2` to be enabled; legacy building is not supported"));
         }
         check_evidence_scope(profile, &ctx.evidence, Some(ctx.built_at))?;
+        check_network_evidence(&binding, &ctx.evidence)?;
         let sender = check_wallet_scope(profile, &ctx.wallet, &ctx.key)?;
+        check_sender_has_no_code(&ctx.evidence, &sender)?;
         let intent = &ctx.intent;
         if intent.chain_profile_id != profile.chain_profile_id || intent.chain_wallet_id != ctx.wallet.chain_wallet_id || intent.vault_id != ctx.wallet.vault_id {
             return Err(OicError::scope("intent wallet/profile/vault does not match build context"));
@@ -447,29 +667,20 @@ impl ChainAdapter for EvmAdapter {
 
         let nonce = get_u64(&ctx.evidence, &nonce_key(&sender))?;
         let (max_fee_per_gas, priority) = fee_cap_from_evidence(&ctx.evidence)?;
-        let gas_limit = get_u64(&ctx.evidence, KEY_GAS_LIMIT)?;
-        let fee_cap = (gas_limit as u128)
-            .checked_mul(max_fee_per_gas)
-            .ok_or_else(|| OicError::budget("gas_limit * max_fee_per_gas overflows u128"))?;
-        if fee_cap > intent.constraints.max_network_fee_base_units.0 {
-            return Err(OicError::budget(format!(
-                "worst-case fee {fee_cap} exceeds intent max network fee {}",
-                intent.constraints.max_network_fee_base_units
-            )));
-        }
 
-        let (to, value, data) = match &ctx.asset.asset {
-            AssetKind::Native => (dest, amount_base_units.0, Vec::new()),
-            AssetKind::Erc20 { contract } => {
-                if ctx.asset.behavior != AssetBehaviorProfile::Standard {
-                    return Err(OicError::unsupported("asset behavior profile is non-standard; not automatically sendable"));
-                }
-                check_code_evidence(&ctx.evidence, contract.as_slice())?;
-                let c = address::to_address(contract.as_slice(), "ERC-20 contract")?;
-                (c, 0, calldata::encode_transfer(&dest, amount_base_units.0))
+        if let AssetKind::Erc20 { contract } = &ctx.asset.asset {
+            if ctx.asset.behavior != AssetBehaviorProfile::Standard {
+                return Err(OicError::unsupported("asset behavior profile is non-standard; not automatically sendable"));
             }
-            other => return Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
-        };
+            check_code_evidence(&ctx.evidence, contract.as_slice())?;
+        }
+        let TransferCall { to, value, data } = transfer_call(&ctx.asset.asset, &dest, amount_base_units.0)?;
+        // The estimate must be for exactly this call; it sets the gas limit.
+        let est = get_gas_estimate(&ctx.evidence)?;
+        if est.from.as_slice() != sender || est.to.as_slice() != to || est.value.0 != value || est.data.as_slice() != data.as_slice() {
+            return Err(OicError::stale_evidence("evidence gas estimate is not for this transfer's call"));
+        }
+        let gas_limit = gas_limit_for_estimate(est.gas).ok_or_else(|| OicError::budget("gas estimate overflows"))?;
         let tx = EvmTx::Type2(Eip1559Tx {
             chain_id,
             nonce,
@@ -535,7 +746,9 @@ impl ChainAdapter for EvmAdapter {
 
     fn verify_candidate(&self, candidate: &Candidate, target: &AuthorizationTarget<'_>, ctx: &VerifyContext<'_>) -> OicResult<VerifiedOperation> {
         let profile = ctx.profile;
+        let binding = check_profile(profile)?;
         check_evidence_scope(profile, ctx.evidence, None)?;
+        check_network_evidence(&binding, ctx.evidence)?;
         check_candidate_scope(candidate, profile)?;
         let sender = check_wallet_scope(profile, ctx.wallet, ctx.key)?;
         let tx = parse_candidate_tx(candidate.native_unsigned_bytes.as_slice(), profile)?;
@@ -624,6 +837,8 @@ impl ChainAdapter for EvmAdapter {
         if let AssetKind::Erc20 { contract } = decoded.asset() {
             check_code_evidence(ctx.evidence, contract.as_slice())?;
         }
+        check_sender_has_no_code(ctx.evidence, &sender)?;
+        check_gas_estimate(&tx, &sender, ctx.evidence)?;
 
         let claims = ResourceClaims {
             resources: vec![NativeResource::EvmNonce { network_id: profile.network_id.clone(), sender: Bytes(sender.to_vec()), nonce: tx.nonce() }],
@@ -714,7 +929,8 @@ impl ChainAdapter for EvmAdapter {
         }
         let fee_paid = (obs.gas_used as u128)
             .checked_mul(obs.effective_gas_price.0)
-            .ok_or_else(|| OicError::unverifiable("gas_used * effective_gas_price overflows u128"))?;
+            .and_then(|f| f.checked_add(obs.l1_fee.0))
+            .ok_or_else(|| OicError::unverifiable("gas_used * effective_gas_price + l1_fee overflows u128"))?;
         // RFC 0001 §9.4: finality comes from the chain's own finalized view,
         // not from a confirmation count over the latest block. Evidence taken
         // at any other commitment can show inclusion at most. Inclusion at the

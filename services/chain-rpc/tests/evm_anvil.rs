@@ -11,10 +11,13 @@
 //! and evm_vault.rs gets the same no-single-signer property on EVM from an
 //! on-chain 2-of-3 quorum instead.
 
-use oic_adapter_evm::evidence::{get_tx_observation, get_u128, get_u64, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_LIMIT, KEY_PRIORITY_FEE};
+use oic_adapter_evm::evidence::{
+    code_key, get_gas_estimate, get_hash, get_tx_observation, get_u128, get_u64, EMPTY_CODE_HASH, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GENESIS_HASH,
+    KEY_PRIORITY_FEE,
+};
 use oic_adapter_evm::tx::{tx_hash, Eip1559Tx};
 use oic_adapter_api::SignedTransaction;
-use oic_chain_simulator::evm::{address_of, sign_eip1559, GAS_NATIVE_TRANSFER};
+use oic_chain_simulator::evm::{address_of, sign_eip1559, EvmGasCall, GAS_NATIVE_TRANSFER};
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued};
 use oic_service_chain_rpc::evm::EvmRpcClient;
@@ -38,16 +41,20 @@ fn real_node_native_transfer_submit_observe_discover_and_settle() {
     // Build evidence carries the adapter-documented fee and nonce items.
     let key = k256::ecdsa::SigningKey::from_bytes((&DEV_KEY).into()).unwrap();
     let sender = address_of(&key).unwrap();
-    let build = client.build_evidence(&[sender], &[], Commitment::Latest).unwrap();
+    let beneficiary: [u8; 20] = [0x42; 20];
+    let value = 1_000_000_000_000_000_000; // 1 ether
+    let call = EvmGasCall { from: sender, to: beneficiary, value, data: Vec::new() };
+    let build = client.build_evidence(&[sender], &[], Some(&call), Commitment::Latest).unwrap();
     assert_eq!(get_u64(&build, KEY_CHAIN_ID).unwrap(), 31_337);
+    assert_eq!(get_hash(&build, KEY_GENESIS_HASH).unwrap(), client.genesis_hash());
+    assert_eq!(get_hash(&build, &code_key(&sender)).unwrap(), EMPTY_CODE_HASH);
     assert_eq!(get_u64(&build, &format!("nonce:{}", hex::encode(sender))).unwrap(), 0);
     let base_fee = get_u128(&build, KEY_BASE_FEE).unwrap();
     let priority = get_u128(&build, KEY_PRIORITY_FEE).unwrap();
-    assert!(get_u64(&build, KEY_GAS_LIMIT).unwrap() >= GAS_NATIVE_TRANSFER);
+    assert_eq!(get_gas_estimate(&build).unwrap().gas, GAS_NATIVE_TRANSFER);
 
     // Sign and submit a real native transfer. One dev key signs: the
     // repository has no threshold-ECDSA backend (see the module docs).
-    let beneficiary: [u8; 20] = [0x42; 20];
     let tx = Eip1559Tx {
         chain_id: 31_337,
         nonce: 0,
@@ -55,7 +62,7 @@ fn real_node_native_transfer_submit_observe_discover_and_settle() {
         max_fee_per_gas: base_fee * 2 + priority,
         gas_limit: GAS_NATIVE_TRANSFER,
         to: beneficiary,
-        value: 1_000_000_000_000_000_000, // 1 ether
+        value,
         data: Vec::new(),
         access_list: Vec::new(),
     };

@@ -6,7 +6,7 @@
 //!
 //! | Adapter | Asset | Items |
 //! |---|---|---|
-//! | EVM | native, ERC-20 | `chain_id`, `base_fee`, `priority_fee`, `gas_limit`, `nonce:<sender>`; ERC-20 adds `code:<contract>` |
+//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>` and the contract's two EIP-1967 proxy slots `storage:<contract>:<slot>` |
 //! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
 //!
 //! A source never invents an item. An absent account (for example a
@@ -18,7 +18,7 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_evm::address::Address;
 use oic_adapter_solana::address::{associated_token_address, to_pubkey, Pubkey};
 use oic_adapter_solana::message::Message;
-use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmSimulator};
+use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmGasCall, EvmSimulator};
 use oic_chain_simulator::solana::{SolanaEvidenceQuery, SolanaSimulator};
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,10 @@ pub struct EvidenceRequest {
     pub asset: Asset,
     pub destination: CounterpartyDestination,
     pub commitment: EvidenceCommitment,
+    /// Amount of the transfer the evidence is for, in base units. EVM
+    /// sources estimate gas for exactly this call (the adapter refuses an
+    /// estimate for any other call); Solana sources ignore it.
+    pub amount_base_units: Amount,
     /// Solana address lookup tables a (v0) candidate reads; empty for
     /// candidates the builder constructs (legacy messages) and always empty
     /// for EVM. See [`solana_lookup_tables`].
@@ -92,17 +96,24 @@ impl EvidenceSource for EvmSimulatorEvidence {
             return Err(OicError::invalid_request("EVM evidence has no address lookup tables"));
         }
         let sender = evm_address(&req.wallet.address, "wallet address")?;
+        let recipient = evm_address(&req.destination.address, "destination address")?;
+        // The sender's own code hash shows whether it is delegated (EIP-7702).
         let mut q = match req.commitment {
             EvidenceCommitment::Latest => EvmEvidenceQuery::latest(),
             EvidenceCommitment::Finalized => EvmEvidenceQuery::finalized(),
         }
-        .sender(sender);
+        .sender(sender)
+        .contract(sender);
         match &req.asset.asset {
             AssetKind::Native => {}
-            AssetKind::Erc20 { contract } => q = q.contract(evm_address(contract, "ERC-20 contract")?),
+            AssetKind::Erc20 { contract } => {
+                let c = evm_address(contract, "ERC-20 contract")?;
+                q = q.contract(c).eip1967(c);
+            }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
         }
-        self.0.evidence(&q)
+        let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
+        self.0.evidence(&q.gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data }))
     }
 }
 

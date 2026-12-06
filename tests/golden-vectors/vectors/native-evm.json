@@ -3,7 +3,7 @@
     "name": "evm-eip1559-erc20-transfer-built",
     "adapter_id": "evm",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "72d661478e50923f937939304088f002312e2953b55a672e2852def6452011a4",
+    "verifier_build_hash_hex": "8ea81ae63faac060912b052693655125303b59fa53b67a33af3f0fe10e9c2a64",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"
@@ -17,7 +17,7 @@
       "finality_commitment": "finalized",
       "finality_depth": 2,
       "max_evidence_age_seconds": 120,
-      "network_binding": "0x0000000000aa36a7",
+      "network_binding": "0xa368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f6861736858202525252525252525252525252525252525252525252525252525252525252525",
       "network_id": "evm-11155111"
     },
     "input": {
@@ -47,7 +47,7 @@
     "name": "evm-eip1559-native-transfer",
     "adapter_id": "evm",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "72d661478e50923f937939304088f002312e2953b55a672e2852def6452011a4",
+    "verifier_build_hash_hex": "8ea81ae63faac060912b052693655125303b59fa53b67a33af3f0fe10e9c2a64",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"
@@ -61,7 +61,7 @@
       "finality_commitment": "finalized",
       "finality_depth": 2,
       "max_evidence_age_seconds": 120,
-      "network_binding": "0x0000000000aa36a7",
+      "network_binding": "0xa368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f6861736858202525252525252525252525252525252525252525252525252525252525252525",
       "network_id": "evm-11155111"
     },
     "input": {

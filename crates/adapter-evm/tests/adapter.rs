@@ -144,6 +144,9 @@ fn a04_same_symbol_decimals_different_contract_rejected() {
     // Attacker builds against a look-alike asset: same id/symbol/decimals, different contract.
     let mut fake = fixture_with(erc20_asset([0xbb; 20]), 1);
     fake.evidence.items.insert(code_key(&[0xbb; 20]), Bytes(vec![0xcd; 32]));
+    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+        fake.evidence.items.insert(storage_key(&[0xbb; 20], &slot), Bytes(vec![0; 32]));
+    }
     let c = fake.build();
     let e = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&real.intent), &real.vctx()).unwrap_err();
     assert!(matches!(e.code, ErrorCode::ScopeMismatch | ErrorCode::UnverifiableTransaction), "{e:?}");
@@ -216,7 +219,8 @@ fn template_fillable_fields_enforced() {
 
     let mut t = type2(&fx);
     t.nonce += 1;
-    t.gas_limit += 1;
+    // Still within [estimate, estimate + 20%], so only the template rule applies.
+    t.gas_limit -= 1;
     let moved = fx.candidate_for(t.encode_unsigned(), 3);
     assert!(EvmAdapter.verify_candidate(&moved, &AuthorizationTarget::Template(&fee_ok), &fx.vctx()).is_err());
     let all = template(&fx, vec![FillableField::EvmNonce, FillableField::EvmGasLimit]);
@@ -481,6 +485,7 @@ fn obs(included: bool, confirmations: u64, consumed_by: Option<[u8; 32]>) -> Byt
             success: included,
             gas_used: if included { 21000 } else { 0 },
             effective_gas_price: Amount(if included { 11_000_000_000 } else { 0 }),
+            l1_fee: Amount::ZERO,
             confirmations,
             nonce_consumed_by: consumed_by.map(|h| Bytes(h.to_vec())),
         })
@@ -766,4 +771,132 @@ fn fee_replacement_refuses_a_candidate_of_another_transfer() {
     tx.value += 1;
     other = fx.candidate_for(EvmTx::Type2(tx).encode_unsigned(), 1);
     assert_eq!(code(EvmAdapter.build_fee_replacement(&replacement_ctx(&fx, 2), &other).unwrap_err()), ErrorCode::UnverifiableTransaction);
+}
+
+// --- audit 0001-08: genesis binding, gas estimate, L2 fee, proxy, delegation ---
+
+/// RFC 0001 §9.2: the profile binds the genesis hash, not only the chain id.
+#[test]
+fn network_identity_is_bound_to_genesis() {
+    let fx = native_fixture();
+    let c = fx.build();
+    let intent = AuthorizationTarget::Intent(&fx.intent);
+    // Same chain id, different genesis (a fork or a local chain reusing the id).
+    let mut other = native_fixture();
+    other.evidence.items.insert(KEY_GENESIS_HASH.into(), Bytes(vec![0x26; 32]));
+    assert_eq!(code(EvmAdapter.identify_network(&other.profile, &other.evidence).unwrap_err()), ErrorCode::ScopeMismatch);
+    assert_eq!(code(EvmAdapter.build_candidate(&other.build_ctx()).unwrap_err()), ErrorCode::ScopeMismatch);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &intent, &other.vctx()).unwrap_err()), ErrorCode::ScopeMismatch);
+    // Evidence without a genesis hash is stale, not accepted on chain id alone.
+    let mut missing = native_fixture();
+    missing.evidence.items.remove(KEY_GENESIS_HASH);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &intent, &missing.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    // A chain-id-only binding (the old 8-byte form) is refused.
+    let mut old = native_fixture();
+    old.profile.network_binding = Bytes(CHAIN_ID.to_be_bytes().to_vec());
+    assert_eq!(code(EvmAdapter.identify_network(&old.profile, &old.evidence).unwrap_err()), ErrorCode::ScopeMismatch);
+}
+
+/// RFC 0001 §9.2 "Estimate gas using evidence, cap approved gas exposure".
+#[test]
+fn gas_limit_is_bound_to_the_estimated_call() {
+    let fx = native_fixture();
+    let c = fx.build();
+    assert_eq!(type2(&fx).gas_limit, GAS_LIMIT);
+    let intent = AuthorizationTarget::Intent(&fx.intent);
+    let with_gas = |gas_limit: u64, rev: u32| {
+        let mut t = type2(&fx);
+        t.gas_limit = gas_limit;
+        EvmAdapter.verify_candidate(&fx.candidate_for(t.encode_unsigned(), rev), &intent, &fx.vctx())
+    };
+    with_gas(GAS_ESTIMATE, 2).unwrap();
+    assert_eq!(code(with_gas(GAS_ESTIMATE - 1, 3).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    assert_eq!(code(with_gas(GAS_LIMIT + 1, 4).unwrap_err()), ErrorCode::BudgetExceeded);
+
+    // An estimate for another call (different amount) cannot set this call's limit.
+    let mut wrong = native_fixture();
+    wrong.evidence.items.insert(KEY_GAS_ESTIMATE.into(), gas_estimate(&wrong.sender, &AssetKind::Native, AMOUNT + 1, GAS_ESTIMATE));
+    assert_eq!(code(EvmAdapter.build_candidate(&wrong.build_ctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &intent, &wrong.vctx()).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    // No estimate (the node could not estimate it) or one below intrinsic gas.
+    let mut none = native_fixture();
+    none.evidence.items.remove(KEY_GAS_ESTIMATE);
+    assert_eq!(code(EvmAdapter.build_candidate(&none.build_ctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &intent, &none.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    let mut low = native_fixture();
+    low.evidence.items.insert(KEY_GAS_ESTIMATE.into(), gas_estimate(&low.sender, &AssetKind::Native, AMOUNT, 20_999));
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &intent, &low.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
+}
+
+/// Ecotone L1 data fee the oracle charges for `signed` (no compression).
+fn ecotone_fee(signed: &[u8], p: &L1FeeParams) -> u128 {
+    let gas: u128 = signed.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
+    gas * (16 * p.base_fee_scalar as u128 * p.l1_base_fee.0 + p.blob_base_fee_scalar as u128 * p.blob_base_fee.0) / 16_000_000
+}
+
+/// RFC 0001 §9.2 "handle network-specific L2 fee components".
+#[test]
+fn op_stack_profile_adds_l1_data_fee_cap() {
+    let mut fx = native_fixture();
+    fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::OpStack).unwrap();
+    // Base mainnet-like parameters.
+    let p = L1FeeParams { l1_base_fee: Amount(20_000_000_000), base_fee_scalar: 1368, blob_base_fee: Amount(3), blob_base_fee_scalar: 810_949 };
+    fx.evidence.items.insert(KEY_L1_FEE_PARAMS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&p).unwrap()));
+    let c = fx.build();
+    let v = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    let tx = EvmTx::decode_unsigned(c.native_unsigned_bytes.as_slice()).unwrap();
+    let cap = l1_data_fee_cap(&network_binding_from_profile(&fx.profile).unwrap(), &tx, &fx.evidence).unwrap();
+    assert_eq!(v.decoded.max_native_fee(), Amount(GAS_LIMIT as u128 * (2 * BASE_FEE + PRIORITY_FEE) + cap));
+    // The cap covers what the oracle charges for the real signed bytes, even
+    // with L1 prices doubled since the evidence was read.
+    let signed = EvmAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
+    let doubled = L1FeeParams { l1_base_fee: Amount(p.l1_base_fee.0 * 2), blob_base_fee: Amount(p.blob_base_fee.0 * 2), ..p.clone() };
+    let charged = ecotone_fee(signed.signed_bytes.as_slice(), &doubled);
+    assert!(charged > 0 && charged <= cap, "charged {charged} > cap {cap}");
+    // Without the oracle parameters the fee cannot be bounded.
+    fx.evidence.items.remove(KEY_L1_FEE_PARAMS);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    // An L1 profile charges no data fee.
+    let l1 = native_fixture();
+    assert_eq!(l1_data_fee_cap(&network_binding_from_profile(&l1.profile).unwrap(), &tx, &l1.evidence).unwrap(), 0);
+}
+
+/// RFC 0001 §9.2 proxy-upgradeable assets are not `Standard`.
+#[test]
+fn eip1967_proxy_token_is_refused() {
+    let fx = erc20_fixture();
+    let c = fx.build();
+    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+        let mut p = erc20_fixture();
+        let mut word = vec![0u8; 32];
+        word[31] = 0x77;
+        p.evidence.items.insert(storage_key(&token_contract(), &slot), Bytes(word));
+        assert_eq!(code(EvmAdapter.build_candidate(&p.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+        assert_eq!(
+            code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&p.intent), &p.vctx()).unwrap_err()),
+            ErrorCode::UnsupportedCapability
+        );
+        let mut missing = erc20_fixture();
+        missing.evidence.items.remove(&storage_key(&token_contract(), &slot));
+        assert_eq!(
+            code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&missing.intent), &missing.vctx()).unwrap_err()),
+            ErrorCode::StaleEvidence
+        );
+    }
+}
+
+/// RFC 0001 §9.3 / A20: an already-delegated (EIP-7702) sender is refused.
+#[test]
+fn delegated_sender_is_refused() {
+    let fx = native_fixture();
+    let c = fx.build();
+    let mut d = native_fixture();
+    // 0xef0100 || delegate: the EIP-7702 delegation designator.
+    let designator = [vec![0xef, 0x01, 0x00], vec![0x99; 20]].concat();
+    d.evidence.items.insert(code_key(&d.sender), Bytes(code_hash(&designator).to_vec()));
+    assert_eq!(code(EvmAdapter.build_candidate(&d.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&d.intent), &d.vctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+    let mut missing = native_fixture();
+    missing.evidence.items.remove(&code_key(&missing.sender));
+    assert_eq!(code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&missing.intent), &missing.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
 }

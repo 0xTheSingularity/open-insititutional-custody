@@ -126,7 +126,7 @@ pub fn deploy_vault(url: &str, owner_addrs: &[[u8; 20]; 3]) -> [u8; 20] {
 pub fn relay(client: &EvmRpcClient, to: [u8; 20], value: u128, data: Vec<u8>) -> (bool, u64) {
     let key = SigningKey::from_bytes((&DEV_KEY).into()).unwrap();
     let sender = address_of(&key).unwrap();
-    let build = client.build_evidence(&[sender], &[], Commitment::Latest).unwrap();
+    let build = client.build_evidence(&[sender], &[], None, Commitment::Latest).unwrap();
     let base_fee = get_u128(&build, KEY_BASE_FEE).unwrap();
     let priority = get_u128(&build, KEY_PRIORITY_FEE).unwrap();
     let nonce = get_u64(&build, &format!("nonce:{}", hex::encode(sender))).unwrap();

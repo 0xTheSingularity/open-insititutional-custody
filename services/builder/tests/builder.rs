@@ -32,15 +32,19 @@ fn evm_erc20_build_and_evaluate_allows_only_with_the_required_grant() {
     let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
     world.register(&pol, &intent);
     let inputs = c.inputs(&intent, &pol, "cand-1");
-    // The source requested exactly the EVM items, including the sender nonce and token code.
+    // The source requested exactly the EVM items, including the sender nonce and code, token code and proxy slots, and the gas estimate.
     let sender: [u8; 20] = c.wallet.address.as_slice().try_into().unwrap();
     for k in [
         oic_adapter_evm::evidence::nonce_key(&sender),
+        oic_adapter_evm::evidence::code_key(&sender),
         oic_adapter_evm::evidence::code_key(&evm.token),
+        oic_adapter_evm::evidence::storage_key(&evm.token, &oic_adapter_evm::evidence::EIP1967_IMPLEMENTATION_SLOT),
+        oic_adapter_evm::evidence::storage_key(&evm.token, &oic_adapter_evm::evidence::EIP1967_BEACON_SLOT),
         oic_adapter_evm::evidence::KEY_CHAIN_ID.to_string(),
+        oic_adapter_evm::evidence::KEY_GENESIS_HASH.to_string(),
         oic_adapter_evm::evidence::KEY_BASE_FEE.to_string(),
         oic_adapter_evm::evidence::KEY_PRIORITY_FEE.to_string(),
-        oic_adapter_evm::evidence::KEY_GAS_LIMIT.to_string(),
+        oic_adapter_evm::evidence::KEY_GAS_ESTIMATE.to_string(),
     ] {
         assert!(inputs.evidence.items.contains_key(&k), "missing {k}");
     }

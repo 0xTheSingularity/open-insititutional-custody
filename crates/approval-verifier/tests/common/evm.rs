@@ -7,6 +7,8 @@ use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::*;
 
 pub const CHAIN_ID: u64 = 11_155_111;
+/// Genesis hash the test profile binds (with the chain id).
+pub const GENESIS_HASH: [u8; 32] = [0x25; 32];
 pub const NONCE: u64 = 5;
 pub const BASE_FEE: u128 = 10_000_000_000;
 pub const PRIORITY_FEE: u128 = 1_000_000_000;
@@ -37,7 +39,7 @@ pub fn profile() -> ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
-        network_binding: network_binding_for_chain_id(CHAIN_ID),
+        network_binding: network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::L1).unwrap(),
         display_name: "Sepolia".into(),
         accepted_versions: vec![VERSION_TYPE2.to_string()],
         finality_commitment: "finalized".into(),
@@ -122,9 +124,19 @@ pub fn world(asset: Asset, amount: u128, mode: ApprovalMode, paid_to: Option<Add
     items.insert(nonce_key(&sender), Bytes(NONCE.to_be_bytes().to_vec()));
     items.insert(KEY_BASE_FEE.to_string(), Bytes(BASE_FEE.to_be_bytes().to_vec()));
     items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(PRIORITY_FEE.to_be_bytes().to_vec()));
-    items.insert(KEY_GAS_LIMIT.to_string(), Bytes(GAS_LIMIT.to_be_bytes().to_vec()));
     items.insert(KEY_CHAIN_ID.to_string(), Bytes(CHAIN_ID.to_be_bytes().to_vec()));
     items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    // Network identity, sender code, proxy slots and the exact-call gas
+    // estimate the EVM adapter requires (audit 0001-08). An estimate of
+    // 54,166 gives the 65,000 gas limit (estimate + 20%).
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(GENESIS_HASH.to_vec()));
+    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+        items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
+    }
+    let call = oic_adapter_evm::transfer_call(&asset.asset, &paid_to.unwrap_or_else(dest_address), amount).unwrap();
+    let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
     let evidence = EvidenceBundle {
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),

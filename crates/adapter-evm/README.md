@@ -15,10 +15,10 @@ production. All chain state comes in through `EvidenceBundle` items.
 | `accepted_transaction_versions` | `eip1559-type2`, `eip155-legacy`. A profile must list each version it enables. An unknown string in a profile fails closed. |
 | `supported_operations` | native transfer; ERC-20 `transfer(address,uint256)` |
 | `supported_asset_standards` | native; ERC-20 instances registered as `AssetKind::Erc20{contract}` with `behavior = Standard` |
-| replay protection | chain id in the signing digest, checked against `profile.network_binding` (8-byte big-endian chain id); uniqueness per `(sender, nonce)` |
+| replay protection | chain id in the signing digest. `profile.network_binding` is the canonical `EvmNetworkBinding { chain_id, genesis_hash, fee_model }` built with `network_binding(..)`; evidence `chain_id` and `genesis_hash` must match it in `identify_network`, build and verify (`ScopeMismatch` otherwise). Uniqueness per `(sender, nonce)` |
 | expiry | none. EOA transactions do not expire on chain. `validity_constraints` returns `expires_at_height: None`. |
 | resource locks | `NativeResource::EvmNonce{network_id, sender, nonce}`; the nonce must be ≥ evidence `nonce:<sender>` |
-| fee accounting | worst-case fee = `gas_limit * max_fee_per_gas` (legacy: `gas_price`), computed with checked `u128`. The builder sets `max_fee_per_gas = 2*base_fee + priority_fee`. There is no L2 data-fee component. |
+| fee accounting | worst-case fee = `gas_limit * max_fee_per_gas` (legacy: `gas_price`), computed with checked `u128`. The builder sets `max_fee_per_gas = 2*base_fee + priority_fee` and `gas_limit = gas_limit_for_estimate(evidence estimate)` (estimate + 20%). Under `EvmFeeModel::OpStack` the worst case adds `l1_data_fee_cap`, a bound on the L1 data fee at twice the evidence L1 prices; that fee has no on-chain cap, and the Isthmus operator fee is not modelled. |
 | replacement | a replacement shares `(sender, nonce)`. Exposure is retained until the nonce is consumed under profile finality. A submitted replacement never counts as proof of invalidation. |
 
 ### Transaction versions
@@ -62,11 +62,15 @@ All hex is lowercase with no `0x` prefix.
 
 | Key | Value |
 |---|---|
-| `chain_id` | 8-byte BE chain id (`identify_network`) |
+| `chain_id` | 8-byte BE chain id; must equal the profile's (`identify_network`, build, verify) |
+| `genesis_hash` | 32-byte hash of block 0; must equal the profile's `EvmNetworkBinding.genesis_hash` |
 | `nonce:<sender>` | 8-byte BE account nonce (required by build and verify) |
 | `base_fee`, `priority_fee` | 16-byte BE per-gas fees (build; templates without `EvmFeeFields`) |
-| `gas_limit` | 8-byte BE gas limit (build; templates without `EvmGasLimit`) |
+| `gas_estimate` | canonical `evidence::GasEstimate` for the exact `(from, to, value, data)`; the gas limit must lie in `[gas, gas_limit_for_estimate(gas)]` (estimate + 20%) |
+| `l1_fee_params` | canonical `evidence::L1FeeParams` from the OP Stack `GasPriceOracle`; required when the binding's fee model is `OpStack` |
+| `code:<sender>` | 32-byte keccak256 of the sender's code; anything but the empty-code hash (e.g. an EIP-7702 delegation) is refused |
 | `code:<contract>` | 32-byte keccak256 of contract code at the evidence block. Required for ERC-20. The empty-code hash is rejected. |
+| `storage:<contract>:<slot>` | 32-byte storage word; both EIP-1967 slots are required for ERC-20 and must be zero (a proxy is refused) |
 | `tx:<hash>` | canonical bytes of `evidence::TxObservation` (`observe`, `prove_invalidation`) |
 | `signed_tx:<candidate_id>:<rev>` | signed bytes of each possibly-issued candidate (`prove_invalidation`) |
 

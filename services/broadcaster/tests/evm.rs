@@ -56,7 +56,8 @@ fn fixture() -> Fixture {
     let a = asset(&p, AssetKind::Native, 18, "ETH");
     let d = destination(&p, DEST.to_vec(), eip55(&DEST));
     let t = Transfer::new(p, party, a, d, AMOUNT, 10u128.pow(16), 1);
-    let ev = sim.evidence(&EvmEvidenceQuery::latest().sender(sender)).unwrap();
+    let gas_call = EvmGasCall { from: sender, to: DEST, value: AMOUNT, data: vec![] };
+    let ev = sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).gas_call(gas_call)).unwrap();
     let candidate = EvmAdapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", clock.now())).unwrap();
     let op = EvmAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&t.intent), &t.vctx(&ev)).unwrap();
     let sig = sign_digest(&sk, candidate.signing_payloads[0].message_or_digest.as_slice());
@@ -245,6 +246,7 @@ fn a30_conflicting_sources_quarantine_and_never_release() {
         success: true,
         gas_used: GAS_NATIVE_TRANSFER,
         effective_gas_price: Amount(DEFAULT_BASE_FEE),
+        l1_fee: Amount::ZERO,
         confirmations: 50,
         nonce_consumed_by: None,
     };

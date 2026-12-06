@@ -105,6 +105,7 @@ impl Fixture {
     /// construction and grants, allowing internally consistent hostile inputs.
     pub fn with_inputs(chain: Chain, required: u8, mutate: impl FnOnce(&mut BuildInputs)) -> Self {
         assert!(required <= 2);
+        let is_evm = matches!(chain, Chain::Evm);
         let scheme = match chain {
             Chain::Evm => SchemeId::EcdsaSecp256k1Keccak256Prehashed,
             Chain::Solana => SchemeId::Ed25519Pure,
@@ -159,6 +160,16 @@ impl Fixture {
             built_at: UnixSeconds(signer::T0 + 10),
         };
         mutate(&mut inputs);
+        if is_evm {
+            // Like a real evidence source, estimate gas for the call being
+            // built; every other evidence item keeps what `mutate` set.
+            let IntentOperation::AssetTransfer { amount_base_units, .. } = &inputs.intent.operation;
+            let sender: [u8; 20] = inputs.wallet.address.as_slice().try_into().unwrap();
+            let recipient: [u8; 20] = inputs.destination.address.as_slice().try_into().unwrap();
+            let key = oic_adapter_evm::evidence::KEY_GAS_ESTIMATE;
+            let fresh = signer::evm_evidence_for(&sender, signer::EVM_NONCE, recipient, amount_base_units.0);
+            inputs.evidence.items.insert(key.to_string(), fresh.items[key].clone());
+        }
         inputs.policy.administrative_signatures =
             admin_signatures(policy_hash(&inputs.policy).unwrap());
         inputs.destination.administrative_signatures =

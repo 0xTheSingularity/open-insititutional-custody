@@ -125,6 +125,8 @@ fn a02_genuinely_reserved_envelope_with_different_recipient_is_rejected_by_adapt
     // authority (which does not decode bytes) to reserve that exact body.
     let mut attacker = c.setup.m.clone();
     attacker.destination.address = Bytes(vec![0xaa; 20]);
+    // It also supplies evidence for its own call, as a real compromised builder would.
+    attacker.evidence = evm_evidence_for(&evm_sender(&attacker.wallet), EVM_NONCE, [0xaa; 20], 1_000_000);
     attacker.candidate = EvmAdapter.build_candidate(&build_ctx(&c.setup, &attacker)).unwrap();
     let verified = c.setup.verify_for(&attacker);
     let body = c.setup.body_for(&attacker, &verified, vec![], "sess-evil", vec![pid(1)], DEADLINE);
@@ -145,6 +147,8 @@ fn a02_substituted_destination_record_fails_registry_quorum() {
     let mut attacker = c.setup.m.clone();
     attacker.destination.address = Bytes(vec![0xaa; 20]);
     attacker.destination.address_display = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    // It also supplies evidence for its own call, as a real compromised builder would.
+    attacker.evidence = evm_evidence_for(&evm_sender(&attacker.wallet), EVM_NONCE, [0xaa; 20], 1_000_000);
     attacker.candidate = EvmAdapter.build_candidate(&build_ctx(&c.setup, &attacker)).unwrap();
     let verified = c.setup.verify_for(&attacker);
     let body = c.setup.body_for(&attacker, &verified, vec![], "sess-evil-2", vec![pid(1)], DEADLINE);
@@ -176,7 +180,7 @@ fn a03_envelope_replayed_for_another_vault_network_key_or_environment() {
 
     // A signer enrolled for a different network (chain id) does not recognise the profile hash.
     let mut mainnet = evm_profile();
-    mainnet.network_binding = oic_adapter_evm::network_binding_for_chain_id(1);
+    mainnet.network_binding = oic_adapter_evm::network_binding(1, EVM_GENESIS_HASH, oic_adapter_evm::EvmFeeModel::L1).unwrap();
     let other_net = open_node(
         &pid(1),
         c.world.trust_roots_for(vec![mainnet], &c.setup.m),

@@ -701,13 +701,15 @@ pub fn open_node(
 
 pub const EVM_CHAIN_ID: u64 = 11_155_111;
 pub const EVM_NONCE: u64 = 5;
+/// Genesis hash the EVM test profile binds (with the chain id).
+pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
 
 pub fn evm_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
-        network_binding: oic_adapter_evm::network_binding_for_chain_id(EVM_CHAIN_ID),
+        network_binding: oic_adapter_evm::network_binding(EVM_CHAIN_ID, EVM_GENESIS_HASH, oic_adapter_evm::EvmFeeModel::L1).unwrap(),
         display_name: "Sepolia".into(),
         accepted_versions: vec![oic_adapter_evm::VERSION_TYPE2.to_string()],
         finality_commitment: "finalized".into(),
@@ -749,7 +751,15 @@ pub fn evm_destination(addr: [u8; 20]) -> CounterpartyDestination {
     }
 }
 
+/// Evidence for the fixture's ERC-20 transfer of 1,000,000 base units to
+/// `[0xde; 20]`; see [`evm_evidence_for`] for another amount.
 pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
+    evm_evidence_for(sender, nonce, [0xde; 20], 1_000_000)
+}
+
+/// Evidence whose gas estimate is for transferring `amount` of the fixture
+/// token to `recipient`: the EVM adapter refuses an estimate for any other call.
+pub fn evm_evidence_for(sender: &[u8; 20], nonce: u64, recipient: [u8; 20], amount: u128) -> EvidenceBundle {
     use oic_adapter_evm::evidence::*;
     let mut items = BTreeMap::new();
     items.insert(nonce_key(sender), Bytes(nonce.to_be_bytes().to_vec()));
@@ -762,14 +772,21 @@ pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
         Bytes(1_000_000_000u128.to_be_bytes().to_vec()),
     );
     items.insert(
-        KEY_GAS_LIMIT.to_string(),
-        Bytes(65_000u64.to_be_bytes().to_vec()),
-    );
-    items.insert(
         KEY_CHAIN_ID.to_string(),
         Bytes(EVM_CHAIN_ID.to_be_bytes().to_vec()),
     );
     items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    // Network identity, sender code, proxy slots and the exact-call gas
+    // estimate the EVM adapter requires (audit 0001-08). An estimate of
+    // 54,166 gives the 65,000 gas limit (estimate + 20%).
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(EVM_GENESIS_HASH.to_vec()));
+    items.insert(code_key(sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+        items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
+    }
+    let call = oic_adapter_evm::transfer_call(&erc20_asset(token_contract()).asset, &recipient, amount).unwrap();
+    let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
     EvidenceBundle {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         network_id: NetworkId::unchecked("evm-11155111"),

@@ -310,7 +310,7 @@ impl<S: AuthorityStore> Api<S> {
             asset_id,
             destination_id,
             destination_version,
-            ..
+            amount_base_units,
         } = &intent.operation;
         let (wallet, key) = self.wallet(&intent.chain_wallet_id)?;
         if !wallet.active || wallet.vault_id != intent.vault_id {
@@ -354,6 +354,7 @@ impl<S: AuthorityStore> Api<S> {
                 asset: asset.clone(),
                 destination: destination.clone(),
                 commitment: EvidenceCommitment::Latest,
+                amount_base_units: *amount_base_units,
                 lookup_tables: vec![],
             })?;
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
