@@ -245,6 +245,9 @@ fn provisioned_topology_converges_across_real_processes() {
         assert!(status.success(), "{} exited uncleanly before the roll: {status}", node.name);
     }
     drop(survivors);
+    // Readmit activates the new epoch at the current whole second, and replay
+    // needs every old-epoch observation strictly before it.
+    std::thread::sleep(Duration::from_secs(1));
     let ceremony = oic_node().args(["readmit", "--base"]).arg(&base).status().expect("run the readmit ceremony");
     assert!(ceremony.success(), "the readmit ceremony failed");
     let readmitted = Instant::now();
