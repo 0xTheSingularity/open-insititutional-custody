@@ -169,9 +169,22 @@ pub(crate) fn approve(
     {
         return Err(OicError::policy_denied("proposer cannot approve their own intent"));
     }
-    // RFC 0003 §15.6: a rule may require a device-bound authenticator.
-    if let Ok(rule) = match_rule(policy, &intent.vault_id, intent) {
-        check_authenticator_allowlist(rule, credential)?;
+    // RFC 0003 §15.6: a rule may require a device-bound authenticator. The
+    // authority does not hold the vault's tier, so it checks the rule that
+    // would match under every tier and fails closed if any of them requires
+    // an authenticator this credential does not have.
+    for tier in [VaultTier::Operating, VaultTier::Treasury, VaultTier::Reserve] {
+        let vault = Vault {
+            vault_id: intent.vault_id.clone(),
+            institution_id: intent.institution_id.clone(),
+            environment_id: intent.environment_id.clone(),
+            tier,
+            policy_id: policy.policy_id.clone(),
+            display_name: String::new(),
+        };
+        if let Ok(rule) = match_rule(policy, &vault, intent) {
+            check_authenticator_allowlist(rule, credential)?;
+        }
     }
     let previous = approvals.grants.get(&intent.intent_id);
     if previous.is_some_and(|grants| grants.contains_key(&body.approver_credential_id)) {
