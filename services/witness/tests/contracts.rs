@@ -728,6 +728,7 @@ fn artifacts() -> ExportArtifacts {
             commonware_release: COMMONWARE_RELEASE.into(),
             build_hash: Hash32([42; 32]),
         }],
+        equivocations: vec![],
     }
 }
 
@@ -892,5 +893,108 @@ fn journal_replay_reverifies_signatures_even_without_a_hash_floor() {
                 ..
             })
         ));
+    });
+}
+
+/// `trust()` with a D2 committee: node-0 and nodes 5 to 7 are the four
+/// replicas (`f = 1`), each with an enrolled consensus key `900 + n`.
+fn d2_trust() -> WitnessTrust {
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    let mut trust = trust();
+    let consensus = |n: u8| PublicKey {
+        scheme: SchemeId::Ed25519Pure,
+        bytes: PrivateKey::from_seed(900 + u64::from(n)).public_key().as_ref().to_vec().into(),
+    };
+    let mut genesis = trust.rosters[0].body.clone();
+    genesis.nodes[0].consensus_key = Some(consensus(0));
+    for n in 5..=7u8 {
+        let mut replica = genesis.nodes[0].clone();
+        replica.node_id = node_id(n);
+        replica.domain_id = TrustDomainId::unchecked(format!("domain-{n}"));
+        replica.transport_key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: key(10 + n).verifying_key().to_bytes().to_vec().into() };
+        replica.consensus_key = Some(consensus(n));
+        replica.address = format!("127.0.0.1:{}", 9000 + u16::from(n)).parse().unwrap();
+        let mut domain = genesis.trust_domains[0].clone();
+        domain.domain_id = replica.domain_id.clone();
+        genesis.trust_domains.push(domain);
+        genesis.nodes.push(replica);
+    }
+    genesis.committees[0] = Committee {
+        committee_id: CommitteeId::unchecked("authority"),
+        kind: CommitteeKind::AuthorityD2 { faults: 1 },
+        members: [0, 5, 6, 7].into_iter().map(node_id).collect(),
+        threshold: 3,
+    };
+    let genesis = common::sign_roster(genesis);
+    let genesis_hash = roster_hash(&genesis.body).unwrap();
+    let mut next = genesis.body.clone();
+    next.roster_epoch = 1;
+    next.previous_roster_hash = genesis_hash;
+    next.genesis_hash = genesis_hash;
+    next.activation = trust.rosters[1].body.activation.clone();
+    let next = common::sign_roster(next);
+    trust.committed_roster_hashes = BTreeMap::from([(0, genesis_hash), (1, roster_hash(&next.body).unwrap())]);
+    trust.rosters = vec![genesis, next];
+    trust
+}
+
+/// Audit 0003-04 (RFC 0003 §9): D2 equivocation evidence travels in the
+/// offline export, `verify_export` checks it against the genesis roster's D2
+/// committee and names the faulty replica, and misattributed, duplicated or
+/// tampered evidence rejects the export.
+#[test]
+fn offline_export_verifies_and_attributes_d2_equivocation_evidence() {
+    use commonware_consensus::{
+        simplex::types::{Activity, ConflictingFinalize, Finalize, Proposal},
+        types::{Round, View},
+    };
+    use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519::PrivateKey, sha256::Digest};
+    use oic_replicated_authority::{EquivocationEvidence, FinalityTrust};
+
+    deterministic::Runner::default().start(|mut context| async move {
+        let trust = d2_trust();
+        let finality = FinalityTrust::from_genesis(
+            trust.rosters[0].clone(),
+            &trust.admins,
+            &trust.institution_id,
+            &trust.environment_id,
+            trust.committed_roster_hashes[&0],
+            UnixSeconds(1000),
+        )
+        .unwrap();
+        let scheme = finality.signer(&node_id(6), PrivateKey::from_seed(906)).unwrap();
+        let round = Round::new(finality.epoch(), View::new(12));
+        let finalize = |payload: &[u8]| Finalize::<_, Digest>::sign(&scheme, Proposal::new(round, View::new(11), Sha256::hash(&[payload]))).unwrap();
+        let fault = Activity::ConflictingFinalize(ConflictingFinalize::new(finalize(b"a"), finalize(b"b")));
+        let evidence = EquivocationEvidence::from_activity(&finality, &mut context, &fault).unwrap().unwrap();
+
+        let witness = Witness::open(context.child("w"), "d2".into(), trust.clone(), JournalFloor::EMPTY, UnixSeconds(110)).await.unwrap();
+        let mut d2_artifacts = artifacts();
+        d2_artifacts.equivocations = vec![evidence.clone()];
+        let bundle = witness.export(d2_artifacts);
+        let verify = |bundle: &ExportBundle| verify_export(bundle, &trust, export_hash(bundle).unwrap(), JournalFloor::EMPTY, UnixSeconds(1000));
+        let rebuilt = verify(&bundle).unwrap();
+        assert_eq!(rebuilt.equivocating_replicas, [node_id(6)].into());
+
+        let mutations: Vec<fn(&mut ExportBundle)> = vec![
+            |b| b.artifacts.equivocations[0].replica = node_id(5),
+            |b| b.artifacts.equivocations[0].view = 13,
+            |b| {
+                let last = b.artifacts.equivocations[0].activity.0.len() - 1;
+                b.artifacts.equivocations[0].activity.0[last] ^= 1;
+            },
+            |b| {
+                let copy = b.artifacts.equivocations[0].clone();
+                b.artifacts.equivocations.push(copy);
+            },
+        ];
+        for mutate in mutations {
+            let mut bad = bundle.clone();
+            mutate(&mut bad);
+            assert!(verify(&bad).is_err());
+        }
+        // A D1 export carries no evidence and needs no D2 committee.
+        let d1 = witness.export(artifacts());
+        assert!(verify_export(&d1, &trust, export_hash(&d1).unwrap(), JournalFloor::EMPTY, UnixSeconds(1000)).unwrap().equivocating_replicas.is_empty());
     });
 }

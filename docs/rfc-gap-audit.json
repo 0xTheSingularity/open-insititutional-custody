@@ -245,10 +245,11 @@
         {
           "id": "0003-04",
           "section": "§6.3, §9, N15",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "D2 equivocation evidence (ConflictingNotarize/ConflictingFinalize/NullifyFinalize) is never kept or exported; ExportBundle covers D1 only; no N15 test.",
-          "evidence": ["crates/replicated-authority/src/runtime.rs:224-226", "services/witness/src/export.rs:61-78"]
+          "evidence": ["crates/replicated-authority/src/runtime.rs:224-226", "services/witness/src/export.rs:61-78"],
+          "fixed_in": "Closed (0003-04): each D2 replica runtime registers a second Simplex reporter (runtime::FaultReporter via commonware Reporters) that forwards ConflictingNotarize, ConflictingFinalize and NullifyFinalize; the runtime verifies both votes against the committee (Simplex reports a fault before checking the second vote), attributes the signer to its roster node (FinalityTrust::replica), keeps each fault once in an fsynced <partition>-equivocations journal replayed on restart, and publishes them on runtime::Running::equivocations (crates/replicated-authority/src/runtime.rs:123, 163-241; crates/replicated-authority/src/evidence.rs:64-127). ExportArtifacts.equivocations carries the records offline; verify_export checks each against the D2 committee of the bundle's committed genesis roster, rejects duplicates, misattribution and tampering, and reports Reconstruction::equivocating_replicas (services/witness/src/export.rs:76, 341). Tests: N15 replicated_runtime_keeps_and_exports_equivocation_evidence (a fourth committee key signs conflicting notarizes against three real Simplex engines; the honest three still finalize one history, each keeps verified evidence against replica-3, a restart replays it, and re-attributed, re-indexed or tampered copies fail), every_simplex_fault_kind_becomes_attributable_evidence, and offline_export_verifies_and_attributes_d2_equivocation_evidence."
         },
         {
           "id": "0003-05",

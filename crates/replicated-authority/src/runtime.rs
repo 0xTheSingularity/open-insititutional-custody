@@ -4,14 +4,15 @@
 //! partitions contain Class C data and require an encrypted storage deployment.
 
 use crate::{
-    AuthorityBlock, FinalizedFloor, FinalizedPage, Follower, FollowerConfig, Proposer,
-    ReplicaApplication, ReplicatedState, VerifiedLog,
+    AuthorityActivity, AuthorityBlock, EquivocationEvidence, FinalityTrust, FinalizedFloor,
+    FinalizedPage, Follower, FollowerConfig, Proposer, ReplicaApplication, ReplicatedState,
+    VerifiedLog,
 };
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_codec::Decode;
 use commonware_consensus::{
-    Epochable, Heightable, Reporter,
+    Epochable, Heightable, Reporter, Reporters,
     marshal::{
         self, Identifier, Update, core::Actor, resolver::p2p as resolver, standard::Standard,
     },
@@ -33,9 +34,12 @@ use commonware_macros::select;
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    BufferPooler, Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef,
+    BufferPooler, Clock, Handle, Metrics, ReadOptions, Spawner, Storage, buffer::paged::CacheRef,
 };
 use commonware_storage::archive::immutable;
+use commonware_storage::journal::segmented::variable;
+use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
+use std::collections::BTreeSet;
 use commonware_utils::{
     Acknowledgement, NZU16, NZU64, NZUsize,
     channel::{mpsc, oneshot},
@@ -107,6 +111,16 @@ pub struct Running {
     /// re-executing follower. Genesis has no finalized log and publishes None.
     pub verified_log: watch::Receiver<Option<VerifiedLog>>,
     pub history: FinalizedReader,
+    /// Every equivocation this replica's consensus engine observed and
+    /// verified (RFC 0003 §6.3, N15), in arrival order, each kept once.
+    ///
+    /// A record is published only after it is fsynced to the
+    /// `<partition>-equivocations` journal, and a restart replays the journal,
+    /// so the list survives restarts. Put `borrow().to_vec()` into an export
+    /// bundle; an auditor checks each record with
+    /// [`EquivocationEvidence::verify`]. Keyless followers run no engine, so
+    /// their list stays empty.
+    pub equivocations: watch::Receiver<Arc<Vec<EquivocationEvidence>>>,
     stop: oneshot::Sender<()>,
     task: Handle<OicResult<()>>,
 }
@@ -138,6 +152,91 @@ impl Reporter for FinalizedReporter {
             // acknowledge or skip a block on overflow or local consumer failure.
             Err(_) => Feedback::Closed,
         }
+    }
+}
+
+/// Second simplex reporter: forwards only fault activities. Ordinary votes and
+/// certificates go to marshal alone. Simplex blocks the faulty sender after its
+/// first fault, so the queue holds at most a few reports per replica; if it is
+/// ever full the report is dropped, which loses evidence but never safety.
+#[derive(Clone)]
+struct FaultReporter(mpsc::Sender<AuthorityActivity>);
+
+impl Reporter for FaultReporter {
+    type Activity = AuthorityActivity;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if matches!(
+            activity,
+            Activity::ConflictingNotarize(_) | Activity::ConflictingFinalize(_) | Activity::NullifyFinalize(_)
+        ) {
+            let _ = self.0.try_send(activity);
+        }
+        Feedback::Ok
+    }
+}
+
+/// Durable, deduplicated equivocation evidence of one replica.
+struct EvidenceStore<E: Storage + Metrics> {
+    journal: Option<variable::Journal<E, Vec<u8>>>,
+    seen: BTreeSet<Hash32>,
+    records: Vec<EquivocationEvidence>,
+}
+
+impl<E: Storage + Metrics + BufferPooler> EvidenceStore<E> {
+    /// Replay the journal; a stored record that no longer verifies under
+    /// `trust` means tampered storage and refuses with `RecoveryRequired`.
+    async fn open<R: CryptoRng>(context: E, partition: String, trust: &FinalityTrust, rng: &mut R) -> OicResult<Self> {
+        let page_cache = CacheRef::from_pooler(&context, NZU16!(4096), NZUsize!(8));
+        let journal = variable::Journal::<E, Vec<u8>>::init(
+            context,
+            variable::Config {
+                partition,
+                compression: None,
+                codec_config: ((..=MAX_BYTES_LEN).into(), ()),
+                page_cache,
+                write_buffer: NZUsize!(4096),
+            },
+        )
+        .await
+        .map_err(|_| unavailable("equivocation journal recovery failed"))?;
+        let mut replay = journal
+            .replay(0, 0, NZUsize!(4096), ReadOptions::DONT_CACHE)
+            .await
+            .map_err(|_| unavailable("equivocation journal replay failed"))?;
+        let mut store = Self { journal: None, seen: BTreeSet::new(), records: Vec::new() };
+        while let Some(item) = replay.next().await {
+            let (_, _, _, bytes) = item.map_err(|_| unavailable("equivocation journal replay failed"))?;
+            let record: EquivocationEvidence = from_canonical_bytes(&bytes)
+                .map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "equivocation journal record is corrupt"))?;
+            record
+                .verify(trust, rng)
+                .map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "stored equivocation evidence no longer verifies"))?;
+            if store.seen.insert(record.hash()?) {
+                store.records.push(record);
+            }
+        }
+        store.journal = Some(replay.finish().map_err(|_| unavailable("equivocation journal replay failed"))?);
+        Ok(store)
+    }
+
+    /// Verify and keep one reported fault. Returns whether it was new.
+    async fn keep<R: CryptoRng>(&mut self, trust: &FinalityTrust, rng: &mut R, activity: &AuthorityActivity) -> OicResult<bool> {
+        // An unverifiable report proves nothing and is not kept.
+        let Ok(Some(record)) = EquivocationEvidence::from_activity(trust, rng, activity) else { return Ok(false) };
+        let hash = record.hash()?;
+        if self.seen.contains(&hash) {
+            return Ok(false);
+        }
+        let journal = self.journal.take().ok_or_else(|| unavailable("equivocation journal requires reopen"))?;
+        let (journal, _, _) = journal
+            .append(0, &canonical_bytes(&record)?)
+            .await
+            .map_err(|_| unavailable("equivocation journal append failed"))?;
+        self.journal = Some(journal.sync_all().await.map_err(|_| unavailable("equivocation journal sync failed"))?);
+        self.seen.insert(hash);
+        self.records.push(record);
+        Ok(true)
     }
 }
 
@@ -185,6 +284,8 @@ where
         let partition = config.follower.partition.clone();
         config.follower.local_now = now(&context);
         let mut follower = Follower::open(context.child("follower"), config.follower, &mut context).await?;
+        let mut evidence = EvidenceStore::open(context.child("equivocations"), format!("{partition}-equivocations"), &trust, &mut context).await?;
+        let (faults, mut reported) = mpsc::channel(64);
         if config.vote_key.as_ref().is_some_and(|key| key.public_key() != config.public_key) {
             return Err(OicError::scope("local consensus-facing identity differs from vote key"));
         }
@@ -222,7 +323,7 @@ where
             let floor = follower.finalization().cloned().map_or_else(|| Floor::Genesis(genesis.digest()), Floor::Finalized);
             let engine = simplex::Engine::new(context.child("simplex"), simplex::Config {
                 scheme, elector: RoundRobin::<commonware_cryptography::Sha256>::default(), blocker: config.blocker, automaton: application.clone(), relay: application.clone(),
-                reporter: mailbox.clone(), track_historical_votes: true, strategy: Sequential, partition: format!("{partition}-votes"),
+                reporter: Reporters::from((mailbox.clone(), FaultReporter(faults))), track_historical_votes: true, strategy: Sequential, partition: format!("{partition}-votes"),
                 mailbox_size: NZUsize!(64), epoch: trust.epoch(), floor, replay_buffer: NZUsize!(65536), write_buffer: NZUsize!(65536), page_cache: cache,
                 leader_timeout: Duration::from_secs(2), certification_timeout: Duration::from_secs(5), timeout_retry: Duration::from_secs(1),
                 view_retention: ViewDelta::new(128), skip: SkipPolicy::Disabled, fetch_timeout: Duration::from_secs(5), forward: ForwardPolicy::SilentVoters,
@@ -251,13 +352,23 @@ where
         let (publish, progress) = watch::channel(snapshot(&follower));
         let initial_log = if follower.tip().height().is_zero() { None } else { Some(follower.verified_log()?) };
         let (publish_log, verified_log) = watch::channel(initial_log);
-        let _ = ready.send((proposer, progress, verified_log));
+        let (publish_evidence, equivocations) = watch::channel(Arc::new(evidence.records.clone()));
+        let _ = ready.send((proposer, progress, verified_log, equivocations));
         loop {
             select! {
                 _ = &mut stopping => return Ok(()),
                 _ = &mut broadcast_task => return Err(unavailable("block broadcast stopped")),
                 _ = &mut marshal_task => return Err(unavailable("marshal stopped")),
                 _ = &mut consensus_task => return Err(unavailable("consensus or certificate follower stopped")),
+                fault = reported.recv() => {
+                    // A follower never moves `faults` into an engine, so its
+                    // queue stays open and silent; on a replica the queue closes
+                    // only when the engine has stopped.
+                    let Some(fault) = fault else { return Err(unavailable("consensus fault reporter stopped")); };
+                    if evidence.keep(&trust, &mut context, &fault).await? {
+                        publish_evidence.send_replace(Arc::new(evidence.records.clone()));
+                    }
+                },
                 request = reads.recv() => {
                     let Some(request) = request else { return Err(unavailable("history reader stopped")); };
                     if !request.reply.is_closed() {
@@ -305,11 +416,12 @@ where
         }
     });
     match started.await {
-        Ok((proposer, progress, verified_log)) => Ok(Running {
+        Ok((proposer, progress, verified_log, equivocations)) => Ok(Running {
             proposer,
             progress,
             verified_log,
             history: FinalizedReader(read),
+            equivocations,
             stop,
             task,
         }),

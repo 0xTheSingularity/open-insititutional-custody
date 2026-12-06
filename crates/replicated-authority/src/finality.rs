@@ -77,6 +77,25 @@ impl FinalityTrust {
         self.scheme.clone()
     }
 
+    /// The roster node of the D2 committee whose consensus key is `key`.
+    ///
+    /// Use it to attribute a vote or fault (see `EquivocationEvidence`) to a
+    /// node. Refuses with `PeerNotAdmitted` when no committee member holds
+    /// that key.
+    pub fn replica(&self, key: &PublicKey) -> OicResult<NodeId> {
+        self.roster
+            .body
+            .committees
+            .iter()
+            .filter(|committee| matches!(committee.kind, CommitteeKind::AuthorityD2 { .. }))
+            .flat_map(|committee| &committee.members)
+            .find(|node_id| {
+                self.roster.node(node_id).and_then(|node| node.consensus_key.as_ref()).is_some_and(|enrolled| enrolled.bytes.as_slice() == key.as_ref())
+            })
+            .cloned()
+            .ok_or_else(|| OicError::new(ErrorCode::PeerNotAdmitted, "key is not an enrolled replica vote key"))
+    }
+
     pub fn signer(&self, node_id: &NodeId, key: PrivateKey) -> OicResult<Scheme> {
         let enrolled = self
             .roster

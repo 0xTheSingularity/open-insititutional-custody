@@ -233,3 +233,163 @@ fn four_real_engines_halt_below_quorum_then_finalize_release_and_recover() {
         println!("durable reopen: real 3-signature certificate verified, issuance retained, all runtime descendants stopped");
     });
 }
+
+/// N15 (RFC 0003 §6.3, §9; audit 0003-04): a D2 replica equivocates. The
+/// fourth committee key signs two different proposals for every view and
+/// sends both to the three honest engines. Safety holds (the honest three
+/// still finalize one history), each honest replica keeps the fault as
+/// verified, durable `EquivocationEvidence` attributed to `replica-3`, the
+/// evidence survives a restart, and an auditor holding only the committee's
+/// public trust verifies it offline and rejects a misattributed copy.
+#[test]
+fn replicated_runtime_keeps_and_exports_equivocation_evidence() {
+    use commonware_codec::Encode as _;
+    use commonware_consensus::{
+        simplex::types::{Notarize, Proposal, Vote},
+        types::{Round, View},
+    };
+    use commonware_cryptography::{Hasher as _, Sha256};
+    use commonware_p2p::{Recipients, Sender as _};
+    use commonware_runtime::Spawner as _;
+    use oic_replicated_authority::{EquivocationEvidence, EquivocationKind};
+
+    let config = deterministic::Config::default()
+        .with_seed(1515)
+        .with_start_time(UNIX_EPOCH + Duration::from_secs(NOW))
+        .with_timeout(Some(Duration::from_secs(150)));
+    deterministic::Runner::new(config).start(|context| async move {
+        let fixture = Fixture::new(Chain::Evm, 2);
+        let committee = Committee::new();
+        let peers: Vec<_> = committee.keys.iter().map(|(_, key)| key.public_key()).collect();
+        let (network, oracle) = simulated::Network::new_with_peers(
+            context.child("network"),
+            simulated::Config { max_size: 128 * 1024, max_peers_per_set: NZUsize!(4), disconnect_on_block: true, tracked_peer_sets: NZUsize!(1) },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+        for from in &peers {
+            for to in &peers {
+                if from != to {
+                    oracle.add_link(from.clone(), to.clone(), link()).await.unwrap();
+                }
+            }
+        }
+        let genesis = fixture.genesis(&committee);
+        let mut honest = Vec::new();
+        for index in 0..3 {
+            honest.push(boot(&context, &oracle, &fixture, &committee, index, FinalizedFloor::at(&genesis), true).await);
+        }
+
+        // The Byzantine replica runs no engine: it only signs, with its real
+        // enrolled vote key, two notarizes per view for different payloads.
+        let (byzantine_id, byzantine_key) = committee.keys[3].clone();
+        let scheme = committee.trust.signer(&byzantine_id, byzantine_key.clone()).unwrap();
+        let (mut votes, _) = oracle.control(byzantine_key.public_key()).register(1, Quota::per_second(NZU32!(1000))).await.unwrap();
+        let epoch = committee.trust.epoch();
+        let equivocate = context.child("byzantine").spawn(move |context| async move {
+            loop {
+                for view in 1..=40u64 {
+                    for payload in [b"fork-a".as_slice(), b"fork-b".as_slice()] {
+                        let proposal = Proposal::new(Round::new(epoch, View::new(view)), View::new(view - 1), Sha256::hash(&[payload]));
+                        let vote = Vote::Notarize(Notarize::sign(&scheme, proposal).unwrap());
+                        votes.send(Recipients::All, vote.encode(), false);
+                    }
+                }
+                context.sleep(Duration::from_millis(500)).await;
+            }
+        });
+
+        // Liveness and safety with one Byzantine replica of four.
+        let leader = committee.trust.verifier().participants().iter().nth(1).unwrap().clone();
+        let leader = peers.iter().position(|key| key == &leader).unwrap();
+        let mut commands = fixture.bootstrap();
+        commands.extend(fixture.approvals());
+        commands.push(Command::Reserve(Box::new(fixture.proof())));
+        honest[leader].proposer.as_ref().unwrap().submit(commands).unwrap();
+        let rid = fixture.proof().envelope.budget_reservation_id;
+        wait_for(&context, || honest.iter().all(|node| node.progress.borrow().state.authority.reservations.contains_key(&rid))).await;
+        let expected = honest[0].progress.borrow().state.hash().unwrap();
+        assert!(honest.iter().all(|node| node.progress.borrow().state.hash().unwrap() == expected), "honest replicas agree");
+
+        // Each honest replica keeps the verified fault exactly once.
+        wait_for(&context, || honest.iter().all(|node| !node.equivocations.borrow().is_empty())).await;
+        equivocate.abort();
+        let mut rng = context.child("auditor");
+        for node in &honest {
+            let kept = node.equivocations.borrow().clone();
+            let distinct: std::collections::BTreeSet<_> = kept.iter().map(|record| record.hash().unwrap()).collect();
+            assert_eq!(distinct.len(), kept.len(), "each fault is kept once");
+            for record in kept.iter() {
+                assert_eq!((record.kind, &record.replica, record.epoch), (EquivocationKind::ConflictingNotarize, &byzantine_id, epoch.get()));
+                record.verify(&committee.trust, &mut rng).unwrap();
+                // Offline export: only the canonical bytes travel.
+                let exported: EquivocationEvidence =
+                    oic_canonical_encoding::from_canonical_bytes(&oic_canonical_encoding::canonical_bytes(record).unwrap()).unwrap();
+                exported.verify(&committee.trust, &mut rng).unwrap();
+                let mut blamed = exported.clone();
+                blamed.replica = committee.keys[0].0.clone();
+                assert!(blamed.verify(&committee.trust, &mut rng).is_err(), "evidence cannot be re-attributed to an honest replica");
+                let mut moved = exported.clone();
+                moved.view += 1;
+                assert!(moved.verify(&committee.trust, &mut rng).is_err(), "the index must match the signed votes");
+                let mut forged = exported;
+                let last = forged.activity.0.len() - 1;
+                forged.activity.0[last] ^= 1;
+                assert!(forged.verify(&committee.trust, &mut rng).is_err(), "a tampered vote does not verify");
+            }
+        }
+        println!("N15: 3 honest replicas finalized one history and each kept verified evidence against replica-3");
+
+        // The evidence is durable: a restarted replica replays it.
+        let kept = honest[0].equivocations.borrow().clone();
+        let old = honest.remove(0);
+        let floor = old.progress.borrow().floor;
+        old.shutdown().await.unwrap();
+        let restarted = boot(&context, &oracle, &fixture, &committee, 0, floor, true).await;
+        assert_eq!(*restarted.equivocations.borrow(), kept);
+        restarted.shutdown().await.unwrap();
+        for node in honest {
+            node.shutdown().await.unwrap();
+        }
+    });
+}
+
+/// The other two simplex fault kinds become evidence the same way, and
+/// activities that are not faults are ignored (audit 0003-04).
+#[test]
+fn every_simplex_fault_kind_becomes_attributable_evidence() {
+    use commonware_consensus::{
+        simplex::types::{Activity, ConflictingFinalize, Finalize, Notarize, Nullify, NullifyFinalize, Proposal},
+        types::{Round, View},
+    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
+    use oic_replicated_authority::{EquivocationEvidence, EquivocationKind};
+
+    deterministic::Runner::default().start(|mut context| async move {
+        let committee = Committee::new();
+        let (id, key) = committee.keys[2].clone();
+        let scheme = committee.trust.signer(&id, key).unwrap();
+        let round = Round::new(committee.trust.epoch(), View::new(7));
+        let proposal = |payload: &[u8]| Proposal::new(round, View::new(6), Sha256::hash(&[payload]));
+        let finalize = |payload: &[u8]| Finalize::<_, Digest>::sign(&scheme, proposal(payload)).unwrap();
+        let cases = [
+            (Activity::ConflictingFinalize(ConflictingFinalize::new(finalize(b"a"), finalize(b"b"))), EquivocationKind::ConflictingFinalize),
+            (Activity::NullifyFinalize(NullifyFinalize::new(Nullify::sign::<Digest>(&scheme, round).unwrap(), finalize(b"a"))), EquivocationKind::NullifyFinalize),
+        ];
+        for (activity, kind) in cases {
+            let evidence = EquivocationEvidence::from_activity(&committee.trust, &mut context, &activity).unwrap().unwrap();
+            assert_eq!((evidence.kind, evidence.replica.clone(), evidence.view), (kind, id.clone(), 7));
+            evidence.verify(&committee.trust, &mut context).unwrap();
+        }
+        let vote = Activity::Notarize(Notarize::sign(&scheme, proposal(b"a")).unwrap());
+        assert!(EquivocationEvidence::from_activity(&committee.trust, &mut context, &vote).unwrap().is_none(), "an honest vote is not a fault");
+        // Evidence under another committee (different namespace and keys) does not verify here.
+        let foreign = Committee::with_seed(900);
+        let (fid, fkey) = foreign.keys[0].clone();
+        let fscheme = foreign.trust.signer(&fid, fkey).unwrap();
+        let ffinalize = |payload: &[u8]| Finalize::<_, Digest>::sign(&fscheme, Proposal::new(round, View::new(6), Sha256::hash(&[payload]))).unwrap();
+        let foreign_fault = Activity::ConflictingFinalize(ConflictingFinalize::new(ffinalize(b"a"), ffinalize(b"b")));
+        assert!(EquivocationEvidence::from_activity(&committee.trust, &mut context, &foreign_fault).is_err());
+    });
+}

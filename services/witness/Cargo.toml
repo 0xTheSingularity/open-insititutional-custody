@@ -15,8 +15,15 @@ oic-audit.workspace = true
 oic-authorization-state.workspace = true
 oic-policy-kernel.workspace = true
 oic-service-reconciler.workspace = true
+oic-replicated-authority.workspace = true
 commonware-storage = "=2026.9.0"
 commonware-runtime = "=2026.9.0"
 commonware-utils = { version = "=2026.9.0", features = ["std"] }
 ed25519-dalek.workspace = true
 serde.workspace = true
+# The OS-seeded CryptoRng type the Commonware vote verifier accepts.
+rand-commonware = { package = "rand", version = "0.10" }
+
+[dev-dependencies]
+commonware-consensus = "=2026.9.0"
+commonware-cryptography = { version = "=2026.9.0", features = ["std"] }

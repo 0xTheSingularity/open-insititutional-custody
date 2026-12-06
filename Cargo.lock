@@ -5182,6 +5182,8 @@ dependencies = [
 name = "oic-service-witness"
 version = "0.1.0"
 dependencies = [
+ "commonware-consensus",
+ "commonware-cryptography",
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
@@ -5193,7 +5195,9 @@ dependencies = [
  "oic-membership",
  "oic-peer-wire",
  "oic-policy-kernel",
+ "oic-replicated-authority",
  "oic-service-reconciler",
+ "rand 0.10.3",
  "serde",
 ]
 

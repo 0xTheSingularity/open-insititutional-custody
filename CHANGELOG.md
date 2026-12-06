@@ -38,6 +38,12 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   and keeps a per-signer floor in `<topology>/halt-floors/`; signers now
   require `oic-node run --halt-floor <file>` and refuse to start below it.
   Existing node-runner directories must be provisioned again.
+- Replicated authority (D2): each replica keeps verified, attributable
+  evidence of replica equivocation (`ConflictingNotarize`,
+  `ConflictingFinalize`, `NullifyFinalize`) in a durable journal and
+  publishes it on `Running::equivocations`. The witness export carries it in
+  `ExportArtifacts::equivocations`, and `verify_export` names the faulty
+  replicas in `Reconstruction::equivocating_replicas`.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer
