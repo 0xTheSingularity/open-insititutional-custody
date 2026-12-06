@@ -1,3 +1,10 @@
+//! HTTP routes of the local stack: the API router plus `/local/v1/*`.
+//!
+//! Catalog, intents and status need a bearer with read scope on the vault;
+//! `/local/v1/controls` needs the separate simulator operator bearer.
+//! Errors map to 403 (scope/signature), 400 (invalid request), 404, 409
+//! (conflict, policy, approval, frozen) or 503 (everything else), with the
+//! `OicError` as the JSON body.
 use crate::*;
 use oic_authorization_state::FreezeScope;
 use axum::{
