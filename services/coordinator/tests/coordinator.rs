@@ -614,6 +614,9 @@ impl oic_service_authority_rpc::AuthorityEndpoint for CrashAtRelease {
     fn abort_before_issuance(&self, id: &ReservationId) -> OicResult<u64> {
         self.inner.abort_before_issuance(id)
     }
+    fn record_signature(&self, reservation_id: &ReservationId, observation: oic_authorization_state::SignatureObservation) -> OicResult<LifecycleState> {
+        self.inner.record_signature(reservation_id, observation)
+    }
 }
 
 /// Run `job` on a coordinator that crashes at release, then return the

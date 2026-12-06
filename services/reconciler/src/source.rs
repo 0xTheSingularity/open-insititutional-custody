@@ -578,6 +578,7 @@ impl BlockSource for BitcoinBlocks {
             state,
             parent_hash: Bytes(b.parent_hash.to_vec()),
             effects,
+            approvals: Vec::new(),
         })
     }
 }
@@ -644,6 +645,7 @@ impl BlockSource for XrplBlocks {
                 },
                 parent_hash: Bytes(vec![0; 32]),
                 effects: vec![],
+                approvals: Vec::new(),
             });
         }
         let l = u32::try_from(height)
@@ -712,6 +714,7 @@ impl BlockSource for XrplBlocks {
             state,
             parent_hash: Bytes(l.parent_hash.to_vec()),
             effects,
+            approvals: Vec::new(),
         })
     }
 }

@@ -196,7 +196,7 @@ fn fetch_materials(fetcher: &Gateway, from: &NodeId, refs: &MaterialRefs) -> Oic
     let id = CONTENT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let get = ContentMessage::Get { request_id: id, refs: refs.clone() };
     let frame = PeerFrameV1::encode_confidential(&get, fetcher.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
-    let bytes = fetcher.request(from, 10, id, frame)?;
+    let bytes = fetcher.request(from, 10, 10, id, frame)?;
     let frame = PeerFrameV1::decode(&bytes, fetcher.epoch, FrameKind::Content, MAX_BODY_LEN).map_err(|_| unavailable())?;
     match from_canonical_bytes::<ContentMessage>(frame.body()).map_err(|_| unavailable())? {
         ContentMessage::Materials { request_id, result } if request_id == id => {

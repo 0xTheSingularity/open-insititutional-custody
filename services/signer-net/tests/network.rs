@@ -1090,7 +1090,7 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
             .as_slice(),
     );
     materials_are_fetched_by_hash(&harness, &issued.envelope);
-    operator_api_reads_and_halts_the_idle_signer(&harness, &issued.envelope.body.signer_session_id);
+    operator_api_reads_and_halts_the_idle_signer(&world, &harness, &issued.envelope.body.signer_session_id);
     let reports = harness.finish();
     // The halt over the node API reached signer-core's own journal.
     assert!(reports[2].audit.iter().any(|event| event.body.action == "node.halted"));
@@ -1424,8 +1424,8 @@ fn materials_are_fetched_by_hash(harness: &Harness, envelope: &AuthorizationEnve
 /// take part in the signing: health and metrics show what its real
 /// signer-core process measured, the halt is applied by that process, and
 /// every route refuses a request without the operator token.
-fn operator_api_reads_and_halts_the_idle_signer(harness: &Harness, other_session: &SigningSessionId) {
-    use oic_service_signer_core::{HaltBody, SignedHalt, halt_hash};
+fn operator_api_reads_and_halts_the_idle_signer(world: &World, harness: &Harness, other_session: &SigningSessionId) {
+    use oic_service_signer_core::HaltBody;
     use oic_service_signer_net::operator::OperatorApi;
     use tower::ServiceExt as _;
     const TOKEN: &str = "operator-token-for-the-network-test-0123456789";
@@ -1485,16 +1485,14 @@ fn operator_api_reads_and_halts_the_idle_signer(harness: &Harness, other_session
         issued_at: UnixSeconds(NOW),
         expires_at: UnixSeconds(NOW + 30),
     };
-    let signed = |signer: u8| {
-        serde_json::to_string(&SignedHalt {
-            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key(signer).sign(halt_hash(&body).unwrap().as_ref()).to_bytes().to_vec().into() },
-            body: body.clone(),
-        })
-        .unwrap()
+    // The roster names world.admins[0] as the administrator of every domain.
+    let signed = |signing: &SigningKey| {
+        serde_json::to_string(&oic_service_signer_core::sign_halt(body.clone(), world.admins[0].0.clone(), signing).unwrap()).unwrap()
     };
-    assert_eq!(call("POST", "/v1/node/halt", None, Some(signed(222))).0, axum::http::StatusCode::UNAUTHORIZED);
-    assert_eq!(call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(221))).0, axum::http::StatusCode::FORBIDDEN, "another node's operator key");
-    let (status, halted) = call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(222)));
+    let admin = &world.admins[0].1;
+    assert_eq!(call("POST", "/v1/node/halt", None, Some(signed(admin))).0, axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(&key(221)))).0, axum::http::StatusCode::FORBIDDEN, "not the domain administrator's key");
+    let (status, halted) = call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(admin)));
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(json(&halted)["halted"], true);
     assert_eq!(json(&call("GET", "/v1/node/health", Some(TOKEN), None).1)["signer_core"]["halted"], true);

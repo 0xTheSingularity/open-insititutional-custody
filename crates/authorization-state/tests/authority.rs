@@ -1551,6 +1551,9 @@ fn policy_diff_classifies_widening_and_narrowing() {
     assert_eq!(destination_diff(Some(&dest), &renamed).direction, Narrowing);
     renamed.address = Bytes(vec![2; 20]);
     assert_eq!(destination_diff(Some(&dest), &renamed).direction, Widening, "same display, new address bytes");
+}
+
+#[test]
 fn signature_observation_is_ordered_once_per_release() {
     let e = setup();
     let f1 = e.register(1);

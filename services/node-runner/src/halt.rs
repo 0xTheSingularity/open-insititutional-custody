@@ -127,7 +127,7 @@ mod tests {
 
     fn halted(base: &Path) -> bool {
         let probe = SessionControl::Status { request_id: 1, session_id: SigningSessionId::unchecked("halt-probe") };
-        let reply = ipc::Client::new(base.join("node-0/core.sock")).control(&files::node_id(provision::GATEWAY), probe).unwrap();
+        let reply = ipc::Client::new(base.join("node-0/core.sock")).control(&files::node_id(provision::GATEWAY), probe, None).unwrap();
         reply.result.unwrap_err().code == ErrorCode::NodeHalted
     }
 

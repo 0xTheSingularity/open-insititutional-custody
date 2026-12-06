@@ -605,7 +605,7 @@ fn local_halt_is_bound_to_the_node_domain_administrators() {
         expires_at: UnixSeconds(NOW + 30),
     };
     let status = |core: &SignerCore| {
-        core.control(&node_id(3), &SessionControl::Status { request_id: 1, session_id: SigningSessionId::unchecked("missing") }).result.unwrap_err().code
+        core.control(&node_id(3), &SessionControl::Status { request_id: 1, session_id: SigningSessionId::unchecked("missing") }, None).result.unwrap_err().code
     };
 
     let core = open(&roster, 0).unwrap();
