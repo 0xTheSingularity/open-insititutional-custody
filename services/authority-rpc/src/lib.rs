@@ -1,3 +1,5 @@
+//! # oic-service-authority-rpc
+//!
 //! D1 RPC for the existing trusted, single-writer authority (RFC 0003 §6.2,
 //! channel 12). This adds no consensus, policy evaluation, retry loop,
 //! authentication, or audit storage. Transport authenticates NodeIds; callers
@@ -16,6 +18,16 @@
 //!
 //! `signer-net/tests/network.rs::networked_lifecycle_reaches_chain_finality`
 //! runs both halves over real TCP.
+//!
+//! What it refuses: a peer that is not an admitted gateway (or an authority
+//! node that is not in the roster's D1 committee) is `PeerNotAdmitted`; a frame
+//! with the wrong roster epoch, kind, size or CBOR shape is `InvalidRequest`;
+//! authority refusals cross the wire with their stable code but no detail. A
+//! lost or mismatched reply to `Release` is `IssuanceUncertain` and to
+//! anything else `AuthorityUnavailable`; the client never retries a mutation.
+//! `tests/rpc.rs` covers each case, for example
+//! `handler_rejects_non_gateways_wrong_epoch_and_denied_reply_acl_before_mutation`
+//! and `release_with_lost_invalid_or_uncorrelated_reply_is_uncertain_and_never_retried`.
 
 use oic_authorization_state::{
     Authority, AuthorityStore, CredentialChange, FamilyRecord, IdempotencyKey, RegisteredIntent, ReleaseRequest, ReserveRequest,
@@ -37,8 +49,17 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// before `release` succeeds is followed by `abort_before_issuance`. Use the
 /// `Authority` itself in-process or an [`AuthorityRpcClient`] over channel 12.
 pub trait AuthorityEndpoint: Send + Sync {
+    /// Reserve exposure for one candidate. Returns the reservation and the
+    /// authority's signed receipt; policy, freeze, freshness and fencing
+    /// refusals come back as the authority's own error codes.
     fn reserve(&self, request: ReserveRequest) -> OicResult<(Reservation, AuthorityReceipt)>;
+    /// Release a reservation for signing and return the release receipt and
+    /// issuance record that every signer-core checks. Over RPC a lost reply is
+    /// `IssuanceUncertain`: treat the signature as possibly issued.
     fn release(&self, request: ReleaseRequest) -> OicResult<(AuthorityReceipt, IssuanceRecord)>;
+    /// Abort a reservation that was never released and return the commit
+    /// sequence. After release the signature may exist, so this is
+    /// `IssuanceUncertain`; resolve such a family from chain evidence instead.
     fn abort_before_issuance(&self, reservation_id: &ReservationId) -> OicResult<u64>;
     /// Order `SIGNATURE_OBSERVED` for a released reservation and return the
     /// candidate lifecycle; see `oic_authorization_state::SignatureObservation`
@@ -55,8 +76,17 @@ pub trait AuthorityEndpoint: Send + Sync {
 /// chain observation with `record_observation`. Implemented by the local
 /// `Authority` and by [`AuthorityRpcClient`].
 pub trait LifecycleEndpoint: Send + Sync {
+    /// Register `intent` (whose canonical hash is `intent_hash`) under an
+    /// idempotency key and return its operation family. Same key and body
+    /// returns the existing registration; same key, different body is
+    /// `Conflict`.
     fn register_intent(&self, intent: &Intent, intent_hash: Hash32, key: IdempotencyKey) -> OicResult<RegisteredIntent>;
+    /// Read the current ordered record of one operation family; an unknown
+    /// family is `NotFound`.
     fn family(&self, family_id: &OperationFamilyId) -> OicResult<FamilyRecord>;
+    /// Order one cross-checked chain observation (`Included`, `Finalized`,
+    /// `Reorged`, `Conflict`, ...) for a candidate and return the resulting
+    /// lifecycle state. The broadcaster is the only intended caller.
     fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState>;
 }
 
@@ -133,6 +163,14 @@ pub struct AuthorityRpcServer<'a, S: AuthorityStore> {
 }
 
 impl<'a, S: AuthorityStore> AuthorityRpcServer<'a, S> {
+    /// Build the handler on the authority node. Refuses with
+    /// `PeerNotAdmitted` when `authority_node_id` lacks the `Authority` role or
+    /// D1 committee membership, or the roster has no channel-12 ACL; with a
+    /// scope error when the authority's institution/environment differs from
+    /// the roster's; and with `InvalidRequest` when the authority's receipt key
+    /// is reused as any node, attestation, admin or freeze-responder key, or
+    /// the channel-12 size limit leaves no room for a body. See
+    /// `tests/rpc.rs::server_rejects_receipt_key_reuse_for_enrolled_node_or_administrative_purposes`.
     pub fn new(authority: &'a Authority<S>, roster: &'a SignedRoster, authority_node_id: &NodeId) -> OicResult<Self> {
         if !authority_node(roster, authority_node_id) {
             return Err(denied());
@@ -212,13 +250,24 @@ impl<'a, S: AuthorityStore> AuthorityRpcServer<'a, S> {
 /// scope before IDs start over; Gateway lifetime restart provides that boundary.
 /// A missing credential-change/approval reply is unavailable even if its
 /// mutation committed. Consult ordered authority state instead of resubmitting.
+///
+/// signer-net's `Gateway` implements it over TCP; `tests/rpc.rs` uses an
+/// in-process `Loopback` with injectable faults.
 pub trait AuthorityRpcTransport: Send + Sync {
+    /// Send one encoded frame to `authority` and return its correlated reply
+    /// frame. Any error is treated by the client as a lost reply.
     fn request(&self, authority: &NodeId, request_id: u64, frame: Vec<u8>) -> OicResult<Vec<u8>>;
 }
 
 /// Opt-in remote implementation. A network failure after a Release was handed
 /// to transport means `IssuanceUncertain`, not safe-to-abort. Receipt signature
 /// and envelope binding checks remain mandatory at each signer-core.
+///
+/// Use it wherever an [`AuthorityEndpoint`] or [`LifecycleEndpoint`] is
+/// expected on a gateway: build it with [`AuthorityRpcClient::new`] and hand it
+/// (in an `Arc`) to the coordinator, intent registration and the broadcaster.
+/// `tests/rpc.rs::remote_lifecycle_registers_records_signature_and_observes_finality`
+/// shows the full remote lifecycle.
 pub struct AuthorityRpcClient<T: AuthorityRpcTransport> {
     transport: T,
     authority_node_id: NodeId,
@@ -227,6 +276,11 @@ pub struct AuthorityRpcClient<T: AuthorityRpcTransport> {
 }
 
 impl<T: AuthorityRpcTransport> AuthorityRpcClient<T> {
+    /// Build a client for gateway `gateway_node_id` talking to
+    /// `authority_node_id` under `roster`. Refuses with `PeerNotAdmitted` when
+    /// the authority is not a D1 committee member, the gateway lacks the
+    /// `Gateway` role, or channel 12 is not allowed in both directions.
+    /// Rebuild it whenever the active roster changes.
     pub fn new(transport: T, roster: &SignedRoster, gateway_node_id: &NodeId, authority_node_id: &NodeId) -> OicResult<Self> {
         if !authority_node(roster, authority_node_id) || !gateway_allowed(roster, gateway_node_id, authority_node_id) {
             return Err(denied());
