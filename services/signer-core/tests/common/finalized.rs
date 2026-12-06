@@ -337,7 +337,6 @@ impl Harness {
                     committed_roster_hash: contract.committee.anchor,
                     halt_state_path: harness._dir.path().join(format!("halt-{index}")),
                     minimum_halt_sequence: 0,
-                    operator_key: SigningKey::from_bytes(&[220 + index as u8; 32]).verifying_key(),
                     audit: audit.clone(),
                 },
                 Arc::new(signer),

@@ -42,6 +42,11 @@ fn public(key: &SigningKey) -> PublicKey {
 
 /// Write one directory per node under `out`. `addresses` must name one
 /// listen address per node; the roster is signed over exactly those.
+///
+/// Also writes `out/admin-ceremony/` (the dev admin keys; signer domain `i`
+/// is administered by `dev-admin-{i % 3 + 1}`) and `out/halt-floors/node-N`
+/// (each signer's halt floor, initially 0) for `oic-node halt` and
+/// `oic-node run --halt-floor`.
 pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicResult<()> {
     if addresses.len() != NODES {
         return Err(OicError::invalid_request(format!("the reference topology has {NODES} nodes; got {} addresses", addresses.len())));
@@ -55,7 +60,6 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     let peer_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let attestation_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let audit_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
-    let operator_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let authority_key = random_key();
     // Network-process journal keys (RFC 0003 §9), distinct from the
     // signer-core audit keys above (R10).
@@ -114,9 +118,12 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         wire_version: oic_membership::WIRE_VERSION,
         trust_domains: nodes
             .iter()
-            .map(|n| TrustDomain {
+            .enumerate()
+            .map(|(i, n)| TrustDomain {
                 domain_id: n.domain_id.clone(),
-                administrators: vec![admin_keys[0].0.clone()],
+                // Each signer domain gets its own administrator, so only that
+                // credential can halt that signer (RFC 0003 §10.1).
+                administrators: vec![admin_keys[i % admin_keys.len()].0.clone()],
                 failure_domain_notes: "DEVELOPMENT ONLY: one machine, no independent domains".into(),
             })
             .collect(),
@@ -207,7 +214,6 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
                 files::write_secret(&dir.join("share.sealed"), dkg.sealed_shares[index].1.as_slice())?;
                 files::write_canonical(&dir.join("descriptor.bin"), &dkg.descriptor)?;
                 files::write_canonical(&dir.join("roots.bin"), &roots)?;
-                files::write_secret(&dir.join("operator.pub"), &operator_keys[index].verifying_key().to_bytes())?;
             }
             Role::Authority => {
                 files::write_secret(&dir.join("authority.key"), &authority_key.to_bytes())?;
@@ -227,6 +233,15 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     files::private_dir(&ceremony)?;
     for (n, (_, key)) in admin_keys.iter().enumerate() {
         files::write_secret(&ceremony.join(format!("dev-admin-{}.key", n + 1)), &key.to_bytes())?;
+    }
+    // The halt issuer's floors: the highest halt sequence `oic-node halt`
+    // delivered to each signer, kept outside every node directory so a
+    // restored node snapshot cannot lower it. Each signer's `run` reads its
+    // floor through `--halt-floor`.
+    let floors = out.join("halt-floors");
+    files::private_dir(&floors)?;
+    for index in 0..SIGNERS {
+        files::write_canonical(&floors.join(format!("node-{index}")), &0u64)?;
     }
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
     println!("roster hash {}", hash.to_hex());

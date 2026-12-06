@@ -183,7 +183,7 @@ fn ipc_open_rejects_missing_source_and_wrong_pins() {
 }
 
 #[test]
-fn d2_startup_rejects_operator_or_audit_keys_reused_from_any_replica_vote_key() {
+fn d2_startup_rejects_audit_keys_reused_from_any_replica_vote_key() {
     // The commonware codec serializes the actual Ed25519 private seed, so
     // these controls possess the enrolled key rather than forging the roster.
     fn dalek(key: &impl commonware_cryptography::PrivateKey) -> SigningKey {
@@ -205,14 +205,9 @@ fn d2_startup_rejects_operator_or_audit_keys_reused_from_any_replica_vote_key() 
                 .bytes
                 .as_slice()
         );
-        for purpose in ["operator", "audit", "distinct"] {
+        for purpose in ["audit", "distinct"] {
             let dir = tempfile::tempdir().unwrap();
             let clock = Arc::new(ManualClock::new(NOW));
-            let operator = if purpose == "operator" {
-                vote_key.clone()
-            } else {
-                SigningKey::from_bytes(&[220; 32])
-            };
             let audit_key = if purpose == "audit" {
                 vote_key.clone()
             } else {
@@ -236,7 +231,6 @@ fn d2_startup_rejects_operator_or_audit_keys_reused_from_any_replica_vote_key() 
                     committed_roster_hash: contract.committee.anchor,
                     halt_state_path: dir.path().join("halt"),
                     minimum_halt_sequence: 0,
-                    operator_key: operator.verifying_key(),
                     audit: audit.clone(),
                 },
                 Arc::new(signer),

@@ -23,8 +23,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Runs until the parent writes `<dir>/stop` or the process receives SIGTERM.
-pub fn run(dir: &Path) -> OicResult<()> {
+/// Run the signer core of `dir` until the parent writes `<dir>/stop` or SIGTERM.
+///
+/// `halt_floor` is the issuer-held floor file `oic-node halt` maintains
+/// (`<topology>/halt-floors/node-N`). Its value becomes
+/// `CoreConfig::minimum_halt_sequence`, so the core refuses to start
+/// (`RecoveryRequired`) when the halt file in `dir` is older than the last
+/// halt or unhalt the issuer delivered. A missing or unreadable floor file
+/// is an error, never a zero floor.
+pub fn run(dir: &Path, halt_floor: &Path) -> OicResult<()> {
     let config = files::read_config(dir)?;
     if config.role != Role::Signer {
         return Err(OicError::invalid_request("`core` runs only in a signer directory"));
@@ -38,8 +45,7 @@ pub fn run(dir: &Path) -> OicResult<()> {
     let sealing = files::read_key32(dir, "sealing.key")?;
     let peer_key = SigningKey::from_bytes(&files::read_key32(dir, "peer.key")?);
     let audit_key = SigningKey::from_bytes(&files::read_key32(dir, "audit.key")?);
-    let operator_key = ed25519_dalek::VerifyingKey::from_bytes(&files::read_key32(dir, "operator.pub")?)
-        .map_err(|_| OicError::invalid_request("operator.pub is not a valid Ed25519 point"))?;
+    let minimum_halt_sequence = crate::halt::read_floor(halt_floor)?;
 
     let clock = Arc::new(SystemClock);
     let provider = Arc::new(FrostEd25519Provider::with_os_rng(files::participant(index), sealing)?);
@@ -78,8 +84,7 @@ pub fn run(dir: &Path) -> OicResult<()> {
                 .transpose()?,
             admins: AdminTrust { threshold, credentials },
             halt_state_path: dir.join("halt"),
-            minimum_halt_sequence: 0,
-            operator_key,
+            minimum_halt_sequence,
             audit,
         },
         signer,

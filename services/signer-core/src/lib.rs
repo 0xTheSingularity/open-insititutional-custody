@@ -22,6 +22,12 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
 const MAX_SESSIONS: usize = 128;
 const HALT_DOMAIN: &str = "OIC/NODE_HALT/v1";
 
+/// Everything [`SignerCore::open`] needs besides the signer, participant key and clock.
+///
+/// Build it from the node's provisioned files, then call [`SignerCore::open`].
+/// Halt commands are authorized by the credentials that `roster` lists as
+/// administrators of this node's own trust domain, with public keys from
+/// `admins`; there is no separate operator key (RFC 0003 §10.1).
 pub struct CoreConfig {
     pub node_id: NodeId,
     pub roster: SignedRoster,
@@ -29,9 +35,13 @@ pub struct CoreConfig {
     pub admins: AdminTrust,
     pub committed_roster_hash: Hash32,
     pub halt_state_path: PathBuf,
-    /// Independent operator/witness floor; local disk alone cannot detect rollback.
+    /// The highest halt sequence the halt issuer delivered to this node, read
+    /// from a floor the issuer retains outside this node's storage (for
+    /// example `oic-node halt` keeps one per node). `open` refuses with
+    /// `RecoveryRequired` when the halt file on disk is below it, so restoring
+    /// an older unhalt from a snapshot cannot un-halt the node. Use 0 only
+    /// for a node that has never been sent a halt.
     pub minimum_halt_sequence: u64,
-    pub operator_key: VerifyingKey,
     /// Dedicated-key, fsynced evidence journal, opened against a witness floor.
     pub audit: Arc<FileAuditLog>,
 }
@@ -114,6 +124,12 @@ pub struct SessionSummary {
     pub state: String,
 }
 
+/// The signed content of a local emergency halt or unhalt (RFC 0003 §10.1).
+///
+/// Set `sequence` to one above the node's current halt sequence (start at 1),
+/// keep `expires_at - issued_at` at most 120 seconds, hash it with
+/// [`halt_hash`], and sign the hash with a credential that administers the
+/// node's trust domain. See [`SignedHalt`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HaltBody {
     pub institution_id: InstitutionId,
@@ -126,14 +142,78 @@ pub struct HaltBody {
     pub expires_at: UnixSeconds,
 }
 
+/// A halt command as delivered to [`SignerCore::halt`] (or `ipc::Client::halt`).
+///
+/// `signature.credential_id` must be listed in the roster's `administrators`
+/// for the node's own trust domain, and its key in `CoreConfig::admins`;
+/// `signature.signature` is a pure Ed25519 signature over [`halt_hash`].
+/// [`sign_halt`] builds one. The test
+/// `local_halt_is_bound_to_the_node_domain_administrators` shows the call
+/// sequence and every refusal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedHalt {
     pub body: HaltBody,
-    pub signature: SignatureBytes,
+    pub signature: CredentialSignature,
 }
 
+/// `SHA256(OIC/NODE_HALT/v1 || CanonicalEncode(body))`, the bytes a halt credential signs.
 pub fn halt_hash(body: &HaltBody) -> OicResult<Hash32> {
     domain_hash(HALT_DOMAIN, body)
+}
+
+/// Sign `body` with the domain administrator credential `credential_id` / `key`.
+///
+/// The result is accepted by [`SignerCore::halt`] only if `credential_id`
+/// administers the target node's trust domain in the active roster. Returns
+/// an error only if `body` cannot be canonically encoded.
+///
+/// ```
+/// use ed25519_dalek::SigningKey;
+/// use oic_domain_types::*;
+/// use oic_service_signer_core::{halt_hash, sign_halt, HaltBody};
+/// let body = HaltBody {
+///     institution_id: InstitutionId::unchecked("inst"),
+///     environment_id: EnvironmentId::unchecked("env"),
+///     node_id: NodeId::unchecked("node-0"),
+///     roster_epoch: 0,
+///     sequence: 1,
+///     halted: true,
+///     issued_at: UnixSeconds(100),
+///     expires_at: UnixSeconds(130),
+/// };
+/// let key = SigningKey::from_bytes(&[7; 32]);
+/// let command = sign_halt(body, CredentialId::unchecked("domain-0-admin"), &key).unwrap();
+/// let hash = halt_hash(&command.body).unwrap();
+/// let signature = ed25519_dalek::Signature::from_slice(command.signature.signature.bytes.as_slice()).unwrap();
+/// key.verifying_key().verify_strict(hash.as_ref(), &signature).unwrap();
+/// ```
+pub fn sign_halt(body: HaltBody, credential_id: CredentialId, key: &SigningKey) -> OicResult<SignedHalt> {
+    use ed25519_dalek::Signer as _;
+    let hash = halt_hash(&body)?;
+    Ok(SignedHalt {
+        body,
+        signature: CredentialSignature {
+            credential_id,
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        },
+    })
+}
+
+/// Verify `command`'s signature under `admins`. With `domain_admins`, also
+/// require the credential to be one of them.
+fn verify_halt_signature(command: &SignedHalt, admins: &AdminTrust, domain_admins: Option<&[CredentialId]>) -> OicResult<()> {
+    let credential = &command.signature;
+    if domain_admins.is_some_and(|ids| !ids.contains(&credential.credential_id)) {
+        return Err(rejected(ErrorCode::InvalidSignature));
+    }
+    let key = admins.credentials.get(&credential.credential_id).ok_or_else(|| rejected(ErrorCode::InvalidSignature))?;
+    let bytes: &[u8; 32] = key.bytes.as_slice().try_into().map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    let key = VerifyingKey::from_bytes(bytes).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    let signature = Signature::from_slice(credential.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    if key.is_weak() || credential.signature.scheme != SchemeId::Ed25519Pure {
+        return Err(rejected(ErrorCode::InvalidSignature));
+    }
+    key.verify_strict(halt_hash(&command.body)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))
 }
 
 pub struct SignerCore {
@@ -145,6 +225,18 @@ pub struct SignerCore {
     state: Mutex<State>,
     finalized_log: Option<tokio::sync::watch::Receiver<Option<VerifiedLog>>>,
     build_hash: Hash32,
+}
+
+/// Credentials the roster lists as administrators of `node_id`'s trust domain.
+fn domain_administrators<'a>(roster: &'a SignedRoster, node_id: &NodeId) -> OicResult<&'a [CredentialId]> {
+    let node = roster.node(node_id).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
+    roster
+        .body
+        .trust_domains
+        .iter()
+        .find(|d| d.domain_id == node.domain_id)
+        .map(|d| d.administrators.as_slice())
+        .ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))
 }
 
 fn rejected(code: ErrorCode) -> OicError {
@@ -180,18 +272,17 @@ impl SignerCore {
             return Err(rejected(ErrorCode::UnsupportedCapability));
         }
         let audit_key = config.audit.verifying_key();
-        if audit_key == config.operator_key
-            || [&audit_key, &config.operator_key].into_iter().any(|key| {
-                config.roster.body.nodes.iter().any(|n| {
-                    n.transport_key.bytes.as_slice() == key.as_bytes()
-                        || n.consensus_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key.as_bytes())
-                        || n.attestation_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key.as_bytes())
-                        || n.participant_keys.values().any(|k| k.bytes.as_slice() == key.as_bytes())
-                }) || config.admins.credentials.values().any(|k| k.bytes.as_slice() == key.as_bytes())
-            })
+        let key_bytes = audit_key.as_bytes();
+        if config.roster.body.nodes.iter().any(|n| {
+            n.transport_key.bytes.as_slice() == key_bytes
+                || n.consensus_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key_bytes)
+                || n.attestation_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key_bytes)
+                || n.participant_keys.values().any(|k| k.bytes.as_slice() == key_bytes)
+        }) || config.admins.credentials.values().any(|k| k.bytes.as_slice() == key_bytes)
         {
             return Err(rejected(ErrorCode::InvalidRequest));
         }
+        let domain_admins = domain_administrators(&config.roster, &config.node_id)?.to_vec();
         let scope = MessageScope {
             institution_id: identity.institution_id.clone(),
             environment_id: identity.environment_id.clone(),
@@ -201,20 +292,22 @@ impl SignerCore {
         let halt = match std::fs::read(&config.halt_state_path) {
             Ok(bytes) => {
                 let command = from_canonical_bytes::<SignedHalt>(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                let signature = Signature::from_slice(command.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                config
-                    .operator_key
-                    .verify_strict(halt_hash(&command.body)?.as_ref(), &signature)
-                    .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                if command.signature.scheme != SchemeId::Ed25519Pure || command.body.sequence < config.minimum_halt_sequence {
+                // Any enrolled admin credential may have signed a persisted
+                // command under an earlier roster. If that credential no
+                // longer administers this node's domain, the node reopens
+                // halted: removing an administrator never lifts a halt, and a
+                // current domain administrator must sign the next unhalt.
+                verify_halt_signature(&command, &config.admins, None).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                if command.body.sequence < config.minimum_halt_sequence {
                     return Err(rejected(ErrorCode::RecoveryRequired));
                 }
+                let current = domain_admins.contains(&command.signature.credential_id);
                 HaltState {
                     institution_id: command.body.institution_id,
                     environment_id: command.body.environment_id,
                     node_id: command.body.node_id,
                     sequence: command.body.sequence,
-                    halted: command.body.halted,
+                    halted: command.body.halted || !current,
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && config.minimum_halt_sequence == 0 => HaltState {
@@ -349,7 +442,20 @@ impl SignerCore {
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
     }
 
-    /// Local domain-operator authorization; never depends on network ordering.
+    /// Apply a local emergency halt or unhalt (RFC 0003 §10.1); needs no consensus.
+    ///
+    /// The command must name this node, institution, environment and roster
+    /// epoch, carry `sequence` equal to the current halt sequence plus one,
+    /// be inside its at-most-120-second validity window, and be signed (see
+    /// [`sign_halt`]) by a credential the active roster lists as an
+    /// administrator of this node's own trust domain. Refusals: wrong
+    /// binding, sequence or window → `InvalidRequest`; an unknown credential,
+    /// another domain's administrator, or a bad signature →
+    /// `InvalidSignature`; a storage failure → `RecoveryRequired` with the
+    /// node left halted. On success every active session is aborted (for a
+    /// halt), the command is fsynced to `halt_state_path`, the ledger floor
+    /// is raised to `sequence`, and `node.halted` or `node.unhalted` is
+    /// appended to the audit journal.
     pub fn halt(&self, command: &SignedHalt) -> OicResult<()> {
         let mut state = self.state.lock();
         let b = &command.body;
@@ -362,12 +468,10 @@ impl SignerCore {
             || b.issued_at > now
             || b.expires_at <= now
             || b.expires_at.0.saturating_sub(b.issued_at.0) > 120
-            || command.signature.scheme != SchemeId::Ed25519Pure
         {
             return Err(rejected(ErrorCode::InvalidRequest));
         }
-        let signature = Signature::from_slice(command.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
-        self.config.operator_key.verify_strict(halt_hash(b)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+        verify_halt_signature(command, &self.config.admins, Some(domain_administrators(&self.config.roster, &self.config.node_id)?))?;
         let next = HaltState {
             institution_id: b.institution_id.clone(),
             environment_id: b.environment_id.clone(),

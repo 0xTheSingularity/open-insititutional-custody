@@ -34,10 +34,14 @@ fn spawn(dir: &Path, name: &'static str) -> Node {
 }
 
 fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
-    let child = oic_node()
-        .args(["run", "--dir"])
-        .arg(dir)
-        .args(extra)
+    let mut command = oic_node();
+    command.args(["run", "--dir"]).arg(dir).args(extra);
+    if name.contains("signer") {
+        // Signers read the halt issuer's floor from beside the node dirs.
+        let node = dir.file_name().unwrap();
+        command.arg("--halt-floor").arg(dir.parent().unwrap().join("halt-floors").join(node));
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

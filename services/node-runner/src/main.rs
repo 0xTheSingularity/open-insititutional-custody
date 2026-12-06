@@ -12,6 +12,7 @@
 
 mod corerun;
 mod files;
+mod halt;
 mod provision;
 mod readmit;
 
@@ -76,6 +77,26 @@ enum Cmd {
         /// Bind it to an operator network, never the P2P address.
         #[arg(long)]
         operator_listen: Option<std::net::SocketAddr>,
+        /// Signers only, and required for them: the halt floor file the halt
+        /// issuer keeps outside this node directory
+        /// (`<topology>/halt-floors/node-N` for a provisioned topology). The
+        /// core refuses to start when its halt file is below that floor.
+        #[arg(long)]
+        halt_floor: Option<PathBuf>,
+    },
+    /// DEVELOPMENT ONLY: halt (or with --unhalt, resume) one running signer.
+    /// Signs with the administrator of that signer's trust domain, delivers
+    /// the command to its core, and raises `<base>/halt-floors/node-N`.
+    Halt {
+        /// The topology directory `provision --out` created.
+        #[arg(long)]
+        base: PathBuf,
+        /// Signer index (0 to 2).
+        #[arg(long)]
+        node: usize,
+        /// Resume signing instead of halting.
+        #[arg(long)]
+        unhalt: bool,
     },
     /// DEVELOPMENT ONLY: stage the next roster epoch so stopped signers can
     /// rejoin. Pins each signer's next instance generation, signs the update
@@ -91,6 +112,8 @@ enum Cmd {
     Core {
         #[arg(long)]
         dir: PathBuf,
+        #[arg(long)]
+        halt_floor: PathBuf,
     },
 }
 
@@ -105,11 +128,12 @@ fn main() -> std::process::ExitCode {
         .init();
     let result = match Cli::parse().command {
         Cmd::Provision { out, address } => provision::provision(&out, &address, wall_clock()),
-        Cmd::Run { dir, check, check_budget, check_require, operator_listen } => {
-            run(&dir, check, Duration::from_secs(check_budget), check_require, operator_listen)
+        Cmd::Run { dir, check, check_budget, check_require, operator_listen, halt_floor } => {
+            run(&dir, check, Duration::from_secs(check_budget), check_require, operator_listen, halt_floor.as_deref())
         }
+        Cmd::Halt { base, node, unhalt } => halt::issue(&base, node, !unhalt, wall_clock()),
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
-        Cmd::Core { dir } => corerun::run(&dir),
+        Cmd::Core { dir, halt_floor } => corerun::run(&dir, &halt_floor),
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -124,7 +148,14 @@ fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs())
 }
 
-fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, operator_listen: Option<std::net::SocketAddr>) -> OicResult<()> {
+fn run(
+    dir: &Path,
+    check: bool,
+    check_budget: Duration,
+    check_require: usize,
+    operator_listen: Option<std::net::SocketAddr>,
+    halt_floor: Option<&Path>,
+) -> OicResult<()> {
     let config = files::read_config(dir)?;
     if check && (config.role != Role::Gateway || config.index != provision::GATEWAY) {
         return Err(OicError::invalid_request("--check runs on the gateway node"));
@@ -151,7 +182,12 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, op
     // The signer's share-holding core runs as a separate OS process before
     // any network reactor starts in this one.
     let core = match config.role {
-        Role::Signer => Some(spawn_core(dir)?),
+        Role::Signer => {
+            let floor = halt_floor.ok_or_else(|| {
+                OicError::invalid_request("a signer needs --halt-floor <file>: the halt issuer's floor, e.g. <topology>/halt-floors/node-N")
+            })?;
+            Some(spawn_core(dir, floor)?)
+        }
         _ => None,
     };
     let core_client = core.as_ref().map(|c| ipc::Client::new(c.socket.clone()));
@@ -418,7 +454,7 @@ struct CoreProcess {
     dir: PathBuf,
 }
 
-fn spawn_core(dir: &Path) -> OicResult<CoreProcess> {
+fn spawn_core(dir: &Path, halt_floor: &Path) -> OicResult<CoreProcess> {
     fn io<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> OicError {
         move |e| OicError::internal(format!("{what}: {e}"))
     }
@@ -429,6 +465,8 @@ fn spawn_core(dir: &Path) -> OicResult<CoreProcess> {
     let child = ProcessCommand::new(exe)
         .args(["core", "--dir"])
         .arg(dir)
+        .arg("--halt-floor")
+        .arg(halt_floor)
         .stdin(Stdio::null())
         .spawn()
         .map_err(io("spawning the signer core"))?;

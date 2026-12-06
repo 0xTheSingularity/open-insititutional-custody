@@ -250,7 +250,6 @@ fn signer_core_process() {
                 },
                 halt_state_path: dir.join("halt"),
                 minimum_halt_sequence: 0,
-                operator_key: key(220 + fixture.index as u8).verifying_key(),
                 audit: audit.clone(),
             },
             signer,

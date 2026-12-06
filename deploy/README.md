@@ -41,6 +41,24 @@ development, not for production ceremonies.
   seconds with one IP per container and 98 to 216 seconds across runs
   with a shared IP.
 
+## Emergency halt
+
+`oic-node halt --base <topology> --node N` stops signer `N` from
+contributing to any session; `--unhalt` resumes it (RFC 0003 §10.1). The
+command is signed by the administrator credential the roster lists for
+that signer's trust domain (signer `i` is administered by
+`dev-admin-{i+1}` in this topology); a credential of another domain is
+refused with `InvalidSignature`. It needs no authority or consensus.
+
+After the signer persists the command, `halt` raises
+`<topology>/halt-floors/node-N` to its sequence. Every signer runs with
+`--halt-floor` pointing at a copy of that file and refuses to start
+(`RecoveryRequired`) when its own halt file is below the floor, so
+restoring a node snapshot taken before a halt does not resume it. Copy
+the raised floor to the signer's host after each halt or unhalt (compose
+mounts it directly). Verify with
+`cargo test -p oic-service-node-runner halt_issuer`.
+
 ## Recovery
 
 Gateways restart freely, and the authority reopens its durable store on

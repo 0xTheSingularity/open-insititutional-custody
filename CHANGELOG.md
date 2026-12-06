@@ -32,6 +32,12 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Signer network: a local emergency halt is signed by an administrator of
+  the signer's own trust domain, not a separate operator key; `operator.pub`
+  is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one
+  and keeps a per-signer floor in `<topology>/halt-floors/`; signers now
+  require `oic-node run --halt-floor <file>` and refuse to start below it.
+  Existing node-runner directories must be provisioned again.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer

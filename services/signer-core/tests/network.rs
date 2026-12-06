@@ -10,9 +10,9 @@ use oic_membership::*;
 use oic_peer_wire::SessionControl;
 use oic_service_coordinator::{InMemoryOperationStore, SignerEndpoint};
 use oic_service_signer_core::{
-    halt_hash, ipc,
+    ipc, sign_halt,
     remote::{LocalClient, RemoteSigner},
-    CoreConfig, HaltBody, SignedHalt, SignerCore,
+    CoreConfig, HaltBody, SignerCore,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -173,7 +173,6 @@ impl Harness {
                         committed_roster_hash: roster_hash(&roster.body).unwrap(),
                         halt_state_path: dir.path().join(format!("halt-{i}")),
                         minimum_halt_sequence: 0,
-                        operator_key: SigningKey::from_bytes(&[220 + i as u8; 32]).verifying_key(),
                         audit: audit.clone(),
                     },
                     node.signer.clone(),
@@ -422,15 +421,10 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
         issued_at: now(),
         expires_at: UnixSeconds(NOW + 30),
     };
-    let sign = |key: u8| SignedHalt {
-        signature: SignatureBytes {
-            scheme: SchemeId::Ed25519Pure,
-            bytes: SigningKey::from_bytes(&[key; 32]).sign(halt_hash(&body).unwrap().as_ref()).to_bytes().to_vec().into(),
-        },
-        body: body.clone(),
-    };
-    assert_eq!(network.clients[0].halt(sign(219)).unwrap_err().code, ErrorCode::InvalidSignature);
-    let command = sign(220);
+    // The roster names world.admins[0] as the administrator of every domain.
+    let forged = sign_halt(body.clone(), world.admins[0].0.clone(), &SigningKey::from_bytes(&[219; 32])).unwrap();
+    assert_eq!(network.clients[0].halt(forged).unwrap_err().code, ErrorCode::InvalidSignature);
+    let command = sign_halt(body.clone(), world.admins[0].0.clone(), &world.admins[0].1).unwrap();
     // The session is visible to the node API before the halt, by hash only.
     let before = network.clients[0].session(&id).unwrap().expect("open session summary");
     assert_eq!(before.state, "waiting");
@@ -463,7 +457,6 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
             committed_roster_hash: roster_hash(&roster.body).unwrap(),
             halt_state_path: network._dir.path().join("halt-0"),
             minimum_halt_sequence: 1,
-            operator_key: SigningKey::from_bytes(&[220; 32]).verifying_key(),
             audit: network.audits[0].clone(),
         },
         sol.chain.nodes[0].signer.clone(),
@@ -490,7 +483,6 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
             committed_roster_hash: roster_hash(&roster.body).unwrap(),
             halt_state_path: network._dir.path().join("halt-0"),
             minimum_halt_sequence: 0,
-            operator_key: SigningKey::from_bytes(&[220; 32]).verifying_key(),
             audit: network.audits[0].clone(),
         },
         sol.chain.nodes[0].signer.clone(),
@@ -505,25 +497,19 @@ fn roster_admins(world: &World, chain: &Chain) -> AdminTrust {
 }
 
 #[test]
-fn core_rejects_operator_and_audit_keys_enrolled_for_other_purposes() {
+fn core_rejects_audit_keys_enrolled_for_other_purposes() {
     let world = World::new();
     let sol = sol_chain(&world, false);
     let (roster, admins) = roster(&world, &sol.chain);
     let dir = tempfile::tempdir().unwrap();
-    let operator = SigningKey::from_bytes(&[220; 32]);
-    let audit = SigningKey::from_bytes(&[200; 32]);
     let aliases = [
         SigningKey::from_bytes(&[121; 32]), // Another node's transport key.
         SigningKey::from_bytes(&[81; 32]),  // Another node's participant key.
         SigningKey::from_bytes(&[141; 32]), // Another node's attestation key.
-        world.admins[0].1.clone(),
+        world.admins[0].1.clone(),          // An administrative credential.
     ];
-    // Both key purposes must reject every enrolled alias. Include distinct
-    // controls and operator/audit reuse without modifying the valid roster.
-    for (index, (operator, audit, accepted)) in std::iter::once((operator.clone(), audit.clone(), true))
-        .chain(aliases.iter().map(|alias| (alias.clone(), audit.clone(), false)))
-        .chain(aliases.iter().map(|alias| (operator.clone(), alias.clone(), false)))
-        .chain(std::iter::once((operator.clone(), operator.clone(), false)))
+    for (index, (audit, accepted)) in std::iter::once((SigningKey::from_bytes(&[200; 32]), true))
+        .chain(aliases.iter().map(|alias| (alias.clone(), false)))
         .enumerate()
     {
         let audit = Arc::new(
@@ -539,7 +525,6 @@ fn core_rejects_operator_and_audit_keys_enrolled_for_other_purposes() {
                 committed_roster_hash: roster_hash(&roster.body).unwrap(),
                 halt_state_path: dir.path().join(format!("halt-{index}")),
                 minimum_halt_sequence: 0,
-                operator_key: operator.verifying_key(),
                 audit: audit.clone(),
             },
             sol.chain.nodes[0].signer.clone(),
@@ -553,6 +538,110 @@ fn core_rejects_operator_and_audit_keys_enrolled_for_other_purposes() {
             assert!(audit.events_since(0, 16).unwrap().is_empty(), "rejection precedes startup evidence");
         }
     }
+}
+
+/// Re-sign `roster` with the node-0 domain administered only by `domain0`
+/// and the node-1 domain by `domain1`.
+fn with_domain_admins(world: &World, mut roster: SignedRoster, domain0: &CredentialId, domain1: &CredentialId) -> SignedRoster {
+    for domain in &mut roster.body.trust_domains {
+        if domain.domain_id.as_str() == "domain-0" {
+            domain.administrators = vec![domain0.clone()];
+        } else if domain.domain_id.as_str() == "domain-1" {
+            domain.administrators = vec![domain1.clone()];
+        }
+    }
+    let hash = roster_hash(&roster.body).unwrap();
+    roster.signatures = world.admins[..2]
+        .iter()
+        .map(|(id, key)| CredentialSignature {
+            credential_id: id.clone(),
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        })
+        .collect();
+    roster
+}
+
+/// Audit 0003-14 (RFC 0003 §10.1): only an administrator of the node's own
+/// trust domain may halt or unhalt it, the issuer's floor
+/// (`minimum_halt_sequence`) refuses a rolled-back halt file, and removing
+/// the administrator who signed the last unhalt reopens the node halted.
+#[test]
+fn local_halt_is_bound_to_the_node_domain_administrators() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let (base, admins) = roster(&world, &sol.chain);
+    let (own, other, outsider) = (&world.admins[1], &world.admins[2], &world.admins[0]);
+    let roster = with_domain_admins(&world, base.clone(), &own.0, &other.0);
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Arc::new(
+        FileAuditLog::open(dir.path().join("audit"), Some(0), AuditLogConfig::new(KeyId::unchecked("audit"), SigningKey::from_bytes(&[200; 32]), world.clock.clone()))
+            .unwrap(),
+    );
+    let open = |roster: &SignedRoster, minimum_halt_sequence: u64| {
+        SignerCore::open(
+            CoreConfig {
+                node_id: node_id(0),
+                roster: roster.clone(),
+                previous_roster: None,
+                admins: admins.clone(),
+                committed_roster_hash: roster_hash(&roster.body).unwrap(),
+                halt_state_path: dir.path().join("halt"),
+                minimum_halt_sequence,
+                audit: audit.clone(),
+            },
+            sol.chain.nodes[0].signer.clone(),
+            SigningKey::from_bytes(&[80; 32]),
+            world.clock.clone(),
+        )
+    };
+    let body = |sequence: u64, halted: bool| HaltBody {
+        institution_id: inst(),
+        environment_id: env_id(),
+        node_id: node_id(0),
+        roster_epoch: 0,
+        sequence,
+        halted,
+        issued_at: now(),
+        expires_at: UnixSeconds(NOW + 30),
+    };
+    let status = |core: &SignerCore| {
+        core.control(&node_id(3), &SessionControl::Status { request_id: 1, session_id: SigningSessionId::unchecked("missing") }).result.unwrap_err().code
+    };
+
+    let core = open(&roster, 0).unwrap();
+    assert_eq!(status(&core), ErrorCode::NotFound, "a fresh node is not halted");
+    // An enrolled administrator of another domain, and the admin quorum's
+    // own credential that administers no domain of this node, are refused.
+    for (id, key) in [other, outsider] {
+        assert_eq!(core.halt(&sign_halt(body(1, true), id.clone(), key).unwrap()).unwrap_err().code, ErrorCode::InvalidSignature);
+    }
+    // Right credential id, wrong key; and an unknown credential.
+    assert_eq!(core.halt(&sign_halt(body(1, true), own.0.clone(), &other.1).unwrap()).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(core.halt(&sign_halt(body(1, true), CredentialId::unchecked("nobody"), &own.1).unwrap()).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(status(&core), ErrorCode::NotFound, "refused halts change nothing");
+
+    core.halt(&sign_halt(body(1, true), own.0.clone(), &own.1).unwrap()).unwrap();
+    assert_eq!(status(&core), ErrorCode::NodeHalted);
+    assert_eq!(core.halt(&sign_halt(body(2, false), other.0.clone(), &other.1).unwrap()).unwrap_err().code, ErrorCode::InvalidSignature);
+    core.halt(&sign_halt(body(2, false), own.0.clone(), &own.1).unwrap()).unwrap();
+    assert_eq!(status(&core), ErrorCode::NotFound);
+    let actions: Vec<_> = audit.events_since(0, 16).unwrap().into_iter().map(|e| e.body.action).collect();
+    assert!(actions.ends_with(&["node.halted".to_string(), "node.unhalted".to_string()]), "{actions:?}");
+    drop(core);
+
+    // The issuer delivered sequence 3 but the disk holds 2 (a restored
+    // snapshot that lost the halt): refuse to start rather than run unhalted.
+    assert_eq!(open(&roster, 3).err().map(|e| e.code), Some(ErrorCode::RecoveryRequired));
+
+    // A roster that no longer lists `own` for this domain: the persisted
+    // unhalt it signed no longer counts, so the node reopens halted until the
+    // current domain administrator signs the next unhalt.
+    let rotated = with_domain_admins(&world, base, &other.0, &own.0);
+    let core = open(&rotated, 2).unwrap();
+    assert_eq!(status(&core), ErrorCode::NodeHalted);
+    assert_eq!(core.halt(&sign_halt(body(3, false), own.0.clone(), &own.1).unwrap()).unwrap_err().code, ErrorCode::InvalidSignature);
+    core.halt(&sign_halt(body(3, false), other.0.clone(), &other.1).unwrap()).unwrap();
+    assert_eq!(status(&core), ErrorCode::NotFound);
 }
 
 /// RFC 0003 §7 (audit 0003-10): signer-core measures the verifier builds it
@@ -589,7 +678,6 @@ fn core_refuses_to_start_on_an_unlisted_build() {
                 committed_roster_hash: roster_hash(&roster.body).unwrap(),
                 halt_state_path: dir.path().join(format!("halt-{n}")),
                 minimum_halt_sequence: 0,
-                operator_key: SigningKey::from_bytes(&[220; 32]).verifying_key(),
                 audit,
             },
             sol.chain.nodes[0].signer.clone(),

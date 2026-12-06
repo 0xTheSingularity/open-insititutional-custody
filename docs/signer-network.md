@@ -99,7 +99,7 @@ Provision and retain trust outside the network:
 - Compare the genesis roster hash independently. For later epochs, supply the
   trusted active predecessor, authority-committed hash, and activation time.
   Lookup methods and quorum collectors assume the roster was validated first.
-- Keep transport, participant, attestation, authority receipt, operator, audit,
+- Keep transport, participant, attestation, authority receipt, audit,
   administrator, approval, and share keys purpose-distinct. Constructors reject
   observable aliases; provisioning must compare keys not carried in their inputs.
 - Open signer ledgers, generation stores, authority stores, and audit logs against
@@ -108,8 +108,11 @@ Provision and retain trust outside the network:
 - Put IPC sockets in private mode-0700 directories. The server creates mode-0600
   sockets, bounds requests, and refuses to replace an existing endpoint.
 - Supply a dedicated-key `FileAuditLog` to each core. Release output is withheld
-  if its evidence cannot be fsynced. A signed local halt remains effective across
-  restart; its monotone sequence also needs an independent floor.
+  if its evidence cannot be fsynced. A local halt is signed by an administrator
+  of the node's own trust domain (`sign_halt`; other domains' credentials are
+  refused) and remains effective across restart. Pass the issuer's retained
+  floor as `CoreConfig::minimum_halt_sequence`; `oic-node halt` keeps it in
+  `<topology>/halt-floors/node-N` and `oic-node run --halt-floor` reads it.
 - Restart transports, bridges, and RPC endpoints on roster activation. This
   implementation does not order or automatically apply roster updates. A removed
   participant still holds its share; removal alone is not cryptographic revocation.

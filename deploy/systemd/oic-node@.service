@@ -7,7 +7,14 @@
 #   # put each provisioned node directory at /var/lib/oic/<instance>
 #   systemd-sysusers - <<< 'u oic - "oic custody node" /var/lib/oic'
 #   chown -R oic:oic /var/lib/oic && chmod 0700 /var/lib/oic/*
+#   # signers only: the halt issuer's floor for this node, kept outside the
+#   # node directory (provision writes it to <topology>/halt-floors/<instance>)
+#   install -d -m 0700 -o oic /var/lib/oic-halt-floors
+#   install -m 0600 -o oic <topology>/halt-floors/node-0 /var/lib/oic-halt-floors/node-0
 #   systemctl daemon-reload && systemctl enable --now oic-node@node-0
+#
+# Gateway and authority instances ignore --halt-floor; a signer refuses to
+# start without a readable floor file.
 
 [Unit]
 Description=oic custody node (%i)
@@ -18,7 +25,7 @@ Wants=network-online.target
 Type=exec
 User=oic
 Group=oic
-ExecStart=/usr/local/bin/oic-node run --dir /var/lib/oic/%i
+ExecStart=/usr/local/bin/oic-node run --dir /var/lib/oic/%i --halt-floor /var/lib/oic-halt-floors/%i
 Restart=on-failure
 RestartSec=5s
 
