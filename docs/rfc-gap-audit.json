@@ -343,26 +343,29 @@
         {
           "id": "0004-01",
           "section": "§3, §10, F7, S17",
-          "status": "missing",
+          "status": "closed",
           "severity": "critical",
           "summary": "No authentication, RBAC, or scoping: boundary.ts gives CSRF-style protection only; one server-held bearer for every caller; Administration always visible.",
-          "evidence": ["apps/console/src/lib/boundary.ts", "apps/console/src/lib/custody-server.ts:100-125", "apps/console/src/app/console.tsx:112"]
+          "evidence": ["apps/console/src/lib/boundary.ts", "apps/console/src/lib/custody-server.ts:100-125", "apps/console/src/app/console.tsx:112"],
+          "fixed_in": "Console accounts (one-time bootstrap code, 24h invitations, scrypt passwords, 8h HttpOnly SameSite=Strict sessions, lockout after 5 failures) with the six RFC 004 §3 role presets mapped to capabilities (src/lib/auth.ts, roles.ts). Every console and custody bridge route checks capability and vault scope server-side; reads use a separate read-only bearer (OIC_CONSOLE_CUSTODY_READ_TOKEN). Administration navigation follows the person's capabilities. Tests: tests/auth.test.ts, tests/console-routes.test.ts."
         },
         {
           "id": "0004-02",
           "section": "S17-S24, F4/F7/F8/F9/F10",
-          "status": "missing",
+          "status": "partial",
           "severity": "high",
           "summary": "Admin/governance screens are placeholder requirement tables; mutation button permanently disabled; no policy draft/simulation/diff, admin quorum, verifier handoff, offboarding, freeze/halt, recovery drill, credentials or webhooks.",
-          "evidence": ["apps/console/src/components/administration.tsx:357"]
+          "evidence": ["apps/console/src/components/administration.tsx:357"],
+          "fixed_in": "Administration screens are real: people (invite, roles/scope, revoke sessions, disable, six-row offboarding view), policy drafts (restricted-schema validation, before/after diff with privilege-expansion marking, simulation against persisted intents), signer/authority facts, recovery evidence, integrations (event feed completeness), freshness and console audit, all with revisioned, audited mutations. Remaining, blocked on custody API endpoints: submitting a draft to the administrative quorum and activation receipt, freeze/halt, signer roster, recovery drills, API credentials and webhooks; each is shown as unsupported with the endpoint it needs."
         },
         {
           "id": "0004-03",
           "section": "S14, F5",
-          "status": "missing",
+          "status": "closed",
           "severity": "medium",
           "summary": "No operations workflows (fee funding, sweeps, paused states) and no receive/deposit panel (no address or QR).",
-          "evidence": ["apps/console/src/components/workbench.tsx:199", "apps/console/src/components/custody-workspace.tsx:280-284"]
+          "evidence": ["apps/console/src/components/workbench.tsx:199", "apps/console/src/components/custody-workspace.tsx:280-284"],
+          "fixed_in": "Receive panel on vault detail with full address, QR (qrcode 1.5.4), activation evidence and monitoring freshness; watch-only, inactive or stale addresses never show as ready. Operations shows fee-funding/sweep workflows (trigger, pause reason, remaining native allowance, unmet dependencies, per-step attempts) and inbound/outbound movements from /v1/export. Tests: tests/models.test.ts."
         },
         {
           "id": "0004-04",
@@ -370,7 +373,8 @@
           "status": "partial",
           "severity": "medium",
           "summary": "Case detail exists for sample fixtures only; real records get an inline alert; no case object, owner, RPC-disagreement/reorg handling, or identical-bytes rebroadcast.",
-          "evidence": ["apps/console/src/app/[section]/[[...detail]]/page.tsx:25-32", "apps/console/src/components/custody-workspace.tsx:732-781"]
+          "evidence": ["apps/console/src/app/[section]/[[...detail]]/page.tsx:25-32", "apps/console/src/components/custody-workspace.tsx:732-781"],
+          "fixed_in": "Cases are derived from custody facts on every read (uncertain issuance, reorg, reconciler cases, stale index) with the four RFC 004 F6 facts and safe actions, and an owner assigned through PUT cases/{ref} (revisioned, audited, owner must hold an acting role). Remaining: an identical-bytes rebroadcast control on the case page and RPC-disagreement evidence, which need a case-scoped API."
         },
         {
           "id": "0004-05",
@@ -392,10 +396,10 @@
         {
           "id": "0004-07",
           "section": "§7, §9 lifecycle display",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Raw state names; only FINALIZED_SUCCESS green, failures amber instead of red; no per-state labels/safe actions; no real-record operation timeline. Uncertain states correctly block retry/cancel.",
-          "fixed_in": "PR #41: every lifecycle state maps to its RFC 004 §7 label and safe action, and §9 tone (green only for FINALIZED_SUCCESS; red for rejected, expired, failed, invalidated; amber for wait and uncertainty); the detail view shows the exact state. Remaining: a per-stage timeline with time and source for real records."
+          "fixed_in": "PR #41 labels plus a real-record transfer timeline (OperationTimeline) built from issuance transitions, submission attempts and the reconciler's signed lifecycle events, each with time and source."
         },
         {
           "id": "0004-08",
@@ -408,25 +412,26 @@
         {
           "id": "0004-09",
           "section": "S24, F2",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
-          "summary": "Migration is CSV watch-only import only (works well); no manifest, semantic-gap report, canary, batch approval, or reconciliation."
+          "summary": "Migration is CSV watch-only import only (works well); no manifest, semantic-gap report, canary, batch approval, or reconciliation.",
+          "fixed_in": "Staged migration manifests beyond CSV import: target from ready receive addresses, semantic-gap report per row, exactly one canary, source acknowledgement kept apart from chain receipt, receipt matched against observed movements (amount, asset, target, acceptance, canonicality, time), batch approval only after the canary is received and only by a security administrator other than the owner. Tests: tests/console-routes.test.ts, tests/models.test.ts."
         },
         {
           "id": "0004-10",
           "section": "S16, F9, §5",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "No event search/filtering or sequence-gap detection in local mode; no global search; export limited to custody export plus first 1000 events.",
-          "fixed_in": "PR #41: in local mode the transfers and approvals tables filter by a case-insensitive search across reference, intent, operation family, candidate, vault, wallet, destination (id, name, address), asset, and transaction id. Remaining: event search and filtering, sequence-gap detection, and a search box that spans every screen."
+          "fixed_in": "Activity replays the event feed page by page, filters by kind and text, and reports sequence gaps and duplicates; a header search spans references, intents, transactions, vaults, destinations, cases and events within the person's scope. Vault-scoped people get no event feed until the API offers a vault-filtered one."
         },
         {
           "id": "0004-11",
           "section": "§9 freshness",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "Generic stale banner only; no per-scope age thresholds; balances shown without freshness check.",
-          "fixed_in": "PR #41: each reconciliation checkpoint shows how long before the read it was taken, and reads as a current match only within CHECKPOINT_STALE_SECONDS (120); older matches are amber and labelled stale, exceptions red. A checkpoint without its timestamp is rejected. Remaining: available balances carry only a head height, no observation time, so they cannot get an age until the status API reports one."
+          "fixed_in": "Per-scope thresholds (checkpoint, index, events) with per-chain-profile overrides, edited in Administration → Freshness; balances and deposit monitoring carry the index cursor age and are marked stale beyond the threshold. An observation time on balances themselves would still be more precise than the cursor time."
         }
       ],
       "covered": "Navigation matches §5; bridge/demo/watch-only boundaries (§3, §10) enforced: loopback-only upstream, route allowlist, idempotency key, body cap, demo write-block, watch-only never enrolls authority."
