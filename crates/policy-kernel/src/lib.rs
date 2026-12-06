@@ -220,14 +220,22 @@ fn check_binding(input: &PolicyInput) -> Vec<ReasonCode> {
     r
 }
 
+/// Environments in which evidence from one uncross-checked provider is
+/// acceptable (RFC 0001 §12.3 asks for independent providers to
+/// cross-check). Every other environment id, including `mainnet`,
+/// `production`, and any id this list does not name, fails closed with
+/// `EvidenceTrustInsufficient` for `SingleProvider` evidence; use a
+/// validating node or `oic_service_builder::CrossCheckedEvidence` there.
+pub const SINGLE_PROVIDER_ENVIRONMENTS: &[&str] = &["dev", "test", "testnet"];
+
 /// Evidence trust is bounded by environment: the in-process simulator is
-/// acceptable only in `dev`, and a single uncross-checked provider never on
-/// `mainnet`. Validating nodes and cross-checked providers are acceptable
-/// everywhere.
+/// acceptable only in `dev`, and a single uncross-checked provider only in
+/// [`SINGLE_PROVIDER_ENVIRONMENTS`]. Validating nodes and cross-checked
+/// providers are acceptable everywhere. Test: `evidence_trust_by_environment`.
 fn trust_sufficient(level: EvidenceTrustLevel, env: &EnvironmentId) -> bool {
     match level {
         EvidenceTrustLevel::ValidatingNode | EvidenceTrustLevel::TrustedProviderCrossChecked => true,
-        EvidenceTrustLevel::SingleProvider => env.as_str() != "mainnet",
+        EvidenceTrustLevel::SingleProvider => SINGLE_PROVIDER_ENVIRONMENTS.contains(&env.as_str()),
         EvidenceTrustLevel::DevelopmentSimulator => env.as_str() == "dev",
     }
 }

@@ -472,3 +472,61 @@ fn fee_replacement_is_unsupported_where_the_chain_has_no_same_resource_replaceme
     assert_eq!(code(build_replacement(c.adapter.as_ref(), &inputs, &first.candidate)), ErrorCode::UnsupportedCapability);
 }
 
+/// A real-provider stand-in over the simulator: reports its own source id and
+/// `level`, and optionally lies about one evidence item.
+struct Provider {
+    inner: Arc<dyn EvidenceSource>,
+    id: &'static str,
+    level: EvidenceTrustLevel,
+    lie: bool,
+}
+
+impl EvidenceSource for Provider {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        let mut b = self.inner.evidence(req)?;
+        b.sources = vec![EvidenceSourceId::unchecked(self.id)];
+        b.trust_level = self.level;
+        if self.lie {
+            let (_, v) = b.items.iter_mut().next().unwrap();
+            v.0.push(0);
+        }
+        Ok(b)
+    }
+}
+
+fn provider(inner: &Arc<dyn EvidenceSource>, name: &str, id: &'static str, level: EvidenceTrustLevel, lie: bool) -> EvidenceProvider {
+    EvidenceProvider { provider: name.into(), source: Arc::new(Provider { inner: inner.clone(), id, level, lie }) }
+}
+
+#[test]
+fn cross_checked_evidence_derives_its_trust_level_from_agreeing_independent_providers() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let inner = evm.chain.source.clone();
+    let single = EvidenceTrustLevel::SingleProvider;
+    let checked = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, false)]).unwrap();
+    let ev = checked.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap();
+    assert_eq!(ev.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked, "two single providers that agree");
+    assert_eq!(ev.sources, vec![EvidenceSourceId::unchecked("rpc-a"), EvidenceSourceId::unchecked("rpc-b")]);
+    let validating = EvidenceTrustLevel::ValidatingNode;
+    let nodes = CrossCheckedEvidence::new(vec![provider(&inner, "a", "node-a", validating, false), provider(&inner, "b", "node-b", validating, false)]).unwrap();
+    assert_eq!(nodes.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap().trust_level, validating);
+}
+
+#[test]
+fn cross_checked_evidence_refuses_one_failure_domain_disagreement_and_simulators() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let inner = evm.chain.source.clone();
+    let single = EvidenceTrustLevel::SingleProvider;
+    // Two endpoints of one provider are one failure domain.
+    assert_eq!(
+        CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a1", single, false), provider(&inner, "a", "rpc-a2", single, false)]).err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    let req = evm.chain.request(EvidenceCommitment::Latest);
+    let lying = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, true)]).unwrap();
+    assert_eq!(code(lying.evidence(&req)), ErrorCode::UnverifiableTransaction);
+    let sim = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "sim", EvidenceTrustLevel::DevelopmentSimulator, false)]).unwrap();
+    assert_eq!(code(sim.evidence(&req)), ErrorCode::UnverifiableTransaction);
+}

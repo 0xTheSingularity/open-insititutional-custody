@@ -128,7 +128,8 @@
           "status": "partial",
           "severity": "medium",
           "summary": "Evidence trust weakly enforced: trust_level is declared by untrusted callers, the bundle is unsigned, SingleProvider is blocked only when environment_id is literally 'mainnet', and pre-sign evidence is never cross-checked across sources.",
-          "evidence": ["crates/policy-kernel/src/lib.rs:226-232", "services/chain-rpc/src/evm.rs:62"]
+          "evidence": ["crates/policy-kernel/src/lib.rs:226-232", "services/chain-rpc/src/evm.rs:62"],
+          "fixed_in": "SingleProvider evidence is accepted only in the environments named by oic_policy_kernel::SINGLE_PROVIDER_ENVIRONMENTS (dev, test, testnet); every other environment id fails closed with EvidenceTrustInsufficient, not just the literal 'mainnet' (test evidence_trust_by_environment). oic_service_builder::CrossCheckedEvidence queries at least two providers from distinct failure domains, refuses disagreement and simulator evidence, and derives the trust level from the agreement (TrustedProviderCrossChecked, or ValidatingNode when every provider is one) instead of any provider's declaration (tests cross_checked_evidence_*). Remaining: evidence bundles are still unsigned and EvidenceBundle.trust_level is still a field the producer fills, so the signer cannot tell a cross-checked bundle from a relabeled one; closing that needs enrolled evidence-source keys and attestations in ChainProfile/EvidenceBundle (a hashed-object and golden-vector change touching the signer and adapter threads' crates)."
         },
         {
           "id": "0001-11",

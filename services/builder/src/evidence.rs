@@ -145,3 +145,95 @@ pub fn solana_lookup_tables(candidate: &Candidate) -> OicResult<Vec<Bytes>> {
     let msg = Message::decode(candidate.native_unsigned_bytes.as_slice())?;
     Ok(msg.address_table_lookups.iter().map(|l| Bytes(l.account_key.to_vec())).collect())
 }
+
+/// One provider behind a [`CrossCheckedEvidence`] source.
+#[derive(Clone)]
+pub struct EvidenceProvider {
+    /// The operator / failure domain (for example the RPC company). Two
+    /// endpoints of one provider share one failure domain (RFC 0001 §12.3)
+    /// and count once.
+    pub provider: String,
+    pub source: Arc<dyn EvidenceSource>,
+}
+
+/// An [`EvidenceSource`] that asks several independent providers and returns
+/// evidence only when they agree, with a trust level derived from that
+/// agreement rather than declared by any provider (RFC 0001 §12.3).
+///
+/// How to use: wrap at least two providers from distinct failure domains and
+/// hand the result to the builder (or the API catalog) wherever a single
+/// source went before:
+///
+/// ```ignore
+/// let checked = CrossCheckedEvidence::new(vec![
+///     EvidenceProvider { provider: "provider-a".into(), source: a },
+///     EvidenceProvider { provider: "provider-b".into(), source: b },
+/// ])?;
+/// let bundle = checked.evidence(&request)?;
+/// assert_eq!(bundle.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked);
+/// ```
+///
+/// `evidence` queries every provider. All bundles must name the same chain
+/// profile, network, state (height, hash, commitment), verifier version,
+/// and items; the result carries every provider's source ids and the oldest
+/// `observed_at`. Its trust level is `ValidatingNode` when every provider
+/// reported `ValidatingNode`, otherwise `TrustedProviderCrossChecked`.
+///
+/// Refusals: [`CrossCheckedEvidence::new`] returns `InvalidRequest` for fewer
+/// than two distinct providers. `evidence` returns `UnverifiableTransaction`
+/// when providers disagree (do not build; retry, and investigate a provider
+/// that keeps disagreeing) or when a provider reports
+/// `DevelopmentSimulator` evidence, and passes through any provider error.
+/// Tests: `cross_checked_evidence_*` in `tests/builder.rs`.
+pub struct CrossCheckedEvidence {
+    providers: Vec<EvidenceProvider>,
+}
+
+impl CrossCheckedEvidence {
+    pub fn new(providers: Vec<EvidenceProvider>) -> OicResult<Self> {
+        let distinct: std::collections::BTreeSet<&str> = providers.iter().map(|p| p.provider.as_str()).collect();
+        if distinct.len() < 2 {
+            return Err(OicError::invalid_request("cross-checked evidence needs at least two distinct providers"));
+        }
+        Ok(CrossCheckedEvidence { providers })
+    }
+}
+
+impl EvidenceSource for CrossCheckedEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        let mut bundles = Vec::with_capacity(self.providers.len());
+        for p in &self.providers {
+            let b = p.source.evidence(req)?;
+            if b.trust_level == EvidenceTrustLevel::DevelopmentSimulator {
+                return Err(OicError::unverifiable(format!("provider {} returned development-simulator evidence", p.provider)));
+            }
+            bundles.push((p.provider.as_str(), b));
+        }
+        let (first_provider, first) = &bundles[0];
+        let mut out = first.clone();
+        let mut all_validating = true;
+        for (provider, b) in &bundles {
+            let same = b.chain_profile_id == first.chain_profile_id
+                && b.network_id == first.network_id
+                && b.state == first.state
+                && b.verifier_version == first.verifier_version
+                && b.items == first.items;
+            if !same {
+                return Err(OicError::unverifiable(format!(
+                    "evidence providers {first_provider} and {provider} disagree (state {} vs {}); nothing is built from conflicting sources",
+                    first.state.height, b.state.height
+                )));
+            }
+            all_validating &= b.trust_level == EvidenceTrustLevel::ValidatingNode;
+            out.observed_at = out.observed_at.min(b.observed_at);
+            out.max_staleness_seconds = out.max_staleness_seconds.min(b.max_staleness_seconds);
+            for s in &b.sources {
+                if !out.sources.contains(s) {
+                    out.sources.push(s.clone());
+                }
+            }
+        }
+        out.trust_level = if all_validating { EvidenceTrustLevel::ValidatingNode } else { EvidenceTrustLevel::TrustedProviderCrossChecked };
+        Ok(out)
+    }
+}

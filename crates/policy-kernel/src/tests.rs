@@ -473,6 +473,12 @@ fn evidence_trust_by_environment() {
     assert!(allowed(&fx.eval()));
     fx.set_environment("mainnet");
     assert!(denied_with(&fx.eval(), &ReasonCode::EvidenceTrustInsufficient));
+    // Not only the literal "mainnet": any environment not listed as a
+    // development environment refuses single-provider evidence.
+    fx.set_environment("production");
+    assert!(denied_with(&fx.eval(), &ReasonCode::EvidenceTrustInsufficient));
+    fx.set_environment("treasury-live");
+    assert!(denied_with(&fx.eval(), &ReasonCode::EvidenceTrustInsufficient));
     fx.evidence.trust_level = EvidenceTrustLevel::TrustedProviderCrossChecked;
     assert!(allowed(&fx.eval()), "{:?}", fx.eval());
 
