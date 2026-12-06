@@ -1,3 +1,12 @@
+//! WASM bindings for [`Client`], compiled only for `wasm32`.
+//!
+//! `web/app.js` constructs a [`BrowserClient`] with the page origin and the
+//! current time, then calls the same steps as the native client with JSON
+//! strings. Errors reach JavaScript as string `JsValue`s. The provision is
+//! the one `build.rs` embedded from `OIC_APPROVER_PROVISION`; an
+//! unprovisioned build compiles but refuses to construct a client.
+//! `tests/browser.mjs` drives these bindings in Chromium.
+
 use super::*;
 use wasm_bindgen::prelude::*;
 
@@ -13,11 +22,16 @@ fn json<T: for<'de> Deserialize<'de>>(text: &str, limit: usize) -> Result<T, JsV
     serde_json::from_str(text).map_err(js)
 }
 
+/// A [`Client`] for the browser, built from the embedded provision and
+/// browser entropy only.
 #[wasm_bindgen]
 pub struct BrowserClient(Client);
 
 #[wasm_bindgen]
 impl BrowserClient {
+    /// Construct from the build-time provision, a `getrandom` seed, the page
+    /// `origin`, and `now` in Unix seconds. Refuses an unprovisioned build
+    /// and everything [`Client::new`] refuses.
     #[wasm_bindgen(constructor)]
     pub fn new(origin: &str, now: u64) -> Result<BrowserClient, JsValue> {
         if PROVISION.is_empty() {
@@ -38,6 +52,8 @@ impl BrowserClient {
         ))
     }
 
+    /// [`Client::apply`] for one [`FinalizedEntry`] JSON (at most 9 MiB);
+    /// returns the new [`Floor`] as JSON.
     pub fn apply(&mut self, entry: &str, now: u64) -> Result<String, JsValue> {
         let floor = self
             .0
@@ -46,10 +62,14 @@ impl BrowserClient {
         serde_json::to_string(&floor).map_err(js)
     }
 
+    /// The current [`Floor`] as JSON.
     pub fn floor(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.0.floor()).map_err(js)
     }
 
+    /// [`Client::prepare`] for an `ApprovalPackage` JSON (at most 2 MiB) and
+    /// a credential id, with a random nonce; returns the
+    /// [`PreparedApproval`] as JSON.
     pub fn prepare(
         &mut self,
         package: &str,
@@ -72,6 +92,9 @@ impl BrowserClient {
         serde_json::to_string(&prepared).map_err(js)
     }
 
+    /// [`Client::assertion`] for the WebAuthn response's raw id,
+    /// authenticator data, client data JSON, and signature; returns the
+    /// `Approve` command JSON to POST to the gateway.
     pub fn assertion(
         &mut self,
         raw_id: &[u8],
@@ -95,6 +118,7 @@ impl BrowserClient {
         serde_json::to_string(&command).map_err(js)
     }
 
+    /// [`Client::confirmed`].
     pub fn confirmed(&mut self, now: u64) -> Result<bool, JsValue> {
         self.0.confirmed(UnixSeconds(now)).map_err(js)
     }
