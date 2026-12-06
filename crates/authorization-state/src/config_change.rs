@@ -20,7 +20,8 @@
 //! # let rule = PolicyRule { rule_id: "r".into(), vaults: vec![], assets: vec![], destinations: vec![],
 //! #     purposes: vec![], max_amount_per_operation: Amount(100), max_native_fee_per_operation: Amount(10),
 //! #     rolling_limits: vec![], required_approvals: 2, approval_roles: vec![], exclude_proposer: true,
-//! #     operating_window: None, vault_tiers: vec![], rolling_native_fee_limits: vec![] };
+//! #     operating_window: None, vault_tiers: vec![], rolling_native_fee_limits: vec![],
+//! #     allowed_authenticator_aaguids: vec![] };
 //! # let before = PolicyBundle { policy_id: PolicyId::unchecked("p"), policy_epoch: Epoch(1),
 //! #     institution_id: InstitutionId::unchecked("i"), environment_id: EnvironmentId::unchecked("e"),
 //! #     rules: vec![rule], denied_destinations: vec![], denied_assets: vec![], max_evidence_age_seconds: 60,
