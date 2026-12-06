@@ -122,6 +122,9 @@ async fn boot(context: &runtime::Context, contract: &Contract, index: usize, flo
             now: now(),
             node_id: node.node_id.clone(),
             transport_key: SigningKey::from_bytes(&[if index < 4 { 110 + index as u8 } else { 120 + index as u8 - 4 }; 32]),
+            generation: oic_node::unmeasured_identity(&contract.committee.roster, &node.node_id).unwrap().0,
+            build_hash: oic_node::unmeasured_identity(&contract.committee.roster, &node.node_id).unwrap().1,
+            journal: None,
         },
         PaddingProfile::Disabled,
     )

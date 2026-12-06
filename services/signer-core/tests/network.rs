@@ -420,7 +420,20 @@ fn local_halt_is_signed_durable_and_stops_active_sessions() {
     };
     assert_eq!(network.clients[0].halt(sign(219)).unwrap_err().code, ErrorCode::InvalidSignature);
     let command = sign(220);
+    // The session is visible to the node API before the halt, by hash only.
+    let before = network.clients[0].session(&id).unwrap().expect("open session summary");
+    assert_eq!(before.state, "waiting");
     network.clients[0].halt(command.clone()).unwrap();
+    // RFC 0003 §9: the halt journals the session abort with its reason, and
+    // the core's public status reports the halt and the abort count.
+    assert_eq!(network.clients[0].session(&id).unwrap().unwrap().state, "aborted");
+    let status = network.clients[0].status().unwrap();
+    assert!(status.halted && status.halt_sequence == 1 && status.sessions_aborted == 1, "{status:?}");
+    let journal = network.audits[0].events_since(0, 64).unwrap();
+    let aborted: Vec<_> = journal.iter().filter(|e| e.body.action == "signer.session_aborted").collect();
+    assert_eq!(aborted.len(), 1);
+    assert_eq!(aborted[0].body.detail, "reason=halt");
+    assert_eq!(aborted[0].body.object_commitments["envelope"], before.envelope_hash);
     assert_eq!(network.clients[0].halt(command).unwrap_err().code, ErrorCode::InvalidRequest);
     assert!(network.clients[0].outbound_at(0).unwrap().is_none());
     assert_eq!(
@@ -529,4 +542,53 @@ fn core_rejects_operator_and_audit_keys_enrolled_for_other_purposes() {
             assert!(audit.events_since(0, 16).unwrap().is_empty(), "rejection precedes startup evidence");
         }
     }
+}
+
+/// RFC 0003 §7 (audit 0003-10): signer-core measures the verifier builds it
+/// links and refuses to start when its roster entry does not list them; with
+/// the build listed it opens and reports that measured hash for `Hello`.
+#[test]
+fn core_refuses_to_start_on_an_unlisted_build() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let (roster, admins) = roster(&world, &sol.chain);
+    let measured = sol.chain.adapter.manifest().verifier_build_hash;
+    let mut unlisted = roster.clone();
+    unlisted.body.nodes[0].approved_build_hashes = vec![Hash32([99; 32])];
+    let hash = roster_hash(&unlisted.body).unwrap();
+    unlisted.signatures = world.admins[..2]
+        .iter()
+        .map(|(id, key)| CredentialSignature {
+            credential_id: id.clone(),
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |roster: &SignedRoster, n: usize| {
+        let audit = Arc::new(
+            FileAuditLog::open(dir.path().join(format!("audit-{n}")), Some(0), AuditLogConfig::new(KeyId::unchecked("audit"), SigningKey::from_bytes(&[200; 32]), world.clock.clone()))
+                .unwrap(),
+        );
+        SignerCore::open(
+            CoreConfig {
+                node_id: node_id(0),
+                roster: roster.clone(),
+                previous_roster: None,
+                admins: admins.clone(),
+                committed_roster_hash: roster_hash(&roster.body).unwrap(),
+                halt_state_path: dir.path().join(format!("halt-{n}")),
+                minimum_halt_sequence: 0,
+                operator_key: SigningKey::from_bytes(&[220; 32]).verifying_key(),
+                audit,
+            },
+            sol.chain.nodes[0].signer.clone(),
+            SigningKey::from_bytes(&[80; 32]),
+            world.clock.clone(),
+        )
+    };
+    assert_eq!(open(&unlisted, 0).err().expect("unlisted build must not start").code, ErrorCode::UnsupportedCapability);
+    let core = open(&roster, 1).unwrap();
+    assert_eq!(core.status().build_hash, measured);
+    assert_eq!(core.status().generation, sol.chain.nodes[0].signer.generation());
+    assert_eq!(core.measured_builds().len(), 1);
 }

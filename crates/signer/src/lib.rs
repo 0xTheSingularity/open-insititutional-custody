@@ -461,6 +461,19 @@ impl Signer {
         &self.backend
     }
 
+    /// The verifier build hash of every adapter linked into this signer, in
+    /// adapter-id order: the build this process actually runs, read from
+    /// each adapter's compiled-in manifest, never from an envelope or peer.
+    ///
+    /// Use: signer-core compares these with its roster entry's
+    /// `approved_build_hashes` at open and refuses to start on an unlisted
+    /// build (RFC 0003 §7), then advertises the first one in `Hello`.
+    /// `services/signer-core/tests/network.rs::core_refuses_to_start_on_an_unlisted_build`
+    /// shows the refusal.
+    pub fn verifier_builds(&self) -> Vec<(AdapterId, Hash32)> {
+        self.adapters.iter().map(|(id, adapter)| (id.clone(), adapter.manifest().verifier_build_hash)).collect()
+    }
+
     /// This instance's participant identity (configured at open).
     pub fn identity(&self) -> &SignerIdentity {
         &self.identity

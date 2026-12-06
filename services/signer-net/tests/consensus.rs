@@ -128,6 +128,9 @@ fn config(committee: &Committee, index: usize) -> Config {
         now: now(),
         node_id: committee.roster.body.nodes[index].node_id.clone(),
         transport_key: SigningKey::from_bytes(&[110 + index as u8; 32]),
+        generation: oic_node::unmeasured_identity(&committee.roster, &committee.roster.body.nodes[index].node_id).unwrap().0,
+        build_hash: oic_node::unmeasured_identity(&committee.roster, &committee.roster.body.nodes[index].node_id).unwrap().1,
+        journal: None,
     }
 }
 

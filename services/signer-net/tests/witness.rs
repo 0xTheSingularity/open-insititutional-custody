@@ -66,6 +66,9 @@ fn config(trust: &WitnessTrust, index: u8) -> Config {
         now: NOW,
         node_id: node_id(index),
         transport_key: key(10 + index),
+        generation: oic_node::unmeasured_identity(&trust.rosters[1], &node_id(index)).unwrap().0,
+        build_hash: oic_node::unmeasured_identity(&trust.rosters[1], &node_id(index)).unwrap().1,
+        journal: None,
     }
 }
 

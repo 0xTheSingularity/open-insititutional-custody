@@ -2,7 +2,7 @@
 //! The socket directory must be provisioned privately for the core/net pair;
 //! neither participant nor chain private keys cross this interface.
 
-use crate::{Outbound, SignedHalt, SignerCore};
+use crate::{CoreStatus, Outbound, SessionSummary, SignedHalt, SignerCore};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_domain_types::*;
 use oic_peer_wire::{SessionControl, SessionReply, MAX_BODY_LEN};
@@ -31,6 +31,8 @@ enum Request {
     Deliver { from: NodeId, frame: Bytes },
     Outbound { offset: usize },
     Halt(SignedHalt),
+    Status,
+    Session(SigningSessionId),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +40,8 @@ enum Reply {
     Control(Box<SessionReply>),
     Outbound(Option<(NodeId, Bytes)>),
     Done,
+    Status(CoreStatus),
+    Session(Option<SessionSummary>),
 }
 
 fn failure() -> OicError {
@@ -119,6 +123,8 @@ impl Server {
             Request::Deliver { from, frame } => self.core.deliver(&from, frame.as_slice()).map(|_| Reply::Done),
             Request::Outbound { offset } => Ok(Reply::Outbound(self.core.outbound_at(offset).map(|m| (m.to, Bytes(m.frame))))),
             Request::Halt(command) => self.core.halt(&command).map(|_| Reply::Done),
+            Request::Status => Ok(Reply::Status(self.core.status())),
+            Request::Session(id) => Ok(Reply::Session(self.core.session(&id))),
         };
         write(stream, &response)
     }
@@ -170,9 +176,30 @@ impl Client {
         }
     }
 
+    /// Apply a domain-operator-signed halt or unhalt; see `SignerCore::halt`
+    /// for what it refuses (wrong node/epoch, non-next sequence, expired,
+    /// bad signature). The node API's `POST /v1/node/halt` calls this.
     pub fn halt(&self, command: SignedHalt) -> OicResult<()> {
         match self.call(Request::Halt(command))? {
             Reply::Done => Ok(()),
+            _ => Err(failure()),
+        }
+    }
+
+    /// Read the core's [`CoreStatus`]. A signer's net process calls this
+    /// before starting its transport, to advertise the core's measured
+    /// generation and build in `Hello`.
+    pub fn status(&self) -> OicResult<CoreStatus> {
+        match self.call(Request::Status)? {
+            Reply::Status(status) => Ok(status),
+            _ => Err(failure()),
+        }
+    }
+
+    /// Read the public [`SessionSummary`] of one session, `None` if absent.
+    pub fn session(&self, id: &SigningSessionId) -> OicResult<Option<SessionSummary>> {
+        match self.call(Request::Session(id.clone()))? {
+            Reply::Session(summary) => Ok(summary),
             _ => Err(failure()),
         }
     }

@@ -558,6 +558,9 @@ impl Network {
                             now: now(),
                             node_id: node_id(index),
                             transport_key: key(120 + index as u8),
+                            generation: oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap().0,
+                            build_hash: oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap().1,
+                            journal: None,
                         },
                         PaddingProfile::Disabled,
                     )
@@ -867,11 +870,14 @@ impl Harness {
                 )
                 .unwrap();
                 assert_eq!(report.audit[0].body.action, "node.roster_applied");
+                // Details never carry Class C content: only the fixed
+                // session-abort reasons (RFC 0003 §9) may appear.
                 assert!(
-                    report
-                        .audit
-                        .iter()
-                        .all(|event| event.body.detail.is_empty())
+                    report.audit.iter().all(|event| event.body.detail.is_empty()
+                        || (event.body.action == "signer.session_aborted"
+                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))),
+                    "{:?}",
+                    report.audit.iter().map(|event| (&event.body.action, &event.body.detail)).collect::<Vec<_>>()
                 );
                 report
             })

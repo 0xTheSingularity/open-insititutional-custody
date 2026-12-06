@@ -121,6 +121,9 @@ fn config(local: u8) -> Config {
         now: UnixSeconds(2),
         node_id: id(local),
         transport_key: key(10 + local),
+        generation: Epoch(1),
+        build_hash: Hash32([90; 32]),
+        journal: None,
     }
 }
 

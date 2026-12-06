@@ -57,6 +57,9 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     let audit_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let operator_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let authority_key = random_key();
+    // Network-process journal keys (RFC 0003 §9), distinct from the
+    // signer-core audit keys above (R10).
+    let net_audit_keys: Vec<SigningKey> = (0..NODES).map(|_| random_key()).collect();
     let admin_keys: Vec<(CredentialId, SigningKey)> =
         (1..=3u8).map(|n| (CredentialId::unchecked(format!("dev-admin-{n}")), random_key())).collect();
 
@@ -193,6 +196,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         files::write_canonical(&dir.join("roster.bin"), &roster)?;
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;
         files::write_secret(&dir.join("transport.key"), &transport_keys[index].to_bytes())?;
+        files::write_secret(&dir.join("net-audit.key"), &net_audit_keys[index].to_bytes())?;
         match files::role_of(index) {
             Role::Signer => {
                 files::write_secret(&dir.join("sealing.key"), &sealing[index])?;

@@ -1,6 +1,6 @@
 use crate::{AuthorityReply, AuthorityRequest, SessionControl, SessionReply, WireError, WitnessMessage};
 use oic_canonical_encoding::{canonical_bytes, is_canonical};
-use oic_domain_types::{ApprovalGrant, AuthorityReceipt, AuthorizationEnvelope, Candidate, EvidenceBundle, Hash32, Intent, IssuanceRecord, KeyDescriptor};
+use oic_domain_types::{ApprovalGrant, AuthorityReceipt, AuthorizationEnvelope, Candidate, Epoch, EvidenceBundle, Hash32, Intent, IssuanceRecord, KeyDescriptor};
 use serde::{Deserialize, Serialize};
 
 pub const WIRE_VERSION: u16 = 1;
@@ -204,7 +204,37 @@ pub struct RosterState {
     pub roster_hash: Hash32,
 }
 
-public_body!(RosterState, KeyDescriptor, AuthorityReceipt, IssuanceRecord);
+/// Control-channel `Hello` (RFC 0003 §13.3): the roster a node runs plus the
+/// signer instance generation and verifier build it measured for itself.
+///
+/// Use: the transport encodes one with [`PeerFrameV1::encode_public`] on
+/// [`FrameKind::Control`] and sends it to every admitted peer once a second.
+/// A receiver accepts a peer's `Hello` only when the epoch and hash equal its
+/// own roster, `generation` equals the roster's `signer_instance_generation`
+/// for that peer, and `build_hash` is one of that peer's
+/// `approved_build_hashes` (or [`Hash32::ZERO`] for a node with no verifier
+/// role). Anything else leaves the peer unconverged, so no data channel
+/// opens to a stale generation or an unlisted build. See
+/// `crates/node/tests/sockets.rs::hello_with_stale_generation_or_unlisted_build_never_converges`.
+///
+/// ```
+/// use oic_domain_types::{Epoch, Hash32};
+/// use oic_peer_wire::{FrameKind, Hello, PeerFrameV1};
+/// let hello = Hello { roster_epoch: 0, roster_hash: Hash32([7; 32]), generation: Epoch(1), build_hash: Hash32([9; 32]) };
+/// let frame = PeerFrameV1::encode_public(&hello, 0, FrameKind::Control, 256).unwrap();
+/// let decoded = PeerFrameV1::decode(&frame, 0, FrameKind::Control, 256).unwrap();
+/// assert_eq!(oic_canonical_encoding::from_canonical_bytes::<Hello>(decoded.body()).unwrap(), hello);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub roster_epoch: u64,
+    pub roster_hash: Hash32,
+    pub generation: Epoch,
+    pub build_hash: Hash32,
+}
+
+public_body!(RosterState, Hello, KeyDescriptor, AuthorityReceipt, IssuanceRecord);
 impl sealed::Public for WitnessMessage {
     fn allows_frame(kind: FrameKind) -> bool {
         kind == FrameKind::Audit

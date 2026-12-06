@@ -14,7 +14,8 @@ use oic_crypto_provider::{BackendDescriptor, MessageConvention, PeerMessage, Thr
 use oic_domain_types::*;
 use oic_membership::*;
 use oic_node::{Config, Event, PaddingProfile, Transport};
-use oic_peer_wire::{ExpectedPeerMessage, FrameKind, MAX_BODY_LEN, MessageScope, PeerFrameV1, RosterState, SessionControl, SignedPeerMessage};
+use std::sync::Arc;
+use oic_peer_wire::{ExpectedPeerMessage, FrameKind, Hello, MAX_BODY_LEN, MessageScope, PeerFrameV1, SessionControl, SignedPeerMessage};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -214,6 +215,9 @@ fn config(roster: &SignedRoster, local: u8) -> Config {
         now: UnixSeconds(2),
         node_id: id(local),
         transport_key: key(11 + local),
+        generation: oic_node::unmeasured_identity(roster, &id(local)).unwrap().0,
+        build_hash: oic_node::unmeasured_identity(roster, &id(local)).unwrap().1,
+        journal: None,
     }
 }
 
@@ -464,11 +468,24 @@ fn packet(roster: &SignedRoster, variant: u8, body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// The `Hello` the raw peer (node 5, the gateway) is permitted to send.
 fn hello(roster: &SignedRoster) -> Vec<u8> {
+    hello_for(roster, 5)
+}
+
+/// The `Hello` roster node `index` is permitted to send.
+fn hello_for(roster: &SignedRoster, index: usize) -> Vec<u8> {
+    let node = &roster.body.nodes[index];
+    hello_as(roster, node.signer_instance_generation, node.approved_build_hashes[0])
+}
+
+fn hello_as(roster: &SignedRoster, generation: Epoch, build_hash: Hash32) -> Vec<u8> {
     let body = PeerFrameV1::encode_public(
-        &RosterState {
+        &Hello {
             roster_epoch: roster.body.roster_epoch,
             roster_hash: roster_hash(&roster.body).unwrap(),
+            generation,
+            build_hash,
         },
         roster.body.roster_epoch,
         FrameKind::Control,
@@ -543,6 +560,67 @@ fn real_socket_receiver_enforces_convergence_acl_lower_size_and_rechecks_each_pa
     });
 }
 
+/// RFC 0003 §13.3 Hello (audit 0003-10): a peer advertising a generation
+/// other than its roster pin (a restored snapshot) or a build outside its
+/// `approved_build_hashes` never converges, so no data reaches the node; each
+/// such Hello is counted. The same peer converges once it sends its pinned
+/// generation and an approved build. A node also refuses to start with a
+/// generation or build its own roster entry does not permit.
+#[test]
+fn hello_with_stale_generation_or_unlisted_build_never_converges() {
+    run(|context| async move {
+        let roster = fixture();
+        let mut stale = config(&roster, 0);
+        stale.generation = Epoch(6);
+        assert_eq!(Transport::start(context.child("stale"), stale).err().unwrap().code, ErrorCode::StaleGeneration);
+        let mut unlisted = config(&roster, 0);
+        unlisted.build_hash = Hash32([99; 32]);
+        assert_eq!(Transport::start(context.child("unlisted"), unlisted).err().unwrap().code, ErrorCode::UnsupportedCapability);
+
+        let journal = Arc::new(oic_audit::MemoryAuditLog::new(oic_audit::AuditLogConfig::new(
+            KeyId::unchecked("net-audit"),
+            key(90),
+            Arc::new(oic_authorization_state::ManualClock::new(2)),
+        )));
+        let mut with_journal = config(&roster, 0);
+        with_journal.journal = Some(journal.clone());
+        let mut a = Transport::start_loopback(context.child("a"), with_journal, PaddingProfile::Disabled).unwrap();
+        let mut raw = RawPeer::start(context.child("raw"), &roster, 5, 16, &roster.namespace().unwrap());
+        raw.connected().await;
+        for bad in [hello_as(&roster, Epoch(6), Hash32([66; 32])), hello_as(&roster, Epoch(7), Hash32([99; 32]))] {
+            raw.send(0, bad);
+            raw.send(10, packet(&roster, 1, b"from-an-unconverged-peer"));
+            absent(&mut a).await;
+        }
+        assert!(a.stats().hello_rejected >= 2, "{:?}", a.stats());
+        assert!(!a.stats().converged_peers.contains(&id(5)));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                raw.send(0, hello(&roster));
+                raw.send(10, packet(&roster, 1, b"converged"));
+                if let Ok(Some(event)) = timeout(Duration::from_millis(100), a.recv()).await {
+                    assert_eq!(event.bytes, b"converged");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(a.stats().converged_peers.contains(&id(5)));
+        assert!(a.metrics().contains("oic_transport_hello_rejected_total"));
+        // RFC 0003 §9: a peer block is journaled, signed, after roster_applied.
+        a.sender().block(&id(5)).unwrap();
+        let events = journal.events();
+        let actions: Vec<_> = events.iter().map(|e| e.body.action.as_str()).collect();
+        assert_eq!(actions, ["node.roster_applied", "peer.blocked"]);
+        assert_eq!(events[1].body.detail, "peer=node-5");
+        oic_audit::verify_chain(&events, &journal.verifying_key(), None).unwrap();
+        assert_eq!(a.stats().peers_blocked, 1);
+        raw.shutdown().await;
+        a.shutdown().await.unwrap();
+    });
+}
+
 #[test]
 fn real_socket_secondary_dials_primary_and_only_receives_authorized_audit() {
     run(|context| async move {
@@ -568,8 +646,12 @@ fn real_socket_secondary_dials_primary_and_only_receives_authorized_audit() {
 
 #[test]
 fn real_socket_unknown_key_foreign_namespace_and_unregistered_source_ip_do_not_connect() {
+    use tracing_subscriber::prelude::*;
+    // Process-wide; other tests in this binary may only add to the count.
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(oic_node::handshake_failure_layer()));
     run(|context| async move {
         for mode in 0..3 {
+            let failures_before = oic_node::handshake_failures();
             let mut roster = fixture();
             if mode == 2 {
                 roster.body.nodes[5]
@@ -622,6 +704,11 @@ fn real_socket_unknown_key_foreign_namespace_and_unregistered_source_ip_do_not_c
                 "rejected identity/namespace/IP completed a channel: mode {mode}"
             );
             absent(&mut a).await;
+            if mode == 1 {
+                // RFC 0003 §9: the failed foreign-namespace handshakes are counted.
+                assert!(a.stats().handshake_failures > failures_before, "foreign-namespace handshake failures were not counted");
+                assert!(a.metrics().contains("oic_transport_handshake_failures_total"));
+            }
             raw.shutdown().await;
             a.shutdown().await.unwrap();
         }
@@ -722,7 +809,7 @@ async fn capture_data(
 ) -> Vec<u8> {
     timeout(Duration::from_secs(90), async {
         loop {
-            raw.send(0, hello(roster));
+            raw.send(0, hello_for(roster, 1));
             match sender.send(&id(1), channel, frame.to_vec()).await {
                 Ok(()) => break,
                 Err(e) if matches!(e.code, ErrorCode::RosterMismatch | ErrorCode::Conflict) => {

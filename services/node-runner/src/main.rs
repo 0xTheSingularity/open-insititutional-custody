@@ -153,6 +153,26 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) ->
         _ => None,
     };
 
+    // Hello advertises the generation and build the signer-core measured;
+    // nodes without a core advertise their roster entry.
+    let (generation, build_hash) = match &core_client {
+        Some(core) => {
+            let status = core.status()?;
+            (status.generation, status.build_hash)
+        }
+        None => oic_node::unmeasured_identity(&roster, &node_id).ok_or_else(|| OicError::new(ErrorCode::PeerNotAdmitted, "node is not in its roster"))?,
+    };
+    // The network process keeps its own signed journal (peer blocks, roster
+    // applied), under a key distinct from the signer-core audit key.
+    let journal: Arc<dyn oic_audit::AuditLog> = Arc::new(oic_audit::FileAuditLog::open(
+        dir.join("net-audit"),
+        Some(0),
+        oic_audit::AuditLogConfig::new(
+            KeyId::unchecked(format!("dev-net-audit-{}", config.index)),
+            SigningKey::from_bytes(&files::read_key32(dir, "net-audit.key")?),
+            Arc::new(SystemClock),
+        ),
+    )?);
     let runtime_dir = dir.join("runtime");
     let cfg = cruntime::Config::default().with_storage_directory(&runtime_dir);
     let role = config.role;
@@ -171,6 +191,9 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) ->
                 now: wall_clock(),
                 node_id: node_id.clone(),
                 transport_key,
+                generation,
+                build_hash,
+                journal: Some(journal),
             },
         )?;
         let sender = transport.sender();
