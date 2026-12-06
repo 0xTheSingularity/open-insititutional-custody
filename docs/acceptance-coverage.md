@@ -40,10 +40,10 @@ uncited test may still cover a scenario.
 | A24 | Token-2022 mint has unknown hook/delegate extension | `crates/adapter-solana/tests/adapter.rs` |
 | A25 | Bitcoin attacker labels external output as change | `crates/adapter-bitcoin/src/descriptor.rs`<br>`crates/adapter-bitcoin/src/lib.rs`<br>`crates/adapter-bitcoin/tests/adapter.rs` |
 | A26 | Bitcoin unauthorized sighash mode or misleading input value | `crates/adapter-bitcoin/src/lib.rs`<br>`crates/adapter-bitcoin/tests/adapter.rs` |
-| A27 | Cosmos unknown message/authz hidden in a batch | `crates/adapter-cosmos/src/lib.rs`<br>`crates/adapter-cosmos/tests/adapter.rs` |
-| A28 | Sui stale/conflicting object or altered gas owner | `crates/adapter-sui/src/lib.rs`<br>`crates/adapter-sui/tests/adapter.rs` |
-| A29 | Aptos changes fee payer, signer set, expiration, or chain ID | `crates/adapter-aptos/src/lib.rs`<br>`crates/adapter-aptos/tests/adapter.rs` |
-| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/evm.rs` |
+| A27 | Cosmos unknown message/authz hidden in a batch | `crates/adapter-cosmos/src/lib.rs`<br>`crates/adapter-cosmos/tests/adapter.rs`<br>`crates/chain-simulator/src/lib.rs` |
+| A28 | Sui stale/conflicting object or altered gas owner | `crates/adapter-sui/src/lib.rs`<br>`crates/adapter-sui/tests/adapter.rs`<br>`crates/chain-simulator/tests/sui.rs` |
+| A29 | Aptos changes fee payer, signer set, expiration, or chain ID | `crates/adapter-aptos/src/lib.rs`<br>`crates/adapter-aptos/tests/adapter.rs`<br>`crates/chain-simulator/tests/aptos.rs` |
+| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/aptos.rs`<br>`crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/cosmos.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/sui.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/cosmos_move.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A31 | Reorg reverses previously observed inclusion | `crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/tests/bitcoin.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A32 | Loss of a permitted signer domain | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` |
 | A33 | Removed signer retains old material | **no reference** |
@@ -59,11 +59,12 @@ uncited test may still cover a scenario.
 
 ## The ids with no reference, triaged
 
-**Chain families without adapters (3).** A27 (Cosmos), A28 (Sui) and A29
-(Aptos) test adapters that do not exist on this branch yet; RFC 0002 Gate E
-work builds them separately. A25 and A26 (Bitcoin) left this list when
-`crates/adapter-bitcoin` landed: its `tests/adapter.rs` cites both, as the
-table above shows.
+**Chain families without adapters (2).** A25 and A26 (Bitcoin) test an
+adapter that does not exist yet. They become reachable when RFC 0002 Gate E
+adds that chain, not before. A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
+this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
+`oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
+or `a29_` test that rejects every variant the row names.
 
 **Operational scope not built yet (1).** A33 (removed signer's residual
 authority) needs share refresh or forced migration, a reserved design decision
