@@ -379,9 +379,19 @@ async function route(
 
   if (path === "migrations" && method === "GET") {
     requireCapability(principal, "funds.read");
+    // To list manifests to a vault-scoped principal, keep only those whose
+    // target deposit address belongs to one of its vaults; an unscoped
+    // principal sees every manifest without a custody read.
+    let vaultOf: Map<string, string> | null = null;
+    if (!principal.vaults.includes("*")) {
+      const ops = await (await custody(env)).exported();
+      vaultOf = new Map(ops.deposits.map((d) => [d.deposit_address_id, d.vault_id]));
+    }
     return {
       status: 200,
-      body: listRecords<Manifest>(db, "migration").map((r) => ({ ...r.value, revision: r.revision })),
+      body: listRecords<Manifest>(db, "migration")
+        .filter((r) => !vaultOf || vaultAllowed(principal, vaultOf.get(r.value.target_deposit_address_id) ?? ""))
+        .map((r) => ({ ...r.value, revision: r.revision })),
     };
   }
   if (parts[0] === "migrations") return migration(db, principal, path, parts, body, env);
@@ -472,6 +482,11 @@ async function migration(
   if (!saved) throw new RouteError(422, "No such migration manifest.");
   const manifest = structuredClone(saved.value);
   const target = targets.find((t) => t.deposit.deposit_address_id === manifest.target_deposit_address_id);
+  // To act on an existing manifest (edit a row, instruct, acknowledge, link a
+  // receipt or approve), the principal must be scoped to its target vault; a
+  // target no longer in the export is allowed only to unscoped principals.
+  if (!vaultAllowed(principal, target?.deposit.vault_id ?? ""))
+    throw new RouteError(403, "The target address belongs to a vault outside your scope.");
   const canary = manifest.rows.find((r) => r.canary)!;
   let action = "";
   if (approve) {

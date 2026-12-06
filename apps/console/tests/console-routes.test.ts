@@ -235,6 +235,40 @@ test("migration: one canary, receipt must match exactly, and the owner cannot ap
   );
 });
 
+test("migration: a person scoped to another vault cannot see or act on the manifest", async (t) => {
+  const { directory, call } = await setup(t);
+  const owner = signIn(directory);
+  const elsewhere = signIn(directory, ["security_admin", "treasury_operator"], ["vault-a"]);
+  const inScope = signIn(directory, ["viewer"], ["vault"]);
+  assert.equal((await call(owner, "workspace", "PUT", { name: "Test", base_revision: 0 })).status, 200);
+  const csv = `network,address,label\nethereum-sepolia,${source},Old custodian A`;
+  assert.equal((await call(owner, "inventory", "PUT", { csv, base_revision: 1 })).status, 200);
+  const created = await call(owner, "migrations", "POST", {
+    name: "Move A",
+    purpose: "exit",
+    target_deposit_address_id: "deposit-1",
+    asset_id: "eth",
+    rows: [{ source_network: "ethereum-sepolia", source_address: source, amount_base_units: "500", external_reference: "r", canary: true }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = created.body.manifest_id as string;
+  const base_revision = created.body.revision as number;
+  for (const [method, path, body] of [
+    ["PUT", "rows/1", { amount_base_units: "1", external_reference: "x" }],
+    ["POST", "rows/1/instruct", {}],
+    ["POST", "rows/1/source-ack", { reference: "x" }],
+    ["POST", "rows/1/receipt", { movement_id: "exact" }],
+    ["POST", "approve", {}],
+  ] as const) {
+    const r = await call(elsewhere, `migrations/${id}/${path}`, method, { ...body, base_revision });
+    assert.equal(r.status, 403, `${method} ${path}`);
+    assert.match(r.body.error, /outside your scope/);
+  }
+  assert.deepEqual((await call(elsewhere, "migrations")).body, []);
+  const seen = (await call(inScope, "migrations")).body as unknown as { manifest_id: string; revision: number }[];
+  assert.deepEqual(seen.map((m) => [m.manifest_id, m.revision]), [[id, base_revision]], "unchanged and visible in scope");
+});
+
 test("policy drafts start from the active epoch, reject invalid content and never activate", async (t) => {
   const { directory, call } = await setup(t);
   const admin = signIn(directory, ["security_admin"]);
