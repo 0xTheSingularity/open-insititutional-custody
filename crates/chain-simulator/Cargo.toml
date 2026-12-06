@@ -11,6 +11,7 @@ oic-canonical-encoding = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }

@@ -38,6 +38,7 @@
 //! tx_id_n [|| fork_be])`, where the fork counter is appended only once the
 //! chain has been reorganised at least once (see [`block_hash`]).
 
+pub mod bitcoin;
 pub mod clock;
 pub mod evm;
 pub mod solana;
