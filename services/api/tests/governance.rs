@@ -318,7 +318,7 @@ async fn widening_policy_is_scheduled_and_narrowing_policy_is_immediate() {
 
 #[tokio::test]
 async fn enrolled_wallet_is_inactive_until_its_proposal_activates() {
-    let (world, evm, _dir, _api, app) = setup(0);
+    let (world, evm, _dir, api, app) = setup(0);
     let c = &evm.chain;
     let mut wallet = c.wallet.clone();
     wallet.chain_wallet_id = ChainWalletId::unchecked("wallet-enrolled-2");
@@ -334,6 +334,12 @@ async fn enrolled_wallet_is_inactive_until_its_proposal_activates() {
     // of institution-wide routes, so creating one is refused.
     let unprovisioned = Vault { vault_id: VaultId::unchecked("vault-2"), ..vault() };
     assert_eq!(call(&app, "POST", "/v1/vaults", "admin", Some(serde_json::to_value(&unprovisioned).unwrap())).await.0, StatusCode::FORBIDDEN);
+    // Domain-local provisioning extends the credential, after which it may create the vault.
+    assert!(api.provision_vault(&CredentialId::unchecked("nobody"), &unprovisioned.vault_id).is_err());
+    api.provision_vault(&CredentialId::unchecked("api-admin"), &unprovisioned.vault_id).unwrap();
+    let (status, created) = call(&app, "POST", "/v1/vaults", "admin", Some(serde_json::to_value(&unprovisioned).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(call(&app, "POST", "/v1/vaults", "only-administer", Some(serde_json::to_value(&unprovisioned).unwrap())).await.0, StatusCode::FORBIDDEN, "the grant is per credential");
     let provisioned = Vault { vault_id: VaultId::unchecked("vault-3"), ..vault() };
     let (status, created) = call(&app, "POST", "/v1/vaults", "admin", Some(serde_json::to_value(&provisioned).unwrap())).await;
     assert_eq!((status, created), (StatusCode::OK, serde_json::to_value(&provisioned).unwrap()));

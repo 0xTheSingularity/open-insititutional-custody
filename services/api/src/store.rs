@@ -36,7 +36,8 @@ impl ApiStore {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS api_scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), institution TEXT NOT NULL, environment TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS api_intents (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS api_records (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (kind, id));")
+            CREATE TABLE IF NOT EXISTS api_records (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (kind, id));
+            CREATE TABLE IF NOT EXISTS api_vault_grants (credential TEXT NOT NULL, vault TEXT NOT NULL, PRIMARY KEY (credential, vault));")
             .map_err(storage)?;
         db.execute(
             "INSERT INTO api_scope VALUES (1,?1,?2) ON CONFLICT(singleton) DO NOTHING",
@@ -194,5 +195,24 @@ impl ApiStore {
             return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
         }
         Ok(())
+    }
+
+    /// Record that `credential` also covers `vault` (see `Api::provision_vault`).
+    pub(crate) fn grant_vault(&self, credential: &CredentialId, vault: &VaultId) -> OicResult<()> {
+        self.db
+            .lock()
+            .execute("INSERT INTO api_vault_grants (credential,vault) VALUES (?1,?2) ON CONFLICT DO NOTHING", params![credential.as_str(), vault.as_str()])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Whether `credential` was granted `vault` by `grant_vault`.
+    pub(crate) fn has_vault_grant(&self, credential: &CredentialId, vault: &VaultId) -> OicResult<bool> {
+        self.db
+            .lock()
+            .query_row("SELECT 1 FROM api_vault_grants WHERE credential=?1 AND vault=?2", params![credential.as_str(), vault.as_str()], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(storage)
     }
 }

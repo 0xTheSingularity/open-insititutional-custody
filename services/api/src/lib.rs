@@ -139,9 +139,11 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Check the active credential roster for the requested vault and permission.
-    /// Returns `ScopeMismatch` if the store and authority scopes differ or the
-    /// credential no longer has access. Retained copies of a credential do not
-    /// preserve access after removal from the roster.
+    /// A credential covers a vault listed in its `vaults` or granted with
+    /// [`Self::provision_vault`]. Returns `ScopeMismatch` if the store and
+    /// authority scopes differ or the credential no longer has access.
+    /// Retained copies of a credential do not preserve access after removal
+    /// from the roster.
     pub fn authorize(
         &self,
         principal: &ApiCredential,
@@ -153,17 +155,42 @@ impl<S: AuthorityStore> Api<S> {
             .check_scope(&config.institution_id, &config.environment_id)?;
         // Recheck the active roster instead of trusting a previously cloned
         // principal if an application retains it across credential rotation.
-        if !self.credentials.iter().any(|c| {
+        let Some(c) = self.credentials.iter().find(|c| {
             c.token_hash == principal.token_hash
                 && c.credential_id == principal.credential_id
-                && c.vaults.contains(vault)
                 && c.scopes.iter().any(|s| s.grants(scope))
-        }) {
+        }) else {
+            return Err(OicError::scope(
+                "credential lacks the requested vault/scope",
+            ));
+        };
+        if !c.vaults.contains(vault) && !self.store.has_vault_grant(&c.credential_id, vault)? {
             return Err(OicError::scope(
                 "credential lacks the requested vault/scope",
             ));
         }
         Ok(())
+    }
+
+    /// Extend a rostered credential to one more vault, with the scopes it
+    /// already holds, and persist the grant in the API store.
+    ///
+    /// How to use: this is domain-local credential provisioning, deliberately
+    /// not an HTTP route of this crate. A deployment calls it from its own
+    /// provisioning path before `POST /v1/vaults` for that vault id (which
+    /// requires `administer` on the new id), as `oic-service-local-stack`'s
+    /// `POST /local/v1/vaults` does. Repeating a grant is a no-op. Returns
+    /// `NotFound` for a credential id absent from the roster and
+    /// `InvalidRequest` for an invalid vault id. Removing the credential from
+    /// the roster removes its grants' effect.
+    pub fn provision_vault(&self, credential_id: &CredentialId, vault: &VaultId) -> OicResult<()> {
+        if !self.credentials.iter().any(|c| &c.credential_id == credential_id) {
+            return Err(missing("credential"));
+        }
+        if VaultId::new(vault.to_string()).is_none() {
+            return Err(OicError::invalid_request("vault id"));
+        }
+        self.store.grant_vault(credential_id, vault)
     }
 
     /// Return a stored intent after checking access to its vault for `scope`.
