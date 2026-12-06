@@ -1,4 +1,4 @@
-use crate::{AuthorityReply, AuthorityRequest, ContentMessage, SessionControl, SessionReply, WireError, WitnessMessage};
+use crate::{AuthorityReply, AuthorityRequest, ContentMessage, ProposalReply, ProposalRequest, SessionControl, SessionReply, VerificationReply, VerificationRequest, WireError, WitnessMessage};
 use oic_canonical_encoding::{canonical_bytes, is_canonical};
 use oic_domain_types::{ApprovalGrant, AuthorityReceipt, AuthorizationEnvelope, Candidate, Epoch, EvidenceBundle, Hash32, Intent, IssuanceRecord, KeyDescriptor};
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,17 @@ confidential_body!(FrameKind::Content | FrameKind::AuthorityRpc =>
     SessionReply,
     ContentMessage
 );
-confidential_body!(FrameKind::AuthorityRpc => AuthorityRequest, AuthorityReply);
+confidential_body!(FrameKind::AuthorityRpc => AuthorityRequest, AuthorityReply, ProposalRequest, ProposalReply);
+confidential_body!(FrameKind::Content => VerificationRequest);
+impl sealed::Public for VerificationReply {
+    fn allows_frame(kind: FrameKind) -> bool {
+        kind == FrameKind::Attestation
+    }
+    fn validate_public(&self) -> Result<(), WireError> {
+        if self.is_public() { Ok(()) } else { Err(WireError::InvalidBody) }
+    }
+}
+impl PublicBody for VerificationReply {}
 
 /// Borrowed Class P/C frame. Decode checks all header expectations before CBOR
 /// parsing; body bytes are borrowed, never copied according to a declared length.

@@ -4779,6 +4779,7 @@ dependencies = [
  "oic-domain-types",
  "oic-membership",
  "oic-policy-kernel",
+ "oic-replicated-authority",
  "oic-signer",
  "serde",
 ]
