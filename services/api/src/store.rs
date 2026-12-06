@@ -35,7 +35,8 @@ impl ApiStore {
             .map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS api_scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), institution TEXT NOT NULL, environment TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS api_intents (id TEXT PRIMARY KEY, body TEXT NOT NULL);")
+            CREATE TABLE IF NOT EXISTS api_intents (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS api_records (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (kind, id));")
             .map_err(storage)?;
         db.execute(
             "INSERT INTO api_scope VALUES (1,?1,?2) ON CONFLICT(singleton) DO NOTHING",
@@ -135,6 +136,62 @@ impl ApiStore {
                 ErrorCode::Conflict,
                 "intent changed concurrently; read its current state",
             ));
+        }
+        Ok(())
+    }
+
+    /// Load one configuration record (`kind` is `vault`, `wallet`,
+    /// `destination`, `proposal`, or `webhook`). Returns `Ok(None)` when absent,
+    /// `RecoveryRequired` when the stored JSON no longer decodes, and
+    /// `AuthorityUnavailable` on a database error.
+    pub(crate) fn record<T: serde::de::DeserializeOwned>(&self, kind: &str, id: &str) -> OicResult<Option<T>> {
+        let body: Option<String> = self
+            .db
+            .lock()
+            .query_row("SELECT body FROM api_records WHERE kind=?1 AND id=?2", params![kind, id], |row| row.get(0))
+            .optional()
+            .map_err(storage)?;
+        body.map(|b| serde_json::from_str(&b).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt"))))
+            .transpose()
+    }
+
+    /// Every record of `kind`, ordered by id. Errors as for [`Self::record`].
+    pub(crate) fn records<T: serde::de::DeserializeOwned>(&self, kind: &str) -> OicResult<Vec<T>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare("SELECT body FROM api_records WHERE kind=?1 ORDER BY id").map_err(storage)?;
+        let rows = stmt.query_map([kind], |row| row.get::<_, String>(0)).map_err(storage)?;
+        rows.map(|r| {
+            let body = r.map_err(storage)?;
+            serde_json::from_str(&body).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt")))
+        })
+        .collect()
+    }
+
+    /// Insert a record unless one already exists under `(kind, id)`, and
+    /// return what is stored afterwards, so a caller can compare it with what
+    /// it tried to write (equal: idempotent repeat; different: conflict).
+    pub(crate) fn insert_record<T: serde::Serialize + serde::de::DeserializeOwned>(&self, kind: &str, id: &str, value: &T) -> OicResult<T> {
+        let body = serde_json::to_string(value).map_err(storage)?;
+        self.db
+            .lock()
+            .execute("INSERT INTO api_records (kind,id,body) VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO NOTHING", params![kind, id, body])
+            .map_err(storage)?;
+        self.record(kind, id)?.ok_or_else(|| OicError::internal("inserted API record vanished"))
+    }
+
+    /// Compare-and-swap one record from `old` to `new`. Returns `Conflict`
+    /// when the stored body is no longer `old`, so two API processes cannot
+    /// both apply one configuration step.
+    pub(crate) fn replace_record<T: serde::Serialize>(&self, kind: &str, id: &str, old: &T, new: &T) -> OicResult<()> {
+        let old_body = serde_json::to_string(old).map_err(storage)?;
+        let new_body = serde_json::to_string(new).map_err(storage)?;
+        let count = self
+            .db
+            .lock()
+            .execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3 AND body=?4", params![new_body, kind, id, old_body])
+            .map_err(storage)?;
+        if count != 1 {
+            return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
         }
         Ok(())
     }

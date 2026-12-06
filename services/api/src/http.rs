@@ -64,7 +64,7 @@ fn require_scope<S: AuthorityStore>(
     let held = api.credentials.iter().any(|c| {
         c.token_hash == p.token_hash
             && c.credential_id == p.credential_id
-            && c.scopes.contains(&scope)
+            && c.scopes.iter().any(|s| s.grants(scope))
     });
     if held {
         Ok(())
@@ -129,11 +129,193 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/operations/{id}", get(operation::<S>))
         .route("/v1/operations/{id}/refresh", post(refresh::<S>))
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
+        .route("/v1/wallets/{id}", get(wallet::<S>))
         .route("/v1/wallets/{id}/balances", get(balances::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
+        .route("/v1/vaults", post(create_vault::<S>))
+        .route("/v1/vaults/{id}/wallets", post(enroll_wallet::<S>))
+        .route("/v1/vaults/{id}/freeze", post(freeze_vault::<S>))
+        .route("/v1/vaults/{id}/unfreeze", post(unfreeze_vault::<S>))
+        .route("/v1/halt", post(halt::<S>))
+        .route("/v1/halt/lift", post(lift_halt::<S>))
+        .route("/v1/destinations/proposals", post(propose_destination::<S>))
+        .route("/v1/policies/proposals", post(propose_policy::<S>))
+        .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
+        .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
+        .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
+        .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
+        .route("/v1/reconciliation/corrections", post(correct_journal::<S>))
+        .route("/v1/webhooks", post(subscribe_webhook::<S>))
+        .route("/v1/webhooks/{id}", get(webhook::<S>))
         .layer(DefaultBodyLimit::max(1_048_576))
         .with_state(api)
+}
+
+/// Shared shape of every authenticated JSON-body POST: authenticate, reject a
+/// credential that holds `scope` on no vault before parsing (HTTP 403 whatever
+/// the body), parse `B`, then run `f` off the async worker. `f` repeats the
+/// vault-specific scope check inside the domain call.
+async fn post_body<S, B, R>(
+    api: Arc<Api<S>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+    scope: Scope,
+    what: &str,
+    f: impl FnOnce(&Api<S>, &ApiCredential, B) -> OicResult<R> + Send + 'static,
+) -> Result<Json<R>, HttpError>
+where
+    S: AuthorityStore + 'static,
+    B: serde::de::DeserializeOwned + Send + 'static,
+    R: Serialize + Send + 'static,
+{
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, scope)?;
+    let parsed: B = parse_json(what, &headers, body)?;
+    blocking(move || f(&api, &p, parsed)).await
+}
+
+type JsonBody = Result<axum::body::Bytes, BytesRejection>;
+
+/// `POST /v1/vaults` (administer on every vault): create a vault.
+async fn create_vault<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<Vault>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "vault", |a, p, v| a.create_vault(p, v)).await
+}
+/// `POST /v1/vaults/{id}/wallets` (administer on the vault): propose enrolling a wallet.
+async fn enroll_wallet<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "wallet enrollment", move |a, p, r: WalletEnrollmentRequest| {
+        a.enroll_wallet(p, &VaultId::unchecked(id), r.wallet, r.key)
+    })
+    .await
+}
+/// `POST /v1/vaults/{id}/freeze` (recover on the vault, plus a responder signature).
+async fn freeze_vault<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<FreezeReceipt>, HttpError> {
+    post_body(api, headers, body, Scope::Recover, "freeze", move |a, p, r| a.freeze_vault(p, &VaultId::unchecked(id), r)).await
+}
+/// `POST /v1/vaults/{id}/unfreeze` (administer on the vault, plus the admin quorum).
+async fn unfreeze_vault<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<u64>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "unfreeze", move |a, p, r: UnfreezeRequest| {
+        a.unfreeze(p, oic_authorization_state::FreezeScope::Vault { vault_id: VaultId::unchecked(id) }, r.signatures)
+    })
+    .await
+}
+/// `POST /v1/halt` (recover on every vault, plus a responder signature): global freeze.
+async fn halt<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<FreezeReceipt>, HttpError> {
+    post_body(api, headers, body, Scope::Recover, "halt", |a, p, r| a.halt(p, r)).await
+}
+/// `POST /v1/halt/lift` (administer on every vault, plus the admin quorum).
+async fn lift_halt<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<u64>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "unfreeze", |a, p, r: UnfreezeRequest| {
+        a.unfreeze(p, oic_authorization_state::FreezeScope::Global, r.signatures)
+    })
+    .await
+}
+/// `POST /v1/destinations/proposals` (administer on every vault).
+async fn propose_destination<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "destination", |a, p, d| a.propose_destination(p, d)).await
+}
+/// `POST /v1/policies/proposals` (administer on every vault).
+async fn propose_policy<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "policy", |a, p, b| a.propose_policy(p, b)).await
+}
+/// `POST /v1/recovery-ceremonies/proposals` (recover on every vault using the key).
+async fn propose_recovery<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Recover, "recovery ceremony", |a, p, c| a.propose_recovery_ceremony(p, c)).await
+}
+/// `GET /v1/configuration-proposals/{id}` (read on the governed vaults).
+async fn configuration_proposal<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.configuration_proposal(&p, &id)).await
+}
+/// `POST /v1/configuration-proposals/{id}/approvals` (administer; body is one admin signature).
+async fn approve_configuration<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "administrative signature", move |a, p, s| a.approve_configuration(p, &id, s)).await
+}
+/// `POST /v1/configuration-proposals/{id}/activate` (administer): apply a due scheduled change.
+async fn activate_configuration<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Administer)?;
+    blocking(move || api.activate_configuration(&p, &id)).await
+}
+/// `POST /v1/reconciliation/corrections` (reconcile on the wallet's vault).
+async fn correct_journal<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<JournalEntryId>, HttpError> {
+    post_body(api, headers, body, Scope::Reconcile, "journal correction", |a, p, r| a.correct_journal(p, r)).await
+}
+/// `POST /v1/webhooks` (audit on every vault): subscribe to signed events.
+async fn subscribe_webhook<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<WebhookSubscription>, HttpError> {
+    post_body(api, headers, body, Scope::Audit, "webhook", |a, p, r| a.subscribe_webhook(p, r)).await
+}
+/// `GET /v1/webhooks/{id}` (audit on every vault): a subscription and its cursor.
+async fn webhook<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<WebhookSubscription>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.webhook(&p, &id)).await
+}
+/// `GET /v1/wallets/{id}` (read on the wallet's vault): the wallet, including
+/// an API enrollment that is not yet active (`active: false`).
+async fn wallet<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ChainWallet>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || {
+        let (wallet, _) = api.wallet(&ChainWalletId::unchecked(id))?;
+        api.authorize(&p, &wallet.vault_id, Scope::Read)?;
+        Ok(wallet)
+    })
+    .await
 }
 
 /// Create an intent using a required Idempotency-Key header and propose access.
@@ -236,7 +418,8 @@ async fn operation<S: AuthorityStore + 'static>(
         Ok(json!({ "operation_family_id": id, "lifecycle": api.lifecycle(&id)?, "issuance": api.coordinator.store().operation(&id), "submission": api.broadcaster.record(&id)? }))
     }).await
 }
-/// Poll chain evidence with submit access and publish the updated operation state.
+/// Poll chain evidence with broadcast access (a submit credential also
+/// qualifies) and publish the updated operation state.
 /// An absent intake record skips publication; other lookup and publication
 /// errors propagate.
 async fn refresh<S: AuthorityStore + 'static>(
@@ -246,7 +429,7 @@ async fn refresh<S: AuthorityStore + 'static>(
 ) -> Result<Json<LifecycleState>, HttpError> {
     let p = principal(&api, &headers)?;
     blocking(move || {
-        let id = operation_scope(&api, &p, &id, Scope::Submit)?;
+        let id = operation_scope(&api, &p, &id, Scope::Broadcast)?;
         let state = api.broadcaster.poll(&id)?;
         let intent = api
             .coordinator

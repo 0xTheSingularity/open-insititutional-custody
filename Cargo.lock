@@ -4376,6 +4376,7 @@ dependencies = [
  "oic-service-reconciler",
  "oic-signer",
  "parking_lot",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",

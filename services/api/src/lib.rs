@@ -2,10 +2,14 @@
 //! arbitrary digest, or skips the builder, policy, authority, and signer path.
 //! Mount behind institution-controlled TLS; bearer credentials are explicit,
 //! scoped capabilities, not approval grants. No production launcher is implied.
+mod governance;
 mod http;
 mod store;
+mod webhooks;
+pub use governance::*;
 pub use http::router;
 pub use store::ApiStore;
+pub use webhooks::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_approval_verifier::{verify_grant, ApproverCredential};
@@ -23,13 +27,42 @@ use oic_service_reconciler::Reconciler;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A capability an API bearer credential holds on its vaults (RFC 0001 §13.3).
+///
+/// How to use: give each credential only the role it serves, as
+/// `ApiCredential { scopes: vec![Scope::Audit], .. }` for an auditor. Roles:
+/// `propose` creates and cancels intents; `approve` records signed grants;
+/// `submit` dispatches approved intents (and may refresh them); `broadcast`
+/// polls chain evidence for operations (`POST /v1/operations/{id}/refresh`);
+/// `administer` creates vaults, proposes and signs configuration changes;
+/// `audit` reads everything including event replay, export, and webhook
+/// subscriptions; `reconcile` posts signed journal corrections; `recover`
+/// freezes a vault and proposes key ceremonies; `read` is plain read access.
+/// A scope gates a route only: transaction approval still needs signed
+/// grants and configuration still needs administrative signatures. See
+/// [`Scope::grants`] for the implied scopes and the
+/// `every_scope_reaches_only_its_routes` test in `tests/governance.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Read,
     Propose,
     Approve,
     Submit,
+    Broadcast,
+    Administer,
+    Audit,
+    Reconcile,
+    Recover,
+}
+
+impl Scope {
+    /// Whether holding `self` satisfies a route that requires `required`:
+    /// itself, plus `audit` satisfies `read`, and `submit` satisfies
+    /// `broadcast` (a submitter may poll what it submitted).
+    pub fn grants(self, required: Scope) -> bool {
+        self == required || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast))
+    }
 }
 
 /// Store only a SHA-256 digest of a randomly generated bearer token. Token
@@ -124,7 +157,7 @@ impl<S: AuthorityStore> Api<S> {
             c.token_hash == principal.token_hash
                 && c.credential_id == principal.credential_id
                 && c.vaults.contains(vault)
-                && c.scopes.contains(&scope)
+                && c.scopes.iter().any(|s| s.grants(scope))
         }) {
             return Err(OicError::scope(
                 "credential lacks the requested vault/scope",
@@ -252,28 +285,27 @@ impl<S: AuthorityStore> Api<S> {
             destination_version,
             ..
         } = &intent.operation;
-        let wallet = c
-            .wallets
-            .get(&intent.chain_wallet_id)
-            .ok_or_else(|| missing("wallet"))?;
+        let (wallet, key) = self.wallet(&intent.chain_wallet_id)?;
+        if !wallet.active || wallet.vault_id != intent.vault_id {
+            return Err(OicError::policy_denied(
+                "wallet is not an active wallet of this vault; an enrolled wallet activates only after its configuration proposal",
+            ));
+        }
+        let wallet = &wallet;
         let profile = c
             .profiles
             .get(&intent.chain_profile_id)
             .ok_or_else(|| missing("profile"))?;
         let asset = c.assets.get(asset_id).ok_or_else(|| missing("asset"))?;
-        let destination = c
-            .destinations
-            .get(&(destination_id.clone(), *destination_version))
+        let versions = self.destination_versions(destination_id)?;
+        let destination = versions
+            .iter()
+            .find(|d| d.version == *destination_version)
             .ok_or_else(|| missing("destination version"))?;
         // Fail closed on superseded destinations: an older admin-signed
         // version (for example a replaced address) must not stay proposable
         // once a newer version is enrolled.
-        let newest = c
-            .destinations
-            .range((destination_id.clone(), 0)..=(destination_id.clone(), u32::MAX))
-            .map(|((_, v), _)| *v)
-            .max()
-            .unwrap_or(*destination_version);
+        let newest = versions.last().map_or(*destination_version, |d| d.version);
         if *destination_version < newest {
             return Err(OicError::policy_denied(format!(
                 "destination {destination_id:?} version {destination_version} is superseded by enrolled version {newest}; propose against the current version"
@@ -305,17 +337,9 @@ impl<S: AuthorityStore> Api<S> {
                 .as_ref(),
             &BuildInputs {
                 intent: intent.clone(),
-                vault: c
-                    .vaults
-                    .get(&intent.vault_id)
-                    .ok_or_else(|| missing("vault"))?
-                    .clone(),
+                vault: self.vault(&intent.vault_id)?,
                 wallet: wallet.clone(),
-                key: c
-                    .keys
-                    .get(&wallet.key_id)
-                    .ok_or_else(|| missing("key descriptor"))?
-                    .clone(),
+                key,
                 asset: asset.clone(),
                 destination: destination.clone(),
                 profile: profile.clone(),
@@ -445,11 +469,6 @@ impl<S: AuthorityStore> Api<S> {
         }
         let policy = &old.built.package.policy;
         let authority = self.coordinator.authority();
-        let windows: Vec<_> = policy
-            .rules
-            .iter()
-            .flat_map(|r| r.rolling_limits.iter().map(|l| l.window_seconds))
-            .collect();
         let assets: Vec<_> = old
             .built
             .verified
@@ -458,8 +477,24 @@ impl<S: AuthorityStore> Api<S> {
             .iter()
             .map(|o| o.asset_id.clone())
             .collect();
-        let exposure =
-            authority.exposure_view(&old.intent.vault_id, &assets, &windows, self.clock.now())?;
+        let mut fee_networks: Vec<_> = old
+            .built
+            .verified
+            .claims
+            .native_fees
+            .iter()
+            .map(|f| f.network_id.clone())
+            .chain([old.built.package.asset.network_id.clone()])
+            .collect();
+        fee_networks.sort();
+        fee_networks.dedup();
+        let exposure = authority.policy_exposure_view(
+            &old.intent.vault_id,
+            policy,
+            &assets,
+            &fee_networks,
+            self.clock.now(),
+        )?;
         let enrolled = authority.approval_credentials()?;
         let evaluation = builder::evaluate(
             &old.built,
@@ -499,12 +534,7 @@ impl<S: AuthorityStore> Api<S> {
                 return Err(OicError::policy_denied(detail));
             }
         }
-        let participants = self
-            .catalog
-            .participants
-            .get(&old.built.package.key.key_id)
-            .ok_or_else(|| missing("enrolled signing participant set"))?
-            .clone();
+        let participants = self.participants(&old.built.package.key)?;
         let profile = self
             .catalog
             .profiles

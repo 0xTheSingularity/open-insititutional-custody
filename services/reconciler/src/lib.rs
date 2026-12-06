@@ -969,6 +969,20 @@ impl Reconciler {
         })
     }
 
+    /// Publish a signed `PolicyActivated` or `DestinationActivated` event so
+    /// event replay and webhook subscribers see configuration changes.
+    ///
+    /// How to use: call it after the change is in force (the authority
+    /// activated the policy, or the API enrolled the destination version);
+    /// `oic_service_api` does this when a configuration proposal activates.
+    /// Any other event kind returns `InvalidRequest`; store errors propagate.
+    pub fn record_configuration_activated(&self, kind: LifecycleEventKind, at: UnixSeconds) -> OicResult<()> {
+        if !matches!(kind, LifecycleEventKind::PolicyActivated { .. } | LifecycleEventKind::DestinationActivated { .. }) {
+            return Err(OicError::invalid_request("only configuration activation events may be recorded here"));
+        }
+        self.store.transact(|s| self.event(s, kind, at))
+    }
+
     /// Return at most `limit` signed events in sequence order, strictly after
     /// `sequence`. Zero starts from the first event. Limits outside 1 through
     /// 1000 return `InvalidRequest`; store recovery errors propagate.

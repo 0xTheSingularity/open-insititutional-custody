@@ -1,0 +1,699 @@
+//! Privileged configuration over the API (RFC 0001 §4.2, §13.1): vaults,
+//! wallet enrollment, destination and policy proposals, recovery-ceremony
+//! proposals, vault freeze, and reconciliation corrections.
+//!
+//! How to use: an `administer` credential proposes a change
+//! ([`Api::propose_destination`], [`Api::propose_policy`],
+//! [`Api::enroll_wallet`]; a `recover` credential uses
+//! [`Api::propose_recovery_ceremony`]). The proposal records a before/after
+//! [`ConfigDiff`] and the hash administrators sign. Each administrator posts a
+//! [`CredentialSignature`] over that hash to [`Api::approve_configuration`].
+//! When the authority's administrative quorum is met the change narrows and
+//! activates at once, or widens and is scheduled for the active policy's
+//! `privilege_expansion_delay_seconds`; [`Api::activate_configuration`] then
+//! applies it when due. Proposal ids are derived from the signed hash, so
+//! repeating a proposal returns the same record.
+//!
+//! The API bearer credential only gates the route. The administrative
+//! signatures are the authorization: they are verified against the
+//! authority's configured admin keys, and policies are re-verified by the
+//! authority itself. See `services/api/tests/governance.rs`.
+
+use crate::*;
+use oic_authorization_state::{
+    destination_diff, policy_diff, ChangeDirection, ConfigDiff, DiffEntry, FreezeProposal, FreezeScope, PolicyChangeOutcome, UnfreezeProposal,
+};
+use oic_canonical_encoding::domain_hash;
+use oic_policy_kernel::{count_quorum_signatures, destination_hash, policy_hash};
+use oic_service_reconciler::JournalCorrection;
+
+/// The kind of key ceremony a recovery proposal authorizes (RFC 0001 §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryCeremonyKind {
+    /// Restore signing capability from the recovery profile.
+    Recovery,
+    /// Replace one or more share holders while keeping the public key.
+    ShareReplacement,
+    /// Generate a new key epoch.
+    Rotation,
+}
+
+/// A request to run a key ceremony that changes who controls a key.
+///
+/// How to use: post it to `POST /v1/recovery-ceremonies/proposals` with the
+/// key's new participant set and threshold. It becomes an approved
+/// configuration proposal after the administrative quorum signs and the
+/// expansion delay passes; the ceremony itself runs in the separately
+/// provisioned key-ceremony tooling, which must check the proposal is
+/// `active` before it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryCeremony {
+    pub key_id: KeyId,
+    pub kind: RecoveryCeremonyKind,
+    pub new_participants: Vec<ParticipantId>,
+    pub new_threshold: u16,
+    pub recovery_profile: String,
+    pub reason: String,
+}
+
+/// One privileged configuration change awaiting or past its quorum.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigurationChange {
+    /// A new destination version; `administrative_signatures` are filled from approvals.
+    Destination { destination: CounterpartyDestination },
+    /// A policy bundle; `administrative_signatures` are filled from approvals.
+    Policy { bundle: PolicyBundle },
+    /// A chain wallet and the key descriptor its ceremony produced.
+    Wallet { wallet: ChainWallet, key: Box<KeyDescriptor> },
+    /// Authorization to run a key ceremony.
+    RecoveryCeremony { ceremony: RecoveryCeremony },
+}
+
+/// Where a configuration proposal is in its lifecycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalState {
+    /// Fewer valid administrative signatures than the quorum.
+    PendingApprovals,
+    /// Quorum met; a widening change waits until `activates_at`.
+    Scheduled { activates_at: UnixSeconds },
+    /// In force since `at`; `commit_sequence` is the authority's audit
+    /// receipt for policy changes.
+    Active { at: UnixSeconds, commit_sequence: Option<u64> },
+    /// The change can no longer apply (for example a newer policy epoch
+    /// activated first); `reason` says why.
+    Rejected { reason: String },
+}
+
+/// A stored configuration proposal: the change, what administrators sign,
+/// the before/after diff, collected signatures, and state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigurationProposal {
+    pub proposal_id: String,
+    pub change: ConfigurationChange,
+    /// Administrators sign these 32 bytes with Ed25519.
+    pub signed_hash: Hash32,
+    pub diff: ConfigDiff,
+    pub proposed_by: CredentialId,
+    pub proposed_at: UnixSeconds,
+    pub signatures: Vec<CredentialSignature>,
+    pub state: ProposalState,
+}
+
+/// A wallet enrolled through the API, with its key, waiting for or past activation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledWallet {
+    pub wallet: ChainWallet,
+    pub key: KeyDescriptor,
+    pub proposal_id: String,
+}
+
+/// Body of `POST /v1/vaults/{vault_id}/freeze`: a designated responder's
+/// signature over `FreezeProposal::new(institution, environment,
+/// FreezeScope::Vault { vault_id }, by, reason).hash()`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreezeRequest {
+    pub by: CredentialId,
+    pub reason: String,
+    pub signature: SignatureBytes,
+}
+
+/// What a committed freeze or halt returns: its scope, the authority commit
+/// sequence that orders it, and `unfreeze_hash`, the 32 bytes the
+/// administrative quorum signs (Ed25519) to lift exactly this freeze.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeReceipt {
+    pub scope: FreezeScope,
+    pub commit_sequence: u64,
+    pub unfreeze_hash: Hash32,
+}
+
+/// Body of `POST /v1/vaults/{id}/unfreeze` and `POST /v1/halt/lift`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfreezeRequest {
+    pub signatures: Vec<CredentialSignature>,
+}
+
+/// Body of `POST /v1/vaults/{vault_id}/wallets`: the wallet to enroll and
+/// the key descriptor its completed ceremony produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletEnrollmentRequest {
+    pub wallet: ChainWallet,
+    pub key: KeyDescriptor,
+}
+
+/// Body of `POST /v1/reconciliation/corrections`: an exact journal
+/// correction and the administrative signatures over `correction.hash()`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionRequest {
+    pub correction: JournalCorrection,
+    pub signatures: Vec<CredentialSignature>,
+}
+
+fn destination_record_id(id: &DestinationId, version: u32) -> String {
+    format!("{id}#{version:010}")
+}
+
+fn proposal_id_for(hash: &Hash32) -> String {
+    format!("cfg-{}", &hash.to_hex()[..32])
+}
+
+impl<S: AuthorityStore> Api<S> {
+    /// Every vault this deployment knows: the trusted catalog plus vaults
+    /// created through `POST /v1/vaults`.
+    pub fn vaults(&self) -> OicResult<BTreeMap<VaultId, Vault>> {
+        let mut out = self.catalog.vaults.clone();
+        for v in self.store.records::<Vault>("vault")? {
+            out.entry(v.vault_id.clone()).or_insert(v);
+        }
+        Ok(out)
+    }
+
+    /// A vault from the catalog or the store; `NotFound` when absent.
+    pub fn vault(&self, id: &VaultId) -> OicResult<Vault> {
+        if let Some(v) = self.catalog.vaults.get(id) {
+            return Ok(v.clone());
+        }
+        self.store.record("vault", id.as_str())?.ok_or_else(|| missing("vault"))
+    }
+
+    /// A wallet and its key from the catalog, or from API enrollment
+    /// (including a not yet active enrollment, whose `wallet.active` is false).
+    pub fn wallet(&self, id: &ChainWalletId) -> OicResult<(ChainWallet, KeyDescriptor)> {
+        if let Some(w) = self.catalog.wallets.get(id) {
+            let key = self.catalog.keys.get(&w.key_id).ok_or_else(|| missing("key descriptor"))?;
+            return Ok((w.clone(), key.clone()));
+        }
+        let e: EnrolledWallet = self.store.record("wallet", id.as_str())?.ok_or_else(|| missing("wallet"))?;
+        Ok((e.wallet, e.key))
+    }
+
+    /// Every enrolled version of `id`, oldest first, from the catalog and
+    /// from activated destination proposals.
+    pub fn destination_versions(&self, id: &DestinationId) -> OicResult<Vec<CounterpartyDestination>> {
+        let mut out: BTreeMap<u32, CounterpartyDestination> =
+            self.catalog.destinations.range((id.clone(), 0)..=(id.clone(), u32::MAX)).map(|((_, v), d)| (*v, d.clone())).collect();
+        for d in self.store.records::<CounterpartyDestination>("destination")? {
+            if &d.destination_id == id {
+                out.entry(d.version).or_insert(d);
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// The signing participants for a key: the catalog's enrolled set, else
+    /// the first `threshold` participants of an API-enrolled key.
+    pub(crate) fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
+        if let Some(p) = self.catalog.participants.get(&key.key_id) {
+            return Ok(p.clone());
+        }
+        Ok(key.participants.iter().take(usize::from(key.threshold)).cloned().collect())
+    }
+
+    /// Require `scope` on every vault this deployment knows, for
+    /// institution-wide configuration such as destinations and policies.
+    /// Fails with `ScopeMismatch` when any vault is missing from the credential.
+    pub fn authorize_institution(&self, principal: &ApiCredential, scope: Scope) -> OicResult<()> {
+        let vaults = self.vaults()?;
+        if vaults.is_empty() {
+            return Err(OicError::scope("institution has no vaults"));
+        }
+        for vault in vaults.keys() {
+            self.authorize(principal, vault, scope)?;
+        }
+        Ok(())
+    }
+
+    /// Create a vault (`POST /v1/vaults`), requiring `administer` on every
+    /// existing vault and on the new vault id itself.
+    ///
+    /// How to use: provision the administrator's credential for the new
+    /// vault id first (credential provisioning is domain-local), then post
+    /// the vault. Institution-wide routes require their scope on every vault,
+    /// so a vault no credential covers would lock every administrator out of
+    /// them; the new-id check refuses that with `ScopeMismatch` before
+    /// anything is stored. The vault must name this institution and
+    /// environment. Repeating the same body returns it; a different body
+    /// under an existing id is `Conflict`. A new vault grants nothing by
+    /// itself: it needs an enrolled wallet and a policy rule.
+    pub fn create_vault(&self, principal: &ApiCredential, vault: Vault) -> OicResult<Vault> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        self.authorize(principal, &vault.vault_id, Scope::Administer)?;
+        let config = self.coordinator.authority().config();
+        if vault.institution_id != config.institution_id
+            || vault.environment_id != config.environment_id
+            || VaultId::new(vault.vault_id.to_string()).is_none()
+            || vault.display_name.trim().is_empty()
+        {
+            return Err(OicError::invalid_request("vault institution, environment, id, or display name"));
+        }
+        if let Some(existing) = self.catalog.vaults.get(&vault.vault_id) {
+            return if existing == &vault { Ok(vault) } else { Err(OicError::new(ErrorCode::Conflict, "vault id already exists")) };
+        }
+        let stored = self.store.insert_record("vault", vault.vault_id.as_str(), &vault)?;
+        if stored != vault {
+            return Err(OicError::new(ErrorCode::Conflict, "vault id already exists"));
+        }
+        Ok(stored)
+    }
+
+    /// Propose enrolling a wallet whose key ceremony has completed
+    /// (`POST /v1/vaults/{vault_id}/wallets`), requiring `administer` on the vault.
+    ///
+    /// Checks the wallet names the vault, a catalog chain profile and its
+    /// network, and `key`; that the key belongs to this institution, covers
+    /// the network, has a threshold within its participants, and records a
+    /// recovery profile; and that the profile's adapter derives exactly
+    /// `wallet.address` from the key. The wallet is stored with
+    /// `active: false` and is refused for intents until the proposal
+    /// activates (§13.1: no deposit address before the ceremony and recovery
+    /// metadata are committed). Adding signing capability always widens.
+    pub fn enroll_wallet(&self, principal: &ApiCredential, vault_id: &VaultId, mut wallet: ChainWallet, key: KeyDescriptor) -> OicResult<ConfigurationProposal> {
+        self.authorize(principal, vault_id, Scope::Administer)?;
+        self.vault(vault_id)?;
+        let config = self.coordinator.authority().config();
+        let profile = self.catalog.profiles.get(&wallet.chain_profile_id).ok_or_else(|| missing("chain profile"))?;
+        if wallet.vault_id != *vault_id
+            || wallet.network_id != profile.network_id
+            || wallet.key_id != key.key_id
+            || wallet.key_epoch != key.key_epoch
+            || key.institution_id != config.institution_id
+            || key.environment_id != config.environment_id
+            || !key.networks.contains(&wallet.network_id)
+            || key.threshold == 0
+            || usize::from(key.threshold) > key.participants.len()
+            || key.recovery_profile.trim().is_empty()
+            || ChainWalletId::new(wallet.chain_wallet_id.to_string()).is_none()
+        {
+            return Err(OicError::invalid_request("wallet must name this vault, its profile network, and a complete key descriptor with recovery metadata"));
+        }
+        let adapter = self.catalog.adapters.get(&profile.adapter_id).ok_or_else(|| missing("adapter"))?;
+        let (address, display) = adapter.derive_address(&key.public_key)?;
+        if address != wallet.address || display != wallet.address_display {
+            return Err(OicError::invalid_request("wallet address is not the adapter's address for this key"));
+        }
+        if self.catalog.wallets.contains_key(&wallet.chain_wallet_id) {
+            return Err(OicError::new(ErrorCode::Conflict, "wallet id already enrolled"));
+        }
+        wallet.active = false;
+        let hash = domain_hash(domains::CONFIG_PROPOSAL, &("wallet-enrollment", &wallet, &key))?;
+        let diff = ConfigDiff {
+            entries: vec![DiffEntry {
+                path: format!("vaults[{vault_id}].wallets[{}]", wallet.chain_wallet_id),
+                before: None,
+                after: Some(format!("{} on {} (key {} epoch {}, {}-of-{})", wallet.address_display, wallet.network_id, key.key_id, key.key_epoch, key.threshold, key.participants.len())),
+                widens: true,
+            }],
+            direction: ChangeDirection::Widening,
+        };
+        let proposal = self.new_proposal(principal, ConfigurationChange::Wallet { wallet: wallet.clone(), key: Box::new(key.clone()) }, hash, diff)?;
+        let enrolled = EnrolledWallet { wallet, key, proposal_id: proposal.proposal_id.clone() };
+        if self.store.insert_record("wallet", enrolled.wallet.chain_wallet_id.as_str(), &enrolled)?.proposal_id != proposal.proposal_id {
+            return Err(OicError::new(ErrorCode::Conflict, "wallet id already enrolled by another proposal"));
+        }
+        Ok(proposal)
+    }
+
+    /// Propose a new destination version (`POST /v1/destinations/proposals`),
+    /// requiring `administer` on every vault.
+    ///
+    /// The version must be newer than every enrolled version of its id, its
+    /// network must be a catalog profile's network, its allowed assets must be
+    /// enrolled on that network, and it must carry no signatures (they are
+    /// collected by approval). Administrators sign `destination_hash`, the
+    /// same hash signers and the approval client verify. A new beneficiary,
+    /// address, or broader asset list widens; anything else narrows.
+    pub fn propose_destination(&self, principal: &ApiCredential, destination: CounterpartyDestination) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let versions = self.destination_versions(&destination.destination_id)?;
+        let newest = versions.last();
+        if !destination.administrative_signatures.is_empty()
+            || DestinationId::new(destination.destination_id.to_string()).is_none()
+            || destination.version == 0
+            || newest.is_some_and(|n| destination.version <= n.version)
+            || !self.catalog.profiles.values().any(|p| p.network_id == destination.network_id)
+            || destination.allowed_assets.iter().any(|a| self.catalog.assets.get(a).is_none_or(|asset| asset.network_id != destination.network_id))
+            || destination.address_display.trim().is_empty()
+            || destination.display_name.trim().is_empty()
+        {
+            return Err(OicError::invalid_request(
+                "destination must be unsigned, newer than every enrolled version, on an enrolled network, and restricted to enrolled assets",
+            ));
+        }
+        let diff = destination_diff(newest, &destination);
+        let hash = destination_hash(&destination)?;
+        self.new_proposal(principal, ConfigurationChange::Destination { destination }, hash, diff)
+    }
+
+    /// Propose a policy bundle (`POST /v1/policies/proposals`), requiring
+    /// `administer` on every vault.
+    ///
+    /// The bundle must name this institution and environment, carry an epoch
+    /// newer than the active policy, and carry no signatures. Administrators
+    /// sign `policy_hash`. The diff is against the active policy; the
+    /// authority makes the final widening decision when the quorum is met.
+    pub fn propose_policy(&self, principal: &ApiCredential, bundle: PolicyBundle) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let authority = self.coordinator.authority();
+        let config = authority.config();
+        let active = authority.active_policy()?;
+        if !bundle.administrative_signatures.is_empty() || bundle.institution_id != config.institution_id || bundle.environment_id != config.environment_id {
+            return Err(OicError::invalid_request("policy must be unsigned and name this institution and environment"));
+        }
+        if bundle.policy_epoch <= authority.current_policy()?.0 {
+            return Err(OicError::new(ErrorCode::StalePolicy, "policy epoch is not newer than the active policy"));
+        }
+        let diff = policy_diff(active.as_ref(), &bundle);
+        let hash = policy_hash(&bundle)?;
+        self.new_proposal(principal, ConfigurationChange::Policy { bundle }, hash, diff)
+    }
+
+    /// Propose a key ceremony (`POST /v1/recovery-ceremonies/proposals`),
+    /// requiring `recover` on every vault with a wallet on that key.
+    ///
+    /// The key must be enrolled, the new participants distinct and nonempty,
+    /// the threshold between 1 and their count, and the reason and recovery
+    /// profile nonblank. Changing who controls a key always widens.
+    pub fn propose_recovery_ceremony(&self, principal: &ApiCredential, ceremony: RecoveryCeremony) -> OicResult<ConfigurationProposal> {
+        let vaults = self.key_vaults(&ceremony.key_id)?;
+        for vault in &vaults {
+            self.authorize(principal, vault, Scope::Recover)?;
+        }
+        let key = self.key(&ceremony.key_id)?;
+        let distinct: std::collections::BTreeSet<_> = ceremony.new_participants.iter().collect();
+        if distinct.len() != ceremony.new_participants.len()
+            || ceremony.new_threshold == 0
+            || usize::from(ceremony.new_threshold) > ceremony.new_participants.len()
+            || ceremony.reason.trim().is_empty()
+            || ceremony.recovery_profile.trim().is_empty()
+        {
+            return Err(OicError::invalid_request("ceremony needs distinct participants, a threshold within them, a recovery profile, and a reason"));
+        }
+        let entry = |path: &str, before: String, after: String| DiffEntry { path: format!("keys[{}].{path}", key.key_id), before: Some(before), after: Some(after), widens: true };
+        let mut entries = vec![entry("ceremony", "none".into(), format!("{:?}: {}", ceremony.kind, ceremony.reason))];
+        if key.participants != ceremony.new_participants {
+            entries.push(entry("participants", format!("{:?}", key.participants), format!("{:?}", ceremony.new_participants)));
+        }
+        if key.threshold != ceremony.new_threshold {
+            entries.push(entry("threshold", key.threshold.to_string(), ceremony.new_threshold.to_string()));
+        }
+        if key.recovery_profile != ceremony.recovery_profile {
+            entries.push(entry("recovery_profile", key.recovery_profile.clone(), ceremony.recovery_profile.clone()));
+        }
+        let hash = domain_hash(domains::CONFIG_PROPOSAL, &("recovery-ceremony", &ceremony))?;
+        self.new_proposal(principal, ConfigurationChange::RecoveryCeremony { ceremony }, hash, ConfigDiff { entries, direction: ChangeDirection::Widening })
+    }
+
+    fn key(&self, key_id: &KeyId) -> OicResult<KeyDescriptor> {
+        if let Some(k) = self.catalog.keys.get(key_id) {
+            return Ok(k.clone());
+        }
+        self.store.records::<EnrolledWallet>("wallet")?.into_iter().find(|e| &e.key.key_id == key_id).map(|e| e.key).ok_or_else(|| missing("key"))
+    }
+
+    fn key_vaults(&self, key_id: &KeyId) -> OicResult<Vec<VaultId>> {
+        let mut vaults: Vec<VaultId> = self.catalog.wallets.values().filter(|w| &w.key_id == key_id).map(|w| w.vault_id.clone()).collect();
+        vaults.extend(self.store.records::<EnrolledWallet>("wallet")?.into_iter().filter(|e| &e.wallet.key_id == key_id).map(|e| e.wallet.vault_id));
+        vaults.sort();
+        vaults.dedup();
+        if vaults.is_empty() {
+            return Err(missing("no wallet uses this key"));
+        }
+        Ok(vaults)
+    }
+
+    /// Vaults whose access governs a proposal; `None` means institution-wide.
+    fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
+        Ok(match change {
+            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } => None,
+            ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
+            ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
+        })
+    }
+
+    fn authorize_proposal(&self, principal: &ApiCredential, proposal: &ConfigurationProposal, scope: Scope) -> OicResult<()> {
+        match self.proposal_vaults(&proposal.change)? {
+            None => self.authorize_institution(principal, scope),
+            Some(vaults) => vaults.iter().try_for_each(|v| self.authorize(principal, v, scope)),
+        }
+    }
+
+    fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
+        let proposal = ConfigurationProposal {
+            proposal_id: proposal_id_for(&signed_hash),
+            change,
+            signed_hash,
+            diff,
+            proposed_by: principal.credential_id.clone(),
+            proposed_at: self.clock.now(),
+            signatures: vec![],
+            state: ProposalState::PendingApprovals,
+        };
+        let stored = self.store.insert_record("proposal", &proposal.proposal_id, &proposal)?;
+        if stored.change != proposal.change {
+            return Err(OicError::new(ErrorCode::Conflict, "proposal id collision"));
+        }
+        Ok(stored)
+    }
+
+    /// Read a configuration proposal (`GET /v1/configuration-proposals/{id}`)
+    /// with `read` access to the vaults it governs (every vault for
+    /// destinations and policies). `NotFound` when absent.
+    pub fn configuration_proposal(&self, principal: &ApiCredential, id: &str) -> OicResult<ConfigurationProposal> {
+        let proposal: ConfigurationProposal = self.store.record("proposal", id)?.ok_or_else(|| missing("configuration proposal"))?;
+        self.authorize_proposal(principal, &proposal, Scope::Read)?;
+        Ok(proposal)
+    }
+
+    /// Add one administrator's signature over `signed_hash`
+    /// (`POST /v1/configuration-proposals/{id}/approvals`), requiring
+    /// `administer` on the governed vaults, then advance the proposal.
+    ///
+    /// The signature must verify under one of the authority's admin keys
+    /// (`InvalidSignature` otherwise). The same signature again is idempotent;
+    /// a different signature from a credential that already signed is
+    /// `Conflict`. Once the quorum is met the change activates or is
+    /// scheduled, as returned in `state`.
+    pub fn approve_configuration(&self, principal: &ApiCredential, id: &str, signature: CredentialSignature) -> OicResult<ConfigurationProposal> {
+        let old = self.configuration_proposal(principal, id)?;
+        self.authorize_proposal(principal, &old, Scope::Administer)?;
+        let config = self.coordinator.authority().config();
+        if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &config.admin_keys) != 1 {
+            return Err(OicError::invalid_signature("not a valid administrator signature over this proposal"));
+        }
+        let mut new = old.clone();
+        match old.signatures.iter().find(|s| s.credential_id == signature.credential_id) {
+            Some(s) if s == &signature => {}
+            Some(_) => return Err(OicError::new(ErrorCode::Conflict, "administrator already signed this proposal")),
+            None => {
+                if old.state != ProposalState::PendingApprovals {
+                    return Err(OicError::resource_conflict("proposal is no longer collecting signatures"));
+                }
+                new.signatures.push(signature);
+                self.store.replace_record("proposal", id, &old, &new)?;
+            }
+        }
+        self.advance(new)
+    }
+
+    /// Apply a scheduled change whose delay has passed
+    /// (`POST /v1/configuration-proposals/{id}/activate`), requiring
+    /// `administer` on the governed vaults. Also retries applying a proposal
+    /// whose quorum is met but whose authority call failed transiently.
+    /// Returns `PolicyDenied` before `activates_at` and `ApprovalRequired`
+    /// below quorum; an already active proposal is returned unchanged.
+    pub fn activate_configuration(&self, principal: &ApiCredential, id: &str) -> OicResult<ConfigurationProposal> {
+        let proposal = self.configuration_proposal(principal, id)?;
+        self.authorize_proposal(principal, &proposal, Scope::Administer)?;
+        let advanced = self.advance(proposal)?;
+        match &advanced.state {
+            ProposalState::PendingApprovals => Err(OicError::new(ErrorCode::ApprovalRequired, "administrative quorum not met")),
+            ProposalState::Scheduled { activates_at } => Err(OicError::policy_denied(format!("widening change activates at {}", activates_at.0))),
+            _ => Ok(advanced),
+        }
+    }
+
+    /// Move a proposal forward as far as it can go now and persist each step.
+    fn advance(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
+        let authority = self.coordinator.authority();
+        let config = authority.config();
+        let now = self.clock.now();
+        let next = match &proposal.state {
+            ProposalState::PendingApprovals => {
+                if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
+                    return Ok(proposal);
+                }
+                match &proposal.change {
+                    ConfigurationChange::Policy { bundle } => {
+                        let mut signed = bundle.clone();
+                        signed.administrative_signatures = proposal.signatures.clone();
+                        match authority.propose_policy(&signed) {
+                            Ok(PolicyChangeOutcome::Activated { commit_sequence }) => {
+                                self.policy_activated(bundle, now)?;
+                                ProposalState::Active { at: now, commit_sequence: Some(commit_sequence) }
+                            }
+                            Ok(PolicyChangeOutcome::Scheduled { activates_at, .. }) => ProposalState::Scheduled { activates_at },
+                            Err(e) if is_final(&e) => ProposalState::Rejected { reason: e.to_string() },
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => {
+                        let delay = authority.active_policy()?.map_or(0, |p| p.privilege_expansion_delay_seconds);
+                        if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
+                            self.apply(&proposal, now)?
+                        } else {
+                            ProposalState::Scheduled { activates_at: UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?) }
+                        }
+                    }
+                }
+            }
+            ProposalState::Scheduled { activates_at } if now >= *activates_at => match &proposal.change {
+                ConfigurationChange::Policy { bundle } => {
+                    let scheduled = authority.scheduled_policy()?;
+                    if scheduled.as_ref().map(|s| s.policy_hash) != Some(proposal.signed_hash) {
+                        ProposalState::Rejected { reason: "a newer policy superseded this scheduled change".into() }
+                    } else {
+                        match authority.activate_scheduled_policy() {
+                            Ok(seq) => {
+                                self.policy_activated(bundle, now)?;
+                                ProposalState::Active { at: now, commit_sequence: Some(seq) }
+                            }
+                            Err(e) if is_final(&e) => ProposalState::Rejected { reason: e.to_string() },
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                _ => self.apply(&proposal, now)?,
+            },
+            _ => return Ok(proposal),
+        };
+        let mut new = proposal.clone();
+        new.state = next;
+        self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
+        Ok(new)
+    }
+
+    fn policy_activated(&self, bundle: &PolicyBundle, now: UnixSeconds) -> OicResult<()> {
+        self.reconciler.record_configuration_activated(LifecycleEventKind::PolicyActivated { policy_id: bundle.policy_id.clone(), policy_epoch: bundle.policy_epoch }, now)
+    }
+
+    /// Put a non-policy change in force; the caller persists the state.
+    fn apply(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
+        match &proposal.change {
+            ConfigurationChange::Destination { destination } => {
+                let mut signed = destination.clone();
+                signed.administrative_signatures = proposal.signatures.clone();
+                let id = destination_record_id(&signed.destination_id, signed.version);
+                if self.store.insert_record("destination", &id, &signed)? != signed {
+                    return Ok(ProposalState::Rejected { reason: "another proposal enrolled this destination version".into() });
+                }
+                self.reconciler.record_configuration_activated(
+                    LifecycleEventKind::DestinationActivated { destination_id: signed.destination_id.clone(), version: signed.version },
+                    now,
+                )?;
+            }
+            ConfigurationChange::Wallet { wallet, .. } => {
+                let old: EnrolledWallet = self.store.record("wallet", wallet.chain_wallet_id.as_str())?.ok_or_else(|| missing("wallet enrollment"))?;
+                if old.proposal_id != proposal.proposal_id {
+                    return Ok(ProposalState::Rejected { reason: "wallet id enrolled by another proposal".into() });
+                }
+                let mut new = old.clone();
+                new.wallet.active = true;
+                if old != new {
+                    self.store.replace_record("wallet", wallet.chain_wallet_id.as_str(), &old, &new)?;
+                }
+            }
+            ConfigurationChange::RecoveryCeremony { .. } => {}
+            ConfigurationChange::Policy { .. } => return Err(OicError::internal("policy changes apply through the authority")),
+        }
+        Ok(ProposalState::Active { at: now, commit_sequence: None })
+    }
+
+    /// Freeze new issuance for one vault (`POST /v1/vaults/{id}/freeze`),
+    /// requiring `recover` on the vault and a designated responder's signature
+    /// over [`Self::freeze_proposal`] for `FreezeScope::Vault` (see
+    /// [`FreezeRequest`]).
+    ///
+    /// How to use: the responder signs `freeze_proposal(scope, by, reason).hash()`
+    /// with the key the authority lists in `freeze_responders` and posts
+    /// `{by, reason, signature}`. The returned [`FreezeReceipt`] names the
+    /// freeze's commit sequence and the `unfreeze_hash` administrators sign
+    /// to lift it with [`Self::unfreeze`]. A freeze never retracts issuance
+    /// committed before it. A blank reason is `InvalidRequest`; a signature
+    /// from anyone but a designated responder is `InvalidSignature`. See the
+    /// `freeze_halt_and_unfreeze_over_http` test in `tests/governance.rs`.
+    pub fn freeze_vault(&self, principal: &ApiCredential, vault_id: &VaultId, request: FreezeRequest) -> OicResult<FreezeReceipt> {
+        self.authorize(principal, vault_id, Scope::Recover)?;
+        self.vault(vault_id)?;
+        self.freeze(FreezeScope::Vault { vault_id: vault_id.clone() }, request)
+    }
+
+    /// Halt new issuance in every vault (`POST /v1/halt`): a global freeze,
+    /// requiring `recover` on every vault and a designated responder's
+    /// signature over [`Self::freeze_proposal`] for `FreezeScope::Global`.
+    /// Otherwise as [`Self::freeze_vault`]; lift it with [`Self::unfreeze`]
+    /// and `FreezeScope::Global`.
+    pub fn halt(&self, principal: &ApiCredential, request: FreezeRequest) -> OicResult<FreezeReceipt> {
+        self.authorize_institution(principal, Scope::Recover)?;
+        self.freeze(FreezeScope::Global, request)
+    }
+
+    fn freeze(&self, scope: FreezeScope, request: FreezeRequest) -> OicResult<FreezeReceipt> {
+        if request.reason.trim().is_empty() {
+            return Err(OicError::invalid_request("freeze reason is required"));
+        }
+        let authority = self.coordinator.authority();
+        let commit_sequence = authority.freeze(scope.clone(), request.by, &request.reason, &request.signature)?;
+        Ok(FreezeReceipt { unfreeze_hash: self.unfreeze_proposal(&scope, commit_sequence).hash()?, scope, commit_sequence })
+    }
+
+    /// Lift a vault freeze (`POST /v1/vaults/{id}/unfreeze`) or the global
+    /// halt (`POST /v1/halt/lift`) with the administrative quorum's
+    /// signatures over the `unfreeze_hash` the freeze returned.
+    ///
+    /// Requires `administer` on the vault, or on every vault for the halt.
+    /// Signatures over an older freeze's hash do not lift a later freeze.
+    /// Returns the authority's commit sequence; `NotFound` when the scope is
+    /// not frozen and `InvalidSignature` below quorum.
+    pub fn unfreeze(&self, principal: &ApiCredential, scope: FreezeScope, signatures: Vec<CredentialSignature>) -> OicResult<u64> {
+        match &scope {
+            FreezeScope::Vault { vault_id } => self.authorize(principal, vault_id, Scope::Administer)?,
+            FreezeScope::Global => self.authorize_institution(principal, Scope::Administer)?,
+        }
+        self.coordinator.authority().unfreeze(scope, &signatures)
+    }
+
+    /// The exact `FreezeProposal` a responder signs, so clients and tests
+    /// sign the bytes the authority verifies.
+    pub fn freeze_proposal(&self, scope: FreezeScope, by: &CredentialId, reason: &str) -> FreezeProposal {
+        let config = self.coordinator.authority().config();
+        FreezeProposal::new(config.institution_id.clone(), config.environment_id.clone(), scope, by.clone(), reason)
+    }
+
+    fn unfreeze_proposal(&self, scope: &FreezeScope, freeze_commit_sequence: u64) -> UnfreezeProposal {
+        let config = self.coordinator.authority().config();
+        UnfreezeProposal::new(config.institution_id.clone(), config.environment_id.clone(), scope.clone(), freeze_commit_sequence)
+    }
+
+    /// Post an administrator-signed journal correction
+    /// (`POST /v1/reconciliation/corrections`), requiring `reconcile` on the
+    /// wallet's vault. Returns the new journal entry id; the reconciler's
+    /// errors (signature quorum, scope, stale checkpoint) propagate.
+    pub fn correct_journal(&self, principal: &ApiCredential, request: CorrectionRequest) -> OicResult<JournalEntryId> {
+        let (wallet, _) = self.wallet(&request.correction.chain_wallet_id)?;
+        self.authorize(principal, &wallet.vault_id, Scope::Reconcile)?;
+        self.reconciler.resolve_difference(&request.correction, &request.signatures, self.coordinator.authority(), self.clock.now())
+    }
+}
+
+/// Errors that mean a quorum-signed change can never apply as proposed.
+fn is_final(e: &OicError) -> bool {
+    matches!(e.code, ErrorCode::StalePolicy | ErrorCode::InvalidSignature | ErrorCode::ScopeMismatch | ErrorCode::InvalidRequest | ErrorCode::PolicyDenied)
+}
