@@ -18,6 +18,7 @@ members = [
     "crates/approval-verifier",
     "crates/webauthn",
     "crates/at-rest",
+    "crates/key-protection-pkcs11",
     "crates/audit",
     "crates/one-time-state-ledger",
     "crates/chain-simulator",
@@ -64,6 +65,7 @@ oic-replicated-authority = { path = "crates/replicated-authority" }
 oic-approval-verifier = { path = "crates/approval-verifier" }
 oic-webauthn = { path = "crates/webauthn" }
 oic-at-rest = { path = "crates/at-rest" }
+oic-key-protection-pkcs11 = { path = "crates/key-protection-pkcs11" }
 oic-signer = { path = "crates/signer" }
 oic-crypto-provider = { path = "crates/crypto-provider" }
 oic-crypto-provider-dev = { path = "crates/crypto-provider-dev" }
@@ -136,6 +138,8 @@ anyhow = "1"
 chacha20poly1305 = { version = "=0.10.1" }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 tempfile = "3"
+# PKCS#11 client (dynamically loads the token's module, such as SoftHSM2's libsofthsm2.so).
+cryptoki = { version = "=0.12.1" }
 
 # dev/test-only differential verifiers (never production dependencies)
 alloy-consensus = { version = "=2.5.0", features = ["k256"] }
