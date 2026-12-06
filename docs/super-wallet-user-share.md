@@ -54,8 +54,11 @@ The full flow runs in
 5. **Each payload.** The payload's `required_key_id` is
    `UserKeyId::new(root_id, SchemeId::Ed25519Pure).key_id()`.
    1. Each of at least `t` validators calls
-      `start_user_signing_session(session, net_key_id, payload, validators + [user.participant], &UserParty::new(user_key, slot), ledger, generation)`.
-   2. The user calls `start_session(session, payload, validators, slot, approval)`.
+      `start_user_signing_session(session, net_key_id, payload, validators + [user.participant], &UserParty::new(user_key, slot, operation), ledger, generation)`.
+      `slot` is the `(chain, account, nonce)` the transaction spends, and
+      `operation` is an `OperationFamilyId` that stays the same for the
+      original transaction and all its fee bumps.
+   2. The user calls `start_session(session, payload, validators, slot, operation, approval)`.
    3. Every party's round-1 message goes to every other party.
    4. The coordinator calls
       `build_signing_package(user_round1_commitments(..) for each, message)`
@@ -65,6 +68,13 @@ The full flow runs in
       signature under `X_u`. It is checked with `verify_strict`.
    7. `CoSignRecord::collect(..)` followed by `.verify(roster, package)`
       names the validators that took part.
+
+   Before releasing a share, each validator and the user claim
+   `(slot, operation)` in their own ledger:
+   - The same operation with new bytes at the same nonce is a **fee bump**,
+     and it is accepted.
+   - The same operation at a second nonce, on any chain, is refused.
+   - A different operation at an already claimed nonce is refused.
 6. **Rotation from W to W2.** Call
    `old.rotation_deal(&new, &view, rng)`. Every validator calls
    `accept_user_deal(net_key_id, &deal.public, &deal.shares[me])`. The user
@@ -73,8 +83,34 @@ The full flow runs in
 7. **Committee change.** Each of at least `t` old validators calls
    `reshare_deal(net, dealers, new_committee, t')`. Each new member calls
    `reshare_receive(ceremony, old_descriptor, old_public_package, &deals)`.
-   Departing validators call `erase_key(net)`. Users fetch a fresh view with
-   `user_view`.
+   This also reshares each user's escrow dealing and keeps any pending
+   recovery. Departing validators call `erase_key(net)`. Users fetch a fresh
+   view with `user_view`.
+8. **Company escrow recovery (opt-in at enrollment only).**
+   1. The escrow holder creates its key with `UserShareKey::generate(rng)`.
+   2. At enrollment the user calls
+      `key.escrow_deal(&escrow_key, &root_id, &EscrowConsent { holder, delay_seconds }, &committee, t, rng)`.
+      The delay must be at least `MIN_ESCROW_DELAY_SECONDS` (24 h).
+   3. Every validator calls
+      `register_user_with_escrow(net, &registration, &deal.public, &deal.shares[me])`
+      instead of `register_user`. The returned view has an `escrow` section,
+      and its `key_holders` list names the holder with `KeyPower::Recover`.
+      There is no way to opt in after `register_user`.
+   4. To recover, the holder signs `escrow_key.sign_escrow_request(&view, rng)`.
+      Each validator calls `request_escrow_recovery(net, &root_id, &sig, now)`,
+      which starts the delay. The pending recovery and its `ready_at` show in
+      the view, so the wallet can notify the user.
+   5. Until `ready_at`, the user can cancel with
+      `key.sign_escrow_cancel(&view, rng)` and
+      `cancel_escrow_recovery(net, &root_id, &sig)`.
+   6. After the delay, `complete_escrow_recovery(net, &root_id, now)` makes
+      the holder's point the user point. The address stays the same, and the
+      old user share is refused.
+   7. The holder hands the user a new share with an ordinary
+      `rotation_deal`.
+
+   Users who did not opt in keep the hard rule: no factor exists that lets
+   the company plus the quorum rebuild `a_u`.
 
 ## What landed, requirement by requirement
 
@@ -84,9 +120,9 @@ The full flow runs in
 | 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `root_id_and_prf_salt_match_an_independent_sha256` |
 | 3 | Registration with a Schnorr proof of knowledge bound to `root_id`, the curve, and `SW/register/v1` | `UserShareKey::register`, `UserRegistration::verify` | `registration_refuses_rogue_points_and_foreign_proofs` (refuses the rogue point `Y - X_net - tau*G`) |
 | 4 | Ad-hoc FROST, with `s'_j = w_j * (lambda'_j)^-1`, run by user + any t validators; neither side signs alone | `user_share::build_adhoc`, `FrostEd25519UserSigner` | all ten 3-of-5 subsets in `user_plus_any_three_of_five_validators_sign_for_the_user_address`; `validators_alone_cannot_sign_for_the_user`; `user_alone_cannot_sign` |
-| 5 | `CryptoProvider` accepts a user party and a per-user key id; nonce records keyed by `(chain, account, nonce)`, also on the user side | trait change below; `NativeNonceSlot`; `InMemoryLedger`/`FileLedger::claim_native_nonce` | `second_payload_for_the_same_nonce_is_refused_on_both_sides`, `native_nonce_slot_binds_one_payload_and_survives_reopen` |
+| 5 | `CryptoProvider` accepts a user party and a per-user key id; nonce records keyed by `(chain, account, nonce)`, also on the user side. Owner decision: bind once at the operation level, so fee bumps are allowed | trait change below; `NativeNonceSlot`, `UserParty::operation`; `InMemoryLedger`/`FileLedger::claim_native_nonce` | `fee_bump_of_the_same_operation_at_the_same_nonce_is_accepted_on_both_sides`, `the_same_operation_at_a_second_nonce_is_refused_on_both_sides`, `a_different_operation_at_a_claimed_nonce_is_refused_on_both_sides`, `native_nonce_slot_binds_one_operation_and_survives_reopen` |
 | 6 | Rotation `d = a_old - a_new`, shared t-of-n with commitments; old point refused; per-user state reshared when the committee changes | `UserShareKey::rotation_deal`, `accept_user_deal`, `reshare_deal`/`reshare_receive`, `erase_key` | `rotation_keeps_the_address_and_refuses_the_old_share`, `a_tampered_deal_share_or_commitment_is_refused`, `committee_change_reshares_network_and_per_user_state` |
-| 7 | Recovery never lets the quorum, or the company plus the quorum, rebuild `a_u` | `check_recovery_factor`; validator ceremonies and resharing refuse `sw-user:` participants | `recovery_never_lets_the_quorum_rebuild_the_user_share`, `recovery_factors_the_quorum_could_rebuild_are_refused` |
+| 7 | Recovery never lets the quorum rebuild `a_u`. Owner decision: company escrow is opt-in at enrollment, runs only after a delay the user can cancel, and the wallet record names the holder; users who did not opt in keep the hard rule | `check_recovery_factor(factor, consent)`; validator ceremonies and resharing refuse `sw-user:` participants; `EscrowConsent`, `UserShareKey::escrow_deal`, `register_user_with_escrow`, `request_/cancel_/complete_escrow_recovery`, `UserKeyView::{escrow, key_holders}` | `recovery_never_lets_the_quorum_rebuild_the_user_share`, `recovery_factors_the_quorum_could_rebuild_are_refused`, `escrow_recovery_is_refused_for_users_who_did_not_opt_in`, `escrow_recovery_waits_for_the_delay_and_the_user_can_cancel` |
 | 8 | Attributable co-signing: each validator signs its own commitment | round-1 attestation with an Ed25519 identity key; `CoSignRecord` | `co_sign_record_names_each_validator_and_refuses_forgery` |
 | 9 | Delegation: capped agent capability; network delegation only by opt-in | `AgentCapability`, `grant_agent_capability`, `UserShareKey::network_delegation_deal` | `agent_capability_caps_sessions_and_networks`, `network_delegation_is_opt_in` |
 | 10 | Passkey approval of the user-side session, checked with `oic-webauthn` | `PasskeyApprover`, `user_session_approval_hash` | `passkey_assertion_approves_the_user_side_session` (real P-256 assertions) |
@@ -95,13 +131,13 @@ The full flow runs in
 
 `oic-crypto-provider` gains a `user_share` module, re-exported at the crate
 root. It holds `RootId`, `UserKeyId`, `NativeNonceSlot`, `UserParty`,
-`ShareSecret`, `AgentCapability`, `RecoveryFactor`, and the helper
-functions. The crate also gains two trait methods. Both have defaults that
+`ShareSecret`, `AgentCapability`, `RecoveryFactor`, `EscrowConsent`,
+`KeyHolder`, `KeyPower`, and the helper functions. The crate also gains two trait methods. Both have defaults that
 refuse, so existing implementors compile unchanged:
 
 ```rust
 // OneTimeStateLedger
-fn claim_native_nonce(&self, slot: &NativeNonceSlot, message_hash: Hash32) -> OicResult<()>;
+fn claim_native_nonce(&self, slot: &NativeNonceSlot, operation: &OperationFamilyId) -> OicResult<()>;
 // default: Err(UnsupportedCapability)
 
 // CryptoProvider
@@ -111,7 +147,7 @@ fn start_user_signing_session(
     key_id: &KeyId,                 // the network key (x_net)
     payload: &NativeSigningPayload, // required_key_id == user.key.key_id()
     participants: &[ParticipantId], // validators + user.participant
-    user: &UserParty,               // { participant, key: UserKeyId { root_id, scheme }, nonce_slot }
+    user: &UserParty,               // { participant, key: UserKeyId { root_id, scheme }, nonce_slot, operation }
     ledger: &dyn OneTimeStateLedger,
     signer_generation: Epoch,
 ) -> OicResult<ProtocolStep>;
@@ -128,7 +164,7 @@ user participant id is `sw-user:<root hex>`.
 ```sh
 source ~/.cargo/env
 cargo test -p oic-crypto-provider -p oic-one-time-state-ledger -p oic-crypto-provider-frost-ed25519
-cargo test -p oic-crypto-provider-frost-ed25519 --test user_share   # about 60 s unoptimized
+cargo test -p oic-crypto-provider-frost-ed25519 --test user_share   # about 90 s unoptimized
 cargo clippy -p oic-crypto-provider -p oic-one-time-state-ledger -p oic-crypto-provider-frost-ed25519 --all-targets
 ```
 
@@ -136,19 +172,25 @@ The tests are:
 
 - `crates/crypto-provider/tests/user_share.rs`: 9 tests plus 2 doctests.
 - `crates/one-time-state-ledger/tests/ledger.rs`:
-  `native_nonce_slot_binds_one_payload_and_survives_reopen`.
-- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 14 end-to-end
-  tests.
+  `native_nonce_slot_binds_one_operation_and_survives_reopen`. It checks
+  the in-memory ledger and the file ledger, including after a reopen.
+- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 18 end-to-end
+  tests. Each nonce rule is shown on each side separately: once with a user
+  client that lost its records, and once with validators that lost theirs.
 
 They check signatures with `ed25519-dalek` `verify_strict`. They recompute
 `a_u`, `tau_u`, `root_id`, and `X_u` with `sha2` and `curve25519-dalek`,
 independently of the code under test.
 
-Three mutations of the code were each caught by a test:
+Seven mutations of the code were each caught by a test:
 
 - Signing with `lambda'` instead of its inverse.
 - Validators skipping the nonce claim.
 - Validators skipping the attestation check.
+- The ledger not checking operation → nonce.
+- The ledger not checking nonce → operation.
+- Skipping the escrow delay check.
+- Dropping the escrow during a committee change.
 
 ## What is still open
 
@@ -162,14 +204,22 @@ Three mutations of the code were each caught by a test:
 - **ETO spike.** ETO's spike crate was a stub with no results and no report,
   so none of its evidence is reused. The byte encodings follow its design:
   length-prefixed `H_c` over SHA-512, and `root_id` with no length prefix.
-- **Recovery after a lost factor.** Today recovery is a rotation to a backup
-  share, which needs the current share to authorize and compute `d`.
-  Recovery when `a_old` is lost needs a backup rotation dealt in advance at
-  enrollment, activated by a proof from the backup factor. That is not built.
-  Company escrow is refused outright, which is stricter than ETO's draft
-  (opt-in with delay and notice). The owner must decide.
+- **Recovery after a lost factor, without escrow.** Users who opted in to
+  company escrow can recover after losing their share. For everyone else,
+  recovery is still a rotation to a backup share, which needs the current
+  share. A user-held backup that is dealt in advance at enrollment (a second
+  wallet or a passkey PRF) and activated by a proof from that factor is not
+  built.
+- **Escrow details.**
+  - The delay is measured with the `now` that each validator passes in from
+    its own clock. A trusted time source, and limits on clock skew, are
+    open. After a committee change the latest `ready_at` is kept.
+  - Notifying `W` of a pending recovery is the wallet's job. The view
+    exposes the pending recovery.
+  - A user cannot withdraw escrow consent after enrollment.
+  - Escrow recovery of a network-delegated user is refused.
 - **Persistence of per-user validator state.** The addend share, retired
-  points, and agent caps live in memory only. The network share is sealed
+  points, agent caps, and escrow shares live in memory only. The network share is sealed
   as before. A restarted validator loses rotated or delegated users until
   their state is sealed and reloaded.
 - **Agent capability lifecycle.** A capability cannot be replaced, so the
@@ -178,9 +228,12 @@ Three mutations of the code were each caught by a test:
   rotation.
 - **Network delegation** cannot be undone, and rotating a delegated user is
   refused.
-- **Fee bumps.** A different payload at the same nonce is refused, including
-  a fee bump with new bytes. ETO's draft wants fee bumps of the same
-  operation allowed, which needs an operation-level binding.
+- **Operation ids.** The caller must give every candidate of one operation
+  the same `OperationFamilyId` and use a fresh id for each new operation.
+  The backends check the binding, but they do not check that two payloads
+  really belong to the same operation (for example, the same recipient and
+  amount). That check belongs to the signer's native-bytes verification
+  (ETO signer rule 2).
 - **Transport and agreement.** Deals, reshare sub-shares, and round messages
   are passed in-process. Production needs encrypted point-to-point delivery
   of each share, and agreement among validators on the identical public
