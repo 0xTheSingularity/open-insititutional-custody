@@ -9,6 +9,7 @@ members = [
     "crates/adapter-solana",
     "crates/adapter-cosmos",
     "crates/adapter-sui",
+    "crates/adapter-aptos",
     "crates/policy-kernel",
     "crates/authorization-state",
     "crates/replicated-authority",

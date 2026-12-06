@@ -3966,6 +3966,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-adapter-aptos"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "oic-adapter-api",
+ "oic-canonical-encoding",
+ "oic-domain-types",
+ "proptest",
+ "serde",
+ "sha3 0.10.9",
+]
+
+[[package]]
 name = "oic-adapter-cosmos"
 version = "0.1.0"
 dependencies = [
