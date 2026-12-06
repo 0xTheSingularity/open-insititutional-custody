@@ -232,8 +232,8 @@ fn provisioned_topology_converges_across_real_processes() {
     // Readmission: the admin ceremony stages the next roster epoch with
     // every signer's next instance generation pinned; the fleet rolls onto
     // it, and the signer that was refused above is a member again.
-    let ceremony = oic_node().args(["readmit", "--base"]).arg(&base).status().expect("run the readmit ceremony");
-    assert!(ceremony.success(), "the readmit ceremony failed");
+    // Stop the fleet first: the staged epoch activates at once, and a running
+    // witness would journal old-epoch checkpoints it could not replay.
     let mut survivors = _signers;
     survivors.push(authority);
     survivors.push(witness);
@@ -245,6 +245,8 @@ fn provisioned_topology_converges_across_real_processes() {
         assert!(status.success(), "{} exited uncleanly before the roll: {status}", node.name);
     }
     drop(survivors);
+    let ceremony = oic_node().args(["readmit", "--base"]).arg(&base).status().expect("run the readmit ceremony");
+    assert!(ceremony.success(), "the readmit ceremony failed");
     let readmitted = Instant::now();
     let mut nodes: Vec<Node> = (0..3).map(|i| spawn(&base.join(format!("node-{i}")), "signer")).collect();
     nodes.push(spawn(&base.join("node-4"), "authority"));
