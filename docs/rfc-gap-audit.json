@@ -217,26 +217,30 @@
         {
           "id": "0003-01",
           "section": "§5 step 2, §5.1, §7, §2, N22",
-          "status": "missing",
+          "status": "closed",
           "severity": "critical",
           "summary": "Attestation flow is a library with no network wiring: no VerificationRequest in peer-wire, nothing uses channel 11, no verifier node runtime, required_attestations policy absent, verifier-disagreement quarantine in memory only.",
-          "evidence": ["crates/membership/src/attestation.rs", "crates/peer-wire/src/"]
+          "evidence": ["crates/membership/src/attestation.rs", "crates/peer-wire/src/"],
+          "fixed_in": "peer-wire VerificationRequest (Class C, channel 10, carrying the body and materials the verifier evaluates, because §4.2 admits only verifiers as channel-11 senders) and VerificationReply (Class P, channel 11; refusals carry only a stable code). oic_signer::PolicyVerifier runs the signer's own checks 1-7 without a share or receipt. signer-net attest::Attestor answers requests on any verifier bridge (Bridge::with_verifier) and signs with the roster attestation key; attest::NetworkAttestationGate, installed with SigningCoordinator::with_attestation_gate, requires an Allow quorum from the committee before reservation. required_attestations is gateway configuration keyed by vault (§19.9 leaves kernel vs authority open). Disagreement is written to the fsynced QuarantineStore and refused, also after reopen. Tests: signer-net tests/network.rs networked_lifecycle_reaches_chain_finality (2-of-3 quorum before Reserve) and verifier_disagreement_quarantines_before_reservation (N22); signer tests/solana.rs policy_verifier_reports_the_kernel_decision_and_refuses_forged_materials; peer-wire tests/wire.rs verification_refusals_travel_on_attest_without_detail."
         },
         {
           "id": "0003-02",
           "section": "§5 steps 7-8, §13.3",
-          "status": "missing",
+          "status": "partial",
           "severity": "critical",
           "summary": "Networked lifecycle cannot pass ISSUANCE_COMMITTED: AuthorityRequest lacks RegisterIntent and Observe; intent registration requires a process on the authority host; SignatureObserved is local to the coordinator; D2 refuses RecordObservation.",
-          "evidence": ["crates/peer-wire/src/authority.rs:22", "crates/authorization-state/src/transition.rs:425", "services/coordinator/src/lib.rs:318", "crates/replicated-authority/src/execution.rs:104"]
+          "evidence": ["crates/peer-wire/src/authority.rs:22", "crates/authorization-state/src/transition.rs:425", "services/coordinator/src/lib.rs:318", "crates/replicated-authority/src/execution.rs:104"],
+          "fixed_in": "D1 closed end to end: AuthorityRequest gained RegisterIntent, RecordSignature, Observe and Family; AuthorityCommand::RecordSignature orders SIGNATURE_OBSERVED at the authority (Authority::record_signature); authority-rpc LifecycleEndpoint serves registration, family reads and observations over channel 12; the coordinator records the signature at the authority; ChainBroadcaster runs over any LifecycleEndpoint. signer-net tests/network.rs networked_lifecycle_reaches_chain_finality goes from RegisterIntent to FINALIZED_SUCCESS over TCP with only SetPolicy on the authority host. D2 reaches SIGNATURE_OBSERVED through Command::RecordSignature, which every replica verifies natively (replicated-authority tests/contracts.rs record_signature_requires_a_natively_verifying_signature; signer-net tests/finalized.rs gateway_drives_the_d2_lifecycle_through_replica_submission).",
+          "remaining": "D2 still refuses RecordObservation: replicas cannot verify unsigned chain-settlement evidence, so a D2 lifecycle stops at SIGNATURE_OBSERVED and its exposure stays retained. Closing it needs a verifiable settlement-evidence design (for example signed multi-source observations or a chain light client); that is a design decision, not wiring."
         },
         {
           "id": "0003-03",
           "section": "§5 steps 4-5, §13.2, §15.5",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "D2 has no gateway submission path (Proposer::submit is replica-local; NodeApi 403s without a replica proposer) and no OpenFinalized/ReleaseFinalized coordinator driver.",
-          "evidence": ["crates/replicated-authority/src/application.rs:34", "services/signer-net/src/http.rs:223", "services/signer-core/src/remote.rs:50-57"]
+          "evidence": ["crates/replicated-authority/src/application.rs:34", "services/signer-net/src/http.rs:223", "services/signer-core/src/remote.rs:50-57"],
+          "fixed_in": "peer-wire ProposalRequest/ProposalReply (Class C, channel 12); membership admits channel 12 between gateways and D2 replicas. signer-net submit::ProposalServer preflights a gateway batch against the replica's finalized state and queues it on its Proposer; submit::ProposalClient submits from a non-replica gateway; NodeApi::with_forwarding forwards approvals instead of answering 403. d2::FinalizedCoordinator drives Reserve, Release, OpenFinalized, ReleaseFinalized, aggregation and RecordSignature against finalized state. Test: signer-net tests/finalized.rs gateway_drives_the_d2_lifecycle_through_replica_submission (real TCP Simplex, four replicas, keyless signer+gateway follower, FROST 2-of-3, SIGNATURE_OBSERVED on every replica)."
         },
         {
           "id": "0003-04",
