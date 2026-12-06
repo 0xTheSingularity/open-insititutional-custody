@@ -8,7 +8,7 @@
 //!  authorities) are derived from public seeds and are worthless by design.
 //! ```
 //!
-//! Deterministic, in-process simulated chains for the two enrolled profile
+//! Deterministic, in-process simulated chains for the enrolled profile
 //! families (RFC 0002 §9 "Development"; RFC 0001 §12.3, A18, A23, A30, A31):
 //!
 //! * [`evm::EvmSimulator`] — accounts, EIP-1559 fee market (settable base fee
@@ -19,6 +19,11 @@
 //!   lamports, classic SPL Token mints and token accounts (packed in the real
 //!   165/82-byte layouts), ATA creation, compute-budget fees, address lookup
 //!   tables, commitment levels, and forks.
+//! * [`bitcoin::BitcoinSimulator`] — UTXO set, P2WPKH witness verification,
+//!   BIP-125 mempool replacement, depth finality view, and reorgs.
+//! * [`xrpl::XrplSimulator`] — account roots, native XRP Payments with
+//!   Ed25519 master keys, LastLedgerSequence expiry, `tec` results, and a
+//!   validated-ledger lag.
 //!
 //! Each simulator is simultaneously:
 //!
@@ -42,6 +47,7 @@ pub mod bitcoin;
 pub mod clock;
 pub mod evm;
 pub mod solana;
+pub mod xrpl;
 
 pub use clock::SimClock;
 

@@ -3,7 +3,7 @@ name = "oic-chain-simulator"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "DEVELOPMENT-ONLY deterministic in-process EVM and Solana chain simulators: broadcast target, evidence source, and indexer feed (RFC 0002 §4, §5, §9)"
+description = "DEVELOPMENT-ONLY deterministic in-process EVM, Solana, Bitcoin and XRPL chain simulators: broadcast target, evidence source, and indexer feed (RFC 0002 §4, §5, §9)"
 
 [dependencies]
 oic-domain-types = { workspace = true }
@@ -12,6 +12,7 @@ oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
