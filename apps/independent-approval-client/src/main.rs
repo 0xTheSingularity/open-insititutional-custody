@@ -1,6 +1,18 @@
 //! `oic-approve`: the independent approval client CLI. A thin clap layer over
 //! [`oic_approval_client::commands`]; see the library docs for behavior and
 //! exit codes (0 ok, 2 usage, 3 refused, 4 destination mismatch, 5 I/O).
+//!
+//! How to run it: `cargo run -p oic-approval-client --bin oic-approve --
+//! <subcommand> --help` lists each subcommand's flags. Passphrases are read
+//! only from the environment variable named by `--passphrase-env`, never from
+//! argv. `approve` asks for `y` on stdin unless `--yes` is given. Error
+//! messages go to stderr, prefixed `oic-approve:` and passed through
+//! `sanitize_display_text`, and the process exits with
+//! [`ClientError::exit_code`](oic_approval_client::ClientError::exit_code).
+//!
+//! `binary_show_exit_codes_and_card` and
+//! `binary_keygen_approve_verify_and_inspect_end_to_end` in
+//! `tests/approval_client.rs` run this binary.
 
 use clap::{Parser, Subcommand};
 use oic_approval_client::commands::*;
@@ -104,6 +116,9 @@ enum Command {
     },
 }
 
+/// Dispatch one parsed subcommand to its [`oic_approval_client::commands`]
+/// function, reading any passphrase from the environment first. A missing
+/// passphrase variable is a usage error (exit 2).
 fn run(cli: Cli, out: &mut dyn Write) -> ClientResult<()> {
     match cli.command {
         Command::InitTrust { out: path, admin_key, admin_quorum, profile } => {
