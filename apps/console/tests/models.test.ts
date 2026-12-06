@@ -1,3 +1,6 @@
+// Pure operator models: policy drafts, event replay, freshness, receive
+// targets, workflows, cases, and migration gaps.
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { diffPolicies, simulate, validateDraft, type PolicyContent } from "../src/lib/policy";

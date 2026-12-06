@@ -1,3 +1,6 @@
+// Browser custody read models and intent preparation
+// (`src/lib/custody-model.ts`, `src/lib/custody-draft.ts`).
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {

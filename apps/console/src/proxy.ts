@@ -1,6 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { consoleRequestAllowed } from "./lib/boundary";
 
+/**
+ * Next.js proxy (middleware) for every page and API request: refuses a
+ * request outside the {@link consoleRequestAllowed} boundary with 403, then
+ * sets a per-request nonce Content-Security-Policy (`frame-ancestors
+ * 'none'`) and `Cache-Control: no-store`. `src/app/layout.tsx` reads the
+ * nonce from the `x-nonce` header.
+ */
 export function proxy(request: NextRequest) {
   if (!consoleRequestAllowed(request, process.env.OIC_CONSOLE_DEMO === "1")) {
     return NextResponse.json(
@@ -20,6 +27,7 @@ export function proxy(request: NextRequest) {
   return response;
 }
 
+/** Run on everything except Next's static assets and the favicon. */
 export const config = {
   matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
 };

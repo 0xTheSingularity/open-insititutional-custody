@@ -1,3 +1,6 @@
+// Console-owned routes (`src/lib/console-routes.ts`): migration manifests,
+// vault scope, policy drafts, freshness thresholds, and case owners.
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

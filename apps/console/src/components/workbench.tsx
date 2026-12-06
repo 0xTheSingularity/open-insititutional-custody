@@ -74,6 +74,8 @@ function EmptyRecords({ path }: { path: string }) {
   );
 }
 
+/** A full public example address with a copy button; the copy message says
+ * it is not an activated receiving address. */
 export function FullAddress({ address }: { address: string }) {
   const [message, setMessage] = useState("");
   return (
@@ -105,6 +107,7 @@ export function FullAddress({ address }: { address: string }) {
   );
 }
 
+/** Sample vaults list, or one vault's detail when `id` is given. */
 export function VaultsView({
   treasury,
   id,
@@ -317,6 +320,8 @@ export function VaultsView({
   );
 }
 
+/** Sample approvals queue. Approval happens only in the independent
+ * verifier; the console never approves. */
 export function ApprovalsView({ treasury }: { treasury: SampleTreasury }) {
   const query = useSearchParams().get("q") ?? "";
   const transfers = treasury.transfers.filter(
@@ -421,6 +426,7 @@ export function ApprovalsView({ treasury }: { treasury: SampleTreasury }) {
   );
 }
 
+/** Sample registry destinations with full addresses. */
 export function DestinationsView({ treasury }: { treasury: SampleTreasury }) {
   const query = useSearchParams().get("q") ?? "";
   const destinations = treasury.transfers
@@ -496,6 +502,7 @@ export function DestinationsView({ treasury }: { treasury: SampleTreasury }) {
   );
 }
 
+/** Sample operations and cases, or one case when `caseId` is given. */
 export function OperationsView({
   treasury,
   caseId,
@@ -701,6 +708,7 @@ export function OperationsView({
   );
 }
 
+/** Sample activity feed. */
 export function ActivityView({ treasury }: { treasury: SampleTreasury }) {
   const query = useSearchParams().get("q") ?? "";
   const events = treasury.transfers

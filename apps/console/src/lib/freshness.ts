@@ -9,9 +9,12 @@
  * spendable funds. Tests: `tests/models.test.ts`.
  */
 
+/** The data kinds with a freshness threshold. */
 export const freshnessKinds = ["checkpoint", "index", "events"] as const;
+/** One of {@link freshnessKinds}. */
 export type FreshnessKind = (typeof freshnessKinds)[number];
 
+/** Display name of each kind. */
 export const freshnessLabels: Record<FreshnessKind, string> = {
   checkpoint: "Reconciliation checkpoint",
   index: "Chain index and balances",
@@ -24,6 +27,7 @@ export type FreshnessPolicy = {
   profiles: Record<string, Partial<Record<FreshnessKind, number>>>;
 };
 
+/** Thresholds used until a security administrator saves others. */
 export const defaultFreshness: FreshnessPolicy = {
   defaults: { checkpoint: 120, index: 120, events: 300 },
   profiles: {},

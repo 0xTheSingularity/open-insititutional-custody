@@ -11,6 +11,8 @@ import { Badge } from "@/components/ui/badge";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import type { Snapshot } from "@/lib/contracts";
 
+/** Readiness screen: preflight facts and every blocker from the setup
+ * snapshot. It always reports that this console is not production ready. */
 export function ReadinessView({ snapshot }: { snapshot: Snapshot }) {
   return (
     <div className="space-y-6">
