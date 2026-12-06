@@ -134,10 +134,25 @@ fn approval_hash_binds_every_session_field() {
 
 #[test]
 fn recovery_factors_the_quorum_could_rebuild_are_refused() {
-    assert!(check_recovery_factor(RecoveryFactor::SecondWallet).is_ok());
-    assert!(check_recovery_factor(RecoveryFactor::PasskeyPrf).is_ok());
-    for f in [RecoveryFactor::QuorumDecryptable, RecoveryFactor::FrostRepair, RecoveryFactor::CompanyEscrow] {
-        assert_eq!(check_recovery_factor(f).unwrap_err().code, ErrorCode::PolicyDenied, "{f:?}");
+    let consent = EscrowConsent { holder: "Singularity Custody Ltd".into(), delay_seconds: 3 * 86_400 };
+    assert!(check_recovery_factor(RecoveryFactor::SecondWallet, None).is_ok());
+    assert!(check_recovery_factor(RecoveryFactor::PasskeyPrf, None).is_ok());
+    // Never allowed, consent or not.
+    for f in [RecoveryFactor::QuorumDecryptable, RecoveryFactor::FrostRepair] {
+        assert_eq!(check_recovery_factor(f, None).unwrap_err().code, ErrorCode::PolicyDenied, "{f:?}");
+        assert_eq!(check_recovery_factor(f, Some(&consent)).unwrap_err().code, ErrorCode::PolicyDenied, "{f:?}");
+    }
+    // Company escrow: refused without the user's opt-in, allowed with it.
+    assert_eq!(check_recovery_factor(RecoveryFactor::CompanyEscrow, None).unwrap_err().code, ErrorCode::PolicyDenied);
+    check_recovery_factor(RecoveryFactor::CompanyEscrow, Some(&consent)).unwrap();
+    // The consent itself must name a holder and a delay of at least 24 hours.
+    let short = EscrowConsent { delay_seconds: MIN_ESCROW_DELAY_SECONDS - 1, ..consent.clone() };
+    assert_eq!(check_recovery_factor(RecoveryFactor::CompanyEscrow, Some(&short)).unwrap_err().code, ErrorCode::InvalidRequest);
+    let minimum = EscrowConsent { delay_seconds: MIN_ESCROW_DELAY_SECONDS, ..consent.clone() };
+    check_recovery_factor(RecoveryFactor::CompanyEscrow, Some(&minimum)).unwrap();
+    for holder in ["", "line\nbreak"] {
+        let bad = EscrowConsent { holder: holder.into(), ..consent.clone() };
+        assert_eq!(bad.check().unwrap_err().code, ErrorCode::InvalidRequest, "{holder:?}");
     }
 }
 

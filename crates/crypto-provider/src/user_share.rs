@@ -29,7 +29,10 @@
 //! * [`user_session_approval_hash`]: the 32-byte statement a passkey signs to
 //!   approve one user-side signing session.
 //! * [`check_recovery_factor`]: refuses recovery factors that would let the
-//!   validator quorum (alone or with the company) rebuild `a_u`.
+//!   validator quorum rebuild `a_u`, and accepts a company escrow only with
+//!   the user's [`EscrowConsent`] given at enrollment.
+//! * [`KeyHolder`]: the wallet record of who can co-sign, sign alone,
+//!   rotate, delegate, cancel a recovery or recover (the CMC rule).
 //! * [`AgentCapability`]: the cap under which an agent may hold `a_u`.
 //!
 //! Scheme-specific steps (hashing to the curve's scalar field, the
@@ -408,15 +411,57 @@ pub enum RecoveryFactor {
     QuorumDecryptable,
     /// Rebuilding the user share with FROST share repair from the validators.
     FrostRepair,
-    /// An escrow held by the company that runs the validators.
+    /// An escrow held by the company that runs the validators. Only with the
+    /// user's [`EscrowConsent`] at enrollment.
     CompanyEscrow,
 }
 
-/// Refuse recovery factors that let the quorum, or the company plus the
-/// quorum, rebuild `a_u`: [`RecoveryFactor::QuorumDecryptable`],
-/// [`RecoveryFactor::FrostRepair`] and [`RecoveryFactor::CompanyEscrow`]
-/// return [`ErrorCode::PolicyDenied`]; the user-held factors return `Ok`.
-pub fn check_recovery_factor(factor: RecoveryFactor) -> OicResult<()> {
+/// Smallest delay between a company escrow recovery request and its
+/// completion, during which the user can cancel: 24 hours.
+pub const MIN_ESCROW_DELAY_SECONDS: u64 = 86_400;
+
+/// A user's opt-in to company escrow recovery, given at enrollment only.
+///
+/// With it, the escrow holder plus the validator quorum can move the user's
+/// key to the escrow share after `delay_seconds`, unless the user cancels
+/// first. The holder is listed as a [`KeyHolder`] with
+/// [`KeyPower::Recover`] in the wallet record. Without it, the company plus
+/// the quorum can never rebuild `a_u`. `holder` names the escrow holder (1 to
+/// 128 printable ASCII characters, spaces allowed); `delay_seconds` is at
+/// least [`MIN_ESCROW_DELAY_SECONDS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowConsent {
+    pub holder: String,
+    pub delay_seconds: u64,
+}
+
+impl EscrowConsent {
+    /// Refuse an empty or oversized holder name, control characters, or a
+    /// delay below [`MIN_ESCROW_DELAY_SECONDS`] (`InvalidRequest`).
+    pub fn check(&self) -> OicResult<()> {
+        if self.holder.is_empty() || self.holder.len() > MAX_ID_LEN || !self.holder.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+            return Err(OicError::invalid_request("escrow holder must be 1..=128 printable ASCII characters"));
+        }
+        if self.delay_seconds < MIN_ESCROW_DELAY_SECONDS {
+            return Err(OicError::invalid_request(format!("escrow recovery delay must be at least {MIN_ESCROW_DELAY_SECONDS} seconds")));
+        }
+        Ok(())
+    }
+}
+
+/// Check a recovery factor offered at enrollment.
+///
+/// * [`RecoveryFactor::SecondWallet`] and [`RecoveryFactor::PasskeyPrf`]:
+///   `Ok`. They are user-held.
+/// * [`RecoveryFactor::QuorumDecryptable`] and [`RecoveryFactor::FrostRepair`]:
+///   always [`ErrorCode::PolicyDenied`], because they let the validators
+///   rebuild `a_u` and sign alone.
+/// * [`RecoveryFactor::CompanyEscrow`]: `Ok` only with `escrow` set to the
+///   user's checked [`EscrowConsent`]; without consent
+///   [`ErrorCode::PolicyDenied`] (the company plus the quorum must never
+///   rebuild `a_u` for a user who did not opt in), and a bad consent
+///   `InvalidRequest`.
+pub fn check_recovery_factor(factor: RecoveryFactor, escrow: Option<&EscrowConsent>) -> OicResult<()> {
     match factor {
         RecoveryFactor::SecondWallet | RecoveryFactor::PasskeyPrf => Ok(()),
         RecoveryFactor::QuorumDecryptable => {
@@ -425,10 +470,40 @@ pub fn check_recovery_factor(factor: RecoveryFactor) -> OicResult<()> {
         RecoveryFactor::FrostRepair => {
             Err(OicError::policy_denied("FROST repair of the user share lets the validators rebuild it and sign alone"))
         }
-        RecoveryFactor::CompanyEscrow => {
-            Err(OicError::policy_denied("a company escrow plus the validator quorum could rebuild the user share and sign"))
-        }
+        RecoveryFactor::CompanyEscrow => match escrow {
+            Some(consent) => consent.check(),
+            None => Err(OicError::policy_denied(
+                "company escrow needs the user's opt-in at enrollment; without it the company plus the quorum can never rebuild the user share",
+            )),
+        },
     }
+}
+
+/// What one key holder can do with a super wallet key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPower {
+    /// Signs together with the other co-signing holders.
+    CoSign,
+    /// Signs without the user (network delegation).
+    SignAlone,
+    /// Rotates the user share to another wallet, keeping the address.
+    Rotate,
+    /// Grants agent or network delegation.
+    Delegate,
+    /// Cancels a pending escrow recovery during its delay.
+    CancelRecovery,
+    /// Takes over the user share position after an escrow delay.
+    Recover,
+}
+
+/// One entry of the wallet record of who holds which power (the CMC rule:
+/// record who can sign, delegate, rotate and recover). Backends return the
+/// full list with each user key view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyHolder {
+    pub holder: String,
+    pub powers: Vec<KeyPower>,
 }
 
 /// The cap under which an agent (the user's server or a TEE) holds `a_u`.

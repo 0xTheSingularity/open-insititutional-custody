@@ -58,7 +58,9 @@
 //!    took part, each attested with its identity key.
 //!
 //! Rotation ([`UserShareKey::rotation_deal`]), opt-in network delegation
-//! ([`UserShareKey::network_delegation_deal`]), agent capabilities
+//! ([`UserShareKey::network_delegation_deal`]), opt-in company escrow
+//! recovery with a delay the user can cancel ([`UserShareKey::escrow_deal`],
+//! [`crate::FrostEd25519Provider::register_user_with_escrow`]), agent capabilities
 //! ([`crate::FrostEd25519Provider::grant_agent_capability`]) and committee
 //! changes ([`crate::FrostEd25519Provider::reshare_deal`] /
 //! [`crate::FrostEd25519Provider::reshare_receive`]) are below. The test file
@@ -94,6 +96,12 @@ pub const ROTATE_CONTEXT: &str = "SW/rotate/v1";
 pub const DELEGATE_NETWORK_CONTEXT: &str = "SW/delegate-network/v1";
 /// Context of a validator's round-1 co-sign attestation.
 pub const CO_SIGN_CONTEXT: &str = "SW/co-sign/v1";
+/// Context of the company escrow enrollment statements.
+pub const ESCROW_CONTEXT: &str = "SW/escrow/v1";
+/// Context of an escrow holder's recovery request.
+pub const ESCROW_REQUEST_CONTEXT: &str = "SW/escrow-request/v1";
+/// Context of a user's cancellation of a pending escrow recovery.
+pub const ESCROW_CANCEL_CONTEXT: &str = "SW/escrow-cancel/v1";
 
 // ---------------------------------------------------------------------------
 // Scalar and point helpers (public data travels as 32-byte encodings)
@@ -319,6 +327,76 @@ impl UserShareKey {
         self.sign(&capability.statement(root_id), rng)
     }
 
+    /// A uniformly random share, for an escrow holder's key
+    /// ([`UserShareKey::escrow_deal`]). User shares come from
+    /// [`UserShareKey::derive`].
+    pub fn generate<R: CryptoRngCore + ?Sized>(rng: &mut R) -> UserShareKey {
+        loop {
+            let mut wide = Zeroizing::new([0u8; 64]);
+            rng.fill_bytes(wide.as_mut_slice());
+            let a = Scalar::from_bytes_mod_order_wide(&wide);
+            if a != Scalar::ZERO {
+                return UserShareKey { a };
+            }
+        }
+    }
+
+    /// Company escrow opt-in, at enrollment only. `self` is the user's new
+    /// share `a_u`; `escrow` is the escrow holder's share `a_esc` (from
+    /// [`UserShareKey::generate`], kept by the holder). Deals
+    /// `a_u - a_esc` t-of-n to the network `committee` with FROST `split`,
+    /// signs the holder's proof of `A_esc` with `escrow` and the user's
+    /// consent with `self`. Send [`EscrowDeal::public`] plus each validator's
+    /// own share, with the user's [`UserRegistration`], to
+    /// [`crate::FrostEd25519Provider::register_user_with_escrow`] instead of
+    /// `register_user`. Validators hold the dealt shares apart from the
+    /// signing key until a recovery completes. Refuses a consent that fails
+    /// [`EscrowConsent::check`] and `escrow == self`.
+    pub fn escrow_deal<R: CryptoRngCore + ?Sized>(
+        &self,
+        escrow: &UserShareKey,
+        root_id: &RootId,
+        consent: &EscrowConsent,
+        committee: &[ParticipantId],
+        threshold: u16,
+        rng: &mut R,
+    ) -> OicResult<EscrowDeal> {
+        check_recovery_factor(RecoveryFactor::CompanyEscrow, Some(consent))?;
+        let mut d = self.a - escrow.a;
+        if d == Scalar::ZERO {
+            return Err(OicError::invalid_request("the escrow share equals the user share"));
+        }
+        let dealt = deal(&d, committee, threshold, rng);
+        d.zeroize();
+        let (commitment, shares) = dealt?;
+        let escrow_point = Bytes(escrow.user_point().to_vec());
+        let holder_proof = escrow.sign(&escrow_holder_statement(root_id, &escrow_point, consent), rng)?;
+        let authorization = self.sign(&escrow_user_statement(root_id, &escrow_point, consent, &commitment), rng)?;
+        Ok(EscrowDeal {
+            public: EscrowEnrollment { root_id: *root_id, consent: consent.clone(), escrow_point, holder_proof, commitment, authorization },
+            shares,
+        })
+    }
+
+    /// The escrow holder's recovery request for the next attempt in `view`
+    /// (signed with `a_esc`), for
+    /// [`crate::FrostEd25519Provider::request_escrow_recovery`]. Refuses a
+    /// view without escrow.
+    pub fn sign_escrow_request<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let e = view.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+        self.sign(&escrow_attempt_statement(ESCROW_REQUEST_CONTEXT, &view.root_id, &e.escrow_point, e.next_attempt), rng)
+    }
+
+    /// The user's cancellation of the pending recovery in `view` (signed with
+    /// the current share), for
+    /// [`crate::FrostEd25519Provider::cancel_escrow_recovery`]. Refuses a
+    /// view with no pending recovery.
+    pub fn sign_escrow_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let e = view.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+        let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
+        self.sign(&escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, &view.root_id, &e.escrow_point, pending.attempt), rng)
+    }
+
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
     /// address: deals `d = a_old - a_new` t-of-n to `view.committee` with
     /// FROST `split`, registers `new` with a fresh proof, and authorizes both
@@ -411,6 +489,78 @@ fn deal_statement(root_id: &RootId, kind: &UserDealKind, commitment: &Bytes) -> 
     }
 }
 
+fn escrow_holder_statement(root_id: &RootId, escrow_point: &Bytes, consent: &EscrowConsent) -> Vec<u8> {
+    let delay = consent.delay_seconds.to_be_bytes();
+    length_prefixed(&[ESCROW_CONTEXT.as_bytes(), b"holder", CURVE_ID.as_bytes(), root_id.as_bytes(), escrow_point.as_slice(), consent.holder.as_bytes(), &delay])
+}
+
+fn escrow_user_statement(root_id: &RootId, escrow_point: &Bytes, consent: &EscrowConsent, commitment: &Bytes) -> Vec<u8> {
+    let delay = consent.delay_seconds.to_be_bytes();
+    length_prefixed(&[
+        ESCROW_CONTEXT.as_bytes(),
+        b"user",
+        CURVE_ID.as_bytes(),
+        root_id.as_bytes(),
+        escrow_point.as_slice(),
+        consent.holder.as_bytes(),
+        &delay,
+        commitment.as_slice(),
+    ])
+}
+
+fn escrow_attempt_statement(context: &str, root_id: &RootId, escrow_point: &Bytes, attempt: u64) -> Vec<u8> {
+    let attempt = attempt.to_be_bytes();
+    length_prefixed(&[context.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), escrow_point.as_slice(), &attempt])
+}
+
+/// Public part of a company escrow opt-in: see [`UserShareKey::escrow_deal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowEnrollment {
+    pub root_id: RootId,
+    pub consent: EscrowConsent,
+    /// `A_esc = a_esc*G`, the escrow holder's point.
+    pub escrow_point: Bytes,
+    /// Signature by `a_esc` over the holder statement (proof of knowledge).
+    pub holder_proof: Bytes,
+    /// FROST VSS commitment of the dealt `a_u - a_esc`.
+    pub commitment: Bytes,
+    /// Signature by `a_u` over the consent, the escrow point and the commitment.
+    pub authorization: Bytes,
+}
+
+/// An escrow opt-in: public part plus one secret share per committee
+/// member. `Debug` is redacted; there is deliberately no `Serialize`.
+pub struct EscrowDeal {
+    pub public: EscrowEnrollment,
+    pub shares: DealtShares,
+}
+
+impl fmt::Debug for EscrowDeal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EscrowDeal([REDACTED])")
+    }
+}
+
+/// A requested escrow recovery: which attempt, and the earliest time (Unix
+/// seconds, by the validator's clock) it can complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRecovery {
+    pub attempt: u64,
+    pub ready_at: u64,
+}
+
+/// The escrow part of the wallet record (public). A wallet polls it to
+/// notify the user of a pending recovery while it can still be cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowView {
+    pub holder: String,
+    pub delay_seconds: u64,
+    pub escrow_point: Bytes,
+    /// Attempt number the next recovery request must sign.
+    pub next_attempt: u64,
+    pub pending: Option<PendingRecovery>,
+}
+
 /// Public part of a user deal: every validator must receive the same one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDealPublic {
@@ -461,6 +611,12 @@ pub struct UserKeyView {
     /// deltas and any delegated share); empty when there is none.
     pub addend_commitment: Bytes,
     pub network_delegated: bool,
+    /// Company escrow, when the user opted in at enrollment; `None` otherwise.
+    pub escrow: Option<EscrowView>,
+    /// The wallet record of who holds which [`KeyPower`] over this key: the
+    /// user, the validator quorum, an agent under a capability, and an
+    /// escrow holder. Filled by the validators' view calls.
+    pub key_holders: Vec<KeyHolder>,
 }
 
 impl UserKeyView {
@@ -1092,6 +1248,62 @@ pub(crate) struct UserRecord {
     addend: Option<Zeroizing<[u8; 32]>>,
     retired: BTreeSet<[u8; 32]>,
     agent: Option<(AgentCapability, u32)>,
+    escrow: Option<EscrowState>,
+}
+
+/// A validator's company escrow state for one user. `share` is this
+/// validator's share of `a_u(enrollment) - a_esc`; it is never part of a
+/// signing key until a recovery completes.
+struct EscrowState {
+    consent: EscrowConsent,
+    point: Bytes,
+    commitment: Bytes,
+    share: Zeroizing<[u8; 32]>,
+    next_attempt: u64,
+    pending: Option<PendingRecovery>,
+}
+
+impl UserRecord {
+    fn new(view: UserKeyView, escrow: Option<EscrowState>) -> Self {
+        UserRecord { view, addend: None, retired: BTreeSet::new(), agent: None, escrow }
+    }
+
+    /// The view handed out: the stored view plus the escrow section and the
+    /// key-holder record, derived from the current state.
+    fn public_view(&self) -> UserKeyView {
+        let mut v = self.view.clone();
+        v.escrow = self.escrow.as_ref().map(|e| EscrowView {
+            holder: e.consent.holder.clone(),
+            delay_seconds: e.consent.delay_seconds,
+            escrow_point: e.point.clone(),
+            next_attempt: e.next_attempt,
+            pending: e.pending,
+        });
+        let mut holders = Vec::new();
+        let mut user = Vec::new();
+        if !v.network_delegated {
+            user.extend([KeyPower::CoSign, KeyPower::Rotate, KeyPower::Delegate]);
+        }
+        if self.escrow.is_some() {
+            user.push(KeyPower::CancelRecovery);
+        }
+        if !user.is_empty() {
+            holders.push(KeyHolder { holder: user_participant_id(&v.root_id).to_string(), powers: user });
+        }
+        let quorum = format!("validators {}-of-{} on {}", v.threshold, v.committee.len(), v.network_key_id);
+        let power = if v.network_delegated { KeyPower::SignAlone } else { KeyPower::CoSign };
+        holders.push(KeyHolder { holder: quorum, powers: vec![power] });
+        if let Some((cap, _)) = &self.agent {
+            let networks: Vec<&str> = cap.networks.iter().map(|n| n.as_str()).collect();
+            let holder = format!("agent capped at {} sessions on {}", cap.max_sessions, networks.join(","));
+            holders.push(KeyHolder { holder, powers: vec![KeyPower::CoSign] });
+        }
+        if let Some(e) = &self.escrow {
+            holders.push(KeyHolder { holder: e.consent.holder.clone(), powers: vec![KeyPower::Recover] });
+        }
+        v.key_holders = holders;
+        v
+    }
 }
 
 /// A validator's user-session state, kept in its `Session`.
@@ -1141,12 +1353,40 @@ pub struct ReshareUser {
     pub old_addend_commitment: Bytes,
     /// This dealer's commitment to `lambda_i * e_i` (empty if no addend).
     pub dealt_commitment: Bytes,
+    /// Company escrow state, when the user opted in.
+    pub escrow: Option<ReshareEscrow>,
+}
+
+/// The escrow part of a [`ReshareUser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReshareEscrow {
+    pub consent: EscrowConsent,
+    pub escrow_point: Bytes,
+    pub next_attempt: u64,
+    /// Validators' clocks differ, so receivers keep the latest `ready_at`.
+    pub pending: Option<PendingRecovery>,
+    /// The escrow commitment under the old committee.
+    pub old_commitment: Bytes,
+    /// This dealer's commitment to `lambda_i * (its escrow share)`.
+    pub dealt_commitment: Bytes,
 }
 
 impl ReshareUser {
     fn same_state(&self, other: &ReshareUser) -> bool {
-        (&self.root_id, &self.user_point, &self.address_key, self.network_delegated, &self.retired, &self.agent, &self.old_addend_commitment)
-            == (&other.root_id, &other.user_point, &other.address_key, other.network_delegated, &other.retired, &other.agent, &other.old_addend_commitment)
+        let escrow = |e: &Option<ReshareEscrow>| {
+            e.as_ref().map(|e| (e.consent.clone(), e.escrow_point.clone(), e.next_attempt, e.pending.map(|p| p.attempt), e.old_commitment.clone()))
+        };
+        (&self.root_id, &self.user_point, &self.address_key, self.network_delegated, &self.retired, &self.agent, &self.old_addend_commitment, escrow(&self.escrow))
+            == (
+                &other.root_id,
+                &other.user_point,
+                &other.address_key,
+                other.network_delegated,
+                &other.retired,
+                &other.agent,
+                &other.old_addend_commitment,
+                escrow(&other.escrow),
+            )
     }
 }
 
@@ -1166,6 +1406,8 @@ pub struct ResharePublic {
 pub struct ReshareShare {
     pub network: Zeroizing<[u8; 32]>,
     pub users: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
+    /// Sub-shares of each opted-in user's escrow dealing.
+    pub escrow: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
 }
 
 /// One dealer's reshare output: the public part plus one [`ReshareShare`]
@@ -1237,9 +1479,31 @@ impl FrostEd25519Provider {
     /// `X_u = A_u + X_net + tau_u*G`. Refuses: a proof that does not verify
     /// (`InvalidSignature`), so a rogue point is never accepted; an
     /// unloaded key (`NotFound`); a root id already registered under this key
-    /// (`ResourceConflict`; use a rotation). Test:
+    /// (`ResourceConflict`; use a rotation). A user registered here has no
+    /// company escrow and can never get one: escrow is opt-in at enrollment
+    /// only ([`Self::register_user_with_escrow`]). Test:
     /// `registration_refuses_rogue_points_and_foreign_proofs`.
     pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
+        self.register(key_id, registration, None)
+    }
+
+    /// [`Self::register_user`] for a user who opts in to company escrow
+    /// recovery at enrollment. `escrow` comes from
+    /// [`UserShareKey::escrow_deal`] and `share` is this validator's entry of
+    /// its shares. Checks, before storing anything: the consent passes
+    /// [`check_recovery_factor`]; the holder's proof verifies under
+    /// `A_esc`; the user's authorization verifies under `A_u`; the
+    /// commitment has the network threshold's degree and commits to
+    /// `A_u - A_esc`; `share` matches it. The view then names the holder as
+    /// a key holder with [`KeyPower::Recover`]. Recovery runs through
+    /// [`Self::request_escrow_recovery`], [`Self::cancel_escrow_recovery`]
+    /// and [`Self::complete_escrow_recovery`]. Test:
+    /// `escrow_recovery_waits_for_the_delay_and_the_user_can_cancel`.
+    pub fn register_user_with_escrow(&self, key_id: &KeyId, registration: &UserRegistration, escrow: &EscrowEnrollment, share: &[u8; 32]) -> OicResult<UserKeyView> {
+        self.register(key_id, registration, Some((escrow, share)))
+    }
+
+    fn register(&self, key_id: &KeyId, registration: &UserRegistration, escrow: Option<(&EscrowEnrollment, &[u8; 32])>) -> OicResult<UserKeyView> {
         registration.verify()?;
         let (desc, pkp) = {
             let keys = self.keys.lock();
@@ -1252,6 +1516,33 @@ impl FrostEd25519Provider {
         if address.is_identity() {
             return Err(OicError::invalid_request("address key would be the identity"));
         }
+        let escrow = match escrow {
+            None => None,
+            Some((e, share)) => {
+                check_recovery_factor(RecoveryFactor::CompanyEscrow, Some(&e.consent))?;
+                if e.root_id != registration.root_id {
+                    return Err(OicError::scope("escrow enrollment is for another root id"));
+                }
+                let esc = point_from_bytes(e.escrow_point.as_slice())?;
+                if esc == a {
+                    return Err(OicError::invalid_request("the escrow point equals the user point"));
+                }
+                verify_user_signature(e.escrow_point.as_slice(), &escrow_holder_statement(&e.root_id, &e.escrow_point, &e.consent), e.holder_proof.as_slice())?;
+                verify_user_signature(
+                    registration.user_point.as_slice(),
+                    &escrow_user_statement(&e.root_id, &e.escrow_point, &e.consent, &e.commitment),
+                    e.authorization.as_slice(),
+                )?;
+                let (commitment, coeffs) = vss_coefficients(e.commitment.as_slice())?;
+                if coeffs.len() != desc.threshold as usize || coeffs[0].as_slice() != point_bytes(&(a - esc)).as_slice() {
+                    return Err(OicError::scope("escrow commitment does not commit to A_u - A_esc at the network threshold"));
+                }
+                let mut d = check_dealt_share(self.identifier, share, &commitment)?;
+                let share = Zeroizing::new(d.to_bytes());
+                d.zeroize();
+                Some(EscrowState { consent: e.consent.clone(), point: e.escrow_point.clone(), commitment: e.commitment.clone(), share, next_attempt: 0, pending: None })
+            }
+        };
         let view = UserKeyView {
             root_id: registration.root_id,
             network_key_id: key_id.clone(),
@@ -1263,19 +1554,93 @@ impl FrostEd25519Provider {
             address_key: Bytes(point_bytes(&address).to_vec()),
             addend_commitment: Bytes(Vec::new()),
             network_delegated: false,
+            escrow: None,
+            key_holders: Vec::new(),
         };
         let mut users = self.users.lock();
         let slot = (key_id.clone(), registration.root_id);
         if users.contains_key(&slot) {
             return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
         }
-        users.insert(slot, UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), agent: None });
-        Ok(view)
+        let rec = UserRecord::new(view, escrow);
+        let out = rec.public_view();
+        users.insert(slot, rec);
+        Ok(out)
+    }
+
+    /// An escrow holder asks to recover a user who opted in. `signature`
+    /// comes from [`UserShareKey::sign_escrow_request`] by `a_esc` for the
+    /// view's `next_attempt`. Starts the delay: the recovery can complete at
+    /// `now + delay_seconds` (`now` in Unix seconds from this validator's
+    /// clock), and the user can cancel until then; the returned view shows
+    /// the pending recovery so the wallet can notify the user. Refuses a user
+    /// without escrow (`PolicyDenied`), a recovery already pending
+    /// (`ResourceConflict`), and a signature that is not the holder's for this
+    /// attempt (`InvalidSignature`), so an old request cannot be replayed.
+    pub fn request_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes, now: u64) -> OicResult<UserKeyView> {
+        let mut users = self.users.lock();
+        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        let e = rec.escrow.as_mut().ok_or_else(|| {
+            OicError::policy_denied("this user did not opt in to escrow recovery; the company plus the quorum can never rebuild its share")
+        })?;
+        if e.pending.is_some() {
+            return Err(OicError::resource_conflict("an escrow recovery is already pending"));
+        }
+        verify_user_signature(e.point.as_slice(), &escrow_attempt_statement(ESCROW_REQUEST_CONTEXT, root_id, &e.point, e.next_attempt), signature.as_slice())?;
+        let ready_at = now.checked_add(e.consent.delay_seconds).ok_or_else(|| OicError::invalid_request("clock value overflows"))?;
+        e.pending = Some(PendingRecovery { attempt: e.next_attempt, ready_at });
+        e.next_attempt += 1;
+        Ok(rec.public_view())
+    }
+
+    /// The user cancels a pending escrow recovery. `signature` comes from
+    /// [`UserShareKey::sign_escrow_cancel`] by the current user share (the
+    /// holder cannot cancel). Refuses when nothing is pending (`NotFound`)
+    /// or the signature is not the current user's for the pending attempt
+    /// (`InvalidSignature`).
+    pub fn cancel_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
+        let mut users = self.users.lock();
+        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        let user_point = rec.view.user_point.clone();
+        let e = rec.escrow.as_mut().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+        let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
+        verify_user_signature(user_point.as_slice(), &escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, root_id, &e.point, pending.attempt), signature.as_slice())?;
+        e.pending = None;
+        Ok(rec.public_view())
+    }
+
+    /// Complete a pending escrow recovery once `now >= ready_at`: the
+    /// validators' per-user addend becomes the escrowed `a_u - a_esc`, the
+    /// current user point is retired, and `A_esc` becomes the user point, so
+    /// the escrow holder co-signs with any `t` validators for the same
+    /// address and the old user share is refused. The escrow is used up (it
+    /// leaves the key-holder record). The holder then hands the user a new
+    /// share with an ordinary [`UserShareKey::rotation_deal`]. Refuses before
+    /// the delay (`PolicyDenied`), with nothing pending (`NotFound`), and for
+    /// a network-delegated user (`UnsupportedCapability`).
+    pub fn complete_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
+        let mut users = self.users.lock();
+        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+        let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
+        if now < pending.ready_at {
+            return Err(OicError::policy_denied(format!("escrow recovery delay has not elapsed; it can complete at {}", pending.ready_at)));
+        }
+        if rec.view.network_delegated {
+            return Err(OicError::unsupported("escrow recovery of a network-delegated user is not supported"));
+        }
+        let e = rec.escrow.take().ok_or_else(|| OicError::internal("escrow vanished"))?;
+        let current = point_from_bytes(rec.view.user_point.as_slice())?;
+        rec.retired.insert(point_bytes(&current));
+        rec.addend = Some(e.share.clone());
+        rec.view.addend_commitment = e.commitment.clone();
+        rec.view.user_point = e.point.clone();
+        Ok(rec.public_view())
     }
 
     /// The current public view of a registered user (`NotFound` otherwise).
     pub fn user_view(&self, key_id: &KeyId, root_id: &RootId) -> OicResult<UserKeyView> {
-        self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.view.clone()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))
+        self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.public_view()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))
     }
 
     /// Put a user under agent delegation: from now on this validator
@@ -1365,7 +1730,7 @@ impl FrostEd25519Provider {
             }
             UserDealKind::NetworkDelegation => rec.view.network_delegated = true,
         }
-        Ok(rec.view.clone())
+        Ok(rec.public_view())
     }
 
     /// Committee change, dealer side: called by each validator in `dealers`
@@ -1374,8 +1739,9 @@ impl FrostEd25519Provider {
     /// `lambda_i * e_i`, `new_threshold`-of-`new_committee`. Give every
     /// dealer's deal to every new member's [`Self::reshare_receive`]. The
     /// network key and every user address stay the same; users do nothing.
-    /// Departing validators must then call [`Self::erase_key`]: their old
-    /// shares stay valid for `X_net`. Refuses a dealer set below the
+    /// Every opted-in user's escrow dealing is reshared too. Departing
+    /// validators must then call [`Self::erase_key`]: their old shares stay
+    /// valid for `X_net`. Refuses a dealer set below the
     /// threshold or not containing this validator, a new committee outside
     /// the declared topology, and user participant ids. Test:
     /// `committee_change_reshares_network_and_per_user_state`.
@@ -1405,6 +1771,7 @@ impl FrostEd25519Provider {
         secret.zeroize();
         let (network_commitment, mut network_shares) = dealt?;
         let mut user_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
+        let mut escrow_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut users_public = Vec::new();
         for ((k, root), rec) in self.users.lock().iter() {
             if k != key_id {
@@ -1421,6 +1788,24 @@ impl FrostEd25519Provider {
                 }
                 None => Bytes(Vec::new()),
             };
+            let escrow = match &rec.escrow {
+                Some(e) => {
+                    let mut s = lam * scalar_from_bytes(e.share.as_slice())?;
+                    let r = deal(&s, new_committee, new_threshold, &mut **rng);
+                    s.zeroize();
+                    let (c, shares) = r?;
+                    escrow_shares.insert(*root, shares);
+                    Some(ReshareEscrow {
+                        consent: e.consent.clone(),
+                        escrow_point: e.point.clone(),
+                        next_attempt: e.next_attempt,
+                        pending: e.pending,
+                        old_commitment: e.commitment.clone(),
+                        dealt_commitment: c,
+                    })
+                }
+                None => None,
+            };
             users_public.push(ReshareUser {
                 root_id: *root,
                 user_point: rec.view.user_point.clone(),
@@ -1431,6 +1816,7 @@ impl FrostEd25519Provider {
                 agent_used: rec.agent.as_ref().map(|(_, u)| *u).unwrap_or(0),
                 old_addend_commitment: rec.view.addend_commitment.clone(),
                 dealt_commitment,
+                escrow,
             });
         }
         let mut shares = BTreeMap::new();
@@ -1440,7 +1826,11 @@ impl FrostEd25519Provider {
             for (root, per) in user_shares.iter_mut() {
                 users.insert(*root, per.remove(p).ok_or_else(|| OicError::internal("missing user sub-share"))?);
             }
-            shares.insert(p.clone(), ReshareShare { network, users });
+            let mut escrow = BTreeMap::new();
+            for (root, per) in escrow_shares.iter_mut() {
+                escrow.insert(*root, per.remove(p).ok_or_else(|| OicError::internal("missing escrow sub-share"))?);
+            }
+            shares.insert(p.clone(), ReshareShare { network, users, escrow });
         }
         let mut sorted = dealers.to_vec();
         sorted.sort();
@@ -1465,8 +1855,11 @@ impl FrostEd25519Provider {
     /// that this member's sub-shares match the commitments, that every dealer
     /// reports the same per-user state, and that the new group key equals the
     /// old one; then installs the new share and per-user records and returns
-    /// the new descriptor and this member's sealed share. Users fetch a
-    /// fresh [`UserKeyView`] with [`Self::user_view`] afterwards.
+    /// the new descriptor and this member's sealed share. Each opted-in
+    /// user's escrow dealing is reshared the same way, and a pending escrow
+    /// recovery keeps its attempt and the latest `ready_at` any dealer
+    /// reported. Users fetch a fresh [`UserKeyView`] with [`Self::user_view`]
+    /// afterwards.
     pub fn reshare_receive(
         &self,
         ceremony: &KeygenCeremony,
@@ -1574,6 +1967,34 @@ impl FrostEd25519Provider {
                 )?;
                 (Some(e), c)
             };
+            let escrow = match &u.escrow {
+                None => None,
+                Some(esc) => {
+                    let (old_c, _) = vss_coefficients(esc.old_commitment.as_slice())?;
+                    let old_escrow = PublicKeyPackage::from_commitment(&old_set, &old_c).map_err(|e| frost_err("old escrow commitment", e))?;
+                    let root = u.root_id;
+                    let (share, commitment) = combine(
+                        &|d| {
+                            let dealt = d.public.users[idx].escrow.as_ref().ok_or_else(|| OicError::scope("dealer dropped a user's escrow"))?;
+                            let share = mine(d, me)?.escrow.get(&root).ok_or_else(|| OicError::scope("dealer sent no escrow sub-share"))?;
+                            Ok((dealt.dealt_commitment.clone(), share.clone()))
+                        },
+                        &|id| {
+                            let vs = old_escrow.verifying_shares().get(id).ok_or_else(|| OicError::scope("dealer has no old escrow share"))?;
+                            point_from_bytes(&vs.serialize().map_err(|e| frost_err("escrow share", e))?)
+                        },
+                    )?;
+                    let ready_at = deals.iter().filter_map(|d| d.public.users[idx].escrow.as_ref().and_then(|e| e.pending)).map(|p| p.ready_at).max();
+                    Some(EscrowState {
+                        consent: esc.consent.clone(),
+                        point: esc.escrow_point.clone(),
+                        commitment,
+                        share,
+                        next_attempt: esc.next_attempt,
+                        pending: esc.pending.map(|p| PendingRecovery { attempt: p.attempt, ready_at: ready_at.unwrap_or(p.ready_at) }),
+                    })
+                }
+            };
             let used = deals.iter().map(|d| d.public.users[idx].agent_used).max().unwrap_or(0);
             let mut retired = BTreeSet::new();
             for p in &u.retired {
@@ -1590,8 +2011,10 @@ impl FrostEd25519Provider {
                 address_key: u.address_key.clone(),
                 addend_commitment,
                 network_delegated: u.network_delegated,
+                escrow: None,
+                key_holders: Vec::new(),
             };
-            records.push((u.root_id, UserRecord { view, addend, retired, agent: u.agent.clone().map(|c| (c, used)) }));
+            records.push((u.root_id, UserRecord { view, addend, retired, agent: u.agent.clone().map(|c| (c, used)), escrow }));
         }
 
         let descriptor = Self::descriptor_for(ceremony, &pkp)?;

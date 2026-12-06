@@ -643,9 +643,9 @@ fn a_tampered_deal_share_or_commitment_is_refused() {
 #[test]
 fn recovery_never_lets_the_quorum_rebuild_the_user_share() {
     for f in [RecoveryFactor::QuorumDecryptable, RecoveryFactor::FrostRepair, RecoveryFactor::CompanyEscrow] {
-        assert_eq!(check_recovery_factor(f).unwrap_err().code, ErrorCode::PolicyDenied);
+        assert_eq!(check_recovery_factor(f, None).unwrap_err().code, ErrorCode::PolicyDenied);
     }
-    check_recovery_factor(RecoveryFactor::SecondWallet).unwrap();
+    check_recovery_factor(RecoveryFactor::SecondWallet, None).unwrap();
     // A user party can never be enrolled in, or repaired into, a network key:
     // DKG and the dealer path refuse its participant id.
     let user = user_participant_id(&root());
@@ -942,4 +942,174 @@ fn committee_change_reshares_network_and_per_user_state() {
 
     // A deal set missing one dealer's share for this member, or below the old threshold, is refused.
     assert!(n1.reshare_receive(&ceremony(&["v2", "v3", "v4", "n1"], 3, 3), &dkg.descriptor, &old_pkp, &deals[..2]).is_err());
+}
+
+const HOLDER: &str = "Singularity Custody Ltd";
+const DAY: u64 = 86_400;
+const T0: u64 = 1_800_000_000;
+
+fn escrow_key() -> UserShareKey {
+    UserShareKey::generate(&mut rng(40))
+}
+
+fn consent() -> EscrowConsent {
+    EscrowConsent { holder: HOLDER.into(), delay_seconds: 3 * DAY }
+}
+
+fn committee(vs: &[FrostEd25519Provider]) -> Vec<ParticipantId> {
+    vs.iter().map(|v| v.participant().clone()).collect()
+}
+
+fn holds(view: &UserKeyView, holder: &str, power: KeyPower) -> bool {
+    view.key_holders.iter().any(|h| h.holder == holder && h.powers.contains(&power))
+}
+
+/// Move the network key from v1..v5 (3-of-5) to {v2, v3, v4, n1} (3-of-4)
+/// with dealers v1, v2, v3; v1 and v5 erase. Returns n1.
+fn reshare_to_new_committee(vs: &[FrostEd25519Provider], dkg: &DistributedKeyResult) -> FrostEd25519Provider {
+    let n1 = provider("n1", 500);
+    let old_pkp = vs[0].network_public_package(&net()).unwrap();
+    let dealers = [pid("v1"), pid("v2"), pid("v3")];
+    let new_committee = [pid("v2"), pid("v3"), pid("v4"), pid("n1")];
+    let deals: Vec<ReshareDeal> = vs[..3].iter().map(|v| v.reshare_deal(&net(), &dealers, &new_committee, 3).unwrap()).collect();
+    let new_ceremony = ceremony(&["v2", "v3", "v4", "n1"], 3, 2);
+    for r in [&vs[1], &vs[2], &vs[3], &n1] {
+        r.reshare_receive(&new_ceremony, &dkg.descriptor, &old_pkp, &deals).unwrap();
+    }
+    vs[0].erase_key(&net()).unwrap();
+    vs[4].erase_key(&net()).unwrap();
+    introduce(&[&vs[1], &vs[2], &vs[3], &n1]);
+    n1
+}
+
+#[test]
+fn escrow_recovery_is_refused_for_users_who_did_not_opt_in() {
+    let (vs, _) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    // The wallet record names no escrow holder and no one who can recover.
+    assert_eq!(view.escrow, None);
+    assert!(view.key_holders.iter().all(|h| !h.powers.contains(&KeyPower::Recover)));
+    assert!(holds(&view, user_participant_id(&root()).as_str(), KeyPower::CoSign));
+    assert!(holds(&view, &format!("validators 3-of-5 on {NET}"), KeyPower::CoSign));
+    assert_eq!(check_recovery_factor(RecoveryFactor::CompanyEscrow, None).unwrap_err().code, ErrorCode::PolicyDenied);
+
+    // There is nothing to request, complete or sign a request for.
+    assert_eq!(escrow_key().sign_escrow_request(&view, &mut rng(1)).unwrap_err().code, ErrorCode::PolicyDenied);
+    let some_signature = escrow_key().sign_agent_capability(&root(), &AgentCapability { networks: vec![NetworkId::unchecked(DEVNET)], max_sessions: 1 }, &mut rng(2)).unwrap();
+    for v in &all {
+        assert_eq!(v.request_escrow_recovery(&net(), &root(), &some_signature, T0).unwrap_err().code, ErrorCode::PolicyDenied);
+        assert_eq!(v.complete_escrow_recovery(&net(), &root(), T0 + 100 * DAY).unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+    // Opting in after enrollment is refused: the root is already registered.
+    let deal = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 3, &mut rng(3)).unwrap();
+    let reg = prf_key(1).register(&root(), &mut rng(4)).unwrap();
+    for v in &all {
+        let err = v.register_user_with_escrow(&net(), &reg, &deal.public, &deal.shares[v.participant()]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceConflict);
+        assert_eq!(v.user_view(&net(), &root()).unwrap(), view, "the refused opt-in changed nothing");
+    }
+    // The company's key is not a user share for this address.
+    assert_eq!(FrostEd25519UserSigner::new(escrow_key(), view.clone(), Box::new(rng(5))).err().unwrap().code, ErrorCode::ScopeMismatch);
+    // A consent with less than a day of delay is refused at enrollment.
+    let short = EscrowConsent { delay_seconds: DAY - 1, ..consent() };
+    assert_eq!(prf_key(1).escrow_deal(&escrow_key(), &root(), &short, &committee(&vs), 3, &mut rng(6)).unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
+    let (vs, dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let deal = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 3, &mut rng(8)).unwrap();
+
+    // Tampered enrollments are refused and store nothing.
+    let mut longer = deal.public.clone();
+    longer.consent.delay_seconds = 4 * DAY;
+    assert_eq!(vs[0].register_user_with_escrow(&net(), &reg, &longer, &deal.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(vs[0].register_user_with_escrow(&net(), &reg, &deal.public, &deal.shares[vs[1].participant()]).unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    // Opt-in at enrollment: the wallet record names the holder as a key holder that can recover.
+    let views: Vec<UserKeyView> = all.iter().map(|v| v.register_user_with_escrow(&net(), &reg, &deal.public, &deal.shares[v.participant()]).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    let view = views[0].clone();
+    let escrow = view.escrow.clone().unwrap();
+    assert_eq!((escrow.holder.as_str(), escrow.delay_seconds, escrow.pending), (HOLDER, 3 * DAY, None));
+    assert!(holds(&view, HOLDER, KeyPower::Recover));
+    assert!(holds(&view, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
+
+    // Before any recovery the user signs as usual, and the holder cannot sign.
+    let user = signer(prf_key(1), &view, 1);
+    let three: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
+    let mut ledgers = Ledgers::new();
+    let out = sign(&three, Some(&user), "user-before", b"before", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"before", &out.signature));
+    assert!(FrostEd25519UserSigner::new(escrow_key(), view.clone(), Box::new(rng(9))).is_err());
+
+    // Request (attempt 0) at T0. Only the holder's key can request.
+    let forged = prf_key(1).sign_escrow_request(&view, &mut rng(10)).unwrap();
+    assert_eq!(vs[0].request_escrow_recovery(&net(), &root(), &forged, T0).unwrap_err().code, ErrorCode::InvalidSignature);
+    let request0 = escrow_key().sign_escrow_request(&view, &mut rng(11)).unwrap();
+    let pending: Vec<UserKeyView> = all.iter().map(|v| v.request_escrow_recovery(&net(), &root(), &request0, T0).unwrap()).collect();
+    assert_eq!(pending[0].escrow.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 0, ready_at: T0 + 3 * DAY }));
+    assert_eq!(vs[0].request_escrow_recovery(&net(), &root(), &request0, T0).unwrap_err().code, ErrorCode::ResourceConflict);
+
+    // The delay holds: one second early is refused.
+    assert_eq!(vs[0].complete_escrow_recovery(&net(), &root(), T0 + 3 * DAY - 1).unwrap_err().code, ErrorCode::PolicyDenied);
+    // The holder cannot cancel; the user can.
+    let holder_cancel = escrow_key().sign_escrow_cancel(&pending[0], &mut rng(12)).unwrap();
+    assert_eq!(vs[0].cancel_escrow_recovery(&net(), &root(), &holder_cancel).unwrap_err().code, ErrorCode::InvalidSignature);
+    let cancel = prf_key(1).sign_escrow_cancel(&pending[0], &mut rng(13)).unwrap();
+    for v in &all {
+        assert_eq!(v.cancel_escrow_recovery(&net(), &root(), &cancel).unwrap().escrow.unwrap().pending, None);
+    }
+    // After a cancel nothing completes, even long after the delay, and the old request cannot be replayed.
+    assert_eq!(vs[0].complete_escrow_recovery(&net(), &root(), T0 + 30 * DAY).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(vs[0].request_escrow_recovery(&net(), &root(), &request0, T0 + DAY).unwrap_err().code, ErrorCode::InvalidSignature);
+    let out = sign(&three, Some(&user), "user-after-cancel", b"still mine", &slot(1), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"still mine", &out.signature));
+
+    // A new request (attempt 1) at T1, then a committee change while it is pending.
+    let t1 = T0 + DAY;
+    let current = vs[0].user_view(&net(), &root()).unwrap();
+    let request1 = escrow_key().sign_escrow_request(&current, &mut rng(14)).unwrap();
+    for v in &all {
+        v.request_escrow_recovery(&net(), &root(), &request1, t1).unwrap();
+    }
+    let n1 = reshare_to_new_committee(&vs, &dkg);
+    let receivers: Vec<&FrostEd25519Provider> = vec![&vs[1], &vs[2], &vs[3], &n1];
+    let resharded: Vec<UserKeyView> = receivers.iter().map(|r| r.user_view(&net(), &root()).unwrap()).collect();
+    assert!(resharded.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(resharded[0].escrow.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 1, ready_at: t1 + 3 * DAY }));
+    assert!(holds(&resharded[0], HOLDER, KeyPower::Recover));
+    assert_eq!(vs[0].complete_escrow_recovery(&net(), &root(), t1 + 3 * DAY).unwrap_err().code, ErrorCode::NotFound, "departed validators hold nothing");
+
+    // Completion after the delay: the holder's point becomes the user point; the address stays.
+    let recovered: Vec<UserKeyView> = receivers.iter().map(|r| r.complete_escrow_recovery(&net(), &root(), t1 + 3 * DAY).unwrap()).collect();
+    assert!(recovered.windows(2).all(|w| w[0] == w[1]));
+    let recovered = recovered[0].clone();
+    assert_eq!(recovered.address_key, view.address_key);
+    assert_eq!(recovered.user_point.as_slice(), escrow_key().user_point().as_slice());
+    assert_eq!(recovered.escrow, None, "the escrow is used up");
+    assert!(!holds(&recovered, HOLDER, KeyPower::Recover));
+
+    // The holder now co-signs with any 3 of the new committee for the same address...
+    let holder = signer(escrow_key(), &recovered, 20);
+    for (n, chosen) in [vec![&vs[1], &vs[2], &n1], vec![&vs[3], &n1, &vs[2]]].into_iter().enumerate() {
+        let out = sign(&chosen, Some(&holder), &format!("holder{n}"), b"recovered", &slot(10 + n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), b"recovered", &out.signature));
+    }
+    // ...and the lost user share is refused: the validators name it at aggregation.
+    let lost = signer(prf_key(1), &resharded[0], 21);
+    let err = sign(&[&vs[1], &vs[2], &n1], Some(&lost), "lost", b"lost", &slot(20), &mut ledgers).err().unwrap();
+    assert_eq!(err.code, ErrorCode::InvalidSignature);
+    assert!(err.detail.contains(lost.participant().as_str()), "{}", err.detail);
+
+    // The holder hands the user a new share with an ordinary rotation.
+    let (new_secret, _) = wallet_secret(33);
+    let handover = escrow_key().rotation_deal(&UserShareKey::derive(&root(), &new_secret).unwrap(), &recovered, &mut rng(22)).unwrap();
+    let rotated: Vec<UserKeyView> = receivers.iter().map(|r| r.accept_user_deal(&net(), &handover.public, &handover.shares[r.participant()]).unwrap()).collect();
+    let new_user = signer(UserShareKey::derive(&root(), &wallet_secret(33).0).unwrap(), &rotated[0], 23);
+    let out = sign(&[&vs[2], &vs[3], &n1], Some(&new_user), "new-user", b"mine again", &slot(30), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"mine again", &out.signature));
 }
