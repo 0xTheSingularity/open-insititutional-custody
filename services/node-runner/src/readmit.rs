@@ -9,6 +9,14 @@
 //! admin keys, and stages it in every node directory. The operator then
 //! restarts the fleet onto it.
 //!
+//! How to roll: stop the fleet (at least the witness and the authority),
+//! wait at least one second (the epoch activates at the current whole
+//! second and old-epoch observations must be strictly earlier), then run
+//! this. The staged epoch activates at once, so a witness
+//! still running on the old epoch would journal checkpoints observed after
+//! that activation, and on restart its replay refuses them as "observation
+//! used a superseded roster". `tests/topology.rs` stops every node first.
+//!
 //! Development honesty: the admin keys live in `admin-ceremony/` only
 //! because `provision` created this topology on one machine. Production
 //! admins are people with their own credentials, and

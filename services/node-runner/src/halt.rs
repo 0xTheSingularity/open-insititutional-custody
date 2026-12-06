@@ -143,11 +143,14 @@ mod tests {
             .collect()
     }
 
+    /// Also keeps the external ledger mark (`ledger-witness/node-0.hwm`), so
+    /// a restore rolls back both fences and only the halt floor can refuse.
     fn snapshot(base: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for name in state_files(base) {
             std::fs::copy(base.join("node-0").join(&name), to.join(&name)).unwrap();
         }
+        std::fs::copy(base.join("ledger-witness/node-0.hwm"), to.join("ledger-witness.hwm")).unwrap();
     }
 
     /// Restore node-0's state files from `from`, deleting any created since,
@@ -159,6 +162,10 @@ mod tests {
         }
         for entry in std::fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
+            if entry.file_name() == "ledger-witness.hwm" {
+                std::fs::copy(entry.path(), base.join("ledger-witness/node-0.hwm")).unwrap();
+                continue;
+            }
             std::fs::copy(entry.path(), base.join("node-0").join(entry.file_name())).unwrap();
         }
         readmit::readmit(base, now()).unwrap();
