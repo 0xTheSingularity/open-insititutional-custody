@@ -1,0 +1,213 @@
+# Super wallet keys on threshold ECDSA (cggmp24): findings
+
+**Not audited; never use with real funds.** cggmp24 0.7.0 has no published
+audit. Kudelski Security's report of 2023-09-21 covered cggmp21 at commit
+`d2b8494a`, before cggmp21 0.1.0 and before every cggmp24 release. Nothing
+below is a security claim about cggmp24 or about the constructions described.
+
+This page records what an experiment found when the ETO "super wallet" key
+structure (draft design: `ETO-RFC-universal-compute.md`, section "1. Super
+wallet keys", not in this repository) was run on the secp256k1 ECDSA backend
+`crates/crypto-provider-cggmp24-secp256k1`. Read it before you design the
+ECDSA user share, plan the user's device, or plan a validator-set change.
+
+## The key structure being tested
+
+Per scheme, one user's key is
+
+```text
+X_u = A_u + X_net + tau_u*G
+```
+
+* `a_u` is the user's secret and `A_u = a_u*G`.
+* `x_net` is the network key, shared t-of-n among validators; `X_net` is public.
+* `tau_u` is a public per-user tweak.
+* A signature needs the user **and** any t validators.
+* Each scheme (secp256k1 ECDSA for EVM, secp256k1 ECDSA over sha256d for
+  Bitcoin P2WPKH, Ed25519, BIP340) has its own network key. The provider
+  enforces this for the two ECDSA schemes: `Cggmp24Secp256k1Provider::for_scheme`
+  makes one instance per scheme, and an instance refuses keys, shares and
+  payloads of the other scheme (test `bitcoin_sha256d_key_signs_and_stays_separate`).
+
+## How the experiment was run
+
+A scratch probe (kept outside the repository) used cggmp24 0.7.0 with the same
+pins as the workspace (`backend-num-bigint`, `suite-secp256k1`,
+`state-machine`, `SecurityLevel128`) and Rust 1.95.0. It:
+
+1. ran cggmp24 threshold key generation for a 2-of-3 network key among
+   validators V0, V1, V2;
+2. built a user's `a_u` and `tau_u`;
+3. composed an ad-hoc key share set for the user plus a pair of validators
+   (next section), ran `aux_info_gen` for that set, completed the shares
+   with `KeyShare::from_parts`, signed a 32-byte digest with cggmp24's
+   interactive signing, and checked the result with `k256`
+   `verify_prehash` under `X_u`.
+
+All parties ran in one thread; each party's time inside its own state
+machine was recorded separately. Times are wall-clock on one core of an Amp
+orb (x86_64).
+
+## 1. The ad-hoc additive set through `from_parts`
+
+**Result: accepted.** There is no error to report.
+
+For the user and validators `Q = {i, j}` (a t-subset), the probe built a
+non-VSS (n-out-of-n) `IncompleteKeyShare` set with
+`IncompleteKeyShare::from_parts((index, key_info, x))`:
+
+| Party | Secret weight `x` | Public share |
+|---|---|---|
+| User | `a_u + tau_u` | `A_u + tau_u*G` |
+| Validator `i` in `Q` | `lambda_i * x_i` | `lambda_i * X_i` |
+
+`lambda_i` is validator `i`'s Lagrange coefficient at zero over `Q`, computed
+from the network key's VSS evaluation points (`vss_setup.I`). Every public
+share is computable from public points, `shared_public_key` is `X_u`, and
+`vss_setup` is `None`, so cggmp24 treats the set as 3-of-3.
+
+`from_parts` accepted every party's share, aux generation and signing ran,
+and `k256` accepted the signature under `X_u` for user + {V0, V2} and
+user + {V0, V1}.
+
+What this does **not** show: that the composition keeps cggmp24's
+properties. It is new usage outside the analysis of the CGGMP24 paper and
+needs specialist review together with the exact cggmp24 release.
+
+## 2. Paillier and ring-Pedersen aux info per party
+
+### What each party runs
+
+`cggmp24::aux_info_gen(eid, i, n, primes)` per party:
+
+* **Input:** four 1536-bit safe primes (`PregeneratedPrimes<SecurityLevel128>`),
+  generated ahead of time with `PregeneratedPrimes::generate`.
+* **Output it builds:** a 3072-bit Paillier modulus `N_i = p*q` and
+  ring-Pedersen parameters `(N_hat_i, s, t)` from the other two primes.
+* **Proofs:** `pi_prm` (ring-Pedersen parameters), `pi_mod` (Paillier-Blum
+  modulus), and `pi_fac` (no small factor), the last one per recipient,
+  computed against the recipient's own ring-Pedersen parameters.
+* **Result:** an `AuxInfo` holding this party's `p`, `q` and every party's
+  public `N_j` and Pedersen parameters, in party order.
+
+### Reuse across users: no
+
+An `AuxInfo` is bound to one ordered party set: it carries the other
+parties' public values, and the `pi_fac` proofs were made for those
+recipients. Each user forms a different set (a different user party), so a
+user's aux record cannot be reused for another user.
+
+`KeyShare::from_parts` does **not** catch this misuse. The probe combined
+user 2's key share with user 1's aux record and `from_parts` accepted it: its
+consistency check only compares `N_i` with `p*q` and the vector lengths. Any
+code that assembles key shares must track which aux run belongs to which set.
+
+The cggmp21 / cggmp24 README says the CGGMP24 paper assumes fresh aux data
+per shared key, and that examination of the proof shows a **fixed group of
+signers** may reuse aux data across keys. That note does not cover groups
+that change from user to user.
+
+### A pattern that worked
+
+Run one aux generation per user over the user **and all n validators**,
+then sign with any t validators by taking each party's `AuxInfo` restricted
+to the chosen parties (keep its own `p`, `q`; take the chosen parties'
+`N` and Pedersen entries in signing order; re-validate with `AuxInfo::validate`).
+cggmp24's own t-of-n signing takes the same kind of subset internally.
+
+| Run | Measured |
+|---|---|
+| Aux generation, user + 3 validators (4 parties) | 14.6–15.9 s per party |
+| Signing, user + {V0, V2} on the subset | 2.2–2.7 s per party; `k256` accepts |
+| Signing, user + {V1, V2} on the subset | 2.3–2.5 s per party; `k256` accepts |
+
+### Validators reusing their primes across users: unproven
+
+The probe let validator V0 use the same primes (the same Paillier `N`) in
+the aux runs of two different users. Both runs and both signatures worked.
+This is a functional result only: the README's reuse note covers a fixed
+group, so whether a validator may safely reuse its Paillier key across
+different groups is an open question for review.
+
+## 3. What the user's device runs, and how long it takes
+
+The device must run three things:
+
+1. **Prime generation**, once per scheme and ahead of time: 4 safe primes of
+   1536 bits.
+2. **`aux_info_gen`** with the validators, once per party set (see section 2).
+3. **Signing:** cggmp24's interactive protocol (rounds 1a, 1b, reliability
+   check, 2, 3, 4) for every signature.
+
+cggmp24 with the `num-bigint` backend compiles for `wasm32-unknown-unknown`
+(module size 1.23 MB, release build, no `wasm-opt`). The WebAssembly run used
+Node 26 (V8), not a browser; a browser on a phone may be slower.
+
+| Step (user's party) | Native, release build | WebAssembly in Node 26 |
+|---|---|---|
+| One set of 4 safe primes | 15–68 s, about 40 s typical (5 sets on the orb; an earlier run on another machine took 47–99 s) | 102 s (1 set) |
+| `aux_info_gen`, 3 parties | 10.8–14.3 s | 73 s |
+| `aux_info_gen`, 4 parties | 15.1 s | not measured |
+| Signing, 3 parties | 2.1–2.8 s | 22 s |
+
+Prime generation time varies widely because it searches for safe primes at
+random. In WebAssembly the signature from the run was accepted by `k256`
+under `X_u`.
+
+## 4. Moving `x_net` to a new validator set without changing `X_net` (design for review, not shipped)
+
+cggmp24 0.7.0 has no key refresh or resharing: its `key_refresh` module only
+regenerates aux info. RFC 0001 §6.1 and §7.4 allow refresh or resharing only
+through a reviewed backend protocol, so the construction below is **a design
+for review**. It is not in any crate and no provider declares
+`supports_refresh`.
+
+### The prototype
+
+Old committee: any t validators `Q` holding `x_i` with public `X_i`. New
+committee: `n'` members with evaluation points `y_k` and threshold `t'`.
+
+1. Each dealer `i` in `Q` picks a random polynomial `f_i` of degree `t' - 1`
+   with `f_i(0) = lambda_i * x_i`, and publishes Feldman commitments
+   `C_i,m = coef_m(f_i) * G`.
+2. Everyone checks `C_i,0 == lambda_i * X_i`. This binds each dealer to its
+   old public share, so a dealer cannot change `X_net`.
+3. Each dealer sends `f_i(y_k)` to new member `k` over an encrypted,
+   authenticated channel. Member `k` checks
+   `f_i(y_k) * G == sum_m C_i,m * y_k^m` for every dealer.
+4. Member `k`'s new share is `x'_k = sum_i f_i(y_k)`; its public share is
+   `sum_i sum_m C_i,m * y_k^m`, computable by anyone.
+5. `X_net = sum_i C_i,0` is unchanged. The new shares are installed as a VSS
+   `IncompleteKeyShare` with `vss_setup = Some(VssSetup { min_signers: t', I })`.
+
+### What the prototype showed
+
+* A dealer that dealt `lambda_i * x_i + 1` was caught at step 2.
+* Resharing from {V0, V2} to a new 2-of-3 committee {W0, W1, W2} took 3.7 ms
+  of computation; `X_net` was unchanged and `from_parts` accepted the new
+  shares.
+* The user's address did not change: `X_u` computed with the new committee
+  equals the old one, and user + {W0, W1} signed (after a new aux run) with
+  `k256` accepting the signature.
+
+### Costs and risks to weigh in review
+
+* Every user needs a new aux run with the new validators.
+* Departed validators keep old shares that stay valid while `X_net` is
+  unchanged: the probe composed a valid ad-hoc key from departed V1, V2 and
+  the user. Resharing therefore requires departed validators to erase their
+  shares; that cannot be enforced cryptographically.
+* The prototype has no complaint round, no protection against a dealer that
+  sends inconsistent shares to different members beyond each member's own
+  Feldman check, and no agreement step on the set of accepted dealers.
+
+## Still open
+
+* **ECDSA user share in the provider.** A user-party signing session (the
+  FROST work's `CryptoProvider::start_user_signing_session` and `UserParty`)
+  is not implemented for cggmp24. The ECDSA version also needs the per-user
+  aux run of section 2, which FROST does not have.
+* **Identifiable abort.** cggmp24 does not implement it: a bad partial
+  signature fails aggregation without naming the sender.
+* **Review** of the ad-hoc composition (section 1), validator prime reuse
+  across groups (section 2), and the resharing design (section 4).
