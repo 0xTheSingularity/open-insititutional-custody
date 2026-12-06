@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { handle } from "../src/lib/server";
 import type { Snapshot, Preview } from "../src/lib/contracts";
+import { signIn } from "./session";
 
 function client(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "oic-console-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const cookie = signIn(directory);
   const call = async <T = Snapshot>(
     path: string,
     method = "GET",
@@ -23,6 +25,7 @@ function client(t: TestContext) {
           host: "localhost:4174",
           "content-type": "application/json",
           "x-oic-console": "1",
+          cookie,
           ...headers,
         },
         body: body === undefined ? undefined : JSON.stringify(body),

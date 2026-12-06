@@ -1,5 +1,14 @@
 import { Buffer } from "node:buffer";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  AuthError,
+  authenticate,
+  requireCapability,
+  vaultAllowed,
+  type Principal,
+} from "./auth";
 import { consoleRequestAllowed } from "./boundary";
+import { openStore } from "./store";
 
 const MAX_BODY = 1024 * 1024;
 const TIMEOUT_MS = 30000;
@@ -70,10 +79,202 @@ function eventQuery(query: URLSearchParams): string | null {
   return query.size ? `?${query}` : "";
 }
 
+
+/** Validated upstream connection: loopback origin plus the two bearers. */
+type CustodyConfig = { origin: string; write: string; read: string };
+
+const BEARER = /^[A-Za-z0-9._~+/-]+=*$/;
+
 /**
- * Local simulator bridge, not institution login or a production control plane.
- * The route is unavailable in hosted/sample environments. Its bearer is the
- * local stack's read/propose/submit capability, never an approval credential.
+ * Read the custody connection from the server environment. Refuses (returns
+ * null) anything but an IPv4-loopback HTTP origin without path, query or
+ * credentials, and bearers outside the RFC 6750 token alphabet.
+ * `OIC_CONSOLE_CUSTODY_READ_TOKEN` is the optional read-only bearer used for
+ * every read; without it reads fall back to the operator bearer.
+ */
+export function custodyConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): CustodyConfig | null {
+  try {
+    const origin = new URL(
+      env.OIC_CONSOLE_CUSTODY_ORIGIN ?? "http://127.0.0.1:8787",
+    );
+    const write = env.OIC_CONSOLE_CUSTODY_TOKEN;
+    const read = env.OIC_CONSOLE_CUSTODY_READ_TOKEN || write;
+    if (
+      origin.protocol !== "http:" ||
+      origin.hostname !== "127.0.0.1" ||
+      origin.pathname !== "/" ||
+      origin.username ||
+      origin.password ||
+      origin.search ||
+      origin.hash ||
+      !write ||
+      !read ||
+      !BEARER.test(write) ||
+      !BEARER.test(read)
+    )
+      return null;
+    return { origin: origin.origin, write, read };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET a custody JSON resource with the read bearer and parse it. Used by the
+ * console server for its own checks (vault scope, migration receipts,
+ * policy-draft bases). Throws on any non-200, non-JSON or unparsable reply.
+ */
+export async function readCustody(
+  config: CustodyConfig,
+  path: string,
+): Promise<unknown> {
+  const response = await fetch(`${config.origin}${path}`, {
+    headers: { Accept: "application/json", Authorization: `Bearer ${config.read}` },
+    cache: "no-store",
+    redirect: "manual",
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (
+    response.status !== 200 ||
+    response.headers.get("content-type")?.split(";")[0] !== "application/json"
+  ) {
+    await response.body?.cancel();
+    throw new Error(`custody read ${path} failed (${response.status})`);
+  }
+  return JSON.parse(await response.text());
+}
+
+// Reject JSON whose numbers JavaScript would round, before a parse/stringify
+// round trip filters it for a vault-scoped person.
+function safeJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  const walk = (v: unknown): void => {
+    if (typeof v === "number" && !Number.isSafeInteger(v)) throw new Error("unsafe number");
+    if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  walk(value);
+  return value;
+}
+
+type Wallet = { chain_wallet_id: string; vault_id: string };
+
+/**
+ * Narrow a read response to the person's vaults. Returns the original bytes
+ * for unscoped (`["*"]`) people. Throws AuthError(403) for a single record
+ * outside scope and for whole-installation exports, which the API cannot
+ * filter by vault.
+ */
+async function scopeResponse(
+  principal: Principal,
+  config: CustodyConfig,
+  path: string,
+  text: string,
+): Promise<string> {
+  if (principal.vaults.includes("*")) return text;
+  const denied = () => {
+    throw new AuthError(403, "This record belongs to a vault outside your scope.");
+  };
+  const [resource, , action] = path.split("/");
+  if (path === "events" || path === "export")
+    throw new AuthError(
+      403,
+      "Export denied: the event log and custody export span every vault, and your access is limited to specific vaults. The custody API has no vault-filtered export yet.",
+    );
+  const catalog = safeJson(
+    JSON.stringify(await readCustody(config, "/local/v1/catalog")),
+  ) as { wallets: Wallet[]; vaults: { vault_id: string }[] };
+  const wallets = new Set(
+    catalog.wallets
+      .filter((w) => vaultAllowed(principal, w.vault_id))
+      .map((w) => w.chain_wallet_id),
+  );
+  if (path === "catalog") {
+    const value = safeJson(text) as typeof catalog;
+    return JSON.stringify({
+      ...value,
+      vaults: value.vaults.filter((v) => vaultAllowed(principal, v.vault_id)),
+      wallets: value.wallets.filter((w) => wallets.has(w.chain_wallet_id)),
+    });
+  }
+  if (path === "status") {
+    const value = safeJson(text) as {
+      balances: { holdings: { chain_wallet_id: string } }[];
+      checkpoints: { body: { balances: { chain_wallet_id: string }[] } }[];
+    };
+    return JSON.stringify({
+      ...value,
+      balances: value.balances.filter((b) => wallets.has(b.holdings.chain_wallet_id)),
+      checkpoints: value.checkpoints.filter((c) =>
+        c.body.balances.every((b) => wallets.has(b.chain_wallet_id)),
+      ),
+    });
+  }
+  if (path === "intents") {
+    const ids = safeJson(text) as string[];
+    const kept: string[] = [];
+    for (const id of ids.slice(0, 500)) {
+      const intent = (await readCustody(config, `/v1/intents/${encodeURIComponent(id)}`)) as {
+        intent: { vault_id: string };
+      };
+      if (vaultAllowed(principal, intent.intent.vault_id)) kept.push(id);
+    }
+    return JSON.stringify(kept);
+  }
+  const value = safeJson(text) as Record<string, unknown>;
+  if (resource === "intents") {
+    const intent = (action === "preview"
+      ? (value.package as { intent: { vault_id: string } }).intent
+      : (value.intent as { vault_id: string })) ?? denied();
+    if (!vaultAllowed(principal, intent.vault_id)) denied();
+    return text;
+  }
+  if (resource === "wallets") {
+    const id = decodeURIComponent(path.split("/")[1]);
+    if (!wallets.has(id)) denied();
+    return text;
+  }
+  if (resource === "operations") {
+    const family = String(value.operation_family_id ?? "");
+    if (!(await familyAllowed(principal, config, family))) denied();
+    return text;
+  }
+  denied();
+  return text;
+}
+
+// An operation family belongs to the vault of the intent that created it.
+async function familyAllowed(
+  principal: Principal,
+  config: CustodyConfig,
+  family: string,
+): Promise<boolean> {
+  const ids = (await readCustody(config, "/local/v1/intents")) as string[];
+  for (const id of ids.slice(0, 500)) {
+    const record = (await readCustody(config, `/v1/intents/${encodeURIComponent(id)}`)) as {
+      intent: { vault_id: string };
+      built: { candidate: { operation_family_id: string } };
+    };
+    if (record.built.candidate.operation_family_id === family)
+      return vaultAllowed(principal, record.intent.vault_id);
+  }
+  return false;
+}
+
+/**
+ * Local custody bridge: forwards an allowlisted `/custody-api/v1/*` request to
+ * the loopback custody API on behalf of the signed-in person.
+ *
+ * Order of checks: hosted-sample block, origin/CSRF boundary, route
+ * allowlist, query validation, connection config, then the person's session
+ * (`auth.ts`), capability and vault scope. Reads use the read-only bearer
+ * when `OIC_CONSOLE_CUSTODY_READ_TOKEN` is set; create, submit and cancel use
+ * the operator bearer and need `transfer.propose`; refresh needs
+ * `operation.refresh`; events and export need `evidence.export` and
+ * unrestricted vault scope. It is unavailable in hosted samples and never
+ * forwards approval grants, simulator controls or administrative updates.
+ * Tests: `tests/custody.test.ts`.
  */
 export async function handleCustody(
   request: Request,
@@ -97,31 +298,39 @@ export async function handleCustody(
     return failure(400, "Invalid custody query parameters.");
   }
 
-  const token = env.OIC_CONSOLE_CUSTODY_TOKEN;
-  let origin: URL;
-  try {
-    origin = new URL(env.OIC_CONSOLE_CUSTODY_ORIGIN ?? "http://127.0.0.1:8787");
-    if (
-      origin.protocol !== "http:" ||
-      origin.hostname !== "127.0.0.1" ||
-      origin.pathname !== "/" ||
-      origin.username ||
-      origin.password ||
-      origin.search ||
-      origin.hash ||
-      !token ||
-      !/^[A-Za-z0-9._~+/-]+=*$/.test(token)
-    ) {
-      throw new Error("Invalid local configuration");
-    }
-  } catch {
+  const config = custodyConfig(env);
+  if (!config)
     return failure(503, "The local custody connection is not configured.");
-  }
+  if (!env.OIC_CONSOLE_STATE_DIR)
+    return failure(503, "OIC_CONSOLE_STATE_DIR is not configured; console sign-in is unavailable.");
 
   const mutation = request.method === "POST";
+  const action = path.split("/")[2];
+  let principal: Principal;
+  let db: DatabaseSync | undefined;
+  try {
+    db = openStore(env.OIC_CONSOLE_STATE_DIR);
+    principal = authenticate(db, request);
+    requireCapability(
+      principal,
+      !mutation
+        ? path === "events" || path === "export"
+          ? "evidence.export"
+          : "funds.read"
+        : action === "refresh"
+          ? "operation.refresh"
+          : "transfer.propose",
+    );
+  } catch (error) {
+    if (error instanceof AuthError) return failure(error.status, error.message);
+    return failure(500, "Console identity storage is unavailable.");
+  } finally {
+    db?.close();
+  }
+
   const headers: Record<string, string> = {
     Accept: "application/json",
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${mutation ? config.write : config.read}`,
   };
   let body: string | undefined;
   if (mutation) {
@@ -177,6 +386,12 @@ export async function handleCustody(
         ) {
           return failure(400, "An intent JSON object is required.");
         }
+        const vault = (value as { vault_id?: unknown }).vault_id;
+        if (
+          !principal.vaults.includes("*") &&
+          (typeof vault !== "string" || !vaultAllowed(principal, vault))
+        )
+          return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
         headers["Content-Type"] = "application/json";
       } else if (path === "intents") {
         return failure(400, "An intent JSON object is required.");
@@ -187,12 +402,33 @@ export async function handleCustody(
         "The custody request body could not be read as JSON.",
       );
     }
+    // Submit, cancel and refresh act on an existing record: check its vault
+    // with the read bearer before forwarding the mutation.
+    if (path !== "intents" && !principal.vaults.includes("*")) {
+      try {
+        const [resource, encoded] = path.split("/");
+        const id = decodeURIComponent(encoded);
+        const allowed =
+          resource === "intents"
+            ? vaultAllowed(
+                principal,
+                ((await readCustody(config, `/v1/intents/${encodeURIComponent(id)}`)) as {
+                  intent: { vault_id: string };
+                }).intent.vault_id,
+              )
+            : await familyAllowed(principal, config, id);
+        if (!allowed)
+          return failure(403, "This record belongs to a vault outside your scope. Nothing was sent.");
+      } catch {
+        return failure(502, "Scope could not be checked against the custody service. Nothing was sent.");
+      }
+    }
   }
 
   const unknown =
     "The custody service did not confirm the outcome. Inspect the existing intent and operation before repeating any action; do not create a replacement payment.";
   try {
-    const response = await fetch(`${origin.origin}${upstream}${query}`, {
+    const response = await fetch(`${config.origin}${upstream}${query}`, {
       method: request.method,
       headers,
       body,
@@ -295,10 +531,20 @@ export async function handleCustody(
         mutation,
       );
     }
-    const text = await response.text();
+    let text = await response.text();
     JSON.parse(text);
     // Preserve original JSON bytes: u64 event sequences and signed packages
-    // must not be rounded by a JavaScript parse/stringify round trip.
+    // must not be rounded by a JavaScript parse/stringify round trip. Only a
+    // vault-scoped person's read is filtered, and it fails closed on
+    // numbers JavaScript would round.
+    if (!mutation) {
+      try {
+        text = await scopeResponse(principal, config, path, text);
+      } catch (error) {
+        if (error instanceof AuthError) return failure(error.status, error.message);
+        return failure(502, "This record could not be narrowed to your vault scope.");
+      }
+    }
     return new Response(text, {
       status: response.status,
       headers: {
