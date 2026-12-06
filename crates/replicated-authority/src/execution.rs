@@ -18,11 +18,17 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
+    /// Enrolled chain profiles.
     pub profiles: Vec<ChainProfile>,
+    /// Vaults.
     pub vaults: Vec<Vault>,
+    /// Chain wallets.
     pub wallets: Vec<ChainWallet>,
+    /// Key descriptors.
     pub keys: Vec<KeyDescriptor>,
+    /// Registry assets.
     pub assets: Vec<Asset>,
+    /// Registry destinations.
     pub destinations: Vec<CounterpartyDestination>,
 }
 
@@ -31,8 +37,11 @@ pub struct Registry {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReserveCandidate {
+    /// The reservation the proposer asks for.
     pub request: ReserveRequest,
+    /// The envelope body the reservation must bind.
     pub envelope: AuthorizationEnvelopeBody,
+    /// The native candidate, evidence, and grants every replica re-verifies.
     pub package: ApprovalPackage,
 }
 
@@ -55,7 +64,11 @@ impl std::fmt::Debug for ReserveCandidate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
+    /// An authorization-state command other than raw `Reserve`,
+    /// `RecordObservation`, and `RecordSignature`, which are refused.
     Authority(Box<AuthorityCommand>),
+    /// Reserve with native evidence that every replica re-verifies and
+    /// re-evaluates.
     Reserve(Box<ReserveCandidate>),
     /// Order `SIGNATURE_OBSERVED` for a released reservation (RFC 0003 §5
     /// step 7). Every replica assembles the signed transaction from the
@@ -70,20 +83,28 @@ pub enum Command {
     /// gateway_drives_the_d2_lifecycle_through_replica_submission` orders one
     /// after a live FROST signing session.
     RecordSignature {
+        /// The released reservation that was signed.
         reservation_id: ReservationId,
+        /// The aggregated signatures to assemble into the transaction.
         signatures: Vec<SignatureBytes>,
     },
 }
 
+/// Ordered D2 state: the authorization-state authority state plus the retained
+/// reservations. Produce successors only with [`Executor::execute`]; its
+/// [`hash`](Self::hash) is what blocks commit to through `state_hash`. `Debug`
+/// is redacted.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplicatedState {
+    /// Authorization-state authority state.
     pub authority: AuthorityState,
     /// Retained so Release is reverified from actual bytes under ordered state.
     pub reservations: BTreeMap<ReservationId, ReserveCandidate>,
 }
 
 impl ReplicatedState {
+    /// Domain-separated hash of the whole state.
     pub fn hash(&self) -> OicResult<Hash32> {
         domain_hash("OIC/REPLICATED_AUTHORITY_STATE/v1", self)
     }
@@ -99,8 +120,11 @@ impl std::fmt::Debug for ReplicatedState {
 /// All replicas and followers must independently pin the same configuration.
 #[derive(Clone)]
 pub struct Executor {
+    /// Authority configuration; no receipt key is used.
     pub authority: AuthorityConfig,
+    /// The pinned registry snapshot.
     pub registry: Registry,
+    /// Pinned chain adapters; their manifests enter every state hash.
     pub adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
 }
 

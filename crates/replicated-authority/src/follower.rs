@@ -19,11 +19,14 @@ pub(crate) const MAX_CHECKPOINT_BLOCKS: usize = 256;
 /// first installation, not a fallback when recovering a lost journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalizedFloor {
+    /// Height of the finalized block.
     pub height: u64,
+    /// Digest of that block.
     pub digest: Hash32,
 }
 
 impl FinalizedFloor {
+    /// The floor at `block`.
     pub fn at(block: &AuthorityBlock) -> Self {
         Self {
             height: block.height().get(),
@@ -34,12 +37,19 @@ impl FinalizedFloor {
 
 /// Provisioned independently, never accepted from the peer serving the log.
 pub struct FollowerConfig {
+    /// Storage partition for the follower journal.
     pub partition: String,
+    /// The pinned execution configuration.
     pub executor: Executor,
+    /// Committee trust from the genesis roster.
     pub trust: FinalityTrust,
+    /// The independently provisioned genesis block.
     pub genesis: AuthorityBlock,
+    /// The state that genesis commits to.
     pub genesis_state: ReplicatedState,
+    /// The floor retained outside this follower's storage; opening below it fails.
     pub minimum_floor: FinalizedFloor,
+    /// Local clock time used for timestamp checks while replaying.
     pub local_now: UnixSeconds,
 }
 
@@ -48,10 +58,13 @@ pub struct FollowerConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizedEntry {
+    /// Codec encoding of the finalized block.
     pub block: Bytes,
+    /// Codec encoding of its finalization certificate.
     pub finalization: Bytes,
     // Old single-block entries retain their exact encoding. A checkpoint's
     // certificate authenticates block and, through parent hashes, ancestors.
+    /// Earlier blocks a checkpoint certificate covers through parent hashes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<Bytes>,
 }
@@ -60,8 +73,11 @@ pub struct FinalizedEntry {
 /// unsigned remote head. Continue from its verified floor while `more` is true.
 #[derive(Serialize)]
 pub struct FinalizedPage {
+    /// Finalized entries after the requested floor.
     pub entries: Vec<FinalizedEntry>,
+    /// The entry certifying this page.
     pub tip: FinalizedEntry,
+    /// Whether to read another page from the new floor.
     pub more: bool,
 }
 
@@ -87,6 +103,11 @@ pub struct Follower<E: Storage + Metrics> {
 }
 
 impl<E: Storage + Metrics + BufferPooler> Follower<E> {
+    /// Open or create the journal, verify every stored certificate, and re-execute
+    /// the full prefix from genesis. Fails with `RecoveryRequired` for an invalid
+    /// genesis or a journal that ends below or differs at `minimum_floor`, and
+    /// refuses any record that does not verify or re-execute. See
+    /// `follower_sync_reopen_independent_floor_and_gap_replay_contract`.
     pub async fn open<R: CryptoRng>(
         context: E,
         config: FollowerConfig,
@@ -358,14 +379,17 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
         self.checkpoint.get(&block.height().get()) == Some(&block.digest())
     }
 
+    /// The current finalized floor; retain it outside this follower's storage.
     pub fn floor(&self) -> FinalizedFloor {
         FinalizedFloor::at(&self.tip)
     }
 
+    /// The state after the last re-executed block.
     pub fn state(&self) -> &ReplicatedState {
         &self.state
     }
 
+    /// The certificate of the tip; `None` at genesis.
     pub fn finalization(&self) -> Option<&AuthorityFinalization> {
         self.finalization.as_ref()
     }
@@ -385,6 +409,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
         })
     }
 
+    /// The last re-executed block.
     pub fn tip(&self) -> &AuthorityBlock {
         &self.tip
     }
@@ -394,7 +419,9 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
 /// commits execution configuration; the roster hash pins the certificate keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogAnchor {
+    /// Genesis block digest.
     pub genesis: Hash32,
+    /// Hash of the roster whose committee signs finalizations.
     pub roster: Hash32,
 }
 
@@ -414,12 +441,15 @@ pub struct VerifiedLog {
 }
 
 impl VerifiedLog {
+    /// The genesis and roster pins this log was verified against.
     pub fn anchor(&self) -> LogAnchor {
         self.anchor
     }
+    /// The finalized floor this log reached.
     pub fn floor(&self) -> FinalizedFloor {
         self.floor
     }
+    /// The tip block's timestamp.
     pub fn timestamp(&self) -> UnixSeconds {
         self.timestamp
     }
