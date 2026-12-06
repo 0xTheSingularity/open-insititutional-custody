@@ -4,12 +4,19 @@
 //! passed where a `VaultId` is expected. Identifiers are opaque strings bounded
 //! to a conservative length so they cannot be used to smuggle large payloads
 //! through canonical encoding.
+//!
+//! How to use it: call `XxxId::new(s)` on untrusted input and handle `None`
+//! (empty, longer than [`MAX_ID_LEN`], or not printable non-space ASCII);
+//! decoding applies no extra check, so validate ids at the API boundary.
+//! Use `XxxId::unchecked` only for literals in tests and fixtures.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Maximum identifier length in bytes. Longer identifiers are rejected at
-/// construction and at decode time.
+/// Maximum identifier length in bytes. `new` rejects longer identifiers.
+/// Decoding does not check this bound (the serde derive is transparent), so
+/// validate decoded ids where it matters; `oic_peer_wire` does so for the
+/// ids in a peer message.
 pub const MAX_ID_LEN: usize = 128;
 
 macro_rules! id_type {
@@ -20,7 +27,9 @@ macro_rules! id_type {
         pub struct $name(String);
 
         impl $name {
-            /// Construct an identifier. Returns `None` if empty or too long.
+            /// Construct an identifier from untrusted input. Returns `None` if it
+            /// is empty, longer than [`MAX_ID_LEN`], or contains anything other
+            /// than printable non-space ASCII.
             pub fn new(s: impl Into<String>) -> Option<Self> {
                 let s = s.into();
                 if s.is_empty() || s.len() > MAX_ID_LEN || !s.bytes().all(|b| b.is_ascii_graphic()) {
@@ -34,6 +43,7 @@ macro_rules! id_type {
                 Self(s.into())
             }
 
+            /// The identifier as a string slice, for display or for building a key.
             pub fn as_str(&self) -> &str {
                 &self.0
             }
@@ -107,6 +117,8 @@ id_type!(#[doc = "Roster-defined key, verification, authority, or witness commit
 pub struct Epoch(pub u64);
 
 impl Epoch {
+    /// The following epoch (`self + 1`). Use it when rotating a key, policy,
+    /// or signer generation; epochs only move forward.
     pub fn next(self) -> Epoch {
         Epoch(self.0 + 1)
     }
