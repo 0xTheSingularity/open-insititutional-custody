@@ -10,6 +10,9 @@
 //! | Bitcoin | native | `genesis_hash`, `fee_rate`, and `utxo:<txid>:<vout>` for every unspent output paying the wallet's `wpkh()` script |
 //! | XRPL | native | `network_id`, `ledger`, `account:<sender>`, `account:<destination>` (from the validated ledger) |
 //! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
+//! | Cosmos | native denom | `chain_id`, `gas_limit`, `fee_amount`, `account:<bech32 wallet>` |
+//! | Sui | native SUI | `chain_identifier`, `epoch`, `reference_gas_price`, `gas_budget`, `object:0x<id>` for every SUI coin the wallet owns (all become gas) |
+//! | Aptos | native APT | `chain_id`, `ledger_timestamp`, `gas_unit_price`, `max_gas_amount`, `account:0x<wallet>` |
 //!
 //! A source never invents an item. An absent account (for example a
 //! destination ATA that does not exist yet, or a source ATA that was never
@@ -22,6 +25,9 @@ use oic_adapter_solana::address::{associated_token_address, to_pubkey, Pubkey};
 use oic_adapter_solana::message::Message;
 use oic_chain_simulator::bitcoin::{BitcoinEvidenceQuery, BitcoinSimulator};
 use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmGasCall, EvmSimulator};
+use oic_chain_simulator::aptos::{AptosEvidenceQuery, AptosSimulator};
+use oic_chain_simulator::cosmos::{CosmosEvidenceQuery, CosmosSimulator};
+use oic_chain_simulator::sui::{SuiEvidenceQuery, SuiSimulator};
 use oic_chain_simulator::solana::{SolanaEvidenceQuery, SolanaSimulator};
 use oic_chain_simulator::xrpl::{XrplEvidenceQuery, XrplSimulator};
 use oic_domain_types::*;
@@ -201,6 +207,82 @@ impl EvidenceSource for XrplSimulatorEvidence {
             EvidenceCommitment::Finalized => XrplEvidenceQuery::validated(),
         };
         self.0.evidence(&q.account(sender).account(dest))
+/// Refusals shared by the native-asset-only simulators (Cosmos, Sui, Aptos):
+/// no lookup tables, only the native asset, and a wallet address of `len` bytes.
+fn native_only<const N: usize>(req: &EvidenceRequest, chain: &str) -> OicResult<[u8; N]> {
+    if !req.lookup_tables.is_empty() {
+        return Err(OicError::invalid_request(format!("{chain} evidence has no address lookup tables")));
+    }
+    if req.asset.asset != AssetKind::Native {
+        return Err(OicError::unsupported(format!("asset kind {:?} is not supported on {chain}; only the native asset is", req.asset.asset)));
+    }
+    req.wallet.address.as_slice().try_into().map_err(|_| OicError::scope(format!("wallet address must be a {N}-byte {chain} address")))
+}
+
+/// Evidence from the in-process Cosmos development simulator: the always-present
+/// items plus the wallet's `account:` item (absent until it is first funded,
+/// which the adapter refuses with `StaleEvidence`).
+///
+/// Wrap a shared simulator and pass it wherever an [`EvidenceSource`] is
+/// expected. Refuses (before reading the chain) a request for another
+/// profile or network (`ScopeMismatch`), lookup tables (`InvalidRequest`),
+/// a non-native asset (`UnsupportedCapability`) and a wallet address that is
+/// not 20 bytes (`ScopeMismatch`). Shown by
+/// `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct CosmosSimulatorEvidence(pub Arc<CosmosSimulator>);
+
+impl EvidenceSource for CosmosSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<20>(req, "Cosmos")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => CosmosEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => CosmosEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.account(wallet))
+    }
+}
+
+/// Evidence from the in-process Sui development simulator: the always-present
+/// items plus an `object:` item for every SUI coin the wallet owns, which the
+/// adapter spends as gas.
+///
+/// Same use and refusals as [`CosmosSimulatorEvidence`], with a 32-byte
+/// wallet address. Shown by `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct SuiSimulatorEvidence(pub Arc<SuiSimulator>);
+
+impl EvidenceSource for SuiSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<32>(req, "Sui")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => SuiEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => SuiEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.owner(wallet))
+    }
+}
+
+/// Evidence from the in-process Aptos development simulator: the
+/// always-present items plus the wallet's `account:` item (sequence number
+/// and authentication key).
+///
+/// Same use and refusals as [`CosmosSimulatorEvidence`], with a 32-byte
+/// wallet address. Shown by `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct AptosSimulatorEvidence(pub Arc<AptosSimulator>);
+
+impl EvidenceSource for AptosSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<32>(req, "Aptos")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => AptosEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => AptosEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.account(wallet))
     }
 }
 
