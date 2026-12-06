@@ -42,6 +42,28 @@ pub struct AuthorityState {
     /// no ledger reports here, so older state keeps its encoding and hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ledger_marks: BTreeMap<String, u64>,
+    /// A quorum-signed widening policy waiting out the active policy's
+    /// privilege-expansion delay. Absent state keeps its original encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_policy: Option<ScheduledPolicy>,
+}
+
+/// A widening policy bundle the administrative quorum signed, held until
+/// `activates_at` (RFC 0001 §4.2).
+///
+/// How to use: created by `Authority::propose_policy` when the bundle widens
+/// the active policy and that policy sets `privilege_expansion_delay_seconds`;
+/// read it with `Authority::scheduled_policy`; activate it with
+/// `Authority::activate_scheduled_policy` once `activates_at` has passed. A
+/// narrowing policy activated in the meantime discards it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledPolicy {
+    pub bundle: PolicyBundle,
+    pub policy_hash: Hash32,
+    pub scheduled_at: UnixSeconds,
+    pub activates_at: UnixSeconds,
+    /// Commit sequence of the scheduling transaction (its audit receipt).
+    pub commit_sequence: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

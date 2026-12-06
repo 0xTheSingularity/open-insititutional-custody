@@ -304,6 +304,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(&admin_keys, policy_hash(&policy)?);

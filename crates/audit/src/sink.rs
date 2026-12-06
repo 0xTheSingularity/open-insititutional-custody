@@ -49,7 +49,8 @@ fn abort_text(r: &AbortReason) -> &'static str {
 /// Map an authority event to its audit entry.
 ///
 /// * `action` is `authority.<variant>` (`authority.opened`,
-///   `authority.policy_activated`, `authority.reserved`, `authority.released`,
+///   `authority.policy_activated`, `authority.policy_scheduled`,
+///   `authority.policy_schedule_discarded`, `authority.reserved`, `authority.released`,
 ///   `authority.frozen`, `authority.unfrozen`, `authority.aborted`,
 ///   `authority.observed`).
 /// * `object_commitments` always contains `authority_event` (commitment to
@@ -72,6 +73,17 @@ pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<
             c.insert("policy".to_string(), *policy_hash);
             epoch = Some(*policy_epoch);
             ("authority.policy_activated", format!("commit_sequence={commit_sequence} policy_epoch={policy_epoch} policy_hash={policy_hash}"))
+        }
+        AuthorityEvent::PolicyScheduled { policy_epoch, policy_hash, activates_at, commit_sequence } => {
+            c.insert("policy".to_string(), *policy_hash);
+            (
+                "authority.policy_scheduled",
+                format!("commit_sequence={commit_sequence} policy_epoch={policy_epoch} policy_hash={policy_hash} activates_at={}", activates_at.0),
+            )
+        }
+        AuthorityEvent::PolicyScheduleDiscarded { policy_epoch, policy_hash, commit_sequence } => {
+            c.insert("policy".to_string(), *policy_hash);
+            ("authority.policy_schedule_discarded", format!("commit_sequence={commit_sequence} policy_epoch={policy_epoch} policy_hash={policy_hash}"))
         }
         AuthorityEvent::CredentialChanged { credential_id, active, commit_sequence } => {
             c.insert("credential".to_string(), object_commitment("credential", credential_id.as_str())?);

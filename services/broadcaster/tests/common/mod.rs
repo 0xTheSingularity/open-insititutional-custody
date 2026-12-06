@@ -198,6 +198,7 @@ pub fn authority(clock: &SimClock) -> Arc<Authority<InMemoryAuthorityStore>> {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();

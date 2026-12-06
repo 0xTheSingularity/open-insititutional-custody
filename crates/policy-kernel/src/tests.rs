@@ -88,6 +88,7 @@ impl Fx {
             max_evidence_age_seconds: 30,
             allowlist_version: 7,
             activation_epoch: Epoch(3),
+            privilege_expansion_delay_seconds: 0,
             administrative_signatures: vec![],
         };
         let intent = Intent {

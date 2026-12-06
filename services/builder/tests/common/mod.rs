@@ -277,6 +277,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     }
 }

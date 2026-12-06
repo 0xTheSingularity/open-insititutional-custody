@@ -111,6 +111,7 @@ pub fn policy(asset: &AssetId, signers: &[u8]) -> PolicyBundle {
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(4),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     b.administrative_signatures = admin_signatures(policy_hash(&b).unwrap(), signers);

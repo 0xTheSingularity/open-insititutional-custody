@@ -406,6 +406,7 @@ fn policy(epoch: u64) -> PolicyBundle {
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();

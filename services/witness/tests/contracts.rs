@@ -650,6 +650,7 @@ fn artifacts() -> ExportArtifacts {
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(7),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     policy.administrative_signatures.push(CredentialSignature {

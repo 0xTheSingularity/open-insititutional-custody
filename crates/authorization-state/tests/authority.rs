@@ -89,6 +89,7 @@ fn policy(epoch: u64, signers: &[u8]) -> PolicyBundle {
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
@@ -1385,4 +1386,124 @@ fn native_fee_budget_counts_outstanding_reservations() {
     let f4 = e.register(4);
     assert_eq!(code(e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 31)))), ErrorCode::BudgetExceeded);
     e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 30))).unwrap();
+}
+
+#[test]
+fn widening_policy_waits_for_delay_and_narrowing_is_immediate() {
+    let sink = Arc::new(MemoryAuditSink::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let auth = Authority::open(Arc::new(InMemoryAuthorityStore::new()), 0, config(), authority_key(), clock.clone()).unwrap().with_audit(sink.clone());
+    auth.set_policy(&policy(1, &[1, 2])).unwrap();
+    // Raising the delay is not widening, so it activates at once.
+    let mut delayed = policy(2, &[]);
+    delayed.privilege_expansion_delay_seconds = DAY;
+    auth.set_policy(&resign(delayed.clone(), &[1, 2])).unwrap();
+
+    let mut wider = delayed.clone();
+    wider.policy_epoch = Epoch(3);
+    wider.activation_epoch = Epoch(3);
+    wider.rules[0].max_amount_per_operation = Amount(2000);
+    let wider = resign(wider, &[1, 3]);
+    assert_eq!(code(auth.set_policy(&wider)), ErrorCode::PolicyDenied, "the immediate path refuses expansion");
+    let scheduled = auth.propose_policy(&wider).unwrap();
+    let PolicyChangeOutcome::Scheduled { activates_at, .. } = scheduled else { panic!("{scheduled:?}") };
+    assert_eq!(activates_at, UnixSeconds(T0 + DAY));
+    assert_eq!(auth.propose_policy(&wider).unwrap(), scheduled, "repeat is idempotent");
+    assert_eq!(auth.current_policy().unwrap().0, Epoch(2));
+    clock.advance(DAY - 1);
+    assert_eq!(code(auth.activate_scheduled_policy()), ErrorCode::PolicyDenied);
+
+    // An emergency narrowing activates now and discards the pending expansion.
+    let mut narrower = delayed.clone();
+    narrower.policy_epoch = Epoch(4);
+    narrower.activation_epoch = Epoch(4);
+    narrower.rules[0].max_amount_per_operation = Amount(500);
+    assert!(matches!(auth.propose_policy(&resign(narrower, &[2, 3])).unwrap(), PolicyChangeOutcome::Activated { .. }));
+    assert_eq!(auth.scheduled_policy().unwrap(), None);
+    clock.advance(1);
+    assert_eq!(code(auth.activate_scheduled_policy()), ErrorCode::NotFound);
+
+    // A later expansion activates once its own delay has passed.
+    let mut wider = delayed;
+    wider.policy_epoch = Epoch(5);
+    wider.activation_epoch = Epoch(5);
+    wider.rules[0].required_approvals = 0;
+    wider.rules[0].max_amount_per_operation = Amount(5000);
+    assert!(matches!(auth.propose_policy(&resign(wider, &[1, 2])).unwrap(), PolicyChangeOutcome::Scheduled { .. }));
+    clock.advance(DAY);
+    auth.activate_scheduled_policy().unwrap();
+    assert_eq!(auth.current_policy().unwrap().0, Epoch(5));
+    assert_eq!(auth.scheduled_policy().unwrap(), None);
+
+    let kinds: Vec<&str> = sink
+        .events()
+        .iter()
+        .map(|e| match e {
+            AuthorityEvent::PolicyActivated { .. } => "activated",
+            AuthorityEvent::PolicyScheduled { .. } => "scheduled",
+            AuthorityEvent::PolicyScheduleDiscarded { .. } => "discarded",
+            _ => "other",
+        })
+        .filter(|k| *k != "other")
+        .collect();
+    assert_eq!(kinds, ["activated", "activated", "scheduled", "discarded", "activated", "scheduled", "activated"]);
+}
+
+#[test]
+fn policy_diff_classifies_widening_and_narrowing() {
+    let base = policy(1, &[]);
+    let dir = |f: &dyn Fn(&mut PolicyBundle)| {
+        let mut b = base.clone();
+        f(&mut b);
+        policy_diff(Some(&base), &b).direction
+    };
+    use ChangeDirection::*;
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits[0].max_outflow_base_units = Amount(LIMIT - 1)), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits[0].max_outflow_base_units = Amount(LIMIT + 1)), Widening);
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits.clear()), Widening);
+    assert_eq!(dir(&|b| b.rules[0].assets.clear()), Widening, "empty scope matches every asset");
+    assert_eq!(dir(&|b| b.rules[0].vault_tiers = vec![VaultTier::Operating]), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(1) }]), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].operating_window = Some((0, 3600))), Narrowing);
+    assert_eq!(dir(&|b| b.denied_assets.push(usdc())), Narrowing);
+    assert_eq!(dir(&|b| b.rules.clear()), Narrowing);
+    assert_eq!(dir(&|b| b.max_evidence_age_seconds += 1), Widening);
+    let mut second = rule();
+    second.rule_id = "r-2".into();
+    assert_eq!(dir(&|b| b.rules.push(second.clone())), Widening);
+    let mut denied = base.clone();
+    denied.denied_assets.push(usdc());
+    assert_eq!(policy_diff(Some(&denied), &base).direction, Widening, "removing a hard denial widens");
+    let mut two = base.clone();
+    two.rules.push(second.clone());
+    let mut swapped = two.clone();
+    swapped.rules.reverse();
+    let d = policy_diff(Some(&two), &swapped);
+    assert_eq!((d.direction, d.entries[0].path.as_str()), (Widening, "rules.order"));
+    let d = policy_diff(Some(&base), &base);
+    assert!(d.entries.is_empty() && d.direction == Narrowing);
+
+    let dest = CounterpartyDestination {
+        destination_id: DestinationId::unchecked("dest-1"),
+        version: 1,
+        network_id: net(),
+        address: Bytes(vec![1; 20]),
+        address_display: "0x0101".into(),
+        display_name: "Counterparty".into(),
+        allowed_assets: vec![usdc()],
+        verification_evidence: "kyc".into(),
+        activation_epoch: Epoch(1),
+        administrative_signatures: vec![],
+    };
+    assert_eq!(destination_diff(None, &dest).direction, Widening);
+    let mut renamed = dest.clone();
+    renamed.version = 2;
+    renamed.display_name = "Counterparty Ltd".into();
+    renamed.allowed_assets.clear();
+    let d = destination_diff(Some(&dest), &renamed);
+    assert_eq!(d.direction, Widening, "unrestricting assets widens: {d:?}");
+    renamed.allowed_assets = vec![usdc()];
+    assert_eq!(destination_diff(Some(&dest), &renamed).direction, Narrowing);
+    renamed.address = Bytes(vec![2; 20]);
+    assert_eq!(destination_diff(Some(&dest), &renamed).direction, Widening, "same display, new address bytes");
 }

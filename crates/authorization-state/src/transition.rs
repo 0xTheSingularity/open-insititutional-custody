@@ -34,6 +34,10 @@ pub struct AuthorityConfig {
 pub enum AuthorityEvent {
     Opened { fence_token: u64, authority_epoch: Epoch, commit_sequence: u64 },
     PolicyActivated { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
+    /// A widening policy was signed and is held until `activates_at`.
+    PolicyScheduled { policy_epoch: Epoch, policy_hash: Hash32, activates_at: UnixSeconds, commit_sequence: u64 },
+    /// A scheduled policy was dropped because a newer policy activated first.
+    PolicyScheduleDiscarded { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
     CredentialChanged { credential_id: CredentialId, active: bool, commit_sequence: u64 },
     ApprovalRecorded { intent_id: IntentId, credential_id: CredentialId, grant_id: GrantId, commit_sequence: u64 },
     Reserved { reservation_id: ReservationId, commit_sequence: u64 },
@@ -176,6 +180,8 @@ fn limit_sort_key(l: &(AssetId, ExposureLimit)) -> (AssetId, u64, Amount) {
 pub enum AuthorityCommand {
     RegisterIntent { intent: Intent, intent_hash: Hash32, key: IdempotencyKey },
     SetPolicy { bundle: PolicyBundle },
+    ProposePolicy { bundle: PolicyBundle },
+    ActivateScheduledPolicy,
     ChangeCredential { proposal: crate::CredentialChange, signatures: Vec<CredentialSignature> },
     Approve { intent: Box<Intent>, grant: ApprovalGrant },
     Reserve { request: ReserveRequest },
@@ -207,6 +213,17 @@ pub enum AuthorityOutput {
     Released { receipt: AuthorityReceiptBody, issuance: IssuanceRecord },
     Expired(Vec<ReservationId>),
     Observed(LifecycleState),
+    PolicyChange(PolicyChangeOutcome),
+}
+
+/// Result of [`crate::Authority::propose_policy`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyChangeOutcome {
+    /// The bundle is now the active policy.
+    Activated { commit_sequence: u64 },
+    /// The bundle widens the active policy and waits until `activates_at`.
+    Scheduled { activates_at: UnixSeconds, commit_sequence: u64 },
 }
 
 impl std::fmt::Debug for AuthorityOutput {
@@ -228,6 +245,8 @@ pub fn apply(
     let output = match command {
         AuthorityCommand::RegisterIntent { intent, intent_hash, key } => AuthorityOutput::Registered(transition.register_intent(&intent, intent_hash, key)?),
         AuthorityCommand::SetPolicy { bundle } => AuthorityOutput::Committed(transition.set_policy(&bundle)?),
+        AuthorityCommand::ProposePolicy { bundle } => AuthorityOutput::PolicyChange(transition.propose_policy(&bundle)?),
+        AuthorityCommand::ActivateScheduledPolicy => AuthorityOutput::Committed(transition.activate_scheduled_policy()?),
         AuthorityCommand::ChangeCredential { proposal, signatures } => {
             let (sequence, event) = transition.tx(|st, _| crate::approvals::change_credential(config, st, proposal, &signatures))?;
             transition.emit(event);
@@ -381,7 +400,21 @@ impl Transition<'_> {
     /// Activate a policy bundle: an ordered configuration change requiring
     /// the administrative quorum over `policy_hash(bundle)` and a strictly
     /// increasing policy epoch (I6: stale or rolled-back epochs fail closed).
+    /// A bundle that widens the active policy while that policy sets a
+    /// privilege-expansion delay is refused with `PolicyDenied`; use
+    /// [`Self::propose_policy`] for it. Activating discards a scheduled policy
+    /// whose epoch is no newer than this one.
     pub fn set_policy(&self, bundle: &PolicyBundle) -> OicResult<u64> {
+        let h = self.check_policy(bundle)?;
+        let delay = self.state.borrow().policy.as_ref().map_or(0, |p| p.privilege_expansion_delay_seconds);
+        if delay > 0 && crate::policy_diff(self.state.borrow().policy.as_ref(), bundle).direction == crate::ChangeDirection::Widening {
+            return Err(OicError::policy_denied(format!("policy widens the active policy and must wait {delay}s: schedule it with propose_policy")));
+        }
+        self.activate(bundle, h)
+    }
+
+    /// Signature, scope, and epoch checks shared by every policy change.
+    fn check_policy(&self, bundle: &PolicyBundle) -> OicResult<Hash32> {
         verify_policy_admin_signatures(bundle, &self.config.admin_keys, self.config.admin_quorum)?;
         if bundle.institution_id != self.config.institution_id || bundle.environment_id != self.config.environment_id {
             return Err(OicError::scope("policy belongs to another institution or environment"));
@@ -389,18 +422,82 @@ impl Transition<'_> {
         if bundle.activation_epoch > bundle.policy_epoch {
             return Err(OicError::invalid_request("policy activation epoch is after its own epoch"));
         }
-        let h = policy_hash(bundle)?;
-        let seq = self.tx(|st, _| {
-            if bundle.policy_epoch <= st.policy_epoch {
-                return Err(err(ErrorCode::StalePolicy, format!("policy epoch {} is not newer than active {}", bundle.policy_epoch, st.policy_epoch)));
-            }
+        let active = self.state.borrow().policy_epoch;
+        if bundle.policy_epoch <= active {
+            return Err(err(ErrorCode::StalePolicy, format!("policy epoch {} is not newer than active {}", bundle.policy_epoch, active)));
+        }
+        policy_hash(bundle)
+    }
+
+    fn activate(&self, bundle: &PolicyBundle, h: Hash32) -> OicResult<u64> {
+        let (seq, discarded) = self.tx(|st, _| {
             st.policy = Some(bundle.clone());
             st.policy_epoch = bundle.policy_epoch;
             st.policy_hash = h;
-            Ok(Self::commit(st))
+            let discarded = match &st.scheduled_policy {
+                Some(s) if s.bundle.policy_epoch <= bundle.policy_epoch => st.scheduled_policy.take(),
+                _ => None,
+            };
+            Ok((Self::commit(st), discarded))
         })?;
+        if let Some(d) = discarded {
+            if d.policy_hash != h {
+                self.emit(AuthorityEvent::PolicyScheduleDiscarded { policy_epoch: d.bundle.policy_epoch, policy_hash: d.policy_hash, commit_sequence: seq });
+            }
+        }
         self.emit(AuthorityEvent::PolicyActivated { policy_epoch: bundle.policy_epoch, policy_hash: h, commit_sequence: seq });
         Ok(seq)
+    }
+
+    /// Apply a quorum-signed policy with the RFC 0001 §4.2 delay: activate it
+    /// now when it narrows the active policy (or no delay is configured), or
+    /// hold it as the scheduled policy until `now + delay` when it widens.
+    /// A newer scheduled bundle replaces an older one and restarts the delay;
+    /// a bundle whose epoch is not newer than the scheduled one is `StalePolicy`.
+    pub fn propose_policy(&self, bundle: &PolicyBundle) -> OicResult<PolicyChangeOutcome> {
+        let h = self.check_policy(bundle)?;
+        let (delay, widening) = {
+            let st = self.state.borrow();
+            let delay = st.policy.as_ref().map_or(0, |p| p.privilege_expansion_delay_seconds);
+            (delay, crate::policy_diff(st.policy.as_ref(), bundle).direction == crate::ChangeDirection::Widening)
+        };
+        if delay == 0 || !widening {
+            return Ok(PolicyChangeOutcome::Activated { commit_sequence: self.activate(bundle, h)? });
+        }
+        let activates_at = UnixSeconds(self.now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("privilege expansion delay overflows"))?);
+        let seq = self.tx(|st, now| {
+            if let Some(s) = &st.scheduled_policy {
+                if s.policy_hash == h {
+                    return Ok(None);
+                }
+                if bundle.policy_epoch <= s.bundle.policy_epoch {
+                    return Err(err(ErrorCode::StalePolicy, "a newer or equal policy epoch is already scheduled"));
+                }
+            }
+            let seq = Self::commit(st);
+            st.scheduled_policy = Some(crate::ScheduledPolicy { bundle: bundle.clone(), policy_hash: h, scheduled_at: now, activates_at, commit_sequence: seq });
+            Ok(Some(seq))
+        })?;
+        let Some(seq) = seq else {
+            // Idempotent repeat: report the existing schedule unchanged.
+            let s = self.state.borrow().scheduled_policy.clone().ok_or_else(|| OicError::internal("scheduled policy vanished"))?;
+            return Ok(PolicyChangeOutcome::Scheduled { activates_at: s.activates_at, commit_sequence: s.commit_sequence });
+        };
+        self.emit(AuthorityEvent::PolicyScheduled { policy_epoch: bundle.policy_epoch, policy_hash: h, activates_at, commit_sequence: seq });
+        Ok(PolicyChangeOutcome::Scheduled { activates_at, commit_sequence: seq })
+    }
+
+    /// Activate the scheduled policy once its delay has passed. Returns
+    /// `NotFound` when nothing is scheduled and `PolicyDenied` before
+    /// `activates_at`. Signatures were verified when it was scheduled and are
+    /// verified again here against the current administrative keys.
+    pub fn activate_scheduled_policy(&self) -> OicResult<u64> {
+        let scheduled = self.state.borrow().scheduled_policy.clone().ok_or_else(|| err(ErrorCode::NotFound, "no scheduled policy"))?;
+        if self.now < scheduled.activates_at {
+            return Err(OicError::policy_denied(format!("scheduled policy activates at {}", scheduled.activates_at.0)));
+        }
+        let h = self.check_policy(&scheduled.bundle)?;
+        self.activate(&scheduled.bundle, h)
     }
 
     // -----------------------------------------------------------------------

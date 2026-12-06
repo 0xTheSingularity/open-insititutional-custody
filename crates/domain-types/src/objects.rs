@@ -225,7 +225,23 @@ pub struct PolicyBundle {
     pub max_evidence_age_seconds: u64,
     pub allowlist_version: u32,
     pub activation_epoch: Epoch,
+    /// Delay before a widening configuration change takes effect (RFC 0001 §4.2).
+    ///
+    /// How to use: set it (for example `86_400`) on the active bundle; from
+    /// then on the authority holds every widening policy for this many seconds
+    /// (`Authority::propose_policy`, then `Authority::activate_scheduled_policy`
+    /// once due), and the API holds new beneficiaries the same way. Narrowing
+    /// changes still activate at once, so an emergency restriction is never
+    /// delayed. Lowering the delay is itself widening. Zero (the default) is
+    /// omitted from the canonical encoding, so existing policy hashes do not
+    /// change.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub privilege_expansion_delay_seconds: u64,
     pub administrative_signatures: Vec<CredentialSignature>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Signature by an enrolled credential over a domain-separated hash.

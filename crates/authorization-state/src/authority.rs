@@ -131,10 +131,50 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(result)
     }
 
-    /// Activate an admin-quorum-signed, strictly newer policy epoch.
+    /// Activate an admin-quorum-signed, strictly newer policy epoch at once.
+    ///
+    /// Refuses with `PolicyDenied` a bundle that widens the active policy
+    /// while that policy sets `privilege_expansion_delay_seconds`; send such
+    /// a bundle through [`Self::propose_policy`]. Returns the commit sequence.
     pub fn set_policy(&self, bundle: &PolicyBundle) -> OicResult<u64> {
         let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::SetPolicy { bundle: bundle.clone() })? else { unreachable!() };
         Ok(sequence)
+    }
+
+    /// Submit an admin-quorum-signed policy as a delayed configuration change
+    /// (RFC 0001 §4.2).
+    ///
+    /// How to use: sign `policy_hash(bundle)` with the administrative quorum,
+    /// call this, and read the outcome. A narrowing bundle (see
+    /// [`crate::policy_diff`]) or any bundle under a zero delay is
+    /// `Activated` now. A widening bundle is `Scheduled` until `activates_at`
+    /// (now plus the active policy's delay); call
+    /// [`Self::activate_scheduled_policy`] after that time. Repeating the same
+    /// bundle returns the same schedule. Fails with `InvalidSignature` below
+    /// quorum, `ScopeMismatch` for another institution, and `StalePolicy` for
+    /// an epoch not newer than the active or scheduled one. See the
+    /// `widening_policy_waits_for_delay_and_narrowing_is_immediate` test.
+    pub fn propose_policy(&self, bundle: &PolicyBundle) -> OicResult<PolicyChangeOutcome> {
+        let AuthorityOutput::PolicyChange(outcome) = self.execute(AuthorityCommand::ProposePolicy { bundle: bundle.clone() })? else { unreachable!() };
+        Ok(outcome)
+    }
+
+    /// Activate the scheduled widening policy once its delay has passed.
+    /// Returns the commit sequence, `NotFound` when nothing is scheduled, and
+    /// `PolicyDenied` before `activates_at`.
+    pub fn activate_scheduled_policy(&self) -> OicResult<u64> {
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::ActivateScheduledPolicy)? else { unreachable!() };
+        Ok(sequence)
+    }
+
+    /// The widening policy currently waiting out its delay, if any.
+    pub fn scheduled_policy(&self) -> OicResult<Option<ScheduledPolicy>> {
+        self.view(|state| Ok(state.scheduled_policy.clone()))
+    }
+
+    /// The active policy bundle, if one has been activated.
+    pub fn active_policy(&self) -> OicResult<Option<PolicyBundle>> {
+        self.view(|state| Ok(state.policy.clone()))
     }
 
     pub fn current_policy(&self) -> OicResult<(Epoch, Hash32)> {

@@ -235,6 +235,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     }
 }
@@ -1062,6 +1063,14 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
 
     // POLICY (unsigned view; input carries the real admin signatures)
     out.push(v("policy-bundle-admin-signed", d::POLICY, "PolicyBundle", &f.m.policy, policy_hash(&f.m.policy).unwrap()));
+    // Optional RFC 0001 §4.1/§4.2 fields: vault tiers, rolling native-fee
+    // budget, and the privilege-expansion delay. Present only when set.
+    let mut tiered = f.m.policy.clone();
+    tiered.rules[0].vault_tiers = vec![VaultTier::Operating, VaultTier::Treasury];
+    tiered.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(5 * 10u128.pow(16)) }];
+    tiered.privilege_expansion_delay_seconds = DAY;
+    tiered.administrative_signatures = w.admin_quorum_signatures(policy_hash(&tiered).unwrap());
+    out.push(v("policy-bundle-vault-tier-fee-budget-delay", d::POLICY, "PolicyBundle", &tiered, policy_hash(&tiered).unwrap()));
 
     // APPROVAL
     let mut g = v("grant-exact-candidate", d::APPROVAL, "ApprovalGrantBody", &f.grant.body, oic_approval_verifier::grant_signing_hash(&f.grant.body).unwrap());
