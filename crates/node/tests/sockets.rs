@@ -113,6 +113,7 @@ fn fixture() -> SignedRoster {
             } else {
                 BTreeMap::new()
             },
+            required_attestation: None,
             approved_build_hashes: vec![Hash32([61 + i as u8; 32])],
             signer_instance_generation: Epoch(7),
         })

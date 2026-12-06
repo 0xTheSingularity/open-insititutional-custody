@@ -161,6 +161,7 @@ impl Contract {
                 address: format!("127.0.0.1:{}", 32000 + index).parse().unwrap(),
                 peer_class: if index == 5 { PeerClass::Secondary } else { PeerClass::Primary },
                 participant_keys,
+                required_attestation: None,
                 approved_build_hashes: if index < 3 {
                     vec![fixture.executor.adapters[&fixture.profile.adapter_id].manifest().verifier_build_hash]
                 } else {

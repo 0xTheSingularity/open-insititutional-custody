@@ -41,6 +41,7 @@ fn node(index: u8, role: Role) -> Node {
         } else {
             BTreeMap::new()
         },
+        required_attestation: None,
         approved_build_hashes: vec![Hash32([index + 1; 32])],
         signer_instance_generation: Epoch(7),
     }
@@ -173,6 +174,31 @@ fn signed_canonical_roster_round_trips_and_rejects_unknown_fields() {
     let mut noncanonical = vec![0xb8, 2]; // two-entry map encoded with a nonminimal length
     noncanonical.extend_from_slice(&bytes[1..]);
     assert!(from_canonical_bytes::<SignedRoster>(&noncanonical).is_err());
+}
+
+/// RFC 0001 §7.1: a roster may require a node to present hardware
+/// attestation. The requirement is part of the signed body, rosters without
+/// it keep their canonical bytes, and it needs an approved build to match.
+#[test]
+fn required_attestation_is_signed_omitted_when_absent_and_needs_an_approved_build() {
+    let plain = body();
+    let bytes = canonical_bytes(&plain).unwrap();
+    assert!(!bytes.windows(b"required_attestation".len()).any(|w| w == b"required_attestation"), "an absent requirement must not change the encoding");
+    let mut required = plain.clone();
+    required.nodes[0].required_attestation = Some(AttestationPlatform::AwsNitroEnclaves);
+    assert_ne!(roster_hash(&required).unwrap(), roster_hash(&plain).unwrap(), "the requirement is covered by the admin signatures");
+    let decoded: RosterBody = from_canonical_bytes(&canonical_bytes(&required).unwrap()).unwrap();
+    assert_eq!(decoded.nodes[0].required_attestation, Some(AttestationPlatform::AwsNitroEnclaves));
+    validate(&sign(required.clone()), None).unwrap();
+    // Signatures over the plain body do not cover a body that adds the requirement, or drops it.
+    let mut forged = sign(plain.clone());
+    forged.body = required.clone();
+    assert!(validate(&forged, None).is_err());
+    let mut dropped = sign(required.clone());
+    dropped.body.nodes[0].required_attestation = None;
+    assert!(validate(&dropped, None).is_err());
+    required.nodes[0].approved_build_hashes.clear();
+    rejected(required, None, "needs at least one approved build hash");
 }
 
 #[test]

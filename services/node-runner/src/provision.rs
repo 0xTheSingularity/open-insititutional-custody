@@ -104,6 +104,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             } else {
                 BTreeMap::new()
             },
+            required_attestation: None,
             approved_build_hashes: if i < SIGNERS { vec![build_hash] } else { vec![] },
             signer_instance_generation: Epoch(1),
         })
