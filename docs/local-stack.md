@@ -95,16 +95,49 @@ curl -sS -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/j
   --data @destination-v2.json http://127.0.0.1:8787/v1/destinations/proposals
 ```
 
-The bearer only reaches the routes. A proposal stays `pending_approvals` until
-the administrative quorum posts Ed25519 signatures over its `signed_hash` to
-`/v1/configuration-proposals/{id}/approvals`. Bootstrap uses the local admin
-keys to sign the initial policy, destinations, and enrollment, then discards
-them, and it configures no freeze responder. So on a local stack, proposals can
-be created and read but not approved, and `/v1/vaults/{id}/freeze` and
-`/v1/halt` refuse every signature (HTTP 403). `POST /v1/vaults` also needs the
-credential provisioned for the new vault id, which `administrator.json` is not.
-Installs bootstrapped before this credential existed have no
-`administrator.json`; bootstrap a new install to get one.
+The bearer only reaches the routes; approving a proposal still needs the
+administrative quorum's Ed25519 signatures over its `signed_hash`, and a
+freeze needs a designated responder's signature.
+
+### Development-only governance helpers
+
+> **Development only.** Bootstrap keeps the three local administrator keys
+> and a freeze-responder key in `$INSTALL/state/development-admin-keys.json`
+> (mode 0600, inside the 0700 state directory, never in `handoff/`). A real
+> deployment never lets a server hold administrator or responder keys: each
+> administrator signs on their own device. These keys exist only so a single
+> machine can exercise the whole flow with simulator funds. Do not copy them
+> anywhere, and do not use these routes as a model for production.
+
+With the `administrator.json` bearer, these local routes sign exactly the
+object they submit with those keys, then apply the same checks as the public
+`/v1` route (scope, quorum, delay):
+
+| Route | Does |
+| --- | --- |
+| `POST /local/v1/vaults` (body: vault) | Provisions the caller's credential for the new vault id, then `POST /v1/vaults` |
+| `POST /local/v1/configuration-proposals/{id}/approve` (body: `{"credential_id":"local-admin-1"}`) | That admin signs `signed_hash`; same as `POST /v1/configuration-proposals/{id}/approvals` |
+| `POST /local/v1/vaults/{id}/freeze`, `POST /local/v1/halt` (body: `{"reason":"..."}`) | The responder signs the `FreezeProposal`; same as the `/v1` freeze and halt |
+| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` | `local-admin-1` and `local-admin-2` sign the current freeze's `UnfreezeProposal` |
+
+A proposal needs two approvals (`local-admin-1`, `-2`, or `-3`). The local
+policy has no privilege-expansion delay, so the second approval activates it;
+`POST /v1/configuration-proposals/{id}/activate` then returns it unchanged.
+For example:
+
+```bash
+ADMIN="authorization: Bearer $(jq -r .token "$INSTALL/handoff/administrator.json")"
+ID=$(curl -sS -H "$ADMIN" -H 'content-type: application/json' \
+  --data @destination-v2.json http://127.0.0.1:8787/v1/destinations/proposals | jq -r .proposal_id)
+for a in local-admin-1 local-admin-2; do
+  curl -sS -H "$ADMIN" -H 'content-type: application/json' --data "{\"credential_id\":\"$a\"}" \
+    "http://127.0.0.1:8787/local/v1/configuration-proposals/$ID/approve"
+done
+```
+
+Installs bootstrapped before these keys or `administrator.json` existed have
+neither: they keep working, and the helpers answer 409. Bootstrap a new
+install to get them.
 
 Do not copy the installation, approval/operator credentials, or approval keys
 into browser storage, the console repository, Vercel, or a hosted demo.

@@ -1,6 +1,7 @@
 //! Development-only D1 custody composition. Not a production deployment profile.
 
 mod chain;
+mod dev_admin;
 mod http;
 mod provision;
 mod storage;
@@ -47,6 +48,9 @@ pub struct Stack {
     operator_hash: Hash32,
     faults: bool,
     events_public_key: [u8; 32],
+    /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
+    /// bootstrapped before they were kept.
+    dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
     _lock: File,
 }
 
@@ -145,6 +149,7 @@ impl Stack {
         }
         let p: Provisioned = read(&state.join("provisioned.json"))?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
+        let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         if p.schema_version != 2
             || p.keys.len() != 2
             || p.sealed.len() != 2
@@ -171,7 +176,7 @@ impl Stack {
                 authority_key_id: authority_key_id(),
                 admin_keys: admins(&p)?,
                 admin_quorum: 2,
-                freeze_responders: vec![],
+                freeze_responders: dev_admin.iter().map(|k| k.responder()).collect(),
                 release_receipt_ttl_seconds: 60,
                 max_clock_skew_seconds: 30,
             },
@@ -386,6 +391,7 @@ impl Stack {
             events_public_key: SigningKey::from_bytes(&secrets.events)
                 .verifying_key()
                 .to_bytes(),
+            dev_admin,
             _lock: lock,
         }))
     }

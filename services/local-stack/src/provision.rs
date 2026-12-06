@@ -339,6 +339,9 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     };
     write_new(&state.join("provisioned.json"), &p)?;
     write_new(&state.join("secrets.json"), &secrets)?;
+    // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the
+    // local stack can finish governance flows (see dev_admin.rs).
+    write_new(&state.join(crate::dev_admin::FILE), &crate::dev_admin::DevelopmentAdminKeys::generate(&admin_keys))?;
     let stack = Stack::open_inner(state, true, false)?;
     stack.api.coordinator.authority().set_policy(&p.policy)?;
     let credential = approver_credentials(&p)?.remove(0);
