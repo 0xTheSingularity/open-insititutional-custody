@@ -261,8 +261,8 @@ async fn run_demo(check: bool) -> Result<()> {
 ///
 /// Both the catalog's `profile` and the compiled-in local-stack `PROFILE`
 /// must contain "development". The refusal message and the narrated header
-/// still print `crates/policy-kernel/src/lib.rs:226`; that line number is
-/// stale, so look for `trust_sufficient` in that file.
+/// point at `trust_sufficient` in `crates/policy-kernel/src/lib.rs`, the
+/// production guard this one mirrors.
 fn guard_dev_only(catalog: &Value) -> Result<()> {
     let env: EnvironmentId = serde_json::from_value(catalog["environment_id"].clone())
         .context("catalog environment_id")?;
@@ -272,7 +272,7 @@ fn guard_dev_only(catalog: &Value) -> Result<()> {
     if env != EnvironmentId::unchecked("dev") || !is_development_profile {
         bail!(
             "refusing to run: not a dev/development stack \
-             (environment_id={env:?}, profile={profile:?}); see crates/policy-kernel/src/lib.rs:226"
+             (environment_id={env:?}, profile={profile:?}); see trust_sufficient in crates/policy-kernel/src/lib.rs"
         );
     }
     Ok(())
@@ -630,7 +630,7 @@ fn print_header(catalog: &Value) {
     println!("================================================================================");
     println!("profile:     {}", catalog["profile"].as_str().unwrap_or("?"));
     println!(
-        "environment: {}   [dev-only guard passed — see crates/policy-kernel/src/lib.rs:226]",
+        "environment: {}   [dev-only guard passed — see trust_sufficient in crates/policy-kernel/src/lib.rs]",
         catalog["environment_id"].as_str().unwrap_or("?")
     );
     println!(
