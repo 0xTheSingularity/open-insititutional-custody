@@ -22,7 +22,9 @@ use crate::address::encode_classic;
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{Deserialize, Serialize};
 
+/// Key of the 4-byte NetworkID item `identify_network` compares with the profile.
 pub const KEY_NETWORK_ID: &str = "network_id";
+/// Key of the canonical [`LedgerEvidence`] item.
 pub const KEY_LEDGER: &str = "ledger";
 
 /// `lsfRequireDestTag`: payments to this account must carry a destination tag.

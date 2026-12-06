@@ -196,10 +196,13 @@ pub struct BitcoinSimulatorClient {
 }
 
 impl BitcoinSimulatorClient {
+    /// One honest source, the simulator's own `SOURCE_ID`.
     pub fn new(sim: Arc<BitcoinSimulator>) -> Self {
         BitcoinSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(BITCOIN_SOURCE_ID)] }
     }
 
+    /// Cross-checked named sources (each read through `evidence_from`);
+    /// an empty list fails with `InvalidRequest`.
     pub fn with_sources(sim: Arc<BitcoinSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
         Ok(BitcoinSimulatorClient { sim, sources: non_empty(sources)? })
     }
@@ -259,10 +262,13 @@ pub struct XrplSimulatorClient {
 }
 
 impl XrplSimulatorClient {
+    /// One honest source, the simulator's own `SOURCE_ID`.
     pub fn new(sim: Arc<XrplSimulator>) -> Self {
         XrplSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(XRPL_SOURCE_ID)] }
     }
 
+    /// Cross-checked named sources (each read through `evidence_from`);
+    /// an empty list fails with `InvalidRequest`.
     pub fn with_sources(sim: Arc<XrplSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
         Ok(XrplSimulatorClient { sim, sources: non_empty(sources)? })
     }

@@ -46,19 +46,25 @@ use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// `chain_profile_id` of [`BitcoinSimulator::profile`] and of every bundle.
 pub const CHAIN_PROFILE_ID: &str = "bitcoin-devsim-v1";
+/// `network_id` of [`BitcoinSimulator::profile`] and of every bundle.
 pub const NETWORK_ID: &str = "bitcoin-devsim";
 /// Evidence source id of the honest simulator view.
 pub const SOURCE_ID: &str = "devsim-bitcoin";
+/// Confirmations that make a transaction final unless [`BitcoinSimConfig::finality_depth`] says otherwise.
 pub const DEFAULT_FINALITY_DEPTH: u64 = 3;
 /// `commitment` of bundles anchored at the finality view.
 pub const FINALITY_COMMITMENT: &str = "depth-final";
+/// `commitment` of bundles anchored at the head.
 pub const LATEST_COMMITMENT: &str = "latest";
 /// Fee rate (sat/vB) published in evidence for builders.
 pub const DEFAULT_FEE_RATE: u64 = 2;
 /// Minimum relay fee rate (sat/vB) the mempool enforces.
 pub const MIN_RELAY_FEE_RATE: u64 = 1;
+/// Genesis outputs the faucet owns; each [`BitcoinSimulator::fund`] spends one.
 pub const FAUCET_OUTPUTS: u32 = 64;
+/// Value of each genesis faucet output, in sats; caps one `fund` call.
 pub const FAUCET_OUTPUT_VALUE: u64 = 50 * 100_000_000;
 
 /// `ChainTxId` (display-order txid) of an internal-order txid.
@@ -86,6 +92,7 @@ impl Default for BitcoinSimConfig {
 }
 
 impl BitcoinSimConfig {
+    /// Default parameters with `seed`, which fixes the faucet key and genesis hash.
     pub fn with_seed(seed: [u8; 32]) -> Self {
         BitcoinSimConfig { seed, ..Default::default() }
     }
@@ -132,23 +139,30 @@ pub struct BitcoinEvidenceQuery {
 }
 
 impl BitcoinEvidenceQuery {
+    /// A query anchored at the head; add items with the builder methods below.
     pub fn latest() -> Self {
         Self::default()
     }
+    /// A query anchored at the finality view, the only view in which the
+    /// adapter reports `Finalized` after one confirmation.
     pub fn finality() -> Self {
         BitcoinEvidenceQuery { commitment: BitcoinCommitment::Finality, ..Default::default() }
     }
+    /// Include every unspent output paying `s` (the builder needs the wallet script).
     pub fn script(mut self, s: &[u8]) -> Self {
         self.scripts.push(s.to_vec());
         self
     }
+    /// Include `tx:<txid>` for an internal-order txid.
     pub fn tx(mut self, txid: [u8; 32]) -> Self {
         self.txids.push(txid);
         self
     }
+    /// Include `tx:<txid>` for a display-order `ChainTxId`; refuses malformed ids.
     pub fn tx_id(self, id: &ChainTxId) -> OicResult<Self> {
         Ok(self.tx(parse_tx_id(id)?))
     }
+    /// Include `spent:<txid>:<vout>` when `o` has been spent (`prove_invalidation` reads it).
     pub fn outpoint(mut self, o: OutPoint) -> Self {
         self.outpoints.push(o);
         self
@@ -481,10 +495,12 @@ impl BitcoinSimulator {
         Ok(BitcoinSimulator { inner: Mutex::new(inner), clock, faucet })
     }
 
+    /// The clock that stamps blocks and `observed_at`; advance it to age evidence.
     pub fn clock(&self) -> &SimClock {
         &self.clock
     }
 
+    /// The parameters the simulator was built with.
     pub fn config(&self) -> BitcoinSimConfig {
         lock(&self.inner).cfg.clone()
     }
@@ -548,6 +564,7 @@ impl BitcoinSimulator {
         Ok(lock(&self.inner).mine(now))
     }
 
+    /// Mine `n` blocks in order (see [`Self::mine`]).
     pub fn mine_blocks(&self, n: u64) -> OicResult<Vec<BitcoinBlock>> {
         (0..n).map(|_| self.mine()).collect()
     }
@@ -575,6 +592,7 @@ impl BitcoinSimulator {
         Ok(mined)
     }
 
+    /// The head block, `commitment = "latest"`.
     pub fn head(&self) -> StateReference {
         let g = lock(&self.inner);
         let b = g.head();
@@ -588,6 +606,7 @@ impl BitcoinSimulator {
         StateReference { height: b.height, hash: Bytes(b.hash.to_vec()), commitment: FINALITY_COMMITMENT.into() }
     }
 
+    /// The canonical block at `height`, if any.
     pub fn block(&self, height: u64) -> Option<BitcoinBlock> {
         lock(&self.inner).blocks.get(height as usize).cloned()
     }
@@ -618,6 +637,7 @@ impl BitcoinSimulator {
         Ok(Amount(snap.values().filter(|(o, _)| o.script_pubkey == script).map(|(o, _)| o.value as u128).sum()))
     }
 
+    /// Evidence from the honest source [`SOURCE_ID`] (see [`BitcoinEvidenceQuery`]).
     pub fn evidence(&self, query: &BitcoinEvidenceQuery) -> OicResult<EvidenceBundle> {
         self.evidence_from(&EvidenceSourceId::unchecked(SOURCE_ID), query)
     }
@@ -638,6 +658,7 @@ impl BitcoinSimulator {
         Ok(())
     }
 
+    /// Make `source` honest again.
     pub fn clear_lies(&self, source: &EvidenceSourceId) {
         lock(&self.inner).lies.remove(source.as_str());
     }

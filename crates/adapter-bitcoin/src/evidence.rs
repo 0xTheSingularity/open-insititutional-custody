@@ -21,7 +21,9 @@ use crate::tx::OutPoint;
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{Deserialize, Serialize};
 
+/// Key of the 32-byte genesis hash `identify_network` compares with the profile.
 pub const KEY_GENESIS_HASH: &str = "genesis_hash";
+/// Key of the 8-byte big-endian sat/vB fee rate `build_candidate` pays.
 pub const KEY_FEE_RATE: &str = "fee_rate";
 
 /// `utxo:<txid>:<vout>`.

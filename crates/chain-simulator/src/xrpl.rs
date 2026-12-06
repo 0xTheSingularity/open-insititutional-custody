@@ -47,18 +47,27 @@ use oic_domain_types::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+/// `chain_profile_id` of [`XrplSimulator::profile`] and of every bundle.
 pub const CHAIN_PROFILE_ID: &str = "xrpl-devsim-v1";
+/// `network_id` of [`XrplSimulator::profile`] and of every bundle.
 pub const NETWORK_ID: &str = "xrpl-devsim";
 /// Evidence source id of the honest simulator view.
 pub const SOURCE_ID: &str = "devsim-xrpl";
 /// XRPL NetworkID of the simulator (devnet's id; no `NetworkID` field).
 pub const DEFAULT_XRPL_NETWORK_ID: u32 = 2;
+/// `commitment` of validated-ledger bundles; the profile's finality commitment.
 pub const FINALITY_COMMITMENT: &str = "validated";
+/// `commitment` of bundles anchored at the last closed, unvalidated ledger.
 pub const CURRENT_COMMITMENT: &str = "current";
+/// Transaction cost in drops; submissions paying less are refused.
 pub const DEFAULT_BASE_FEE: u64 = 10;
+/// Account reserve in drops; also the minimum payment that creates an account.
 pub const DEFAULT_RESERVE_BASE: u64 = 1_000_000;
+/// Reserve per owned ledger object, in drops.
 pub const DEFAULT_RESERVE_INCREMENT: u64 = 200_000;
+/// Ledgers that must close after a ledger before it is validated.
 pub const DEFAULT_VALIDATION_LAG: u32 = 1;
+/// Faucet balance at genesis, in drops.
 pub const FAUCET_GENESIS_DROPS: u64 = 1_000_000_000 * 1_000_000;
 /// A same-sequence replacement must pay at least this percentage more fee.
 pub const REPLACEMENT_FEE_BUMP_PERCENT: u64 = 25;
@@ -106,6 +115,7 @@ impl Default for XrplSimConfig {
 }
 
 impl XrplSimConfig {
+    /// Default parameters with `seed`, which fixes the faucet key and genesis hash.
     pub fn with_seed(seed: [u8; 32]) -> Self {
         XrplSimConfig { seed, ..Default::default() }
     }
@@ -157,20 +167,25 @@ pub struct XrplEvidenceQuery {
 }
 
 impl XrplEvidenceQuery {
+    /// A query anchored at the latest validated ledger; add items with the builder methods below.
     pub fn validated() -> Self {
         Self::default()
     }
+    /// A query anchored at the last closed ledger (provisional results).
     pub fn current() -> Self {
         XrplEvidenceQuery { commitment: XrplCommitment::Current, ..Default::default() }
     }
+    /// Include `account:<address>` (from the validated ledger) for `a`.
     pub fn account(mut self, a: [u8; 20]) -> Self {
         self.accounts.push(a);
         self
     }
+    /// Include `tx:<HASH>`.
     pub fn tx(mut self, hash: [u8; 32]) -> Self {
         self.hashes.push(hash);
         self
     }
+    /// Include `tx:<HASH>` for a `ChainTxId`; refuses malformed ids.
     pub fn tx_id(self, id: &ChainTxId) -> OicResult<Self> {
         Ok(self.tx(tx_hash_from_display(id.as_str())?))
     }
@@ -409,10 +424,12 @@ impl XrplSimulator {
         Ok(XrplSimulator { inner: Mutex::new(inner), clock, faucet })
     }
 
+    /// The clock that stamps ledgers and `observed_at`.
     pub fn clock(&self) -> &SimClock {
         &self.clock
     }
 
+    /// The parameters the simulator was built with.
     pub fn config(&self) -> XrplSimConfig {
         lock(&self.inner).cfg.clone()
     }
@@ -435,6 +452,7 @@ impl XrplSimulator {
         }
     }
 
+    /// AccountID of the faucet that [`Self::fund`] pays from.
     pub fn faucet_account(&self) -> [u8; 20] {
         account_of(&self.faucet)
     }
@@ -482,6 +500,7 @@ impl XrplSimulator {
         Ok(lock(&self.inner).close(now))
     }
 
+    /// Close `n` ledgers in order (see [`Self::close_ledger`]).
     pub fn close_ledgers(&self, n: u32) -> OicResult<Vec<XrplLedger>> {
         (0..n).map(|_| self.close_ledger()).collect()
     }
@@ -500,6 +519,7 @@ impl XrplSimulator {
         StateReference { height: l.index as u64, hash: Bytes(l.hash.to_vec()), commitment: FINALITY_COMMITMENT.into() }
     }
 
+    /// The ledger with `index` (genesis is 1), if closed.
     pub fn ledger(&self, index: u32) -> Option<XrplLedger> {
         let g = lock(&self.inner);
         (index >= 1 && index as usize <= g.ledgers.len()).then(|| g.ledger(index).clone())
@@ -515,6 +535,7 @@ impl XrplSimulator {
         lock(&self.inner).pending.iter().map(|q| tx_id(&q.hash)).collect()
     }
 
+    /// Evidence from the honest source [`SOURCE_ID`] (see [`XrplEvidenceQuery`]).
     pub fn evidence(&self, query: &XrplEvidenceQuery) -> OicResult<EvidenceBundle> {
         self.evidence_from(&EvidenceSourceId::unchecked(SOURCE_ID), query)
     }
@@ -535,6 +556,7 @@ impl XrplSimulator {
         Ok(())
     }
 
+    /// Make `source` honest again.
     pub fn clear_lies(&self, source: &EvidenceSourceId) {
         lock(&self.inner).lies.remove(source.as_str());
     }
