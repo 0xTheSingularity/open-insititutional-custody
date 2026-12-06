@@ -1,5 +1,6 @@
-//! Share sealing at rest (identical copy in `oic-crypto-provider-dev` and
-//! `oic-crypto-provider-frost-ed25519`; keep them in sync).
+//! Share sealing at rest (identical copy in `oic-crypto-provider-dev`,
+//! `oic-crypto-provider-frost-ed25519` and
+//! `oic-crypto-provider-cggmp24-secp256k1`; keep them in sync).
 //!
 //! Format: `"OICSEAL1" ‖ nonce (12 bytes, random) ‖ ChaCha20-Poly1305(ciphertext ‖ tag)`.
 //! AAD: canonical CBOR of
