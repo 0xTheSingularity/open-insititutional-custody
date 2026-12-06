@@ -6,7 +6,7 @@
 //!
 //! | Adapter | Asset | Items |
 //! |---|---|---|
-//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>` and the contract's two EIP-1967 proxy slots `storage:<contract>:<slot>` |
+//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `allowances:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>`, `code_bytes:<contract>` and the contract's proxy slots `storage:<contract>:<slot>` (`PROXY_SLOTS`) |
 //! | Bitcoin | native | `genesis_hash`, `fee_rate`, and `utxo:<txid>:<vout>` for every unspent output paying the wallet's `wpkh()` script |
 //! | XRPL | native | `network_id`, `ledger`, `account:<sender>`, `account:<destination>` (from the validated ledger) |
 //! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
@@ -107,12 +107,13 @@ impl EvidenceSource for EvmSimulatorEvidence {
             EvidenceCommitment::Finalized => EvmEvidenceQuery::finalized(),
         }
         .sender(sender)
-        .contract(sender);
+        .contract(sender)
+        .allowances(sender);
         match &req.asset.asset {
             AssetKind::Native => {}
             AssetKind::Erc20 { contract } => {
                 let c = evm_address(contract, "ERC-20 contract")?;
-                q = q.contract(c).eip1967(c);
+                q = q.contract(c).proxy_slots(c);
             }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
         }

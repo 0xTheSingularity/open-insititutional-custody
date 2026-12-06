@@ -67,10 +67,13 @@ All hex is lowercase with no `0x` prefix.
 | `nonce:<sender>` | 8-byte BE account nonce (required by build and verify) |
 | `base_fee`, `priority_fee` | 16-byte BE per-gas fees (build; templates without `EvmFeeFields`) |
 | `gas_estimate` | canonical `evidence::GasEstimate` for the exact `(from, to, value, data)`; the gas limit must lie in `[gas, gas_limit_for_estimate(gas)]` (estimate + 20%) |
-| `l1_fee_params` | canonical `evidence::L1FeeParams` from the OP Stack `GasPriceOracle`; required when the binding's fee model is `OpStack` |
+| `l1_fee_params` | canonical `evidence::L1FeeParams` from the OP Stack `GasPriceOracle`, including `getOperatorFee(gas)` for at least the gas limit; required when the binding's fee model is `OpStack` |
 | `code:<sender>` | 32-byte keccak256 of the sender's code; anything but the empty-code hash (e.g. an EIP-7702 delegation) is refused |
 | `code:<contract>` | 32-byte keccak256 of contract code at the evidence block. Required for ERC-20. The empty-code hash is rejected. |
-| `storage:<contract>:<slot>` | 32-byte storage word; both EIP-1967 slots are required for ERC-20 and must be zero (a proxy is refused) |
+| `code_bytes:<contract>` | the contract's runtime code; must hash to `code:<contract>`; an EIP-1167/ERC-7511 minimal proxy is refused |
+| `storage:<contract>:<slot>` | 32-byte storage word; every slot in `evidence::PROXY_SLOTS` (EIP-1967 implementation, beacon, admin; EIP-1822 `PROXIABLE`) is required for ERC-20 and must be zero (a proxy is refused) |
+| `allowances:<sender>` | canonical `evidence::AllowanceInventory` of the sender's outstanding ERC-20 allowances (from `Reconciler::allowance_inventory`), as of the evidence block or later; any entry is refused (§9.3) |
+| `l2_safety_heads` | canonical `evidence::L2SafetyHeads` (safe and finalized L2 heights); read by `l2_settlement` under `OpStack` |
 | `tx:<hash>` | canonical bytes of `evidence::TxObservation` (`observe`, `prove_invalidation`) |
 | `signed_tx:<candidate_id>:<rev>` | signed bytes of each possibly-issued candidate (`prove_invalidation`) |
 
@@ -78,6 +81,8 @@ All hex is lowercase with no `0x` prefix.
 
 * `observe`: a missing `tx:` item returns `StaleEvidence`. `included = false` maps to `Submitted`.
   An included transaction maps to `Included` until `confirmations ≥ finality_depth`, then to `Finalized`.
+  `fee_paid` includes the receipt's OP Stack operator fee.
+* `l2_settlement`: on OP Stack chains, reports separately whether the inclusion is only on L2 (unsafe), safe on L1, or finalized on L1 (§9.4).
 * `prove_invalidation` returns `Definitive` only when all of the following hold:
   * the evidence is at the profile's finality commitment
   * every candidate's signed bytes are present and recover to a single sender

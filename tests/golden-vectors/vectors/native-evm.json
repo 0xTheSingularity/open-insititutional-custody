@@ -3,7 +3,7 @@
     "name": "evm-eip1559-erc20-transfer-built",
     "adapter_id": "evm",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "8ea81ae63faac060912b052693655125303b59fa53b67a33af3f0fe10e9c2a64",
+    "verifier_build_hash_hex": "767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"
@@ -47,7 +47,7 @@
     "name": "evm-eip1559-native-transfer",
     "adapter_id": "evm",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "8ea81ae63faac060912b052693655125303b59fa53b67a33af3f0fe10e9c2a64",
+    "verifier_build_hash_hex": "767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"

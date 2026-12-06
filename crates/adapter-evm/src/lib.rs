@@ -29,7 +29,7 @@ pub const ADAPTER_ID: &str = "evm";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-proxy-v2");
+    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-v3");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 pub const VERSION_TYPE2: &str = "eip1559-type2";
@@ -219,8 +219,8 @@ fn signed_size_bound(tx: &EvmTx) -> u128 {
 /// Limits, stated so callers do not over-trust it: the data fee has no
 /// on-chain cap, so an L1 price spike past twice the evidence price can
 /// still charge more, which reconciliation records from the receipt `l1Fee`
-/// (`TxObservation::l1_fee`). The Isthmus operator fee is not included; a
-/// chain that sets a non-zero operator fee is not covered by this model.
+/// (`TxObservation::l1_fee`). The OP Stack operator fee is a separate
+/// component; see [`operator_fee_cap`].
 ///
 /// Errors: `StaleEvidence` when `l1_fee_params` is missing or not canonical,
 /// `UnverifiableTransaction` on overflow. Test:
@@ -239,11 +239,107 @@ pub fn l1_data_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &Evide
     }
 }
 
-/// Worst-case native fee: execution gas plus any L1 data fee.
+/// Worst-case OP Stack operator fee of `tx`, in wei; zero for
+/// [`EvmFeeModel::L1`].
+///
+/// What it is for: from Isthmus on, an OP Stack chain charges the sender an
+/// operator fee on top of execution gas and the L1 data fee, and it charges
+/// the worst case on the transaction's gas limit before execution. This
+/// function returns that worst case so `max_native_fee` covers it.
+///
+/// How it works: `l1_fee_params.operator_fee` is the oracle's
+/// `getOperatorFee(operator_fee_gas)` at the evidence block. Both the
+/// Isthmus and the Jovian formula grow with gas, so the value for any
+/// `operator_fee_gas >= gas_limit` bounds the fee of `tx`; the adapter
+/// returns it unchanged.
+///
+/// Refusals: `StaleEvidence` when `l1_fee_params` is missing or its
+/// `operator_fee_gas` is below the transaction's gas limit (the oracle was
+/// asked about a smaller transaction). Limit: the scalar and constant are
+/// SystemConfig parameters the chain operator can raise after the evidence
+/// was read; the bound holds only for the parameters in force at the
+/// evidence block. Test: `op_stack_profile_adds_operator_fee_cap`.
+pub fn operator_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
+    match binding.fee_model {
+        EvmFeeModel::L1 => Ok(0),
+        EvmFeeModel::OpStack => {
+            let p = get_l1_fee_params(evidence)?;
+            if p.operator_fee_gas < tx.gas_limit() {
+                return Err(OicError::stale_evidence(format!(
+                    "operator fee evidence is for {} gas, below the transaction gas limit {}",
+                    p.operator_fee_gas,
+                    tx.gas_limit()
+                )));
+            }
+            Ok(p.operator_fee.0)
+        }
+    }
+}
+
+/// Worst-case native fee: execution gas plus any L1 data fee and operator fee.
 fn max_native_fee(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
+    let l1 = l1_data_fee_cap(binding, tx, evidence)?;
+    let operator = operator_fee_cap(binding, tx, evidence)?;
     tx.max_fee()?
-        .checked_add(l1_data_fee_cap(binding, tx, evidence)?)
+        .checked_add(l1)
+        .and_then(|f| f.checked_add(operator))
         .ok_or_else(|| OicError::unverifiable("worst-case native fee overflows u128"))
+}
+
+/// How far an OP Stack L2 block has settled on L1 (RFC 0001 §9.4 "L2
+/// inclusion versus L1 settlement as distinct fields").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum L2Settlement {
+    /// The profile is not an L2 ([`EvmFeeModel::L1`]): inclusion and
+    /// settlement are the same chain, and `observe` already reports finality.
+    NotApplicable,
+    /// Included in an L2 block the sequencer produced, not yet derived from
+    /// batch data on L1 (the node's `unsafe` range).
+    UnsafeL2,
+    /// The inclusion block is at or below the node's `safe` head: its batch
+    /// data is included on L1, but that L1 block is not finalized yet.
+    SafeOnL1,
+    /// The inclusion block is at or below the node's `finalized` head: it is
+    /// derived from finalized L1 blocks.
+    FinalizedOnL1,
+}
+
+/// L1 settlement of an included transaction on an OP Stack profile,
+/// reported next to (not inside) the L2 inclusion `observe` reports.
+///
+/// How to use it: take evidence for the transaction (`tx:<hash>`) that
+/// also carries `l2_safety_heads` (the live client adds it under
+/// [`EvmFeeModel::OpStack`]), call `observe` for the lifecycle state and
+/// this function for the settlement level. On OP Stack the node's
+/// `finalized` tag is itself the L1-finalized head, so `observe` reporting
+/// `Finalized` from `finalized`-commitment evidence and this function
+/// reporting `FinalizedOnL1` agree; the extra information is the `SafeOnL1`
+/// stage in between.
+///
+/// Errors: `StaleEvidence` when the `tx:` or `l2_safety_heads` item is
+/// missing, when the transaction is not included, or when the heads are
+/// inconsistent (`finalized > safe`, or `safe` above the evidence state).
+/// Test: `l2_settlement_separates_inclusion_from_l1_settlement`.
+pub fn l2_settlement(profile: &ChainProfile, tx_hash: &[u8; 32], evidence: &EvidenceBundle) -> OicResult<L2Settlement> {
+    check_evidence_scope(profile, evidence, None)?;
+    if network_binding_from_profile(profile)?.fee_model == EvmFeeModel::L1 {
+        return Ok(L2Settlement::NotApplicable);
+    }
+    let obs = get_tx_observation(evidence, tx_hash)?;
+    if !obs.included {
+        return Err(OicError::stale_evidence("transaction is not included; it has no settlement level"));
+    }
+    let heads = get_l2_safety_heads(evidence)?;
+    if heads.finalized_height > heads.safe_height || heads.safe_height > evidence.state.height {
+        return Err(OicError::stale_evidence("l2_safety_heads are inconsistent with each other or with the evidence state"));
+    }
+    Ok(if obs.block_height <= heads.finalized_height {
+        L2Settlement::FinalizedOnL1
+    } else if obs.block_height <= heads.safe_height {
+        L2Settlement::SafeOnL1
+    } else {
+        L2Settlement::UnsafeL2
+    })
 }
 
 /// The `(to, value, data)` of the call this adapter builds for a transfer.
@@ -278,6 +374,36 @@ pub struct TransferCall {
     pub to: Address,
     pub value: u128,
     pub data: Vec<u8>,
+}
+
+/// RFC 0001 §9.3 "wallets with existing allowances require inventory and a
+/// compatible policy profile": the sender's [`AllowanceInventory`] must be
+/// present, cover the evidence block, and be empty.
+///
+/// Refusals: `StaleEvidence` when the item is missing or malformed, when its
+/// `as_of_height` is below the evidence state height, or when it is at the
+/// same height with a different block hash (another fork);
+/// `UnsupportedCapability` when it lists any outstanding allowance. The
+/// spec does not define the "compatible policy profile" under which a
+/// wallet with allowances may send, so none is accepted. Test:
+/// `outstanding_allowance_is_refused`.
+pub fn check_allowances(evidence: &EvidenceBundle, sender: &Address) -> OicResult<()> {
+    let inv = get_allowance_inventory(evidence, sender)?;
+    if inv.as_of_height < evidence.state.height || (inv.as_of_height == evidence.state.height && inv.as_of_hash != evidence.state.hash) {
+        return Err(OicError::stale_evidence(format!(
+            "allowance inventory is as of block {}, which does not cover evidence block {}",
+            inv.as_of_height, evidence.state.height
+        )));
+    }
+    if let Some(e) = inv.entries.first() {
+        return Err(OicError::unsupported(format!(
+            "sender has {} outstanding ERC-20 allowance(s), e.g. token 0x{} to spender 0x{}; no policy profile admits wallets with allowances",
+            inv.entries.len(),
+            hex::encode(&e.token.0),
+            hex::encode(&e.spender.0)
+        )));
+    }
+    Ok(())
 }
 
 /// RFC 0001 §9.3: an account with code (an EIP-7702 delegation designator
@@ -446,22 +572,40 @@ fn decode_tx(tx: &EvmTx, ctx: &VerifyContext<'_>, sender: &Address) -> OicResult
 }
 
 /// The registered ERC-20 must have code at the evidence block and must not
-/// be an EIP-1967 proxy: a `Standard` asset claims plain, non-upgradeable
-/// semantics (RFC 0001 §9.2), so an implementation or beacon slot that is
-/// set contradicts the registration. Other proxy patterns (custom slots,
-/// diamonds) are not detected here; registering such a contract as
-/// `Standard` is an onboarding error.
+/// be a proxy: a `Standard` asset claims plain, non-upgradeable semantics
+/// (RFC 0001 §9.2), and a proxy's behavior is whatever code it delegates to.
+///
+/// Detected, each refused with `UnsupportedCapability`: a non-zero word in
+/// any of [`PROXY_SLOTS`] (EIP-1967 implementation, beacon and admin, the
+/// last covering OpenZeppelin transparent proxies, and EIP-1822 UUPS), and
+/// runtime code that is an EIP-1167 or ERC-7511 minimal proxy. The code must
+/// be supplied as `code_bytes:` and hash to the `code:` item
+/// (`UnverifiableTransaction` otherwise). Not detected: proxies using other
+/// custom slots or a hard-coded target in larger code, and EIP-2535
+/// diamonds; registering one as `Standard` is an onboarding error. Missing
+/// items are `StaleEvidence`. Test: `proxy_patterns_are_refused`.
 fn check_code_evidence(evidence: &EvidenceBundle, contract: &[u8]) -> OicResult<()> {
     let contract: Address = address::to_address(contract, "ERC-20 contract")?;
     let code_hash = get_hash(evidence, &code_key(&contract))?;
     if code_hash == EMPTY_CODE_HASH {
         return Err(OicError::unverifiable("evidence shows no code at the registered ERC-20 contract"));
     }
-    for (slot, what) in [(EIP1967_IMPLEMENTATION_SLOT, "implementation"), (EIP1967_BEACON_SLOT, "beacon")] {
+    let code = get_item(evidence, &code_bytes_key(&contract))?;
+    if code.len() > MAX_CODE_BYTES {
+        return Err(OicError::unverifiable(format!("code_bytes item is {} bytes, above the {MAX_CODE_BYTES}-byte bound", code.len())));
+    }
+    if keccak256(code) != code_hash {
+        return Err(OicError::unverifiable("code_bytes evidence does not hash to the code evidence"));
+    }
+    if let Some(target) = minimal_proxy_target(code) {
+        return Err(OicError::unsupported(format!(
+            "registered ERC-20 is a minimal proxy (EIP-1167) delegating to {}; proxies are watch-only",
+            eip55(&target)
+        )));
+    }
+    for (slot, what) in PROXY_SLOTS {
         if get_hash(evidence, &storage_key(&contract, &slot))? != [0u8; 32] {
-            return Err(OicError::unsupported(format!(
-                "registered ERC-20 is an EIP-1967 proxy ({what} slot set); proxy-upgradeable assets are watch-only"
-            )));
+            return Err(OicError::unsupported(format!("registered ERC-20 is a proxy ({what} slot set); proxy-upgradeable assets are watch-only")));
         }
     }
     Ok(())
@@ -612,12 +756,12 @@ impl ChainAdapter for EvmAdapter {
             resource_lock_rules: "reserve (network_id, sender, nonce); nonce must be >= evidence `nonce:<sender>`".to_string(),
             fee_accounting: "worst-case native fee = gas_limit * max_fee_per_gas (legacy: gas_price) + OP Stack L1 data-fee bound, \
                 checked u128; builder sets max_fee_per_gas = 2*base_fee + priority_fee and gas_limit = evidence estimate + 20%; \
-                the L1 data fee has no on-chain cap; the OP Stack operator fee (Isthmus) is not modelled"
+                plus the OP Stack operator fee from GasPriceOracle.getOperatorFee(gas_limit); the L1 data fee has no on-chain cap"
                 .to_string(),
             replacement_rules: REPLACEMENT_RULE.to_string(),
             known_external_authorities: vec![
                 "ERC-20 contract owner/admin (pause, blocklist, upgrade) for any enrolled token".to_string(),
-                "existing token allowances on the sender account (inventory required; not checked by this adapter)".to_string(),
+                "existing ERC-20 allowances on the sender (refused: evidence `allowances:<sender>` must be an empty inventory)".to_string(),
                 "EIP-7702 delegation on the sender (refused: sender must have no code at the evidence block)".to_string(),
             ],
             conformance_vector_set: format!(
@@ -649,6 +793,7 @@ impl ChainAdapter for EvmAdapter {
         check_network_evidence(&binding, &ctx.evidence)?;
         let sender = check_wallet_scope(profile, &ctx.wallet, &ctx.key)?;
         check_sender_has_no_code(&ctx.evidence, &sender)?;
+        check_allowances(&ctx.evidence, &sender)?;
         let intent = &ctx.intent;
         if intent.chain_profile_id != profile.chain_profile_id || intent.chain_wallet_id != ctx.wallet.chain_wallet_id || intent.vault_id != ctx.wallet.vault_id {
             return Err(OicError::scope("intent wallet/profile/vault does not match build context"));
@@ -838,6 +983,7 @@ impl ChainAdapter for EvmAdapter {
             check_code_evidence(ctx.evidence, contract.as_slice())?;
         }
         check_sender_has_no_code(ctx.evidence, &sender)?;
+        check_allowances(ctx.evidence, &sender)?;
         check_gas_estimate(&tx, &sender, ctx.evidence)?;
 
         let claims = ResourceClaims {
@@ -930,7 +1076,8 @@ impl ChainAdapter for EvmAdapter {
         let fee_paid = (obs.gas_used as u128)
             .checked_mul(obs.effective_gas_price.0)
             .and_then(|f| f.checked_add(obs.l1_fee.0))
-            .ok_or_else(|| OicError::unverifiable("gas_used * effective_gas_price + l1_fee overflows u128"))?;
+            .and_then(|f| f.checked_add(obs.operator_fee.0))
+            .ok_or_else(|| OicError::unverifiable("gas_used * effective_gas_price + l1_fee + operator_fee overflows u128"))?;
         // RFC 0001 §9.4: finality comes from the chain's own finalized view,
         // not from a confirmation count over the latest block. Evidence taken
         // at any other commitment can show inclusion at most. Inclusion at the

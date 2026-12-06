@@ -143,8 +143,9 @@ fn a04_same_symbol_decimals_different_contract_rejected() {
     let real = erc20_fixture();
     // Attacker builds against a look-alike asset: same id/symbol/decimals, different contract.
     let mut fake = fixture_with(erc20_asset([0xbb; 20]), 1);
-    fake.evidence.items.insert(code_key(&[0xbb; 20]), Bytes(vec![0xcd; 32]));
-    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+    fake.evidence.items.insert(code_key(&[0xbb; 20]), Bytes(code_hash(b"look-alike").to_vec()));
+    fake.evidence.items.insert(code_bytes_key(&[0xbb; 20]), Bytes(b"look-alike".to_vec()));
+    for (slot, _) in PROXY_SLOTS {
         fake.evidence.items.insert(storage_key(&[0xbb; 20], &slot), Bytes(vec![0; 32]));
     }
     let c = fake.build();
@@ -486,6 +487,7 @@ fn obs(included: bool, confirmations: u64, consumed_by: Option<[u8; 32]>) -> Byt
             gas_used: if included { 21000 } else { 0 },
             effective_gas_price: Amount(if included { 11_000_000_000 } else { 0 }),
             l1_fee: Amount::ZERO,
+            operator_fee: Amount::ZERO,
             confirmations,
             nonce_consumed_by: consumed_by.map(|h| Bytes(h.to_vec())),
         })
@@ -840,7 +842,7 @@ fn op_stack_profile_adds_l1_data_fee_cap() {
     let mut fx = native_fixture();
     fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::OpStack).unwrap();
     // Base mainnet-like parameters.
-    let p = L1FeeParams { l1_base_fee: Amount(20_000_000_000), base_fee_scalar: 1368, blob_base_fee: Amount(3), blob_base_fee_scalar: 810_949 };
+    let p = L1FeeParams { l1_base_fee: Amount(20_000_000_000), base_fee_scalar: 1368, blob_base_fee: Amount(3), blob_base_fee_scalar: 810_949, operator_fee_gas: GAS_LIMIT, operator_fee: Amount(0) };
     fx.evidence.items.insert(KEY_L1_FEE_PARAMS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&p).unwrap()));
     let c = fx.build();
     let v = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
@@ -861,28 +863,65 @@ fn op_stack_profile_adds_l1_data_fee_cap() {
     assert_eq!(l1_data_fee_cap(&network_binding_from_profile(&l1.profile).unwrap(), &tx, &l1.evidence).unwrap(), 0);
 }
 
-/// RFC 0001 §9.2 proxy-upgradeable assets are not `Standard`.
+/// The proxy slot constants are the ones their standards define.
 #[test]
-fn eip1967_proxy_token_is_refused() {
+fn proxy_slot_constants_match_their_definitions() {
+    let minus_one = |label: &str| {
+        let mut h = oic_adapter_evm::address::keccak256(label.as_bytes());
+        // keccak256(label) - 1, big-endian; none of these hashes ends in 0x00.
+        h[31] -= 1;
+        h
+    };
+    assert_eq!(EIP1967_IMPLEMENTATION_SLOT, minus_one("eip1967.proxy.implementation"));
+    assert_eq!(EIP1967_BEACON_SLOT, minus_one("eip1967.proxy.beacon"));
+    assert_eq!(EIP1967_ADMIN_SLOT, minus_one("eip1967.proxy.admin"));
+    assert_eq!(EIP1822_PROXIABLE_SLOT, oic_adapter_evm::address::keccak256(b"PROXIABLE"));
+}
+
+/// RFC 0001 §9.2 proxy-upgradeable assets are not `Standard`: EIP-1967
+/// (implementation, beacon, admin/transparent), EIP-1822 UUPS, and EIP-1167 /
+/// ERC-7511 minimal proxies are refused.
+#[test]
+fn proxy_patterns_are_refused() {
     let fx = erc20_fixture();
     let c = fx.build();
-    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+    let verify = |f: &Fx| EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&f.intent), &f.vctx());
+    for (slot, _) in PROXY_SLOTS {
         let mut p = erc20_fixture();
         let mut word = vec![0u8; 32];
         word[31] = 0x77;
         p.evidence.items.insert(storage_key(&token_contract(), &slot), Bytes(word));
         assert_eq!(code(EvmAdapter.build_candidate(&p.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
-        assert_eq!(
-            code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&p.intent), &p.vctx()).unwrap_err()),
-            ErrorCode::UnsupportedCapability
-        );
+        assert_eq!(code(verify(&p).unwrap_err()), ErrorCode::UnsupportedCapability);
         let mut missing = erc20_fixture();
         missing.evidence.items.remove(&storage_key(&token_contract(), &slot));
-        assert_eq!(
-            code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&missing.intent), &missing.vctx()).unwrap_err()),
-            ErrorCode::StaleEvidence
-        );
+        assert_eq!(code(verify(&missing).unwrap_err()), ErrorCode::StaleEvidence);
     }
+    let with_code = |runtime: Vec<u8>| {
+        let mut f = erc20_fixture();
+        f.evidence.items.insert(code_key(&token_contract()), Bytes(code_hash(&runtime).to_vec()));
+        f.evidence.items.insert(code_bytes_key(&token_contract()), Bytes(runtime));
+        f
+    };
+    let target = [0x99u8; 20];
+    let eip1167 = [hex::decode("363d3d373d3d3d363d73").unwrap(), target.to_vec(), hex::decode("5af43d82803e903d91602b57fd5bf3").unwrap()].concat();
+    let erc7511 = [hex::decode("365f5f375f5f365f73").unwrap(), target.to_vec(), hex::decode("5af43d5f5f3e5f3d91602a57fd5bf3").unwrap()].concat();
+    for proxy in [eip1167.clone(), erc7511] {
+        let f = with_code(proxy);
+        assert_eq!(code(EvmAdapter.build_candidate(&f.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+        assert_eq!(code(verify(&f).unwrap_err()), ErrorCode::UnsupportedCapability);
+    }
+    // One byte longer than a minimal proxy is ordinary code.
+    verify(&with_code([eip1167.clone(), vec![0]].concat())).unwrap();
+    // Code that does not hash to the code evidence, or none at all.
+    let mut lying = erc20_fixture();
+    lying.evidence.items.insert(code_bytes_key(&token_contract()), Bytes(b"other code".to_vec()));
+    assert_eq!(code(verify(&lying).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    let mut absent = erc20_fixture();
+    absent.evidence.items.remove(&code_bytes_key(&token_contract()));
+    assert_eq!(code(verify(&absent).unwrap_err()), ErrorCode::StaleEvidence);
+    // Oversized code is refused before hashing.
+    assert_eq!(code(verify(&with_code(vec![0x5b; MAX_CODE_BYTES + 1])).unwrap_err()), ErrorCode::UnverifiableTransaction);
 }
 
 /// RFC 0001 §9.3 / A20: an already-delegated (EIP-7702) sender is refused.
@@ -899,4 +938,104 @@ fn delegated_sender_is_refused() {
     let mut missing = native_fixture();
     missing.evidence.items.remove(&code_key(&missing.sender));
     assert_eq!(code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&missing.intent), &missing.vctx()).unwrap_err()), ErrorCode::StaleEvidence);
+}
+
+/// Isthmus/Jovian operator fee: the oracle's fee for the gas limit is added
+/// to the worst case, and evidence priced for a smaller gas amount is refused.
+#[test]
+fn op_stack_profile_adds_operator_fee_cap() {
+    let op_fixture = |operator_fee_gas: u64, operator_fee: u128| {
+        let mut fx = native_fixture();
+        fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::OpStack).unwrap();
+        let p = L1FeeParams { l1_base_fee: Amount(0), base_fee_scalar: 0, blob_base_fee: Amount(0), blob_base_fee_scalar: 0, operator_fee_gas, operator_fee: Amount(operator_fee) };
+        fx.evidence.items.insert(KEY_L1_FEE_PARAMS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&p).unwrap()));
+        fx
+    };
+    // Jovian: constant 1_000 wei + gas_limit * scalar(7) * 100.
+    let jovian = 1_000 + GAS_LIMIT as u128 * 7 * 100;
+    let fx = op_fixture(GAS_LIMIT, jovian);
+    let c = fx.build();
+    let v = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    // L1 prices are zero here, so the data-fee bound is zero and the operator fee is the whole surcharge.
+    assert_eq!(v.decoded.max_native_fee(), Amount(GAS_LIMIT as u128 * (2 * BASE_FEE + PRIORITY_FEE) + jovian));
+    // Priced for a smaller transaction than the one being verified.
+    let small = op_fixture(GAS_LIMIT - 1, jovian);
+    assert_eq!(
+        code(EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&small.intent), &small.vctx()).unwrap_err()),
+        ErrorCode::StaleEvidence
+    );
+    assert_eq!(code(EvmAdapter.build_candidate(&small.build_ctx()).unwrap_err()), ErrorCode::StaleEvidence);
+    // The fee counts against the intent's maximum.
+    let mut tight = op_fixture(GAS_LIMIT, jovian);
+    tight.intent.constraints.max_network_fee_base_units = Amount(GAS_LIMIT as u128 * (2 * BASE_FEE + PRIORITY_FEE) + jovian - 1);
+    assert_eq!(code(EvmAdapter.build_candidate(&tight.build_ctx()).unwrap_err()), ErrorCode::BudgetExceeded);
+}
+
+/// RFC 0001 §9.4: L2 inclusion and L1 settlement are distinct.
+#[test]
+fn l2_settlement_separates_inclusion_from_l1_settlement() {
+    let mut fx = native_fixture();
+    let hash = [0x44u8; 32];
+    // obs(..) puts the inclusion block at height 990; the evidence state is 1000.
+    fx.evidence.items.insert(tx_key(&hash), obs(true, 11, None));
+    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), L2Settlement::NotApplicable);
+    fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::OpStack).unwrap();
+    let with_heads = |ev: &EvidenceBundle, safe: u64, finalized: u64| {
+        let mut ev = ev.clone();
+        let h = L2SafetyHeads { safe_height: safe, safe_hash: Bytes(vec![1; 32]), finalized_height: finalized, finalized_hash: Bytes(vec![2; 32]) };
+        ev.items.insert(KEY_L2_SAFETY_HEADS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&h).unwrap()));
+        l2_settlement(&fx.profile, &hash, &ev)
+    };
+    assert_eq!(with_heads(&fx.evidence, 989, 900).unwrap(), L2Settlement::UnsafeL2);
+    assert_eq!(with_heads(&fx.evidence, 990, 989).unwrap(), L2Settlement::SafeOnL1);
+    assert_eq!(with_heads(&fx.evidence, 995, 990).unwrap(), L2Settlement::FinalizedOnL1);
+    // Inconsistent heads and missing heads are stale evidence.
+    assert_eq!(code(with_heads(&fx.evidence, 980, 990).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(with_heads(&fx.evidence, 1001, 990).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap_err()), ErrorCode::StaleEvidence);
+    // A pending transaction has no settlement level.
+    let mut pending = fx.evidence.clone();
+    pending.items.insert(tx_key(&hash), obs(false, 0, None));
+    assert_eq!(code(with_heads(&pending, 995, 990).unwrap_err()), ErrorCode::StaleEvidence);
+}
+
+/// RFC 0001 §9.3: a wallet with outstanding allowances needs an inventory;
+/// without a defined compatible policy profile, any allowance is refused.
+#[test]
+fn outstanding_allowance_is_refused() {
+    let fx = native_fixture();
+    let c = fx.build();
+    let with = |inv: Option<AllowanceInventory>| {
+        let mut f = native_fixture();
+        match inv {
+            Some(i) => f.evidence.items.insert(allowances_key(&f.sender), Bytes(oic_canonical_encoding::canonical_bytes(&i).unwrap())),
+            None => f.evidence.items.remove(&allowances_key(&f.sender)),
+        };
+        f
+    };
+    let empty = get_allowance_inventory(&fx.evidence, &fx.sender).unwrap();
+    let verify = |f: &Fx| EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&f.intent), &f.vctx());
+    let entry = |token: u8, spender: u8| AllowanceEntry { token: Bytes(vec![token; 20]), spender: Bytes(vec![spender; 20]), amount: Bytes(vec![0xff; 32]) };
+
+    // An unlimited approval to any spender, even on another token than the one sent.
+    let granted = with(Some(AllowanceInventory { entries: vec![entry(0xc1, 0x51)], ..empty.clone() }));
+    assert_eq!(code(EvmAdapter.build_candidate(&granted.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+    assert_eq!(code(verify(&granted).unwrap_err()), ErrorCode::UnsupportedCapability);
+    // No inventory, or one that does not cover the evidence block.
+    assert_eq!(code(verify(&with(None)).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(verify(&with(Some(AllowanceInventory { as_of_height: 999, ..empty.clone() }))).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(
+        code(verify(&with(Some(AllowanceInventory { as_of_hash: Bytes(vec![8; 32]), ..empty.clone() }))).unwrap_err()),
+        ErrorCode::StaleEvidence
+    );
+    // A newer inventory (an indexer ahead of the evidence view) covers it.
+    verify(&with(Some(AllowanceInventory { as_of_height: 1001, as_of_hash: Bytes(vec![8; 32]), ..empty.clone() }))).unwrap();
+    // Malformed inventories: zero amounts, unsorted or duplicate entries, another owner.
+    let zero = AllowanceEntry { amount: Bytes(vec![0; 32]), ..entry(1, 2) };
+    for entries in [vec![zero], vec![entry(2, 2), entry(1, 2)], vec![entry(1, 2), entry(1, 2)]] {
+        assert_eq!(code(verify(&with(Some(AllowanceInventory { entries, ..empty.clone() }))).unwrap_err()), ErrorCode::StaleEvidence);
+    }
+    let mut other = with(None);
+    other.evidence.items.insert(allowances_key(&other.sender), Bytes(oic_canonical_encoding::canonical_bytes(&AllowanceInventory { owner: Bytes(vec![1; 20]), ..empty }).unwrap()));
+    assert_eq!(code(verify(&other).unwrap_err()), ErrorCode::StaleEvidence);
 }

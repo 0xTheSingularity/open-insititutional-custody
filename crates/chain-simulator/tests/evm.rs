@@ -63,9 +63,9 @@ fn sign_digest(sk: &SigningKey, digest: &[u8]) -> SignatureBytes {
 /// Build via the adapter from fresh simulator evidence, sign, assemble.
 fn build_and_sign(sim: &EvmSimulator, clock: &SimClock, t: &Transfer, sk: &SigningKey, cand: &str, contracts: &[Address]) -> (Candidate, SignedTransaction) {
     let sender = address_of(sk).unwrap();
-    let mut q = EvmEvidenceQuery::latest().sender(sender).contract(sender);
+    let mut q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender);
     for c in contracts {
-        q = q.contract(*c).eip1967(*c);
+        q = q.contract(*c).proxy_slots(*c);
     }
     let IntentOperation::AssetTransfer { amount_base_units, .. } = &t.intent.operation;
     let dest: Address = t.destination.address.as_slice().try_into().unwrap();
@@ -339,7 +339,7 @@ fn reverted_calls_charge_gas_and_move_nothing() {
     // simulator publishes no gas estimate and the adapter refuses to build it.
     let t = erc20_transfer(&sim, &sk, token, 500);
     let call = oic_adapter_evm::transfer_call(&t.asset.asset, &DEST, 500).unwrap();
-    let q = EvmEvidenceQuery::latest().sender(sender).contract(sender).contract(token).eip1967(token).gas_call(EvmGasCall {
+    let q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).contract(token).proxy_slots(token).gas_call(EvmGasCall {
         from: sender,
         to: call.to,
         value: call.value,
@@ -361,10 +361,10 @@ fn reverted_calls_charge_gas_and_move_nothing() {
     assert_eq!(sim.erc20_balance(&token, &sim.faucet_address()).unwrap(), 1_000);
     assert!(matches!(observe(&sim, &id), ChainObservation::Included { execution_success: false, .. }));
 
-    // approve() calldata to a token -> revert.
-    let mut approve = vec![0x09, 0x5e, 0xa7, 0xb3];
-    approve.extend_from_slice(&[0u8; 64]);
-    let a = sim.submit(&raw_tx(&sim, &sk, 1, token, 0, approve, 65_000, prio)).unwrap();
+    // transferFrom() calldata to a token (not modelled) -> revert.
+    let mut transfer_from = vec![0x23, 0xb8, 0x72, 0xdd];
+    transfer_from.extend_from_slice(&[0u8; 96]);
+    let a = sim.submit(&raw_tx(&sim, &sk, 1, token, 0, transfer_from, 65_000, prio)).unwrap();
     // Value to a non-token contract -> revert, value stays with the sender.
     let c = sim.submit(&raw_tx(&sim, &sk, 2, reverter, 1_000, vec![], 65_000, prio)).unwrap();
     // ERC-20 transfer with too little gas -> out of gas, whole gas limit charged.
@@ -592,6 +592,7 @@ fn conflicting_sources_a30() {
         gas_used: 21_000,
         effective_gas_price: Amount(1),
         l1_fee: Amount::ZERO,
+        operator_fee: Amount::ZERO,
         confirmations: 10,
         nonce_consumed_by: None,
     };
@@ -657,4 +658,50 @@ fn shareable_across_threads() {
     let b = sim.mine().unwrap();
     assert_eq!(b.transactions.len(), 4);
     assert_eq!(sim.nonce(&sim.faucet_address()), 4);
+}
+
+/// `approve` sets an allowance, emits `Approval`, and the inventory item
+/// reports it; the adapter then refuses the owner's transfers until the
+/// allowance is set back to zero.
+#[test]
+fn approve_emits_approval_and_inventory_blocks_sending() {
+    let (sim, clock) = sim_with(2);
+    let sk = key(21);
+    let sender = funded(&sim, &sk, ETH);
+    let token = sim.deploy_erc20("USDC", 6, sim.faucet_address(), 1_000).unwrap();
+    sim.mine().unwrap();
+    let (_, prio) = sim.fees();
+    let spender: Address = [0x51; 20];
+    let approve = |nonce: u64, amount: [u8; 32]| {
+        let data = [SELECTOR_APPROVE.to_vec(), vec![0; 12], spender.to_vec(), amount.to_vec()].concat();
+        let id = sim.submit(&raw_tx(&sim, &sk, nonce, token, 0, data, 60_000, prio)).unwrap();
+        sim.mine().unwrap();
+        sim.receipt(&id).unwrap().unwrap()
+    };
+    let r = approve(0, [0xff; 32]);
+    assert!(r.success);
+    assert_eq!(r.gas_used, GAS_ERC20_APPROVE);
+    let parsed = oic_adapter_evm::evidence::parse_approval_log(&r.logs[0].address, &r.logs[0].topics, &r.logs[0].data).unwrap().unwrap();
+    assert_eq!((parsed.owner.as_slice(), parsed.spender.as_slice(), parsed.amount.as_slice()), (&sender[..], &spender[..], &[0xff; 32][..]));
+
+    let inventory = |sim: &EvmSimulator| {
+        let ev = sim.evidence(&EvmEvidenceQuery::latest().allowances(sender)).unwrap();
+        oic_adapter_evm::evidence::get_allowance_inventory(&ev, &sender).unwrap()
+    };
+    let inv = inventory(&sim);
+    assert_eq!(inv.as_of_height, sim.head().height);
+    assert_eq!(inv.entries.len(), 1);
+    assert_eq!(inv.entries[0].token.as_slice(), &token[..]);
+
+    // The adapter refuses to build any transfer from this wallet now.
+    let t = native_transfer(&sim, &sk, 1_000);
+    let call = oic_adapter_evm::transfer_call(&t.asset.asset, &DEST, 1_000).unwrap();
+    let q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data });
+    let ev = sim.evidence(&q).unwrap();
+    assert_eq!(EvmAdapter.build_candidate(&t.build_ctx(ev, "cand-1", 1, clock.now())).unwrap_err().code, ErrorCode::UnsupportedCapability);
+
+    // Revoking (approve 0) empties the inventory and sending works again.
+    assert!(approve(1, [0; 32]).success);
+    assert!(inventory(&sim).entries.is_empty());
+    build_and_sign(&sim, &clock, &native_transfer(&sim, &sk, 1_000), &sk, "cand-2", &[]);
 }

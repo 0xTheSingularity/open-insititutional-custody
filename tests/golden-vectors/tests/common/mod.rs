@@ -338,13 +338,19 @@ pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
     items.insert(KEY_BASE_FEE.to_string(), Bytes(10_000_000_000u128.to_be_bytes().to_vec()));
     items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
     items.insert(KEY_CHAIN_ID.to_string(), Bytes(EVM_CHAIN_ID.to_be_bytes().to_vec()));
-    items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    // Plain (non-proxy) token code; `code:` is its keccak256.
+    let token_code = b"OIC test ERC-20 runtime code".to_vec();
+    items.insert(code_key(&token_contract()), Bytes(oic_adapter_evm::code_hash(&token_code).to_vec()));
+    items.insert(code_bytes_key(&token_contract()), Bytes(token_code));
     // Network identity, sender code, proxy slots and the exact-call gas
     // estimate the EVM adapter requires (audit 0001-08). An estimate of
     // 54,166 gives the 65,000 gas limit (estimate + 20%).
     items.insert(KEY_GENESIS_HASH.to_string(), Bytes(EVM_GENESIS_HASH.to_vec()));
     items.insert(code_key(sender), Bytes(EMPTY_CODE_HASH.to_vec()));
-    for slot in [EIP1967_IMPLEMENTATION_SLOT, EIP1967_BEACON_SLOT] {
+    // No outstanding allowances, as of the evidence block (height 1000, hash [7; 32]).
+    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
+    items.insert(allowances_key(sender), Bytes(oic_canonical_encoding::canonical_bytes(&inventory).unwrap()));
+    for (slot, _) in PROXY_SLOTS {
         items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
     }
     let call = oic_adapter_evm::transfer_call(&erc20_asset().asset, &[0xde; 20], 1_000_000).unwrap();

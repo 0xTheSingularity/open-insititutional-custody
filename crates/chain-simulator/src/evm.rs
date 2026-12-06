@@ -36,7 +36,13 @@
 //!   and is omitted for a call that would revert. Requested storage words are
 //!   always zero: no contract here has storage, so none is a proxy.
 //! * Successful ERC-20 transfers emit `Transfer(address indexed, address indexed,
-//!   uint256)` logs.
+//!   uint256)` logs. A registered token also executes `approve(address,uint256)`
+//!   ([`GAS_ERC20_APPROVE`], zero value, the full `uint256` amount): it sets the
+//!   allowance (zero removes it) and emits `Approval(address indexed, address
+//!   indexed, uint256)`. `transferFrom` is not modelled and reverts.
+//! * Evidence `allowances:<owner>` (requested with
+//!   [`EvmEvidenceQuery::allowances`]) is the owner's
+//!   `oic_adapter_evm::evidence::AllowanceInventory` at the view block.
 //! * **Not modelled (declared per RFC 0002 §4):** contract-internal native
 //!   movements (there is no general EVM; native inflows are discoverable only
 //!   from included transactions' `to` + `value`), contract creation
@@ -56,7 +62,7 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_evm::address::{address_from_sec1, keccak256, Address};
 use oic_adapter_evm::calldata;
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, GasEstimate, TxObservation, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, allowances_key, AllowanceEntry, AllowanceInventory, GasEstimate, TxObservation, PROXY_SLOTS, APPROVAL_TOPIC0,
     KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, Eip1559Tx, EvmTx, RawSignature};
@@ -75,6 +81,10 @@ pub const LATEST_COMMITMENT: &str = "latest";
 pub const GAS_NATIVE_TRANSFER: u64 = 21_000;
 pub const GAS_ERC20_TRANSFER: u64 = 51_000;
 pub const GAS_REVERTED_CALL: u64 = 21_000;
+/// Gas a successful ERC-20 `approve(address,uint256)` uses.
+pub const GAS_ERC20_APPROVE: u64 = 46_000;
+/// Selector of ERC-20 `approve(address,uint256)`.
+pub const SELECTOR_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
 /// 1 gwei.
 pub const DEFAULT_BASE_FEE: u128 = 1_000_000_000;
 /// 0.1 gwei.
@@ -246,14 +256,14 @@ pub struct EvmGasCall {
 ///
 /// Build one with the chained methods, e.g. for an ERC-20 transfer
 /// `EvmEvidenceQuery::latest().sender(w).contract(w).contract(token)
-/// .eip1967(token).gas_call(EvmGasCall { from: w, to: token, value: 0, data })`,
+/// .proxy_slots(token).gas_call(EvmGasCall { from: w, to: token, value: 0, data })`,
 /// then pass it to [`EvmSimulator::evidence`].
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EvmEvidenceQuery {
     pub commitment: EvmCommitment,
     /// `nonce:<sender>`
     pub senders: Vec<Address>,
-    /// `code:<contract>`
+    /// `code:<contract>` and `code_bytes:<contract>`
     pub contracts: Vec<Address>,
     /// `tx:<hash>`
     pub tx_hashes: Vec<[u8; 32]>,
@@ -264,6 +274,8 @@ pub struct EvmEvidenceQuery {
     pub storage: Vec<(Address, [u8; 32])>,
     /// `gas_estimate` for this call, omitted when the call would revert.
     pub gas_call: Option<EvmGasCall>,
+    /// `allowances:<owner>`
+    pub allowance_owners: Vec<Address>,
 }
 
 impl EvmEvidenceQuery {
@@ -281,11 +293,18 @@ impl EvmEvidenceQuery {
         self.contracts.push(a);
         self
     }
-    /// Ask for both EIP-1967 proxy slots of `contract`, which the EVM adapter
-    /// requires for an ERC-20 transfer.
-    pub fn eip1967(mut self, contract: Address) -> Self {
-        self.storage.push((contract, EIP1967_IMPLEMENTATION_SLOT));
-        self.storage.push((contract, EIP1967_BEACON_SLOT));
+    /// Ask for every proxy slot in `oic_adapter_evm::evidence::PROXY_SLOTS`
+    /// of `contract`, which the EVM adapter requires for an ERC-20 transfer.
+    pub fn proxy_slots(mut self, contract: Address) -> Self {
+        for (slot, _) in PROXY_SLOTS {
+            self.storage.push((contract, slot));
+        }
+        self
+    }
+    /// Ask for the `allowances:<owner>` inventory at the view block, which
+    /// the EVM adapter requires for the sender of every transfer.
+    pub fn allowances(mut self, owner: Address) -> Self {
+        self.allowance_owners.push(owner);
         self
     }
     /// Ask for the `gas_estimate` of `call` at the view block.
@@ -316,6 +335,8 @@ struct Token {
     decimals: u8,
     total_supply: u128,
     balances: BTreeMap<Address, u128>,
+    /// `(owner, spender) -> uint256 amount`, only non-zero entries.
+    allowances: BTreeMap<(Address, Address), [u8; 32]>,
 }
 
 /// Everything a block changes. Cloned per block as a snapshot.
@@ -353,7 +374,7 @@ impl State {
                 if *supply > 0 {
                     balances.insert(*holder, *supply);
                 }
-                self.tokens.insert(*address, Token { symbol: symbol.clone(), decimals: *decimals, total_supply: *supply, balances });
+                self.tokens.insert(*address, Token { symbol: symbol.clone(), decimals: *decimals, total_supply: *supply, balances, allowances: BTreeMap::new() });
             }
             EvmSystemOp::InstallCode { address, code } => {
                 if code.is_empty() {
@@ -428,7 +449,26 @@ impl State {
                         }
                     }
                 }
-                _ => (false, GAS_REVERTED_CALL),
+                _ => match decode_approve(tx.data()) {
+                    Some((spender, amount)) if value == 0 => {
+                        if tx.gas_limit() < GAS_ERC20_APPROVE {
+                            (false, tx.gas_limit())
+                        } else {
+                            if amount == [0u8; 32] {
+                                token.allowances.remove(&(p.from, spender));
+                            } else {
+                                token.allowances.insert((p.from, spender), amount);
+                            }
+                            logs.push(EvmLog {
+                                address: to,
+                                topics: vec![APPROVAL_TOPIC0, address_topic(&p.from), address_topic(&spender)],
+                                data: amount.to_vec(),
+                            });
+                            (true, GAS_ERC20_APPROVE)
+                        }
+                    }
+                    _ => (false, GAS_REVERTED_CALL),
+                },
             }
         } else if self.has_code(&to) {
             (false, GAS_REVERTED_CALL)
@@ -447,6 +487,14 @@ impl State {
         }
         (success, gas_used, effective, logs)
     }
+}
+
+/// `approve(spender, amount)` calldata: exactly 68 bytes, clean address word.
+fn decode_approve(data: &[u8]) -> Option<(Address, [u8; 32])> {
+    if data.len() != 68 || data[..4] != SELECTOR_APPROVE || data[4..16].iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some((data[16..36].try_into().ok()?, data[36..68].try_into().ok()?))
 }
 
 fn worst_case_cost(tx: &EvmTx) -> OicResult<u128> {
@@ -711,6 +759,7 @@ impl Inner {
                     gas_used: r.gas_used,
                     effective_gas_price: Amount(r.effective_gas_price),
                     l1_fee: Amount::ZERO,
+                    operator_fee: Amount::ZERO,
                     confirmations: view - h + 1,
                     nonce_consumed_by: None,
                 };
@@ -731,6 +780,7 @@ impl Inner {
             gas_used: 0,
             effective_gas_price: Amount::ZERO,
             l1_fee: Amount::ZERO,
+            operator_fee: Amount::ZERO,
             confirmations: 0,
             nonce_consumed_by: consumed_by,
         }
@@ -749,7 +799,25 @@ impl Inner {
             items.insert(nonce_key(s), Bytes(snap.nonce(s).to_be_bytes().to_vec()));
         }
         for c in &q.contracts {
-            items.insert(code_key(c), Bytes(keccak256(&snap.account(c).code).to_vec()));
+            let code = &snap.account(c).code;
+            items.insert(code_key(c), Bytes(keccak256(code).to_vec()));
+            items.insert(code_bytes_key(c), Bytes(code.clone()));
+        }
+        for owner in &q.allowance_owners {
+            let mut entries: Vec<AllowanceEntry> = snap
+                .tokens
+                .iter()
+                .flat_map(|(token, t)| {
+                    t.allowances.iter().filter(|((o, _), _)| o == owner).map(|((_, spender), amount)| AllowanceEntry {
+                        token: Bytes(token.to_vec()),
+                        spender: Bytes(spender.to_vec()),
+                        amount: Bytes(amount.to_vec()),
+                    })
+                })
+                .collect();
+            entries.sort();
+            let inv = AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: view, as_of_hash: Bytes(block.hash.to_vec()), entries };
+            items.insert(allowances_key(owner), Bytes(oic_canonical_encoding::canonical_bytes(&inv)?));
         }
         for (c, slot) in &q.storage {
             items.insert(storage_key(c, slot), Bytes(vec![0u8; 32]));
