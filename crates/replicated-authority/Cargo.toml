@@ -18,6 +18,8 @@ oic-policy-kernel.workspace = true
 oic-adapter-api.workspace = true
 oic-approval-verifier.workspace = true
 oic-membership.workspace = true
+oic-at-rest.workspace = true
+ed25519-dalek.workspace = true
 commonware-consensus = "=2026.9.0"
 commonware-codec = "=2026.9.0"
 commonware-cryptography = { version = "=2026.9.0", features = ["std"] }

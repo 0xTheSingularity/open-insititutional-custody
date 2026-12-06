@@ -18,7 +18,7 @@ uncited test may still cover a scenario.
 | A02 | Coordinator changes native transaction bytes after approval | `crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/signer/tests/evm.rs` |
 | A03 | Same envelope reused for another vault/network/key | `crates/signer/tests/evm.rs` |
 | A04 | Wrong asset identity with same symbol/decimals | `crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/policy-kernel/src/tests.rs`<br>`crates/signer/tests/evm.rs` |
-| A05 | One participant malicious, authorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs` |
+| A05 | One participant malicious, authorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` (`malicious_share_is_attributed_to_exactly_its_sender`)<br>`crates/crypto-provider-cggmp24-secp256k1/tests/cggmp_provider.rs` (`a_bad_partial_signature_is_attributed_to_exactly_its_signer`, `a_bad_round_message_is_attributed_to_its_signed_sender`)<br>`services/coordinator/tests/coordinator.rs` (`frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure`, `evm_cggmp24_bad_partial_is_confirmed_by_the_coordinator_and_cannot_be_framed`) |
 | A06 | One participant malicious, unauthorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/signer/tests/solana.rs` |
 | A07 | Duplicate request after lost API response | `crates/authorization-state/src/transition.rs`<br>`crates/authorization-state/tests/authority.rs` |
 | A08 | Concurrent requests each below remaining limit but over it together | `crates/authorization-state/tests/authority.rs` |

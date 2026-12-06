@@ -9,7 +9,14 @@ description = "Threshold secp256k1 ECDSA (EVM) crypto provider over LFDT-Locknes
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-crypto-provider = { workspace = true }
-cggmp24 = { workspace = true }
+# `insecure-assume-preimage-known` only exposes
+# `PrehashedDataToSign::insecure_assume_preimage_known`. `attribution` uses it
+# to rebuild the `DataToSign` cggmp24 itself builds for the digest a full
+# interactive session signs, so it can run cggmp24's own per-party
+# partial-signature check. Nothing here issues a partial signature from a
+# presignature, which is the misuse that feature name warns about.
+cggmp24 = { workspace = true, features = ["insecure-assume-preimage-known"] }
+ed25519-dalek = { workspace = true }
 k256 = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }

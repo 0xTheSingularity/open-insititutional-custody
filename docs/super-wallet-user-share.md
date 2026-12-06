@@ -66,7 +66,11 @@ The full flow runs in
       and sends round 2 to every party.
    5. Each party returns its share.
    6. `aggregate` on a validator, or on the user, returns a standard Ed25519
-      signature under `X_u`. It is checked with `verify_strict`.
+      signature under `X_u`. It is checked with `verify_strict`. If a share
+      is bad, the error is `ErrorCode::MisbehavingParticipant` and
+      `OicError::culprits` names every party (validator or user) whose share
+      fails frost-core's per-share check against the ad-hoc package (test
+      `a_bad_share_in_a_user_session_names_exactly_its_sender`).
    7. `CoSignRecord::collect(..)` followed by `.verify(roster, package)`
       names the validators that took part.
 

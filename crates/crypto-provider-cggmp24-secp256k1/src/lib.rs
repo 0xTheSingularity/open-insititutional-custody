@@ -77,8 +77,15 @@
 //! * No trusted dealer (`generate_distributed_key` is refused), no share
 //!   refresh, no recover/replace: cggmp24 0.7.0 has no key refresh, and
 //!   its `key_refresh` module only regenerates auxiliary info.
-//! * No identifiable abort: a bad partial signature fails aggregation
-//!   without naming the culprit (cggmp24 does not implement it).
+//! * Only partial identifiable abort. cggmp24 0.7.0 does not implement
+//!   identifiable abort; this crate adds what public data allows (see
+//!   [`attribution`]). Every round message and partial signature is signed
+//!   with the sender's identity key ([`Cggmp24Secp256k1Provider::set_identity_key`],
+//!   [`wire::seal_round`]); a bad partial signature fails `aggregate` with
+//!   `MisbehavingParticipant` naming its sender, and a failed round-1-3
+//!   proof names the party cggmp24 blames. A round-3 `delta_j`/`S_j`
+//!   inconsistent with the sender's secrets ("Delta != G * delta") still
+//!   names nobody: that needs proofs cggmp24 0.7.0 does not have.
 //! * No transport: p2p messages, including key-generation shares, must travel
 //!   over mutually authenticated, encrypted channels, and broadcasts over an
 //!   authenticated channel (§6.4). cggmp24 adds its own reliability check
@@ -108,6 +115,7 @@
 //!   `KeyDescriptor::participants`; index while signing = position in the
 //!   session's participant list (envelope order).
 
+pub mod attribution;
 mod seal;
 pub mod wire;
 mod worker;
@@ -129,7 +137,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
-use wire::{CeremonyPhase, Curve, KeygenMsg, Level, SigningMsg, Suite};
+use ed25519_dalek::{SigningKey as IdentityKey, VerifyingKey as IdentityPublicKey};
+use wire::{CeremonyPhase, Curve, KeygenMsg, Level, RoundHeader, SigningMsg, Suite};
 use worker::{Progress, Worker};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -152,8 +161,9 @@ pub const AUDIT_LABEL: &str = "not audited; never use with real funds";
 /// status, and what the backend does not support.
 pub const SECURITY_NOTE: &str = "NOT AUDITED; NEVER USE WITH REAL FUNDS. Threshold secp256k1 ECDSA via cggmp24 0.7.0 \
 (LFDT-Lockness, num-bigint backend). cggmp24 has no published audit: Kudelski's 2023-09-21 report covered cggmp21 commit \
-d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer, share refresh, recover/replace, or \
-identifiable abort. Requires authenticated broadcast and encrypted point-to-point transport.";
+d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer, share refresh, or recover/replace. \
+Identifiable abort is partial: bad partial signatures and failed round proofs are attributed through identity-signed \
+round messages, a bad round-3 delta is not. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-cggmp24-secp256k1-share/v1";
 /// The secp256k1 prehashed schemes an instance can be created for.
@@ -258,8 +268,16 @@ struct Session {
     last_sequence: BTreeMap<ParticipantId, u64>,
     next_sequence: u64,
     next_incoming_id: u64,
-    own_partial: Option<[u8; 32]>,
+    /// This participant's signed round-4 message (its `ProtocolStep::Share`).
+    own_partial: Option<Bytes>,
     state: SessionState,
+    /// Identity key that signs this participant's round messages.
+    identity: IdentityKey,
+    /// Identity public keys of the other signers, snapshotted at start.
+    peer_keys: BTreeMap<ParticipantId, IdentityPublicKey>,
+    /// Signed round-2 and round-3 messages this participant sent and
+    /// accepted, the evidence [`attribution::partial_signature_culprits`] reads.
+    transcript: Vec<PeerMessage>,
 }
 
 impl Session {
@@ -295,6 +313,8 @@ pub struct Cggmp24Secp256k1Provider {
     live: Mutex<VecDeque<SigningSessionId>>,
     roster: Mutex<BTreeMap<ParticipantId, Epoch>>,
     ceremonies: Mutex<BTreeMap<KeyId, Ceremony>>,
+    identity: Mutex<Option<IdentityKey>>,
+    peer_identities: Mutex<BTreeMap<ParticipantId, IdentityPublicKey>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -316,6 +336,8 @@ impl Cggmp24Secp256k1Provider {
             live: Mutex::new(VecDeque::new()),
             roster: Mutex::new(BTreeMap::new()),
             ceremonies: Mutex::new(BTreeMap::new()),
+            identity: Mutex::new(None),
+            peer_identities: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -341,6 +363,34 @@ impl Cggmp24Secp256k1Provider {
         &self.participant
     }
 
+    /// Set the Ed25519 identity key (from a 32-byte seed) that signs every
+    /// signing-round message and partial signature this instance emits
+    /// ([`wire::seal_round`]). Signing sessions refuse to start without it.
+    ///
+    /// Use the signer's long-term participant identity, the key its peers
+    /// pin in the roster; publish [`Self::identity_public_key`] to them.
+    /// The seed is wiped after use.
+    pub fn set_identity_key(&self, mut seed: [u8; 32]) {
+        *self.identity.lock() = Some(IdentityKey::from_bytes(&seed));
+        seed.zeroize();
+    }
+
+    /// The identity public key for the roster; `UnsupportedCapability`
+    /// before [`Self::set_identity_key`].
+    pub fn identity_public_key(&self) -> OicResult<[u8; 32]> {
+        self.identity.lock().as_ref().map(|k| k.verifying_key().to_bytes()).ok_or_else(|| OicError::unsupported("no identity key set"))
+    }
+
+    /// Pin a peer's identity public key. Sessions started afterwards refuse
+    /// a signing set with a peer that has none, and refuse (`InvalidSignature`)
+    /// any message from that peer not signed by this key. `InvalidRequest`
+    /// for bytes that are not an Ed25519 public key.
+    pub fn set_peer_identity(&self, participant: &ParticipantId, public_key: [u8; 32]) -> OicResult<()> {
+        let key = IdentityPublicKey::from_bytes(&public_key).map_err(|_| OicError::invalid_request("invalid identity public key"))?;
+        self.peer_identities.lock().insert(participant.clone(), key);
+        Ok(())
+    }
+
     /// Record a peer's current signer-instance generation (§6.3). Sessions
     /// started afterwards refuse that peer's messages from an older
     /// generation. Generations only move forward: a lower value is refused
@@ -355,6 +405,14 @@ impl Cggmp24Secp256k1Provider {
         }
         *cur = generation;
         Ok(())
+    }
+
+    /// The signed round-2 and round-3 messages a session sent and accepted,
+    /// in order: the transcript [`attribution::partial_signature_culprits`]
+    /// reads. Hand it to an auditor with the shares to let them recompute an
+    /// attribution. `NotFound` for an unknown session.
+    pub fn session_transcript(&self, session_id: &SigningSessionId) -> OicResult<Vec<PeerMessage>> {
+        self.sessions.lock().get(session_id).map(|s| s.transcript.clone()).ok_or_else(|| not_found(format!("unknown session {session_id}")))
     }
 
     /// The one-time-state record id a session allocated; `NotFound` for an
@@ -598,19 +656,26 @@ impl Cggmp24Secp256k1Provider {
                 Some(s.participants.get(usize::from(j)).cloned().ok_or_else(|| OicError::internal("cggmp24 addressed an unknown signer"))?)
             }
         };
+        let round = wire::signing_round(&out.msg);
+        let header = RoundHeader { session_id, key_id: &s.key_id, key_epoch: s.key_epoch, from: &self.participant, to: to.as_ref(), round };
+        let payload = wire::seal_round(&s.identity, &header, wire::encode(&out.msg)?.as_slice())?;
         s.next_sequence += 1;
-        Ok(PeerMessage {
+        let m = PeerMessage {
             session_id: session_id.clone(),
             key_id: s.key_id.clone(),
             key_epoch: s.key_epoch,
             from: self.participant.clone(),
             from_generation: s.generation,
             to,
-            round: wire::signing_round(&out.msg),
+            round,
             sequence: s.next_sequence,
             protocol_version: PROTOCOL_VERSION.into(),
-            payload: wire::encode(&out.msg)?,
-        })
+            payload,
+        };
+        if round == wire::ROUND_2 || round == wire::ROUND_3 {
+            s.transcript.push(m.clone());
+        }
+        Ok(m)
     }
 
     /// Turn protocol progress into the step the signer sees.
@@ -623,20 +688,28 @@ impl Cggmp24Secp256k1Provider {
                 _ => msgs.push(self.peer_message(s, session_id, out)?),
             }
         }
-        if let Some(Err(reason)) = p.output {
-            s.abort(format!("cggmp24 signing failed: {reason}"));
-            return Ok(ProtocolStep::Aborted(format!("cggmp24 signing failed: {reason}")));
+        if let Some(Err(failure)) = p.output {
+            let reason = format!("cggmp24 signing failed: {failure}");
+            s.abort(reason.clone());
+            // Every message cggmp24 saw carried a verified identity
+            // signature, so its blame names who signed the bad message.
+            let culprits: Vec<ParticipantId> = failure.blamed.iter().filter_map(|j| s.participants.get(usize::from(*j)).cloned()).collect();
+            if culprits.is_empty() {
+                return Ok(ProtocolStep::Aborted(reason));
+            }
+            let names: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
+            return Err(OicError::misbehaving(culprits.clone(), format!("{reason}; cggmp24 blames the signed message of {}", names.join(", "))));
         }
         if let Some(sigma) = partial {
             if !s.consumed || !msgs.is_empty() {
                 s.abort("partial signature without a consumed one-time record".into());
                 return Err(OicError::internal("cggmp24 produced a partial signature out of order; session aborted"));
             }
-            let mut own = [0u8; 32];
-            own.copy_from_slice(sigma.as_ref());
-            s.own_partial = Some(own);
+            let header = RoundHeader { session_id, key_id: &s.key_id, key_epoch: s.key_epoch, from: &self.participant, to: None, round: wire::ROUND_4 };
+            let own = wire::seal_round(&s.identity, &header, sigma.as_ref())?;
+            s.own_partial = Some(own.clone());
             s.state = SessionState::ShareReleased;
-            return Ok(ProtocolStep::Share(Bytes(own.to_vec())));
+            return Ok(ProtocolStep::Share(own));
         }
         Ok(if msgs.is_empty() { ProtocolStep::Waiting } else { ProtocolStep::Send(msgs) })
     }
@@ -858,6 +931,15 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
                 participants.len()
             )));
         }
+        let identity = self.identity.lock().clone().ok_or_else(|| OicError::unsupported("no identity key set; cggmp24 sessions sign every round message"))?;
+        let peer_keys: BTreeMap<ParticipantId, IdentityPublicKey> = {
+            let known = self.peer_identities.lock();
+            participants
+                .iter()
+                .filter(|p| **p != self.participant)
+                .map(|p| known.get(p).map(|k| (p.clone(), *k)).ok_or_else(|| OicError::unsupported(format!("no identity key pinned for {p}"))))
+                .collect::<OicResult<_>>()?
+        };
         let roster = self.roster.lock().clone();
         let mut sessions = self.sessions.lock();
         if sessions.contains_key(session_id) {
@@ -889,6 +971,9 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
             next_incoming_id: 0,
             own_partial: None,
             state: SessionState::Running,
+            identity,
+            peer_keys,
+            transcript: Vec::new(),
         };
         let step = self.step(session_id, &mut s, first);
         sessions.insert(session_id.clone(), s);
@@ -952,12 +1037,24 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         if s.seen.contains(&(message.from.clone(), message.round)) {
             return Err(OicError::resource_conflict(format!("duplicate round-{} message from {}", message.round, message.from)));
         }
-        let msg: SigningMsg = wire::decode(message.payload.as_slice())?;
-        if wire::signing_round(&msg) != message.round {
-            return Err(OicError::invalid_request(format!("payload is a round-{} message, not round {}", wire::signing_round(&msg), message.round)));
-        }
+        let peer_key = s.peer_keys.get(&message.from).ok_or_else(|| OicError::internal("signing peer without a pinned identity key"))?;
+        // Bytes without the sender's identity signature are dropped without
+        // blame: anyone on the path could have made them.
+        let inner = wire::open_round(peer_key, &RoundHeader::of(message), message.payload.as_slice())?;
+        // From here the sender signed exactly these bytes for this round.
+        let msg = match wire::decode::<SigningMsg>(inner.as_slice()) {
+            Ok(msg) if wire::signing_round(&msg) == message.round => msg,
+            _ => {
+                let reason = format!("{} signed a round-{} payload that is not a round-{} message", message.from, message.round, message.round);
+                s.abort(reason.clone());
+                return Err(OicError::misbehaving(vec![message.from.clone()], reason));
+            }
+        };
         s.seen.insert((message.from.clone(), message.round));
         s.last_sequence.insert(message.from.clone(), message.sequence);
+        if message.round == wire::ROUND_2 || message.round == wire::ROUND_3 {
+            s.transcript.push(message.clone());
+        }
 
         // §6.3: durable consumption precedes the input that yields the share.
         if message.round == wire::ROUND_3 && !s.consumed {
@@ -982,42 +1079,74 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// `r ‖ s ‖ recid` signature (low `s`) and verify it with `k256`.
     ///
     /// Call it on one signing participant whose session released its share,
-    /// with one 32-byte share per signing participant (including its own,
-    /// which must equal what it produced). The peers' shares are fed to this
-    /// participant's cggmp24 run, which checks each against its presignature
-    /// commitments. Refuses (`InvalidRequest`) a session that did not
-    /// release a share here, was already aggregated, or whose protocol
-    /// thread was evicted, and a wrong share count; (`ScopeMismatch`) a share from
-    /// outside the set; (`InvalidSignature`) a malformed or wrong share,
-    /// without naming the culprit (cggmp24 has no identifiable abort); that
-    /// failure ends the session here, so retry aggregation on another signer
-    /// or sign again in a new session.
+    /// with every signer's `ProtocolStep::Share` bytes (a signed round-4
+    /// message, see [`wire::seal_round`]), including this participant's own
+    /// unchanged.
+    ///
+    /// Before cggmp24 combines anything, every partial signature is checked
+    /// on its own against its sender's signed round-3 values
+    /// ([`attribution::partial_signature_culprits`]). If any fails, the
+    /// session ends here with `MisbehavingParticipant` and `culprits` naming
+    /// exactly those senders: cggmp24 0.7.0 has no identifiable abort, so
+    /// this is how a bad partial gets a name. Their signed round-4 bytes and
+    /// the signed transcript prove it to anyone holding the identity keys.
+    ///
+    /// Refuses (`InvalidRequest`) a session that did not release a share
+    /// here, was already aggregated, or whose protocol thread was evicted,
+    /// and a wrong share count or a duplicate; (`ScopeMismatch`) a share from
+    /// outside the set; (`InvalidSignature`) a share not signed by its
+    /// labelled sender's identity key (nobody is blamed for unsigned bytes)
+    /// or a share given for this participant that is not the one it made.
+    /// A failure ends the session here; retry aggregation on another signer
+    /// or sign again in a new session without the culprits.
     fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
         let mut sessions = self.sessions.lock();
         let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
         if s.state != SessionState::ShareReleased {
             return Err(OicError::invalid_request(format!("session is {:?}; only a session that released its share here can aggregate", s.state)));
         }
-        let own = s.own_partial.ok_or_else(|| OicError::internal("released session without its partial"))?;
-        let mut by_sender: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+        let own = s.own_partial.clone().ok_or_else(|| OicError::internal("released session without its partial"))?;
+        let mut by_sender: BTreeMap<u16, &ParticipantId> = BTreeMap::new();
         for (p, bytes) in shares {
             let j = s.index_of(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
-            let sigma: [u8; 32] = bytes.as_slice().try_into().map_err(|_| OicError::invalid_signature(format!("share from {p} is not 32 bytes")))?;
-            if by_sender.insert(j, sigma).is_some() {
+            if by_sender.insert(j, p).is_some() {
                 return Err(OicError::invalid_request(format!("duplicate share from {p}")));
+            }
+            if *p == self.participant && *bytes != own {
+                return Err(OicError::invalid_signature("the share given for this participant is not the one it produced"));
             }
         }
         if by_sender.len() != s.participants.len() {
             return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", s.participants.len(), by_sender.len())));
         }
-        let me = s.index_of(&self.participant).ok_or_else(|| OicError::internal("this participant left the session"))?;
-        if by_sender.get(&me) != Some(&own) {
-            return Err(OicError::invalid_signature("the share given for this participant is not the one it produced"));
+        let mut identities: BTreeMap<ParticipantId, [u8; 32]> = s.peer_keys.iter().map(|(p, k)| (p.clone(), k.to_bytes())).collect();
+        identities.insert(self.participant.clone(), s.identity.verifying_key().to_bytes());
+        let session = attribution::SigningSession {
+            session_id,
+            key_id: &s.key_id,
+            key_epoch: s.key_epoch,
+            participants: &s.participants,
+            digest: s.payload.message_or_digest.as_slice(),
+        };
+        let culprits = attribution::partial_signature_culprits(&session, &identities, &s.transcript, shares)?;
+        if !culprits.is_empty() {
+            let names: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
+            let reason = format!(
+                "partial signature from {} does not match its signed round-3 commitment; no signature produced",
+                names.join(", ")
+            );
+            s.abort(reason.clone());
+            return Err(OicError::misbehaving(culprits, reason));
         }
+        let me = s.index_of(&self.participant).ok_or_else(|| OicError::internal("this participant left the session"))?;
         let mut partials = Vec::new();
-        for (j, sigma) in by_sender.iter().filter(|(j, _)| **j != me) {
-            let sigma = Scalar::from_be_bytes(sigma).map_err(|_| OicError::invalid_signature(format!("share from {} is not a canonical scalar", s.participants[usize::from(*j)])))?;
-            partials.push((*j, sigma));
+        for (p, bytes) in shares.iter().filter(|(p, _)| *p != self.participant) {
+            let header = RoundHeader { session_id, key_id: &s.key_id, key_epoch: s.key_epoch, from: p, to: None, round: wire::ROUND_4 };
+            let inner = wire::open_round(&s.peer_keys[p], &header, bytes.as_slice())?;
+            let sigma = Scalar::from_be_bytes(inner.as_slice()).map_err(|_| OicError::internal(format!("share from {p} passed attribution but is not a scalar")))?;
+            let j = s.index_of(p).ok_or_else(|| OicError::internal("signer left the session"))?;
+            debug_assert_ne!(j, me);
+            partials.push((j, sigma));
         }
         let Some(mut worker) = s.worker.take() else {
             return Err(OicError::invalid_request("this session's protocol thread was evicted; aggregate on another signing participant"));

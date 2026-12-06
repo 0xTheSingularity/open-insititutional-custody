@@ -225,6 +225,25 @@ fn finish(
     ledgers: &mut Ledgers,
     round1: &[PeerMessage],
 ) -> OicResult<Outcome> {
+    let (shares, package) = collect_shares(vs, user, session, msg, ledgers, round1)?;
+    let signature = vs[0].aggregate(session, &shares)?;
+    if let Some(u) = user {
+        assert_eq!(u.aggregate(session, &shares)?, signature, "user-side aggregation gives the same signature");
+    }
+    let record = CoSignRecord::collect(session, &net(), party, msg, round1)?;
+    Ok(Outcome { signature, record, package })
+}
+
+/// Deliver round 1, build the package, and return every party's share
+/// (validators in order, then the user) with the package.
+fn collect_shares(
+    vs: &[&FrostEd25519Provider],
+    user: Option<&FrostEd25519UserSigner>,
+    session: &SigningSessionId,
+    msg: &[u8],
+    ledgers: &mut Ledgers,
+    round1: &[PeerMessage],
+) -> OicResult<(Vec<(ParticipantId, Bytes)>, Bytes)> {
     let epoch = round1[0].key_epoch;
     for m in round1 {
         for v in vs.iter().filter(|v| *v.participant() != m.from) {
@@ -249,12 +268,7 @@ fn finish(
             other => panic!("unexpected {other:?}"),
         }
     }
-    let signature = vs[0].aggregate(session, &shares)?;
-    if let Some(u) = user {
-        assert_eq!(u.aggregate(session, &shares)?, signature, "user-side aggregation gives the same signature");
-    }
-    let record = CoSignRecord::collect(session, &net(), party, msg, round1)?;
-    Ok(Outcome { signature, record, package })
+    Ok((shares, package))
 }
 
 fn sign(
@@ -320,6 +334,42 @@ fn user_plus_any_three_of_five_validators_sign_for_the_user_address() {
     let four: Vec<&FrostEd25519Provider> = vs[..4].iter().collect();
     let out = sign(&four, Some(&user), "s-four", b"four", &slot(99), &mut ledgers).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"four", &out.signature));
+}
+
+/// Identifiable abort on the ad-hoc package: a share that is off by one
+/// from the honest value is pinned on exactly its sender, whether that is a
+/// validator or the user, and on either side's aggregation.
+#[test]
+fn a_bad_share_in_a_user_session_names_exactly_its_sender() {
+    let (vs, _dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let user = signer(prf_key(1), &view, 1);
+    let chosen: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
+    let mut ledgers = Ledgers::new();
+    let session = SigningSessionId::unchecked("s-cheat");
+    let p = party(&slot(1));
+    let round1 = start(&chosen, Some(&user), &session, b"cheat", &p, &mut ledgers, None).unwrap();
+    let (honest, _) = collect_shares(&chosen, Some(&user), &session, b"cheat", &mut ledgers, &round1).unwrap();
+    let names: Vec<ParticipantId> = honest.iter().map(|(q, _)| q.clone()).collect();
+    assert_eq!(names, vec![pid("v1"), pid("v2"), pid("v3"), p.participant.clone()]);
+    let tweak = |b: &Bytes| {
+        let x = Scalar::from_canonical_bytes(b.as_slice().try_into().unwrap()).unwrap();
+        Bytes((x + Scalar::ONE).to_bytes().to_vec())
+    };
+
+    for cheater in [1usize, 3] {
+        let mut shares = honest.clone();
+        shares[cheater].1 = tweak(&shares[cheater].1);
+        let at_validator = vs[0].aggregate(&session, &shares).unwrap_err();
+        let at_user = user.aggregate(&session, &shares).unwrap_err();
+        for e in [at_validator, at_user] {
+            assert_eq!(e.code, ErrorCode::MisbehavingParticipant, "{}", e.detail);
+            assert_eq!(e.culprits, vec![names[cheater].clone()]);
+        }
+    }
+    let sig = vs[0].aggregate(&session, &honest).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"cheat", &sig));
 }
 
 #[test]
@@ -620,8 +670,8 @@ fn rotation_keeps_the_address_and_refuses_the_old_share() {
     // the validators name the user as the cheater and produce no signature.
     let old_user = signer(prf_key(1), &old_view, 3);
     let err = sign(&three, Some(&old_user), "old", b"old", &slot(20), &mut ledgers).err().unwrap();
-    assert_eq!(err.code, ErrorCode::InvalidSignature);
-    assert!(err.detail.contains(old_user.participant().as_str()), "{}", err.detail);
+    assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(err.culprits, vec![old_user.participant().clone()], "{}", err.detail);
     // The old share cannot be paired with the new view.
     assert_eq!(FrostEd25519UserSigner::new(prf_key(1), new_view.clone(), Box::new(rng(4))).err().unwrap().code, ErrorCode::ScopeMismatch);
     // The old point cannot be registered again, and the deal cannot be replayed.
@@ -1110,8 +1160,8 @@ fn ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     // ...and the lost user share is refused: the validators name it at aggregation.
     let lost = signer(prf_key(1), &resharded[0], 21);
     let err = sign(&[&vs[1], &vs[2], &n1], Some(&lost), "lost", b"lost", &slot(20), &mut ledgers).err().unwrap();
-    assert_eq!(err.code, ErrorCode::InvalidSignature);
-    assert!(err.detail.contains(lost.participant().as_str()), "{}", err.detail);
+    assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(err.culprits, vec![lost.participant().clone()], "{}", err.detail);
 
     // The holder hands the user a new share with an ordinary rotation.
     let (new_secret, _) = wallet_secret(33);

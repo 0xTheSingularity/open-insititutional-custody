@@ -35,7 +35,21 @@ impl FinalizedFloor {
     }
 }
 
+/// Purpose label authenticated into every sealed follower journal record.
+pub const FOLLOWER_JOURNAL_PURPOSE: &str = "OIC/AT_REST/d2-follower-journal/v1";
+
 /// Provisioned independently, never accepted from the peer serving the log.
+///
+/// `storage_key` seals the finalized journal at rest (RFC 0003 §8.1: blocks
+/// carry Class C intents, candidates and grants). With `Some(key)` every
+/// journal record is written as `oic_at_rest::seal(key,
+/// FOLLOWER_JOURNAL_PURPOSE, record)` and replay refuses (`RecoveryRequired`)
+/// a plaintext record, one sealed under another key, or any modified byte.
+/// With `None` records are plaintext and a sealed record is refused, so a
+/// journal cannot silently switch between the two. Load the node's key with
+/// `oic_at_rest::AtRestKey::load`. Only this journal is sealed: the marshal
+/// archives, the consensus vote journal and the equivocation journal of a
+/// replica runtime still need an encrypted volume.
 pub struct FollowerConfig {
     /// Storage partition for the follower journal.
     pub partition: String,
@@ -51,6 +65,7 @@ pub struct FollowerConfig {
     pub minimum_floor: FinalizedFloor,
     /// Local clock time used for timestamp checks while replaying.
     pub local_now: UnixSeconds,
+    pub storage_key: Option<oic_at_rest::AtRestKey>,
 }
 
 /// Confidential, portable evidence, not a serialized VerifiedLog capability.
@@ -87,6 +102,7 @@ pub struct FinalizedPage {
 /// the independently retained floor, never retry an ambiguous write in place.
 pub struct Follower<E: Storage + Metrics> {
     journal: Option<Journal<E, Vec<u8>>>,
+    storage_key: Option<oic_at_rest::AtRestKey>,
     executor: Executor,
     trust: FinalityTrust,
     tip: AuthorityBlock,
@@ -121,6 +137,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             genesis_state,
             minimum_floor,
             local_now,
+            storage_key,
         } = config;
         if !genesis.height().is_zero()
             || !genesis.commands()?.is_empty()
@@ -161,7 +178,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             if section != 0 {
                 return Err(recovery("unexpected finalized journal section"));
             }
-            let entry: FinalizedEntry = from_canonical_bytes(&bytes)?;
+            let entry = open_record(storage_key.as_ref(), &bytes)?;
             let block = AuthorityBlock::decode(entry.block.as_slice())
                 .map_err(|_| recovery("invalid persisted block"))?;
             let finalization = AuthorityFinalization::decode_cfg(
@@ -203,6 +220,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
         let journal = replay.finish().map_err(storage)?;
         Ok(Self {
             journal: Some(journal),
+            storage_key,
             executor,
             trust,
             tip,
@@ -252,14 +270,17 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
         if blocks.is_empty() && block.digest() == self.tip.digest() {
             return Ok(false);
         }
-        let bytes = canonical_bytes(&FinalizedEntry {
-            ancestors: blocks
-                .iter()
-                .map(|ancestor| ancestor.encode().to_vec().into())
-                .collect(),
-            block: block.encode().to_vec().into(),
-            finalization: finalization.encode().to_vec().into(),
-        })?;
+        let bytes = seal_record(
+            self.storage_key.as_ref(),
+            &FinalizedEntry {
+                ancestors: blocks
+                    .iter()
+                    .map(|ancestor| ancestor.encode().to_vec().into())
+                    .collect(),
+                block: block.encode().to_vec().into(),
+                finalization: finalization.encode().to_vec().into(),
+            },
+        )?;
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(OicError::invalid_request(
                 "finalized journal record exceeds bound",
@@ -323,8 +344,10 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             .range(after.height..)
             .next()
             .ok_or_else(|| recovery("finalized cursor record missing"))?;
-        let mut entry: FinalizedEntry =
-            from_canonical_bytes(&journal.get(0, offset).await.map_err(storage)?)?;
+        let mut entry = open_record(
+            self.storage_key.as_ref(),
+            &journal.get(0, offset).await.map_err(storage)?,
+        )?;
         if after.height > 0 {
             let mut matched = false;
             for bytes in entry.ancestors.iter().chain(std::iter::once(&entry.block)) {
@@ -350,7 +373,10 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
                 ))
                 .next()
                 .ok_or_else(|| recovery("finalized suffix record missing"))?;
-            entry = from_canonical_bytes(&journal.get(0, offset).await.map_err(storage)?)?;
+            entry = open_record(
+                self.storage_key.as_ref(),
+                &journal.get(0, offset).await.map_err(storage)?,
+            )?;
             height
         } else {
             height
@@ -507,6 +533,26 @@ impl VerifiedLog {
             .issuance
             .get(issuance_id)
             .ok_or_else(|| recovery("finalized issuance absent"))
+    }
+}
+
+/// Encode one journal record, sealed when the follower has a storage key.
+fn seal_record(key: Option<&oic_at_rest::AtRestKey>, entry: &FinalizedEntry) -> OicResult<Vec<u8>> {
+    let bytes = canonical_bytes(entry)?;
+    match key {
+        Some(key) => oic_at_rest::seal(key, FOLLOWER_JOURNAL_PURPOSE, &bytes),
+        None => Ok(bytes),
+    }
+}
+
+/// Decode one journal record written by [`seal_record`] under the same key
+/// setting; a sealed/plaintext mismatch is `RecoveryRequired`.
+fn open_record(key: Option<&oic_at_rest::AtRestKey>, bytes: &[u8]) -> OicResult<FinalizedEntry> {
+    match (key, oic_at_rest::is_sealed(bytes)) {
+        (Some(key), true) => from_canonical_bytes(&oic_at_rest::open(key, FOLLOWER_JOURNAL_PURPOSE, bytes)?),
+        (None, false) => from_canonical_bytes(bytes),
+        (Some(_), false) => Err(recovery("finalized journal record is plaintext but this follower is sealed")),
+        (None, true) => Err(recovery("finalized journal record is sealed; open the follower with its at-rest key")),
     }
 }
 

@@ -93,7 +93,6 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use frost::keys::{KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::round1::{SigningCommitments, SigningNonces};
-use frost::round2::SignatureShare;
 use frost::{Identifier, SigningKey, SigningPackage, VerifyingKey};
 use frost_ed25519 as frost;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
@@ -1565,25 +1564,7 @@ pub(crate) fn aggregate_adhoc(
     message: &[u8],
     shares: &[(ParticipantId, Bytes)],
 ) -> OicResult<SignatureBytes> {
-    let by_id: BTreeMap<Identifier, &ParticipantId> = ids.iter().map(|(p, i)| (*i, p)).collect();
-    let mut map = BTreeMap::new();
-    for (p, bytes) in shares {
-        let id = ids.get(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
-        let share = SignatureShare::deserialize(bytes.as_slice()).map_err(|e| OicError::invalid_signature(format!("share from {p}: {e}")))?;
-        if map.insert(*id, share).is_some() {
-            return Err(OicError::invalid_request(format!("duplicate share from {p}")));
-        }
-    }
-    if map.len() != ids.len() {
-        return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", ids.len(), map.len())));
-    }
-    let sig = frost::aggregate(pkg, &map, public).map_err(|e| match e.culprit() {
-        Some(c) => OicError::invalid_signature(format!(
-            "invalid signature share from {}; no signature produced",
-            by_id.get(&c).map(|p| p.as_str()).unwrap_or("unknown")
-        )),
-        None => OicError::invalid_signature(format!("aggregation failed: {e}")),
-    })?;
+    let sig = crate::aggregate_attributed(pkg, ids, public, shares)?;
     let out = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?) };
     crate::ed25519_verify(address_key, message, &out)?;
     Ok(out)
