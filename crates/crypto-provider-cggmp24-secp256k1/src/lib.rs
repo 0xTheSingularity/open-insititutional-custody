@@ -6,8 +6,13 @@
 //! threshold ECDSA over secp256k1 for EVM transactions. It implements
 //! [`CryptoProvider`] on top of the pinned `cggmp24` 0.7.0 crate
 //! (LFDT-Lockness). Use it as the backend of an `oic_signer::Signer` for
-//! keys with scheme `EcdsaSecp256k1Keccak256Prehashed`; the coordinator
-//! moves its messages with `oic_service_coordinator::Cggmp24Secp256k1Driver`.
+//! keys with scheme `EcdsaSecp256k1Keccak256Prehashed` (EVM, from
+//! [`Cggmp24Secp256k1Provider::new`]) or `EcdsaSecp256k1Sha256dPrehashed`
+//! (Bitcoin P2WPKH, from [`Cggmp24Secp256k1Provider::for_scheme`]); the
+//! coordinator moves its messages with
+//! `oic_service_coordinator::Cggmp24Secp256k1Driver`. Both schemes sign a
+//! caller-supplied 32-byte digest the same way; an instance serves one
+//! scheme, so each scheme has its own key and key ceremony.
 //!
 //! ## Audit status
 //!
@@ -63,7 +68,9 @@
 //!   authority's release receipt arrives.
 //! * **Native result:** [`CryptoProvider::aggregate`] returns 65 bytes
 //!   `r ‖ s ‖ recid` with low `s`, verified with `k256` against the key, the
-//!   format the EVM adapter and the dev backend use.
+//!   format the EVM adapter and the dev backend use. For
+//!   `EcdsaSecp256k1Sha256dPrehashed` the same 65 bytes are returned; a
+//!   Bitcoin adapter DER-encodes `r ‖ s` and ignores `recid`.
 //!
 //! ## What it does not do
 //!
@@ -149,6 +156,8 @@ d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer
 identifiable abort. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-cggmp24-secp256k1-share/v1";
+/// The secp256k1 prehashed schemes an instance can be created for.
+pub const SCHEMES: [SchemeId; 2] = [SchemeId::EcdsaSecp256k1Keccak256Prehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed];
 /// Signing sessions that may hold a protocol thread at once (see the crate docs).
 pub const MAX_LIVE_SESSIONS: usize = 64;
 
@@ -276,6 +285,7 @@ struct Ceremony {
 /// crate docs for the call sequence.
 pub struct Cggmp24Secp256k1Provider {
     participant: ParticipantId,
+    scheme: SchemeId,
     sealing: SealingKey,
     rng: Mutex<Box<dyn CryptoRngCore + Send>>,
     keys: Mutex<BTreeMap<KeyId, LoadedKey>>,
@@ -291,9 +301,13 @@ impl Cggmp24Secp256k1Provider {
     /// key and an injectable CSPRNG. The CSPRNG seeds a fresh ChaCha20 RNG
     /// for every protocol run (key generation, auxiliary info, signing
     /// nonces) and the sealing nonces.
+    ///
+    /// The instance signs `EcdsaSecp256k1Keccak256Prehashed` (EVM); use
+    /// [`Self::for_scheme`] for Bitcoin.
     pub fn new(participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> Self {
         Cggmp24Secp256k1Provider {
             participant,
+            scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
             sealing: SealingKey::new(sealing_key),
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
@@ -302,6 +316,18 @@ impl Cggmp24Secp256k1Provider {
             roster: Mutex::new(BTreeMap::new()),
             ceremonies: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// [`Self::new`] for another secp256k1 prehashed scheme:
+    /// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`.
+    /// Any other scheme is refused with `UnsupportedCapability`. Keys made by
+    /// this instance carry `scheme`, and it loads and signs only such keys.
+    /// The test `bitcoin_sha256d_key_signs_and_stays_separate` uses it.
+    pub fn for_scheme(scheme: SchemeId, participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        if !SCHEMES.contains(&scheme) {
+            return Err(OicError::unsupported(format!("{BACKEND_ID} signs {SCHEMES:?}, not {scheme:?}")));
+        }
+        Ok(Cggmp24Secp256k1Provider { scheme, ..Self::new(participant, sealing_key, rng) })
     }
 
     /// [`Self::new`] with the operating-system CSPRNG.
@@ -369,7 +395,7 @@ impl Cggmp24Secp256k1Provider {
         if usize::from(share.n()) != descriptor.participants.len() || share.min_signers() != descriptor.threshold || share.core.vss_setup.is_none() {
             return Err(OicError::scope("key share participant count or threshold does not match the descriptor"));
         }
-        if public_key_of(&share) != descriptor.public_key {
+        if public_key_of(self.scheme, &share) != descriptor.public_key {
             return Err(OicError::scope("key share does not match the descriptor public key"));
         }
         self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
@@ -537,8 +563,8 @@ impl Cggmp24Secp256k1Provider {
         let descriptor = KeyDescriptor {
             key_id: ceremony.key_id.clone(),
             key_epoch: ceremony.key_epoch,
-            scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
-            public_key: public_key_of(&share),
+            scheme: self.scheme,
+            public_key: public_key_of(self.scheme, &share),
             backend_id: BACKEND_ID.into(),
             backend_commit: PINNED_VERSIONS.into(),
             participants: ceremony.participants.clone(),
@@ -633,8 +659,8 @@ impl Cggmp24Secp256k1Provider {
 }
 
 /// Compressed SEC1 bytes of the key share's group public key.
-fn public_key_of(share: &KeyShare<Suite>) -> PublicKey {
-    PublicKey { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(share.shared_public_key().to_bytes(true).as_ref().to_vec()) }
+fn public_key_of(scheme: SchemeId, share: &KeyShare<Suite>) -> PublicKey {
+    PublicKey { scheme, bytes: Bytes(share.shared_public_key().to_bytes(true).as_ref().to_vec()) }
 }
 
 /// Development harness: run a key ceremony across in-process instances,
@@ -651,6 +677,9 @@ fn public_key_of(share: &KeyShare<Suite>) -> PublicKey {
 pub fn run_dkg(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, primes: Vec<Primes>) -> OicResult<DistributedKeyResult> {
     let mine: BTreeSet<&ParticipantId> = providers.iter().map(|p| &p.participant).collect();
     let wanted: BTreeSet<&ParticipantId> = ceremony.participants.iter().collect();
+    if providers.windows(2).any(|w| w[0].scheme != w[1].scheme) {
+        return Err(OicError::invalid_request("run_dkg needs providers of one scheme"));
+    }
     if mine != wanted || providers.len() != ceremony.participants.len() || primes.len() != providers.len() {
         return Err(OicError::invalid_request("run_dkg needs exactly one provider and one set of primes per ceremony participant"));
     }
@@ -686,8 +715,8 @@ pub fn run_dkg(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremon
 /// digest: low `s`, a valid signature under `public_key`, and a recovery id
 /// that recovers exactly that key.
 fn verify_native(public_key: &PublicKey, digest: &[u8], signature: &SignatureBytes) -> OicResult<()> {
-    if public_key.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed || signature.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
-        return Err(OicError::unsupported(format!("{BACKEND_ID} verifies only EcdsaSecp256k1Keccak256Prehashed")));
+    if !SCHEMES.contains(&public_key.scheme) || signature.scheme != public_key.scheme {
+        return Err(OicError::unsupported(format!("{BACKEND_ID} verifies {SCHEMES:?} signatures under a key of the same scheme")));
     }
     let b = signature.bytes.as_slice();
     if b.len() != 65 {
@@ -724,7 +753,7 @@ fn native_signature(public_key: &PublicKey, digest: &[u8], sig: &Signature<Suite
         if EcdsaVerifyingKey::recover_from_prehash(digest, &ecdsa, recid).is_ok_and(|k| k == vk) {
             let mut bytes = rs.to_vec();
             bytes.push(recid.to_byte());
-            return Ok(SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) });
+            return Ok(SignatureBytes { scheme: public_key.scheme, bytes: Bytes(bytes) });
         }
     }
     Err(OicError::invalid_signature("no recovery id recovers the signing key"))
@@ -736,7 +765,7 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
             backend_id: BACKEND_ID.into(),
             pinned_version: PINNED_VERSIONS.into(),
             license: "MIT OR Apache-2.0 (cggmp24, round-based, paillier-zk, generic-ec, num-bigint); Apache-2.0 (this crate)".into(),
-            scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
+            scheme: self.scheme,
             message_convention: MessageConvention::Prehashed32,
             topology: ThresholdTopology::Threshold { max_participants: MAX_PARTICIPANTS, min_threshold: MIN_THRESHOLD },
             supports_refresh: false,
@@ -766,8 +795,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         if descriptor.backend_id != BACKEND_ID {
             return Err(OicError::scope(format!("descriptor backend {} is not {BACKEND_ID}", descriptor.backend_id)));
         }
-        if descriptor.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
-            return Err(OicError::unsupported(format!("{BACKEND_ID} supports only EcdsaSecp256k1Keccak256Prehashed")));
+        if descriptor.scheme != self.scheme {
+            return Err(OicError::unsupported(format!("this {BACKEND_ID} instance serves {:?} keys, not {:?}", self.scheme, descriptor.scheme)));
         }
         if *participant != self.participant || !descriptor.participants.contains(participant) {
             return Err(OicError::scope("share is not for this participant instance"));
@@ -802,8 +831,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         if payload.required_key_id != *key_id {
             return Err(OicError::scope("payload required_key_id does not match session key"));
         }
-        if payload.scheme_id != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
-            return Err(OicError::unsupported(format!("{BACKEND_ID} signs only EcdsaSecp256k1Keccak256Prehashed payloads")));
+        if payload.scheme_id != self.scheme {
+            return Err(OicError::unsupported(format!("this {BACKEND_ID} instance signs only {:?} payloads", self.scheme)));
         }
         let digest: [u8; 32] = payload.message_or_digest.as_slice().try_into().map_err(|_| OicError::invalid_request("prehashed secp256k1 payload must be exactly a 32-byte digest"))?;
         let (descriptor, share) = {
@@ -1023,8 +1052,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// Verify a 65-byte `r ‖ s ‖ recid` signature over the payload's 32-byte
     /// digest (low `s`; the recovery id must recover `public_key`).
     fn verify_result(&self, public_key: &PublicKey, payload: &NativeSigningPayload, signature: &SignatureBytes) -> OicResult<()> {
-        if payload.scheme_id != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
-            return Err(OicError::unsupported(format!("{BACKEND_ID} verifies only EcdsaSecp256k1Keccak256Prehashed payloads")));
+        if payload.scheme_id != self.scheme {
+            return Err(OicError::unsupported(format!("this {BACKEND_ID} instance verifies only {:?} payloads", self.scheme)));
         }
         verify_native(public_key, payload.message_or_digest.as_slice(), signature)
     }

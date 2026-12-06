@@ -249,7 +249,9 @@ impl BackendDriver for DevSingleKeyDriver {
 /// not audited, never use with real funds).
 ///
 /// Use it through [`driver_for`] for keys with scheme
-/// `EcdsaSecp256k1Keccak256Prehashed` on backend `cggmp24-secp256k1`.
+/// `EcdsaSecp256k1Keccak256Prehashed` (EVM) or
+/// `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin P2WPKH) on backend
+/// `cggmp24-secp256k1`.
 /// [`BackendDriver::check_participants`] requires exactly `threshold`
 /// distinct key members, because cggmp24 signs with exactly `t` signers.
 /// [`BackendDriver::relay_round1`] and [`BackendDriver::relay_reply`]
@@ -303,8 +305,8 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
     }
 
     fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
-        if key.backend_id != self.backend_id() || key.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed {
-            return Err(OicError::unsupported("cggmp24 driver requires an EcdsaSecp256k1Keccak256Prehashed key of the cggmp24-secp256k1 backend"));
+        if key.backend_id != self.backend_id() || !cggmp24_backend::SCHEMES.contains(&key.scheme) {
+            return Err(OicError::unsupported("cggmp24 driver requires a secp256k1 prehashed ECDSA key of the cggmp24-secp256k1 backend"));
         }
         distinct_members(key, participants)?;
         if participants.len() != usize::from(key.threshold) {
@@ -335,14 +337,16 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
 
 /// The driver for a key, chosen by its signature scheme and backend:
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
-/// `EcdsaSecp256k1Keccak256Prehashed` on `cggmp24-secp256k1` →
-/// [`Cggmp24Secp256k1Driver`];
+/// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`
+/// on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `Ed25519Pure` on `dev-single-key`
 /// → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     match (key.scheme, key.backend_id.as_str()) {
         (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
-        (SchemeId::EcdsaSecp256k1Keccak256Prehashed, cggmp24_backend::BACKEND_ID) => Ok(Arc::new(Cggmp24Secp256k1Driver)),
+        (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::EcdsaSecp256k1Sha256dPrehashed, cggmp24_backend::BACKEND_ID) => {
+            Ok(Arc::new(Cggmp24Secp256k1Driver))
+        }
         (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure, oic_crypto_provider_dev::BACKEND_ID) => Ok(Arc::new(DevSingleKeyDriver)),
         (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for scheme {scheme:?} on backend `{backend}`"))),
     }

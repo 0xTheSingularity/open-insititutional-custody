@@ -114,7 +114,7 @@ fn run_session(ps: &[&Cggmp24Secp256k1Provider], ledgers: &[&InMemoryLedger], se
         ProtocolStep::Complete(_) => panic!("cggmp24 never completes alone"),
     };
     for (i, p) in ps.iter().enumerate() {
-        let step = p.start_signing_session(&sid(session), &key(), &payloads[i], &set, ledgers[i], Epoch(1)).expect("start");
+        let step = p.start_signing_session(&sid(session), &payloads[i].required_key_id, &payloads[i], &set, ledgers[i], Epoch(1)).expect("start");
         absorb(p.participant(), step, &mut queue, &mut run);
     }
     while let Some(m) = queue.pop_front() {
@@ -305,4 +305,53 @@ fn at_most_max_live_sessions_hold_a_protocol_thread() {
     assert!(matches!(ps[0].advance_protocol(&sid("live-0"), &probe("live-0"), &ledger).unwrap(), ProtocolStep::Aborted(r) if r.contains("evicted")));
     let newest = format!("live-{MAX_LIVE_SESSIONS}");
     assert_eq!(ps[0].advance_protocol(&sid(&newest), &probe(&newest), &ledger).unwrap_err().code, ErrorCode::InvalidRequest, "a running session only refuses the undecodable payload");
+}
+
+#[test]
+fn bitcoin_sha256d_key_signs_and_stays_separate() {
+    assert_eq!(
+        Cggmp24Secp256k1Provider::for_scheme(SchemeId::Ed25519Pure, pid("alice"), [1; 32], Box::new(StdRng::seed_from_u64(1))).err().map(|e| e.code),
+        Some(ErrorCode::UnsupportedCapability)
+    );
+    let btc = |i: usize| {
+        Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(9000 + i as u64))).unwrap()
+    };
+    let ps: Vec<_> = (0..3).map(btc).collect();
+    let refs: Vec<&Cggmp24Secp256k1Provider> = ps.iter().collect();
+    let mut c = ceremony(1);
+    c.key_id = KeyId::unchecked("btc-key-1");
+    c.networks = vec![NetworkId::unchecked("bitcoin-regtest")];
+    let dkg = run_dkg(&refs, &c, primes()).expect("bitcoin key ceremony");
+    let d = &dkg.descriptor;
+    assert_eq!((d.scheme, d.public_key.scheme), (SchemeId::EcdsaSecp256k1Sha256dPrehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed));
+    assert_ne!(d.public_key.bytes, fixture().descriptor.public_key.bytes, "its own key, not the EVM key");
+    assert_eq!(ps[0].capabilities().scheme, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
+
+    // The adapter supplies SHA-256(SHA-256(sighash preimage)).
+    let digest = sha256(&sha256(b"bip143 sighash preimage").0).0;
+    let btc_payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::EcdsaSecp256k1Sha256dPrehashed,
+        message_or_digest: Bytes(digest.to_vec()),
+        required_key_id: d.key_id.clone(),
+        native_signing_context: "bitcoin-p2wpkh-bip143".into(),
+    };
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let run = run_session(&[&ps[1], &ps[2]], &[&ledgers[0], &ledgers[1]], "btc-1", &[btc_payload.clone(), btc_payload.clone()]);
+    assert!(run.aborted.is_empty(), "{:?}", run.aborted);
+    let shares: Vec<(ParticipantId, Bytes)> = run.shares.into_iter().collect();
+    let sig = ps[1].aggregate(&sid("btc-1"), &shares).unwrap();
+    assert_eq!(sig.scheme, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
+    verify_k256(&d.public_key, &digest, &sig);
+    ps[0].verify_result(&d.public_key, &btc_payload, &sig).unwrap();
+
+    // Schemes do not cross: an EVM instance refuses the Bitcoin share and
+    // payload, and a Bitcoin instance refuses an EVM payload.
+    let evm = provider(0);
+    assert_eq!(evm.load_share(d, &pid("alice"), &dkg.sealed_shares[0].1).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(evm.verify_result(&d.public_key, &btc_payload, &sig).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    let mut evm_payload = payload(digest);
+    evm_payload.required_key_id = d.key_id.clone();
+    let e = ps[0].start_signing_session(&sid("btc-x"), &d.key_id, &evm_payload, &[pid("alice"), pid("bob")], &InMemoryLedger::new(), Epoch(1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedCapability);
 }
