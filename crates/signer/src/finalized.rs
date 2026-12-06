@@ -11,8 +11,13 @@ use parking_lot::Mutex;
 /// outside the signer's rollback domain. The same bounded age applies to the
 /// log view and the finalized Release; neither gains freshness from a retry.
 pub struct FinalizedAuthorityConfig {
+    /// Genesis and committee of the replicated authority's log; a log view with
+    /// another anchor fails with `InvalidSignature`.
     pub anchor: LogAnchor,
+    /// Lowest finalized height and digest the signer accepts; views below it
+    /// fail with `RecoveryRequired`.
     pub minimum_floor: FinalizedFloor,
+    /// How old a finalized log view may be; non-zero.
     pub max_age_seconds: u64,
 }
 
@@ -25,6 +30,13 @@ impl Signer {
     /// Select D2 before loading keys or opening sessions. This irreversibly
     /// disables this instance's D1 entrypoints. Legacy authority public-key
     /// fields in TrustRoots are unused; no D1 private/signing key is needed.
+    ///
+    ///
+    /// Refuses with `InvalidRequest` when called twice, after keys or sessions
+    /// exist, with `max_age_seconds == 0`, or with a height-0 floor that is not
+    /// the anchor's genesis. Test:
+    /// `only_exact_fresh_finalized_release_enables_once_only_native_signing` in
+    /// `crates/replicated-authority/tests/signing.rs`.
     pub fn with_finalized_authority(mut self, config: FinalizedAuthorityConfig) -> OicResult<Self> {
         if self.finalized.is_some()
             || !self.keys.lock().is_empty()
@@ -38,10 +50,14 @@ impl Signer {
         Ok(self)
     }
 
+    /// The pinned log anchor, or `None` for a D1 signer.
     pub fn finalized_anchor(&self) -> Option<LogAnchor> {
         self.finalized.as_ref().map(|authority| authority.config.anchor)
     }
 
+    /// The highest finalized floor this instance has accepted, or `None` for a
+    /// D1 signer. Persist it outside the signer and pass it back as
+    /// `minimum_floor` on the next open.
     pub fn finalized_floor(&self) -> Option<FinalizedFloor> {
         self.finalized.as_ref().map(|authority| *authority.floor.lock())
     }
@@ -66,6 +82,12 @@ impl Signer {
         Ok(())
     }
 
+    /// Run every envelope check of [`Signer::verify_envelope`] with the
+    /// authorization taken from the finalized log `log` instead of a D1 receipt.
+    ///
+    /// Refuses with `SessionRejected` on a D1 signer, `InvalidSignature` for a log
+    /// with another anchor, `StaleEvidence` for a view outside the freshness
+    /// bound, and `RecoveryRequired` for a view below the floor already reached.
     pub fn verify_finalized_envelope(
         &self,
         body: &AuthorizationEnvelopeBody,
