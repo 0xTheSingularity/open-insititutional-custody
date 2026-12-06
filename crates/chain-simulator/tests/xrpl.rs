@@ -215,3 +215,30 @@ fn lying_source_differs_only_where_told() {
     fx.sim.clear_lies(&liar);
     assert_eq!(fx.sim.evidence_from(&liar, &q).unwrap().items, fx.sim.evidence(&q).unwrap().items);
 }
+
+#[test]
+fn balance_at_reads_each_closed_ledger_and_refuses_unknown_states() {
+    let fx = fixture();
+    let funded = fx.sim.head();
+    assert_eq!(fx.sim.balance_at(&funded, &fx.sender, &AssetKind::Native).unwrap(), Amount(FUNDS as u128));
+    let genesis = fx.sim.ledger(1).unwrap();
+    let genesis = StateReference { height: 1, hash: Bytes(genesis.hash.to_vec()), commitment: FINALITY_COMMITMENT.into() };
+    assert_eq!(fx.sim.balance_at(&genesis, &fx.sender, &AssetKind::Native).unwrap(), Amount(0), "absent account holds 0");
+    let c = fx.build();
+    fx.sim.submit(fx.signed(&c).signed_bytes.as_slice()).unwrap();
+    fx.sim.close_ledger().unwrap();
+    let paid = fx.sim.head();
+    assert_eq!(
+        fx.sim.balance_at(&paid, &fx.sender, &AssetKind::Native).unwrap(),
+        Amount(FUNDS as u128 - AMOUNT - DEFAULT_BASE_FEE as u128)
+    );
+    assert_eq!(fx.sim.balance_at(&funded, &fx.sender, &AssetKind::Native).unwrap(), Amount(FUNDS as u128), "older ledgers stay readable");
+    let wrong = StateReference { hash: Bytes(vec![9; 32]), ..paid.clone() };
+    assert_eq!(fx.sim.balance_at(&wrong, &fx.sender, &AssetKind::Native).unwrap_err().code, ErrorCode::StaleEvidence);
+    let ahead = StateReference { height: paid.height + 1, ..paid.clone() };
+    assert_eq!(fx.sim.balance_at(&ahead, &fx.sender, &AssetKind::Native).unwrap_err().code, ErrorCode::StaleEvidence);
+    let zero = StateReference { height: 0, hash: Bytes(vec![0; 32]), commitment: CURRENT_COMMITMENT.into() };
+    assert_eq!(fx.sim.balance_at(&zero, &fx.sender, &AssetKind::Native).unwrap_err().code, ErrorCode::StaleEvidence);
+    let iou = AssetKind::Erc20 { contract: Bytes(vec![1; 20]) };
+    assert_eq!(fx.sim.balance_at(&paid, &fx.sender, &iou).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}

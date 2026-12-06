@@ -530,6 +530,30 @@ impl XrplSimulator {
         lock(&self.inner).state().get(a).cloned().unwrap_or_default()
     }
 
+    /// XRP drops held by `account` after the ledger `state` names, for the
+    /// reconciler's independent balance read.
+    ///
+    /// Pass a `StateReference` taken from [`Self::head`], [`Self::finalized`]
+    /// or a closed [`XrplLedger`] (`height` is the ledger index). An account
+    /// that does not exist at that ledger holds 0. Returns `StaleEvidence`
+    /// when no closed ledger has that index or its hash differs, and
+    /// `UnsupportedCapability` for any asset other than native XRP. See
+    /// `balance_at_reads_each_closed_ledger_and_refuses_unknown_states`.
+    pub fn balance_at(&self, state: &StateReference, account: &[u8; 20], asset: &AssetKind) -> OicResult<Amount> {
+        if *asset != AssetKind::Native {
+            return Err(OicError::unsupported("the XRPL simulator holds only native XRP"));
+        }
+        let g = lock(&self.inner);
+        let index = u32::try_from(state.height)
+            .ok()
+            .filter(|i| *i >= 1 && *i as usize <= g.ledgers.len())
+            .ok_or_else(|| OicError::stale_evidence("no closed ledger has this index"))?;
+        if g.ledger(index).hash.as_slice() != state.hash.as_slice() {
+            return Err(OicError::stale_evidence("state is not the closed ledger at this index"));
+        }
+        Ok(Amount(g.snapshots[(index - 1) as usize].get(account).map_or(0, |a| a.balance as u128)))
+    }
+
     /// Hashes still queued, in queue order.
     pub fn pending(&self) -> Vec<ChainTxId> {
         lock(&self.inner).pending.iter().map(|q| tx_id(&q.hash)).collect()
