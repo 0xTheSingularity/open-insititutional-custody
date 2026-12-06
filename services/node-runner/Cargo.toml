@@ -26,6 +26,7 @@ oic-adapter-api = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-peer-wire = { workspace = true }
 oic-service-signer-net = { workspace = true }
+oic-service-witness = { workspace = true }
 oic-service-signer-core = { workspace = true }
 oic-service-authority-rpc = { workspace = true }
 commonware-runtime = "=2026.9.0"

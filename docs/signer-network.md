@@ -205,6 +205,24 @@ Commonware journals still contain confidential candidates and grants in
 plaintext, and the coordinator's `FileOperationStore` holds only identifiers
 and hashes.
 
+## Witnesses and equivocation evidence
+
+A D1 authority publishes its signed checkpoints to every roster witness with
+`witness::publish_checkpoints` (channel 30, one named recipient at a time,
+resent each tick because mailboxes may drop frames). `follow_witness` records
+each new checkpoint and reports the newest in
+`WitnessProgress::authority_checkpoint`. Retain that value outside the
+authority's domain and reopen the authority with
+`FileAuthorityStore::open_with_witness`, which refuses a store rolled back
+below it. `oic-node` wires both ends: see `deploy/README.md`, "Witness".
+
+A D2 replica keeps every Simplex fault it observes (`ConflictingNotarize`,
+`ConflictingFinalize`, `NullifyFinalize`) as `EquivocationEvidence` after
+verifying both votes, in a durable journal, and publishes the list on
+`runtime::Running::equivocations`. Put it in `ExportArtifacts::equivocations`;
+`verify_export` re-verifies each record against the genesis roster's D2
+committee and names the faulty replicas.
+
 ## Public extensions are bounded host capabilities
 
 `ExtensionHost` binds extensions to the host's actual transport identity and

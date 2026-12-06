@@ -5048,6 +5048,7 @@ dependencies = [
  "oic-service-authority-rpc",
  "oic-service-signer-core",
  "oic-service-signer-net",
+ "oic-service-witness",
  "oic-signer",
  "rand 0.8.8",
  "serde",

@@ -1,7 +1,7 @@
 //! The provisioned reference topology runs as real OS processes: three
 //! signer nodes (each with a separate share-holding core child), one
-//! authority and one gateway, over the production transport profile, from
-//! nothing but the files `provision` wrote.
+//! authority, one gateway and one witness, over the production transport
+//! profile, from nothing but the files `provision` wrote.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -41,6 +41,13 @@ fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
         let node = dir.file_name().unwrap();
         command.arg("--halt-floor").arg(dir.parent().unwrap().join("halt-floors").join(node));
     }
+    let retained = dir.parent().unwrap().join("witness-retained");
+    if name.contains("authority") {
+        command.arg("--witness-checkpoint").arg(retained.join("authority-checkpoint"));
+    }
+    if name.contains("witness") {
+        command.arg("--retained").arg(&retained);
+    }
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -50,15 +57,37 @@ fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
     Node { child, name }
 }
 
+/// Wait until the witness has retained an authority checkpoint other than `old`.
+fn retained_checkpoint_changes(base: &Path, old: &[u8]) -> Vec<u8> {
+    let path = base.join("witness-retained/authority-checkpoint");
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        let current = std::fs::read(&path).unwrap();
+        if current != old {
+            return current;
+        }
+        assert!(Instant::now() < deadline, "the witness never retained a newer authority checkpoint");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Copy the authority store (snapshot and high-water mark) between directories.
+fn copy_store(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for name in ["authority.json", "authority.json.hwm"] {
+        std::fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "minutes-long; CI runs it in the dedicated topology job (cargo test ... -- --ignored)"]
 fn provisioned_topology_converges_across_real_processes() {
     let out = tempfile::tempdir().unwrap();
     let base = out.path().join("topology");
 
-    // Five distinct ports on 127.0.0.1: one host address, as provision and
+    // Six distinct ports on 127.0.0.1: one host address, as provision and
     // the production profile's registered-address check both expect here.
-    let listeners: Vec<_> = (0..5).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let listeners: Vec<_> = (0..6).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let addresses: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
     drop(listeners);
     let status = oic_node()
@@ -69,9 +98,13 @@ fn provisioned_topology_converges_across_real_processes() {
         .status()
         .expect("run provision");
     assert!(status.success(), "provision failed");
-    for index in 0..5 {
+    for index in 0..6 {
         assert!(base.join(format!("node-{index}/node.json")).exists());
     }
+    // The authority store as provisioned: the rollback target used below.
+    let stale = out.path().join("authority-stale");
+    copy_store(&base.join("node-4"), &stale);
+    let provisioned_checkpoint = std::fs::read(base.join("witness-retained/authority-checkpoint")).unwrap();
 
     // Start everything except the gateway, then let the gateway's --check
     // prove convergence. The production profile shares one IP here, so the
@@ -85,6 +118,7 @@ fn provisioned_topology_converges_across_real_processes() {
         })
         .collect();
     let authority = spawn(&base.join("node-4"), "authority");
+    let witness = spawn(&base.join("node-5"), "witness");
     let check = oic_node()
         .args(["run", "--check", "--check-budget", "600", "--dir"])
         .arg(base.join("node-3"))
@@ -92,6 +126,10 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the gateway check");
     assert!(check.success(), "the topology did not converge");
     println!("topology converged across real processes in {}ms", started.elapsed().as_millis());
+    // RFC 0003 §6.2: the authority's open committed, and the witness retains
+    // the checkpoint it published.
+    let published = retained_checkpoint_changes(&base, &provisioned_checkpoint);
+    println!("witness retained the authority checkpoint published after its open");
 
     // RFC 0003 §13.2 / §8.1: signer 0's operator API reports what its core
     // measured, refuses a missing token, and the authority snapshot is sealed.
@@ -137,6 +175,24 @@ fn provisioned_topology_converges_across_real_processes() {
     let status = authority.child.wait().unwrap();
     assert!(status.success(), "the stopped authority exited uncleanly: {status}");
     drop(authority);
+    // Rollback drill: the whole authority store restored to its provisioned
+    // state passes the local high-water mark but is older than the witness's
+    // retained checkpoint, so the authority refuses to start.
+    let live = out.path().join("authority-live");
+    copy_store(&base.join("node-4"), &live);
+    copy_store(&stale, &base.join("node-4"));
+    let mut rolled_back = spawn(&base.join("node-4"), "authority");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let refused = loop {
+        if let Some(status) = rolled_back.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the rolled-back authority neither served nor exited");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(!refused.success(), "an authority restored from an old snapshot started");
+    drop(rolled_back);
+    copy_store(&live, &base.join("node-4"));
     let authority = spawn(&base.join("node-4"), "authority");
     let degraded = Instant::now();
     let recheck = oic_node()
@@ -146,6 +202,7 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the degraded-quorum check");
     assert!(recheck.success(), "the surviving quorum did not converge after the losses");
     println!("degraded 2-of-3 quorum with a restarted authority converged in {}ms", degraded.elapsed().as_millis());
+    let restarted = retained_checkpoint_changes(&base, &published);
 
     // Readmission: the admin ceremony stages the next roster epoch with
     // every signer's next instance generation pinned; the fleet rolls onto
@@ -154,6 +211,7 @@ fn provisioned_topology_converges_across_real_processes() {
     assert!(ceremony.success(), "the readmit ceremony failed");
     let mut survivors = _signers;
     survivors.push(authority);
+    survivors.push(witness);
     for node in &mut survivors {
         unsafe { libc_kill(node.child.id() as i32) };
     }
@@ -165,6 +223,7 @@ fn provisioned_topology_converges_across_real_processes() {
     let readmitted = Instant::now();
     let mut nodes: Vec<Node> = (0..3).map(|i| spawn(&base.join(format!("node-{i}")), "signer")).collect();
     nodes.push(spawn(&base.join("node-4"), "authority"));
+    nodes.push(spawn(&base.join("node-5"), "witness"));
     let full = oic_node()
         .args(["run", "--check", "--check-budget", "600", "--dir"])
         .arg(base.join("node-3"))
@@ -172,6 +231,8 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the post-readmission check");
     assert!(full.success(), "the readmitted topology did not reach full 3-signer convergence");
     println!("readmission: full 3-signer convergence on roster epoch 1 in {}ms", readmitted.elapsed().as_millis());
+    // The witness, now on roster epoch 1, keeps following the reopened authority.
+    retained_checkpoint_changes(&base, &restarted);
 
     // Clean shutdown: SIGTERM each long-running node; every exit is clean,
     // including the signer cores their parents stop on the way out.

@@ -1,7 +1,7 @@
 # Deploying the reference topology
 
 `oic-node` (in `services/node-runner`) runs any role of the reference
-topology — three signers, one authority, one gateway — from a provisioned
+topology — three signers, one authority, one gateway, one witness — from a provisioned
 node directory. This directory holds the deployment artifacts around it.
 
 **This is a development-profile deployment.** It qualifies the production
@@ -16,11 +16,11 @@ of it.
 ```sh
 oic-node provision --out /var/lib/oic \
   --address 10.0.0.10:7420 --address 10.0.0.11:7420 --address 10.0.0.12:7420 \
-  --address 10.0.0.13:7420 --address 10.0.0.14:7420
+  --address 10.0.0.13:7420 --address 10.0.0.14:7420 --address 10.0.0.15:7420
 ```
 
-Five directories result: `node-0..2` (signers), `node-3` (gateway),
-`node-4` (authority). Each holds the signed roster, the admin set, and
+Six directories result: `node-0..2` (signers), `node-3` (gateway),
+`node-4` (authority), `node-5` (witness). Each holds the signed roster, the admin set, and
 that node's secrets (0600, directory 0700). Move each directory to its
 host; nothing outside it is needed. The DKG runs inside `provision`, so
 the machine that runs it briefly holds all shares — acceptable for
@@ -58,6 +58,24 @@ restoring a node snapshot taken before a halt does not resume it. Copy
 the raised floor to the signer's host after each halt or unhalt (compose
 mounts it directly). Verify with
 `cargo test -p oic-service-node-runner halt_issuer`.
+
+## Witness
+
+The authority publishes its signed checkpoint to the witness on channel 30
+every five seconds (RFC 0003 §6.2). The witness records each new one in
+its journal and keeps two files in `<topology>/witness-retained/`: its
+journal floor (`floor`) and the newest authority checkpoint
+(`authority-checkpoint`). Run the witness with `--retained <that dir>` and
+the authority with `--witness-checkpoint <that dir>/authority-checkpoint`.
+On every start the authority opens its store against that checkpoint and
+refuses (`RecoveryRequired`) a store older than it, so restoring the
+authority's whole directory from a snapshot is caught even though its own
+high-water mark was restored too. Copy the file to the authority's host
+when the witness runs elsewhere (compose shares the volume). Two
+conflicting checkpoints for one commit sequence quarantine the witness
+and are kept as evidence. Verify with
+`cargo test -p oic-service-node-runner provisioned_witness` and
+`cargo test -p oic-service-signer-net --test witness`.
 
 ## Recovery
 

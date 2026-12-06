@@ -11,10 +11,16 @@
 #   # node directory (provision writes it to <topology>/halt-floors/<instance>)
 #   install -d -m 0700 -o oic /var/lib/oic-halt-floors
 #   install -m 0600 -o oic <topology>/halt-floors/node-0 /var/lib/oic-halt-floors/node-0
+#   # witness and authority: the witness's retained checkpoint, outside both
+#   # node directories (provision writes <topology>/witness-retained); the
+#   # witness host writes it, the authority host reads a copy
+#   install -d -m 0700 -o oic /var/lib/oic-witness-retained
+#   install -m 0600 -o oic <topology>/witness-retained/* /var/lib/oic-witness-retained/
 #   systemctl daemon-reload && systemctl enable --now oic-node@node-0
 #
-# Gateway and authority instances ignore --halt-floor; a signer refuses to
-# start without a readable floor file.
+# Each role ignores the flags of other roles: a signer refuses to start
+# without a readable --halt-floor, the authority without a readable
+# --witness-checkpoint, and the witness without its --retained directory.
 
 [Unit]
 Description=oic custody node (%i)
@@ -25,12 +31,14 @@ Wants=network-online.target
 Type=exec
 User=oic
 Group=oic
-ExecStart=/usr/local/bin/oic-node run --dir /var/lib/oic/%i --halt-floor /var/lib/oic-halt-floors/%i
+ExecStart=/usr/local/bin/oic-node run --dir /var/lib/oic/%i --halt-floor /var/lib/oic-halt-floors/%i --witness-checkpoint /var/lib/oic-witness-retained/authority-checkpoint --retained /var/lib/oic-witness-retained
 Restart=on-failure
 RestartSec=5s
 
 # The node reads secrets and writes its ledger only under its own directory.
 ReadWritePaths=/var/lib/oic/%i
+# Only the witness writes here; it must exist on every host that sets it.
+ReadWritePaths=-/var/lib/oic-witness-retained
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

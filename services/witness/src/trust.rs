@@ -25,7 +25,10 @@ pub struct WitnessTrust {
     pub rosters: Vec<SignedRoster>,
     pub authority: ServiceKey,
     pub audits: Vec<ServiceKey>,
-    pub operations: ServiceKey,
+    /// The reconciler's operations key. Needed only to verify an offline
+    /// export (`verify_export` refuses with `InvalidRequest` without it); a
+    /// witness that only follows checkpoints and attestations sets `None`.
+    pub operations: Option<ServiceKey>,
     pub policy_admin_keys: Vec<(CredentialId, VerifyingKey)>,
     pub policy_admin_quorum: u8,
 }
@@ -73,7 +76,7 @@ impl WitnessTrust {
                 authority.roles.contains(&Role::Authority),
                 "authority key binding lacks authority role",
             )?;
-            for key in self.audits.iter().chain([&self.operations]) {
+            for key in self.audits.iter().chain(&self.operations) {
                 require(
                     roster.node(&key.node_id).is_some(),
                     "service key bound to unknown node",
@@ -86,7 +89,8 @@ impl WitnessTrust {
         for binding in self
             .audits
             .iter()
-            .chain([&self.authority, &self.operations])
+            .chain([&self.authority])
+            .chain(&self.operations)
         {
             require(!binding.key.is_weak(), "weak service verification key")?;
             require(

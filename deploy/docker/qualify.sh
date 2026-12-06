@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 $compose build
-$compose up -d signer-0 signer-1 signer-2 authority
+$compose up -d signer-0 signer-1 signer-2 authority witness
 
 started=$(date +%s)
 $compose run --rm qualify

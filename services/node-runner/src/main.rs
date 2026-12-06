@@ -2,7 +2,9 @@
 //!
 //! `provision` writes one directory per node; `run` starts exactly one role
 //! from such a directory as its own OS process (a signer additionally spawns
-//! the share-holding core as a separate child process); `check` runs on the
+//! the share-holding core as a separate child process; the authority
+//! publishes its signed checkpoints to the witness, which retains the newest
+//! one for the authority's next open, RFC 0003 §6.2); `check` runs on the
 //! gateway and exits 0 once every signer answers a read-only probe and the
 //! authority link converges. The transport always uses the production
 //! profile: Commonware's recommended cooldowns, per-IP handshake quotas and
@@ -20,14 +22,16 @@ use clap::{Parser, Subcommand};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as cruntime};
 use ed25519_dalek::SigningKey;
 use files::Role;
-use oic_authorization_state::{Authority, AuthorityConfig, AuthorityStore as _, FileAuthorityStore, SystemClock};
+use oic_authorization_state::{Authority, AuthorityConfig, AuthorityStore as _, Clock, FileAuthorityStore, SignedCheckpoint, SystemClock};
 use oic_domain_types::*;
 use oic_membership::{roster_hash, AdminTrust, SignedRoster};
 use oic_node::{Config, Transport};
 use oic_peer_wire::{AuthorityRequest, FrameKind, PeerFrameV1, SessionControl, MAX_BODY_LEN};
 use oic_service_authority_rpc::AuthorityRpcServer;
 use oic_service_signer_core::ipc;
+use oic_service_signer_net::witness::{follow_witness, publish_checkpoints, WitnessProgress};
 use oic_service_signer_net::{AuthorityHandler, Bridge};
+use oic_service_witness::{JournalFloor, ServiceKey, Witness, WitnessTrust};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
@@ -50,9 +54,9 @@ enum Cmd {
         /// Output directory; one `node-N` subdirectory per node is created.
         #[arg(long)]
         out: PathBuf,
-        /// Exactly five listen addresses, node 0 through 4
-        /// (signer, signer, signer, gateway, authority).
-        #[arg(long, num_args = 5, required = true)]
+        /// Exactly six listen addresses, node 0 through 5
+        /// (signer, signer, signer, gateway, authority, witness).
+        #[arg(long, num_args = 6, required = true)]
         address: Vec<std::net::SocketAddr>,
     },
     /// Run one node from its provisioned directory until SIGTERM/SIGINT.
@@ -83,6 +87,17 @@ enum Cmd {
         /// core refuses to start when its halt file is below that floor.
         #[arg(long)]
         halt_floor: Option<PathBuf>,
+        /// Authority only, and required for it: the newest authority
+        /// checkpoint the witness retained
+        /// (`<topology>/witness-retained/authority-checkpoint`). The authority
+        /// refuses to open (`RecoveryRequired`) a store older than it.
+        #[arg(long)]
+        witness_checkpoint: Option<PathBuf>,
+        /// Witness only, and required for it: the directory where the witness
+        /// keeps its journal floor and the newest authority checkpoint,
+        /// outside its node directory (`<topology>/witness-retained`).
+        #[arg(long)]
+        retained: Option<PathBuf>,
     },
     /// DEVELOPMENT ONLY: halt (or with --unhalt, resume) one running signer.
     /// Signs with the administrator of that signer's trust domain, delivers
@@ -128,9 +143,14 @@ fn main() -> std::process::ExitCode {
         .init();
     let result = match Cli::parse().command {
         Cmd::Provision { out, address } => provision::provision(&out, &address, wall_clock()),
-        Cmd::Run { dir, check, check_budget, check_require, operator_listen, halt_floor } => {
-            run(&dir, check, Duration::from_secs(check_budget), check_require, operator_listen, halt_floor.as_deref())
-        }
+        Cmd::Run { dir, check, check_budget, check_require, operator_listen, halt_floor, witness_checkpoint, retained } => run(
+            &dir,
+            check,
+            Duration::from_secs(check_budget),
+            check_require,
+            operator_listen,
+            RoleFiles { halt_floor: halt_floor.as_deref(), witness_checkpoint: witness_checkpoint.as_deref(), retained: retained.as_deref() },
+        ),
         Cmd::Halt { base, node, unhalt } => halt::issue(&base, node, !unhalt, wall_clock()),
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
         Cmd::Core { dir, halt_floor } => corerun::run(&dir, &halt_floor),
@@ -148,13 +168,20 @@ fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs())
 }
 
+/// Files kept outside a node directory that one role requires.
+struct RoleFiles<'a> {
+    halt_floor: Option<&'a Path>,
+    witness_checkpoint: Option<&'a Path>,
+    retained: Option<&'a Path>,
+}
+
 fn run(
     dir: &Path,
     check: bool,
     check_budget: Duration,
     check_require: usize,
     operator_listen: Option<std::net::SocketAddr>,
-    halt_floor: Option<&Path>,
+    outside: RoleFiles<'_>,
 ) -> OicResult<()> {
     let config = files::read_config(dir)?;
     if check && (config.role != Role::Gateway || config.index != provision::GATEWAY) {
@@ -183,7 +210,7 @@ fn run(
     // any network reactor starts in this one.
     let core = match config.role {
         Role::Signer => {
-            let floor = halt_floor.ok_or_else(|| {
+            let floor = outside.halt_floor.ok_or_else(|| {
                 OicError::invalid_request("a signer needs --halt-floor <file>: the halt issuer's floor, e.g. <topology>/halt-floors/node-N")
             })?;
             Some(spawn_core(dir, floor)?)
@@ -192,9 +219,29 @@ fn run(
     };
     let core_client = core.as_ref().map(|c| ipc::Client::new(c.socket.clone()));
 
-    // Authority state outlives restarts through its durable store.
-    let authority_handler: Option<AuthorityHandler> = match config.role {
-        Role::Authority => Some(authority_handler(dir, &roster, &admins, &node_id)?),
+    // Authority state outlives restarts through its durable store, opened
+    // against the witness's retained checkpoint so a rolled-back store is
+    // refused (RFC 0003 §6.2).
+    let authority = match config.role {
+        Role::Authority => {
+            let path = outside.witness_checkpoint.ok_or_else(|| {
+                OicError::invalid_request("the authority needs --witness-checkpoint <file>, e.g. <topology>/witness-retained/authority-checkpoint")
+            })?;
+            let checkpoint: SignedCheckpoint = read_outside(path)?;
+            let key = SigningKey::from_bytes(&files::read_key32(dir, "authority.key")?);
+            let storage_key = oic_at_rest::AtRestKey::load(dir.join("storage.key"))?;
+            Some(open_authority(&dir.join("authority.json"), Some(&checkpoint), &admins, key, storage_key)?)
+        }
+        _ => None,
+    };
+    let authority_handler: Option<AuthorityHandler> = authority.as_ref().map(|a| authority_handler(a.clone(), &roster, &node_id));
+    let witness = match config.role {
+        Role::Witness => {
+            let retained = outside.retained.ok_or_else(|| {
+                OicError::invalid_request("the witness needs --retained <dir>, e.g. <topology>/witness-retained")
+            })?;
+            Some((witness_trust(dir, &roster, &admins, wall_clock())?, read_outside::<JournalFloor>(&retained.join("floor"))?, retained.to_path_buf()))
+        }
         _ => None,
     };
 
@@ -256,10 +303,25 @@ fn run(
             },
         )?;
         let sender = transport.sender();
+        if let Some((trust, floor, retained)) = witness {
+            return run_witness(context, transport, trust, floor, &retained, &node_id).await;
+        }
         let operator = match operator_listen {
             Some(address) => Some(operator_api(&dir, address, transport.stats_reader(), journal, operator_admins, operator_core.clone(), content.clone()).await?),
             None => None,
         };
+        let publisher = authority.map(|authority| {
+            let (stop, stopped) = oneshot::channel();
+            let task = tokio::spawn(publish_checkpoints(
+                sender.clone(),
+                roster.clone(),
+                node_id.clone(),
+                move || authority.checkpoint(),
+                Duration::from_secs(5),
+                stopped,
+            ));
+            (stop, task)
+        });
         let (bridge, gateway) = Bridge::new(transport, 0, core_client, authority_handler);
         let bridge = match content {
             Some(store) => bridge.with_content(store)?,
@@ -284,11 +346,29 @@ fn run(
         drop(gateway);
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| OicError::internal(format!("installing the SIGTERM handler failed: {e}")))?;
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
+        let (stop_publisher, mut publisher) = match publisher {
+            Some((stop, task)) => (Some(stop), Some(task)),
+            None => (None, None),
+        };
+        let published = async {
+            match publisher.as_mut() {
+                Some(task) => task.await.map_err(|_| OicError::internal("the checkpoint publisher panicked")).and_then(|r| r),
+                None => std::future::pending().await,
+            }
+        };
+        let outcome = tokio::select! {
+            _ = sigterm.recv() => Ok(()),
+            _ = tokio::signal::ctrl_c() => Ok(()),
+            // The publisher ends only on error; witnessing must not lapse silently.
+            result = published => result.and(Err(OicError::internal("the checkpoint publisher stopped"))),
+        };
         eprintln!("oic-node: {node_id} stopping");
+        if let Some(stop) = stop_publisher {
+            let _ = stop.send(());
+        }
+        if let Some(task) = publisher {
+            let _ = task.await;
+        }
         let _ = stop.send(());
         let _ = bridge_task.await;
         if let Some(operator) = operator {
@@ -297,7 +377,7 @@ fn run(
         if role == Role::Signer {
             let _ = std::fs::write(dir.join("stop"), []);
         }
-        Ok(())
+        outcome
     })?;
     if let Some(mut core) = core {
         core.finish()?;
@@ -378,44 +458,162 @@ fn converged(gateway: &oic_service_signer_net::Gateway, sender: &oic_node::SendH
     Ok(())
 }
 
-fn authority_handler(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, node_id: &NodeId) -> OicResult<AuthorityHandler> {
-    let authority_key = SigningKey::from_bytes(&files::read_key32(dir, "authority.key")?);
-    // Intents, grants, and policy in the snapshot are Class C: sealed at rest (RFC 0003 §8.1).
-    let store = Arc::new(FileAuthorityStore::open_sealed(dir.join("authority.json"), None, oic_at_rest::AtRestKey::load(dir.join("storage.key"))?)?);
+/// Open (creating if absent) the development authority's store at `path`
+/// and take its writer fence.
+///
+/// The snapshot is sealed at rest under `storage_key` (Class C, RFC 0003
+/// §8.1). With `witness`, the store is opened with
+/// `FileAuthorityStore::open_sealed_with_witness`: a snapshot older than the
+/// witness's retained checkpoint, or one that differs from it at the same
+/// commit sequence, is refused with `RecoveryRequired`, which catches a
+/// whole-directory rollback the local high-water mark cannot. `provision`
+/// passes `None` once, to create the store and its first checkpoint.
+pub(crate) fn open_authority(
+    path: &Path,
+    witness: Option<&SignedCheckpoint>,
+    admins: &AdminTrust,
+    key: SigningKey,
+    storage_key: oic_at_rest::AtRestKey,
+) -> OicResult<Arc<Authority<FileAuthorityStore>>> {
+    let store = Arc::new(match witness {
+        Some(checkpoint) => FileAuthorityStore::open_sealed_with_witness(path, checkpoint, &key.verifying_key(), storage_key)?,
+        None => FileAuthorityStore::open_sealed(path, None, storage_key)?,
+    });
     let fence = store.read(|s| s.fence_token)?;
-    let authority = Arc::new(Authority::open(
+    Ok(Arc::new(Authority::open(
         store,
         fence,
         AuthorityConfig {
             institution_id: files::institution(),
             environment_id: files::environment(),
             authority_key_id: files::authority_key_id(),
-            admin_keys: admins
-                .credentials
-                .iter()
-                .map(|(id, key)| {
-                    let bytes: [u8; 32] = key.bytes.as_slice().try_into().map_err(|_| OicError::invalid_request("admin key length"))?;
-                    Ok((id.clone(), ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| OicError::invalid_request("admin key point"))?))
-                })
-                .collect::<OicResult<Vec<_>>>()?,
+            admin_keys: admin_keys(admins)?,
             admin_quorum: admins.threshold as u8,
             freeze_responders: vec![],
             release_receipt_ttl_seconds: 60,
             max_clock_skew_seconds: 30,
         },
-        authority_key,
+        key,
         Arc::new(SystemClock),
-    )?);
+    )?))
+}
+
+fn admin_keys(admins: &AdminTrust) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+    admins
+        .credentials
+        .iter()
+        .map(|(id, key)| {
+            let bytes: [u8; 32] = key.bytes.as_slice().try_into().map_err(|_| OicError::invalid_request("admin key length"))?;
+            Ok((id.clone(), ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| OicError::invalid_request("admin key point"))?))
+        })
+        .collect()
+}
+
+fn authority_handler(authority: Arc<Authority<FileAuthorityStore>>, roster: &SignedRoster, node_id: &NodeId) -> AuthorityHandler {
     // Reserved exposure whose approvals expired is released even if the
     // coordinator that reserved it is gone.
     oic_authorization_state::spawn_approval_expiry_sweep(&authority, Duration::from_secs(5));
     let roster = roster.clone();
     let node_id = node_id.clone();
-    Ok(Arc::new(move |from: &NodeId, frame: &[u8]| {
+    Arc::new(move |from: &NodeId, frame: &[u8]| {
         // Decoding is the server's job; this closure only routes.
         let _ = AuthorityRequest::decode(frame, 0, MAX_BODY_LEN);
         AuthorityRpcServer::new(authority.as_ref(), &roster, &node_id)?.handle(from, frame)
-    }))
+    })
+}
+
+/// Read a canonical file kept outside a node directory, with the same
+/// private-mode checks as the node's own files.
+fn read_outside<T: serde::de::DeserializeOwned>(path: &Path) -> OicResult<T> {
+    let dir = path.parent().ok_or_else(|| OicError::invalid_request(format!("{} has no directory", path.display())))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| OicError::invalid_request(format!("{} has no file name", path.display())))?;
+    files::read_canonical(dir, name)
+}
+
+/// The witness's trust anchors from its node directory. It keeps the whole
+/// roster chain in `roster-chain.bin` (a witness must validate every epoch
+/// from genesis) and appends the next epoch when `readmit` staged one, only
+/// after the extended chain validates at `now`.
+/// Development honesty: each epoch's committed hash is its own roster hash,
+/// as everywhere else in this runner; a production witness takes them from
+/// the authority's ordered activations.
+fn witness_trust(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, now: UnixSeconds) -> OicResult<WitnessTrust> {
+    let mut chain: Vec<SignedRoster> = files::read_canonical(dir, "roster-chain.bin")?;
+    let last = chain.last().ok_or_else(|| OicError::invalid_request("roster-chain.bin is empty"))?.body.roster_epoch;
+    let extended = roster.body.roster_epoch == last + 1;
+    if extended {
+        chain.push(roster.clone());
+    } else if roster.body.roster_epoch != last || chain.last().map(|r| roster_hash(&r.body)).transpose()? != Some(roster_hash(&roster.body)?) {
+        return Err(OicError::new(ErrorCode::RosterMismatch, "the witness missed a roster epoch; restore its roster chain"));
+    }
+    let authority_key = ed25519_dalek::VerifyingKey::from_bytes(&files::read_key32(dir, "authority.pub")?)
+        .map_err(|_| OicError::invalid_request("authority.pub is not a valid Ed25519 point"))?;
+    let trust = WitnessTrust {
+        institution_id: files::institution(),
+        environment_id: files::environment(),
+        witness_id: files::node_id(provision::WITNESS),
+        admins: admins.clone(),
+        committed_roster_hashes: chain.iter().map(|r| Ok((r.body.roster_epoch, roster_hash(&r.body)?))).collect::<OicResult<_>>()?,
+        rosters: chain,
+        authority: ServiceKey { node_id: files::node_id(provision::AUTHORITY), key_id: files::authority_key_id(), key: authority_key },
+        audits: vec![],
+        operations: None,
+        policy_admin_keys: admin_keys(admins)?,
+        policy_admin_quorum: admins.threshold as u8,
+    };
+    trust.validate(now)?;
+    if extended {
+        files::replace_canonical(&dir.join("roster-chain.bin"), &trust.rosters)?;
+    }
+    Ok(trust)
+}
+
+/// Follow the authority's checkpoints until SIGTERM/SIGINT, retaining the
+/// synced journal floor and newest authority checkpoint in `retained` after
+/// every change (floor first, each file replaced atomically).
+async fn run_witness(
+    context: cruntime::Context,
+    transport: Transport,
+    trust: WitnessTrust,
+    floor: JournalFloor,
+    retained: &Path,
+    node_id: &NodeId,
+) -> OicResult<()> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let witness = Witness::open(context.child("witness"), "witness".into(), trust, floor, clock.now()).await?;
+    let (publish, mut progress) = tokio::sync::watch::channel(WitnessProgress {
+        floor: witness.floor(),
+        quarantined: witness.quarantined(),
+        authority_checkpoint: witness.authority_checkpoint().cloned(),
+    });
+    let (stop, stopped) = oneshot::channel();
+    let follower = tokio::spawn(follow_witness(transport, witness, clock, stopped, publish));
+    eprintln!("oic-node: {node_id} up as Witness (DEVELOPMENT topology)");
+    let retain = async {
+        while progress.changed().await.is_ok() {
+            let current = progress.borrow_and_update().clone();
+            files::replace_canonical(&retained.join("floor"), &current.floor)?;
+            if let Some(checkpoint) = &current.authority_checkpoint {
+                files::replace_canonical(&retained.join("authority-checkpoint"), checkpoint)?;
+            }
+            if current.quarantined {
+                eprintln!("oic-node: {node_id} QUARANTINED: conflicting signed checkpoints retained as evidence");
+            }
+        }
+        OicResult::Ok(())
+    };
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| OicError::internal(format!("installing the SIGTERM handler failed: {e}")))?;
+    let retained = tokio::select! {
+        _ = sigterm.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        result = retain => result,
+    };
+    eprintln!("oic-node: {node_id} stopping");
+    let _ = stop.send(());
+    let followed = follower.await.map_err(|_| OicError::internal("the witness follower panicked"))?;
+    retained?;
+    followed.map(|_| ())
 }
 
 /// Start the operator node API for this node on `address`. A signer serves

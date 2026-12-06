@@ -22,7 +22,8 @@ use std::path::Path;
 pub const SIGNERS: usize = 3;
 pub const GATEWAY: usize = 3;
 pub const AUTHORITY: usize = 4;
-pub const NODES: usize = 5;
+pub const WITNESS: usize = 5;
+pub const NODES: usize = 6;
 
 fn random_key() -> SigningKey {
     let mut bytes = [0u8; 32];
@@ -44,9 +45,12 @@ fn public(key: &SigningKey) -> PublicKey {
 /// listen address per node; the roster is signed over exactly those.
 ///
 /// Also writes `out/admin-ceremony/` (the dev admin keys; signer domain `i`
-/// is administered by `dev-admin-{i % 3 + 1}`) and `out/halt-floors/node-N`
+/// is administered by `dev-admin-{i % 3 + 1}`), `out/halt-floors/node-N`
 /// (each signer's halt floor, initially 0) for `oic-node halt` and
-/// `oic-node run --halt-floor`.
+/// `oic-node run --halt-floor`, and `out/witness-retained/` (the witness's
+/// journal floor and the authority's commit-0 checkpoint) for
+/// `oic-node run --retained` on the witness and `--witness-checkpoint` on the
+/// authority (RFC 0003 §6.2, §12).
 pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicResult<()> {
     if addresses.len() != NODES {
         return Err(OicError::invalid_request(format!("the reference topology has {NODES} nodes; got {} addresses", addresses.len())));
@@ -96,7 +100,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             consensus_key: None,
             attestation_key: (i < SIGNERS).then(|| public(&attestation_keys[i])),
             address: addresses[i],
-            peer_class: PeerClass::Primary,
+            peer_class: if i == WITNESS { PeerClass::Secondary } else { PeerClass::Primary },
             participant_keys: if i < SIGNERS {
                 BTreeMap::from([(files::participant(i), public(&peer_keys[i]))])
             } else {
@@ -152,6 +156,8 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             acl(10, vec![oic_membership::Role::Gateway, oic_membership::Role::Signer], vec![oic_membership::Role::Gateway, oic_membership::Role::Signer]),
             acl(12, vec![oic_membership::Role::Gateway, oic_membership::Role::Authority], vec![oic_membership::Role::Gateway, oic_membership::Role::Authority]),
             acl(20, vec![oic_membership::Role::Signer], vec![oic_membership::Role::Signer]),
+            // RFC 0003 §6.2: the authority publishes checkpoints to the witness.
+            acl(30, vec![oic_membership::Role::Authority], vec![oic_membership::Role::Witness]),
         ],
         tolerated_domain_compromises: 1,
         activation: Activation { not_before: now, authority_commit_reference: None },
@@ -224,6 +230,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
                 // Seals the gateway content store (Class C) at rest.
                 oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
             }
+            Role::Witness => {
+                files::write_secret(&dir.join("authority.pub"), &authority_key.verifying_key().to_bytes())?;
+                files::write_canonical(&dir.join("roster-chain.bin"), &vec![roster.clone()])?;
+            }
         }
     }
     // DEVELOPMENT ONLY: keep the admin credential keys beside the topology
@@ -243,6 +253,22 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     for index in 0..SIGNERS {
         files::write_canonical(&floors.join(format!("node-{index}")), &0u64)?;
     }
+    // What the witness retains outside the authority's domain: its journal
+    // floor and the newest authority checkpoint it recorded, which the
+    // authority must reopen against. Seed both at genesis: an empty journal,
+    // and the authority's signed checkpoint of its commit-0 state.
+    let retained = out.join("witness-retained");
+    files::private_dir(&retained)?;
+    files::write_canonical(&retained.join("floor"), &oic_service_witness::JournalFloor::EMPTY)?;
+    let authority_dir = out.join(format!("node-{AUTHORITY}"));
+    let authority = crate::open_authority(
+        &authority_dir.join("authority.json"),
+        None,
+        &admins,
+        authority_key.clone(),
+        oic_at_rest::AtRestKey::load(authority_dir.join("storage.key"))?,
+    )?;
+    files::write_canonical(&retained.join("authority-checkpoint"), &authority.checkpoint()?)?;
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
     println!("roster hash {}", hash.to_hex());
     Ok(())
@@ -332,5 +358,59 @@ mod tests {
             foreign.material_enrollment = oic_policy_kernel::sign_material_enrollment(foreign.material_enrollment, &admins).unwrap();
             assert_eq!(open(foreign), Err(ErrorCode::InvalidRequest));
         }
+    }
+
+    /// Audit 0003-05 (RFC 0003 §6.2, §12): provision adds a secondary witness
+    /// that may only receive channel 30 from the authority, seeds the retained
+    /// authority checkpoint the authority's first open accepts, and the
+    /// witness's trust follows the roster chain across a readmit. An
+    /// authority store rolled back below the retained checkpoint is refused.
+    #[test]
+    fn provisioned_witness_retains_the_checkpoint_the_authority_reopens_against() {
+        let out = provisioned();
+        let base = out.path();
+        let witness_dir = base.join(format!("node-{WITNESS}"));
+        let roster: SignedRoster = files::read_canonical(&witness_dir, "roster.bin").unwrap();
+        let witness = roster.node(&files::node_id(WITNESS)).unwrap();
+        assert_eq!((witness.roles.as_slice(), witness.peer_class), ([oic_membership::Role::Witness].as_slice(), PeerClass::Secondary));
+        assert!(roster.allows(30, &files::node_id(AUTHORITY), &files::node_id(WITNESS)));
+        assert!(!roster.allows(30, &files::node_id(GATEWAY), &files::node_id(WITNESS)));
+        assert!(!roster.allows(20, &files::node_id(0), &files::node_id(WITNESS)));
+
+        let (threshold, credentials) = files::read_canonical(&witness_dir, "admins.bin").unwrap();
+        let admins = AdminTrust { threshold, credentials };
+        let retained = base.join("witness-retained");
+        let seeded: oic_authorization_state::SignedCheckpoint = files::read_canonical(&retained, "authority-checkpoint").unwrap();
+        assert_eq!(files::read_canonical::<oic_service_witness::JournalFloor>(&retained, "floor").unwrap(), oic_service_witness::JournalFloor::EMPTY);
+        let authority_dir = base.join(format!("node-{AUTHORITY}"));
+        let key = || SigningKey::from_bytes(&files::read_key32(&authority_dir, "authority.key").unwrap());
+        let storage = || oic_at_rest::AtRestKey::load(authority_dir.join("storage.key")).unwrap();
+        let store = authority_dir.join("authority.json");
+        let stale = std::fs::read(&store).unwrap();
+        let stale_hwm = std::fs::read(authority_dir.join("authority.json.hwm")).unwrap();
+        let reopened = crate::open_authority(&store, Some(&seeded), &admins, key(), storage()).unwrap().checkpoint().unwrap();
+        assert!(reopened.body.commit_sequence > seeded.body.commit_sequence);
+        // The witness retained the newer checkpoint; restoring the whole store
+        // to its provisioned bytes is now refused.
+        std::fs::write(&store, &stale).unwrap();
+        std::fs::write(authority_dir.join("authority.json.hwm"), &stale_hwm).unwrap();
+        let refused = crate::open_authority(&store, Some(&reopened), &admins, key(), storage()).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::RecoveryRequired);
+
+        let now = UnixSeconds(1_000);
+        crate::witness_trust(&witness_dir, &roster, &admins, now).unwrap();
+        crate::readmit::readmit(base, UnixSeconds(1_001)).unwrap();
+        let next: SignedRoster = files::read_canonical(&witness_dir, "roster.bin").unwrap();
+        let trust = crate::witness_trust(&witness_dir, &next, &admins, UnixSeconds(1_001)).unwrap();
+        assert_eq!(trust.rosters.len(), 2, "the witness appends the readmitted epoch to its chain");
+        // A witness that skipped an epoch refuses to start, and an unsigned
+        // next epoch is refused without being added to the chain.
+        let mut skipped = next.clone();
+        skipped.body.roster_epoch += 2;
+        assert_eq!(crate::witness_trust(&witness_dir, &skipped, &admins, UnixSeconds(1_001)).err().unwrap().code, ErrorCode::RosterMismatch);
+        let mut forged = next.clone();
+        forged.body.roster_epoch += 1;
+        assert!(crate::witness_trust(&witness_dir, &forged, &admins, UnixSeconds(1_001)).is_err());
+        assert_eq!(files::read_canonical::<Vec<SignedRoster>>(&witness_dir, "roster-chain.bin").unwrap().len(), 2);
     }
 }

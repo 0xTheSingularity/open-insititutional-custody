@@ -372,7 +372,11 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
             && operations.environment_id.as_ref() == Some(&trust.environment_id),
         "offline operations scope mismatch",
     )?;
-    operations.verify(&trust.operations.key)?;
+    let key = trust
+        .operations
+        .as_ref()
+        .ok_or_else(|| invalid("offline export verification needs the operations key"))?;
+    operations.verify(&key.key)?;
     for entry in &operations.journal {
         require(
             entry.body.institution_id == trust.institution_id
@@ -382,7 +386,7 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
     }
     for event in &operations.events {
         require(
-            event.signing_key_id == trust.operations.key_id
+            event.signing_key_id == key.key_id
                 && event.body.institution_id == trust.institution_id
                 && event.body.environment_id == trust.environment_id,
             "offline lifecycle scope or key mismatch",
@@ -392,7 +396,7 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
         operations
             .checkpoints
             .iter()
-            .all(|c| c.reconciler_key_id == trust.operations.key_id),
+            .all(|c| c.reconciler_key_id == key.key_id),
         "offline reconciler key identity mismatch",
     )
 }

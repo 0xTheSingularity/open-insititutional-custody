@@ -141,7 +141,7 @@ pub fn trust() -> WitnessTrust {
         rosters: vec![genesis, next],
         authority: service(60, 0, "receipt-key"),
         audits: vec![service(61, 0, "audit-key")],
-        operations: service(62, 1, "operations-key"),
+        operations: Some(service(62, 1, "operations-key")),
         policy_admin_keys: vec![(
             CredentialId::unchecked("policy-admin"),
             key(2).verifying_key(),

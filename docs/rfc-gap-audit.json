@@ -254,10 +254,11 @@
         {
           "id": "0003-05",
           "section": "§6.2, §9, §10, §12, T08",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "Nothing publishes authority checkpoints to witnesses (consumer exists, no producer); node-runner opens the store without witness rollback detection; D1 reference topology has no witness node though §12 requires one.",
-          "evidence": ["crates/authorization-state/src/authority.rs:265", "services/node-runner/src/main.rs:290", "services/node-runner/src/provision.rs:100-102"]
+          "evidence": ["crates/authorization-state/src/authority.rs:265", "services/node-runner/src/main.rs:290", "services/node-runner/src/provision.rs:100-102"],
+          "fixed_in": "Closed (0003-05): signer-net witness::publish_checkpoints sends the D1 authority's signed checkpoint to every roster witness on channel 30 (named recipients, resent each tick since mailboxes drop); follow_witness now reports the newest retained checkpoint in WitnessProgress::authority_checkpoint (services/signer-net/src/witness.rs). The reference topology has a witness: oic-node provision writes six nodes (node-5: secondary witness, channel-30 ACL authority->witness) and <topology>/witness-retained/{floor,authority-checkpoint}; the authority runs with --witness-checkpoint and opens its store with FileAuthorityStore::open_with_witness, publishing checkpoints every 5 s; the witness runs with --retained, keeps its roster chain from genesis, and atomically rewrites the retained floor and checkpoint after every synced record (services/node-runner/src/main.rs open_authority, witness_trust, run_witness; provision.rs). WitnessTrust.operations became optional so a checkpoint-only witness needs no reconciler key. Tests: authority_publishes_checkpoints_the_witness_retains_for_rollback_detection (real Authority over production sockets; a whole-directory store rollback passes FileAuthorityStore::open but open_with_witness refuses it), provisioned_witness_retains_the_checkpoint_the_authority_reopens_against, and the ignored real-process provisioned_topology_converges_across_real_processes (witness follows the authority across restarts and the readmit roll; an authority restored from its provisioned store refuses to start)."
         },
         {
           "id": "0003-06",

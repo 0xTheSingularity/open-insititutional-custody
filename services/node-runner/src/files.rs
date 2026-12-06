@@ -19,6 +19,7 @@ pub enum Role {
     Signer,
     Gateway,
     Authority,
+    Witness,
 }
 
 impl Role {
@@ -27,6 +28,7 @@ impl Role {
             Role::Signer => oic_membership::Role::Signer,
             Role::Gateway => oic_membership::Role::Gateway,
             Role::Authority => oic_membership::Role::Authority,
+            Role::Witness => oic_membership::Role::Witness,
         }
     }
 }
@@ -111,7 +113,8 @@ pub fn role_of(index: usize) -> Role {
     match index {
         0..=2 => Role::Signer,
         3 => Role::Gateway,
-        _ => Role::Authority,
+        4 => Role::Authority,
+        _ => Role::Witness,
     }
 }
 

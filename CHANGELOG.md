@@ -44,6 +44,14 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   publishes it on `Running::equivocations`. The witness export carries it in
   `ExportArtifacts::equivocations`, and `verify_export` names the faulty
   replicas in `Reconstruction::equivocating_replicas`.
+- Signer network: the D1 authority publishes its signed checkpoints to the
+  witness (`witness::publish_checkpoints`), and the reference topology now
+  has six nodes: `node-5` is a witness. `oic-node provision` takes six
+  `--address` values and writes `<topology>/witness-retained/`; the
+  authority requires `run --witness-checkpoint <file>` and refuses to open a
+  store older than the witness's retained checkpoint; the witness requires
+  `run --retained <dir>`. Existing node-runner directories must be
+  provisioned again. `WitnessTrust::operations` is now optional.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer

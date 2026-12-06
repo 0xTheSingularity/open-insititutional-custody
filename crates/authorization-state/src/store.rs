@@ -158,8 +158,28 @@ impl FileAuthorityStore {
     /// independently held, authority-signed checkpoint, and identical to it
     /// at the same commit sequence.
     pub fn open_with_witness(path: impl AsRef<Path>, witness: &SignedCheckpoint, authority_pubkey: &VerifyingKey) -> OicResult<Self> {
+        Self::open_keyed_with_witness(path.as_ref(), witness, authority_pubkey, None)
+    }
+
+    /// Open a sealed snapshot (as [`FileAuthorityStore::open_sealed`]) with
+    /// the witness checks of [`FileAuthorityStore::open_with_witness`].
+    ///
+    /// Use this for an authority whose state is Class C at rest and whose
+    /// rollback floor is held by a witness: `services/node-runner` opens the
+    /// D1 authority this way with its `storage.key` and the witness's
+    /// retained checkpoint.
+    pub fn open_sealed_with_witness(
+        path: impl AsRef<Path>,
+        witness: &SignedCheckpoint,
+        authority_pubkey: &VerifyingKey,
+        key: oic_at_rest::AtRestKey,
+    ) -> OicResult<Self> {
+        Self::open_keyed_with_witness(path.as_ref(), witness, authority_pubkey, Some(key))
+    }
+
+    fn open_keyed_with_witness(path: &Path, witness: &SignedCheckpoint, authority_pubkey: &VerifyingKey, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
         verify_checkpoint(witness, authority_pubkey)?;
-        let store = Self::open(path, Some(witness.body.commit_sequence))?;
+        let store = Self::open_keyed(path, Some(witness.body.commit_sequence), key)?;
         {
             let st = store.state.lock();
             if st.commit_sequence == witness.body.commit_sequence && state_hash(&st)? != witness.body.state_hash {

@@ -88,7 +88,7 @@ async fn floor_after(
 ) -> WitnessProgress {
     timeout(Duration::from_secs(10), async {
         loop {
-            let value = *progress.borrow_and_update();
+            let value = progress.borrow_and_update().clone();
             assert!(
                 value.floor.records <= records,
                 "unexpected durable witness record"
@@ -139,6 +139,7 @@ fn real_socket_witness_rejects_bad_frames_retains_equivocation_and_reopens_at_in
         let (publish, mut progress) = watch::channel(WitnessProgress {
             floor: JournalFloor::EMPTY,
             quarantined: false,
+            authority_checkpoint: None,
         });
         let follower = tokio::spawn(follow_witness(
             transport,
@@ -261,5 +262,143 @@ fn real_socket_witness_rejects_bad_frames_retains_equivocation_and_reopens_at_in
         // follow_witness owns shutdown; a clean stop must release its listener.
         let _released =
             TcpListener::bind(address).expect("witness listener leaked after clean stop");
+    });
+}
+
+/// Audit 0003-05 (RFC 0003 §6.2, §9, §10, T08): a real D1 `Authority`
+/// publishes its signed checkpoints over production sockets with
+/// `publish_checkpoints`; the witness records each new one and exposes the
+/// newest in `WitnessProgress::authority_checkpoint`. Restoring the
+/// authority's whole store directory (snapshot and high-water mark) to before
+/// the last commit passes the local-only open, but `open_with_witness`
+/// against the witness's retained checkpoint refuses it.
+#[test]
+fn authority_publishes_checkpoints_the_witness_retains_for_rollback_detection() {
+    use ed25519_dalek::Signer as _;
+    use oic_authorization_state::{
+        Authority, AuthorityConfig, AuthorityStore as _, FileAuthorityStore, FreezeProposal, FreezeScope,
+    };
+    use oic_service_signer_net::witness::publish_checkpoints;
+
+    let runtime_config = runtime::Config::default();
+    let storage = runtime_config.storage_directory().to_owned();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(storage);
+    let disk = tempfile::tempdir().unwrap();
+    let live = disk.path().join("authority");
+    std::fs::create_dir(&live).unwrap();
+    let store_path = live.join("authority.json");
+    runtime::Runner::new(runtime_config).start(|context| async move {
+        let trust = socket_trust();
+        let clock = Arc::new(ManualClock::new(NOW.0));
+        let responder = (CredentialId::unchecked("responder"), key(5));
+        let open_authority = || {
+            let store = Arc::new(FileAuthorityStore::open(&store_path, None).unwrap());
+            let fence = store.read(|s| s.fence_token).unwrap();
+            Arc::new(
+                Authority::open(
+                    store,
+                    fence,
+                    AuthorityConfig {
+                        institution_id: trust.institution_id.clone(),
+                        environment_id: trust.environment_id.clone(),
+                        authority_key_id: trust.authority.key_id.clone(),
+                        admin_keys: trust.policy_admin_keys.clone(),
+                        admin_quorum: 1,
+                        freeze_responders: vec![(responder.0.clone(), responder.1.verifying_key())],
+                        release_receipt_ttl_seconds: 60,
+                        max_clock_skew_seconds: 30,
+                    },
+                    key(60),
+                    clock.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let authority = open_authority();
+        assert_eq!(authority.verifying_key(), trust.authority.key);
+
+        let authority_transport = Transport::start(context.child("authority_transport"), config(&trust, 0)).unwrap();
+        let witness_transport = Transport::start(context.child("witness_transport"), config(&trust, 3)).unwrap();
+        let witness = Witness::open(context.child("journal"), "publish_witness".into(), trust.clone(), JournalFloor::EMPTY, NOW).await.unwrap();
+        let (stop_witness, witness_stopped) = oneshot::channel();
+        let (publish, mut progress) =
+            watch::channel(WitnessProgress { floor: JournalFloor::EMPTY, quarantined: false, authority_checkpoint: None });
+        let follower = tokio::spawn(follow_witness(witness_transport, witness, clock.clone(), witness_stopped, publish));
+        let (stop_publisher, publisher_stopped) = oneshot::channel();
+        let publisher = tokio::spawn(publish_checkpoints(
+            authority_transport.sender(),
+            trust.rosters[1].clone(),
+            node_id(0),
+            {
+                let authority = authority.clone();
+                move || authority.checkpoint()
+            },
+            Duration::from_millis(200),
+            publisher_stopped,
+        ));
+        let retained = |progress: &mut watch::Receiver<WitnessProgress>, sequence: u64| {
+            let mut progress = progress.clone();
+            async move {
+                timeout(Duration::from_secs(300), async {
+                    loop {
+                        let current = progress.borrow_and_update().authority_checkpoint.clone();
+                        if let Some(checkpoint) = current.filter(|c| c.body.commit_sequence == sequence) {
+                            return checkpoint;
+                        }
+                        progress.changed().await.expect("witness follower stopped");
+                    }
+                })
+                .await
+                .expect("witness never retained the published checkpoint")
+            }
+        };
+        // Authority::open itself commits (fence and epoch), so its first
+        // checkpoint is already past commit 0.
+        let opened = authority.checkpoint().unwrap();
+        assert_eq!(retained(&mut progress, opened.body.commit_sequence).await, opened);
+
+        // Snapshot the authority's whole store directory, then commit a freeze.
+        let snapshot = disk.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        for entry in std::fs::read_dir(&live).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
+        }
+        let proposal = FreezeProposal::new(trust.institution_id.clone(), trust.environment_id.clone(), FreezeScope::Global, responder.0.clone(), "incident");
+        let signature = SignatureBytes {
+            scheme: SchemeId::Ed25519Pure,
+            bytes: responder.1.sign(proposal.hash().unwrap().as_ref()).to_bytes().to_vec().into(),
+        };
+        let frozen = authority.freeze(FreezeScope::Global, responder.0.clone(), "incident", &signature).unwrap();
+        assert!(frozen > opened.body.commit_sequence);
+        let latest = retained(&mut progress, frozen).await;
+        assert_eq!(latest, authority.checkpoint().unwrap());
+
+        stop_publisher.send(()).unwrap();
+        timeout(Duration::from_secs(10), publisher).await.unwrap().unwrap().unwrap();
+        stop_witness.send(()).unwrap();
+        let witness = timeout(Duration::from_secs(10), follower).await.unwrap().unwrap().unwrap();
+        assert_eq!(witness.authority_checkpoint(), Some(&latest));
+        assert!(!witness.quarantined());
+        drop(witness);
+        drop(authority);
+        authority_transport.shutdown().await.unwrap();
+
+        // Control: the live store reopens against the retained checkpoint.
+        FileAuthorityStore::open_with_witness(&store_path, &latest, &trust.authority.key).unwrap();
+        // Whole-directory rollback: snapshot and high-water mark restored together.
+        for entry in std::fs::read_dir(&snapshot).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), live.join(entry.file_name())).unwrap();
+        }
+        FileAuthorityStore::open(&store_path, None).expect("a local-only open cannot see a whole-disk rollback");
+        let refused = FileAuthorityStore::open_with_witness(&store_path, &latest, &trust.authority.key).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::RecoveryRequired);
     });
 }
