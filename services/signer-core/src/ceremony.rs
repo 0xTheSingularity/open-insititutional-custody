@@ -191,7 +191,10 @@ fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> Oi
         .create(dir)
         .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
     write_private(&share_path, sealed.as_slice())?;
-    write_private(&descriptor_path, &canonical_bytes(descriptor)?)
+    write_private(&descriptor_path, &canonical_bytes(descriptor)?)?;
+    // Persist the new directory entry too, before a refresh erases the old
+    // epoch; otherwise a power cut can leave neither epoch loadable.
+    std::fs::File::open(key_store).and_then(|f| f.sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))
 }
 
 /// Erase the stored copy of a share a refresh retired: the descriptor

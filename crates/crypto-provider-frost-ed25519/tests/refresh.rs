@@ -6,6 +6,7 @@
 //! the code under test.
 
 use oic_crypto_provider::*;
+use oic_crypto_provider_frost_ed25519::user_share::UserShareKey;
 use oic_crypto_provider_frost_ed25519::*;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
@@ -267,4 +268,39 @@ fn descriptor_declares_refresh_and_repair_but_one_instance_cannot_run_them() {
     let c = ceremony(&["v1", "v2", "v3"], 2, 2);
     assert_eq!(vs[0].refresh_shares(&c).unwrap_err().code, ErrorCode::UnsupportedCapability);
     assert_eq!(vs[0].recover_or_replace(&c).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn user_deals_are_frozen_until_the_refresh_installs() {
+    // A user deal that lands after round 3 would leave the refresh installing
+    // over per-user shares it never re-dealt, so deals wait for the install.
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let root = RootId::from_canonical_address("refresh-freeze").unwrap();
+    let old = UserShareKey::derive(&root, &ShareSecret::from_prf_output([1; 32])).unwrap();
+    let new = UserShareKey::derive(&root, &ShareSecret::from_prf_output([2; 32])).unwrap();
+    let mut rng = StdRng::seed_from_u64(7);
+    let reg = old.register(&root, &mut rng).unwrap();
+    for v in &vs {
+        v.register_user(&key, &reg).unwrap();
+    }
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    let mut round1 = BTreeMap::new();
+    for v in &vs {
+        round1.insert(v.participant().clone(), v.refresh_part1(&c).unwrap());
+    }
+    let others = |me: &ParticipantId| -> BTreeMap<ParticipantId, Bytes> { round1.iter().filter(|(k, _)| *k != me).map(|(k, b)| (k.clone(), b.clone())).collect() };
+    let deal = old.rotation_deal(&new, &vs[0].user_view(&key, &root).unwrap(), &mut rng).unwrap();
+    let accept = |v: &FrostEd25519Provider| v.accept_user_deal(&key, &deal.public, &deal.shares[v.participant()]);
+    assert_eq!(accept(&vs[0]).unwrap_err().code, ErrorCode::ResourceConflict, "frozen during the rounds");
+    let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
+    for v in &vs {
+        for (to, pkg) in v.refresh_part2(&key, &others(v.participant())).unwrap() {
+            inbox.entry(to).or_default().insert(v.participant().clone(), pkg);
+        }
+    }
+    let share = vs[0].refresh_part3(&key, &others(vs[0].participant()), &inbox[vs[0].participant()]).unwrap();
+    assert_eq!(accept(&vs[0]).unwrap_err().code, ErrorCode::ResourceConflict, "frozen until the new epoch loads");
+    vs[0].load_share(&share.descriptor, vs[0].participant(), &share.sealed_share).unwrap();
+    accept(&vs[0]).unwrap();
 }

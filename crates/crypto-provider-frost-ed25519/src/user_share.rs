@@ -1629,6 +1629,9 @@ impl FrostEd25519Provider {
             key_holders: Vec::new(),
         };
         let mut users = self.users.lock();
+        if escrow.is_some() {
+            self.refuse_during_refresh(key_id)?;
+        }
         let slot = (key_id.clone(), registration.root_id);
         if users.contains_key(&slot) {
             return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
@@ -1691,6 +1694,7 @@ impl FrostEd25519Provider {
     /// a network-delegated user (`UnsupportedCapability`).
     pub fn complete_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
         let mut users = self.users.lock();
+        self.refuse_during_refresh(key_id)?;
         let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
         let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
         let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
@@ -1748,6 +1752,7 @@ impl FrostEd25519Provider {
     /// the updated view. Test: `rotation_keeps_the_address_and_refuses_the_old_share`.
     pub fn accept_user_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<UserKeyView> {
         let mut users = self.users.lock();
+        self.refuse_during_refresh(key_id)?;
         let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
         verify_user_signature(rec.view.user_point.as_slice(), &deal_statement(&deal.root_id, &deal.kind, &deal.commitment), deal.authorization.as_slice())?;
         let current = point_from_bytes(rec.view.user_point.as_slice())?;

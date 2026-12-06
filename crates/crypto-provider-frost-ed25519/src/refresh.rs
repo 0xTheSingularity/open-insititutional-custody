@@ -65,6 +65,7 @@
 //! quorum must not be able to rebuild it.
 
 use crate::{frost_err, not_found, participant_identifier, DkgRound1, DkgRound2, DkgState, FrostEd25519Provider};
+use crate::user_share::UserRecord;
 use curve25519_dalek::scalar::Scalar;
 use frost::keys::{dkg, KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::Identifier;
@@ -188,11 +189,27 @@ impl FrostEd25519Provider {
 
     /// Refuse a refresh while this validator holds per-user secret shares
     /// for the key: they would not be refreshed (see the module docs).
-    fn refuse_per_user_secrets(&self, key_id: &KeyId) -> OicResult<()> {
-        if self.users.lock().iter().any(|((k, _), rec)| k == key_id && rec.holds_secret_share()) {
+    /// Pass the held `users` lock so no user deal lands between this check
+    /// and the refresh state that freezes deals (see
+    /// [`Self::refuse_during_refresh`]).
+    fn refuse_per_user_secrets(users: &BTreeMap<(KeyId, RootId), UserRecord>, key_id: &KeyId) -> OicResult<()> {
+        if users.iter().any(|((k, _), rec)| k == key_id && rec.holds_secret_share()) {
             return Err(OicError::unsupported(format!(
                 "key {key_id} has users with per-user validator shares (rotation addend or escrow); refresh does not re-deal them, use a committee change (reshare_deal / reshare_receive)"
             )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a per-user deal or escrow change while a refresh of `key_id`
+    /// runs or waits for its new epoch to load: the refresh checked that no
+    /// per-user secret shares exist, and must not install over new ones.
+    /// Call it with the `users` lock held. Retry after the refresh loads or
+    /// aborts. Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test refresh user_deals_are_frozen_until_the_refresh_installs`.
+    pub(crate) fn refuse_during_refresh(&self, key_id: &KeyId) -> OicResult<()> {
+        let running = matches!(self.dkg.lock().get(key_id), Some(DkgState::RefreshRound1(_) | DkgState::RefreshRound2(_)));
+        if running || self.refresh_pending.lock().contains_key(key_id) {
+            return Err(OicError::resource_conflict(format!("a refresh of key {key_id} is in progress; retry once it installs or aborts")));
         }
         Ok(())
     }
@@ -235,7 +252,8 @@ impl FrostEd25519Provider {
         if ceremony.participants.iter().any(|p| !current.participants.contains(p)) {
             return Err(OicError::scope("a refresh can keep or remove members only; add members with a committee change"));
         }
-        self.refuse_per_user_secrets(&ceremony.key_id)?;
+        let users = self.users.lock();
+        Self::refuse_per_user_secrets(&users, &ceremony.key_id)?;
         let mut states = self.dkg.lock();
         if states.contains_key(&ceremony.key_id) {
             return Err(OicError::resource_conflict(format!("a ceremony for {} is already in progress", ceremony.key_id)));
@@ -299,6 +317,9 @@ impl FrostEd25519Provider {
         round1_packages: &BTreeMap<ParticipantId, Bytes>,
         round2_packages: &BTreeMap<ParticipantId, Bytes>,
     ) -> OicResult<NewShare> {
+        // Held to the end: user deals stay frozen from here until the new
+        // epoch loads (`refresh_pending`).
+        let users = self.users.lock();
         let state = {
             let mut states = self.dkg.lock();
             let st = states.remove(key_id).ok_or_else(|| not_found(format!("no refresh in progress for {key_id}")))?;
@@ -312,8 +333,8 @@ impl FrostEd25519Provider {
             return Err(OicError::internal("unreachable refresh state"));
         };
         let ceremony = &state.ceremony;
-        // A user rotation may have landed since round 1.
-        self.refuse_per_user_secrets(key_id)?;
+        // Deals were frozen since round 1; check again anyway.
+        Self::refuse_per_user_secrets(&users, key_id)?;
         let r1 = self.round1_map(ceremony, round1_packages)?;
         let mut r2 = BTreeMap::new();
         for (p, bytes) in round2_packages {
@@ -344,6 +365,10 @@ impl FrostEd25519Provider {
             Ok(NewShare { descriptor, sealed_share, public_key_package })
         })();
         kp.zeroize();
+        if let Ok(share) = &result {
+            self.refresh_pending.lock().insert(key_id.clone(), share.descriptor.key_epoch);
+        }
+        drop(users);
         result
     }
 
