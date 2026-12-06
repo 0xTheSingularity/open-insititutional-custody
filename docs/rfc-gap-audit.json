@@ -180,6 +180,21 @@
             "services/reconciler/tests/bitcoin_xrpl.rs",
             "crates/signer/tests/xrpl.rs"
           ]
+        },
+        {
+          "id": "0001-15",
+          "section": "§7.4, I9 (super wallet user share; design input is ETO's unapproved draft, owner rulings recorded in docs/super-wallet-user-share.md)",
+          "status": "partial",
+          "severity": "high",
+          "summary": "Narrowed: recovery after losing the user's factor no longer needs company escrow. FROST Ed25519 only, not audited; never use with real funds. At enrollment the user may enroll a backup factor (second wallet or passkey PRF): the client pre-deals a_u - a_backup + m_b t-of-n with VSS commitments, sealed by a mask m_b only the backup can recompute, so t validators (or the company plus the quorum, for escrow users) learn only the masked value. Exit authority order (owner ruling): W primary, acting at once or after its delay (default 24 h); the backup acts only after a strictly longer delay (default 7 days) after a fresh proof of knowledge over SW/recover/v1 bound to root_id, the network key, the current user point and the attempt, and W can cancel during that delay; completion reveals m_b, unseals the shares, retires the old point and keeps the address. The backup factor also lowers or revokes an agent capability (the share the agent holds never can), and the user's share withdraws escrow consent. Open: Naman's specialist cryptography review; ECDSA (cggmp24) user share and its recovery; a backup can be added only at enrollment, is single-use, and cannot be replaced or withdrawn; a pending primary rotation is dropped by a committee change; validator clocks and agreement on deals are not specified; per-user validator state is not persisted; departed validators' old shares stay valid for X_net unless erased; a stolen backup can lower or revoke an agent capability at once, and after a revocation the agent's (= W's) share can no longer veto the backup recovery, so for users who run an agent the backup is effectively a 7-day takeover key.",
+          "evidence": [
+            "crates/crypto-provider/src/user_share.rs (ExitAuthority, AgentCapabilityChange, RECOVER_CONTEXT, BACKUP_MASK_TAG)",
+            "crates/crypto-provider-frost-ed25519/src/user_share.rs (UserShareKey::backup_deal, register_user_with_recovery, request_/cancel_/complete_backup_recovery, accept_user_deal_at, complete_user_rotation, change_agent_capability, withdraw_escrow_consent)",
+            "crates/crypto-provider-frost-ed25519/tests/user_share.rs (ac31_*, ac35_*, agent_capability_is_lowered_or_revoked_only_with_the_backup_factor)",
+            "crates/crypto-provider/tests/user_share.rs (ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup)",
+            "docs/super-wallet-user-share.md"
+          ],
+          "note": "Validation: cargo test -p oic-crypto-provider --test user_share && cargo test -p oic-crypto-provider-frost-ed25519 --test user_share. supports_recover_or_replace in 0001-04 is about validator shares and is unchanged."
         }
       ],
       "covered": "§3.2-§3.4, §5.1-§5.4, I1/I4/I5/I7 signer checks, §8 adapter contract, §10.1-10.2/10.4-10.5, §12.1-12.2, §13.2, §13.3 idempotency and error codes, §4.3 credential distinctness."
