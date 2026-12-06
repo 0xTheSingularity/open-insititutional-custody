@@ -4975,11 +4975,13 @@ dependencies = [
 name = "oic-service-coordinator"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-chain-simulator",
@@ -4993,9 +4995,13 @@ dependencies = [
  "oic-service-authority-rpc",
  "oic-service-builder",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "parking_lot",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]
