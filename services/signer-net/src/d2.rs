@@ -26,7 +26,7 @@ use oic_service_coordinator::SignerEndpoint;
 use oic_service_signer_core::remote::RemoteSigner;
 use oic_signer::SigningMaterials;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 /// Drives one D2 issuance; see the module docs.
 pub struct FinalizedCoordinator {
@@ -43,8 +43,9 @@ fn uncertain(detail: &str) -> OicError {
 }
 
 impl FinalizedCoordinator {
-    /// `finality_timeout` bounds each wait for a submitted command to appear
-    /// in finalized state. Signers are keyed by participant id and adapters by
+    /// `finality_timeout` bounds each step's [`Submitter::submit_until`]: how
+    /// long it resubmits that step's command until its effect is finalized.
+    /// Signers are keyed by participant id and adapters by
     /// manifest id; duplicates are `InvalidRequest`.
     pub fn new(
         submitter: Submitter,
@@ -69,38 +70,52 @@ impl FinalizedCoordinator {
         Ok(Self { submitter, progress, signers: by_participant, adapters: by_adapter, clock, finality_timeout })
     }
 
-    async fn finalized(&self, done: impl Fn(&ReplicatedState) -> bool) -> OicResult<()> {
-        let mut progress = self.progress.clone();
-        let wait = async {
-            loop {
-                if done(&progress.borrow_and_update().state) {
-                    return Ok(());
-                }
-                progress.changed().await.map_err(|_| OicError::new(ErrorCode::AuthorityUnavailable, "finalized log stopped"))?;
-            }
-        };
-        tokio::time::timeout(self.finality_timeout, wait)
-            .await
-            .map_err(|_| OicError::new(ErrorCode::OrderingUnavailable, "submitted command not finalized in time"))?
-    }
-
     async fn blocking<T: Send + 'static>(call: impl FnOnce() -> OicResult<T> + Send + 'static) -> OicResult<T> {
         tokio::task::spawn_blocking(call).await.map_err(|_| OicError::internal("signer call task failed"))?
     }
 
+    /// Open the finalized session on one signer, retrying until
+    /// `finality_timeout`: each core checks its own follower's finalized view,
+    /// which can still lack the `Release` this node already sees (it refuses
+    /// with `SessionRejected` until it catches up). A session that an earlier
+    /// attempt opened, whose reply was lost, counts as opened.
+    async fn open(&self, endpoint: &Arc<RemoteSigner>, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials) -> OicResult<()> {
+        let end = Instant::now() + self.finality_timeout;
+        let mut pause = Duration::from_millis(100);
+        loop {
+            let (signer, open_body, open_materials) = (endpoint.clone(), body.clone(), materials.clone());
+            let Err(error) = Self::blocking(move || signer.open_finalized(&open_body, &open_materials)).await else { return Ok(()) };
+            let (signer, session) = (endpoint.clone(), body.signer_session_id.clone());
+            if Self::blocking(move || signer.status(&session)).await.is_ok() {
+                return Ok(());
+            }
+            if Instant::now() + pause >= end {
+                return Err(error);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(2));
+        }
+    }
+
     /// Reserve, release, sign and record one candidate.
     ///
-    /// 1. Submit `Command::Reserve(proof)` unless finalized state already
-    ///    holds its reservation, and wait for it to finalize. Replicas
-    ///    re-verify the native candidate, grants and policy themselves.
-    /// 2. Submit `Release` for the envelope's reservation and session and wait
-    ///    for a finalized `Released`: `ISSUANCE_COMMITTED`.
+    /// Each submission goes through [`Submitter::submit_until`], so a step
+    /// whose effect is already finalized is skipped, and a lost or dropped
+    /// submission is resubmitted until finalized.
+    ///
+    /// 1. Submit `Command::Reserve(proof)` until its reservation is
+    ///    finalized. Replicas re-verify the native candidate, grants and
+    ///    policy themselves.
+    /// 2. Submit `Release` for the envelope's reservation and session until
+    ///    it is finalized as released: `ISSUANCE_COMMITTED`.
     /// 3. `OpenFinalized` on every participant in `proof.envelope`'s
-    ///    participant set, wait until each prepared its share round, then
-    ///    `ReleaseFinalized` and aggregate on the first participant.
+    ///    participant set (retried while that core's own finalized view still
+    ///    lacks the release, up to `finality_timeout`), wait until each
+    ///    prepared its share round, then `ReleaseFinalized` and aggregate on
+    ///    the first participant.
     /// 4. Assemble and natively verify the signed transaction with the pinned
-    ///    adapter, submit `Command::RecordSignature` and wait for the
-    ///    finalized observation: `SIGNATURE_OBSERVED`.
+    ///    adapter, and submit `Command::RecordSignature` until the observation
+    ///    is finalized: `SIGNATURE_OBSERVED`.
     ///
     /// Refusals before step 2 (unknown participant or adapter, reservation
     /// refused or not finalized in time) return the cause and nothing was
@@ -118,11 +133,10 @@ impl FinalizedCoordinator {
         let first = endpoints.first().cloned().ok_or_else(|| OicError::invalid_request("empty participant set"))?;
 
         // 1. Reserve.
-        if !self.progress.borrow().state.authority.reservations.contains_key(&rid) {
-            self.submitter.submit(vec![Command::Reserve(Box::new(proof.clone()))]).await?;
-        }
         let reserved = rid.clone();
-        self.finalized(move |state| state.authority.reservations.contains_key(&reserved)).await?;
+        self.submitter
+            .submit_until(vec![Command::Reserve(Box::new(proof.clone()))], &self.progress, move |state| state.authority.reservations.contains_key(&reserved), self.finality_timeout)
+            .await?;
 
         // 2. Release: from here on a signature may exist.
         let release = ReleaseRequest {
@@ -137,19 +151,15 @@ impl FinalizedCoordinator {
         let is_released = move |state: &ReplicatedState| {
             state.authority.reservations.get(&released).is_some_and(|r| !matches!(r.state, ReservationState::Reserved | ReservationState::Aborted { .. }))
         };
-        if !is_released(&self.progress.borrow().state) {
-            self.submitter
-                .submit(vec![Command::Authority(Box::new(AuthorityCommand::Release { request: release }))])
-                .await
-                .map_err(|e| uncertain(&format!("release submission: {:?}", e.code)))?;
-        }
-        self.finalized(is_released).await.map_err(|e| uncertain(&format!("release finality: {:?}", e.code)))?;
+        self.submitter
+            .submit_until(vec![Command::Authority(Box::new(AuthorityCommand::Release { request: release }))], &self.progress, is_released, self.finality_timeout)
+            .await
+            .map_err(|e| uncertain(&format!("release: {:?}", e.code)))?;
 
         // 3. Sessions against finalized release evidence.
         let session = body.signer_session_id.clone();
         for endpoint in &endpoints {
-            let (endpoint, body, materials) = (endpoint.clone(), body.clone(), materials.clone());
-            Self::blocking(move || endpoint.open_finalized(&body, &materials)).await.map_err(|e| uncertain(&format!("open: {:?}", e.code)))?;
+            self.open(endpoint, &body, &materials).await.map_err(|e| uncertain(&format!("open: {:?}", e.code)))?;
         }
         let mut shares = Vec::new();
         let mut complete = None;
@@ -182,14 +192,16 @@ impl FinalizedCoordinator {
             .assemble_signed_transaction(&materials.candidate, &materials.key, std::slice::from_ref(&signature))
             .and_then(|signed| adapter.verify_signed_transaction(&signed, &materials.candidate, &materials.key))
             .map_err(|e| uncertain(&format!("native verification: {:?}", e.code)))?;
-        self.submitter
-            .submit(vec![Command::RecordSignature { reservation_id: rid.clone(), signatures: vec![signature] }])
-            .await
-            .map_err(|e| uncertain(&format!("signature submission: {:?}", e.code)))?;
         let observed = rid.clone();
-        self.finalized(move |state| state.authority.reservations.get(&observed).is_some_and(|r| r.observed_signature.is_some()))
+        self.submitter
+            .submit_until(
+                vec![Command::RecordSignature { reservation_id: rid.clone(), signatures: vec![signature] }],
+                &self.progress,
+                move |state| state.authority.reservations.get(&observed).is_some_and(|r| r.observed_signature.is_some()),
+                self.finality_timeout,
+            )
             .await
-            .map_err(|e| uncertain(&format!("signature finality: {:?}", e.code)))?;
+            .map_err(|e| uncertain(&format!("signature record: {:?}", e.code)))?;
         Ok(signed)
     }
 }

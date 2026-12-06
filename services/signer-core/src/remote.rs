@@ -61,6 +61,16 @@ impl RemoteSigner {
         }
     }
 
+    /// This core's current result for `session_id`: `Waiting` while its MPC
+    /// rounds prepare, `Accepted` once prepared, or the session's outcome. A
+    /// session the core does not hold is `NotFound`. Use it after a failed
+    /// [`Self::open_finalized`] to learn whether an earlier attempt whose reply
+    /// was lost already opened the session, as
+    /// `oic_service_signer_net::d2::FinalizedCoordinator` does.
+    pub fn status(&self, session_id: &SigningSessionId) -> OicResult<SessionResult> {
+        self.call(|request_id| SessionControl::Status { request_id, session_id: session_id.clone() })
+    }
+
     pub fn release_finalized(&self, session_id: &SigningSessionId) -> OicResult<Vec<ProtocolStep>> {
         match self.call(|request_id| SessionControl::ReleaseFinalized { request_id, session_id: session_id.clone() })? {
             SessionResult::Share(bytes) => Ok(vec![ProtocolStep::Share(bytes)]),

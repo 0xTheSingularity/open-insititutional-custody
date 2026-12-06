@@ -22,6 +22,9 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, watch};
 
+/// How long an accepted approval is resubmitted until it is finalized.
+const APPROVAL_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Provision an unpredictable session token outside this router, retain only
 /// its SHA-256 here, and use an HttpOnly cookie or an Authorization bearer.
 /// `None` cannot submit approvals; `Some` binds approval intake to that exact
@@ -93,6 +96,14 @@ impl NodeApi {
     /// pass its channel-12 events to `ProposalClient::deliver`. The local
     /// preflight still runs first; the replica preflights again and every
     /// replica re-executes. A replica's own proposer takes precedence.
+    ///
+    /// On either path `202 Accepted` means the grant passed preflight and this
+    /// node now resubmits it with `Submitter::submit_until` until it is
+    /// finalized, for up to two minutes, so a dropped request or a nullified
+    /// view does not lose it. Each such approval holds one of the eight intake
+    /// workers until then (a ninth concurrent one is `429`). Approvers read the
+    /// outcome from `/v1/node/log`; re-posting a grant that is already ordered
+    /// is refused by the preflight with `409`.
     pub fn with_forwarding(mut self, client: crate::submit::ProposalClient) -> Self {
         self.forward = Some(client);
         self
@@ -261,6 +272,7 @@ async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Re
     if grant.body.approver_credential_id != identity {
         return Err(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch));
     }
+    let intent = grant.body.intent_id.clone();
     if api.progress.has_changed().is_err() {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
     }
@@ -282,7 +294,15 @@ async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Re
     })
     .await
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::AuthorityUnavailable))??;
-    submitter.submit(vec![command]).await?;
-    drop(permit);
+    let progress = api.progress.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let ordered = move |state: &oic_replicated_authority::ReplicatedState| {
+            state.authority.ordered_approvals.as_ref().is_some_and(|a| a.grants.get(&intent).is_some_and(|grants| grants.contains_key(&identity)))
+        };
+        // The outcome is only ever read from the finalized log, by this task
+        // and by the approver; a deadline here leaves nothing half-applied.
+        let _ = submitter.submit_until(vec![command], &progress, ordered, APPROVAL_DEADLINE).await;
+    });
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "accepted": true }))).into_response())
 }

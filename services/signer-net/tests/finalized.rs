@@ -171,6 +171,10 @@ async fn boot(context: &runtime::Context, contract: &Contract, index: usize, flo
     }
 }
 
+fn host_id(contract: &Contract, index: usize) -> NodeId {
+    contract.committee.roster.body.nodes[index].node_id.clone()
+}
+
 async fn ready(hosts: &mut [ConsensusHost], contract: &Contract) {
     let frame = PeerFrameV1::encode_public(
         &RosterState {
@@ -188,9 +192,11 @@ async fn ready(hosts: &mut [ConsensusHost], contract: &Contract) {
         assert!(Instant::now() < deadline, "production TCP convergence exceeded 300s: {seen:?}");
         for (from, host) in hosts.iter().enumerate() {
             for (to, node) in contract.committee.roster.body.nodes[..hosts.len()].iter().enumerate() {
-                if from != to {
-                    // Only harmless readiness hints retry; ordered mutations
-                    // below are each submitted once to one actual proposer.
+                // Probe only paths not yet proven, so no probe outlives
+                // readiness in a custody queue.
+                if from != to && !seen.contains(&(host_id(contract, from), to)) {
+                    // Only harmless readiness hints retry here; ordered
+                    // mutations below go to one actual proposer.
                     let _ = host.sender().send(&node.node_id, 0, frame.clone()).await;
                 }
             }
@@ -433,6 +439,9 @@ async fn post_approval(api: &axum::Router, token: &str, command: &Command) -> ax
 /// releases, runs the FROST session against finalized release evidence, and
 /// orders `RecordSignature`, which every replica verifies natively before
 /// `SIGNATURE_OBSERVED`. Signer cores relay MPC rounds over channel 20.
+/// Every submission goes through `Submitter::submit_until`, which resubmits
+/// until the effect is finalized, so the test starts submitting as soon as
+/// the paths are ready, with no settling delay.
 #[test]
 fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
     struct Cleanup(std::path::PathBuf);
@@ -536,11 +545,10 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
                 hosts
             });
 
-            // Let both custody loops drain readiness probes queued meanwhile.
-            sleep(Duration::from_secs(2)).await;
-            wait_for(|| progress.borrow().floor.height > 0).await;
-            client.submit(fixture.bootstrap()).await.unwrap();
-            wait_for(|| progress.borrow().state.authority.policy.is_some()).await;
+            // No settling delay and no wait for the first block: the gateway
+            // resubmits until the bootstrap is finalized.
+            let gateway = Submitter::Gateway(client.clone());
+            gateway.submit_until(fixture.bootstrap(), &progress, |state| state.authority.policy.is_some(), Duration::from_secs(120)).await.unwrap();
             let approvals = fixture.approvals();
             assert_eq!(post_approval(&unforwarded, APPROVER_TOKENS[0], &approvals[0]).await, axum::http::StatusCode::FORBIDDEN);
             for (command, token) in approvals.iter().zip(APPROVER_TOKENS) {
