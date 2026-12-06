@@ -1,0 +1,137 @@
+# Share refresh and lost-share repair (FROST Ed25519, A33)
+
+> **Not audited; never use with real funds.** Both procedures run the
+> upstream `frost-core` 2.2.0 `keys::refresh` and `keys::repairable` code.
+> Neither that code nor this composition (state handling, sealing, the
+> ceremony wiring and its payload encryption) has had a specialist
+> cryptography review.
+
+RFC 0001 §6.1 allows `refresh_shares` and `recover_or_replace` only through
+a reviewed backend protocol, and §7.4 separates them from key replacement.
+This page covers what the FROST Ed25519 backend now does for acceptance id
+A33 ("removed signer retains old material") and what it still does not do.
+
+## What it does
+
+| Procedure | What changes | What stays | Backend calls | Ceremony |
+|---|---|---|---|---|
+| Refresh | Every share and verifying share; the key epoch goes up; members may be dropped | The group key `X_net`, the address, the threshold | `refresh_part1..3`, `run_refresh` (in process) | `CeremonyProcedure::Refresh` |
+| Repair | One lost member's share is rebuilt | Everything: same share, epoch and descriptor | `repair_part1..3`, `run_repair` (in process) | `CeremonyProcedure::Repair { helpers, target }` |
+
+`BackendDescriptor::supports_refresh` and `supports_recover_or_replace` are
+now `true` for FROST Ed25519 and stay `false` for cggmp24 and the
+development single-key backend. The single-instance trait methods
+`refresh_shares` and `recover_or_replace` still return
+`UnsupportedCapability`: both are multi-party protocols, so they run per
+participant.
+
+**Refresh** is a DKG over polynomials with a zero constant term. Each
+recipient adds the identity point to the dealer's commitment itself, so a
+dealer cannot deal a non-zero constant, and checks its sub-share against the
+commitment. A refreshed member:
+
+- refuses the old epoch from then on (`load_share` → `ResourceConflict`;
+  `Signer::load_key` → `Conflict`), and its signer core erases the stored
+  old-epoch copy once the refresh completes, so a restart loads only the
+  new share. The epoch floor lives in memory: a restored backup of the old
+  share would still load into a fresh instance (see "What is still open");
+- aborts its open sessions on the old epoch;
+- refuses a removed member as a signing peer, and a stolen old share does
+  not combine with new ones (aggregation names the culprit and returns no
+  signature).
+
+Registered super-wallet users keep their address; their `UserKeyView`
+moves to the new epoch and public key package. A validator that holds a
+per-user secret share for the key (a rotation addend or a company-escrow
+share) refuses the refresh, because refresh would leave those shares with a
+removed validator. Move such a key with the committee change
+(`reshare_deal` / `reshare_receive`), which re-deals them.
+
+**Repair** uses the repairable threshold scheme: each helper splits its
+Lagrange-weighted share into random deltas for the other helpers, each
+helper sums what it receives into one contribution for the lost member, and
+the lost member sums the contributions. The result is accepted only if it
+matches the lost member's verifying share in the public key package that
+every helper must report identically. A wrong delta or contribution aborts
+the repair but does not name who sent it.
+
+**User shares are never repaired.** A `sw-user:*` participant is refused as
+the repair target and as a helper (`ScopeMismatch`), in the backend and in
+signer-core, and a refresh ceremony that lists one is refused. Only the user
+holds `a_u`; see `docs/super-wallet-user-share.md`.
+
+## How to run it
+
+As a signer-core ceremony (production path), after
+`SignerCore::with_ceremonies(provider, key_store)` on every core:
+
+1. **Refresh.** Have the administrative quorum publish a roster with a
+   `CommitteeKind::Key` committee for the new epoch (the old participants,
+   or a subset of at least the threshold, same threshold). On one of its
+   participants call `open_ceremony(CeremonyOpen { ceremony, procedure:
+   CeremonyProcedure::Refresh, .. })`, where `ceremony` names the new epoch
+   and committee. Poll `ceremony_status` on each until `Complete`. Each core
+   journals `signer.refresh_completed` with the public key and the hash of
+   the new public key package.
+2. **Repair.** Start a replacement core for the lost participant with an
+   empty key store. On one helper call `open_ceremony` with
+   `CeremonyProcedure::Repair { helpers, target }` and the key's current
+   epoch and committee. The target journals `signer.repair_completed`, each
+   helper `signer.repair_helped`.
+
+In process (tests and development): `run_refresh(&providers, &ceremony)` and
+`run_repair(&helpers, &target, &ceremony)`.
+
+## Tests
+
+```sh
+source ~/.cargo/env
+cargo test -p oic-crypto-provider-frost-ed25519 --test refresh
+cargo test -p oic-crypto-provider-frost-ed25519 --test user_share refresh_keeps_user_addresses_and_refuses_keys_with_per_user_shares
+cargo test -p oic-service-signer-core --test ceremony
+```
+
+- `a33_refresh_keeps_the_group_key_and_old_shares_no_longer_combine`
+- `a33_refresh_that_removes_a_member_cuts_off_its_share` (also shows that
+  `t` old shares together still sign)
+- `a33_lost_share_is_repaired_by_t_helpers_and_signs` (including a tampered
+  contribution that is refused)
+- `a33_user_share_participants_are_never_refreshed_or_repaired`
+- `descriptor_declares_refresh_and_repair_but_one_instance_cannot_run_them`
+- `refresh_keeps_user_addresses_and_refuses_keys_with_per_user_shares`
+- `a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares`: three
+  in-process signer cores refresh epoch 1 → 2 and then repair a lost member
+  over signed, encrypted `mpc.ceremony` frames; checks agreement, storage,
+  erasure of the retired share, journaling, user-share refusal, and
+  signatures with `ed25519-dalek` `verify_strict`.
+
+## What is still open
+
+- **Review.** Specialist cryptography review of `frost-core` 2.2.0
+  refresh/repairable, of this composition, and of the ceremony payload
+  encryption (see `docs/signer-network.md`).
+- **A stolen threshold.** Refresh does not help when `t` or more old shares
+  were stolen: they still sign for the same key. RFC 0001 §7.4 key
+  replacement and asset migration remain the only answer, and are not
+  automated. A33's "migration required when threshold could remain
+  compromised" is an operator decision, not code.
+- **Durable epoch floor.** The provider's refusal of a retired epoch is
+  in memory. A fresh instance restored from an old backup loads the old
+  share; peers that refreshed still refuse it, but nothing on the restored
+  node does. Persisting the floor (for example in the fenced one-time-state
+  ledger) is not built.
+- **Residual copies.** A removed member's own copy of its old share, its
+  backups and disk blocks are outside this code; erasing the stored file
+  only unlinks it. The operator must destroy them.
+- **Wiring.** `oic-node` (`services/node-runner`) runs only the DKG
+  ceremony; it has no refresh or repair command, and its core loads the key
+  of the first roster committee for the chain key. The API's
+  `POST /v1/recovery-ceremonies/proposals` authorizes but does not run a
+  ceremony. Signing with a refreshed key through the signer needs a new
+  material enrollment that lists the new descriptor epoch. The ceremony test
+  runs in-process cores, not real sockets.
+- **Repair blame.** A bad contribution aborts the repair without naming the
+  helper; retry with another helper set.
+- **Per-user state.** Keys whose validators hold rotation addends or escrow
+  shares refuse refresh; use the committee change.
+- **cggmp24 (EVM)** has neither refresh nor repair.

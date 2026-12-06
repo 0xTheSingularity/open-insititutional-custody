@@ -257,6 +257,19 @@ topology converges, generates the key among the running signers and has the
 development admins enroll it at material-enrollment epoch 2. Cores load the
 key from their store at every later start.
 
+## Share refresh and lost-share repair
+
+The same channel runs a share refresh (`CeremonyProcedure::Refresh`: new
+shares, same group key, members may be dropped) and the repair of one lost
+member's share (`CeremonyProcedure::Repair { helpers, target }`) for FROST
+Ed25519 (A33). Secret payloads (refresh round-2 packages, repair deltas and
+contributions) use the same encryption as DKG dealings. A refresh needs a
+roster key committee for the new epoch; on completion each core stores and
+loads the new share, erases the stored old-epoch share, and journals
+`signer.refresh_completed`. A repair target's core must not hold the key;
+user participants (`sw-user:*`) are refused. Not audited; never use with
+real funds. Details, tests and open items: `docs/share-refresh-and-repair.md`.
+
 ## Public extensions are bounded host capabilities
 
 `ExtensionHost` binds extensions to the host's actual transport identity and

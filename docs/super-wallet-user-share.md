@@ -242,6 +242,12 @@ Seven mutations of the code were each caught by a test:
 - **The user side does not check validators' identity attestations.** The
   coordinator's `CoSignRecord::verify` does, and so does each validator for
   its peers.
+- **Share refresh (A33).** A refresh of the network key
+  (`docs/share-refresh-and-repair.md`) keeps every user's address and moves
+  the views to the new epoch, but a validator holding a rotation addend or
+  an escrow share for the key refuses it; such keys move with the committee
+  change. Lost-share repair refuses `sw-user:` participants as target or
+  helper.
 - **Departed validators.** `erase_key` clears memory. Sealed copies and
   former committees remain a risk, as ETO's draft states.
 - **Not wired in.** `crates/signer`, `services/coordinator`, and

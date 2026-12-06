@@ -159,8 +159,9 @@ under `X_u`.
 cggmp24 0.7.0 has no key refresh or resharing: its `key_refresh` module only
 regenerates aux info. RFC 0001 §6.1 and §7.4 allow refresh or resharing only
 through a reviewed backend protocol, so the construction below is **a design
-for review**. It is not in any crate and no provider declares
-`supports_refresh`.
+for review**. It is not in any crate and the cggmp24 provider does not
+declare `supports_refresh` (only FROST Ed25519 does, see
+`docs/share-refresh-and-repair.md`).
 
 ### The prototype
 
