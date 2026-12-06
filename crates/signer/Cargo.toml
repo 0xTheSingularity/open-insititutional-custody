@@ -26,4 +26,6 @@ serde_json = { workspace = true }
 oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+oic-chain-simulator = { workspace = true }
 tempfile = { workspace = true }
