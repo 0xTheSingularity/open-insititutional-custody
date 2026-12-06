@@ -32,3 +32,5 @@ oic-signer.workspace = true
 oic-service-builder.workspace = true
 oic-service-coordinator.workspace = true
 oic-service-broadcaster.workspace = true
+oic-adapter-bitcoin.workspace = true
+oic-adapter-xrpl.workspace = true
