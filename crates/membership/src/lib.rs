@@ -303,15 +303,51 @@ pub fn validate_roster(
     now: UnixSeconds,
     committed_roster_hash: Hash32,
 ) -> OicResult<()> {
+    validate(signed, admins, institution, environment, previous, Some((now, committed_roster_hash)))
+}
+
+/// Check an unsigned successor of the `active` roster before the admin
+/// quorum signs it (RFC 0003 §3.4 "Change").
+///
+/// It runs every check of [`validate_roster`] except the three that only
+/// exist after signing and ordering: the admin signatures and quorum, the
+/// authority-committed hash, and `now >= activation.not_before`. So it
+/// checks scope, versions, the epoch advancing by exactly one, the
+/// previous-roster and genesis links, the activation reference, generation
+/// fencing against `active`, placement, keys, committees, and the channel
+/// ACL. `active` must be the caller's already-validated active roster, and
+/// `admins` the trust it was validated with.
+///
+/// Use: build the next body, call this, then hand `roster_hash(&body)` to
+/// the admins to sign. The node API's `POST /v1/node/roster/proposals`
+/// calls it; `crates/membership/tests/roster.rs::proposal_validation_skips_only_signatures_commit_and_activation_time`
+/// shows what it accepts and refuses.
+pub fn validate_roster_proposal(body: &RosterBody, admins: &AdminTrust, active: &SignedRoster) -> OicResult<()> {
+    let unsigned = SignedRoster { body: body.clone(), signatures: vec![] };
+    validate(&unsigned, admins, &active.body.institution_id, &active.body.environment_id, Some(active), None)
+}
+
+/// `signed` is `Some((now, committed_roster_hash))` for an activated roster
+/// and `None` for an unsigned proposal.
+fn validate(
+    signed: &SignedRoster,
+    admins: &AdminTrust,
+    institution: &InstitutionId,
+    environment: &EnvironmentId,
+    previous: Option<&SignedRoster>,
+    activated: Option<(UnixSeconds, Hash32)>,
+) -> OicResult<()> {
     let b = &signed.body;
     if &b.institution_id != institution || &b.environment_id != environment {
         return Err(OicError::scope("roster institution or environment mismatch"));
     }
     require(b.commonware_release == COMMONWARE_RELEASE && b.wire_version == WIRE_VERSION, "unsupported roster transport version")?;
-    require(now >= b.activation.not_before, "roster activation is in the future")?;
     let hash = roster_hash(b)?;
-    if hash != committed_roster_hash {
-        return Err(OicError::new(ErrorCode::AuthorityUnavailable, "roster hash is not authority committed"));
+    if let Some((now, committed_roster_hash)) = activated {
+        require(now >= b.activation.not_before, "roster activation is in the future")?;
+        if hash != committed_roster_hash {
+            return Err(OicError::new(ErrorCode::AuthorityUnavailable, "roster hash is not authority committed"));
+        }
     }
     match previous {
         None => require(
@@ -367,7 +403,7 @@ pub fn validate_roster(
             Signature::from_slice(signature.signature.bytes.as_slice()).map_err(|_| OicError::invalid_signature("malformed administrative signature"))?;
         verifying_key(key)?.verify_strict(hash.as_ref(), &signature).map_err(|_| OicError::invalid_signature("roster signature does not verify"))?;
     }
-    if credentials.len() < usize::from(admins.threshold) {
+    if activated.is_some() && credentials.len() < usize::from(admins.threshold) {
         return Err(OicError::new(ErrorCode::ApprovalRequired, "administrative roster quorum not met"));
     }
     require(b.tolerated_domain_compromises > 0, "domain compromise tolerance must be positive")?;

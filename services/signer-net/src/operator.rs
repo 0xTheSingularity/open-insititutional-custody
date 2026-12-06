@@ -15,7 +15,10 @@
 //!    characters; generate them outside this router).
 //! 3. On a signer, add [`OperatorApi::with_signer_core`] (the same
 //!    `ipc::Client` the bridge uses). On a gateway, add
-//!    [`OperatorApi::with_content`] with its [`ContentStore`].
+//!    [`OperatorApi::with_content`] with its [`ContentStore`] (the same
+//!    `Arc` given to [`crate::Bridge::with_content`]). To accept roster
+//!    proposals, add [`OperatorApi::with_admins`] with the admin trust the
+//!    node validated its roster with.
 //! 4. Serve [`OperatorApi::router`] behind operator mTLS, never on the P2P
 //!    port. Every route needs `Authorization: Bearer <token>`; anything else
 //!    is 401. A route whose backing piece is not configured answers 404.
@@ -27,6 +30,7 @@
 //! | `GET /v1/node/health` | [`Health`] as JSON |
 //! | `GET /v1/node/metrics` | Prometheus text: Commonware registry, transport counters, core and gateway counters |
 //! | `GET /v1/node/roster` | active signed roster, its hash, converged and blocked peers |
+//! | `POST /v1/node/roster/proposals` | body: next `RosterBody` JSON; 200 `{"roster_hash", "body"}` for the admins to sign; a refusal by [`oic_membership::validate_roster_proposal`] is 400 (malformed, epoch, links, fencing) or 403 (scope) |
 //! | `GET /v1/node/sessions/{signer_session_id}` | `oic_service_signer_core::SessionSummary`, 404 if the core holds no such session |
 //! | `POST /v1/node/halt` | body: `SignedHalt` JSON; 200 `{"halted": bool}` once durable |
 //! | `GET /v1/node/audit/export?after={sequence}&limit={n}` | signed checkpoint plus up to `n` (≤ 256) journal events after `sequence` |
@@ -47,7 +51,7 @@ use axum::{
 use oic_audit::AuditLog;
 use oic_canonical_encoding::sha256;
 use oic_domain_types::*;
-use oic_membership::roster_hash;
+use oic_membership::{AdminTrust, RosterBody, roster_hash, validate_roster_proposal};
 use oic_node::{StatsReader, TransportStats};
 use oic_service_signer_core::{CoreStatus, SignedHalt, ipc};
 use serde::{Deserialize, Serialize};
@@ -77,6 +81,7 @@ pub struct OperatorApi {
     tokens: BTreeSet<Hash32>,
     core: Option<ipc::Client>,
     content: Option<Arc<ContentStore>>,
+    admins: Option<AdminTrust>,
 }
 
 struct ApiError(StatusCode, ErrorCode);
@@ -110,7 +115,7 @@ impl OperatorApi {
         if token_hashes.is_empty() || token_hashes.iter().any(|h| *h == Hash32::ZERO || *h == sha256(b"")) {
             return Err(OicError::invalid_request("operator API needs at least one non-empty token hash"));
         }
-        Ok(Self { stats, journal, tokens: token_hashes.into_iter().collect(), core: None, content: None })
+        Ok(Self { stats, journal, tokens: token_hashes.into_iter().collect(), core: None, content: None, admins: None })
     }
 
     /// Serve health, metrics, sessions, and halt from this signer-core.
@@ -125,11 +130,25 @@ impl OperatorApi {
         self
     }
 
+    /// Accept `POST /v1/node/roster/proposals`, checked against this admin
+    /// trust and the node's active roster. Without it the route answers 404.
+    ///
+    /// The route never signs or applies anything: it returns the body's
+    /// `roster_hash` for the admin quorum to sign offline, and journals
+    /// `roster.proposed` with that hash. The signed roster then goes to the
+    /// authority committee for ordering. `services/signer-net/tests/operator.rs`
+    /// shows an accepted and a refused proposal.
+    pub fn with_admins(mut self, admins: AdminTrust) -> Self {
+        self.admins = Some(admins);
+        self
+    }
+
     pub fn router(self) -> Router {
         Router::new()
             .route("/v1/node/health", get(health))
             .route("/v1/node/metrics", get(metrics))
             .route("/v1/node/roster", get(roster))
+            .route("/v1/node/roster/proposals", post(propose_roster))
             .route("/v1/node/sessions/{signer_session_id}", get(session))
             .route("/v1/node/halt", post(halt))
             .route("/v1/node/audit/export", get(export))
@@ -205,6 +224,19 @@ async fn roster(State(api): State<Arc<OperatorApi>>, headers: HeaderMap) -> Resu
         "blocked_peers": stats.blocked_peers,
     }))
     .into_response())
+}
+
+async fn propose_roster(State(api): State<Arc<OperatorApi>>, headers: HeaderMap, body: axum::body::Bytes) -> Result<Response, ApiError> {
+    api.authorize(&headers)?;
+    let admins = api.admins.as_ref().ok_or_else(not_configured)?;
+    let body: RosterBody = serde_json::from_slice(&body).map_err(|_| ApiError(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest))?;
+    validate_roster_proposal(&body, admins, api.stats.roster())?;
+    let hash = roster_hash(&body)?;
+    let commitments = [("roster_hash".to_string(), hash)].into_iter().collect();
+    api.journal
+        .append(api.stats.node_id().as_str(), "roster.proposed", commitments, Epoch(body.roster_epoch), "unsigned roster proposal validated")
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired))?;
+    Ok(Json(serde_json::json!({ "roster_hash": hash, "body": body })).into_response())
 }
 
 async fn session(State(api): State<Arc<OperatorApi>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Response, ApiError> {

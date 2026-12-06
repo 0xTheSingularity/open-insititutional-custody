@@ -172,7 +172,7 @@ fn gateway_content_store_is_sealed_content_addressed_and_journaled() {
             context.child("gateway"),
             Config {
                 roster: roster.clone(),
-                admins,
+                admins: admins.clone(),
                 previous: None,
                 institution_id: inst(),
                 environment_id: env_id(),
@@ -190,6 +190,7 @@ fn gateway_content_store_is_sealed_content_addressed_and_journaled() {
         let router = OperatorApi::new(transport.stats_reader(), journal.clone(), vec![sha256(TOKEN.as_bytes())])
             .unwrap()
             .with_content(store.clone())
+            .with_admins(admins)
             .router();
         let call = |method: &'static str, path: String, body: String| {
             let router = router.clone();
@@ -264,11 +265,41 @@ fn gateway_content_store_is_sealed_content_addressed_and_journaled() {
         // A signer-only route on a gateway answers 404.
         assert_eq!(call("POST", "/v1/node/halt".into(), "{}".into()).await.0, StatusCode::NOT_FOUND);
 
+        // POST /v1/node/roster/proposals validates an unsigned successor and
+        // returns the hash the admins sign; it never applies it.
+        let mut proposal = roster.body.clone();
+        proposal.roster_epoch = 1;
+        proposal.previous_roster_hash = hash;
+        proposal.genesis_hash = hash;
+        proposal.activation = Activation { not_before: UnixSeconds(now().0 + 3600), authority_commit_reference: Some(Hash32([7; 32])) };
+        let (status, body) = call("POST", "/v1/node/roster/proposals".into(), serde_json::to_string(&proposal).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["roster_hash"], roster_hash(&proposal).unwrap().to_hex());
+        assert_eq!(serde_json::from_value::<RosterBody>(answer["body"].clone()).unwrap(), proposal);
+        assert_eq!(transport.stats_reader().roster().body.roster_epoch, 0, "a proposal is not applied");
+        // An epoch skip or a body that is not JSON is 400; another institution's roster is 403.
+        let mut skip = proposal.clone();
+        skip.roster_epoch = 2;
+        assert_eq!(call("POST", "/v1/node/roster/proposals".into(), serde_json::to_string(&skip).unwrap()).await.0, StatusCode::BAD_REQUEST);
+        let mut foreign = proposal.clone();
+        foreign.institution_id = InstitutionId::unchecked("institution-b");
+        assert_eq!(call("POST", "/v1/node/roster/proposals".into(), serde_json::to_string(&foreign).unwrap()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call("POST", "/v1/node/roster/proposals".into(), "not json".into()).await.0, StatusCode::BAD_REQUEST);
+
         // Every write is in the signed per-node journal, in order.
         let actions: Vec<_> = journal.events_since(0, 64).unwrap().into_iter().map(|e| e.body.action).collect();
         assert_eq!(
             actions,
-            ["node.roster_applied", "gateway.request_stored", "gateway.request_stored", "attestation.recorded", "attestation.recorded", "attestation.disagreement"]
+            [
+                "node.roster_applied",
+                "gateway.request_stored",
+                "gateway.request_stored",
+                "attestation.recorded",
+                "attestation.recorded",
+                "attestation.disagreement",
+                "roster.proposed"
+            ]
         );
         transport.shutdown().await.unwrap();
     });

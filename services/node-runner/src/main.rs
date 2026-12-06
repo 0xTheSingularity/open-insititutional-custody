@@ -195,6 +195,7 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, op
         )?)),
         _ => None,
     };
+    let operator_admins = admins.clone();
     let runtime_dir = dir.join("runtime");
     let cfg = cruntime::Config::default().with_storage_directory(&runtime_dir);
     let role = config.role;
@@ -220,7 +221,7 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, op
         )?;
         let sender = transport.sender();
         let operator = match operator_listen {
-            Some(address) => Some(operator_api(&dir, address, transport.stats_reader(), journal, operator_core.clone(), content.clone()).await?),
+            Some(address) => Some(operator_api(&dir, address, transport.stats_reader(), journal, operator_admins, operator_core.clone(), content.clone()).await?),
             None => None,
         };
         let (bridge, gateway) = Bridge::new(transport, 0, core_client, authority_handler);
@@ -384,16 +385,18 @@ fn authority_handler(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, nod
 /// Start the operator node API for this node on `address`. A signer serves
 /// its signer-core's status, sessions, and halt; a gateway also serves its
 /// sealed content store (the same one its bridge serves materials from).
+/// Roster proposals are checked against the provisioned admin trust.
 async fn operator_api(
     dir: &Path,
     address: std::net::SocketAddr,
     stats: oic_node::StatsReader,
     journal: Arc<dyn oic_audit::AuditLog>,
+    admins: AdminTrust,
     core: Option<ipc::Client>,
     content: Option<Arc<oic_service_signer_net::content::ContentStore>>,
 ) -> OicResult<tokio::task::JoinHandle<()>> {
     let token = files::read_private(dir, "operator.token")?;
-    let mut api = oic_service_signer_net::operator::OperatorApi::new(stats, journal, vec![oic_canonical_encoding::sha256(&token)])?;
+    let mut api = oic_service_signer_net::operator::OperatorApi::new(stats, journal, vec![oic_canonical_encoding::sha256(&token)])?.with_admins(admins);
     if let Some(core) = core {
         api = api.with_signer_core(core);
     }
