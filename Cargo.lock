@@ -4120,6 +4120,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-adapter-xrpl"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "ed25519-dalek",
+ "hex",
+ "oic-adapter-api",
+ "oic-canonical-encoding",
+ "oic-domain-types",
+ "proptest",
+ "ripemd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "oic-approval-client"
 version = "0.1.0"
 dependencies = [

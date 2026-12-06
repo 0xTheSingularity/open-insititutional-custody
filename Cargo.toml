@@ -11,6 +11,7 @@ members = [
     "crates/adapter-sui",
     "crates/adapter-aptos",
     "crates/adapter-bitcoin",
+    "crates/adapter-xrpl",
     "crates/policy-kernel",
     "crates/authorization-state",
     "crates/replicated-authority",
