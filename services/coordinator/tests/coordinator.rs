@@ -17,6 +17,7 @@ use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_service_coordinator::*;
 use oic_signer::{envelope_body_hash, SigningMaterials};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn code<T: std::fmt::Debug>(r: OicResult<T>) -> ErrorCode {
@@ -228,6 +229,10 @@ fn cggmp_identity_seed(p: &ParticipantId) -> [u8; 32] {
     let mut seed = [0x90; 32];
     seed[..p.as_str().len().min(32)].copy_from_slice(&p.as_str().as_bytes()[..p.as_str().len().min(32)]);
     seed
+}
+
+fn cggmp_identities() -> BTreeMap<ParticipantId, [u8; 32]> {
+    (1..=3).map(pid).map(|p| (p.clone(), SigningKey::from_bytes(&cggmp_identity_seed(&p)).verifying_key().to_bytes())).collect()
 }
 
 /// EVM simulator with a cggmp24 2-of-3 threshold wallet holding ETH and an
@@ -795,4 +800,146 @@ fn coordinator_restart_over_a_file_store_recovers_after_reopen() {
     assert_eq!(recovered.iter().map(|r| r.to).collect::<Vec<_>>(), vec![LifecycleState::AbortedBeforeIssuance]);
     assert_eq!(FileOperationStore::open(&path).unwrap().lifecycle(&family), LifecycleState::AbortedBeforeIssuance, "durable");
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+}
+
+/// Rewrites a released share: `(session, honest share) -> share to send`.
+type ShareRewrite = Box<dyn Fn(&SigningSessionId, &Bytes) -> Bytes + Send + Sync>;
+
+/// Endpoint that forwards to `inner` but rewrites its released share, or,
+/// as the aggregator, blames `frame` instead of aggregating.
+struct Cheating {
+    inner: Arc<dyn SignerEndpoint>,
+    share: Option<ShareRewrite>,
+    frame: Option<ParticipantId>,
+}
+
+impl SignerEndpoint for Cheating {
+    fn participant_id(&self) -> ParticipantId {
+        self.inner.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.inner.generation()
+    }
+    fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+        self.inner.open_session(e, m, now)
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.inner.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        let steps = self.inner.release(s, r, now)?;
+        Ok(steps
+            .into_iter()
+            .map(|step| match (step, &self.share) {
+                (ProtocolStep::Share(b), Some(f)) => ProtocolStep::Share(f(s, &b)),
+                (step, _) => step,
+            })
+            .collect())
+    }
+    fn aggregate(&self, s: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        match &self.frame {
+            Some(victim) => Err(OicError::misbehaving(vec![victim.clone()], format!("invalid signature share from {victim}"))),
+            None => self.inner.aggregate(s, shares),
+        }
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.inner.abort(s)
+    }
+}
+
+/// What the lifecycle log recorded for a job that ended in identifiable abort.
+fn recorded_abort(store: &InMemoryOperationStore, family: &OperationFamilyId) -> (LifecycleState, OicError, SigningSessionId) {
+    let rec = store.operation(family).unwrap();
+    (rec.lifecycle, rec.last_error.unwrap(), rec.session_id.unwrap())
+}
+
+#[test]
+fn frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-cheat", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    // signer-2, in the middle of a three-signer set and not the aggregator,
+    // releases a share that is not the one its commitment binds.
+    let mut eps = in_process(&c.nodes);
+    eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(Box::new(|_, _| Bytes(vec![0; 32]))), frame: None });
+    let store = mem_store();
+    let coord = coordinator(&world, c, eps, store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-cheat", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+    assert_eq!(e.culprits, vec![pid(2)]);
+    let (state, recorded, session) = recorded_abort(&store, &family);
+    assert_eq!(state, LifecycleState::IssuanceUnknown);
+    assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(recorded.culprits, vec![pid(2)], "the lifecycle log names the culprit");
+    assert!(recorded.detail.contains("reported by aggregator signer-1"), "{}", recorded.detail);
+    for n in &c.nodes {
+        assert!(n.aborted(&session), "{} aborted the session", n.id);
+    }
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "released: the exposure stays outstanding");
+}
+
+/// signer-2 re-signs its own partial signature `sigma + 1` with its identity key.
+fn cggmp_cheat(session: &SigningSessionId, share: &Bytes) -> Bytes {
+    use oic_crypto_provider_cggmp24_secp256k1::wire;
+    let me = pid(2);
+    let key = SigningKey::from_bytes(&cggmp_identity_seed(&me));
+    let header = wire::RoundHeader { session_id: session, key_id: &KeyId::unchecked("key-evm-cggmp"), key_epoch: Epoch(1), from: &me, to: None, round: wire::ROUND_4 };
+    let mut sigma = wire::open_round(&key.verifying_key(), &header, share.as_slice()).unwrap().0;
+    for b in sigma.iter_mut().rev() {
+        let (v, carry) = b.overflowing_add(1);
+        *b = v;
+        if !carry {
+            break;
+        }
+    }
+    wire::seal_round(&key, &header, &sigma).unwrap()
+}
+
+#[test]
+fn evm_cggmp24_bad_partial_is_confirmed_by_the_coordinator_and_cannot_be_framed() {
+    // A: signer-2 sends a bad partial; the coordinator recomputes the culprit
+    //    from the signed transcript it relayed.
+    // B: every share is honest but aggregator signer-1 blames signer-2; the
+    //    signed transcript clears signer-2 and names signer-1.
+    for cheat_on_share in [true, false] {
+        let world = World::new();
+        let evm = evm_cggmp_chain(&world);
+        let c = &evm.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-cheat", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let mut eps = in_process(&c.nodes);
+        if cheat_on_share {
+            eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(Box::new(cggmp_cheat)), frame: None });
+        } else {
+            eps[0] = Arc::new(Cheating { inner: eps[0].clone(), share: None, frame: Some(pid(2)) });
+        }
+        let store = mem_store();
+        let coord = coordinator(&world, c, eps, store.clone()).with_participant_identities(cggmp_identities());
+        let j = job(&world, c, &pol, &intent, "cand-cheat", 1, vec![pid(1), pid(2)]);
+        let family = j.built.candidate.operation_family_id.clone();
+
+        let e = coord.execute(j).unwrap_err();
+        let (expected, how) = if cheat_on_share {
+            (pid(2), "the coordinator confirmed signer-2 from the signed transcript")
+        } else {
+            (pid(1), "aggregator signer-1 blamed signer-2 but every signed share is consistent")
+        };
+        assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+        assert_eq!(e.culprits, vec![expected.clone()], "{}", e.detail);
+        let (state, recorded, session) = recorded_abort(&store, &family);
+        assert_eq!(state, LifecycleState::IssuanceUnknown);
+        assert_eq!((recorded.code, recorded.culprits.clone()), (ErrorCode::MisbehavingParticipant, vec![expected]));
+        assert!(recorded.detail.contains(how), "{}", recorded.detail);
+        for n in c.nodes.iter().filter(|n| n.id != pid(3)) {
+            assert!(n.aborted(&session), "{} aborted the session", n.id);
+        }
+        assert_eq!(evm.sim.erc20_balance(&evm.token, &[0xde; 20]).unwrap(), 0);
+    }
 }
