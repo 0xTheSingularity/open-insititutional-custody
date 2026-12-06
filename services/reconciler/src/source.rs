@@ -32,6 +32,11 @@ pub struct IndexedBlock {
     pub state: StateReference,
     pub parent_hash: Bytes,
     pub effects: Vec<ChainEffect>,
+    /// ERC-20 `Approval` logs of successful transactions, in block order
+    /// (empty for non-EVM sources). The reconciler keeps the ones whose
+    /// owner is an enrolled address and derives
+    /// `Reconciler::allowance_inventory` from them.
+    pub approvals: Vec<oic_adapter_evm::evidence::ApprovalLog>,
 }
 
 pub trait BlockSource: Send + Sync {
@@ -113,6 +118,7 @@ impl BlockSource for EvmBlocks {
             commitment: "latest".into(),
         };
         let mut effects = Vec::new();
+        let mut approvals = Vec::new();
         for tx in b.transactions {
             let id = oic_chain_simulator::evm::tx_id(&tx.hash);
             let mut push = |index,
@@ -169,6 +175,10 @@ impl BlockSource for EvmBlocks {
                     EffectKind::Transfer,
                 );
                 for (i, log) in tx.receipt.logs.iter().enumerate() {
+                    if let Some(a) = oic_adapter_evm::evidence::parse_approval_log(&log.address, &log.topics, &log.data)? {
+                        approvals.push(a);
+                        continue;
+                    }
                     if log.topics.len() != 3 || log.topics[0] != transfer_topic0() {
                         continue;
                     }
@@ -248,6 +258,7 @@ impl BlockSource for EvmBlocks {
             state,
             parent_hash: Bytes(b.parent_hash.to_vec()),
             effects,
+            approvals,
         })
     }
 }
@@ -437,6 +448,7 @@ impl BlockSource for SolanaBlocks {
             state,
             parent_hash: Bytes(b.parent_blockhash.to_vec()),
             effects,
+            approvals: Vec::new(),
         })
     }
 }

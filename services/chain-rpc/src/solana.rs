@@ -526,7 +526,7 @@ impl BlockSource for SolanaRpcClient {
                 );
             }
         }
-        Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects })
+        Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects, approvals: Vec::new() })
     }
 
     /// Plain RPC has no historical balances: this answers only while the node

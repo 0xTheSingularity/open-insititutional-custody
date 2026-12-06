@@ -21,6 +21,7 @@ tempfile.workspace = true
 fs2 = "=0.4.3"
 
 [dev-dependencies]
+k256.workspace = true
 oic-policy-kernel.workspace = true
 oic-approval-verifier.workspace = true
 oic-crypto-provider.workspace = true

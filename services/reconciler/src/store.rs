@@ -63,6 +63,11 @@ pub struct OperationsExport {
     pub workflows: BTreeMap<WorkflowId, WorkflowRecord>,
     pub(crate) workflow_contexts: BTreeMap<WorkflowId, crate::workflow::WorkflowContext>,
     pub(crate) operations: BTreeMap<ChainTxId, OperationFamilyId>,
+    /// ERC-20 `Approval` logs whose owner is an enrolled address, per chain
+    /// profile, with the block height they were indexed at, in chain order.
+    /// Absent in snapshots written before allowance indexing.
+    #[serde(default)]
+    pub(crate) approvals: BTreeMap<ChainProfileId, Vec<(u64, oic_adapter_evm::evidence::ApprovalLog)>>,
 }
 
 impl OperationsExport {

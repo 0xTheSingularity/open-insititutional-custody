@@ -15,7 +15,7 @@ use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_evm::address::{keccak256, Address};
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, GasEstimate, L1FeeParams, L2SafetyHeads, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
 use oic_adapter_evm::{gas_limit_for_estimate, network_binding, recover_address, EvmFeeModel, ADAPTER_ID, VERSION_TYPE2};
@@ -154,6 +154,13 @@ impl EvmRpcClient {
     /// `gas_call`. A call the node cannot estimate (it would revert, or the
     /// sender cannot pay its value) fails with the node's error as
     /// `StaleEvidence`; there is no fallback gas limit.
+    ///
+    /// The bundle does not carry the sender's `allowances:` item: a node
+    /// cannot list outstanding ERC-20 allowances, so the caller inserts the
+    /// inventory from `oic_service_reconciler::Reconciler::allowance_inventory`
+    /// (indexed from this client's Approval logs) under
+    /// `oic_adapter_evm::evidence::allowances_key(&sender)` before building
+    /// or verifying. Without it the adapter refuses with `StaleEvidence`.
     pub fn build_evidence(&self, senders: &[Address], contracts: &[Address], gas_call: Option<&EvmGasCall>, commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.block_by_tag(tag(commitment))?;
         let mut items = self.base_items(&view)?;
@@ -506,6 +513,7 @@ impl BlockSource for EvmRpcClient {
         }
         let state = StateReference { height, hash: Bytes(header.hash.to_vec()), commitment: LATEST_COMMITMENT.to_string() };
         let mut effects = Vec::new();
+        let mut approvals = Vec::new();
         // Per transaction: the first effect index a trace leg may use, past
         // the fee, value and log legs numbered below.
         let mut trace_bases = Vec::with_capacity(txs.len());
@@ -559,6 +567,12 @@ impl BlockSource for EvmRpcClient {
                 let logs = receipt["logs"].as_array().ok_or_else(|| OicError::stale_evidence("receipt logs is not a list"))?;
                 for (i, log) in logs.iter().enumerate() {
                     let topics = log["topics"].as_array().ok_or_else(|| OicError::stale_evidence("log topics is not a list"))?;
+                    let words = topics.iter().map(|t| data_fixed::<32>(t, "log topic")).collect::<OicResult<Vec<_>>>()?;
+                    let emitter: Address = data_fixed(&log["address"], "log address")?;
+                    if let Some(a) = parse_approval_log(&emitter, &words, &data_bytes(&log["data"], "log data")?)? {
+                        approvals.push(a);
+                        continue;
+                    }
                     if topics.len() != 3 || data_fixed::<32>(&topics[0], "log topic0")? != transfer_topic0() {
                         continue;
                     }
@@ -586,7 +600,7 @@ impl BlockSource for EvmRpcClient {
         if self.cfg.trace_internal_transfers {
             self.trace_effects(txs, &trace_bases, &mut effects)?;
         }
-        Ok(IndexedBlock { state, parent_hash: Bytes(header.parent_hash.to_vec()), effects })
+        Ok(IndexedBlock { state, parent_hash: Bytes(header.parent_hash.to_vec()), effects, approvals })
     }
 
     fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
