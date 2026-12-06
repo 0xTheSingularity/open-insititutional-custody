@@ -706,7 +706,17 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 vec![aggregator.clone()],
                 format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
             ),
-            Err(e) => (reported.culprits.clone(), format!("reported by aggregator {aggregator}, not independently checked ({})", e.detail)),
+            // Only when attribution is unavailable is the aggregator's
+            // report kept, labelled unchecked. Any other failure means the
+            // evidence the aggregator relayed did not verify, so its
+            // accusation is not trusted and the aggregator is named.
+            Err(e) if e.code == ErrorCode::UnsupportedCapability => {
+                (reported.culprits.clone(), format!("reported by aggregator {aggregator}, not independently checked ({})", e.detail))
+            }
+            Err(e) => (
+                vec![aggregator.clone()],
+                format!("aggregator {aggregator} blamed {} but its evidence failed verification ({}); the aggregator is named instead", names(&reported.culprits), e.detail),
+            ),
         };
         if !notes.is_empty() {
             notes.insert(0, how);
