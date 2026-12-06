@@ -420,6 +420,13 @@ fn observe_reports_submission_inclusion_and_depth_finality() {
     lie.confirmations = 100;
     ev.items.insert(tx_key(&txid), Bytes(oic_canonical_encoding::canonical_bytes(&lie).unwrap()));
     assert_eq!(code(BitcoinAdapter.observe(&txid_hex, &fx.profile, &ev)), ErrorCode::StaleEvidence);
+    // In the finality view (anchored finality_depth - 1 behind the head) one
+    // confirmation is final; the same item in a head view is only included.
+    ev.state.commitment = fx.profile.finality_commitment.clone();
+    ev.items.insert(tx_key(&txid), tx_obs(true, HEAD, 1530));
+    assert!(matches!(BitcoinAdapter.observe(&txid_hex, &fx.profile, &ev).unwrap(), ChainObservation::Finalized { .. }));
+    ev.state.commitment = "latest".into();
+    assert!(matches!(BitcoinAdapter.observe(&txid_hex, &fx.profile, &ev).unwrap(), ChainObservation::Included { .. }));
 }
 
 fn spend(txid: [u8; 32], confirmations: u64) -> Bytes {
@@ -443,6 +450,13 @@ fn prove_invalidation_requires_a_final_non_family_spend() {
     assert_eq!(inv(&ev), InvalidationEvidence::Unknown, "spent by the family itself");
     ev.items.insert(spent_key(&outpoint_a()), spend([0x77; 32], 6));
     assert!(matches!(inv(&ev), InvalidationEvidence::Definitive { .. }));
+    // In the finality view a single confirmation of the conflicting spend is final.
+    let mut fin = ev.clone();
+    fin.state.commitment = fx.profile.finality_commitment.clone();
+    fin.items.insert(spent_key(&outpoint_a()), spend([0x77; 32], 1));
+    assert!(matches!(inv(&fin), InvalidationEvidence::Definitive { .. }));
+    fin.items.insert(spent_key(&outpoint_a()), spend([0x77; 32], 0));
+    assert_eq!(inv(&fin), InvalidationEvidence::Unknown, "mempool-only conflict");
     // A confirmed family transaction is execution, not invalidation.
     ev.items.insert(tx_key(&txid), tx_obs(true, HEAD - 6, 1530));
     assert_eq!(inv(&ev), InvalidationEvidence::Unknown);

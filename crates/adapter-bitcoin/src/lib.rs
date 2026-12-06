@@ -85,6 +85,29 @@ pub const REPLACEMENT_RULE: &str = "Bitcoin transactions do not expire and lock 
 /// The signing scheme of every payload and key.
 pub const SCHEME: SchemeId = SchemeId::EcdsaSecp256k1Sha256dPrehashed;
 
+/// Height a source anchors its finality view at: `finality_depth - 1`
+/// blocks behind `head`, so a transaction in that block has exactly
+/// `finality_depth` confirmations at the head. Bundles anchored there carry
+/// `state.commitment = profile.finality_commitment`.
+///
+/// ```
+/// assert_eq!(oic_adapter_bitcoin::finality_view_anchor(100, 6), 95);
+/// assert_eq!(oic_adapter_bitcoin::finality_view_anchor(3, 6), 0);
+/// ```
+pub fn finality_view_anchor(head: u64, finality_depth: u64) -> u64 {
+    head.saturating_sub(finality_depth.max(1) - 1)
+}
+
+/// Confirmations that make a transaction final in `evidence`: one in the
+/// profile's finality view, `finality_depth` in any other view.
+fn final_confirmations(profile: &ChainProfile, evidence: &EvidenceBundle) -> u64 {
+    if evidence.state.commitment == profile.finality_commitment {
+        1
+    } else {
+        profile.finality_depth.max(1)
+    }
+}
+
 /// `SHA256(VERIFIER_BUILD_ID)`.
 pub fn verifier_build_hash() -> Hash32 {
     oic_canonical_encoding::sha256(VERIFIER_BUILD_ID.as_bytes())
@@ -729,6 +752,13 @@ impl ChainAdapter for BitcoinAdapter {
         Ok(VerifiedSignedTransaction { signed: signed.clone(), verified_signers: vec![Bytes(desc.public_key.to_vec())] })
     }
 
+    /// `Submitted` while not included; `Finalized` once the transaction has
+    /// `profile.finality_depth` confirmations at the evidence head, or at
+    /// least one confirmation in a *finality view* (a bundle whose
+    /// `state.commitment` is `profile.finality_commitment`, which the source
+    /// anchors `finality_depth - 1` blocks behind its head, as
+    /// [`finality_view_anchor`] computes); `Included` otherwise. Inconsistent
+    /// height/confirmation evidence fails with `StaleEvidence`.
     fn observe(&self, tx_id: &ChainTxId, profile: &ChainProfile, evidence: &EvidenceBundle) -> OicResult<ChainObservation> {
         check_profile(profile)?;
         check_evidence_scope(profile, evidence, None)?;
@@ -741,8 +771,7 @@ impl ChainAdapter for BitcoinAdapter {
         if obs.block_height > evidence.state.height || obs.confirmations != evidence.state.height - obs.block_height + 1 {
             return Err(OicError::stale_evidence("inclusion height/confirmations are inconsistent with the evidence head"));
         }
-        // Bitcoin has no finalized view: finality is the profile's confirmation depth.
-        if obs.confirmations >= profile.finality_depth.max(1) {
+        if obs.confirmations >= final_confirmations(profile, evidence) {
             Ok(ChainObservation::Finalized {
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.block_height, hash: obs.block_hash, commitment: profile.finality_commitment.clone() },
@@ -762,9 +791,10 @@ impl ChainAdapter for BitcoinAdapter {
 
     /// A family is invalidated only when, for every candidate, the evidence
     /// shows the candidate's own txid unconfirmed and one of its inputs spent
-    /// by a transaction outside the family with at least
-    /// `profile.finality_depth` confirmations. A family member confirming is
-    /// execution, not invalidation, and yields `Unknown`.
+    /// by a transaction outside the family that is final: at least
+    /// `profile.finality_depth` confirmations at the head, or at least one in
+    /// a finality view (see [`ChainAdapter::observe`]). A family member
+    /// confirming is execution, not invalidation, and yields `Unknown`.
     fn prove_invalidation(
         &self,
         family: &OperationFamilyId,
@@ -786,7 +816,7 @@ impl ChainAdapter for BitcoinAdapter {
             txs.push(candidate_psbt(c)?.tx);
         }
         let family_txids: BTreeSet<[u8; 32]> = txs.iter().map(|t| t.txid()).collect();
-        let depth = profile.finality_depth.max(1);
+        let depth = final_confirmations(profile, evidence);
         let mut conflicts = Vec::new();
         for t in &txs {
             let Ok(obs) = get_tx_observation(evidence, &t.txid()) else {
@@ -809,7 +839,7 @@ impl ChainAdapter for BitcoinAdapter {
         conflicts.dedup();
         let detail: Vec<String> = conflicts.iter().map(|(o, s)| format!("{o} spent by {s}")).collect();
         Ok(InvalidationEvidence::Definitive {
-            reason: format!("every family candidate has an input spent by a non-family transaction with >= {depth} confirmations: {}", detail.join(", ")),
+            reason: format!("every family candidate has an input spent by a final non-family transaction (>= {depth} confirmations in this view): {}", detail.join(", ")),
             state: evidence.state.clone(),
         })
     }
