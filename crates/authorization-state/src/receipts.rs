@@ -36,12 +36,19 @@ pub(crate) fn sign_receipt(key: &SigningKey, key_id: &KeyId, body: AuthorityRece
 /// What a signer expects a receipt to bind before it releases output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiptExpectation {
+    /// Reserve or release.
     pub kind: ReceiptKind,
+    /// The authorization envelope body the signer holds.
     pub envelope_body_hash: Hash32,
+    /// The signer's session.
     pub signer_session_id: SigningSessionId,
+    /// The candidate being signed.
     pub candidate_id: CandidateId,
+    /// Its revision.
     pub candidate_revision: u32,
+    /// The signer's clock; must lie in the receipt's validity window.
     pub now: UnixSeconds,
+    /// The policy epoch the signer evaluated under.
     pub policy_epoch: Epoch,
 }
 
@@ -75,12 +82,18 @@ pub fn state_hash(state: &AuthorityState) -> OicResult<Hash32> {
     domain_hash(authority_domains::AUTHORITY_STATE, state)
 }
 
+/// The signed content of a [`SignedCheckpoint`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointBody {
+    /// The authority's institution.
     pub institution_id: InstitutionId,
+    /// The authority's environment.
     pub environment_id: EnvironmentId,
+    /// The authority epoch, bumped on every open.
     pub authority_epoch: Epoch,
+    /// The last committed mutation.
     pub commit_sequence: u64,
+    /// [`state_hash`] of the state at that sequence.
     pub state_hash: Hash32,
 }
 
@@ -88,11 +101,16 @@ pub struct CheckpointBody {
 /// snapshot rollback (§5.2, A12/A13).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedCheckpoint {
+    /// What was signed.
     pub body: CheckpointBody,
+    /// The authority key that signed it.
     pub authority_key_id: KeyId,
+    /// Ed25519 signature over [`checkpoint_hash`] of `body`.
     pub signature: SignatureBytes,
 }
 
+/// `SHA256("OIC/AUTHORITY_CHECKPOINT/v1" || CanonicalEncode(body))`: what a
+/// checkpoint signs.
 pub fn checkpoint_hash(body: &CheckpointBody) -> OicResult<Hash32> {
     domain_hash(authority_domains::AUTHORITY_CHECKPOINT, body)
 }
@@ -102,6 +120,8 @@ pub(crate) fn sign_checkpoint(key: &SigningKey, key_id: &KeyId, body: Checkpoint
     Ok(SignedCheckpoint { signature: sign_hash(key, &h), authority_key_id: key_id.clone(), body })
 }
 
+/// Verify a checkpoint's signature under the authority's public key;
+/// `InvalidSignature` otherwise. Witnesses run this before storing one.
 pub fn verify_checkpoint(checkpoint: &SignedCheckpoint, authority_pubkey: &VerifyingKey) -> OicResult<()> {
     verify_hash(authority_pubkey, &checkpoint_hash(&checkpoint.body)?, &checkpoint.signature)
 }

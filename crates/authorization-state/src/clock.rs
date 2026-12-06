@@ -3,7 +3,10 @@
 use oic_domain_types::UnixSeconds;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// A source of the current time. Use [`SystemClock`] in deployments and
+/// [`ManualClock`] in tests.
 pub trait Clock: Send + Sync {
+    /// The current time in Unix seconds.
     fn now(&self) -> UnixSeconds;
 }
 
@@ -12,12 +15,15 @@ pub trait Clock: Send + Sync {
 pub struct ManualClock(AtomicU64);
 
 impl ManualClock {
+    /// A clock that reads `now` until set or advanced.
     pub fn new(now: u64) -> Self {
         ManualClock(AtomicU64::new(now))
     }
+    /// Set the time to `now`; it may go backwards.
     pub fn set(&self, now: u64) {
         self.0.store(now, Ordering::SeqCst);
     }
+    /// Move the time forward by `secs`.
     pub fn advance(&self, secs: u64) {
         self.0.fetch_add(secs, Ordering::SeqCst);
     }

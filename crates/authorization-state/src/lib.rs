@@ -23,6 +23,35 @@
 //!
 //! This baseline is not Byzantine fault tolerant against compromise of the
 //! authority itself (§5.1).
+//!
+//! ## How to use it
+//!
+//! 1. Open a store: [`FileAuthorityStore::open_sealed`] (or
+//!    [`FileAuthorityStore::open_sealed_with_witness`] when a witness holds a
+//!    checkpoint) for a node, [`InMemoryAuthorityStore::new`] for tests.
+//! 2. Open the writer with [`Authority::open`], passing the fence token you
+//!    last held, the [`AuthorityConfig`], the receipt signing key, and a
+//!    [`Clock`]. A stale fence token fails with `AuthorityUnavailable`.
+//!    Optionally attach an [`AuditSink`] with [`Authority::with_audit`].
+//! 3. Activate a quorum-signed policy with [`Authority::set_policy`] or
+//!    [`Authority::propose_policy`].
+//! 4. Per operation: [`Authority::register_intent`], evaluate the kernel,
+//!    [`Authority::reserve`], [`Authority::release`], then report chain
+//!    evidence with [`Authority::record_observation`]. Signers check each
+//!    receipt with [`verify_receipt`] before releasing output.
+//! 5. Give [`Authority::checkpoint`] output to witnesses, which check it with
+//!    [`verify_checkpoint`].
+//!
+//! Replicated deployments run the same transition through [`apply`] with an
+//! explicit time instead of an [`Authority`].
+//!
+//! `tests/authority.rs` covers the D1 contract, for example
+//! `reserve_release_receipts_verify`, `a08_concurrent_reserves_cannot_overspend`,
+//! `a16_freeze_races_release_with_ordered_result`,
+//! `fencing_stale_writer_is_rejected`, and
+//! `file_store_round_trip_and_rollback_refusal`. `tests/approvals.rs` covers
+//! ordered WebAuthn approvals, for example
+//! `real_two_person_webauthn_grants_require_ordered_approval_before_reserve`.
 
 mod approvals;
 mod authority;
