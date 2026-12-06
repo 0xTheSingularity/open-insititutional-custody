@@ -1,0 +1,21 @@
+[package]
+name = "oic-adapter-sui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sui chain adapter: one programmable SUI transfer paid from address-owned gas coins, Ed25519 (RFC 0001 §11.2)"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+oic-adapter-api = { workspace = true }
+ed25519-dalek = { workspace = true }
+blake2 = { workspace = true }
+bs58 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+sui-sdk-types = { workspace = true }
+bcs = { workspace = true }
