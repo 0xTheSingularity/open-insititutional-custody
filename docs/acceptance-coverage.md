@@ -59,12 +59,11 @@ uncited test may still cover a scenario.
 
 ## The ids with no reference, triaged
 
-**Chain families without adapters (2).** A25 and A26 (Bitcoin) test an
-adapter that does not exist yet. They become reachable when RFC 0002 Gate E
-adds that chain, not before. A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
-this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
-`oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
-or `a29_` test that rejects every variant the row names.
+**Chain families without adapters (3).** A27 (Cosmos), A28 (Sui) and A29
+(Aptos) test adapters that do not exist on this branch yet; RFC 0002 Gate E
+work builds them separately. A25 and A26 (Bitcoin) left this list when
+`crates/adapter-bitcoin` landed: its `tests/adapter.rs` cites both, as the
+table above shows.
 
 **Operational scope not built yet (1).** A33 (removed signer's residual
 authority) needs share refresh or forced migration, a reserved design decision

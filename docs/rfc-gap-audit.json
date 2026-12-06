@@ -167,10 +167,19 @@
         {
           "id": "0001-14",
           "section": "§11",
-          "status": "missing",
+          "status": "partial",
           "severity": "medium",
-          "summary": "No Bitcoin/Cosmos/Sui/Aptos/XRPL adapters; only NativeResource placeholder variants. Gate E scope; blocks A25-A29.",
-          "evidence": ["crates/domain-types/src/objects.rs:369-373"]
+          "summary": "Bitcoin (wpkh PSBT v0, SIGHASH_ALL, descriptor-recognised change) and XRPL (Ed25519 Payment) adapters are real ChainAdapter crates with simulators, broadcaster clients, builder evidence, reconciler block sources, golden vectors and differential tests against rust-bitcoin and xrpl.js; A25 and A26 are cited. XRPL is signed end to end by FROST Ed25519 signer nodes. Open: no crypto backend implements EcdsaSecp256k1Sha256dPrehashed, so Bitcoin has no signer or coordinator end-to-end path; Bitcoin and XRPL are not yet registered in local-stack, cli or approver-client; Cosmos, Sui and Aptos adapters (A27-A29) are built separately.",
+          "evidence": [
+            "crates/adapter-bitcoin/src/lib.rs",
+            "crates/adapter-bitcoin/tests/adapter.rs",
+            "crates/adapter-xrpl/src/lib.rs",
+            "crates/chain-simulator/src/bitcoin.rs",
+            "crates/chain-simulator/src/xrpl.rs",
+            "services/reconciler/src/source.rs",
+            "services/reconciler/tests/bitcoin_xrpl.rs",
+            "crates/signer/tests/xrpl.rs"
+          ]
         }
       ],
       "covered": "§3.2-§3.4, §5.1-§5.4, I1/I4/I5/I7 signer checks, §8 adapter contract, §10.1-10.2/10.4-10.5, §12.1-12.2, §13.2, §13.3 idempotency and error codes, §4.3 credential distinctness."
