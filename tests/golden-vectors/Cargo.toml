@@ -36,6 +36,9 @@ cosmos-sdk-proto = { workspace = true }
 prost = { workspace = true }
 sui-sdk-types = { workspace = true }
 bcs = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+bitcoin = { workspace = true }
 rand_core = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }

@@ -1,0 +1,134 @@
+[
+  {
+    "name": "xrpl-payment-mainnet-untagged",
+    "adapter_id": "xrpl",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "79f001830cb7a60894f25dbaa99c6f3ad7e4092bcbe4c264e75b19fe9cb2eec9",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "xrpl-payment-native-ed25519"
+      ],
+      "adapter_id": "xrpl",
+      "chain_profile_id": "xrpl-mainnet-v1",
+      "display_name": "XRP Ledger",
+      "finality_commitment": "validated",
+      "finality_depth": 1,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0x00000000",
+      "network_id": "xrpl-mainnet"
+    },
+    "input": {
+      "Account": "r3sNTMefq5gsRumMYsNznnX6yzzxVH6dTC",
+      "Amount": "1000000",
+      "Destination": "rpjfAeE3DeeHPFnN2PgGFW5YxnZFAjrEyN",
+      "Fee": "12",
+      "Flags": 0,
+      "LastLedgerSequence": 120,
+      "Sequence": 1,
+      "SigningPubKey": "ED06895BEC3FDE4090F06D840770D888D49E3089B3757C4285E3851BC33964E0F9",
+      "TransactionType": "Payment"
+    },
+    "native_unsigned_bytes_hex": "12000022000000002400000001201b000000786140000000000f424068400000000000000c7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+    "signing_payload": {
+      "message_or_digest": "0x5354580012000022000000002400000001201b000000786140000000000f424068400000000000000c7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+      "native_signing_context": "xrpl-stx-single-sign-ed25519",
+      "payload_index": 0,
+      "required_key_id": "key-xrpl",
+      "scheme_id": "ed25519_pure"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f69646c656432353531395f707572656d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964686b65792d7872706c716d6573736167655f6f725f64696765737458785354580012000022000000002400000001201b000000786140000000000f424068400000000000000c7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a766e61746976655f7369676e696e675f636f6e74657874781c7872706c2d7374782d73696e676c652d7369676e2d65643235353139",
+    "differential": "xrpl.js: ripple-binary-codec =2.11.1 encode/encodeForSigning, ripple-keypairs =2.1.0 sign/verify"
+  },
+  {
+    "name": "xrpl-payment-tagged",
+    "adapter_id": "xrpl",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "79f001830cb7a60894f25dbaa99c6f3ad7e4092bcbe4c264e75b19fe9cb2eec9",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "xrpl-payment-native-ed25519"
+      ],
+      "adapter_id": "xrpl",
+      "chain_profile_id": "xrpl-mainnet-v1",
+      "display_name": "XRP Ledger",
+      "finality_commitment": "validated",
+      "finality_depth": 1,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0x00000000",
+      "network_id": "xrpl-mainnet"
+    },
+    "input": {
+      "Account": "r3sNTMefq5gsRumMYsNznnX6yzzxVH6dTC",
+      "Amount": "100000000000000000",
+      "Destination": "rpjfAeE3DeeHPFnN2PgGFW5YxnZFAjrEyN",
+      "DestinationTag": 4000000001,
+      "Fee": "10",
+      "Flags": 0,
+      "LastLedgerSequence": 4000000,
+      "Sequence": 4294967295,
+      "SigningPubKey": "ED06895BEC3FDE4090F06D840770D888D49E3089B3757C4285E3851BC33964E0F9",
+      "TransactionType": "Payment"
+    },
+    "native_unsigned_bytes_hex": "120000220000000024ffffffff2eee6b2801201b003d090061416345785d8a000068400000000000000a7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+    "signing_payload": {
+      "message_or_digest": "0x53545800120000220000000024ffffffff2eee6b2801201b003d090061416345785d8a000068400000000000000a7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+      "native_signing_context": "xrpl-stx-single-sign-ed25519",
+      "payload_index": 0,
+      "required_key_id": "key-xrpl",
+      "scheme_id": "ed25519_pure"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f69646c656432353531395f707572656d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964686b65792d7872706c716d6573736167655f6f725f646967657374587d53545800120000220000000024ffffffff2eee6b2801201b003d090061416345785d8a000068400000000000000a7321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a766e61746976655f7369676e696e675f636f6e74657874781c7872706c2d7374782d73696e676c652d7369676e2d65643235353139",
+    "differential": "xrpl.js: ripple-binary-codec =2.11.1 encode/encodeForSigning, ripple-keypairs =2.1.0 sign/verify"
+  },
+  {
+    "name": "xrpl-payment-network-id-above-1024",
+    "adapter_id": "xrpl",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "79f001830cb7a60894f25dbaa99c6f3ad7e4092bcbe4c264e75b19fe9cb2eec9",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "xrpl-payment-native-ed25519"
+      ],
+      "adapter_id": "xrpl",
+      "chain_profile_id": "xrpl-mainnet-v1",
+      "display_name": "XRP Ledger",
+      "finality_commitment": "validated",
+      "finality_depth": 1,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0x00000000",
+      "network_id": "xrpl-mainnet"
+    },
+    "input": {
+      "Account": "r3sNTMefq5gsRumMYsNznnX6yzzxVH6dTC",
+      "Amount": "1",
+      "Destination": "rpjfAeE3DeeHPFnN2PgGFW5YxnZFAjrEyN",
+      "DestinationTag": 0,
+      "Fee": "5000",
+      "Flags": 0,
+      "LastLedgerSequence": 99,
+      "NetworkID": 21338,
+      "Sequence": 77,
+      "SigningPubKey": "ED06895BEC3FDE4090F06D840770D888D49E3089B3757C4285E3851BC33964E0F9",
+      "TransactionType": "Payment"
+    },
+    "native_unsigned_bytes_hex": "120000210000535a2200000000240000004d2e00000000201b000000636140000000000000016840000000000013887321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+    "signing_payload": {
+      "message_or_digest": "0x53545800120000210000535a2200000000240000004d2e00000000201b000000636140000000000000016840000000000013887321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a",
+      "native_signing_context": "xrpl-stx-single-sign-ed25519",
+      "payload_index": 0,
+      "required_key_id": "key-xrpl",
+      "scheme_id": "ed25519_pure"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f69646c656432353531395f707572656d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964686b65792d7872706c716d6573736167655f6f725f646967657374588253545800120000210000535a2200000000240000004d2e00000000201b000000636140000000000000016840000000000013887321ed06895bec3fde4090f06d840770d888d49e3089b3757c4285e3851bc33964e0f981144d34f18eebfd64c25996d2c5bd8c699ddeb94626831412ef6422dc22833ef13442f83e89fb113c01a65a766e61746976655f7369676e696e675f636f6e74657874781c7872706c2d7374782d73696e676c652d7369676e2d65643235353139",
+    "differential": "xrpl.js: ripple-binary-codec =2.11.1 encode/encodeForSigning, ripple-keypairs =2.1.0 sign/verify"
+  }
+]

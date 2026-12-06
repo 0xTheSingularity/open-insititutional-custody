@@ -1464,7 +1464,154 @@ pub fn build_native_vectors() -> BTreeMap<String, Vec<NativeVector>> {
     out.insert("native-evm.json".to_string(), evm_vectors);
     out.insert("native-solana.json".to_string(), sol_vectors);
     out.extend(gate_e::build());
+    out.insert("native-bitcoin.json".to_string(), btc_native_vectors());
+    out.insert("native-xrpl.json".to_string(), xrpl_native_vectors());
     out
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin and XRPL native vectors
+// ---------------------------------------------------------------------------
+
+fn external_key(profile: &ChainProfile, scheme: SchemeId, public_key: Vec<u8>, id: &str) -> KeyDescriptor {
+    KeyDescriptor {
+        key_id: KeyId::unchecked(id),
+        key_epoch: Epoch(1),
+        scheme,
+        public_key: PublicKey { scheme, bytes: Bytes(public_key) },
+        backend_id: "vector".into(),
+        backend_commit: "vector".into(),
+        participants: vec![],
+        threshold: 1,
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("dev"),
+        networks: vec![profile.network_id.clone()],
+        recovery_profile: "none".into(),
+    }
+}
+
+/// Bitcoin regtest profile of the native vectors (regtest genesis hash, internal order).
+pub fn btc_profile() -> ChainProfile {
+    let mut genesis: [u8; 32] = hex::decode("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206").unwrap().try_into().unwrap();
+    genesis.reverse();
+    ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+        network_id: NetworkId::unchecked("bitcoin-regtest"),
+        network_binding: oic_adapter_bitcoin::network_binding_for_genesis(&genesis),
+        display_name: "Bitcoin regtest".into(),
+        accepted_versions: vec![oic_adapter_bitcoin::VERSION_PSBT_P2WPKH.into()],
+        finality_commitment: "6-confirmations".into(),
+        finality_depth: 6,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    }
+}
+
+/// Secret key of the Bitcoin vectors (fixed; development only).
+pub fn btc_signing_key() -> k256::ecdsa::SigningKey {
+    k256::ecdsa::SigningKey::from_bytes(&[0x21u8; 32].into()).unwrap()
+}
+
+pub fn btc_key() -> KeyDescriptor {
+    let pk = btc_signing_key().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    external_key(&btc_profile(), oic_adapter_bitcoin::SCHEME, pk, "key-btc")
+}
+
+/// One-input PSBT paying a P2TR destination with descriptor change, as the
+/// builder emits it, and its JSON description.
+pub fn btc_psbt() -> (Vec<u8>, Value) {
+    use oic_adapter_bitcoin::descriptor::WalletDescriptor;
+    use oic_adapter_bitcoin::psbt::Psbt;
+    use oic_adapter_bitcoin::tx::{OutPoint, Transaction, TxIn, TxOut, SEQUENCE_RBF, SIGHASH_ALL};
+    let desc = WalletDescriptor::from_public_key(btc_key().public_key.bytes.as_slice()).unwrap();
+    let mut dest = vec![0x51, 0x20];
+    dest.extend_from_slice(&[0xde; 32]);
+    let prevout = OutPoint { txid: [0xa1; 32], vout: 1 };
+    let (input_value, amount, change) = (150_000u64, 100_000u64, 48_590u64);
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn { prevout, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }],
+        outputs: vec![TxOut { value: amount, script_pubkey: dest.clone() }, TxOut { value: change, script_pubkey: desc.script_pubkey() }],
+        lock_time: 0,
+    };
+    let mut psbt = Psbt::new(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(TxOut { value: input_value, script_pubkey: desc.script_pubkey() });
+    psbt.inputs[0].sighash_type = Some(SIGHASH_ALL);
+    psbt.inputs[0].bip32_derivation = vec![(desc.public_key, oic_adapter_bitcoin::wallet_key_origin(&desc))];
+    psbt.outputs[1].bip32_derivation = vec![(desc.public_key, oic_adapter_bitcoin::wallet_key_origin(&desc))];
+    let input = json!({
+        "format": "psbt-v0",
+        "descriptor": desc.to_string_with_checksum(),
+        "inputs": [{ "outpoint": prevout.display(), "value_sats": input_value, "sequence": SEQUENCE_RBF, "sighash_type": "SIGHASH_ALL" }],
+        "outputs": [
+            { "script_pubkey_hex": hex::encode(&dest), "value_sats": amount, "role": "destination" },
+            { "script_pubkey_hex": hex::encode(desc.script_pubkey()), "value_sats": change, "role": "change" },
+        ],
+        "version": 2,
+        "lock_time": 0,
+    });
+    (psbt.encode(), input)
+}
+
+fn btc_native_vectors() -> Vec<NativeVector> {
+    let (bytes, input) = btc_psbt();
+    vec![native_vector(
+        "bitcoin-psbt-p2wpkh-bip143-sighash-all",
+        &oic_adapter_bitcoin::BitcoinAdapter,
+        &btc_profile(),
+        input,
+        &bytes,
+        &btc_key(),
+        "bitcoin =0.32.102 Psbt::deserialize/serialize and SighashCache::p2wpkh_signature_hash",
+    )]
+}
+
+/// Reference vectors produced by xrpl.js (crates/adapter-xrpl/tests/vectors/generate.mjs).
+pub fn xrpljs_vectors() -> Value {
+    serde_json::from_str(include_str!("../../../../crates/adapter-xrpl/tests/vectors/xrpljs.json")).unwrap()
+}
+
+pub fn xrpl_profile() -> ChainProfile {
+    ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("xrpl-mainnet-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+        network_id: NetworkId::unchecked("xrpl-mainnet"),
+        network_binding: oic_adapter_xrpl::network_binding_for(0),
+        display_name: "XRP Ledger".into(),
+        accepted_versions: vec![oic_adapter_xrpl::VERSION_PAYMENT.into()],
+        finality_commitment: "validated".into(),
+        finality_depth: 1,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    }
+}
+
+/// Key of the xrpl.js vectors' sender (its Ed25519 public key without the 0xED prefix).
+pub fn xrpl_key() -> KeyDescriptor {
+    let spk = hex::decode(xrpljs_vectors()["sender"]["public_key"].as_str().unwrap()).unwrap();
+    external_key(&xrpl_profile(), SchemeId::Ed25519Pure, spk[1..].to_vec(), "key-xrpl")
+}
+
+fn xrpl_native_vectors() -> Vec<NativeVector> {
+    let refv = xrpljs_vectors();
+    refv["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let bytes = hex::decode(c["unsigned_hex"].as_str().unwrap()).unwrap();
+            native_vector(
+                &format!("xrpl-payment-{}", c["name"].as_str().unwrap()),
+                &oic_adapter_xrpl::XrplAdapter,
+                &xrpl_profile(),
+                c["tx"].clone(),
+                &bytes,
+                &xrpl_key(),
+                "xrpl.js: ripple-binary-codec =2.11.1 encode/encodeForSigning, ripple-keypairs =2.1.0 sign/verify",
+            )
+        })
+        .collect()
 }
 
 /// Plain SHA-256 used where the tests recompute hashes independently.
