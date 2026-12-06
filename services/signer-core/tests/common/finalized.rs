@@ -243,6 +243,7 @@ impl Contract {
                 genesis_state: ReplicatedState::default(),
                 minimum_floor: FinalizedFloor::at(&genesis),
                 local_now: signer::now(),
+                storage_key: None,
             },
             &mut rng,
         )

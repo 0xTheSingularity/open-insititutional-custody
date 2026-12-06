@@ -70,6 +70,31 @@ pub fn admin_signatures(hash: Hash32) -> Vec<CredentialSignature> {
         .collect()
 }
 
+/// Seed of settlement observer `index`'s signing key.
+pub fn observer_key(index: u8) -> SigningKey {
+    SigningKey::from_bytes(&[170 + index; 32])
+}
+
+pub fn observer_id(index: u8) -> NodeId {
+    NodeId::unchecked(format!("observer-{index}"))
+}
+
+/// Three pinned chain observers, two of which must agree to settle.
+pub fn settlement_trust() -> SettlementTrust {
+    SettlementTrust {
+        observers: (0..3)
+            .map(|index| SettlementObserver {
+                observer: observer_id(index),
+                verifying_key: PublicKey {
+                    scheme: SchemeId::Ed25519Pure,
+                    bytes: observer_key(index).verifying_key().to_bytes().to_vec().into(),
+                },
+            })
+            .collect(),
+        threshold: 2,
+    }
+}
+
 pub fn authority(command: AuthorityCommand) -> Command {
     Command::Authority(Box::new(command))
 }
@@ -231,12 +256,14 @@ impl Fixture {
                 keys: vec![inputs.key],
                 assets: vec![inputs.asset],
                 destinations: vec![inputs.destination],
+                settlement: Some(settlement_trust()),
             },
             adapters: BTreeMap::from([(profile.adapter_id.clone(), adapter)]),
         };
         Self {
+            // The pinned profile, including any change `mutate` made to it.
+            profile: executor.registry.profiles[0].clone(),
             executor,
-            profile,
             built,
             grants,
         }

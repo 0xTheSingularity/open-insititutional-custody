@@ -29,6 +29,7 @@ pub mod attest;
 pub mod consensus;
 pub mod content;
 pub mod operator;
+pub mod settle;
 pub mod d2;
 pub mod http;
 pub mod submit;

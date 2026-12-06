@@ -4821,6 +4821,7 @@ dependencies = [
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-crypto-provider",
