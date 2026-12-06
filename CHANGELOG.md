@@ -60,6 +60,8 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   `deliver_ceremony`, `ceremony_status`, also over `ipc::Client`). The
   bridge relays channel 21. `Outbound` gained a `channel` field.
   `FrostEd25519Provider::dkg_abort` drops an in-progress DKG.
+  The dealing encryption is this repository's own construction and needs
+  specialist cryptography review.
 - Signer network: `oic-node provision` no longer generates the chain key.
   Run `oic-node ceremony --base <topology>` once the topology converges: the
   running signers generate it over `mpc.ceremony` and the development admins

@@ -30,6 +30,8 @@ over `mpc.ceremony` (channel 21), each keeping only its own sealed share in
 `<node>/keys/`, and the development admins enroll it (material enrollment
 epoch 2, written to each signer's `roots.bin`). Signer cores load the key at
 every later start. Run it once; a second run for the same key is refused.
+The round-2 dealing encryption still needs specialist cryptography review
+(`docs/signer-network.md`, "Networked key generation").
 
 ## Run
 

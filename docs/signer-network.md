@@ -241,7 +241,10 @@ participant-signed `SignedPeerMessage` addressed to one participant. Round-2
 dealings are also encrypted to the recipient's roster participant key:
 ephemeral X25519 to the Ed25519 key's Montgomery form, a SHA-256 key derivation
 and ChaCha20-Poly1305, bound to the roster, ceremony, key and both
-participants. This is this repository's answer to RFC 0003 §19.5. A core
+participants. This is this repository's answer to RFC 0003 §19.5 and a
+choice, not a reviewed standard: **it needs specialist cryptography review**
+(Ed25519 participant keys reused for X25519, the SHA-256 key derivation, a
+fixed nonce under per-message keys) before it protects real key material. A core
 stores the key under `ceremony_key_paths(key_store, ..)` and loads it only
 when all participants report the same descriptor. An equivocating peer, a
 dealing that does not decrypt, disagreeing results, a local halt, or the
