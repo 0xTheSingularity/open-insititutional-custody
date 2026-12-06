@@ -6,7 +6,9 @@ pub mod attest;
 pub mod consensus;
 pub mod content;
 pub mod operator;
+pub mod d2;
 pub mod http;
+pub mod submit;
 pub mod witness;
 
 use oic_canonical_encoding::from_canonical_bytes;

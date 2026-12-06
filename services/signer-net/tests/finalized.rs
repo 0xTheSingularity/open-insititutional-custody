@@ -13,14 +13,19 @@ use oic_authorization_state::{AuthorityCommand, ReleaseRequest, SystemClock};
 use oic_canonical_encoding::{domain_hash, sha256};
 use oic_crypto_provider::ProtocolStep;
 use oic_domain_types::*;
-use oic_membership::{Role, roster_hash};
+use oic_membership::{ChannelSpec, Role, roster_hash};
 use oic_node::{Config, PaddingProfile, Transport};
 use oic_peer_wire::{FrameKind, PeerFrameV1, RosterState, SessionControl, SessionResult};
 use oic_replicated_authority::{Command, FinalityTrust, FinalizedFloor, Follower, FollowerConfig, ReplicatedState};
 use oic_service_coordinator::SignerEndpoint;
-use oic_service_signer_net::consensus::ConsensusHost;
+use oic_service_signer_net::{
+    consensus::ConsensusHost,
+    d2::FinalizedCoordinator,
+    http::{NodeApi, NodeCredential},
+    submit::{ProposalClient, ProposalServer, Submitter},
+};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::TcpListener,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,7 +41,9 @@ fn now() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs())
 }
 
-fn live_contract() -> Contract {
+/// `gateway_signer` also gives signer core-0 the `Gateway` role and admits
+/// channel 12, so that keyless follower can submit to a replica.
+fn live_contract(gateway_signer: bool) -> Contract {
     let clock = now();
     let mut contract = Contract::with_inputs(|inputs| {
         inputs.intent.created_at = UnixSeconds(clock.0 - 100);
@@ -80,6 +87,17 @@ fn live_contract() -> Contract {
         if [0, 5].contains(&acl.channel) && !acl.sender_roles.contains(&Role::Signer) {
             acl.sender_roles.push(Role::Signer);
         }
+    }
+    if gateway_signer {
+        let node = committee.roster.body.nodes.iter_mut().find(|node| node.node_id == core_id(0)).unwrap();
+        node.roles.push(Role::Gateway);
+        committee.roster.body.channel_acl.push(ChannelSpec {
+            channel: 12,
+            sender_roles: vec![Role::Gateway, Role::Authority],
+            receiver_roles: vec![Role::Gateway, Role::Authority],
+            max_message_size: 65536,
+            quota: 100,
+        });
     }
     committee.anchor = roster_hash(&committee.roster.body).unwrap();
     committee.roster.signatures = admin_signatures(committee.anchor);
@@ -142,7 +160,7 @@ async fn boot(context: &runtime::Context, contract: &Contract, index: usize, flo
         .unwrap()
     } else {
         assert_eq!(node.node_id, core_id(index - 4));
-        assert_eq!(node.roles, vec![Role::Signer]);
+        assert!(node.roles.contains(&Role::Signer) && !node.roles.contains(&Role::Authority));
         assert!(node.consensus_key.is_none());
         assert!(!node.participant_keys.values().any(|key| *key == node.transport_key));
         let host = ConsensusHost::start_follower(context, transport, follower(contract, index, floor))
@@ -275,7 +293,7 @@ fn live_simplex_keyless_followers_and_tcp_mpc_gate_one_native_threshold_signatur
     let _cleanup = Cleanup(config.storage_directory().to_owned());
     runtime::Runner::new(config).start(|context| async move {
         timeout(Duration::from_secs(700), async {
-            let contract = Arc::new(live_contract());
+            let contract = Arc::new(live_contract(false));
             let genesis = contract.fixture.genesis(&contract.committee);
             let floor = FinalizedFloor::at(&genesis);
             let mut commands = contract.fixture.bootstrap();
@@ -390,3 +408,185 @@ fn live_simplex_keyless_followers_and_tcp_mpc_gate_one_native_threshold_signatur
         }).await.expect("live signing integration deadline");
     });
 }
+
+const APPROVER_TOKENS: [&str; 2] = ["test-only-first-approver-gateway-session", "test-only-second-approver-gateway-session"];
+const INSTALLED_ORIGIN: &str = "https://approver.example.test";
+
+async fn post_approval(api: &axum::Router, token: &str, command: &Command) -> axum::http::StatusCode {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/node/approvals")
+        .header("origin", INSTALLED_ORIGIN)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::from(serde_json::to_vec(command).unwrap()))
+        .unwrap();
+    api.clone().oneshot(request).await.unwrap().status()
+}
+
+/// RFC 0003 §5 steps 3-7 in D2 over real TCP, driven entirely from a node
+/// that is not a replica: signer core-0's keyless follower also holds the
+/// `Gateway` role. It submits the bootstrap and, through its node API, the
+/// approvals to replica 0 over channel 12 (its API refused them with 403
+/// before forwarding was configured); `FinalizedCoordinator` then reserves,
+/// releases, runs the FROST session against finalized release evidence, and
+/// orders `RecordSignature`, which every replica verifies natively before
+/// `SIGNATURE_OBSERVED`. Signer cores relay MPC rounds over channel 20.
+#[test]
+fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let config = runtime::Config::default();
+    let _cleanup = Cleanup(config.storage_directory().to_owned());
+    runtime::Runner::new(config).start(|context| async move {
+        timeout(Duration::from_secs(900), async {
+            let contract = Arc::new(live_contract(true));
+            let fixture = &contract.fixture;
+            let genesis = fixture.genesis(&contract.committee);
+            let floor = FinalizedFloor::at(&genesis);
+            let roster = contract.committee.roster.clone();
+            let replica = roster.body.nodes[0].node_id.clone();
+            let mut hosts = Vec::new();
+            for index in 0..6 { hosts.push(boot(&context, &contract, index, floor).await); }
+            ready(&mut hosts, &contract).await;
+
+            // Replica 0 serves gateway batches; the gateway follower has no proposer.
+            let server = Arc::new(ProposalServer::new(hosts[0].runtime(), fixture.executor.clone(), roster.clone(), replica.clone(), Arc::new(SystemClock)).unwrap());
+            assert!(hosts[4].runtime().proposer.is_none());
+            let client = ProposalClient::new(hosts[4].sender(), &roster, &core_id(0), &replica).unwrap();
+            assert_eq!(ProposalClient::new(hosts[5].sender(), &roster, &core_id(1), &replica).err().unwrap().code, ErrorCode::PeerNotAdmitted);
+            let probe = oic_peer_wire::ProposalRequest::Submit { request_id: 1, commands: fixture.bootstrap() }.encode(0, 65536 - 16).unwrap();
+            assert_eq!(server.handle(&core_id(1), &probe).unwrap_err().code, ErrorCode::PeerNotAdmitted, "a non-gateway signer cannot submit");
+            let credentials = || {
+                fixture.grants.iter().zip(APPROVER_TOKENS).map(|(grant, token)| NodeCredential {
+                    token_hash: sha256(token.as_bytes()),
+                    approver: Some(grant.body.approver_credential_id.clone()),
+                }).collect::<Vec<_>>()
+            };
+            let api = |forwarding: bool| {
+                let api = NodeApi::new(hosts[4].runtime(), fixture.executor.clone(), credentials(), INSTALLED_ORIGIN.into(), Arc::new(SystemClock)).unwrap();
+                if forwarding { api.with_forwarding(client.clone()).router() } else { api.router() }
+            };
+            let (unforwarded, forwarding) = (api(false), api(true));
+            let progress = hosts[4].runtime().progress.clone();
+            let sources = vec![hosts[4].runtime().verified_log.clone(), hosts[5].runtime().verified_log.clone()];
+            let setup = contract.clone();
+            let harness = Arc::new(tokio::task::spawn_blocking(move || {
+                let mut pins = setup.pins();
+                pins.max_age_seconds = 900;
+                Harness::start_sources(&setup, &sources, pins, Some(Arc::new(SystemClock))).unwrap()
+            }).await.unwrap());
+
+            // Replica 0's custody loop answers channel 12.
+            let mut replicas = hosts;
+            let signers = replicas.split_off(4);
+            let replica0 = replicas.remove(0);
+            let (stop_serving, mut serving_stopped) = tokio::sync::oneshot::channel::<()>();
+            let serving = tokio::spawn(async move {
+                let mut host = replica0;
+                loop {
+                    tokio::select! {
+                        _ = &mut serving_stopped => break,
+                        event = host.recv() => match event {
+                            Some(event) => server.answer(event, &host.sender()).await,
+                            None => break,
+                        },
+                    }
+                }
+                host
+            });
+            // The signer nodes' custody loops: MPC frames between cores on
+            // channel 20, proposal replies to the gateway's client on 12.
+            let (stop_relay, relay_stopped) = tokio::sync::oneshot::channel::<()>();
+            let (relay_harness, relay_client) = (harness.clone(), client.clone());
+            let relay = tokio::spawn(async move {
+                let mut hosts = signers;
+                let mut relay_stopped = relay_stopped;
+                while relay_stopped.try_recv().is_err() {
+                    let frames = ipc(&relay_harness, |harness| {
+                        let mut frames = Vec::new();
+                        for (from, client) in harness.clients.iter().enumerate() {
+                            let mut offset = 0;
+                            while let Ok(Some(frame)) = client.outbound_at(offset) {
+                                frames.push((from, frame));
+                                offset += 1;
+                            }
+                        }
+                        frames
+                    }).await;
+                    for (from, frame) in frames {
+                        let _ = hosts[from].sender().send(&frame.to, 20, frame.frame).await;
+                    }
+                    for (to, host) in hosts.iter_mut().enumerate() {
+                        while let Ok(Some(event)) = timeout(Duration::from_millis(10), host.recv()).await {
+                            match event.channel {
+                                20 => { let _ = ipc(&relay_harness, move |harness| harness.clients[to].deliver(&event.from, event.bytes)).await; }
+                                12 => { relay_client.deliver(&event); }
+                                _ => {}
+                            }
+                        }
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+                hosts
+            });
+
+            // Let both custody loops drain readiness probes queued meanwhile.
+            sleep(Duration::from_secs(2)).await;
+            wait_for(|| progress.borrow().floor.height > 0).await;
+            client.submit(fixture.bootstrap()).await.unwrap();
+            wait_for(|| progress.borrow().state.authority.policy.is_some()).await;
+            let approvals = fixture.approvals();
+            assert_eq!(post_approval(&unforwarded, APPROVER_TOKENS[0], &approvals[0]).await, axum::http::StatusCode::FORBIDDEN);
+            for (command, token) in approvals.iter().zip(APPROVER_TOKENS) {
+                assert_eq!(post_approval(&forwarding, token, command).await, axum::http::StatusCode::ACCEPTED);
+            }
+            wait_for(|| {
+                progress.borrow().state.authority.ordered_approvals.as_ref().is_some_and(|a| a.grants.values().map(BTreeMap::len).sum::<usize>() == approvals.len())
+            }).await;
+            println!("bootstrap and node-API approvals ordered through replica 0 from a non-replica gateway");
+
+            let signers = (0..2).map(|index| Arc::new(harness.remote(index, "gateway"))).collect();
+            let coordinator = FinalizedCoordinator::new(
+                Submitter::Gateway(client.clone()),
+                progress.clone(),
+                signers,
+                vec![Arc::new(oic_adapter_solana::SolanaAdapter) as Arc<dyn ChainAdapter>],
+                Arc::new(SystemClock),
+                Duration::from_secs(60),
+            ).unwrap();
+            let materials = oic_service_builder::signing_materials(&fixture.built.package);
+            let signed = coordinator.execute(contract.proof.clone(), materials.clone()).await.unwrap();
+            assert_eq!(signed.verified_signers, vec![materials.key.public_key.bytes.clone()]);
+
+            let body = &contract.proof.envelope;
+            wait_for(|| replicas.iter().all(|host| host.runtime().progress.borrow().state.authority.reservations[&body.budget_reservation_id].observed_signature.is_some())).await;
+            for state in replicas.iter().map(|host| host.runtime().progress.borrow().state.clone()).chain([progress.borrow().state.clone()]) {
+                let record = &state.authority.reservations[&body.budget_reservation_id];
+                let observed = record.observed_signature.as_ref().unwrap();
+                assert_eq!(observed.signed_tx_id, signed.signed.chain_tx_id);
+                assert_eq!(observed.signed_transaction_hash, sha256(signed.signed.signed_bytes.as_slice()));
+                assert_eq!(state.authority.families[&body.operation_family_id].lifecycle, LifecycleState::SignatureObserved);
+            }
+            for audit in &harness.audits {
+                let events = audit.events_since(0, 128).unwrap();
+                assert_eq!(events.iter().filter(|event| event.body.action == "signer.share_released").count(), 1);
+            }
+            println!("D2 lifecycle Reserve -> Release -> FROST -> RecordSignature finalized on all replicas from a gateway submission");
+
+            let _ = stop_serving.send(());
+            let _ = stop_relay.send(());
+            let mut all = vec![serving.await.unwrap()];
+            all.extend(replicas);
+            all.extend(relay.await.unwrap());
+            for host in all { host.shutdown().await.unwrap(); }
+            tokio::task::spawn_blocking(move || drop(harness)).await.unwrap();
+        }).await.expect("live D2 gateway lifecycle deadline");
+    });
+}
+

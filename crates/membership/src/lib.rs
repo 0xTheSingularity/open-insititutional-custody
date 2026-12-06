@@ -244,10 +244,10 @@ impl SignedRoster {
             }
             10 => primary(from) && primary(to) && ((from.has(Role::Gateway) && self.verifier(to)) || (self.verifier(from) && to.has(Role::Gateway))),
             11 => primary(from) && primary(to) && self.verifier(from) && (to.has(Role::Gateway) || authority(to)),
-            12 => {
-                let d1 = |n: &Node| self.in_committee(n, |k| matches!(k, CommitteeKind::AuthorityD1));
-                primary(from) && primary(to) && ((from.has(Role::Gateway) && d1(to)) || (d1(from) && to.has(Role::Gateway)))
-            }
+            // `authority.rpc`: a gateway and the D1 authority, or a gateway and
+            // a D2 replica that orders the gateway's command submissions
+            // (RFC 0003 §13.3; `oic_peer_wire::ProposalRequest`).
+            12 => primary(from) && primary(to) && ((from.has(Role::Gateway) && authority(to)) || (authority(from) && to.has(Role::Gateway))),
             20..=21 => {
                 let eligible = |n: &Node| n.has(Role::Signer) || (channel == 21 && n.has(Role::Recovery));
                 primary(from)

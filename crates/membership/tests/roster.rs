@@ -491,6 +491,13 @@ fn independent_signer_follows_certificates_and_requests_backfill_without_voting(
         assert!(!signed.allows(2, &replica, &outsider));
         assert!(!signed.allows(5, &outsider, &replica));
     }
+    // Channel 12 carries gateway command submissions to every D2 replica,
+    // in both directions, and never to or from a signer.
+    let gateway = NodeId::unchecked("node-4");
+    for replica in ["node-3", "node-8", "node-10"].map(NodeId::unchecked) {
+        assert!(signed.allows(12, &gateway, &replica) && signed.allows(12, &replica, &gateway));
+        assert!(!signed.allows(12, &signer, &replica) && !signed.allows(12, &replica, &signer));
+    }
     let mut narrower = d2_body();
     narrower.channel_acl.iter_mut().find(|acl| acl.channel == 5).unwrap().sender_roles = vec![Role::Authority];
     assert!(!sign(narrower).allows(5, &signer, &replica), "local ceiling cannot override signed narrower ACL");

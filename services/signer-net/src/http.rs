@@ -35,6 +35,7 @@ pub struct NodeApi {
     history: FinalizedReader,
     progress: watch::Receiver<FinalizedSnapshot>,
     proposer: Option<oic_replicated_authority::Proposer>,
+    forward: Option<crate::submit::ProposalClient>,
     executor: Executor,
     credentials: BTreeMap<Hash32, Option<CredentialId>>,
     origin: HeaderValue,
@@ -77,12 +78,24 @@ impl NodeApi {
             history: runtime.history.clone(),
             progress: runtime.progress.clone(),
             proposer: runtime.proposer.clone(),
+            forward: None,
             executor,
             credentials: sessions,
             origin,
             clock,
             workers: Arc::new(Semaphore::new(8)),
         })
+    }
+
+    /// On a node that is not a replica, forward accepted approvals to a D2
+    /// replica through `client` instead of refusing them with 403 (RFC 0003
+    /// §15.5 step 6). The node must hold the `Gateway` role, and the host must
+    /// pass its channel-12 events to `ProposalClient::deliver`. The local
+    /// preflight still runs first; the replica preflights again and every
+    /// replica re-executes. A replica's own proposer takes precedence.
+    pub fn with_forwarding(mut self, client: crate::submit::ProposalClient) -> Self {
+        self.forward = Some(client);
+        self
     }
 
     pub fn router(self) -> Router {
@@ -255,16 +268,21 @@ async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Re
     if snapshot.floor.height == 0 {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
     }
-    let proposer = api.proposer.clone().ok_or(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch))?;
+    let submitter = match (api.proposer.clone(), api.forward.clone()) {
+        (Some(proposer), _) => crate::submit::Submitter::Replica(proposer),
+        (None, Some(client)) => crate::submit::Submitter::Gateway(client),
+        (None, None) => return Err(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch)),
+    };
     let permit = api.workers.clone().try_acquire_owned().map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, ErrorCode::Conflict))?;
     let executor = api.executor.clone();
     let now = api.clock.now();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let command = tokio::task::spawn_blocking(move || {
         executor.execute((*snapshot.state).clone(), std::slice::from_ref(&command), now)?;
-        proposer.submit(vec![command])
+        Ok::<_, OicError>(command)
     })
     .await
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::AuthorityUnavailable))??;
+    submitter.submit(vec![command]).await?;
+    drop(permit);
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "accepted": true }))).into_response())
 }

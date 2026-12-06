@@ -49,8 +49,9 @@ impl std::fmt::Debug for ReserveCandidate {
 /// Allow, an unverified settlement, nor a claimed signature is proof. Submit
 /// [`Command::Reserve`] with native evidence instead of a raw `Reserve`, and
 /// [`Command::RecordSignature`] with the aggregated signatures instead of a
-/// raw `RecordSignature`. Chain-settlement observations have no D2 form yet:
-/// replicas cannot verify unsigned chain evidence.
+/// raw `RecordSignature`. Chain-settlement observations have no D2 form:
+/// replicas cannot verify unsigned chain evidence, so a D2 lifecycle stops at
+/// `SIGNATURE_OBSERVED` (docs/rfc-gap-audit.json, 0003-02).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
@@ -63,8 +64,11 @@ pub enum Command {
     /// proposer cannot name a transaction id or hash. Refused with the
     /// adapter's error for a signature that does not verify, `NotFound` for
     /// an unknown reservation, and `Conflict` before release or for a second,
-    /// different signature. `signer-net/tests/finalized.rs` orders one after a
-    /// live FROST signing session.
+    /// different signature. `tests/contracts.rs::
+    /// record_signature_requires_a_natively_verifying_signature` shows the
+    /// refusals, and `signer-net/tests/finalized.rs::
+    /// gateway_drives_the_d2_lifecycle_through_replica_submission` orders one
+    /// after a live FROST signing session.
     RecordSignature {
         reservation_id: ReservationId,
         signatures: Vec<SignatureBytes>,
