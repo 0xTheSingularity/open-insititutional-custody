@@ -1,4 +1,9 @@
 //! The public producer schemas must agree with real committed protocol vectors.
+//!
+//! Run with `cargo test -p oic-golden-vectors --test schema_conformance`.
+//! Each test validates committed vectors against one `$defs` entry of
+//! `schemas/protocol-v1.json`, then checks that the schema rejects lossy
+//! amounts, ambiguous grant scopes, and objects missing signed fields.
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_domain_types::{Amount, ApprovalGrantBody, Intent, LifecycleEventBody};
 use oic_golden_vectors::{schemas_dir, vectors_dir, DomainVector};
