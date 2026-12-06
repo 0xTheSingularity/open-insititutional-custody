@@ -1303,6 +1303,22 @@ impl UserRecord {
         UserRecord { view, addend: None, retired: BTreeSet::new(), agent: None, escrow }
     }
 
+    /// Whether this validator holds a secret share for this user (a
+    /// rotation addend or a company-escrow share). A share refresh does not
+    /// re-deal these, so `crate::refresh` refuses to refresh such a key.
+    pub(crate) fn holds_secret_share(&self) -> bool {
+        self.addend.is_some() || self.escrow.is_some()
+    }
+
+    /// Point the public view at a newly installed share set of the network
+    /// key (a refresh keeps `X_net`, so the address key is unchanged).
+    pub(crate) fn move_to_epoch(&mut self, descriptor: &KeyDescriptor, network_public_package: &Bytes) {
+        self.view.key_epoch = descriptor.key_epoch;
+        self.view.committee = descriptor.participants.clone();
+        self.view.threshold = descriptor.threshold;
+        self.view.network_public_package = network_public_package.clone();
+    }
+
     /// The view handed out: the stored view plus the escrow section and the
     /// key-holder record, derived from the current state.
     fn public_view(&self) -> UserKeyView {

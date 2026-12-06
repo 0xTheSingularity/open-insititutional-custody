@@ -944,6 +944,39 @@ fn committee_change_reshares_network_and_per_user_state() {
     assert!(n1.reshare_receive(&ceremony(&["v2", "v3", "v4", "n1"], 3, 3), &dkg.descriptor, &old_pkp, &deals[..2]).is_err());
 }
 
+/// A33: a share refresh of the network key keeps every registered user's
+/// address, and the user signs with the refreshed validators. A validator
+/// that holds per-user secret shares (here a rotation addend) refuses the
+/// refresh, because refresh would leave those shares with a removed
+/// validator; such keys move with the committee change instead.
+#[test]
+fn refresh_keeps_user_addresses_and_refuses_keys_with_per_user_shares() {
+    let (vs, dkg) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let refreshed = run_refresh(&all, &ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap();
+    assert_eq!(refreshed.descriptor.public_key, dkg.descriptor.public_key);
+    let views: Vec<UserKeyView> = all.iter().map(|v| v.user_view(&net(), &root()).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(views[0].address_key, view.address_key, "the user's address does not change");
+    assert_eq!(views[0].key_epoch, Epoch(2));
+    assert_ne!(views[0].network_public_package, view.network_public_package);
+    let user = signer(prf_key(1), &views[0], 3);
+    let mut ledgers = Ledgers::new();
+    let out = sign(&[&vs[0], &vs[2]], Some(&user), "after-refresh", b"after refresh", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"after refresh", &out.signature));
+    // A user signer still holding the pre-refresh view cannot open a session.
+    let stale = signer(prf_key(1), &view, 4);
+    assert!(sign(&[&vs[0], &vs[1]], Some(&stale), "stale-view", b"m", &slot(1), &mut ledgers).is_err());
+
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &views[0], &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+    let err = vs[0].refresh_part1(&ceremony(&["v1", "v2", "v3"], 2, 3)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedCapability);
+}
+
 const HOLDER: &str = "Singularity Custody Ltd";
 const DAY: u64 = 86_400;
 const T0: u64 = 1_800_000_000;

@@ -1,0 +1,270 @@
+//! A33 (RFC 0001 §16): proactive share refresh and lost-share repair over
+//! FROST(Ed25519). Not audited; never use with real funds.
+//!
+//! Run: `cargo test -p oic-crypto-provider-frost-ed25519 --test refresh`.
+//! Signatures are checked with `ed25519-dalek` `verify_strict`, not with
+//! the code under test.
+
+use oic_crypto_provider::*;
+use oic_crypto_provider_frost_ed25519::*;
+use oic_domain_types::*;
+use oic_one_time_state_ledger::InMemoryLedger;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use std::collections::BTreeMap;
+
+fn pid(s: &str) -> ParticipantId {
+    ParticipantId::unchecked(s)
+}
+
+fn ceremony(names: &[&str], t: u16, epoch: u64) -> KeygenCeremony {
+    KeygenCeremony {
+        key_id: KeyId::unchecked("key-sol"),
+        key_epoch: Epoch(epoch),
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("dev"),
+        participants: names.iter().map(|n| pid(n)).collect(),
+        threshold: t,
+        networks: vec![NetworkId::unchecked("solana-devnet")],
+        recovery_profile: "dkg".into(),
+    }
+}
+
+/// A fresh instance for `name`; the sealing key depends only on the name,
+/// so a second instance of the same participant opens its sealed shares.
+fn instance(name: &str, seed: u64) -> FrostEd25519Provider {
+    FrostEd25519Provider::new(pid(name), [name.as_bytes()[1]; 32], Box::new(StdRng::seed_from_u64(seed))).unwrap()
+}
+
+fn network() -> (Vec<FrostEd25519Provider>, DistributedKeyResult) {
+    let vs: Vec<FrostEd25519Provider> = ["v1", "v2", "v3"].iter().enumerate().map(|(i, n)| instance(n, 10 + i as u64)).collect();
+    let dkg = run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 1)).unwrap();
+    (vs, dkg)
+}
+
+fn sealed<'a>(result: &'a DistributedKeyResult, name: &str) -> &'a Bytes {
+    &result.sealed_shares.iter().find(|(p, _)| p.as_str() == name).unwrap().1
+}
+
+fn payload(msg: &[u8]) -> NativeSigningPayload {
+    NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::Ed25519Pure,
+        message_or_digest: Bytes(msg.to_vec()),
+        required_key_id: KeyId::unchecked("key-sol"),
+        native_signing_context: "solana-message-v0".into(),
+    }
+}
+
+fn round2(session: &SigningSessionId, to: &ParticipantId, epoch: Epoch, package: &Bytes) -> PeerMessage {
+    PeerMessage {
+        session_id: session.clone(),
+        key_id: KeyId::unchecked("key-sol"),
+        key_epoch: epoch,
+        from: pid("coordinator"),
+        from_generation: Epoch(1),
+        to: Some(to.clone()),
+        round: 2,
+        sequence: 2,
+        protocol_version: PROTOCOL_VERSION.into(),
+        payload: package.clone(),
+    }
+}
+
+/// Run both rounds with `signers` and return every signer's share. With
+/// `exchange_round1` false the round-1 commitments are not delivered
+/// peer-to-peer (each signer then checks only its own commitment), which
+/// lets shares of different key epochs meet in one signing package.
+fn shares(signers: &[(&FrostEd25519Provider, Epoch)], session: &SigningSessionId, msg: &[u8], exchange_round1: bool) -> Vec<(ParticipantId, Bytes)> {
+    let set: Vec<ParticipantId> = signers.iter().map(|(p, _)| p.participant().clone()).collect();
+    let ledgers: Vec<InMemoryLedger> = signers.iter().map(|_| InMemoryLedger::new()).collect();
+    let mut round1 = Vec::new();
+    for ((signer, _), ledger) in signers.iter().zip(&ledgers) {
+        match signer.start_signing_session(session, &KeyId::unchecked("key-sol"), &payload(msg), &set, ledger, Epoch(1)).unwrap() {
+            ProtocolStep::Send(m) => round1.extend(m),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    if exchange_round1 {
+        for m in &round1 {
+            for ((signer, _), ledger) in signers.iter().zip(&ledgers).filter(|((s, _), _)| *s.participant() != m.from) {
+                signer.advance_protocol(session, m, ledger).unwrap();
+            }
+        }
+    }
+    let pairs: Vec<(ParticipantId, Bytes)> = round1.iter().map(|m| (m.from.clone(), m.payload.clone())).collect();
+    let package = build_signing_package(&pairs, msg).unwrap();
+    signers
+        .iter()
+        .zip(&ledgers)
+        .map(|((signer, epoch), ledger)| match signer.advance_protocol(session, &round2(session, signer.participant(), *epoch, &package), ledger).unwrap() {
+            ProtocolStep::Share(s) => (signer.participant().clone(), s),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect()
+}
+
+fn dalek_verify(key: &PublicKey, msg: &[u8], sig: &SignatureBytes) -> bool {
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(key.bytes.as_slice().try_into().unwrap()).unwrap();
+    vk.verify_strict(msg, &ed25519_dalek::Signature::from_slice(sig.bytes.as_slice()).unwrap()).is_ok()
+}
+
+#[test]
+fn a33_refresh_keeps_the_group_key_and_old_shares_no_longer_combine() {
+    let (vs, dkg) = network();
+    let old_package = vs[0].network_public_package(&KeyId::unchecked("key-sol")).unwrap();
+    // A session opened before the refresh, on the old share.
+    let pending = SigningSessionId::unchecked("before-refresh");
+    let ledger = InMemoryLedger::new();
+    vs[1].start_signing_session(&pending, &KeyId::unchecked("key-sol"), &payload(b"m"), &[pid("v1"), pid("v2")], &ledger, Epoch(1)).unwrap();
+
+    let refreshed = run_refresh(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap();
+    assert_eq!(refreshed.descriptor.public_key, dkg.descriptor.public_key, "the group key and the address stay the same");
+    assert_eq!(refreshed.descriptor.key_epoch, Epoch(2));
+    let new_package = vs[0].network_public_package(&KeyId::unchecked("key-sol")).unwrap();
+    assert_ne!(new_package, old_package, "every verifying share changed");
+    assert!(vs.iter().all(|v| v.network_public_package(&KeyId::unchecked("key-sol")).unwrap() == new_package));
+
+    // Every pair of new shares signs under the unchanged key.
+    for (n, (a, b)) in [(0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+        let session = SigningSessionId::unchecked(format!("new-{n}"));
+        let s = shares(&[(&vs[a], Epoch(2)), (&vs[b], Epoch(2))], &session, b"after refresh", true);
+        let sig = vs[a].aggregate(&session, &s).unwrap();
+        assert!(dalek_verify(&dkg.descriptor.public_key, b"after refresh", &sig));
+    }
+
+    // The session opened on the old share is dead.
+    let late = round2(&pending, &pid("v2"), Epoch(1), &Bytes(vec![]));
+    assert!(matches!(vs[1].advance_protocol(&pending, &late, &ledger).unwrap(), ProtocolStep::Aborted(_)));
+    // A refreshed instance never loads its old share again.
+    let err = vs[0].load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+
+    // A stolen old share (v3's, loaded into another instance) produces a
+    // well-formed share, but it does not combine with a new one: the
+    // aggregate fails the group-key check on either side, and no signature
+    // comes out.
+    let stolen = instance("v3", 99);
+    stolen.load_share(&dkg.descriptor, &pid("v3"), sealed(&dkg, "v3")).unwrap();
+    let session = SigningSessionId::unchecked("mixed");
+    let mixed = shares(&[(&vs[0], Epoch(2)), (&stolen, Epoch(1))], &session, b"mixed epochs", false);
+    let at_new = vs[0].aggregate(&session, &mixed).unwrap_err();
+    assert_eq!(at_new.code, ErrorCode::InvalidSignature);
+    assert!(at_new.detail.contains("v3"), "{}", at_new.detail);
+    let at_old = stolen.aggregate(&session, &mixed).unwrap_err();
+    assert_eq!(at_old.code, ErrorCode::InvalidSignature);
+    assert!(at_old.detail.contains("v1"), "{}", at_old.detail);
+    // With round 1 delivered the epochs are refused before any share exists.
+    let mut msgs = match vs[0]
+        .start_signing_session(&SigningSessionId::unchecked("mixed-2"), &KeyId::unchecked("key-sol"), &payload(b"x"), &[pid("v1"), pid("v3")], &InMemoryLedger::new(), Epoch(1))
+        .unwrap()
+    {
+        ProtocolStep::Send(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    stolen
+        .start_signing_session(&SigningSessionId::unchecked("mixed-2"), &KeyId::unchecked("key-sol"), &payload(b"x"), &[pid("v1"), pid("v3")], &InMemoryLedger::new(), Epoch(1))
+        .unwrap();
+    let err = stolen.advance_protocol(&SigningSessionId::unchecked("mixed-2"), &msgs.remove(0), &InMemoryLedger::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+}
+
+#[test]
+fn a33_refresh_that_removes_a_member_cuts_off_its_share() {
+    let (vs, dkg) = network();
+    // v3 is removed: v1 and v2 refresh among themselves (still 2-of-2 of the
+    // remaining committee, threshold unchanged); v3 is not told.
+    let refreshed = run_refresh(&[&vs[0], &vs[1]], &ceremony(&["v1", "v2"], 2, 2)).unwrap();
+    assert_eq!(refreshed.descriptor.public_key, dkg.descriptor.public_key);
+    assert_eq!(refreshed.descriptor.participants, vec![pid("v1"), pid("v2")]);
+    let session = SigningSessionId::unchecked("remaining");
+    let s = shares(&[(&vs[0], Epoch(2)), (&vs[1], Epoch(2))], &session, b"remaining pair", true);
+    assert!(dalek_verify(&dkg.descriptor.public_key, b"remaining pair", &vs[0].aggregate(&session, &s).unwrap()));
+
+    // The removed member still holds its epoch-1 share. A refreshed member
+    // refuses it as a peer (and the first test shows the shares would not
+    // combine anyway).
+    let err = vs[0]
+        .start_signing_session(&SigningSessionId::unchecked("with-removed"), &KeyId::unchecked("key-sol"), &payload(b"m"), &[pid("v1"), pid("v3")], &InMemoryLedger::new(), Epoch(1))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    let stale_peer = instance("v1", 77);
+    stale_peer.load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).unwrap();
+    // Only `t` old shares together still sign: refresh does not undo a
+    // theft of a threshold of old shares (RFC 0001 §7.4: migrate instead).
+    let session = SigningSessionId::unchecked("two-old");
+    let old = shares(&[(&stale_peer, Epoch(1)), (&vs[2], Epoch(1))], &session, b"old threshold", true);
+    assert!(dalek_verify(&dkg.descriptor.public_key, b"old threshold", &vs[2].aggregate(&session, &old).unwrap()));
+
+    // Refresh cannot add members, change the threshold, or keep the epoch.
+    assert_eq!(vs[0].refresh_part1(&ceremony(&["v1", "v4"], 2, 3)).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(vs[0].refresh_part1(&ceremony(&["v1", "v2", "v3"], 2, 3)).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(vs[0].refresh_part1(&ceremony(&["v1", "v2"], 2, 2)).unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn a33_lost_share_is_repaired_by_t_helpers_and_signs() {
+    let (vs, dkg) = network();
+    // v2's instance and storage are lost; a replacement instance starts empty.
+    let replacement = instance("v2", 300);
+    let c = ceremony(&["v1", "v2", "v3"], 2, 1);
+
+    // Fewer than t helpers, the lost member as a helper, or a helper set
+    // that is not exactly the one dealt for, are refused.
+    assert_eq!(vs[0].repair_part1(&c, &[pid("v1")], &pid("v2")).unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(vs[0].repair_part1(&c, &[pid("v1"), pid("v2")], &pid("v2")).unwrap_err().code, ErrorCode::InvalidRequest);
+
+    // A helper that sends a wrong sigma is caught by the verifying-share check.
+    let helpers = [pid("v1"), pid("v3")];
+    let d1 = vs[0].repair_part1(&c, &helpers, &pid("v2")).unwrap();
+    let d3 = vs[2].repair_part1(&c, &helpers, &pid("v2")).unwrap();
+    let c1 = vs[0].repair_part2(&c.key_id, &BTreeMap::from([(pid("v3"), d3[&pid("v1")].clone())])).unwrap();
+    let mut c3 = vs[2].repair_part2(&c.key_id, &BTreeMap::from([(pid("v1"), d1[&pid("v3")].clone())])).unwrap();
+    c3.sigma[0] ^= 1;
+    let wire = RepairContribution::from_bytes(&c3.to_bytes().unwrap()).unwrap();
+    let err = replacement.repair_part3(&c, &helpers, &BTreeMap::from([(pid("v1"), c1), (pid("v3"), wire)])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+
+    // A clean run with t = 2 helpers rebuilds the share: same descriptor,
+    // same epoch, and it loads in a later instance from its sealed form.
+    let (descriptor, sealed_share) = run_repair(&[&vs[0], &vs[2]], &replacement, &c).unwrap();
+    assert_eq!(descriptor, dkg.descriptor);
+    let reloaded = instance("v2", 301);
+    reloaded.load_share(&descriptor, &pid("v2"), &sealed_share).unwrap();
+    assert_eq!(reloaded.network_public_package(&c.key_id).unwrap(), vs[0].network_public_package(&c.key_id).unwrap());
+    // It signs with either other member.
+    for (n, other) in [&vs[0], &vs[2]].into_iter().enumerate() {
+        let session = SigningSessionId::unchecked(format!("repaired-{n}"));
+        let s = shares(&[(&replacement, Epoch(1)), (other, Epoch(1))], &session, b"after repair", true);
+        assert!(dalek_verify(&dkg.descriptor.public_key, b"after repair", &replacement.aggregate(&session, &s).unwrap()));
+    }
+    // An instance that still holds a share is not "repaired" over it.
+    let again = run_repair(&[&vs[0], &vs[2]], &replacement, &c).unwrap_err();
+    assert_eq!(again.code, ErrorCode::ResourceConflict);
+}
+
+#[test]
+fn a33_user_share_participants_are_never_refreshed_or_repaired() {
+    let (vs, _dkg) = network();
+    let user = user_participant_id(&RootId::from_canonical_address("7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV").unwrap());
+    let c = ceremony(&["v1", "v2", "v3"], 2, 1);
+    let err = vs[0].repair_part1(&c, &[pid("v1"), pid("v3")], &user).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    let err = vs[0].repair_part1(&c, &[pid("v1"), user.clone()], &pid("v2")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    let err = instance("v2", 1).repair_part3(&c, &[pid("v1"), user.clone()], &BTreeMap::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch);
+    let mut with_user = ceremony(&["v1", "v2"], 2, 2);
+    with_user.participants.push(user);
+    assert_eq!(vs[0].refresh_part1(&with_user).unwrap_err().code, ErrorCode::ScopeMismatch);
+}
+
+#[test]
+fn descriptor_declares_refresh_and_repair_but_one_instance_cannot_run_them() {
+    let (vs, _) = network();
+    let d = vs[0].capabilities();
+    assert!(d.supports_refresh && d.supports_recover_or_replace);
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    assert_eq!(vs[0].refresh_shares(&c).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(vs[0].recover_or_replace(&c).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}

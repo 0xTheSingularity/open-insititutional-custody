@@ -164,7 +164,8 @@ fn descriptor() {
     assert_eq!(d.message_convention, MessageConvention::PureMessage);
     assert_eq!(d.topology, ThresholdTopology::Threshold { max_participants: 16, min_threshold: 2 });
     assert!(d.native_verifier_compatible && d.has_one_time_state);
-    assert!(!d.supports_refresh && !d.supports_recover_or_replace);
+    // Declared: run per participant (tests/refresh.rs), never by one instance alone.
+    assert!(d.supports_refresh && d.supports_recover_or_replace);
     assert_eq!(d.share_producing_round, 2);
     assert_eq!(p.refresh_shares(&ceremony(&["a", "b"], 2, "x")).unwrap_err().code, ErrorCode::UnsupportedCapability);
     assert_eq!(p.recover_or_replace(&ceremony(&["a", "b"], 2, "x")).unwrap_err().code, ErrorCode::UnsupportedCapability);

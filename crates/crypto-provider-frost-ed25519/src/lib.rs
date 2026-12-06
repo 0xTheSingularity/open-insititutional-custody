@@ -42,9 +42,13 @@
 //!   (every participant must see identical packages) and the round-2 packages
 //!   over mutually authenticated, encrypted point-to-point channels (§6.4).
 //!   This crate does not provide that transport.
-//! * Share refresh and recover/replace are **not** supported (descriptor says
-//!   so); FROST signing is not robust: one non-cooperating signer forces a
+//! * FROST signing is not robust: one non-cooperating signer forces a
 //!   retry with a different subset.
+//! * Share refresh and lost-share repair ([`refresh`]) run the upstream
+//!   `frost-core` 2.2.0 `keys::refresh` and `keys::repairable` code per
+//!   participant; signer-core runs them as ceremonies. Not audited; never use
+//!   with real funds. Refresh does not undo a theft of `t` or more old shares:
+//!   that needs key replacement and asset migration (RFC 0001 §7.4).
 //! * Nonce state is in memory only: after a crash the session is lost (never
 //!   resumed), which is the safe direction.
 //!
@@ -98,8 +102,11 @@
 //! sessions use `protocol_version` [`user_share::USER_PROTOCOL_VERSION`].
 //! Not audited; never use with real funds.
 
+pub mod refresh;
 mod seal;
 pub mod user_share;
+
+pub use refresh::{run_refresh, run_repair, NewShare, RepairContribution};
 
 use frost_ed25519 as frost;
 use frost::keys::dkg;
@@ -135,7 +142,9 @@ pub const MIN_THRESHOLD: u16 = 2;
 /// `BackendDescriptor.security_note`; operator tooling must show it.
 pub const SECURITY_NOTE: &str = "FROST(Ed25519, SHA-512) t-of-n threshold signing (RFC 9591) via frost-ed25519 2.x. \
 Signatures are standard Ed25519. Use distributed key generation; the trusted-dealer profile is development only. \
-No share refresh or recover/replace. Requires authenticated broadcast and encrypted point-to-point transport.";
+Share refresh (zero-constant re-sharing, same group key) and lost-share repair (repairable threshold scheme) run \
+frost-core 2.2.0 code per participant; not audited, never use with real funds. Refresh cannot undo a theft of t or more \
+old shares. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-frost-ed25519-share/v1";
 
@@ -248,20 +257,27 @@ struct DkgRound2 {
     secret: dkg::round2::SecretPackage,
 }
 
+/// One running ceremony per key and instance: a DKG, a refresh (same
+/// round shapes, zero-constant polynomial) or a repair helper's state.
 enum DkgState {
     Round1(DkgRound1),
     Round2(DkgRound2),
+    RefreshRound1(DkgRound1),
+    RefreshRound2(DkgRound2),
+    Repair(refresh::RepairHelper),
 }
 
 impl Drop for DkgState {
     fn drop(&mut self) {
         match self {
-            DkgState::Round1(r) => {
+            DkgState::Round1(r) | DkgState::RefreshRound1(r) => {
                 if let Some(s) = r.secret.as_mut() {
                     s.zeroize();
                 }
             }
-            DkgState::Round2(r) => r.secret.zeroize(),
+            DkgState::Round2(r) | DkgState::RefreshRound2(r) => r.secret.zeroize(),
+            // The helper's own delta is `Zeroizing`.
+            DkgState::Repair(_) => {}
         }
     }
 }
@@ -280,6 +296,9 @@ pub struct FrostEd25519Provider {
     identity: Mutex<Option<ed25519_dalek::SigningKey>>,
     peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Highest key epoch ever installed per key: an older epoch (a share a
+    /// refresh retired) is never installed again, even after `erase_key`.
+    key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
 }
 
 impl FrostEd25519Provider {
@@ -299,6 +318,7 @@ impl FrostEd25519Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            key_floor: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -418,7 +438,29 @@ impl FrostEd25519Provider {
         if public_key_package.verifying_shares().get(&self.identifier) != Some(key_package.verifying_share()) {
             return Err(OicError::scope("own verifying share does not match the public key package"));
         }
-        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+        let pkp_bytes = Bytes(public_key_package.serialize().map_err(|e| frost_err("public key package", e))?);
+        {
+            let mut floor = self.key_floor.lock();
+            let current = floor.entry(descriptor.key_id.clone()).or_default();
+            if descriptor.key_epoch < *current {
+                return Err(OicError::resource_conflict(format!(
+                    "epoch {} of key {} was retired by epoch {current}; an older share is never loaded again",
+                    descriptor.key_epoch, descriptor.key_id
+                )));
+            }
+            *current = descriptor.key_epoch;
+            self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+        }
+        // A newer epoch retires the old share: its open sessions abort, and
+        // registered users' public views move to the new share set.
+        for s in self.sessions.lock().values_mut().filter(|s| s.key_id == descriptor.key_id && s.key_epoch < descriptor.key_epoch) {
+            s.abort(format!("key {} moved to epoch {}", descriptor.key_id, descriptor.key_epoch));
+        }
+        for ((k, _), rec) in self.users.lock().iter_mut() {
+            if *k == descriptor.key_id {
+                rec.move_to_epoch(descriptor, &pkp_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -520,9 +562,11 @@ impl FrostEd25519Provider {
         Ok((descriptor, sealed))
     }
 
-    /// Drop this participant's in-progress DKG for `key_id`, wiping its
-    /// round secrets, so a failed or timed-out ceremony does not block a new
-    /// [`dkg_part1`](Self::dkg_part1) for the same key.
+    /// Drop this participant's in-progress DKG, refresh or repair for
+    /// `key_id`, wiping its round secrets, so a failed or timed-out ceremony
+    /// does not block a new [`dkg_part1`](Self::dkg_part1),
+    /// [`refresh_part1`](Self::refresh_part1) or
+    /// [`repair_part1`](Self::repair_part1) for the same key.
     ///
     /// Call it when a networked ceremony aborts (signer-core does so on a
     /// deadline, an equivocating peer or a disagreeing result). Returns
@@ -614,8 +658,8 @@ impl CryptoProvider for FrostEd25519Provider {
             scheme: SchemeId::Ed25519Pure,
             message_convention: MessageConvention::PureMessage,
             topology: ThresholdTopology::Threshold { max_participants: MAX_PARTICIPANTS, min_threshold: MIN_THRESHOLD },
-            supports_refresh: false,
-            supports_recover_or_replace: false,
+            supports_refresh: true,
+            supports_recover_or_replace: true,
             native_verifier_compatible: true,
             has_one_time_state: true,
             share_producing_round: 2,
@@ -946,5 +990,27 @@ impl CryptoProvider for FrostEd25519Provider {
             return Err(OicError::unsupported(format!("{BACKEND_ID} verifies only Ed25519Pure payloads")));
         }
         ed25519_verify(public_key, payload.message_or_digest.as_slice(), signature)
+    }
+
+    /// Refresh is a multi-party protocol, so one instance cannot run it
+    /// alone: always `UnsupportedCapability`, naming the per-participant
+    /// calls. Every member runs [`FrostEd25519Provider::refresh_part1`],
+    /// `refresh_part2` and `refresh_part3` ([`run_refresh`] in process;
+    /// signer-core's refresh ceremony over `mpc.ceremony` in production).
+    fn refresh_shares(&self, _ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
+        Err(OicError::unsupported(format!(
+            "{BACKEND_ID}: a single instance cannot refresh alone; every member runs refresh_part1..3 (run_refresh, or the signer-core refresh ceremony)"
+        )))
+    }
+
+    /// Repair is a multi-party protocol: always `UnsupportedCapability`,
+    /// naming the per-participant calls. `t` helpers run
+    /// [`FrostEd25519Provider::repair_part1`] and `repair_part2`, and the
+    /// lost participant runs `repair_part3` ([`run_repair`] in process;
+    /// signer-core's repair ceremony in production). Never for a `sw-user:` party.
+    fn recover_or_replace(&self, _ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
+        Err(OicError::unsupported(format!(
+            "{BACKEND_ID}: a single instance cannot repair alone; t helpers run repair_part1..2 and the lost member runs repair_part3 (run_repair, or the signer-core repair ceremony)"
+        )))
     }
 }
