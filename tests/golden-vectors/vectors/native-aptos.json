@@ -1,0 +1,51 @@
+[
+  {
+    "name": "aptos-account-transfer",
+    "adapter_id": "aptos",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "741d949dbb8813609043379258f583595e8f665fc45d5217df63f8b8755057cb",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "raw_transaction"
+      ],
+      "adapter_id": "aptos",
+      "chain_profile_id": "aptos-testnet-v1",
+      "display_name": "Aptos testnet",
+      "finality_commitment": "finalized",
+      "finality_depth": 0,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xa268636861696e5f696402736d61785f65787069726174696f6e5f73656373190258",
+      "network_id": "aptos-testnet"
+    },
+    "input": {
+      "chain_id": 2,
+      "entry_function": {
+        "args": [
+          "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+          "80d1f00800000000"
+        ],
+        "function": "transfer",
+        "module_address": "0000000000000000000000000000000000000000000000000000000000000001",
+        "module_name": "aptos_account"
+      },
+      "expiration_timestamp_secs": "1700000600",
+      "gas_unit_price": "100",
+      "max_gas_amount": "2000",
+      "sender": "8f3dffbdccc0122a387fef341fb1e7fe442f533b030907507bce0e4aa145ffc0",
+      "sequence_number": "11"
+    },
+    "native_unsigned_bytes_hex": "8f3dffbdccc0122a387fef341fb1e7fe442f533b030907507bce0e4aa145ffc00b000000000000000200000000000000000000000000000000000000000000000000000000000000010d6170746f735f6163636f756e74087472616e736665720002205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0880d1f00800000000d007000000000000640000000000000058f353650000000002",
+    "signing_payload": {
+      "message_or_digest": "0xb5e97db07fa0bd0e5598aa3643a9bc6f6693bddc1a9fec9e674a461eaa00b1938f3dffbdccc0122a387fef341fb1e7fe442f533b030907507bce0e4aa145ffc00b000000000000000200000000000000000000000000000000000000000000000000000000000000010d6170746f735f6163636f756e74087472616e736665720002205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0880d1f00800000000d007000000000000640000000000000058f353650000000002",
+      "native_signing_context": "aptos-raw-transaction",
+      "payload_index": 0,
+      "required_key_id": "key-aptos",
+      "scheme_id": "ed25519_pure"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f69646c656432353531395f707572656d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964696b65792d6170746f73716d6573736167655f6f725f64696765737458c5b5e97db07fa0bd0e5598aa3643a9bc6f6693bddc1a9fec9e674a461eaa00b1938f3dffbdccc0122a387fef341fb1e7fe442f533b030907507bce0e4aa145ffc00b000000000000000200000000000000000000000000000000000000000000000000000000000000010d6170746f735f6163636f756e74087472616e736665720002205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0880d1f00800000000d007000000000000640000000000000058f353650000000002766e61746976655f7369676e696e675f636f6e74657874756170746f732d7261772d7472616e73616374696f6e",
+    "differential": "independent SHA3-256 signing message; BCS checked against aptos-sdk =0.8.1 in crates/adapter-aptos/reference"
+  }
+]

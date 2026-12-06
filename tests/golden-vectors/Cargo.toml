@@ -27,6 +27,15 @@ oic-crypto-provider-dev = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-cosmos = { workspace = true }
+oic-adapter-sui = { workspace = true }
+oic-adapter-aptos = { workspace = true }
+k256 = { workspace = true }
+sha3 = { workspace = true }
+cosmos-sdk-proto = { workspace = true }
+prost = { workspace = true }
+sui-sdk-types = { workspace = true }
+bcs = { workspace = true }
 rand_core = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }

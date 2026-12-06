@@ -1,0 +1,69 @@
+[
+  {
+    "name": "cosmos-sign-mode-direct-msgsend",
+    "adapter_id": "cosmos",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "fdc20e5bae4afff4dc7dc853da82170eee6b1cf7c75ab248043320846b9779a6",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "sign_mode_direct"
+      ],
+      "adapter_id": "cosmos",
+      "chain_profile_id": "cosmos-theta-v1",
+      "display_name": "Cosmos Hub testnet",
+      "finality_commitment": "finalized",
+      "finality_depth": 0,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xa468636861696e5f69647174686574612d746573746e65742d3030316c6e61746976655f64656e6f6d657561746f6d6d6265636833325f70726566697866636f736d6f73726d61785f74696d656f75745f626c6f636b731864",
+      "network_id": "cosmos-theta"
+    },
+    "input": {
+      "account_number": "42",
+      "chain_id": "theta-testnet-001",
+      "fee": {
+        "amount": [
+          {
+            "amount": "5000",
+            "denom": "uatom"
+          }
+        ],
+        "gas_limit": "200000",
+        "granter": "",
+        "payer": ""
+      },
+      "memo": "",
+      "messages": [
+        {
+          "amount": [
+            {
+              "amount": "1000000",
+              "denom": "uatom"
+            }
+          ],
+          "from_address": "cosmos1an5dp8qdayxfs4wtflhzaesjlxp3mq38ea6m5d",
+          "to_address": "cosmos1tfd95kj6tfd95kj6tfd95kj6tfd95kj67hg0c0",
+          "type_url": "/cosmos.bank.v1beta1.MsgSend"
+        }
+      ],
+      "signer": {
+        "mode": 1,
+        "public_key": "028d7500dd4c12685d1f568b4c2b5048e8534b873319f3a8daa612b469132ec7f7",
+        "sequence": "7"
+      },
+      "timeout_height": "1100"
+    },
+    "native_unsigned_bytes_hex": "0a96010a90010a1c2f636f736d6f732e62616e6b2e763162657461312e4d736753656e6412700a2d636f736d6f7331616e3564703871646179786673347774666c687a6165736a6c7870336d7133386561366d3564122d636f736d6f733174666439356b6a3674666439356b6a3674666439356b6a3674666439356b6a363768673063301a100a057561746f6d12073130303030303018cc0812670a500a460a1f2f636f736d6f732e63727970746f2e736563703235366b312e5075624b657912230a21028d7500dd4c12685d1f568b4c2b5048e8534b873319f3a8daa612b469132ec7f712040a020801180712130a0d0a057561746f6d12043530303010c09a0c1a1174686574612d746573746e65742d303031202a",
+    "signing_payload": {
+      "message_or_digest": "0x54d2572313a4b19206d362d4216ee5ab09a194299f9586d92534a1d7b3e5cca5",
+      "native_signing_context": "cosmos-sign-mode-direct",
+      "payload_index": 0,
+      "required_key_id": "key-cosmos",
+      "scheme_id": "ecdsa_secp256k1_sha256_prehashed"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f6964782065636473615f736563703235366b315f7368613235365f7072656861736865646d7061796c6f61645f696e646578006f72657175697265645f6b65795f69646a6b65792d636f736d6f73716d6573736167655f6f725f646967657374582054d2572313a4b19206d362d4216ee5ab09a194299f9586d92534a1d7b3e5cca5766e61746976655f7369676e696e675f636f6e7465787477636f736d6f732d7369676e2d6d6f64652d646972656374",
+    "differential": "cosmos-sdk-proto =0.27.0 / prost =0.13.5 SignDoc decode+encode"
+  }
+]

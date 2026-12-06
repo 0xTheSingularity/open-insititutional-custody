@@ -1,0 +1,87 @@
+[
+  {
+    "name": "sui-programmable-split-transfer",
+    "adapter_id": "sui",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "446f4955cd36c8fe2ad6b79ee7f692461ab66e3ee0e1339a6364e5d091b7eacd",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "transaction_data_v1"
+      ],
+      "adapter_id": "sui",
+      "chain_profile_id": "sui-testnet-v1",
+      "display_name": "Sui testnet",
+      "finality_commitment": "finalized",
+      "finality_depth": 0,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xa270636861696e5f6964656e74696669657258204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c756d61785f65787069726174696f6e5f65706f63687302",
+      "network_id": "sui-testnet"
+    },
+    "input": {
+      "commands": [
+        {
+          "split_coins": {
+            "amounts": [
+              {
+                "input": 0
+              }
+            ],
+            "coin": "gas"
+          }
+        },
+        {
+          "transfer_objects": {
+            "address": {
+              "input": 1
+            },
+            "objects": [
+              {
+                "nested_result": [
+                  0,
+                  0
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "expiration": {
+        "epoch": "302"
+      },
+      "gas": {
+        "budget": "5000000",
+        "objects": [
+          {
+            "digest": "0101010101010101010101010101010101010101010101010101010101010101",
+            "object_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "version": "17"
+          }
+        ],
+        "owner": "893a13e542f93445b983d82b5d2f64727431393833b36f01a48abcd6dc966ffa",
+        "price": "750"
+      },
+      "inputs": [
+        {
+          "pure": "00ca9a3b00000000"
+        },
+        {
+          "pure": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        }
+      ],
+      "sender": "893a13e542f93445b983d82b5d2f64727431393833b36f01a48abcd6dc966ffa"
+    },
+    "native_unsigned_bytes_hex": "000002000800ca9a3b0000000000205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0202000101000001010300000000010100893a13e542f93445b983d82b5d2f64727431393833b36f01a48abcd6dc966ffa01a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11100000000000000200101010101010101010101010101010101010101010101010101010101010101893a13e542f93445b983d82b5d2f64727431393833b36f01a48abcd6dc966ffaee02000000000000404b4c0000000000012e01000000000000",
+    "signing_payload": {
+      "message_or_digest": "0x4500a8734b3d958fb78d834aadf1dbd32b79ee3caa47e63810424e5506901df6",
+      "native_signing_context": "sui-intent-transaction-data-v0",
+      "payload_index": 0,
+      "required_key_id": "key-sui",
+      "scheme_id": "ed25519_pure"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f69646c656432353531395f707572656d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964676b65792d737569716d6573736167655f6f725f64696765737458204500a8734b3d958fb78d834aadf1dbd32b79ee3caa47e63810424e5506901df6766e61746976655f7369676e696e675f636f6e74657874781e7375692d696e74656e742d7472616e73616374696f6e2d646174612d7630",
+    "differential": "sui-sdk-types =0.5.0 Transaction BCS and signing_digest"
+  }
+]

@@ -16,6 +16,8 @@
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_adapter_api::*;
+
+pub mod gate_e;
 use oic_adapter_solana::message::{AddressTableLookup, CompiledInstruction, Message as SolMessage, MessageHeader, MessageVersion};
 use oic_approval_verifier::{sign_grant, ApproverCredential};
 use oic_audit::{AuditLog, AuditLogConfig, AuthorityAuditSink, MemoryAuditLog};
@@ -1448,6 +1450,7 @@ pub fn build_native_vectors() -> BTreeMap<String, Vec<NativeVector>> {
     let mut out = BTreeMap::new();
     out.insert("native-evm.json".to_string(), evm_vectors);
     out.insert("native-solana.json".to_string(), sol_vectors);
+    out.extend(gate_e::build());
     out
 }
 
