@@ -9,7 +9,7 @@
 //! ```
 //!
 //! Deterministic, in-process simulated chains for the enrolled profile
-//! families (RFC 0002 §9 "Development"; RFC 0001 §12.3, A18, A23, A30, A31):
+//! families (RFC 0002 §9 "Development"; RFC 0001 §12.3, A18, A23, A27-A31):
 //!
 //! * [`evm::EvmSimulator`] — accounts, EIP-1559 fee market (settable base fee
 //!   for fee-spike scenarios), native transfers and registered ERC-20
@@ -24,14 +24,25 @@
 //! * [`xrpl::XrplSimulator`] — account roots, native XRP Payments with
 //!   Ed25519 master keys, LastLedgerSequence expiry, `tec` results, and a
 //!   validated-ledger lag.
+//! * [`cosmos::CosmosSimulator`] — `x/auth` accounts (number, sequence) and
+//!   `x/bank` balances of one denom, CheckTx/DeliverTx of signed `TxRaw`
+//!   bank sends, ABCI result codes, `timeout_height`, and a finality lag.
+//! * [`sui::SuiSimulator`] — address-owned SUI coin objects with versions
+//!   and digests, owned-object locks at certification, gas smashing,
+//!   Lamport versions, checkpoints, and epochs with transaction expiration.
+//! * [`aptos::AptosSimulator`] — accounts with sequence numbers,
+//!   authentication keys (rotatable) and APT balances, ledger versions inside
+//!   blocks, ledger timestamps, and transaction expiration.
 //!
 //! Each simulator is simultaneously:
 //!
 //! 1. a **broadcast target** that natively verifies signatures (secp256k1
-//!    recovery / strict Ed25519) and applies economic effects;
+//!    recovery or `SIGN_MODE_DIRECT` / strict Ed25519) and applies economic
+//!    effects;
 //! 2. the **evidence source** that produces [`oic_domain_types::EvidenceBundle`]s
 //!    in exactly the item formats the pinned adapters (`oic-adapter-evm`,
-//!    `oic-adapter-solana`) consume; and
+//!    `oic-adapter-solana`, `oic-adapter-cosmos`, `oic-adapter-sui`,
+//!    `oic-adapter-aptos`) consume; and
 //! 3. a **block/effects feed** an indexer can scan for deposits, including
 //!    reorgs/forks that change canonicality.
 //!
@@ -44,10 +55,13 @@
 //! chain has been reorganised at least once (see [`block_hash`]).
 
 pub mod bitcoin;
+pub mod aptos;
 pub mod clock;
+pub mod cosmos;
 pub mod evm;
 pub mod solana;
 pub mod xrpl;
+pub mod sui;
 
 pub use clock::SimClock;
 
