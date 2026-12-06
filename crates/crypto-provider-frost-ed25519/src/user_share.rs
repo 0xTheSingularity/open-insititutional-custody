@@ -1698,6 +1698,11 @@ impl UserRecord {
                 current - new
             }
             UserDealKind::NetworkDelegation => {
+                // A revoked agent holds the current share; delegating would
+                // block backup recovery for good.
+                if self.agent.as_ref().is_some_and(|a| a.revoked) {
+                    return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
+                }
                 if self.view.network_delegated {
                     return Err(OicError::resource_conflict("network delegation is already active"));
                 }

@@ -1825,6 +1825,11 @@ fn agent_capability_is_lowered_or_revoked_only_with_the_backup_factor() {
     let escaped = vs[0].user_view(&net(), &root()).unwrap();
     assert_eq!(sign(&all[..2], Some(&signer(prf_key(5), &escaped, 8)), "escaped", b"m", &slot(3), &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
 
+    // The revoked agent's share cannot network-delegate, which would block backup recovery.
+    let lock = prf_key(5).network_delegation_deal(&escaped, &mut rng(14)).unwrap();
+    assert_eq!(vs[0].accept_user_deal(&net(), &lock.public, &lock.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::PolicyDenied);
+    assert!(!vs[0].user_view(&net(), &root()).unwrap().network_delegated);
+
     // Only a backup recovery ends it, and the revoked agent's share cannot veto that recovery.
     let request = backup_key().sign_backup_request(&escaped, &mut rng(9)).unwrap();
     for v in &all {
