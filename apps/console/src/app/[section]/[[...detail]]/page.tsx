@@ -17,10 +17,14 @@ export default async function OperatorPage({
         (sample
           ? sampleTreasury.holdings.some((item) => item.id === id)
           : /^[A-Za-z0-9_-]{1,128}$/.test(id)))) ||
-      (["approvals", "destinations", "operations", "activity"].includes(
+      (["approvals", "destinations", "operations", "activity", "search"].includes(
         section,
       ) &&
         !id) ||
+      (section === "cases" &&
+        !sample &&
+        Boolean(id) &&
+        /^(case|operation|index)(:|%3A)[\x21-\x7e]{1,170}$/.test(id)) ||
       (section === "cases" &&
         sample &&
         sampleTreasury.transfers.some(
@@ -39,6 +43,8 @@ export default async function OperatorPage({
             "recovery",
             "integrations",
             "migration",
+            "freshness",
+            "audit",
           ].includes(id))));
   if (!valid) notFound();
   return <Console />;

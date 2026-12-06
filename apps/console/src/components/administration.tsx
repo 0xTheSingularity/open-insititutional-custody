@@ -1,7 +1,34 @@
+"use client";
+
+/**
+ * Administration (RFC 004 S17–S24): people and access, policy drafts with
+ * before/after diff and simulation, signer and authority facts, recovery
+ * evidence, integrations (event feed health), staged migration, per-scope
+ * freshness thresholds and the console audit log.
+ *
+ * Use: `console.tsx` renders `<AdministrationView principal snapshot section />`
+ * for `/administration/<section>`. The navigation entry appears for anyone
+ * holding a capability {@link sectionsFor} lists (security administrators
+ * and auditors see every section; treasury operators see Migration). Each section
+ * loads its own data from `/console-api/v1/*` (`console-client.ts`) and, for
+ * custody facts, from `/custody-api/v1/*` (`custody-client.ts`); every write
+ * sends the record's `base_revision` and shows the server's refusal text
+ * (403 missing capability or scope, 409 a newer revision or a blocked step,
+ * 422 invalid input, 503 no custody connection) instead of a local guess.
+ * Controls that need a custody capability the API does not offer yet
+ * (administrative proposals, freeze, halt, signer roster, recovery drills,
+ * API credentials, webhooks) are named as unsupported and send nothing.
+ * Route behavior is tested in `tests/console-routes.test.ts`; the pure
+ * models behind diff, simulation, gaps and freshness in `tests/models.test.ts`.
+ */
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { ArrowUpRight, LockKeyhole } from "lucide-react";
+import { AlertTriangle, Copy, LockKeyhole } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Card,
   CardContent,
@@ -13,379 +40,1704 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
 import type { Snapshot } from "@/lib/contracts";
+import { consoleApi, can, type Capability, type Principal } from "@/lib/console-client";
+import { custodyRequest } from "@/lib/custody-client";
+import {
+  readCatalog,
+  readIntentIds,
+  readIntentRecord,
+  type CustodyIntentRecord,
+  type LocalCatalog,
+} from "@/lib/custody-model";
+import { readExport, receiveTargets, type OperationsExport } from "@/lib/operations-model";
+import { sequenceGaps } from "@/lib/events";
+import {
+  contentOf,
+  diffPolicies,
+  simulate,
+  validateDraft,
+  type ActivePolicy,
+  type PolicyContent,
+  type SimulatedIntent,
+} from "@/lib/policy";
+import {
+  gapReport,
+  manifestGaps,
+  receiptProblems,
+  rowStateLabels,
+  type Manifest,
+} from "@/lib/migration";
+import {
+  defaultFreshness,
+  freshnessKinds,
+  freshnessLabels,
+  freshnessOf,
+  validateFreshness,
+  type FreshnessPolicy,
+} from "@/lib/freshness";
+import { roleLabels, roles, type Role } from "@/lib/roles";
+import type { PersonView } from "@/lib/auth";
+import type { PolicyDraft } from "@/lib/console-routes";
 
-const sections = [
-  {
-    id: "people",
-    title: "People & access",
-    description:
-      "Separate login, business approval and administrative authority.",
-  },
-  {
-    id: "policies",
-    title: "Policies",
-    description:
-      "Inspect governance requirements before proposing a policy change.",
-  },
-  {
-    id: "signers",
-    title: "Signers & authority",
-    description:
-      "Domain ownership, generations, approved builds and local controls.",
-  },
-  {
-    id: "recovery",
-    title: "Recovery",
-    description:
-      "Supported recovery profiles, drill evidence and exit readiness.",
-  },
-  {
-    id: "integrations",
-    title: "Integrations",
-    description:
-      "Scoped API access, event subscriptions and delivery evidence.",
-  },
-  {
-    id: "migration",
-    title: "Migration",
-    description:
-      "Watch-only discovery through independently reconciled migration.",
-  },
-];
+/** The administration sections, in navigation order. */
+export const adminSections = [
+  { id: "people", needs: ["admin.read"], title: "People & access", screen: "S17", description: "Invitations, roles, vault scope, sessions and offboarding." },
+  { id: "policies", needs: ["admin.read"], title: "Policies", screen: "S18–S19", description: "Draft, validate, compare and simulate a policy change." },
+  { id: "signers", needs: ["admin.read"], title: "Signers & authority", screen: "S20–S21", description: "Authority state, chain profiles and backend limits." },
+  { id: "recovery", needs: ["admin.read"], title: "Recovery", screen: "S22", description: "Recovery evidence on enrolled addresses and what is not yet supported." },
+  { id: "integrations", needs: ["admin.read"], title: "Integrations", screen: "S23", description: "Lifecycle event feed health and sequence completeness." },
+  { id: "migration", needs: ["admin.read", "migration.manage"], title: "Migration", screen: "S24", description: "Manifest, semantic gaps, canary, batch approval and receipts." },
+  { id: "freshness", needs: ["admin.read", "freshness.configure"], title: "Freshness", screen: "§9", description: "Per-scope age thresholds for checkpoints, index and events." },
+  { id: "audit", needs: ["admin.read"], title: "Console audit", screen: "S16", description: "Every console sign-in, access and configuration change." },
+] as const satisfies readonly { id: string; needs: readonly Capability[]; title: string; screen: string; description: string }[];
 
+/** Sections `principal` may open: any one of a section's `needs` capabilities. */
+export function sectionsFor(principal: Principal | null) {
+  return adminSections.filter((item) => item.needs.some((c) => can(principal, c)));
+}
+
+const tone = {
+  success: "border-success-border bg-success-surface text-success",
+  attention: "border-warning-border bg-warning-surface text-warning",
+  danger: "border-destructive/40 bg-destructive/10 text-destructive",
+} as const;
+const time = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+const message = (e: unknown) =>
+  e instanceof Error ? e.message : "The request was not completed.";
+
+/** GET a console route; `reload()` refetches. `data` stays null while loading or on error. */
+function useConsole<T>(path: string, enabled = true) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    consoleApi<T>(path)
+      .then((value) => live && (setData(value), setError("")))
+      .catch((e) => live && setError(message(e)));
+    return () => {
+      live = false;
+    };
+  }, [path, enabled, version]);
+  return { data, error, reload: useCallback(() => setVersion((v) => v + 1), []) };
+}
+
+type CustodyFacts = {
+  catalog: LocalCatalog | null;
+  records: CustodyIntentRecord[];
+  exported: OperationsExport | null;
+  error: string;
+  exportError: string;
+  loading: boolean;
+  reload: () => void;
+};
+
+/**
+ * Read custody facts an admin section needs: the catalog always, persisted
+ * intents when `intents`, and the operational export when `exported`. The
+ * export spans every vault, so it is requested only for unrestricted scope.
+ */
+function useCustody(
+  principal: Principal | null,
+  { intents = false, exported = false }: { intents?: boolean; exported?: boolean },
+): CustodyFacts {
+  const [state, setState] = useState<Omit<CustodyFacts, "reload">>({
+    catalog: null,
+    records: [],
+    exported: null,
+    error: "",
+    exportError: "",
+    loading: true,
+  });
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      try {
+        const catalog = readCatalog(await custodyRequest("catalog"));
+        const records: CustodyIntentRecord[] = [];
+        if (intents)
+          for (const id of readIntentIds(await custodyRequest("intents")))
+            records.push(
+              readIntentRecord(await custodyRequest(`intents/${encodeURIComponent(id)}`)),
+            );
+        let exp: OperationsExport | null = null;
+        let exportError = "";
+        if (exported) {
+          if (!can(principal, "evidence.export"))
+            exportError = "Your roles do not include evidence export, which these records come from.";
+          else if (!principal?.vaults.includes("*"))
+            exportError =
+              "Your access is limited to specific vaults and the custody API has no vault-filtered export yet.";
+          else exp = readExport(await custodyRequest("export"));
+        }
+        if (live)
+          setState({ catalog, records, exported: exp, error: "", exportError, loading: false });
+      } catch (e) {
+        if (live)
+          setState((s) => ({ ...s, error: message(e), loading: false }));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [principal, intents, exported, version]);
+  return { ...state, reload: () => setVersion((v) => v + 1) };
+}
+
+function Problem({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <Alert variant="destructive">
+      <AlertTriangle aria-hidden="true" />
+      <AlertTitle>{title}</AlertTitle>
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
+  );
+}
+
+function Notice({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <Alert>
+      <LockKeyhole aria-hidden="true" />
+      <AlertTitle>{title}</AlertTitle>
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
+  );
+}
+
+/** A capability the custody API does not expose: says so and names the endpoint it needs. */
+function Unsupported({ what, needs }: { what: string; needs: string[] }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">{what}: not supported by the custody API yet</CardTitle>
+        <CardDescription>
+          No control is offered and nothing is sent. The console needs:
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+          {needs.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Run one write: clears and sets the result text, and reports the server's refusal. */
+function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState("");
+  const run = useCallback(async (fn: () => Promise<string>) => {
+    setBusy(true);
+    setError("");
+    setDone("");
+    try {
+      setDone(await fn());
+      return true;
+    } catch (e) {
+      setError(message(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+  const status = (
+    <>
+      {error && <Problem title="Not completed">{error}</Problem>}
+      {done && (
+        <p role="status" className="text-sm text-success">
+          {done}
+        </p>
+      )}
+    </>
+  );
+  return { busy, run, status };
+}
+
+/**
+ * The Administration screen. Pass the signed-in `principal` (null in the
+ * read-only sample), the setup `snapshot` (migration reads its watch-only
+ * inventory) and the `section` id from the URL; no section shows the index.
+ */
 export function AdministrationView({
+  principal,
   snapshot,
   section,
 }: {
+  principal: Principal | null;
   snapshot: Snapshot;
   section?: string;
 }) {
-  const current = sections.find((item) => item.id === section);
-  const rows =
-    section === "people"
-      ? [
-          [
-            "Console sessions",
-            "Institution identity and session revocation",
-            "No institution session connected",
-          ],
-          [
-            "Proposer / API credentials",
-            "Scoped credential inventory, expiry and revocation",
-            "No credential inventory connected",
-          ],
-          [
-            "Business approval grants",
-            "Independent credentials and outstanding grant scope",
-            "No grant inventory connected",
-          ],
-          [
-            "Administrative credentials",
-            "Independent administrative quorum and replacement",
-            "No administrative authority connected",
-          ],
-          [
-            "Automation delegations",
-            "Workflow scopes, bounded authority and revocation",
-            "No delegation inventory connected",
-          ],
-          [
-            "MPC / recovery authority",
-            "Supported replacement or rotation procedure",
-            "Requires domain-local verification",
-          ],
-        ]
-      : section === "policies"
-        ? [
-            [
-              "Active policy",
-              "Signed version, epoch and affected vaults",
-              "Not supplied",
-            ],
-            [
-              "Proposed change",
-              "Before/after scope, base version, owner and expiry",
-              "No governed proposal connected",
-            ],
-            [
-              "Evaluation",
-              "Hard-deny dominance and fail-closed constraints",
-              "No policy simulation connected",
-            ],
-            [
-              "Activation",
-              "Distinct administrators, delay and verified receipt",
-              "Not available",
-            ],
-          ]
-        : section === "signers"
-          ? [
-              [
-                "Domain roster",
-                "Owner, membership version and generation",
-                "Not connected",
-              ],
-              [
-                "Approved software",
-                "Build provenance, measurements and capability profile",
-                "Not verified",
-              ],
-              [
-                "Authority continuity",
-                "Ordered issuance, fencing and checkpoint lineage",
-                "Not verified",
-              ],
-              [
-                "Local halt / resume",
-                "Domain-local operator procedure",
-                "Not available from this console",
-              ],
-            ]
-          : section === "recovery"
-            ? [
-                [
-                  "Permitted signer loss",
-                  "Supported replacement profile and domain owners",
-                  "No profile verified",
-                ],
-                [
-                  "Authority restore",
-                  "Fenced restore, issuance continuity and checkpoint comparison",
-                  "No restore evidence supplied",
-                ],
-                [
-                  "Approver device loss",
-                  "Independent credential replacement and revocation",
-                  "No replacement authority connected",
-                ],
-                [
-                  "Recovery drill",
-                  "Dated results, prerequisites and permitted-loss test",
-                  "No drill evidence supplied",
-                ],
-                [
-                  "Exit readiness",
-                  "Documented history, public verification and recovery runbook",
-                  "Not certified",
-                ],
-              ]
-            : section === "integrations"
-              ? [
-                  [
-                    "API credentials",
-                    "Vault scope, read/propose/approve/submit capability and expiry",
-                    "No credentials provisioned here",
-                  ],
-                  [
-                    "Event subscriptions",
-                    "Event kinds, signing-key version and delivery attempts",
-                    "No subscription service connected",
-                  ],
-                  [
-                    "Sequence continuity",
-                    "Last acknowledgement, gaps and permitted replay range",
-                    "No signed sequence connected",
-                  ],
-                  [
-                    "Secret delivery",
-                    "Approved private delivery mechanism, outside ordinary exports",
-                    "Not available",
-                  ],
-                ]
-              : [
-                  [
-                    "Watch-only discovery",
-                    "Public address inventory; no control transferred",
-                    `${snapshot.setup.inventory.length} metadata records`,
-                  ],
-                  [
-                    "Semantic-gap review",
-                    "Address compatibility, asset support and retained authority",
-                    "Not verified",
-                  ],
-                  [
-                    "Readiness",
-                    "Recovery, policy, custody and evidence prerequisites",
-                    "Production blocked",
-                  ],
-                  [
-                    "Canary",
-                    "Normal authorized transfer and independent reconciliation",
-                    "Not run",
-                  ],
-                  [
-                    "Batch / source exit",
-                    "Approved manifest, per-item outcomes and residual authority",
-                    "Not available",
-                  ],
-                ];
+  const allowed = sectionsFor(principal);
+  const current = allowed.find((item) => item.id === section);
+  if (snapshot.mode === "demo" || !principal)
+    return (
+      <Notice title="Administration needs a signed-in local console">
+        This sample has no console accounts and no custody connection, so it
+        shows no people, policies or migration records. Run the console
+        locally with a state directory and sign in as a security
+        administrator.
+      </Notice>
+    );
   return (
     <div className="space-y-6">
-      <Alert>
-        <LockKeyhole aria-hidden="true" />
-        <AlertTitle>
-          Administration preview. No privileges are granted.
-        </AlertTitle>
-        <AlertDescription>
-          These public screens explain the required controls. Institution
-          authentication, scoped administrative reads and independent
-          administrative verification are not connected. No users, policies,
-          signers or credentials can be changed.
-        </AlertDescription>
-      </Alert>
-      {!current ? (
-        <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
-          {sections.map((item) => (
-            <Card key={item.id}>
-              <CardHeader>
-                <CardTitle>
-                  <h2>{item.title}</h2>
-                </CardTitle>
-                <CardDescription>{item.description}</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <Button asChild variant="outline">
-                  <Link href={`/administration/${item.id}`}>
-                    Inspect requirements
-                    <ArrowUpRight aria-hidden="true" />
-                  </Link>
-                </Button>
-              </CardContent>
-            </Card>
+      <nav aria-label="Administration sections" className="flex flex-wrap gap-2">
+        {allowed.map((item) => (
+          <Button
+            key={item.id}
+            asChild
+            size="sm"
+            variant={item.id === section ? "default" : "outline"}
+          >
+            <Link href={`/administration/${item.id}`} aria-current={item.id === section ? "page" : undefined}>
+              {item.title}
+            </Link>
+          </Button>
+        ))}
+      </nav>
+      {!current && (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          {allowed.map((item) => (
+            <Link key={item.id} href={`/administration/${item.id}`} className="rounded-lg focus-visible:outline-2">
+              <Card className="h-full transition-colors hover:bg-muted/50">
+                <CardHeader>
+                  <CardDescription>{item.screen}</CardDescription>
+                  <CardTitle className="text-base">{item.title}</CardTitle>
+                  <CardDescription>{item.description}</CardDescription>
+                </CardHeader>
+              </Card>
+            </Link>
           ))}
         </div>
-      ) : (
-        <>
-          <nav
-            aria-label="Administration sections"
-            className="flex flex-wrap gap-2"
-          >
-            {sections.map((item) => (
-              <Button
-                key={item.id}
-                asChild
-                variant={item.id === section ? "secondary" : "outline"}
-                className="h-11"
+      )}
+      {section && !current && (
+        <Notice title="Not available to your roles">
+          This section needs a role you do not hold. Ask a security
+          administrator; the server refuses these requests regardless.
+        </Notice>
+      )}
+      {current?.id === "people" && <PeopleSection principal={principal} />}
+      {current?.id === "policies" && <PoliciesSection principal={principal} />}
+      {current?.id === "signers" && <SignersSection principal={principal} />}
+      {current?.id === "recovery" && <RecoverySection principal={principal} />}
+      {current?.id === "integrations" && <IntegrationsSection principal={principal} />}
+      {current?.id === "migration" && <MigrationSection principal={principal} snapshot={snapshot} />}
+      {current?.id === "freshness" && <FreshnessSection principal={principal} />}
+      {current?.id === "audit" && <AuditSection />}
+    </div>
+  );
+}
+
+type Authority = { row: string; state: string; tone: keyof typeof tone | null; detail: string };
+
+/**
+ * The six RFC 004 F7 offboarding rows for one person. Only console sessions
+ * are held by this console; every other authority lives in the custody
+ * service or a signer domain, which expose no inventory yet, so those rows
+ * say manual review is required rather than claiming removal.
+ */
+function authorities(person: PersonView): Authority[] {
+  const manual = (row: string, detail: string): Authority => ({
+    row,
+    state: "Manual review required",
+    tone: "attention",
+    detail,
+  });
+  return [
+    {
+      row: "Console sessions",
+      state:
+        person.active_sessions > 0
+          ? `${person.active_sessions} active`
+          : person.status === "disabled"
+            ? "Revoked; sign-in disabled"
+            : "None active",
+      tone: person.active_sessions > 0 ? "attention" : "success",
+      detail: "Held by this console. Revoke sessions or disable sign-in below.",
+    },
+    manual("Proposer / API credentials", "The custody API lists no credentials; check the stack's handoff credentials."),
+    manual("Business approval grants", "Approver credentials are enrolled with the authority; issued grants stay valid until they expire."),
+    manual("Administrative credentials", "Administrative keys sign policy and destinations outside this console."),
+    manual("Automation delegations", "Workflow controllers run under the custody service's own credential."),
+    manual("MPC / recovery authority", "Removing signer or recovery control needs the domain's replacement or rotation procedure."),
+  ];
+}
+
+function RoleChoices({
+  value,
+  onChange,
+  idPrefix,
+}: {
+  value: Role[];
+  onChange: (next: Role[]) => void;
+  idPrefix: string;
+}) {
+  return (
+    <fieldset className="space-y-2">
+      <legend className="text-sm font-medium">Roles</legend>
+      <div className="flex flex-wrap gap-x-4 gap-y-2">
+        {roles.map((role) => (
+          <label key={role} htmlFor={`${idPrefix}-${role}`} className="flex items-center gap-2 text-sm">
+            <input
+              id={`${idPrefix}-${role}`}
+              type="checkbox"
+              checked={value.includes(role)}
+              onChange={(e) =>
+                onChange(e.target.checked ? [...value, role] : value.filter((r) => r !== role))
+              }
+            />
+            {roleLabels[role]}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+const vaultList = (text: string) =>
+  text
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+
+function PeopleSection({ principal }: { principal: Principal }) {
+  const people = useConsole<PersonView[]>("people");
+  const manage = can(principal, "people.manage");
+  const action = useAction();
+  const [username, setUsername] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [inviteRoles, setInviteRoles] = useState<Role[]>(["viewer"]);
+  const [inviteVaults, setInviteVaults] = useState("*");
+  const [code, setCode] = useState<{ username: string; code: string; expires: number } | null>(null);
+  const [selected, setSelected] = useState("");
+  const person = people.data?.find((p) => p.user_id === selected) ?? null;
+  const [editRoles, setEditRoles] = useState<Role[]>([]);
+  const [editVaults, setEditVaults] = useState("");
+  useEffect(() => {
+    if (person) {
+      setEditRoles(person.roles);
+      setEditVaults(person.vaults.join(", "));
+    }
+  }, [person]);
+
+  if (people.error) return <Problem title="People unavailable">{people.error}</Problem>;
+  if (!people.data) return <p className="text-sm text-muted-foreground">Loading people…</p>;
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>People & access</CardTitle>
+          <CardDescription>
+            Console sign-in is separate from business approval, administrative
+            and MPC authority. Holding several roles is shown; hiding a control
+            is not enforcement, the server checks every request.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableCaption>{people.data.length} console accounts</TableCaption>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Person</TableHead>
+                <TableHead>Roles</TableHead>
+                <TableHead>Vault scope</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Sessions</TableHead>
+                <TableHead><span className="sr-only">Open</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {people.data.map((p) => (
+                <TableRow key={p.user_id} aria-selected={p.user_id === selected}>
+                  <TableCell className="whitespace-normal">
+                    <div className="font-medium">{p.display_name}</div>
+                    <div className="text-xs text-muted-foreground">{p.username}</div>
+                  </TableCell>
+                  <TableCell className="whitespace-normal">{p.roles.map((r) => roleLabels[r]).join(" + ")}</TableCell>
+                  <TableCell className="whitespace-normal">{p.vaults.includes("*") ? "All vaults" : p.vaults.join(", ")}</TableCell>
+                  <TableCell className="whitespace-normal">
+                    <Badge
+                      variant="outline"
+                      className={
+                        p.status === "active"
+                          ? tone.success
+                          : p.status === "invited"
+                            ? tone.attention
+                            : tone.danger
+                      }
+                    >
+                      {p.status === "invited"
+                        ? p.invite_expires_at && p.invite_expires_at < nowSeconds()
+                          ? "Invitation expired"
+                          : "Invited"
+                        : p.status === "active"
+                          ? p.locked_until > nowSeconds()
+                            ? "Locked"
+                            : "Active"
+                          : "Disabled"}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="whitespace-normal">{p.active_sessions}</TableCell>
+                  <TableCell className="whitespace-normal">
+                    <Button size="sm" variant="outline" aria-label={`Review access for ${p.display_name}`} onClick={() => setSelected(p.user_id)}>
+                      Review access
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      {action.status}
+
+      {person && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              {person.display_name}: every authority, reviewed separately
+            </CardTitle>
+            <CardDescription>
+              Logging out or disabling sign-in cannot revoke signatures already
+              issued. This page never reports all access removed while another
+              authority may remain.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Authority</TableHead>
+                  <TableHead>State</TableHead>
+                  <TableHead>What to do</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {authorities(person).map((a) => (
+                  <TableRow key={a.row}>
+                    <TableCell className="whitespace-normal font-medium">{a.row}</TableCell>
+                    <TableCell className="whitespace-normal">
+                      <Badge variant="outline" className={a.tone ? tone[a.tone] : ""}>
+                        {a.state}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-sm text-muted-foreground">{a.detail}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {manage && person.user_id !== principal.user_id && person.status !== "disabled" && (
+              <form
+                className="space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void action.run(async () => {
+                    await consoleApi(`people/${person.user_id}`, "PUT", {
+                      roles: editRoles,
+                      vaults: vaultList(editVaults),
+                    });
+                    people.reload();
+                    return `Saved roles and scope for ${person.display_name}; they apply on that person's next request.`;
+                  });
+                }}
               >
-                <Link
-                  href={`/administration/${item.id}`}
-                  aria-current={item.id === section ? "page" : undefined}
-                >
-                  {item.title}
-                </Link>
-              </Button>
-            ))}
-          </nav>
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex flex-wrap items-start justify-between gap-3">
-                <h2>{current.title}</h2>
-                <Badge variant="outline">
-                  {section === "migration"
-                    ? "Watch-only metadata"
-                    : "Not connected"}
-                </Badge>
-              </CardTitle>
-              <CardDescription>{current.description}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-6">
-              <p className="text-xs text-muted-foreground">
-                Scroll the table horizontally for all evidence and states.
-                Keyboard: focus the table, then use the arrow keys.
+                <RoleChoices value={editRoles} onChange={setEditRoles} idPrefix="edit-role" />
+                <div className="max-w-md space-y-2">
+                  <Label htmlFor="edit-vaults">Vault scope (* for all, or comma-separated vault IDs)</Label>
+                  <Input id="edit-vaults" value={editVaults} onChange={(e) => setEditVaults(e.target.value)} />
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  <Button type="submit" disabled={action.busy}>Save roles and scope</Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={action.busy}
+                    onClick={() =>
+                      void action.run(async () => {
+                        const r = await consoleApi<{ sessions_revoked: number }>(
+                          `people/${person.user_id}/revoke-sessions`,
+                          "POST",
+                        );
+                        people.reload();
+                        return `Revoked ${r.sessions_revoked} console sessions. Other authorities are unchanged.`;
+                      })
+                    }
+                  >
+                    Revoke console sessions
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    disabled={action.busy}
+                    onClick={() => {
+                      if (!window.confirm(`Disable console sign-in for ${person.display_name}? Approval, administrative and MPC authority are not affected.`))
+                        return;
+                      void action.run(async () => {
+                        await consoleApi(`people/${person.user_id}/disable`, "POST");
+                        people.reload();
+                        return `Console sign-in disabled for ${person.display_name}. Review the remaining authority rows.`;
+                      });
+                    }}
+                  >
+                    Disable console sign-in
+                  </Button>
+                </div>
+              </form>
+            )}
+            {person.user_id === principal.user_id && (
+              <p className="text-sm text-muted-foreground">
+                Another security administrator must change your own roles or disable your account.
               </p>
-              <Table
-                aria-label={`${current.title} requirements and current state`}
-              >
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {manage ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Invite a person</CardTitle>
+            <CardDescription>
+              The invitation code is shown once and expires in 24 hours.
+              Deliver it out of band. Enrolling a login grants no approval or
+              administrative credential.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void action.run(async () => {
+                  const r = await consoleApi<{ invite_code: string; expires_at: number }>("people", "POST", {
+                    username,
+                    display_name: displayName,
+                    roles: inviteRoles,
+                    vaults: vaultList(inviteVaults),
+                  });
+                  setCode({ username, code: r.invite_code, expires: r.expires_at });
+                  setUsername("");
+                  setDisplayName("");
+                  people.reload();
+                  return `Invited ${username}.`;
+                });
+              }}
+            >
+              <div className="grid gap-4 md:grid-cols-3">
+                <div className="space-y-2">
+                  <Label htmlFor="invite-username">Username</Label>
+                  <Input id="invite-username" required value={username} onChange={(e) => setUsername(e.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="invite-name">Display name</Label>
+                  <Input id="invite-name" required value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="invite-vaults">Vault scope</Label>
+                  <Input id="invite-vaults" value={inviteVaults} onChange={(e) => setInviteVaults(e.target.value)} />
+                </div>
+              </div>
+              <RoleChoices value={inviteRoles} onChange={setInviteRoles} idPrefix="invite-role" />
+              <Button type="submit" disabled={action.busy}>Create invitation</Button>
+            </form>
+            {code && (
+              <Alert className="mt-4">
+                <AlertTitle>One-time invitation code for {code.username}</AlertTitle>
+                <AlertDescription className="space-y-2">
+                  <code className="block break-all rounded bg-muted p-2 font-mono text-sm">{code.code}</code>
+                  <span>
+                    Expires {time(code.expires)}. It is not stored in readable
+                    form and will not be shown again.
+                  </span>
+                  <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(code.code)}>
+                    <Copy aria-hidden="true" /> Copy code
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+          </CardContent>
+        </Card>
+      ) : (
+        <Notice title="Read-only">
+          Inviting and changing people needs the security administrator role.
+        </Notice>
+      )}
+    </div>
+  );
+}
+
+const simulated = (r: CustodyIntentRecord): SimulatedIntent => ({
+  intent_id: r.intent.intent_id,
+  external_reference: r.intent.external_reference,
+  vault_id: r.intent.vault_id,
+  asset_id: r.intent.operation.asset_transfer.asset_id,
+  destination_id: r.intent.operation.asset_transfer.destination_id,
+  purpose: r.intent.purpose,
+  amount_base_units: r.intent.operation.asset_transfer.amount_base_units,
+  max_network_fee_base_units: r.intent.constraints.max_network_fee_base_units,
+  created_at: r.intent.created_at,
+});
+
+const outcome = (o: ReturnType<typeof simulate>[number]["active"]) =>
+  o.decision === "deny"
+    ? `Denied: ${o.reasons.join(", ")}`
+    : `Rule ${o.rule_id}: ${o.required_approvals} approval${o.required_approvals === 1 ? "" : "s"}`;
+
+type DraftRecord = PolicyDraft & { revision: number };
+
+function PoliciesSection({ principal }: { principal: Principal }) {
+  const drafts = useConsole<DraftRecord[]>("policy-drafts");
+  const custody = useCustody(principal, { intents: true });
+  const action = useAction();
+  const author = can(principal, "config.request");
+  const [title, setTitle] = useState("");
+  const [openId, setOpenId] = useState("");
+  const open = drafts.data?.find((d) => d.draft_id === openId) ?? null;
+  const [text, setText] = useState("");
+  useEffect(() => {
+    if (open) setText(JSON.stringify(open.content, null, 2));
+  }, [open]);
+  const active = custody.catalog ? (custody.catalog.policy as unknown as ActivePolicy) : null;
+  const context = useMemo(
+    () =>
+      custody.catalog && {
+        vaults: custody.catalog.vaults.map((v) => v.vault_id),
+        assets: custody.catalog.assets.map((a) => a.asset_id),
+        destinations: [...new Set(custody.catalog.destinations.map((d) => d.destination_id))],
+      },
+    [custody.catalog],
+  );
+  const parsed = useMemo(() => {
+    if (!open || !context) return null;
+    try {
+      const value: unknown = JSON.parse(text);
+      const errors = validateDraft(value, context);
+      return { value: value as PolicyContent, errors };
+    } catch {
+      return { value: null, errors: ["The draft is not valid JSON."] };
+    }
+  }, [text, open, context]);
+  const review = useMemo(() => {
+    if (!active || !parsed?.value || parsed.errors.length) return null;
+    const base = contentOf(active);
+    return {
+      changes: diffPolicies(base, parsed.value),
+      simulation: simulate(base, parsed.value, custody.records.map(simulated)),
+    };
+  }, [active, parsed, custody.records]);
+
+  if (drafts.error) return <Problem title="Policy drafts unavailable">{drafts.error}</Problem>;
+  return (
+    <div className="space-y-6">
+      {custody.error && <Problem title="Active policy unavailable">{custody.error}</Problem>}
+      {active && (
+        <Card>
+          <CardHeader>
+            <CardDescription>Active policy · signed by the administrative quorum</CardDescription>
+            <CardTitle>{active.policy_id}</CardTitle>
+            <CardDescription>
+              Epoch {active.policy_epoch} · activation epoch {active.activation_epoch} ·
+              allowlist version {active.allowlist_version} ·{" "}
+              {active.administrative_signatures.length} administrative signatures ·
+              hard denials dominate, then the first matching rule applies.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Rule</TableHead>
+                  <TableHead>Scope</TableHead>
+                  <TableHead>Per operation</TableHead>
+                  <TableHead>Approvals</TableHead>
+                  <TableHead>Rolling limits</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {active.rules.map((rule) => (
+                  <TableRow key={rule.rule_id}>
+                    <TableCell className="whitespace-normal font-mono text-xs">{rule.rule_id}</TableCell>
+                    <TableCell className="whitespace-normal text-xs">
+                      vaults {rule.vaults.join(", ") || "any"} · assets {rule.assets.join(", ") || "any"} ·
+                      destinations {rule.destinations.join(", ") || "any"} · purposes {rule.purposes.join(", ") || "any"}
+                    </TableCell>
+                    <TableCell className="whitespace-normal font-mono text-xs">
+                      ≤ {rule.max_amount_per_operation}; fee ≤ {rule.max_native_fee_per_operation}
+                    </TableCell>
+                    <TableCell className="whitespace-normal">
+                      {rule.required_approvals} ({rule.approval_roles.join(", ") || "no role"})
+                      {rule.exclude_proposer ? ", proposer excluded" : ""}
+                    </TableCell>
+                    <TableCell className="whitespace-normal font-mono text-xs">
+                      {rule.rolling_limits.map((l) => `${l.max_outflow_base_units}/${l.window_seconds}s`).join("; ") || "none"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+
+      {action.status}
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Drafts</CardTitle>
+          <CardDescription>
+            A draft copies the active policy and is checked, compared and
+            simulated here. It never becomes active from this console.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {!drafts.data ? (
+            <p className="text-sm text-muted-foreground">Loading drafts…</p>
+          ) : drafts.data.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No drafts yet.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Draft</TableHead>
+                  <TableHead>Base</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Updated</TableHead>
+                  <TableHead><span className="sr-only">Open</span></TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {drafts.data.map((d) => (
+                  <TableRow key={d.draft_id}>
+                    <TableCell className="whitespace-normal">
+                      <div className="font-medium">{d.title}</div>
+                      <div className="font-mono text-xs text-muted-foreground">{d.draft_id}</div>
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-sm">
+                      {d.base_policy_id} epoch {d.base_policy_epoch}
+                      {active && active.policy_epoch !== d.base_policy_epoch && (
+                        <Badge variant="outline" className={`ml-2 ${tone.danger}`}>Stale base</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="whitespace-normal">
+                      <Badge variant="outline" className={d.status === "draft" ? tone.attention : ""}>
+                        {d.status === "draft" ? "Draft, not active" : "Withdrawn"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-sm">{time(d.updated_at)}</TableCell>
+                    <TableCell className="whitespace-normal">
+                      <Button size="sm" variant="outline" aria-label={`Review draft ${d.title}`} onClick={() => setOpenId(d.draft_id)}>
+                        Review
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {author && (
+            <form
+              className="flex flex-wrap items-end gap-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void action.run(async () => {
+                  const d = await consoleApi<DraftRecord>("policy-drafts", "POST", { title });
+                  setTitle("");
+                  drafts.reload();
+                  setOpenId(d.draft_id);
+                  return `Draft ${d.draft_id} created from epoch ${d.base_policy_epoch}.`;
+                });
+              }}
+            >
+              <div className="space-y-2">
+                <Label htmlFor="draft-title">New draft title</Label>
+                <Input id="draft-title" required value={title} onChange={(e) => setTitle(e.target.value)} className="w-72" />
+              </div>
+              <Button type="submit" disabled={action.busy || !active}>Start draft from active policy</Button>
+            </form>
+          )}
+        </CardContent>
+      </Card>
+
+      {open && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{open.title}</CardTitle>
+            <CardDescription>
+              Edit the restricted policy content. Validation runs here and
+              again on the server; the diff and simulation compare against the
+              active epoch {active?.policy_epoch ?? "(unavailable)"}.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <div className="space-y-2">
+              <Label htmlFor="draft-content">Draft content (JSON)</Label>
+              <Textarea
+                id="draft-content"
+                className="min-h-64 font-mono text-xs"
+                value={text}
+                readOnly={!author || open.status !== "draft"}
+                onChange={(e) => setText(e.target.value)}
+              />
+            </div>
+            {parsed && parsed.errors.length > 0 && (
+              <Problem title={`${parsed.errors.length} validation error${parsed.errors.length === 1 ? "" : "s"}`}>
+                <ul className="list-disc pl-5">
+                  {parsed.errors.map((e) => (
+                    <li key={e}>{e}</li>
+                  ))}
+                </ul>
+              </Problem>
+            )}
+            {review && (
+              <>
+                <div className="space-y-2">
+                  <h3 className="font-medium">Before and after</h3>
+                  {review.changes.some((c) => c.expands) && (
+                    <Alert className={tone.attention}>
+                      <AlertTriangle aria-hidden="true" />
+                      <AlertTitle>Privilege expansion</AlertTitle>
+                      <AlertDescription>
+                        {review.changes.filter((c) => c.expands).length} change(s)
+                        widen what can be sent or reduce the approvals needed.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  {review.changes.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No difference from the active policy.</p>
+                  ) : (
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Scope</TableHead>
+                          <TableHead>Field</TableHead>
+                          <TableHead>Current</TableHead>
+                          <TableHead>Proposed</TableHead>
+                          <TableHead>Effect</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {review.changes.map((c) => (
+                          <TableRow key={`${c.scope}-${c.field}`}>
+                            <TableCell className="whitespace-normal">{c.scope}</TableCell>
+                            <TableCell className="whitespace-normal font-mono text-xs">{c.field}</TableCell>
+                            <TableCell className="whitespace-normal font-mono text-xs">{c.before}</TableCell>
+                            <TableCell className="whitespace-normal font-mono text-xs">{c.after}</TableCell>
+                            <TableCell className="whitespace-normal">
+                              {c.expands ? (
+                                <Badge variant="outline" className={tone.attention}>Expands</Badge>
+                              ) : (
+                                <Badge variant="outline">Narrows or neutral</Badge>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  <h3 className="font-medium">Simulation against persisted intents</h3>
+                  <p className="text-sm text-muted-foreground">
+                    Explanation, not proof of safety: rolling limits need live
+                    exposure and are not checked; the kernel decides.
+                  </p>
+                  {custody.records.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No persisted intents to simulate.</p>
+                  ) : (
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Intent</TableHead>
+                          <TableHead>Active policy</TableHead>
+                          <TableHead>Draft</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {review.simulation.map((row) => (
+                          <TableRow key={row.intent.intent_id}>
+                            <TableCell className="whitespace-normal">
+                              <div>{row.intent.external_reference}</div>
+                              <div className="font-mono text-xs text-muted-foreground">
+                                {row.intent.amount_base_units} {row.intent.asset_id} → {row.intent.destination_id}
+                              </div>
+                            </TableCell>
+                            <TableCell className="whitespace-normal text-sm">{outcome(row.active)}</TableCell>
+                            <TableCell className="whitespace-normal text-sm">
+                              {outcome(row.draft)}
+                              {row.loosens && (
+                                <Badge variant="outline" className={`ml-2 ${tone.attention}`}>Loosens</Badge>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  )}
+                </div>
+              </>
+            )}
+            {author && open.status === "draft" && (
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  disabled={action.busy || !parsed?.value || parsed.errors.length > 0}
+                  onClick={() =>
+                    void action.run(async () => {
+                      await consoleApi(`policy-drafts/${open.draft_id}`, "PUT", {
+                        content: parsed!.value,
+                        base_revision: open.revision,
+                      });
+                      drafts.reload();
+                      return "Draft saved. The active policy is unchanged.";
+                    })
+                  }
+                >
+                  Save draft
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={action.busy}
+                  onClick={() =>
+                    void action.run(async () => {
+                      await consoleApi(`policy-drafts/${open.draft_id}/withdraw`, "POST", {
+                        base_revision: open.revision,
+                      });
+                      drafts.reload();
+                      return "Draft withdrawn.";
+                    })
+                  }
+                >
+                  Withdraw draft
+                </Button>
+                <Button disabled variant="secondary" aria-describedby="propose-reason">
+                  Propose to administrative quorum
+                </Button>
+                <p id="propose-reason" className="w-full text-xs text-muted-foreground">
+                  Unsupported: the custody API has no administrative proposal
+                  endpoint, so a draft cannot be submitted for quorum,
+                  verified or activated from here.
+                </p>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function CustodyState({ custody }: { custody: CustodyFacts }) {
+  if (custody.loading) return <p className="text-sm text-muted-foreground">Loading custody facts…</p>;
+  if (custody.error) return <Problem title="Custody facts unavailable">{custody.error}</Problem>;
+  if (custody.exportError) return <Notice title="Operational records unavailable">{custody.exportError}</Notice>;
+  return null;
+}
+
+function SignersSection({ principal }: { principal: Principal }) {
+  const custody = useCustody(principal, { exported: true });
+  const { catalog, exported } = custody;
+  return (
+    <div className="space-y-6">
+      <CustodyState custody={custody} />
+      {exported && (
+        <Card>
+          <CardHeader>
+            <CardDescription>D1 authorization authority</CardDescription>
+            <CardTitle>Epoch {exported.authority.authority_epoch} · commit {exported.authority.commit_sequence}</CardTitle>
+            <CardDescription className="break-all font-mono text-xs">
+              state hash {exported.authority.state_hash}
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      )}
+      {catalog && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Chain profiles and signing wallets</CardTitle>
+            <CardDescription>
+              From the enrolled catalog. Development stack: EVM uses a 1-of-1
+              development key and Solana 2-of-3 FROST under one OS account;
+              neither is a production domain separation.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Profile</TableHead>
+                  <TableHead>Adapter</TableHead>
+                  <TableHead>Network</TableHead>
+                  <TableHead>Wallets</TableHead>
+                  <TableHead>Index cursor</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {catalog.profiles.map((p) => {
+                  const cursor = exported?.cursors.find((c) => c.chain_profile_id === p.chain_profile_id);
+                  return (
+                    <TableRow key={p.chain_profile_id}>
+                      <TableCell className="whitespace-normal">
+                        <div className="font-medium">{p.display_name}</div>
+                        <div className="font-mono text-xs text-muted-foreground">{p.chain_profile_id}</div>
+                      </TableCell>
+                      <TableCell className="whitespace-normal">{p.adapter_id}</TableCell>
+                      <TableCell className="whitespace-normal font-mono text-xs">{p.network_id}</TableCell>
+                      <TableCell className="whitespace-normal font-mono text-xs">
+                        {catalog.wallets
+                          .filter((w) => w.chain_profile_id === p.chain_profile_id)
+                          .map((w) => w.chain_wallet_id)
+                          .join(", ") || "none"}
+                      </TableCell>
+                      <TableCell className="whitespace-normal text-sm">
+                        {cursor
+                          ? `scanned ${cursor.last_scanned_height ?? "none"} · finalized ${cursor.finalized_height} · ${cursor.monitored_addresses} addresses · ${time(cursor.updated_at)}`
+                          : "No cursor"}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+            <div>
+              <h3 className="mb-2 text-sm font-medium">Backend limits</h3>
+              <dl className="grid gap-2 text-sm md:grid-cols-2">
+                {Object.entries(catalog.backend_limits).map(([k, v]) => (
+                  <div key={k} className="flex justify-between gap-4 rounded border px-3 py-2">
+                    <dt className="text-muted-foreground">{k}</dt>
+                    <dd className="font-mono">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+      <Unsupported
+        what="Signer roster, emergency freeze and domain halt"
+        needs={[
+          "GET signer status per domain: generation, approved build, connectivity and halt state",
+          "POST freeze for a vault or global scope with reason, returning the ordered commit point",
+          "POST domain halt request and status (the halt itself stays domain-local)",
+          "Unfreeze through the administrative quorum with an activation receipt",
+        ]}
+      />
+    </div>
+  );
+}
+
+const recoveryItem = "recovery_metadata";
+
+function RecoverySection({ principal }: { principal: Principal }) {
+  const custody = useCustody(principal, { exported: true });
+  const { exported } = custody;
+  return (
+    <div className="space-y-6">
+      <CustodyState custody={custody} />
+      {exported && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Declared recovery readiness per receiving address</CardTitle>
+            <CardDescription>
+              Activation evidence the authority committed. Declared recovery
+              metadata is not a completed recovery drill.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {exported.deposits.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No receiving addresses are enrolled.</p>
+            ) : (
+              <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Scope</TableHead>
-                    <TableHead>Required evidence</TableHead>
-                    <TableHead>Current state</TableHead>
+                    <TableHead>Address</TableHead>
+                    <TableHead>Vault</TableHead>
+                    <TableHead>Recovery metadata</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {rows.map(([scope, evidence, state]) => (
-                    <TableRow key={scope}>
-                      <TableCell className="min-w-40 whitespace-normal font-medium">
-                        {scope}
-                      </TableCell>
-                      <TableCell className="min-w-60 whitespace-normal leading-relaxed text-muted-foreground">
-                        {evidence}
-                      </TableCell>
-                      <TableCell className="min-w-44 whitespace-normal">
-                        {state}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {exported.deposits.map((d) => {
+                    const item = d.activation.find((a) => a.item === recoveryItem);
+                    return (
+                      <TableRow key={d.deposit_address_id}>
+                        <TableCell className="whitespace-normal">
+                          <div className="font-mono text-xs">{d.address_display}</div>
+                          <div className="text-xs text-muted-foreground">{d.chain_profile_id} · {d.custody === "controlled" ? "controlled" : "watch-only"}</div>
+                        </TableCell>
+                        <TableCell className="whitespace-normal">{d.vault_id}</TableCell>
+                        <TableCell className="whitespace-normal">
+                          {item ? (
+                            <Badge variant="outline" className={tone.success}>
+                              Committed by {item.actor}, {time(item.committed_at)}
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className={tone.danger}>Missing</Badge>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
-              <div className="max-w-3xl space-y-3 border-t pt-5 text-sm leading-relaxed">
-                <h3 className="font-medium">
-                  {section === "people"
-                    ? "Offboarding is not a single switch"
-                    : section === "policies"
-                      ? "A draft never changes the active policy"
-                      : section === "signers"
-                        ? "Local halt is separate from a global freeze"
-                        : section === "recovery"
-                          ? "A backup is not a completed recovery drill"
-                          : section === "integrations"
-                            ? "API access does not bypass signed approval"
-                            : "Discovery does not migrate custody"}
-                </h3>
-                <p className="text-muted-foreground">
-                  {section === "people"
-                    ? "Each authority must be reviewed independently. A login reset restores no signing authority, logout cannot revoke issued signatures, and removal of MPC or recovery access can require manual rotation. This page makes no All access removed claim."
-                    : section === "policies"
-                      ? "Hard denials dominate; reordering rules cannot bypass them. A governed change needs a current base version, explicit privilege expansion, distinct administrative approval, any activation delay and a verified activation receipt. Historical simulation alone does not establish safety."
-                      : section === "signers"
-                        ? "Domain controls and ceremonies belong to their protected local surface. An emergency freeze blocks future release only after its ordered commit point; it cannot cancel a signature already issued. This app cannot collect shares, reset preprocessing or rewind issuance."
-                        : section === "recovery"
-                          ? "Classify the loss before starting. Recovery requires the declared supported profile, fenced processes and verified generation/checkpoint continuity. Loss beyond that profile stays blocked. This browser never reconstructs a full private key or downloads secret material."
-                          : section === "integrations"
-                            ? "Read, propose, approve and submit are distinct capabilities. Credentials never replace independent signed grants. Event replay redelivers events, not payments; consumers must deduplicate and repair gaps. Do not paste API secrets into this public sample."
-                            : "Importing addresses records public metadata only. It does not retain an old custodian's addresses, enroll signing authority, complete a canary or decommission the source. A partially completed migration must keep residual authority and unresolved items visible."}
-                </p>
-              </div>
-              <div className="flex flex-wrap gap-3">
-                <Button disabled aria-describedby="admin-reason">
-                  {section === "people"
-                    ? "Invite or change authority"
-                    : section === "policies"
-                      ? "Propose policy change"
-                      : section === "signers"
-                        ? "Open protected domain control"
-                        : section === "recovery"
-                          ? "Start supported recovery"
-                          : section === "integrations"
-                            ? "Provision scoped integration"
-                            : "Start migration canary"}
-                </Button>
-                <Button asChild variant="outline">
-                  <Link
-                    href={section === "migration" ? "/inventory" : "/readiness"}
-                  >
-                    {section === "migration"
-                      ? "Inspect address inventory"
-                      : "Inspect readiness blockers"}
-                  </Link>
-                </Button>
-              </div>
-              <p id="admin-reason" className="text-xs text-muted-foreground">
-                Unavailable without authenticated scope, the applicable backend
-                capability and independent authorization. No privileged request
-                is sent.
+            )}
+          </CardContent>
+        </Card>
+      )}
+      <Unsupported
+        what="Recovery drills and supported recovery"
+        needs={[
+          "GET recovery profile per domain: supported loss classes and backend capabilities",
+          "Drill records with fenced-environment checkpoint and generation comparison",
+          "Domain-local recovery request and status (never key reconstruction in the browser)",
+        ]}
+      />
+    </div>
+  );
+}
+
+function IntegrationsSection({ principal }: { principal: Principal }) {
+  const custody = useCustody(principal, { exported: true });
+  const { catalog, exported } = custody;
+  const report = exported ? sequenceGaps([...exported.events].sort((a, b) => a.sequence - b.sequence)) : null;
+  const last = exported?.events.reduce((m, e) => (e.sequence > m.sequence ? e : m), exported.events[0]);
+  return (
+    <div className="space-y-6">
+      <CustodyState custody={custody} />
+      {exported && report && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Lifecycle event feed</CardTitle>
+            <CardDescription>
+              Signed events consumers deduplicate by sequence. Replay
+              redelivers events, never payments.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3 text-sm">
+            <p>
+              {exported.events.length} events in the export
+              {last ? `, latest sequence ${last.sequence} at ${time(last.at)}` : ""}.
+            </p>
+            {catalog && (
+              <p className="break-all">
+                Event verifying key: <code className="font-mono text-xs">{catalog.event_verifying_key}</code>
               </p>
-            </CardContent>
-          </Card>
-        </>
+            )}
+            <div className="flex flex-wrap items-center gap-3">
+            {report.gaps.length === 0 && report.duplicates.length === 0 ? (
+              <Badge variant="outline" className={tone.success}>Sequence complete from 1</Badge>
+            ) : (
+              <Problem title="Sequence incomplete">
+                {report.gaps.map((g) => `missing ${g.from}–${g.to}`).join("; ")}
+                {report.duplicates.length ? ` · repeated ${report.duplicates.join(", ")}` : ""}. Open
+                Activity to replay the feed.
+              </Problem>
+            )}
+            <Button asChild variant="outline" size="sm">
+              <Link href="/activity">Search and filter events</Link>
+            </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+      <Unsupported
+        what="API credentials and webhooks"
+        needs={[
+          "Governed creation of scoped, expiring API credentials with request/observe/approve/admin capabilities",
+          "Credential inventory with expiry and revocation",
+          "Webhook endpoints: event kinds, signing-key version, delivery attempts, last acknowledged sequence, replay range",
+        ]}
+      />
+    </div>
+  );
+}
+
+type ManifestRecord = Manifest & { revision: number };
+type DraftRow = { key: string; include: boolean; amount: string; reference: string };
+
+function MigrationSection({ principal, snapshot }: { principal: Principal; snapshot: Snapshot }) {
+  const manifests = useConsole<ManifestRecord[]>("migrations");
+  const custody = useCustody(principal, { exported: true });
+  const freshness = useConsole<{ policy: FreshnessPolicy }>("freshness");
+  const action = useAction();
+  const manage = can(principal, "migration.manage");
+  const approver = can(principal, "migration.approve");
+  const targets = useMemo(
+    () =>
+      custody.exported && custody.catalog
+        ? receiveTargets(custody.exported, custody.catalog, freshness.data?.policy ?? defaultFreshness, nowSeconds())
+        : [],
+    [custody.exported, custody.catalog, freshness.data],
+  );
+  const inventory = snapshot.setup.inventory;
+  const [name, setName] = useState("");
+  const [purpose, setPurpose] = useState("");
+  const [targetId, setTargetId] = useState("");
+  const [asset, setAsset] = useState("");
+  const [canary, setCanary] = useState("");
+  const [rows, setRows] = useState<Record<string, DraftRow>>({});
+  const target = targets.find((t) => t.deposit.deposit_address_id === targetId);
+  const [ack, setAck] = useState<Record<string, string>>({});
+  const [receipt, setReceipt] = useState<Record<string, string>>({});
+
+  const rowFor = (key: string): DraftRow => rows[key] ?? { key, include: false, amount: "", reference: "" };
+  const setRow = (key: string, patch: Partial<DraftRow>) =>
+    setRows((all) => ({ ...all, [key]: { ...rowFor(key), ...patch } }));
+
+  if (manifests.error) return <Problem title="Migration manifests unavailable">{manifests.error}</Problem>;
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Staged migration</CardTitle>
+          <CardDescription>
+            Watch-only inventory ({inventory.length} saved addresses) →
+            manifest → canary instructed in the source system → chain receipt
+            linked → a different security administrator approves the rest.
+            The source custodian signs every outbound transfer; this console
+            cannot.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {manifestGaps.map((g) => (
+            <p key={g.message} className="text-sm text-muted-foreground">{g.message}</p>
+          ))}
+          <Button asChild size="sm" variant="outline">
+            <Link href="/inventory">Import watch-only addresses (CSV)</Link>
+          </Button>
+        </CardContent>
+      </Card>
+      <CustodyState custody={custody} />
+      {action.status}
+
+      {!manifests.data ? (
+        <p className="text-sm text-muted-foreground">Loading manifests…</p>
+      ) : (
+        manifests.data.map((m) => {
+          const t = targets.find((x) => x.deposit.deposit_address_id === m.target_deposit_address_id);
+          const canaryRow = m.rows.find((r) => r.canary)!;
+          const inbound = (custody.exported?.movements ?? []).filter(
+            (mv) => mv.direction === "inbound" && mv.deposit_address_id === m.target_deposit_address_id,
+          );
+          const post = (path: string, body: Record<string, unknown>, done: string) =>
+            void action.run(async () => {
+              await consoleApi(`migrations/${m.manifest_id}/${path}`, "POST", {
+                ...body,
+                base_revision: m.revision,
+              });
+              manifests.reload();
+              custody.reload();
+              return done;
+            });
+          return (
+            <Card key={m.manifest_id}>
+              <CardHeader>
+                <CardDescription className="font-mono text-xs">{m.manifest_id}</CardDescription>
+                <CardTitle className="text-base">
+                  {m.name}{" "}
+                  <Badge variant="outline" className={m.status === "approved" ? tone.success : tone.attention}>
+                    {m.status === "approved" ? "Batch approved" : "Canary stage"}
+                  </Badge>
+                </CardTitle>
+                <CardDescription>
+                  {m.purpose} · {m.asset_id} on {m.network_id} → <span className="font-mono">{m.target_address}</span>
+                  {m.approved_by && ` · approved ${time(m.approved_at!)}`}
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Row</TableHead>
+                      <TableHead>Source</TableHead>
+                      <TableHead>Amount</TableHead>
+                      <TableHead>State</TableHead>
+                      <TableHead>Gaps</TableHead>
+                      <TableHead>Next step</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {m.rows.map((r) => {
+                      const gaps = gapReport(m, r, t, m.rows).filter((g) => g.severity !== "info");
+                      const blocked = gaps.some((g) => g.severity === "blocking");
+                      const key = `${m.manifest_id}/${r.row_id}`;
+                      const chosen = inbound.find((mv) => mv.movement_id === receipt[key]);
+                      const problems = chosen
+                        ? receiptProblems(m, r, chosen, false)
+                        : [];
+                      return (
+                        <TableRow key={r.row_id}>
+                          <TableCell className="whitespace-normal">
+                            {r.row_id}
+                            {r.canary && <Badge variant="outline" className="ml-2">Canary</Badge>}
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <div>{r.source_label}</div>
+                            <div className="font-mono text-xs text-muted-foreground">{r.source_address}</div>
+                            <div className="text-xs text-muted-foreground">ref {r.external_reference}</div>
+                          </TableCell>
+                          <TableCell className="whitespace-normal font-mono text-xs">{r.amount_base_units}</TableCell>
+                          <TableCell className="whitespace-normal">
+                            <Badge variant="outline" className={r.status === "received" ? tone.success : r.status === "excluded" ? "" : tone.attention}>
+                              {rowStateLabels[r.status]}
+                            </Badge>
+                            {r.source_ack_reference && <div className="text-xs text-muted-foreground">source ref {r.source_ack_reference}</div>}
+                            {r.movement_id && <div className="font-mono text-xs text-muted-foreground">{r.movement_id}</div>}
+                          </TableCell>
+                          <TableCell className="whitespace-normal text-xs">
+                            {gaps.length === 0 ? "None" : gaps.map((g) => (
+                              <div key={g.message} className={g.severity === "blocking" ? "text-destructive" : "text-warning"}>
+                                {g.message}
+                              </div>
+                            ))}
+                          </TableCell>
+                          <TableCell className="whitespace-normal space-y-2">
+                            {manage && r.status === "planned" && (r.canary || m.status === "approved") && (
+                              <Button size="sm" disabled={action.busy || blocked} title={blocked ? "Resolve the blocking gaps first." : undefined} onClick={() => post(`rows/${r.row_id}/instruct`, {}, `Row ${r.row_id} marked instructed. Approve it in the source system now.`)}>
+                                Mark instructed in source
+                              </Button>
+                            )}
+                            {manage && r.status === "planned" && !r.canary && m.status !== "approved" && (
+                              <span className="text-xs text-muted-foreground">Waits for the canary receipt and batch approval.</span>
+                            )}
+                            {manage && r.status === "instructed" && (
+                              <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); post(`rows/${r.row_id}/source-ack`, { reference: ack[key] ?? "" }, "Source acknowledgement recorded. This is not chain receipt."); }}>
+                                <Input aria-label={`Source acknowledgement reference for row ${r.row_id}`} placeholder="Source reference" value={ack[key] ?? ""} onChange={(e) => setAck({ ...ack, [key]: e.target.value })} className="h-8 w-40" />
+                                <Button size="sm" type="submit" variant="outline" disabled={action.busy}>Record</Button>
+                              </form>
+                            )}
+                            {manage && (r.status === "instructed" || r.status === "source_acknowledged") && (
+                              <div className="space-y-1">
+                                <select
+                                  aria-label={`Observed inbound movement for row ${r.row_id}`}
+                                  className="h-8 w-56 rounded-md border bg-background px-2 text-xs"
+                                  value={receipt[key] ?? ""}
+                                  onChange={(e) => setReceipt({ ...receipt, [key]: e.target.value })}
+                                >
+                                  <option value="">Choose an observed inbound movement</option>
+                                  {inbound.map((mv) => (
+                                    <option key={mv.movement_id} value={mv.movement_id}>
+                                      {mv.amount_base_units} {mv.asset_id} · {mv.acceptance} · {mv.tx_id.slice(0, 12)}…
+                                    </option>
+                                  ))}
+                                </select>
+                                {problems.map((p) => (
+                                  <div key={p} className="text-xs text-destructive">{p}</div>
+                                ))}
+                                <Button size="sm" variant="outline" disabled={action.busy || !chosen || problems.length > 0} onClick={() => post(`rows/${r.row_id}/receipt`, { movement_id: chosen!.movement_id }, `Chain receipt linked to row ${r.row_id}.`)}>
+                                  Link chain receipt
+                                </Button>
+                              </div>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+                {m.status === "draft" && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      disabled={action.busy || !approver || m.owner_user_id === principal.user_id || canaryRow.status !== "received"}
+                      onClick={() => post("approve", {}, "Remaining batch approved. Instruct each row in the source system.")}
+                    >
+                      Approve remaining batch
+                    </Button>
+                    <span className="text-xs text-muted-foreground">
+                      {canaryRow.status !== "received"
+                        ? "Needs the canary's chain receipt first."
+                        : m.owner_user_id === principal.user_id
+                          ? "The manifest owner cannot approve; another security administrator must."
+                          : !approver
+                            ? "Needs the security administrator role."
+                            : "Canary received; review the rows, then approve."}
+                    </span>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          );
+        })
+      )}
+
+      {manage && custody.exported && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">New manifest</CardTitle>
+            <CardDescription>
+              Choose a target the Receive panel shows as ready, then the
+              watch-only source rows. Mark exactly one row as the canary.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const chosen = inventory
+                  .map((a) => ({ a, r: rowFor(`${a.network}|${a.address}`) }))
+                  .filter(({ r }) => r.include);
+                void action.run(async () => {
+                  const created = await consoleApi<ManifestRecord>("migrations", "POST", {
+                    name,
+                    purpose,
+                    target_deposit_address_id: targetId,
+                    asset_id: asset,
+                    rows: chosen.map(({ a, r }) => ({
+                      source_network: a.network,
+                      source_address: a.address,
+                      amount_base_units: r.amount,
+                      external_reference: r.reference,
+                      canary: r.key === canary,
+                    })),
+                  });
+                  setRows({});
+                  setCanary("");
+                  setName("");
+                  setPurpose("");
+                  manifests.reload();
+                  return `Manifest ${created.manifest_id} created with ${created.rows.length} rows.`;
+                });
+              }}
+            >
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="mig-name">Name</Label>
+                  <Input id="mig-name" required value={name} onChange={(e) => setName(e.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="mig-purpose">Purpose</Label>
+                  <Input id="mig-purpose" required value={purpose} onChange={(e) => setPurpose(e.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="mig-target">Target receiving address</Label>
+                  <select id="mig-target" required className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={targetId} onChange={(e) => { setTargetId(e.target.value); setAsset(""); }}>
+                    <option value="">Choose a target</option>
+                    {targets.map((t) => (
+                      <option key={t.deposit.deposit_address_id} value={t.deposit.deposit_address_id}>
+                        {t.deposit.vault_id} · {t.deposit.network_id} · {t.deposit.address_display.slice(0, 14)}…{t.ready ? "" : " (not ready)"}
+                      </option>
+                    ))}
+                  </select>
+                  {target && !target.ready && (
+                    <p className="text-xs text-destructive">{target.blockers.join(" ")}</p>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="mig-asset">Asset</Label>
+                  <select id="mig-asset" required className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={asset} onChange={(e) => setAsset(e.target.value)}>
+                    <option value="">Choose an asset</option>
+                    {target?.assets.map((a) => (
+                      <option key={a.asset_id} value={a.asset_id}>{a.symbol} ({a.asset_id})</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {inventory.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No watch-only addresses saved yet. Import them first.</p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Include</TableHead>
+                      <TableHead>Source</TableHead>
+                      <TableHead>Amount (base units)</TableHead>
+                      <TableHead>External reference</TableHead>
+                      <TableHead>Canary</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {inventory.map((a) => {
+                      const key = `${a.network}|${a.address}`;
+                      const r = rowFor(key);
+                      return (
+                        <TableRow key={key}>
+                          <TableCell className="whitespace-normal">
+                            <input type="checkbox" aria-label={`Include ${a.label}`} checked={r.include} onChange={(e) => setRow(key, { include: e.target.checked })} />
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <div>{a.label}</div>
+                            <div className="font-mono text-xs text-muted-foreground">{a.network} · {a.address}</div>
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <Input aria-label={`Amount for ${a.label}`} inputMode="numeric" value={r.amount} disabled={!r.include} onChange={(e) => setRow(key, { amount: e.target.value })} className="h-8 w-40" />
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <Input aria-label={`Reference for ${a.label}`} value={r.reference} disabled={!r.include} onChange={(e) => setRow(key, { reference: e.target.value })} className="h-8 w-40" />
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <input type="radio" name="canary" aria-label={`Canary ${a.label}`} disabled={!r.include} checked={canary === key} onChange={() => setCanary(key)} />
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              )}
+              <Button type="submit" disabled={action.busy}>Create manifest</Button>
+            </form>
+          </CardContent>
+        </Card>
       )}
     </div>
+  );
+}
+
+function FreshnessSection({ principal }: { principal: Principal }) {
+  const saved = useConsole<{ policy: FreshnessPolicy; revision: number }>("freshness");
+  const custody = useCustody(principal, {});
+  const action = useAction();
+  const configure = can(principal, "freshness.configure");
+  const [policy, setPolicy] = useState<FreshnessPolicy | null>(null);
+  useEffect(() => {
+    if (saved.data) setPolicy(structuredClone(saved.data.policy));
+  }, [saved.data]);
+  if (saved.error) return <Problem title="Thresholds unavailable">{saved.error}</Problem>;
+  if (!policy || !saved.data) return <p className="text-sm text-muted-foreground">Loading thresholds…</p>;
+  const errors = validateFreshness(policy);
+  const profiles = custody.catalog?.profiles.map((p) => p.chain_profile_id) ?? Object.keys(policy.profiles);
+  const set = (profile: string | null, kind: (typeof freshnessKinds)[number], raw: string) =>
+    setPolicy((p) => {
+      const next = structuredClone(p!);
+      if (profile === null) next.defaults[kind] = Number(raw);
+      else {
+        const o = { ...(next.profiles[profile] ?? {}) };
+        if (raw === "") delete o[kind];
+        else o[kind] = Number(raw);
+        if (Object.keys(o).length) next.profiles[profile] = o;
+        else delete next.profiles[profile];
+      }
+      return next;
+    });
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Freshness thresholds</CardTitle>
+        <CardDescription>
+          How old evidence may be before the console marks it stale (RFC 004
+          §9). Stale values stay visible but marked, and the Receive panel
+          refuses to show an address as ready over a stale index. A
+          per-profile value overrides the default; blank inherits it.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Scope</TableHead>
+              {freshnessKinds.map((k) => (
+                <TableHead key={k}>{freshnessLabels[k]} (s)</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {[null, ...profiles].map((profile) => (
+              <TableRow key={profile ?? "default"}>
+                <TableCell className="whitespace-normal font-medium">{profile ?? "Default"}</TableCell>
+                {freshnessKinds.map((k) => {
+                  const value = profile === null ? policy.defaults[k] : policy.profiles[profile]?.[k];
+                  const effective = freshnessOf(policy, k, profile ?? "", 0, 0).threshold_seconds;
+                  return (
+                    <TableCell key={k}>
+                      <Input
+                        aria-label={`${freshnessLabels[k]} threshold for ${profile ?? "default"}`}
+                        inputMode="numeric"
+                        className="h-8 w-28"
+                        readOnly={!configure}
+                        placeholder={profile === null ? undefined : `inherits ${policy.defaults[k]}`}
+                        value={value === undefined ? "" : String(value)}
+                        onChange={(e) => set(profile, k, e.target.value)}
+                      />
+                      {profile !== null && value !== undefined && value !== policy.defaults[k] && (
+                        <span className="text-xs text-muted-foreground">effective {effective}s</span>
+                      )}
+                    </TableCell>
+                  );
+                })}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {errors.length > 0 && (
+          <Problem title="Not valid">
+            {errors.join(" ")}
+          </Problem>
+        )}
+        {action.status}
+        {configure ? (
+          <Button
+            disabled={action.busy || errors.length > 0}
+            onClick={() =>
+              void action.run(async () => {
+                await consoleApi("freshness", "PUT", { policy, base_revision: saved.data!.revision });
+                saved.reload();
+                return "Thresholds saved. Every screen applies them on its next read.";
+              })
+            }
+          >
+            Save thresholds
+          </Button>
+        ) : (
+          <p className="text-sm text-muted-foreground">Changing thresholds needs the security administrator role.</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+type AuditRow = { sequence: number; at: number; actor: string; action: string; subject: string; detail: string };
+
+function AuditSection() {
+  const log = useConsole<AuditRow[]>("audit");
+  if (log.error) return <Problem title="Audit log unavailable">{log.error}</Problem>;
+  if (!log.data) return <p className="text-sm text-muted-foreground">Loading audit log…</p>;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Console audit</CardTitle>
+        <CardDescription>
+          The latest 200 console records, newest first: sign-ins, people and
+          access changes, drafts, case owners, thresholds and migration steps.
+          Custody lifecycle evidence is in Activity.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>#</TableHead>
+              <TableHead>Time</TableHead>
+              <TableHead>Actor</TableHead>
+              <TableHead>Action</TableHead>
+              <TableHead>Subject</TableHead>
+              <TableHead>Detail</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {log.data.map((row) => (
+              <TableRow key={row.sequence}>
+                <TableCell className="whitespace-normal">{row.sequence}</TableCell>
+                <TableCell className="whitespace-normal text-sm">{time(row.at)}</TableCell>
+                <TableCell className="whitespace-normal">{row.actor}</TableCell>
+                <TableCell className="whitespace-normal font-mono text-xs">{row.action}</TableCell>
+                <TableCell className="whitespace-normal font-mono text-xs">{row.subject}</TableCell>
+                <TableCell className="whitespace-normal text-xs">{row.detail}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </CardContent>
+    </Card>
   );
 }

@@ -85,6 +85,36 @@ current filter, fixture provenance and explicit unsigned/incomplete markers.
 They are scenario notes, not sequenced events or audit proof. The mobile shell
 uses a shadcn Sheet with keyboard dismissal and the same navigation as desktop.
 
+## Sign-in, roles and administration
+
+Local mode requires sign-in. On first start the server writes a one-time
+`bootstrap-code` (mode 0600) into `OIC_CONSOLE_STATE_DIR`; enter it on the
+sign-in page to create the first security administrator, after which the file
+is deleted. Everyone else is invited from **Administration → People & access**
+with roles and a vault scope; the invitee enrolls with the one-time code within
+24 hours. Sessions are 8-hour HttpOnly, SameSite=Strict cookies, and five wrong
+passwords lock an account for 15 minutes.
+
+Roles are the RFC 004 §3 presets (viewer, treasury operator, business approver,
+security administrator, domain operator, auditor), mapped to capabilities in
+`src/lib/roles.ts`. The server checks the capability and vault scope on every
+console and custody route; hiding navigation is never the enforcement. A
+vault-scoped person cannot read the custody export or event feed, because the
+custody API has no vault-filtered export yet.
+
+Administration holds console-owned records only, each saved with a revision
+and written to the console audit log: people and sessions, policy drafts with
+validation, before/after diff and simulation (never activated here), case
+owners, per-chain-profile freshness thresholds, and staged migration manifests
+(one canary, source acknowledgement kept apart from chain receipt, receipt
+matched against observed movements, batch approved by a security administrator
+other than the owner). Freeze, halt, signer roster, recovery drills, API
+credentials and webhooks are shown as unsupported until the custody API offers
+them.
+
+Check: `npm test` (route behavior in `tests/console-routes.test.ts` and
+`tests/auth.test.ts`) and `npm run build`.
+
 ## Local simulator operator workflow
 
 `/custody-api/v1/*` connects the local operator screens to the runnable D1
@@ -142,8 +172,10 @@ preview, pre-dispatch cancellation, submission, operation/evidence reads,
 refresh, balances, event replay, and export. It deliberately excludes approval
 grant ingestion, simulator operator controls, and administrative updates. The
 independent verifier, encrypted approval key, and approval bearer remain outside
-Next and the browser. The bridge provides no institution login: local processes
-can access the development operator capability through the loopback console.
+Next and the browser. Every bridge call needs a signed-in console person with
+the matching capability and vault scope (see below). Set
+`OIC_CONSOLE_CUSTODY_READ_TOKEN` to the stack's read-only credential
+(`handoff/reader.json`) so reads never use the proposing bearer.
 
 Intent creation requires a caller-retained `Idempotency-Key`; the bridge never
 generates one or retries a request. Any failed mutation response marks the
