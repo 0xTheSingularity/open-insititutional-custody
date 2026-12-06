@@ -344,6 +344,10 @@ impl Reconciler {
                     .entry(profile.chain_profile_id.clone())
                     .or_default()
                     .retain(|h, _| *h < height);
+                s.approvals
+                    .entry(profile.chain_profile_id.clone())
+                    .or_default()
+                    .retain(|(h, _)| *h < height);
             }
             let monitored = s
                 .enrollments
@@ -387,6 +391,17 @@ impl Reconciler {
                 for effect in block.effects {
                     self.observe(s, &profile, &block.state, effect, source.source_id(), now)?;
                 }
+                // A rescan replaces this height's approvals instead of repeating them.
+                let enrolled: Vec<Bytes> = s
+                    .enrollments
+                    .values()
+                    .filter(|e| e.address.chain_profile_id == profile.chain_profile_id)
+                    .map(|e| e.address.address.clone())
+                    .collect();
+                let approvals = s.approvals.entry(profile.chain_profile_id.clone()).or_default();
+                approvals.retain(|(h, _)| *h != height);
+                approvals.extend(block.approvals.into_iter().filter(|a| enrolled.contains(&a.owner)).map(|a| (height, a)));
+                approvals.sort_by_key(|(h, _)| *h);
                 s.scanned_blocks
                     .entry(profile.chain_profile_id.clone())
                     .or_default()
@@ -436,6 +451,57 @@ impl Reconciler {
                 .insert(profile.chain_profile_id.clone(), cursor.clone());
             Ok(cursor)
         })
+    }
+
+    /// The outstanding ERC-20 allowances `owner` has granted on
+    /// `chain_profile_id`, as of the last scanned block: the evidence item
+    /// the EVM adapter requires as `allowances:<owner>` (RFC 0001 §9.3).
+    ///
+    /// How to use it: enroll the wallet's address, `sync` the profile's
+    /// block source (every `Approval` log of an enrolled owner is indexed;
+    /// enrolling a new address rescans from genesis), then insert
+    /// `canonical_bytes(&inventory)` under
+    /// `oic_adapter_evm::evidence::allowances_key(&owner)` in the build or
+    /// verify evidence. The adapter refuses a bundle whose state is above
+    /// `as_of_height`, so sync at least to the evidence view first.
+    ///
+    /// The last `Approval` value per `(token, spender)` wins and zero values
+    /// are dropped; reorged approvals were removed by `sync`. Errors:
+    /// `InvalidRequest` when `owner` is not enrolled on the profile (its
+    /// approvals were never indexed), `StaleEvidence` when the profile has
+    /// not been scanned. Test: `allowance_inventory_follows_approval_logs`.
+    pub fn allowance_inventory(
+        &self,
+        chain_profile_id: &ChainProfileId,
+        owner: &[u8; 20],
+    ) -> OicResult<oic_adapter_evm::evidence::AllowanceInventory> {
+        use oic_adapter_evm::evidence::{AllowanceEntry, AllowanceInventory};
+        let s = self.store.export()?;
+        if !s
+            .enrollments
+            .values()
+            .any(|e| &e.address.chain_profile_id == chain_profile_id && e.address.address.as_slice() == owner)
+        {
+            return Err(OicError::invalid_request("owner is not an enrolled address on this chain profile"));
+        }
+        let (height, hash) = s
+            .scanned_blocks
+            .get(chain_profile_id)
+            .and_then(|b| b.last_key_value())
+            .map(|(h, hash)| (*h, hash.clone()))
+            .ok_or_else(|| OicError::stale_evidence("chain profile has not been scanned"))?;
+        let mut last: BTreeMap<(Bytes, Bytes), Bytes> = BTreeMap::new();
+        for (_, a) in s.approvals.get(chain_profile_id).into_iter().flatten() {
+            if a.owner.as_slice() == owner {
+                last.insert((a.token.clone(), a.spender.clone()), a.amount.clone());
+            }
+        }
+        let entries = last
+            .into_iter()
+            .filter(|(_, amount)| amount.0.iter().any(|b| *b != 0))
+            .map(|((token, spender), amount)| AllowanceEntry { token, spender, amount })
+            .collect();
+        Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: height, as_of_hash: hash, entries })
     }
 
     /// A durable job records uncertainty before attempting the catch-up scan.
@@ -967,6 +1033,20 @@ impl Reconciler {
                 at,
             )
         })
+    }
+
+    /// Publish a signed `PolicyActivated` or `DestinationActivated` event so
+    /// event replay and webhook subscribers see configuration changes.
+    ///
+    /// How to use: call it after the change is in force (the authority
+    /// activated the policy, or the API enrolled the destination version);
+    /// `oic_service_api` does this when a configuration proposal activates.
+    /// Any other event kind returns `InvalidRequest`; store errors propagate.
+    pub fn record_configuration_activated(&self, kind: LifecycleEventKind, at: UnixSeconds) -> OicResult<()> {
+        if !matches!(kind, LifecycleEventKind::PolicyActivated { .. } | LifecycleEventKind::DestinationActivated { .. }) {
+            return Err(OicError::invalid_request("only configuration activation events may be recorded here"));
+        }
+        self.store.transact(|s| self.event(s, kind, at))
     }
 
     /// Return at most `limit` signed events in sequence order, strictly after

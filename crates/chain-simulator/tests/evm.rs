@@ -63,10 +63,14 @@ fn sign_digest(sk: &SigningKey, digest: &[u8]) -> SignatureBytes {
 /// Build via the adapter from fresh simulator evidence, sign, assemble.
 fn build_and_sign(sim: &EvmSimulator, clock: &SimClock, t: &Transfer, sk: &SigningKey, cand: &str, contracts: &[Address]) -> (Candidate, SignedTransaction) {
     let sender = address_of(sk).unwrap();
-    let mut q = EvmEvidenceQuery::latest().sender(sender);
+    let mut q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender);
     for c in contracts {
-        q = q.contract(*c);
+        q = q.contract(*c).proxy_slots(*c);
     }
+    let IntentOperation::AssetTransfer { amount_base_units, .. } = &t.intent.operation;
+    let dest: Address = t.destination.address.as_slice().try_into().unwrap();
+    let call = oic_adapter_evm::transfer_call(&t.asset.asset, &dest, amount_base_units.0).unwrap();
+    q = q.gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data });
     let ev = sim.evidence(&q).unwrap();
     EvmAdapter.identify_network(&t.profile, &ev).unwrap();
     let c = EvmAdapter.build_candidate(&t.build_ctx(ev.clone(), cand, 1, clock.now())).unwrap();
@@ -88,7 +92,7 @@ fn observe(sim: &EvmSimulator, id: &ChainTxId) -> ChainObservation {
 
 #[allow(clippy::too_many_arguments)]
 fn raw_tx(sim: &EvmSimulator, sk: &SigningKey, nonce: u64, to: Address, value: u128, data: Vec<u8>, gas_limit: u64, prio: u128) -> Vec<u8> {
-    let (base, _, _) = sim.fees();
+    let (base, _) = sim.fees();
     let tx = Eip1559Tx {
         chain_id: sim.chain_id(),
         nonce,
@@ -116,7 +120,7 @@ fn profile_and_evidence_shape() {
     let p = sim.profile();
     assert_eq!(p.chain_profile_id.as_str(), "evm-devsim-v1");
     assert_eq!(p.network_id.as_str(), "evm-31337");
-    assert_eq!(p.network_binding, oic_adapter_evm::network_binding_for_chain_id(31_337));
+    assert_eq!(p.network_binding, oic_adapter_evm::network_binding(31_337, sim.genesis_hash(), oic_adapter_evm::EvmFeeModel::L1).unwrap());
     assert_eq!(p.finality_depth, 2);
     assert_eq!(p.max_evidence_age_seconds, 120);
     assert_eq!(p.accepted_trust_levels, vec![EvidenceTrustLevel::DevelopmentSimulator]);
@@ -134,15 +138,17 @@ fn profile_and_evidence_shape() {
     assert_eq!(ev.observed_at, clock.now());
     assert_eq!(ev.state, sim.head());
     assert_eq!(ev.state.commitment, "latest");
-    for k in ["chain_id", "base_fee", "priority_fee", "gas_limit"] {
+    for k in ["chain_id", "genesis_hash", "base_fee", "priority_fee"] {
         assert!(ev.items.contains_key(k), "{k}");
     }
     check_evidence_scope(&p, &ev, Some(clock.now())).unwrap();
     clock.advance(61).unwrap();
     assert_eq!(check_evidence_scope(&p, &ev, Some(clock.now())).unwrap_err().code, ErrorCode::StaleEvidence);
-    // A wrong chain id in the profile fails network identification.
+    // A wrong chain id or genesis in the profile fails network identification.
     let mut other = p.clone();
-    other.network_binding = oic_adapter_evm::network_binding_for_chain_id(1);
+    other.network_binding = oic_adapter_evm::network_binding(1, sim.genesis_hash(), oic_adapter_evm::EvmFeeModel::L1).unwrap();
+    assert_eq!(EvmAdapter.identify_network(&other, &ev).unwrap_err().code, ErrorCode::ScopeMismatch);
+    other.network_binding = oic_adapter_evm::network_binding(31_337, [1; 32], oic_adapter_evm::EvmFeeModel::L1).unwrap();
     assert_eq!(EvmAdapter.identify_network(&other, &ev).unwrap_err().code, ErrorCode::ScopeMismatch);
     // Faucet credit appears as a real included transfer with a receipt.
     let id = sim.fund(DEST, 5).unwrap();
@@ -169,7 +175,7 @@ fn native_transfer_end_to_end_included_then_finalized() {
     let before = sim.balance(&sender);
     let block = sim.mine().unwrap();
     assert_eq!(block.transactions.len(), 1);
-    let (base, prio, _) = sim.fees();
+    let (base, prio) = sim.fees();
     let fee = 21_000 * (base + prio);
     match observe(&sim, &id) {
         ChainObservation::Included { execution_success, fee_paid, state, .. } => {
@@ -243,9 +249,9 @@ fn admission_rejections() {
     let (sim, _clock) = sim_with(2);
     let sk = key(3);
     let sender = funded(&sim, &sk, ETH);
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     // Wrong chain id.
-    let (base, _, _) = sim.fees();
+    let (base, _) = sim.fees();
     let wrong = Eip1559Tx {
         chain_id: 1,
         nonce: 0,
@@ -302,7 +308,7 @@ fn eip155_legacy_transactions_are_executed() {
     let (sim, _clock) = sim_with(2);
     let sk = key(4);
     let sender = funded(&sim, &sk, ETH);
-    let (base, _, _) = sim.fees();
+    let (base, _) = sim.fees();
     let tx = LegacyTx { chain_id: 31_337, nonce: 0, gas_price: base * 2, gas_limit: 21_000, to: DEST, value: 77, data: vec![] };
     let (sig, recid) = sk.sign_prehash_recoverable(&tx.signing_digest()).unwrap();
     let b = sig.to_bytes();
@@ -326,13 +332,24 @@ fn reverted_calls_charge_gas_and_move_nothing() {
     sim.install_code(reverter, vec![0xfe]).unwrap();
     sim.fund(sender, ETH).unwrap();
     sim.mine().unwrap();
-    let (base, prio, _) = sim.fees();
+    let (base, prio) = sim.fees();
     let eff = base + prio;
 
-    // Adapter-built ERC-20 transfer with no token balance: included, reverted.
+    // ERC-20 transfer with no token balance: the call would revert, so the
+    // simulator publishes no gas estimate and the adapter refuses to build it.
     let t = erc20_transfer(&sim, &sk, token, 500);
-    let (_, signed) = build_and_sign(&sim, &clock, &t, &sk, "cand-1", &[token]);
-    let id = sim.submit(signed.signed_bytes.as_slice()).unwrap();
+    let call = oic_adapter_evm::transfer_call(&t.asset.asset, &DEST, 500).unwrap();
+    let q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).contract(token).proxy_slots(token).gas_call(EvmGasCall {
+        from: sender,
+        to: call.to,
+        value: call.value,
+        data: call.data.clone(),
+    });
+    let ev = sim.evidence(&q).unwrap();
+    assert!(!ev.items.contains_key("gas_estimate"));
+    assert_eq!(EvmAdapter.build_candidate(&t.build_ctx(ev, "cand-1", 1, clock.now())).unwrap_err().code, ErrorCode::StaleEvidence);
+    // Signed directly, the same call is included and reverts.
+    let id = sim.submit(&raw_tx(&sim, &sk, 0, token, 0, call.data, 65_000, prio)).unwrap();
     let before = sim.balance(&sender);
     sim.mine().unwrap();
     let r = sim.receipt(&id).unwrap().unwrap();
@@ -344,10 +361,10 @@ fn reverted_calls_charge_gas_and_move_nothing() {
     assert_eq!(sim.erc20_balance(&token, &sim.faucet_address()).unwrap(), 1_000);
     assert!(matches!(observe(&sim, &id), ChainObservation::Included { execution_success: false, .. }));
 
-    // approve() calldata to a token -> revert.
-    let mut approve = vec![0x09, 0x5e, 0xa7, 0xb3];
-    approve.extend_from_slice(&[0u8; 64]);
-    let a = sim.submit(&raw_tx(&sim, &sk, 1, token, 0, approve, 65_000, prio)).unwrap();
+    // transferFrom() calldata to a token (not modelled) -> revert.
+    let mut transfer_from = vec![0x23, 0xb8, 0x72, 0xdd];
+    transfer_from.extend_from_slice(&[0u8; 96]);
+    let a = sim.submit(&raw_tx(&sim, &sk, 1, token, 0, transfer_from, 65_000, prio)).unwrap();
     // Value to a non-token contract -> revert, value stays with the sender.
     let c = sim.submit(&raw_tx(&sim, &sk, 2, reverter, 1_000, vec![], 65_000, prio)).unwrap();
     // ERC-20 transfer with too little gas -> out of gas, whole gas limit charged.
@@ -371,7 +388,7 @@ fn replacement_requires_ten_percent_bump_and_reports_consumer() {
     let (sim, _clock) = sim_with(2);
     let sk = key(6);
     let sender = funded(&sim, &sk, ETH);
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let first = raw_tx(&sim, &sk, 0, DEST, 1, vec![], 21_000, prio);
     let first_id = sim.submit(&first).unwrap();
     let small = raw_tx(&sim, &sk, 0, DEST, 2, vec![], 21_000, prio * 105 / 100);
@@ -398,9 +415,9 @@ fn fee_spike_leaves_tx_pending_until_base_fee_falls() {
     let (sim, _clock) = sim_with(2);
     let sk = key(7);
     funded(&sim, &sk, ETH);
-    let (base, prio, gas) = sim.fees();
+    let (base, prio) = sim.fees();
     let id = sim.submit(&raw_tx(&sim, &sk, 0, DEST, 1, vec![], 21_000, prio)).unwrap();
-    sim.set_fees(base * 3, prio, gas).unwrap();
+    sim.set_fees(base * 3, prio).unwrap();
     let b = sim.mine().unwrap();
     assert!(b.transactions.is_empty());
     assert_eq!(b.base_fee, base * 3);
@@ -422,11 +439,10 @@ fn fee_spike_leaves_tx_pending_until_base_fee_falls() {
     assert_eq!(sim.submit(&sign_eip1559(&sk2, &low).unwrap()).unwrap_err().code, ErrorCode::ResourceConflict);
     let ev = sim.evidence(&EvmEvidenceQuery::latest()).unwrap();
     assert_eq!(ev.items["base_fee"], Bytes((base * 3).to_be_bytes().to_vec()));
-    sim.set_fees(base, prio, gas).unwrap();
+    sim.set_fees(base, prio).unwrap();
     sim.mine().unwrap();
     let r = sim.receipt(&id).unwrap().unwrap();
     assert_eq!(r.effective_gas_price, base + prio);
-    assert!(sim.set_fees(base, prio, 100).is_err());
 }
 
 #[test]
@@ -434,7 +450,7 @@ fn reorg_drops_and_reincludes_transactions() {
     let (sim, _clock) = sim_with(4);
     let sk = key(10);
     let sender = funded(&sim, &sk, ETH);
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let t_bytes = raw_tx(&sim, &sk, 0, DEST, 1_000, vec![], 21_000, prio);
     let t = sim.submit(&t_bytes).unwrap();
     let mined = sim.mine().unwrap();
@@ -511,7 +527,7 @@ fn prove_invalidation_when_nonce_consumed_by_other_tx() {
     let t = native_transfer(&sim, &sk, 1_000);
     let (cand, signed) = build_and_sign(&sim, &clock, &t, &sk, "cand-a", &[]);
     // A different transaction consumes nonce 0 first.
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let other = sim.submit(&raw_tx(&sim, &sk, 0, [0x01; 20], 5, vec![], 21_000, prio)).unwrap();
     sim.mine().unwrap();
     // The candidate's broadcast is refused; the node remembers it.
@@ -543,7 +559,7 @@ fn never_broadcast_candidate_consumer_is_found_from_query() {
     let sender = funded(&sim, &sk, ETH);
     let t = native_transfer(&sim, &sk, 1_000);
     let (_, signed) = build_and_sign(&sim, &clock, &t, &sk, "cand-a", &[]);
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let other = sim.submit(&raw_tx(&sim, &sk, 0, [0x01; 20], 5, vec![], 21_000, prio)).unwrap();
     sim.mine().unwrap();
     let a = tx_hash(signed.signed_bytes.as_slice());
@@ -560,7 +576,7 @@ fn conflicting_sources_a30() {
     let (sim, _clock) = sim_with(2);
     let sk = key(13);
     funded(&sim, &sk, ETH);
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let id = sim.submit(&raw_tx(&sim, &sk, 0, DEST, 1, vec![], 21_000, prio)).unwrap();
     let h = parse_tx_id(&id).unwrap();
     let liar = EvidenceSourceId::unchecked("devsim-evm-liar");
@@ -575,6 +591,8 @@ fn conflicting_sources_a30() {
         success: true,
         gas_used: 21_000,
         effective_gas_price: Amount(1),
+        l1_fee: Amount::ZERO,
+        operator_fee: Amount::ZERO,
         confirmations: 10,
         nonce_consumed_by: None,
     };
@@ -603,7 +621,7 @@ fn script(seed: [u8; 32]) -> (Vec<[u8; 32]>, Hash32) {
     sim.erc20_fund(token, a, 1_000).unwrap();
     sim.mine().unwrap();
     clock.advance(12).unwrap();
-    let (_, prio, _) = sim.fees();
+    let (_, prio) = sim.fees();
     let t = sim.submit(&raw_tx(&sim, &sk, 0, token, 0, encode_transfer(&DEST, 10), 65_000, prio)).unwrap();
     sim.mine().unwrap();
     sim.mine().unwrap();
@@ -640,4 +658,50 @@ fn shareable_across_threads() {
     let b = sim.mine().unwrap();
     assert_eq!(b.transactions.len(), 4);
     assert_eq!(sim.nonce(&sim.faucet_address()), 4);
+}
+
+/// `approve` sets an allowance, emits `Approval`, and the inventory item
+/// reports it; the adapter then refuses the owner's transfers until the
+/// allowance is set back to zero.
+#[test]
+fn approve_emits_approval_and_inventory_blocks_sending() {
+    let (sim, clock) = sim_with(2);
+    let sk = key(21);
+    let sender = funded(&sim, &sk, ETH);
+    let token = sim.deploy_erc20("USDC", 6, sim.faucet_address(), 1_000).unwrap();
+    sim.mine().unwrap();
+    let (_, prio) = sim.fees();
+    let spender: Address = [0x51; 20];
+    let approve = |nonce: u64, amount: [u8; 32]| {
+        let data = [SELECTOR_APPROVE.to_vec(), vec![0; 12], spender.to_vec(), amount.to_vec()].concat();
+        let id = sim.submit(&raw_tx(&sim, &sk, nonce, token, 0, data, 60_000, prio)).unwrap();
+        sim.mine().unwrap();
+        sim.receipt(&id).unwrap().unwrap()
+    };
+    let r = approve(0, [0xff; 32]);
+    assert!(r.success);
+    assert_eq!(r.gas_used, GAS_ERC20_APPROVE);
+    let parsed = oic_adapter_evm::evidence::parse_approval_log(&r.logs[0].address, &r.logs[0].topics, &r.logs[0].data).unwrap().unwrap();
+    assert_eq!((parsed.owner.as_slice(), parsed.spender.as_slice(), parsed.amount.as_slice()), (&sender[..], &spender[..], &[0xff; 32][..]));
+
+    let inventory = |sim: &EvmSimulator| {
+        let ev = sim.evidence(&EvmEvidenceQuery::latest().allowances(sender)).unwrap();
+        oic_adapter_evm::evidence::get_allowance_inventory(&ev, &sender).unwrap()
+    };
+    let inv = inventory(&sim);
+    assert_eq!(inv.as_of_height, sim.head().height);
+    assert_eq!(inv.entries.len(), 1);
+    assert_eq!(inv.entries[0].token.as_slice(), &token[..]);
+
+    // The adapter refuses to build any transfer from this wallet now.
+    let t = native_transfer(&sim, &sk, 1_000);
+    let call = oic_adapter_evm::transfer_call(&t.asset.asset, &DEST, 1_000).unwrap();
+    let q = EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data });
+    let ev = sim.evidence(&q).unwrap();
+    assert_eq!(EvmAdapter.build_candidate(&t.build_ctx(ev, "cand-1", 1, clock.now())).unwrap_err().code, ErrorCode::UnsupportedCapability);
+
+    // Revoking (approve 0) empties the inventory and sending works again.
+    assert!(approve(1, [0; 32]).success);
+    assert!(inventory(&sim).entries.is_empty());
+    build_and_sign(&sim, &clock, &native_transfer(&sim, &sk, 1_000), &sk, "cand-2", &[]);
 }

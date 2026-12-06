@@ -15,6 +15,11 @@
 //! * Receipts and checkpoints are Ed25519 signatures over domain-separated
 //!   canonical hashes; [`verify_receipt`] and [`verify_checkpoint`] are what
 //!   signers and witnesses run.
+//! * Policy changes are ordered configuration transactions with a
+//!   before/after [`ConfigDiff`]: [`Authority::propose_policy`] activates a
+//!   narrowing bundle at once and schedules a widening one for the active
+//!   policy's `privilege_expansion_delay_seconds`;
+//!   [`Authority::activate_scheduled_policy`] applies it when due.
 //!
 //! This baseline is not Byzantine fault tolerant against compromise of the
 //! authority itself (§5.1).
@@ -22,6 +27,7 @@
 mod approvals;
 mod authority;
 mod clock;
+mod config_change;
 mod receipts;
 mod state;
 mod store;
@@ -30,6 +36,7 @@ mod transition;
 pub use approvals::*;
 pub use authority::*;
 pub use clock::*;
+pub use config_change::*;
 pub use receipts::*;
 pub use state::*;
 pub use store::*;

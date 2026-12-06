@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -62,6 +63,22 @@ import {
   needsApproval,
   requiredApprovals,
 } from "@/lib/custody-model";
+import { can, consoleApi, type Principal } from "@/lib/console-client";
+import { readExport, type OperationsExport } from "@/lib/operations-model";
+import { defaultFreshness, type FreshnessPolicy } from "@/lib/freshness";
+import {
+  ActivityPanel,
+  CaseDetail,
+  CasesList,
+  FreshnessBadge,
+  MovementsTable,
+  OperationTimeline,
+  ReceivePanel,
+  SearchResults,
+  WorkflowsPanel,
+  indexFreshness,
+  type PanelData,
+} from "@/components/operations-panels";
 
 type Data = {
   catalog: LocalCatalog;
@@ -69,6 +86,9 @@ type Data = {
   records: CustodyIntentRecord[];
   operations: Record<string, CustodyOperation>;
   readAt: string;
+  exported: OperationsExport | null;
+  exportError: string;
+  freshness: FreshnessPolicy;
 };
 const preDispatch = new Set([
   "DRAFT",
@@ -115,14 +135,17 @@ function DownloadLink({
 }
 
 export function CustodyWorkspace({
+  principal,
   pathname,
   refreshKey,
   onConnection,
 }: {
+  principal: Principal | null;
   pathname: string;
   refreshKey: number;
   onConnection: (connected: boolean) => void;
 }) {
+  const searchParams = useSearchParams();
   const [data, setData] = useState<Data | null>(null);
   const [busy, setBusy] = useState(false);
   const [blocked, setBlocked] = useState(false);
@@ -171,7 +194,24 @@ export function CustodyWorkspace({
           operations[item.record.intent.intent_id] = item.operation;
         }
       }
+      // The operational export spans every vault, so the API serves it only
+      // to people with unrestricted scope and the export capability.
+      let exported: OperationsExport | null = null;
+      let exportError = "";
+      if (!can(principal, "evidence.export"))
+        exportError =
+          "Your roles do not include evidence export, which these records come from.";
+      else if (!principal?.vaults.includes("*"))
+        exportError =
+          "Your access is limited to specific vaults and the custody API has no vault-filtered export of deposits, workflows, cases and events yet.";
+      else exported = readExport(await custodyRequest("export"));
+      const freshness = await consoleApi<{ policy: FreshnessPolicy }>("freshness")
+        .then((r) => r.policy)
+        .catch(() => defaultFreshness);
       setData({
+        exported,
+        exportError,
+        freshness,
         catalog,
         status,
         records: records.sort(
@@ -193,7 +233,7 @@ export function CustodyWorkspace({
       flight.current = false;
       setBusy(false);
     }
-  }, [onConnection]);
+  }, [onConnection, principal]);
   useEffect(() => {
     void reload();
   }, [reload, refreshKey]);
@@ -289,11 +329,18 @@ export function CustodyWorkspace({
   );
   const isOverview = pathname === "/overview";
   const isVaults = pathname.startsWith("/vaults");
-  const isTransfers =
-    pathname === "/transfers" ||
-    pathname === "/operations" ||
-    pathname === "/approvals" ||
-    pathname.startsWith("/cases/");
+  const isTransfers = pathname === "/transfers" || pathname === "/approvals";
+  const mayPropose = can(principal, "transfer.propose");
+  const panel: PanelData = {
+    catalog,
+    records,
+    operations,
+    exported: data.exported,
+    exportError: data.exportError,
+    freshness: data.freshness,
+    now: nowSeconds,
+    principal,
+  };
 
   return (
     <div className="space-y-6" aria-busy={busy}>
@@ -338,7 +385,16 @@ export function CustodyWorkspace({
         </Button>
       </div>
 
-      {pathname === "/transfers/new" && (
+      {pathname === "/transfers/new" && !mayPropose && (
+        <Alert>
+          <LockKeyhole aria-hidden="true" />
+          <AlertTitle>Proposing transfers needs the treasury operator role</AlertTitle>
+          <AlertDescription>
+            Ask a security administrator to add the role to your account.
+          </AlertDescription>
+        </Alert>
+      )}
+      {pathname === "/transfers/new" && mayPropose && (
         <LocalTransferComposer
           catalog={catalog}
           status={status}
@@ -359,12 +415,14 @@ export function CustodyWorkspace({
                 are never summed.
               </p>
             </div>
-            <Button asChild>
-              <Link href="/transfers/new">
-                New local transfer
-                <ArrowUpRight aria-hidden="true" />
-              </Link>
-            </Button>
+            {mayPropose && (
+              <Button asChild>
+                <Link href="/transfers/new">
+                  New local transfer
+                  <ArrowUpRight aria-hidden="true" />
+                </Link>
+              </Button>
+            )}
           </div>
           <div
             className="grid gap-4 xl:grid-cols-2"
@@ -379,6 +437,7 @@ export function CustodyWorkspace({
                 const asset = catalog.assets.find(
                   (a) => a.asset_id === balance?.holdings.asset_id,
                 );
+                const fresh = indexFreshness(panel, wallet.chain_profile_id);
                 return (
                   <Card key={wallet.chain_wallet_id} className="min-w-0">
                     <CardHeader>
@@ -398,6 +457,23 @@ export function CustodyWorkspace({
                       <code className="block text-xs break-all">
                         {wallet.address_display}
                       </code>
+                      {fresh ? (
+                        <FreshnessBadge
+                          stale={fresh.stale}
+                          age={fresh.age_seconds}
+                          threshold={fresh.threshold_seconds}
+                        />
+                      ) : (
+                        <Badge variant="outline" className={toneClass.attention}>
+                          Freshness unknown: no index observation time
+                        </Badge>
+                      )}
+                      {fresh?.stale && (
+                        <p className="text-xs text-warning">
+                          Last-known values. Do not treat available as live
+                          spendable funds until the index catches up.
+                        </p>
+                      )}
                       <dl className="grid gap-5 sm:grid-cols-2">
                         {(
                           [
@@ -410,6 +486,9 @@ export function CustodyWorkspace({
                           <div key={key} className="min-w-0">
                             <dt className="text-xs text-muted-foreground capitalize">
                               {key.replaceAll("_", " ")}
+                              {key === "available" && (!fresh || fresh.stale)
+                                ? " (last known)"
+                                : ""}
                             </dt>
                             <dd className="mt-2">
                               {balance && asset ? (
@@ -436,6 +515,7 @@ export function CustodyWorkspace({
                 );
               })}
           </div>
+          {isVaults && <ReceivePanel data={panel} vault={id} />}
           {isOverview && (
             <Card>
               <CardHeader>
@@ -524,9 +604,11 @@ export function CustodyWorkspace({
                   reconciliation remain separate.
                 </CardDescription>
               </div>
-              <Button asChild variant="outline">
-                <Link href="/transfers/new">New local transfer</Link>
-              </Button>
+              {mayPropose && (
+                <Button asChild variant="outline">
+                  <Link href="/transfers/new">New local transfer</Link>
+                </Button>
+              )}
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex max-w-md items-center gap-2">
@@ -615,6 +697,9 @@ export function CustodyWorkspace({
       {detail &&
         (record ? (
           <TransferDetail
+            panel={panel}
+            mayPropose={mayPropose}
+            mayRefresh={can(principal, "operation.refresh")}
             record={record}
             operation={operations[record.intent.intent_id]}
             disabled={busy || blocked}
@@ -669,9 +754,30 @@ export function CustodyWorkspace({
         </Card>
       )}
 
-      {(pathname === "/activity" ||
-        pathname === "/operations" ||
-        isOverview) && (
+      {pathname === "/operations" && (
+        <>
+          {!data.exported && (
+            <Alert>
+              <AlertTitle>Operational records unavailable</AlertTitle>
+              <AlertDescription>{data.exportError}</AlertDescription>
+            </Alert>
+          )}
+          <CasesList data={panel} />
+          <WorkflowsPanel data={panel} />
+          <MovementsTable data={panel} />
+        </>
+      )}
+      {pathname.startsWith("/cases/") && (
+        <CaseDetail data={panel} caseRef={decodeURIComponent(id ?? "")} />
+      )}
+      {pathname === "/search" && (
+        <SearchResults
+          data={panel}
+          query={searchParams.get("q") ?? ""}
+        />
+      )}
+      {pathname === "/activity" && <ActivityPanel data={panel} />}
+      {(pathname === "/activity" || isOverview) && (
         <Card>
           <CardHeader>
             <CardTitle>
@@ -740,11 +846,17 @@ export function CustodyWorkspace({
 }
 
 function TransferDetail({
+  panel,
+  mayPropose,
+  mayRefresh,
   record,
   operation,
   disabled,
   onAction,
 }: {
+  panel: PanelData;
+  mayPropose: boolean;
+  mayRefresh: boolean;
   record: CustodyIntentRecord;
   operation: CustodyOperation;
   disabled: boolean;
@@ -897,6 +1009,7 @@ function TransferDetail({
               signers verify scope, expiry, policy and signatures.
             </p>
           </div>
+          <OperationTimeline data={panel} record={record} />
           <div className="flex flex-wrap gap-3">
             <DownloadLink
               path={`intents/${encodeURIComponent(intent.intent_id)}/preview`}
@@ -924,7 +1037,10 @@ function TransferDetail({
           <div className="flex flex-wrap gap-3">
             <Button
               disabled={
-                disabled || !canDispatch || record.approvals.length === 0
+                disabled ||
+                !mayPropose ||
+                !canDispatch ||
+                record.approvals.length === 0
               }
               onClick={() => onAction("submit")}
             >
@@ -932,14 +1048,19 @@ function TransferDetail({
             </Button>
             <Button
               variant="outline"
-              disabled={disabled || (!record.issuance && !uncertain)}
+              disabled={
+                disabled || !mayRefresh || (!record.issuance && !uncertain)
+              }
               onClick={() => onAction("refresh")}
             >
               Refresh chain observation
             </Button>
             <AlertDialog>
               <AlertDialogTrigger asChild>
-                <Button variant="outline" disabled={disabled || !canDispatch}>
+                <Button
+                  variant="outline"
+                  disabled={disabled || !mayPropose || !canDispatch}
+                >
                   Cancel before dispatch
                 </Button>
               </AlertDialogTrigger>

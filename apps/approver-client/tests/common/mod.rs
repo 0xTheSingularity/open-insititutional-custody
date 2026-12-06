@@ -38,6 +38,7 @@ pub fn credential() -> ApproverCredential {
             rp_id: "localhost".into(),
             allowed_origins: vec![ORIGIN.into()],
             backup_eligible: false,
+            aaguid: None,
         },
     }
 }

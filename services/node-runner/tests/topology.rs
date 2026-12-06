@@ -1,7 +1,8 @@
 //! The provisioned reference topology runs as real OS processes: three
 //! signer nodes (each with a separate share-holding core child), one
-//! authority and one gateway, over the production transport profile, from
-//! nothing but the files `provision` wrote.
+//! authority, one gateway and one witness, over the production transport
+//! profile, from nothing but the files `provision` wrote. The chain key is
+//! generated among the running signers with `oic-node ceremony`.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -30,9 +31,25 @@ unsafe fn libc_kill(pid: i32) {
 }
 
 fn spawn(dir: &Path, name: &'static str) -> Node {
-    let child = oic_node()
-        .args(["run", "--dir"])
-        .arg(dir)
+    spawn_with(dir, name, &[])
+}
+
+fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
+    let mut command = oic_node();
+    command.args(["run", "--dir"]).arg(dir).args(extra);
+    if name.contains("signer") {
+        // Signers read the halt issuer's floor from beside the node dirs.
+        let node = dir.file_name().unwrap();
+        command.arg("--halt-floor").arg(dir.parent().unwrap().join("halt-floors").join(node));
+    }
+    let retained = dir.parent().unwrap().join("witness-retained");
+    if name.contains("authority") {
+        command.arg("--witness-checkpoint").arg(retained.join("authority-checkpoint"));
+    }
+    if name.contains("witness") {
+        command.arg("--retained").arg(&retained);
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -41,15 +58,45 @@ fn spawn(dir: &Path, name: &'static str) -> Node {
     Node { child, name }
 }
 
+/// Wait until the witness has retained an authority checkpoint other than `old`.
+fn retained_checkpoint_changes(base: &Path, old: &[u8]) -> Vec<u8> {
+    let path = base.join("witness-retained/authority-checkpoint");
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        let current = std::fs::read(&path).unwrap();
+        if current != old {
+            return current;
+        }
+        assert!(Instant::now() < deadline, "the witness never retained a newer authority checkpoint");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The descriptor bytes signer `index` stored for the networked chain key:
+/// `<node>/keys/<key dir>/descriptor.bin`, the only key directory there.
+fn stored_descriptor(base: &Path, index: usize) -> Vec<u8> {
+    let keys: Vec<_> = std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(keys.len(), 1, "node-{index} must hold exactly one generated key");
+    std::fs::read(keys[0].join("descriptor.bin")).unwrap()
+}
+
+/// Copy the authority store (snapshot and high-water mark) between directories.
+fn copy_store(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for name in ["authority.json", "authority.json.hwm"] {
+        std::fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "minutes-long; CI runs it in the dedicated topology job (cargo test ... -- --ignored)"]
 fn provisioned_topology_converges_across_real_processes() {
     let out = tempfile::tempdir().unwrap();
     let base = out.path().join("topology");
 
-    // Five distinct ports on 127.0.0.1: one host address, as provision and
+    // Six distinct ports on 127.0.0.1: one host address, as provision and
     // the production profile's registered-address check both expect here.
-    let listeners: Vec<_> = (0..5).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let listeners: Vec<_> = (0..6).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let addresses: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
     drop(listeners);
     let status = oic_node()
@@ -60,16 +107,27 @@ fn provisioned_topology_converges_across_real_processes() {
         .status()
         .expect("run provision");
     assert!(status.success(), "provision failed");
-    for index in 0..5 {
+    for index in 0..6 {
         assert!(base.join(format!("node-{index}/node.json")).exists());
     }
+    // The authority store as provisioned: the rollback target used below.
+    let stale = out.path().join("authority-stale");
+    copy_store(&base.join("node-4"), &stale);
+    let provisioned_checkpoint = std::fs::read(base.join("witness-retained/authority-checkpoint")).unwrap();
 
     // Start everything except the gateway, then let the gateway's --check
     // prove convergence. The production profile shares one IP here, so the
     // per-IP handshake quota and cooldown dominate startup time.
     let started = Instant::now();
-    let _signers: Vec<Node> = (0..3).map(|i| spawn(&base.join(format!("node-{i}")), "signer")).collect();
+    let operator = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let _signers: Vec<Node> = (0..3)
+        .map(|i| {
+            let extra: &[&str] = if i == 0 { &["--operator-listen", &operator] } else { &[] };
+            spawn_with(&base.join(format!("node-{i}")), "signer", extra)
+        })
+        .collect();
     let authority = spawn(&base.join("node-4"), "authority");
+    let witness = spawn(&base.join("node-5"), "witness");
     let check = oic_node()
         .args(["run", "--check", "--check-budget", "600", "--dir"])
         .arg(base.join("node-3"))
@@ -77,6 +135,38 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the gateway check");
     assert!(check.success(), "the topology did not converge");
     println!("topology converged across real processes in {}ms", started.elapsed().as_millis());
+    // RFC 0003 §6.2: the authority's open committed, and the witness retains
+    // the checkpoint it published.
+    let published = retained_checkpoint_changes(&base, &provisioned_checkpoint);
+    println!("witness retained the authority checkpoint published after its open");
+
+    // RFC 0003 §13.2 / §8.1: signer 0's operator API reports what its core
+    // measured, refuses a missing token, and the authority snapshot is sealed.
+    let token = std::fs::read_to_string(base.join("node-0/operator.token")).unwrap();
+    let (status, body) = http_get(&operator, "/v1/node/health", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"signer_core\"") && body.contains("\"halted\":false"), "{body}");
+    assert_eq!(http_get(&operator, "/v1/node/health", None).0, 401);
+    let (status, metrics) = http_get(&operator, "/v1/node/metrics", Some(&token));
+    assert!(status == 200 && metrics.contains("oic_transport_handshake_failures_total"), "{metrics}");
+    let snapshot = std::fs::read(base.join("node-4/authority.json")).unwrap();
+    assert!(snapshot.starts_with(b"OIC/SEALED"), "the authority snapshot is not sealed at rest");
+    // RFC 0003 §8.3: provisioning generated no chain key. The running signer
+    // cores generate it over mpc.ceremony, every one stores the same
+    // descriptor, and the admins enroll it at epoch 2.
+    for index in 0..3 {
+        assert_eq!(std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().count(), 0);
+    }
+    let roots_before = std::fs::read(base.join("node-0/roots.bin")).unwrap();
+    let generated = Instant::now();
+    let ceremony = oic_node().args(["ceremony", "--base"]).arg(&base).status().expect("run the key ceremony");
+    assert!(ceremony.success(), "the networked key ceremony failed");
+    println!("networked DKG among the running signers completed in {}ms", generated.elapsed().as_millis());
+    let descriptor = stored_descriptor(&base, 0);
+    assert!((1..3).all(|index| stored_descriptor(&base, index) == descriptor));
+    assert_ne!(std::fs::read(base.join("node-0/roots.bin")).unwrap(), roots_before, "the generated key was not enrolled");
+    let again = oic_node().args(["ceremony", "--base"]).arg(&base).status().expect("rerun the key ceremony");
+    assert!(!again.success(), "a second ceremony for the same key was accepted");
 
     // Loss drill, part 1: a cleanly stopped signer must NOT be able to
     // rejoin on its own. Signer::open bumps the persisted instance
@@ -110,6 +200,24 @@ fn provisioned_topology_converges_across_real_processes() {
     let status = authority.child.wait().unwrap();
     assert!(status.success(), "the stopped authority exited uncleanly: {status}");
     drop(authority);
+    // Rollback drill: the whole authority store restored to its provisioned
+    // state passes the local high-water mark but is older than the witness's
+    // retained checkpoint, so the authority refuses to start.
+    let live = out.path().join("authority-live");
+    copy_store(&base.join("node-4"), &live);
+    copy_store(&stale, &base.join("node-4"));
+    let mut rolled_back = spawn(&base.join("node-4"), "authority");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let refused = loop {
+        if let Some(status) = rolled_back.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the rolled-back authority neither served nor exited");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(!refused.success(), "an authority restored from an old snapshot started");
+    drop(rolled_back);
+    copy_store(&live, &base.join("node-4"));
     let authority = spawn(&base.join("node-4"), "authority");
     let degraded = Instant::now();
     let recheck = oic_node()
@@ -119,6 +227,7 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the degraded-quorum check");
     assert!(recheck.success(), "the surviving quorum did not converge after the losses");
     println!("degraded 2-of-3 quorum with a restarted authority converged in {}ms", degraded.elapsed().as_millis());
+    let restarted = retained_checkpoint_changes(&base, &published);
 
     // Readmission: the admin ceremony stages the next roster epoch with
     // every signer's next instance generation pinned; the fleet rolls onto
@@ -127,6 +236,7 @@ fn provisioned_topology_converges_across_real_processes() {
     assert!(ceremony.success(), "the readmit ceremony failed");
     let mut survivors = _signers;
     survivors.push(authority);
+    survivors.push(witness);
     for node in &mut survivors {
         unsafe { libc_kill(node.child.id() as i32) };
     }
@@ -138,6 +248,7 @@ fn provisioned_topology_converges_across_real_processes() {
     let readmitted = Instant::now();
     let mut nodes: Vec<Node> = (0..3).map(|i| spawn(&base.join(format!("node-{i}")), "signer")).collect();
     nodes.push(spawn(&base.join("node-4"), "authority"));
+    nodes.push(spawn(&base.join("node-5"), "witness"));
     let full = oic_node()
         .args(["run", "--check", "--check-budget", "600", "--dir"])
         .arg(base.join("node-3"))
@@ -145,6 +256,12 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the post-readmission check");
     assert!(full.success(), "the readmitted topology did not reach full 3-signer convergence");
     println!("readmission: full 3-signer convergence on roster epoch 1 in {}ms", readmitted.elapsed().as_millis());
+    // Every restarted core (including the readmitted one) loaded the
+    // networked key from its store and accepted the epoch-2 enrollment; a
+    // failed load or enrollment check would have stopped its core.
+    assert!((0..3).all(|index| stored_descriptor(&base, index) == descriptor));
+    // The witness, now on roster epoch 1, keeps following the reopened authority.
+    retained_checkpoint_changes(&base, &restarted);
 
     // Clean shutdown: SIGTERM each long-running node; every exit is clean,
     // including the signer cores their parents stop on the way out.
@@ -162,4 +279,17 @@ fn provisioned_topology_converges_across_real_processes() {
         };
         assert!(status.success(), "{} exited uncleanly: {status}", node.name);
     }
+}
+
+/// One HTTP/1.1 GET over a plain socket; returns the status and body.
+fn http_get(address: &str, path: &str, token: Option<&str>) -> (u16, String) {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to the operator API");
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body = response.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    (status, body)
 }

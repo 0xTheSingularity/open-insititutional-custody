@@ -75,6 +75,10 @@ fn change(
 }
 
 fn policy(required: u8) -> PolicyBundle {
+    policy_with_aaguids(required, vec![])
+}
+
+fn policy_with_aaguids(required: u8, aaguids: Vec<Bytes>) -> PolicyBundle {
     let mut policy = PolicyBundle {
         policy_id: PolicyId::unchecked("policy-approvals"),
         policy_epoch: Epoch(4),
@@ -93,12 +97,16 @@ fn policy(required: u8) -> PolicyBundle {
             approval_roles: vec![ApprovalRole::TreasuryApprover],
             exclude_proposer: true,
             operating_window: None,
+            vault_tiers: vec![],
+            rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: aaguids,
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(4),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(policy_hash(&policy).unwrap());
@@ -158,6 +166,7 @@ impl Passkey {
                     rp_id: RP.into(),
                     allowed_origins: vec![ORIGIN.into()],
                     backup_eligible: false,
+                    aaguid: None,
                 },
                 role: ApprovalRole::TreasuryApprover,
             },
@@ -230,9 +239,13 @@ struct Scenario<S: AuthorityStore> {
 
 impl<S: AuthorityStore> Scenario<S> {
     fn new(store: Arc<S>, required: u8, proposer: &str) -> Self {
+        Self::with_policy(store, policy(required), proposer)
+    }
+
+    fn with_policy(store: Arc<S>, policy: PolicyBundle, proposer: &str) -> Self {
         let clock = Arc::new(ManualClock::new(NOW));
         let authority = Authority::open(store, 0, config(), admin_key(90), clock.clone()).unwrap();
-        authority.set_policy(&policy(required)).unwrap();
+        authority.set_policy(&policy).unwrap();
         let intent = intent(proposer);
         let registered = authority
             .register_intent(
@@ -901,4 +914,38 @@ fn passkey_signature_counter_must_increase_across_approvals() {
     }
     // The genuine authenticator, counting on, is accepted.
     scenario.authority.approve(&other, body(11)).unwrap();
+}
+
+/// RFC 0003 §15.6 (audit 0003-15): a rule with an AAGUID allowlist records
+/// approvals only from passkeys whose admin-enrolled AAGUID is listed. An
+/// unattested passkey (no AAGUID) and an unlisted model are refused without
+/// recording anything; a listed device-bound authenticator is recorded.
+#[test]
+fn aaguid_allowlist_refuses_unlisted_and_unattested_authenticators() {
+    let approved_model = Bytes(vec![0xa1; 16]);
+    let scenario = Scenario::with_policy(Arc::new(InMemoryAuthorityStore::new()), policy_with_aaguids(2, vec![approved_model.clone()]), "proposer");
+    let with_aaguid = |seed, id: &str, person: &str, aaguid: Option<Bytes>| {
+        let mut passkey = Passkey::new(seed, id, person);
+        if let ApproverKey::WebAuthn { aaguid: slot, .. } = &mut passkey.credential.verifying_key {
+            *slot = aaguid;
+        }
+        passkey
+    };
+    let synced = with_aaguid(61, "synced-passkey", "sam", None);
+    let unlisted = with_aaguid(62, "unlisted-passkey", "uma", Some(Bytes(vec![0xb2; 16])));
+    let device = with_aaguid(63, "device-passkey", "dana", Some(approved_model));
+    for passkey in [&synced, &unlisted, &device] {
+        scenario.enroll(passkey);
+    }
+    for refused in [&synced, &unlisted] {
+        scenario.reject(ErrorCode::PolicyDenied, || scenario.authority.approve(&scenario.intent, refused.grant(scenario.body(refused))));
+    }
+    scenario.authority.approve(&scenario.intent, device.grant(scenario.body(&device))).unwrap();
+    // A malformed AAGUID cannot be enrolled at all.
+    let short = with_aaguid(64, "short-aaguid", "sol", Some(Bytes(vec![1; 15])));
+    let proposal = short.proposal();
+    assert_eq!(
+        scenario.authority.change_credential(proposal.clone(), signatures(proposal.hash().unwrap())).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
 }

@@ -9,8 +9,8 @@
 use crate::files::{self, NodeConfig, ProvisionedRoots, Role};
 use ed25519_dalek::SigningKey;
 use oic_adapter_api::ChainAdapter as _;
-use oic_crypto_provider::{CryptoProvider as _, KeygenCeremony};
-use oic_crypto_provider_frost_ed25519::{run_dkg, FrostEd25519Provider};
+use oic_crypto_provider::CryptoProvider as _;
+use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{Activation, AdminTrust, ChannelSpec, Committee, CommitteeKind, Node, PeerClass, RosterBody, SignedRoster, TrustDomain, roster_hash};
 use rand::rngs::OsRng;
@@ -22,7 +22,8 @@ use std::path::Path;
 pub const SIGNERS: usize = 3;
 pub const GATEWAY: usize = 3;
 pub const AUTHORITY: usize = 4;
-pub const NODES: usize = 5;
+pub const WITNESS: usize = 5;
+pub const NODES: usize = 6;
 
 fn random_key() -> SigningKey {
     let mut bytes = [0u8; 32];
@@ -42,6 +43,20 @@ fn public(key: &SigningKey) -> PublicKey {
 
 /// Write one directory per node under `out`. `addresses` must name one
 /// listen address per node; the roster is signed over exactly those.
+///
+/// No chain key is generated here. The roster lists the `dev-chain-key`
+/// committee and grants `mpc.ceremony` (channel 21) between signers; each
+/// signer gets a sealing key and an empty private `keys/` store, and
+/// `roots.bin` enrolls no key yet. Generate the key among the running
+/// signers with `oic-node ceremony` (see `ceremony.rs`).
+///
+/// Also writes `out/admin-ceremony/` (the dev admin keys; signer domain `i`
+/// is administered by `dev-admin-{i % 3 + 1}`), `out/halt-floors/node-N`
+/// (each signer's halt floor, initially 0) for `oic-node halt` and
+/// `oic-node run --halt-floor`, and `out/witness-retained/` (the witness's
+/// journal floor and the authority's commit-0 checkpoint) for
+/// `oic-node run --retained` on the witness and `--witness-checkpoint` on the
+/// authority (RFC 0003 §6.2, §12).
 pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicResult<()> {
     if addresses.len() != NODES {
         return Err(OicError::invalid_request(format!("the reference topology has {NODES} nodes; got {} addresses", addresses.len())));
@@ -55,28 +70,17 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     let peer_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let attestation_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let audit_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
-    let operator_keys: Vec<SigningKey> = (0..SIGNERS).map(|_| random_key()).collect();
     let authority_key = random_key();
+    // Network-process journal keys (RFC 0003 §9), distinct from the
+    // signer-core audit keys above (R10).
+    let net_audit_keys: Vec<SigningKey> = (0..NODES).map(|_| random_key()).collect();
     let admin_keys: Vec<(CredentialId, SigningKey)> =
         (1..=3u8).map(|n| (CredentialId::unchecked(format!("dev-admin-{n}")), random_key())).collect();
 
-    // Distributed key generation across the three signer providers. The
-    // sealing keys are per-signer secrets; the group key never exists.
+    // Each signer's sealing key. The chain key itself is generated later,
+    // over the network, by the running signer cores (`oic-node ceremony`).
     let sealing: Vec<[u8; 32]> = (0..SIGNERS).map(|_| random_secret()).collect();
-    let providers: Vec<FrostEd25519Provider> = (0..SIGNERS)
-        .map(|i| FrostEd25519Provider::with_os_rng(files::participant(i), sealing[i]))
-        .collect::<OicResult<Vec<_>>>()?;
-    let ceremony = KeygenCeremony {
-        key_id: files::key_id(),
-        key_epoch: Epoch(1),
-        institution_id: files::institution(),
-        environment_id: files::environment(),
-        participants: (0..SIGNERS).map(files::participant).collect(),
-        threshold: 2,
-        networks: vec![NetworkId::unchecked("dev-reference")],
-        recovery_profile: "development-only".into(),
-    };
-    let dkg = run_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony)?;
+    let backend = FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities();
 
     let adapter = oic_adapter_solana::SolanaAdapter;
     let build_hash = adapter.manifest().verifier_build_hash;
@@ -89,7 +93,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             consensus_key: None,
             attestation_key: (i < SIGNERS).then(|| public(&attestation_keys[i])),
             address: addresses[i],
-            peer_class: PeerClass::Primary,
+            peer_class: if i == WITNESS { PeerClass::Secondary } else { PeerClass::Primary },
             participant_keys: if i < SIGNERS {
                 BTreeMap::from([(files::participant(i), public(&peer_keys[i]))])
             } else {
@@ -111,9 +115,12 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         wire_version: oic_membership::WIRE_VERSION,
         trust_domains: nodes
             .iter()
-            .map(|n| TrustDomain {
+            .enumerate()
+            .map(|(i, n)| TrustDomain {
                 domain_id: n.domain_id.clone(),
-                administrators: vec![admin_keys[0].0.clone()],
+                // Each signer domain gets its own administrator, so only that
+                // credential can halt that signer (RFC 0003 §10.1).
+                administrators: vec![admin_keys[i % admin_keys.len()].0.clone()],
                 failure_domain_notes: "DEVELOPMENT ONLY: one machine, no independent domains".into(),
             })
             .collect(),
@@ -125,7 +132,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
                     key_id: files::key_id(),
                     key_epoch: Epoch(1),
                     participants: (0..SIGNERS).map(files::participant).collect(),
-                    backend: providers[0].capabilities(),
+                    backend,
                 },
                 members: (0..SIGNERS).map(files::node_id).collect(),
                 threshold: 2,
@@ -142,6 +149,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             acl(10, vec![oic_membership::Role::Gateway, oic_membership::Role::Signer], vec![oic_membership::Role::Gateway, oic_membership::Role::Signer]),
             acl(12, vec![oic_membership::Role::Gateway, oic_membership::Role::Authority], vec![oic_membership::Role::Gateway, oic_membership::Role::Authority]),
             acl(20, vec![oic_membership::Role::Signer], vec![oic_membership::Role::Signer]),
+            // RFC 0003 §8.3: signers generate the chain key among themselves.
+            acl(21, vec![oic_membership::Role::Signer], vec![oic_membership::Role::Signer]),
+            // RFC 0003 §6.2: the authority publishes checkpoints to the witness.
+            acl(30, vec![oic_membership::Role::Authority], vec![oic_membership::Role::Witness]),
         ],
         tolerated_domain_compromises: 1,
         activation: Activation { not_before: now, authority_commit_reference: None },
@@ -167,39 +178,56 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         admins: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key().to_bytes())).collect(),
         quorum: 2,
         builds: BTreeMap::from([(adapter.manifest().adapter_id, vec![build_hash])]),
-        // This topology provisions a key, but no payment records. Empty
-        // asset/wallet/vault sets keep those records unenrolled.
+        // Nothing is enrolled yet: `oic-node ceremony` enrolls the chain key
+        // at epoch 2 once the signers generated it. No payment records exist.
         material_enrollment: oic_policy_kernel::sign_material_enrollment(
-            oic_policy_kernel::material_enrollment(files::institution(), files::environment(), Epoch(1), [], [], [], [&dkg.descriptor], [])?,
+            oic_policy_kernel::material_enrollment(files::institution(), files::environment(), Epoch(1), [], [], [], [], [])?,
             &admin_keys[..2],
         )?,
         skew: 30,
     };
 
+    // Outside every node directory: a node-directory restore cannot roll
+    // the signers' ledger marks back with it.
+    let witness_dir = out.join("ledger-witness");
+    files::private_dir(&witness_dir)?;
+    let witness_dir = witness_dir.canonicalize().map_err(|e| OicError::invalid_request(format!("ledger-witness directory: {e}")))?;
     for index in 0..NODES {
         let dir = out.join(format!("node-{index}"));
         files::private_dir(&dir)?;
+        let role = files::role_of(index);
+        let ledger_witness = (role == Role::Signer).then(|| witness_dir.join(format!("node-{index}.hwm")));
         files::write_json(
             &dir.join("node.json"),
-            &NodeConfig { role: files::role_of(index), index, provisioned_at: now, development_only: true },
+            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness },
         )?;
         files::write_canonical(&dir.join("roster.bin"), &roster)?;
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;
         files::write_secret(&dir.join("transport.key"), &transport_keys[index].to_bytes())?;
+        files::write_secret(&dir.join("net-audit.key"), &net_audit_keys[index].to_bytes())?;
+        // Bearer token for the operator node API (`run --operator-listen`).
+        files::write_secret(&dir.join("operator.token"), hex::encode(random_secret()).as_bytes())?;
         match files::role_of(index) {
             Role::Signer => {
                 files::write_secret(&dir.join("sealing.key"), &sealing[index])?;
                 files::write_secret(&dir.join("peer.key"), &peer_keys[index].to_bytes())?;
                 files::write_secret(&dir.join("audit.key"), &audit_keys[index].to_bytes())?;
-                files::write_secret(&dir.join("share.sealed"), dkg.sealed_shares[index].1.as_slice())?;
-                files::write_canonical(&dir.join("descriptor.bin"), &dkg.descriptor)?;
+                files::private_dir(&dir.join("keys"))?;
                 files::write_canonical(&dir.join("roots.bin"), &roots)?;
-                files::write_secret(&dir.join("operator.pub"), &operator_keys[index].verifying_key().to_bytes())?;
             }
             Role::Authority => {
                 files::write_secret(&dir.join("authority.key"), &authority_key.to_bytes())?;
+                // Seals the authority snapshot (Class C) at rest.
+                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
             }
-            Role::Gateway => {}
+            Role::Gateway => {
+                // Seals the gateway content store (Class C) at rest.
+                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+            }
+            Role::Witness => {
+                files::write_secret(&dir.join("authority.pub"), &authority_key.verifying_key().to_bytes())?;
+                files::write_canonical(&dir.join("roster-chain.bin"), &vec![roster.clone()])?;
+            }
         }
     }
     // DEVELOPMENT ONLY: keep the admin credential keys beside the topology
@@ -210,6 +238,31 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     for (n, (_, key)) in admin_keys.iter().enumerate() {
         files::write_secret(&ceremony.join(format!("dev-admin-{}.key", n + 1)), &key.to_bytes())?;
     }
+    // The halt issuer's floors: the highest halt sequence `oic-node halt`
+    // delivered to each signer, kept outside every node directory so a
+    // restored node snapshot cannot lower it. Each signer's `run` reads its
+    // floor through `--halt-floor`.
+    let floors = out.join("halt-floors");
+    files::private_dir(&floors)?;
+    for index in 0..SIGNERS {
+        files::write_canonical(&floors.join(format!("node-{index}")), &0u64)?;
+    }
+    // What the witness retains outside the authority's domain: its journal
+    // floor and the newest authority checkpoint it recorded, which the
+    // authority must reopen against. Seed both at genesis: an empty journal,
+    // and the authority's signed checkpoint of its commit-0 state.
+    let retained = out.join("witness-retained");
+    files::private_dir(&retained)?;
+    files::write_canonical(&retained.join("floor"), &oic_service_witness::JournalFloor::EMPTY)?;
+    let authority_dir = out.join(format!("node-{AUTHORITY}"));
+    let authority = crate::open_authority(
+        &authority_dir.join("authority.json"),
+        None,
+        &admins,
+        authority_key.clone(),
+        oic_at_rest::AtRestKey::load(authority_dir.join("storage.key"))?,
+    )?;
+    files::write_canonical(&retained.join("authority-checkpoint"), &authority.checkpoint()?)?;
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
     println!("roster hash {}", hash.to_hex());
     Ok(())
@@ -245,20 +298,49 @@ mod tests {
         .map_err(|e| e.code)
     }
 
+    /// Provisioning enrolls no chain key (it is generated over the network),
+    /// grants signers `mpc.ceremony`, and `ceremony::enroll` later enrolls the
+    /// generated key one epoch higher, under the provisioned admin quorum.
     #[test]
-    fn provisioned_roots_preserve_the_signed_key_enrollment() {
+    fn provisioned_roots_enroll_the_networked_key_only_after_the_ceremony() {
         let out = provisioned();
+        let roster: SignedRoster = files::read_canonical(&out.path().join("node-0"), "roster.bin").unwrap();
+        assert!(roster.allows(21, &files::node_id(0), &files::node_id(1)));
+        assert!(!roster.allows(21, &files::node_id(0), &files::node_id(GATEWAY)));
+        assert_eq!(crate::ceremony::chain_key_epoch(&roster).unwrap(), Epoch(1));
         for index in 0..SIGNERS {
             let dir = out.path().join(format!("node-{index}"));
+            assert!(!dir.join("descriptor.bin").exists() && !dir.join("share.sealed").exists());
+            assert_eq!(std::fs::read_dir(dir.join("keys")).unwrap().count(), 0);
             let provisioned: ProvisionedRoots = files::read_canonical(&dir, "roots.bin").unwrap();
-            let descriptor: KeyDescriptor = files::read_canonical(&dir, "descriptor.bin").unwrap();
-            let enrollment = provisioned.material_enrollment.clone();
-            let roots = provisioned.into_roots().unwrap();
-            assert_eq!(roots.enrolled_materials.as_ref(), Some(&enrollment));
+            let enrollment = provisioned.material_enrollment;
+            assert_eq!(enrollment.enrollment_epoch, Epoch(1));
+            assert!(enrollment.keys.is_empty() && enrollment.assets.is_empty() && enrollment.wallets.is_empty() && enrollment.vaults.is_empty());
+        }
+        // A real descriptor, as a ceremony would return it.
+        let providers: Vec<_> = (0..SIGNERS).map(|i| FrostEd25519Provider::with_os_rng(files::participant(i), [i as u8; 32]).unwrap()).collect();
+        let ceremony = oic_crypto_provider::KeygenCeremony {
+            key_id: files::key_id(),
+            key_epoch: Epoch(1),
+            institution_id: files::institution(),
+            environment_id: files::environment(),
+            participants: (0..SIGNERS).map(files::participant).collect(),
+            threshold: 2,
+            networks: vec![NetworkId::unchecked("dev-reference")],
+            recovery_profile: "development-only".into(),
+        };
+        let descriptor = oic_crypto_provider_frost_ed25519::run_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony).unwrap().descriptor;
+        crate::ceremony::enroll(out.path(), &descriptor).unwrap();
+        for index in 0..SIGNERS {
+            let dir = out.path().join(format!("node-{index}"));
+            let enrolled: ProvisionedRoots = files::read_canonical(&dir, "roots.bin").unwrap();
+            let enrollment = enrolled.material_enrollment.clone();
+            assert_eq!(enrollment.enrollment_epoch, Epoch(2));
             assert_eq!(enrollment.keys, [oic_policy_kernel::key_descriptor_hash(&descriptor).unwrap()].into());
-            assert!(enrollment.assets.is_empty() && enrollment.wallets.is_empty() && enrollment.vaults.is_empty());
+            let roots = enrolled.into_roots().unwrap();
             oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &roots.admin_keys, roots.admin_quorum).unwrap();
         }
+        assert_eq!(open(files::read_canonical(&out.path().join("node-0"), "roots.bin").unwrap()), Ok(()));
     }
 
     #[test]
@@ -299,5 +381,59 @@ mod tests {
             foreign.material_enrollment = oic_policy_kernel::sign_material_enrollment(foreign.material_enrollment, &admins).unwrap();
             assert_eq!(open(foreign), Err(ErrorCode::InvalidRequest));
         }
+    }
+
+    /// Audit 0003-05 (RFC 0003 §6.2, §12): provision adds a secondary witness
+    /// that may only receive channel 30 from the authority, seeds the retained
+    /// authority checkpoint the authority's first open accepts, and the
+    /// witness's trust follows the roster chain across a readmit. An
+    /// authority store rolled back below the retained checkpoint is refused.
+    #[test]
+    fn provisioned_witness_retains_the_checkpoint_the_authority_reopens_against() {
+        let out = provisioned();
+        let base = out.path();
+        let witness_dir = base.join(format!("node-{WITNESS}"));
+        let roster: SignedRoster = files::read_canonical(&witness_dir, "roster.bin").unwrap();
+        let witness = roster.node(&files::node_id(WITNESS)).unwrap();
+        assert_eq!((witness.roles.as_slice(), witness.peer_class), ([oic_membership::Role::Witness].as_slice(), PeerClass::Secondary));
+        assert!(roster.allows(30, &files::node_id(AUTHORITY), &files::node_id(WITNESS)));
+        assert!(!roster.allows(30, &files::node_id(GATEWAY), &files::node_id(WITNESS)));
+        assert!(!roster.allows(20, &files::node_id(0), &files::node_id(WITNESS)));
+
+        let (threshold, credentials) = files::read_canonical(&witness_dir, "admins.bin").unwrap();
+        let admins = AdminTrust { threshold, credentials };
+        let retained = base.join("witness-retained");
+        let seeded: oic_authorization_state::SignedCheckpoint = files::read_canonical(&retained, "authority-checkpoint").unwrap();
+        assert_eq!(files::read_canonical::<oic_service_witness::JournalFloor>(&retained, "floor").unwrap(), oic_service_witness::JournalFloor::EMPTY);
+        let authority_dir = base.join(format!("node-{AUTHORITY}"));
+        let key = || SigningKey::from_bytes(&files::read_key32(&authority_dir, "authority.key").unwrap());
+        let storage = || oic_at_rest::AtRestKey::load(authority_dir.join("storage.key")).unwrap();
+        let store = authority_dir.join("authority.json");
+        let stale = std::fs::read(&store).unwrap();
+        let stale_hwm = std::fs::read(authority_dir.join("authority.json.hwm")).unwrap();
+        let reopened = crate::open_authority(&store, Some(&seeded), &admins, key(), storage()).unwrap().checkpoint().unwrap();
+        assert!(reopened.body.commit_sequence > seeded.body.commit_sequence);
+        // The witness retained the newer checkpoint; restoring the whole store
+        // to its provisioned bytes is now refused.
+        std::fs::write(&store, &stale).unwrap();
+        std::fs::write(authority_dir.join("authority.json.hwm"), &stale_hwm).unwrap();
+        let refused = crate::open_authority(&store, Some(&reopened), &admins, key(), storage()).err().unwrap();
+        assert_eq!(refused.code, ErrorCode::RecoveryRequired);
+
+        let now = UnixSeconds(1_000);
+        crate::witness_trust(&witness_dir, &roster, &admins, now).unwrap();
+        crate::readmit::readmit(base, UnixSeconds(1_001)).unwrap();
+        let next: SignedRoster = files::read_canonical(&witness_dir, "roster.bin").unwrap();
+        let trust = crate::witness_trust(&witness_dir, &next, &admins, UnixSeconds(1_001)).unwrap();
+        assert_eq!(trust.rosters.len(), 2, "the witness appends the readmitted epoch to its chain");
+        // A witness that skipped an epoch refuses to start, and an unsigned
+        // next epoch is refused without being added to the chain.
+        let mut skipped = next.clone();
+        skipped.body.roster_epoch += 2;
+        assert_eq!(crate::witness_trust(&witness_dir, &skipped, &admins, UnixSeconds(1_001)).err().unwrap().code, ErrorCode::RosterMismatch);
+        let mut forged = next.clone();
+        forged.body.roster_epoch += 1;
+        assert!(crate::witness_trust(&witness_dir, &forged, &admins, UnixSeconds(1_001)).is_err());
+        assert_eq!(files::read_canonical::<Vec<SignedRoster>>(&witness_dir, "roster-chain.bin").unwrap().len(), 2);
     }
 }

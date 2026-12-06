@@ -25,6 +25,9 @@ pub(crate) fn proposer() -> CredentialId {
 pub(crate) fn approver() -> CredentialId {
     CredentialId::unchecked("independent-approver")
 }
+pub(crate) fn administrator() -> CredentialId {
+    CredentialId::unchecked("local-administrator")
+}
 pub(crate) fn authority_key_id() -> KeyId {
     KeyId::unchecked("local-d1-authority")
 }
@@ -46,6 +49,11 @@ pub(crate) struct Secrets {
     pub reader: String,
     pub approval: String,
     pub operator: String,
+    /// Bearer for the administer and recover API scopes (`administrator.json`).
+    /// Absent in installs bootstrapped before it existed; they get no
+    /// administrator credential, never an empty token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -159,6 +167,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         reader: bearer(),
         approval: bearer(),
         operator: bearer(),
+        administrator: Some(bearer()),
     };
     let admin_keys: Vec<_> = (1..=3)
         .map(|i| {
@@ -289,6 +298,9 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             approval_roles: vec![ApprovalRole::TreasuryApprover],
             exclude_proposer: true,
             operating_window: None,
+            vault_tiers: vec![],
+            rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: vec![],
         })
         .collect();
     let mut policy = PolicyBundle {
@@ -302,6 +314,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(&admin_keys, policy_hash(&policy)?);
@@ -327,6 +340,9 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     };
     write_new(&state.join("provisioned.json"), &p)?;
     write_new(&state.join("secrets.json"), &secrets)?;
+    // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the
+    // local stack can finish governance flows (see dev_admin.rs).
+    write_new(&state.join(crate::dev_admin::FILE), &crate::dev_admin::DevelopmentAdminKeys::generate(&admin_keys))?;
     let stack = Stack::open_inner(state, true, false)?;
     stack.api.coordinator.authority().set_policy(&p.policy)?;
     let credential = approver_credentials(&p)?.remove(0);
@@ -364,6 +380,12 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         &handoff.join("approval.json"),
         &json!({"token":secrets.approval,"credential_id":approver(),"scopes":["read","approve"]}),
     )?;
+    if let Some(token) = &secrets.administrator {
+        write_new(
+            &handoff.join("administrator.json"),
+            &json!({"token":token,"credential_id":administrator(),"scopes":["read","administer","recover"]}),
+        )?;
+    }
     write_new(
         &handoff.join("operator.json"),
         &json!({"token":secrets.operator,"scopes":["local_simulator_control"]}),

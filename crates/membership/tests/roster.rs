@@ -319,6 +319,41 @@ fn linked_epochs_preserve_genesis_namespace_and_reject_skips_forks_and_replay() 
     assert_ne!(other.namespace().unwrap(), collision.namespace().unwrap());
 }
 
+/// RFC 0003 §3.4: an unsigned successor is checked before the admins sign
+/// it. Only signatures, the committed hash, and activation time are skipped.
+#[test]
+fn proposal_validation_skips_only_signatures_commit_and_activation_time() {
+    let active = sign(body());
+    let check = |body: &RosterBody| validate_roster_proposal(body, &admins(), &active);
+    let mut proposal = next(&active);
+    proposal.activation.not_before = UnixSeconds(10_000); // later than any `now` used here
+    check(&proposal).unwrap();
+    // The same body, once signed, still needs the quorum, the committed hash, and its time.
+    let unsigned = SignedRoster { body: proposal.clone(), signatures: vec![] };
+    let at = |now, committed| validate_roster(&unsigned, &admins(), &active.body.institution_id, &active.body.environment_id, Some(&active), now, committed);
+    let hash = roster_hash(&proposal).unwrap();
+    assert_eq!(at(UnixSeconds(10_000), hash).unwrap_err().code, ErrorCode::ApprovalRequired);
+    assert!(at(UnixSeconds(100), hash).unwrap_err().detail.contains("activation is in the future"));
+    let mut b = proposal.clone();
+    b.roster_epoch += 1;
+    assert!(check(&b).unwrap_err().detail.contains("advance exactly once"));
+    let mut b = proposal.clone();
+    b.previous_roster_hash = Hash32([4; 32]);
+    assert!(check(&b).unwrap_err().detail.contains("previous roster hash"));
+    let mut b = proposal.clone();
+    b.activation.authority_commit_reference = None;
+    assert!(check(&b).unwrap_err().detail.contains("activation reference"));
+    let mut b = proposal.clone();
+    b.nodes[0].transport_key = public(90);
+    assert!(check(&b).unwrap_err().detail.contains("newer generation"));
+    let mut b = proposal.clone();
+    b.nodes[4].transport_key = b.nodes[3].transport_key.clone(); // gateway reuses the authority key
+    assert!(check(&b).unwrap_err().detail.contains("reused"));
+    let mut b = proposal;
+    b.institution_id = InstitutionId::unchecked("institution-b");
+    assert_eq!(check(&b).unwrap_err().code, ErrorCode::ScopeMismatch);
+}
+
 #[test]
 fn replacement_instances_need_new_generations_and_frames_need_exact_generation() {
     let old = sign(body());
@@ -355,7 +390,7 @@ fn duplicate_identities_and_cross_purpose_keys_are_rejected() {
     b.nodes[1].node_id = b.nodes[0].node_id.clone();
     rejected(b, None, "duplicate nodes");
     let mut b = body();
-    b.nodes[1].transport_key = b.nodes[0].transport_key.clone();
+    b.nodes[4].transport_key = b.nodes[3].transport_key.clone(); // gateway reuses the authority key
     rejected(b, None, "transport key reused");
     let mut b = body();
     b.nodes[0].transport_key = public(1);
@@ -455,6 +490,13 @@ fn independent_signer_follows_certificates_and_requests_backfill_without_voting(
         let outsider = NodeId::unchecked(outsider);
         assert!(!signed.allows(2, &replica, &outsider));
         assert!(!signed.allows(5, &outsider, &replica));
+    }
+    // Channel 12 carries gateway command submissions to every D2 replica,
+    // in both directions, and never to or from a signer.
+    let gateway = NodeId::unchecked("node-4");
+    for replica in ["node-3", "node-8", "node-10"].map(NodeId::unchecked) {
+        assert!(signed.allows(12, &gateway, &replica) && signed.allows(12, &replica, &gateway));
+        assert!(!signed.allows(12, &signer, &replica) && !signed.allows(12, &replica, &signer));
     }
     let mut narrower = d2_body();
     narrower.channel_acl.iter_mut().find(|acl| acl.channel == 5).unwrap().sender_roles = vec![Role::Authority];

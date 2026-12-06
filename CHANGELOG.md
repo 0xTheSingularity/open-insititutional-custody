@@ -32,6 +32,42 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Signer network: a local emergency halt is signed by an administrator of
+  the signer's own trust domain, not a separate operator key; `operator.pub`
+  is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one
+  and keeps a per-signer floor in `<topology>/halt-floors/`; signers now
+  require `oic-node run --halt-floor <file>` and refuse to start below it.
+  Existing node-runner directories must be provisioned again.
+- Replicated authority (D2): each replica keeps verified, attributable
+  evidence of replica equivocation (`ConflictingNotarize`,
+  `ConflictingFinalize`, `NullifyFinalize`) in a durable journal and
+  publishes it on `Running::equivocations`. The witness export carries it in
+  `ExportArtifacts::equivocations`, and `verify_export` names the faulty
+  replicas in `Reconstruction::equivocating_replicas`.
+- Signer network: the D1 authority publishes its signed checkpoints to the
+  witness (`witness::publish_checkpoints`), and the reference topology now
+  has six nodes: `node-5` is a witness. `oic-node provision` takes six
+  `--address` values and writes `<topology>/witness-retained/`; the
+  authority requires `run --witness-checkpoint <file>` and refuses to open a
+  store older than the witness's retained checkpoint; the witness requires
+  `run --retained <dir>`. Existing node-runner directories must be
+  provisioned again. `WitnessTrust::operations` is now optional.
+- Signer network: networked key generation. Signer-core runs the
+  FROST-Ed25519 DKG on `mpc.ceremony` (channel 21) with signed
+  `CeremonyOpen`, round-1, encrypted round-2 and
+  `CeremonyResult{KeyDescriptor}` messages, each sent to one named
+  participant (`SignerCore::with_ceremonies`, `open_ceremony`,
+  `deliver_ceremony`, `ceremony_status`, also over `ipc::Client`). The
+  bridge relays channel 21. `Outbound` gained a `channel` field.
+  `FrostEd25519Provider::dkg_abort` drops an in-progress DKG.
+  The dealing encryption is this repository's own construction and needs
+  specialist cryptography review.
+- Signer network: `oic-node provision` no longer generates the chain key.
+  Run `oic-node ceremony --base <topology>` once the topology converges: the
+  running signers generate it over `mpc.ceremony` and the development admins
+  enroll it at material-enrollment epoch 2. Signer directories now hold the
+  key under `keys/` instead of `descriptor.bin` and `share.sealed`; existing
+  node-runner directories must be provisioned again.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer
@@ -52,6 +88,20 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
 - `scripts/local-stack/bootstrap.sh` and `approve.sh` use
   `OIC_LOCAL_APPROVAL_PASSPHRASE` from the environment when set, so approval
   can run without typing inside the evidence window.
+- Policy rules can be limited to vault tiers (`vault_tiers`) and carry rolling
+  native-fee budgets (`rolling_native_fee_limits`); the kernel, authority,
+  signers, and replicated authority enforce them. Empty fields leave existing
+  policy hashes unchanged.
+- Delayed privilege expansion: a policy with `privilege_expansion_delay_seconds`
+  makes the authority schedule widening policies (`Authority::propose_policy`,
+  `activate_scheduled_policy`) while narrowing ones activate at once; with a
+  delay set, `set_policy` refuses widening bundles.
+- API: vaults, wallet enrollment, destination, policy, and recovery-ceremony
+  proposals with before/after diffs and admin-quorum approval, vault freeze
+  and unfreeze, global halt, journal corrections, and pushed signed webhooks
+  (`openapi.json`). New scopes: `broadcast`, `administer`, `audit`,
+  `reconcile`, `recover`. `POST /v1/operations/{id}/refresh` now needs
+  `broadcast`; `submit` credentials still qualify.
 
 ## v0.1.3 — 2026-10-22
 

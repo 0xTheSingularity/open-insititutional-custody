@@ -82,3 +82,25 @@ impl SignerEndpoint for InProcessSigner {
         self.0.abort(session_id)
     }
 }
+
+/// A check that must pass after the envelope body is built and before it is
+/// reserved: RFC 0003 §5.1 and §7 "policy may require an attestation quorum
+/// before reservation".
+///
+/// Install one with [`crate::SigningCoordinator::with_attestation_gate`]. The
+/// coordinator calls [`AttestationGate::require`] once per job with the exact
+/// body it is about to reserve and the materials it commits to. `Ok(())` lets
+/// the job reserve; any error refuses the job before the authority is called
+/// (lifecycle `REJECTED`, nothing reserved). Typical refusals are
+/// `ApprovalRequired` (quorum not met), `PolicyDenied` (the verifiers' quorum
+/// denied it) and `AttestationDisagreement` (verifiers disagree; the inputs
+/// are quarantined).
+///
+/// A gate is defense in depth: coordinators are untrusted, so a compromised
+/// coordinator can skip it, and signers still verify everything themselves.
+/// `oic_service_signer_net::attest::NetworkAttestationGate` asks the roster's
+/// verification committee over channels 10 and 11.
+pub trait AttestationGate: Send + Sync {
+    fn require(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials) -> OicResult<()>;
+}
+

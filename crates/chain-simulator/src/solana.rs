@@ -372,6 +372,9 @@ pub struct SignedTxItem {
 pub struct SolanaEvidenceQuery {
     pub commitment: SolanaCommitment,
     pub token_accounts: Vec<Pubkey>,
+    /// Mint accounts to report as `mint:<mint>` ([`MintEvidence`]); an absent
+    /// account or one too short for the mint layout is omitted.
+    pub mints: Vec<Pubkey>,
     pub lookup_tables: Vec<Pubkey>,
     pub signatures: Vec<[u8; 64]>,
     /// Extra `blockhash_last_valid_height:<hash>` items (invalidation proofs).
@@ -391,6 +394,12 @@ impl SolanaEvidenceQuery {
     }
     pub fn token_account(mut self, a: Pubkey) -> Self {
         self.token_accounts.push(a);
+        self
+    }
+    /// Ask for the `mint:<m>` item, which the Solana adapter requires for
+    /// every SPL transfer of mint `m`.
+    pub fn mint(mut self, m: Pubkey) -> Self {
+        self.mints.push(m);
         self
     }
     pub fn lookup_table(mut self, t: Pubkey) -> Self {
@@ -983,6 +992,22 @@ impl Inner {
                 let t = token_account_of(acct)
                     .ok_or_else(|| OicError::invalid_request(format!("account {} is not an SPL token account", to_base58(a))))?;
                 items.insert(token_account_key(a), Bytes(oic_canonical_encoding::canonical_bytes(&t.to_evidence())?));
+            }
+        }
+        for m in &q.mints {
+            if let Some(acct) = snap.accounts.get(m) {
+                if acct.data.len() >= MINT_LEN {
+                    let d = MintData::unpack(&acct.data[..MINT_LEN])?;
+                    let ev = MintEvidence {
+                        owner_program: Bytes(acct.owner.to_vec()),
+                        data_len: acct.data.len() as u64,
+                        decimals: d.decimals,
+                        is_initialized: d.is_initialized,
+                        mint_authority: d.mint_authority.map(|a| Bytes(a.to_vec())),
+                        freeze_authority: d.freeze_authority.map(|a| Bytes(a.to_vec())),
+                    };
+                    items.insert(mint_key(m), Bytes(oic_canonical_encoding::canonical_bytes(&ev)?));
+                }
             }
         }
         for t in &q.lookup_tables {

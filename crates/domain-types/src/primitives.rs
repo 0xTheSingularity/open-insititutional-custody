@@ -255,8 +255,14 @@ pub enum SchemeId {
     WebAuthnEs256,
     /// BIP-340 Schnorr over secp256k1 (Bitcoin Taproot). Named, not supported.
     SchnorrBip340,
-    /// secp256k1 ECDSA over SHA-256d (Bitcoin legacy/SegWit). Named, not supported.
+    /// secp256k1 ECDSA over a 32-byte SHA-256d digest supplied by the caller
+    /// (Bitcoin SegWit v0, BIP-143). `oic-adapter-bitcoin` derives and verifies
+    /// these payloads; signature is 64-byte low-s r||s. No signing backend
+    /// implements it yet.
     EcdsaSecp256k1Sha256dPrehashed,
-    /// secp256k1 ECDSA over SHA-256 (Cosmos SDK). Named, not supported.
+    /// secp256k1 ECDSA over a 32-byte SHA-256 digest (Cosmos SDK
+    /// `SIGN_MODE_DIRECT`, used by `oic-adapter-cosmos`). The key is the
+    /// 33-byte compressed point; the signature is 64-byte low-s `r || s`
+    /// with no recovery id.
     EcdsaSecp256k1Sha256Prehashed,
 }

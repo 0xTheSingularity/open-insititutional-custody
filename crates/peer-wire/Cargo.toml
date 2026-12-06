@@ -3,7 +3,7 @@ name = "oic-peer-wire"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Bounded peer framing and signer-core participant authentication (RFC 0003)"
 
 [dependencies]
@@ -13,7 +13,10 @@ oic-crypto-provider = { workspace = true }
 oic-signer = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-policy-kernel = { workspace = true }
+oic-adapter-api = { workspace = true }
 oic-audit = { workspace = true }
 oic-membership = { workspace = true }
+# D2 command types carried by ProposalRequest.
+oic-replicated-authority = { workspace = true }
 serde = { workspace = true }
 ed25519-dalek = { workspace = true }

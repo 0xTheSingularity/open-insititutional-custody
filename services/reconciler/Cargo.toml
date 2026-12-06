@@ -21,6 +21,10 @@ tempfile.workspace = true
 fs2 = "=0.4.3"
 
 [dev-dependencies]
+oic-adapter-cosmos.workspace = true
+oic-adapter-sui.workspace = true
+oic-adapter-aptos.workspace = true
+k256.workspace = true
 oic-policy-kernel.workspace = true
 oic-approval-verifier.workspace = true
 oic-crypto-provider.workspace = true
@@ -31,3 +35,5 @@ oic-signer.workspace = true
 oic-service-builder.workspace = true
 oic-service-coordinator.workspace = true
 oic-service-broadcaster.workspace = true
+oic-adapter-bitcoin.workspace = true
+oic-adapter-xrpl.workspace = true

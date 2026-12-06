@@ -1,5 +1,5 @@
 use oic_canonical_encoding::sha256;
-use oic_crypto_provider::{OneTimeStateLedger, OneTimeStateRecord};
+use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
 use oic_domain_types::*;
 use oic_one_time_state_ledger::*;
 use proptest::prelude::*;
@@ -193,6 +193,57 @@ fn crash_restore_state_identical() {
     assert!(l.allocate(&KeyId::unchecked("other"), Epoch(1), Epoch(4), &sess(3)).is_err());
 }
 
+fn operation(n: &str) -> OperationFamilyId {
+    OperationFamilyId::unchecked(n)
+}
+
+/// Super wallet rule: one operation per `(chain, account, nonce)`, and one
+/// nonce per operation, on every side.
+fn nonce_slot_contract(l: &dyn OneTimeStateLedger, slot: &NativeNonceSlot) {
+    l.claim_native_nonce(slot, &operation("op-a")).unwrap();
+    // Same operation, same nonce again: a retry or a fee bump with new bytes.
+    l.claim_native_nonce(slot, &operation("op-a")).unwrap();
+    // A different operation at the claimed nonce is refused.
+    let err = l.claim_native_nonce(slot, &operation("op-b")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    assert!(err.detail.contains("different operation"), "{}", err.detail);
+    // The same operation at a second nonce is refused, on this chain or any other.
+    let mut next = slot.clone();
+    next.nonce += 1;
+    let mut other_chain = slot.clone();
+    other_chain.network = NetworkId::unchecked("solana-mainnet");
+    for second in [&next, &other_chain] {
+        let err = l.claim_native_nonce(second, &operation("op-a")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceConflict);
+        assert!(err.detail.contains("one nonce only"), "{}", err.detail);
+    }
+    // The refused operation op-b is still free to claim an unused nonce.
+    l.claim_native_nonce(&next, &operation("op-b")).unwrap();
+}
+
+#[test]
+fn native_nonce_slot_binds_one_operation_and_survives_reopen() {
+    let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "payer".into(), nonce: 41 };
+    nonce_slot_contract(&InMemoryLedger::new(), &slot);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.log");
+    let l = FileLedger::open(&path, None).unwrap();
+    nonce_slot_contract(&l, &slot);
+    // Only the two binding claims were logged; retries and refusals wrote nothing.
+    assert_eq!(l.sequence(), 2);
+    drop(l);
+    let reopened = FileLedger::open(&path, None).unwrap();
+    assert_eq!(reopened.sequence(), 2);
+    // All three rules hold after replay.
+    reopened.claim_native_nonce(&slot, &operation("op-a")).unwrap();
+    assert_eq!(reopened.claim_native_nonce(&slot, &operation("op-c")).unwrap_err().code, ErrorCode::ResourceConflict);
+    let mut later = slot.clone();
+    later.nonce = 99;
+    assert_eq!(reopened.claim_native_nonce(&later, &operation("op-a")).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert_eq!(reopened.sequence(), 2);
+}
+
 #[test]
 fn rollback_detected_by_expected_min_and_sidecar() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,4 +381,85 @@ proptest! {
             prop_assert!(l.consume(&r.record_id, r.bound_message_hash.unwrap_or(h(0))).is_err());
         }
     }
+}
+
+/// Copy every file of `from` into `to` (a whole-disk snapshot of one directory).
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn fenced_ledger_refuses_a_whole_disk_restore_that_rolls_back_the_sidecar_too() {
+    let disk = tempfile::tempdir().unwrap();
+    let snapshot = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let mark = Arc::new(FileHighWater::new(external.path().join("signer.hwm")));
+    let path = disk.path().join("ledger.log");
+
+    let l = FileLedger::open_fenced(&path, mark.clone()).unwrap();
+    let a = l.allocate(&key(), Epoch(1), Epoch(1), &sess(1)).unwrap();
+    assert_eq!(mark.load().unwrap(), 1, "allocation advanced the external mark before returning");
+    // Snapshot the whole disk (log and its .hwm sidecar) before consumption.
+    copy_dir(disk.path(), snapshot.path());
+    l.consume(&a.record_id, h(1)).unwrap();
+    assert_eq!(mark.load().unwrap(), 2, "consumption is recorded outside the disk before output");
+    drop(l);
+
+    // Restore the snapshot over the disk: the local sidecar is rolled back too.
+    std::fs::remove_dir_all(disk.path()).unwrap();
+    copy_dir(snapshot.path(), disk.path());
+    assert_eq!(FileLedger::open(&path, None).unwrap().sequence(), 1, "unfenced open cannot see the rollback");
+    let err = FileLedger::open_fenced(&path, mark.clone()).err().unwrap();
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "the external mark detects it");
+    assert_eq!(mark.load().unwrap(), 2, "a refused open never lowers the mark");
+}
+
+#[test]
+fn fenced_ledger_catches_the_mark_up_after_a_crash_between_append_and_advance() {
+    let disk = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let mark_path = external.path().join("signer.hwm");
+    let path = disk.path().join("ledger.log");
+    {
+        let l = FileLedger::open_fenced(&path, Arc::new(FileHighWater::new(&mark_path))).unwrap();
+        l.allocate(&key(), Epoch(1), Epoch(1), &sess(1)).unwrap();
+        l.allocate(&key(), Epoch(1), Epoch(1), &sess(2)).unwrap();
+    }
+    // The process stopped after the second append but before the external
+    // write: the mark lags the durable log by one.
+    std::fs::write(&mark_path, "1").unwrap();
+    let mark = Arc::new(FileHighWater::new(&mark_path));
+    let l = FileLedger::open_fenced(&path, mark.clone()).unwrap();
+    assert_eq!(l.sequence(), 2);
+    assert_eq!(mark.load().unwrap(), 2, "open advanced the lagging mark");
+}
+
+#[test]
+fn fenced_ledger_fails_a_mutation_whose_mark_cannot_advance() {
+    struct Refusing(std::sync::atomic::AtomicBool);
+    impl ExternalHighWater for Refusing {
+        fn load(&self) -> OicResult<u64> {
+            Ok(0)
+        }
+        fn advance(&self, _: u64) -> OicResult<()> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(OicError::new(ErrorCode::AuthorityUnavailable, "mark store unreachable"));
+            }
+            Ok(())
+        }
+    }
+    let disk = tempfile::tempdir().unwrap();
+    let mark = Arc::new(Refusing(AtomicBool::new(false)));
+    let l = FileLedger::open_fenced(disk.path().join("ledger.log"), mark.clone()).unwrap();
+    let a = l.allocate(&key(), Epoch(1), Epoch(1), &sess(1)).unwrap();
+    mark.0.store(true, Ordering::SeqCst);
+    let err = l.consume(&a.record_id, h(1)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthorityUnavailable, "the caller must not release output");
+    // The consumption itself is durable: it can never be consumed for another message.
+    mark.0.store(false, Ordering::SeqCst);
+    assert_eq!(l.consume(&a.record_id, h(2)).unwrap_err().code, ErrorCode::ResourceConflict);
 }

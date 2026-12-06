@@ -7,7 +7,7 @@ use crate::store::AuthorityStore;
 use crate::transition::*;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oic_domain_types::*;
-use oic_policy_kernel::{ExposureView, WindowExposure};
+use oic_policy_kernel::{ExposureView, NativeFeeWindowExposure, WindowExposure};
 use std::sync::Arc;
 
 pub trait AuditSink: Send + Sync {
@@ -131,10 +131,50 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(result)
     }
 
-    /// Activate an admin-quorum-signed, strictly newer policy epoch.
+    /// Activate an admin-quorum-signed, strictly newer policy epoch at once.
+    ///
+    /// Refuses with `PolicyDenied` a bundle that widens the active policy
+    /// while that policy sets `privilege_expansion_delay_seconds`; send such
+    /// a bundle through [`Self::propose_policy`]. Returns the commit sequence.
     pub fn set_policy(&self, bundle: &PolicyBundle) -> OicResult<u64> {
         let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::SetPolicy { bundle: bundle.clone() })? else { unreachable!() };
         Ok(sequence)
+    }
+
+    /// Submit an admin-quorum-signed policy as a delayed configuration change
+    /// (RFC 0001 §4.2).
+    ///
+    /// How to use: sign `policy_hash(bundle)` with the administrative quorum,
+    /// call this, and read the outcome. A narrowing bundle (see
+    /// [`crate::policy_diff`]) or any bundle under a zero delay is
+    /// `Activated` now. A widening bundle is `Scheduled` until `activates_at`
+    /// (now plus the active policy's delay); call
+    /// [`Self::activate_scheduled_policy`] after that time. Repeating the same
+    /// bundle returns the same schedule. Fails with `InvalidSignature` below
+    /// quorum, `ScopeMismatch` for another institution, and `StalePolicy` for
+    /// an epoch not newer than the active or scheduled one. See the
+    /// `widening_policy_waits_for_delay_and_narrowing_is_immediate` test.
+    pub fn propose_policy(&self, bundle: &PolicyBundle) -> OicResult<PolicyChangeOutcome> {
+        let AuthorityOutput::PolicyChange(outcome) = self.execute(AuthorityCommand::ProposePolicy { bundle: bundle.clone() })? else { unreachable!() };
+        Ok(outcome)
+    }
+
+    /// Activate the scheduled widening policy once its delay has passed.
+    /// Returns the commit sequence, `NotFound` when nothing is scheduled, and
+    /// `PolicyDenied` before `activates_at`.
+    pub fn activate_scheduled_policy(&self) -> OicResult<u64> {
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::ActivateScheduledPolicy)? else { unreachable!() };
+        Ok(sequence)
+    }
+
+    /// The widening policy currently waiting out its delay, if any.
+    pub fn scheduled_policy(&self) -> OicResult<Option<ScheduledPolicy>> {
+        self.view(|state| Ok(state.scheduled_policy.clone()))
+    }
+
+    /// The active policy bundle, if one has been activated.
+    pub fn active_policy(&self) -> OicResult<Option<PolicyBundle>> {
+        self.view(|state| Ok(state.policy.clone()))
     }
 
     pub fn current_policy(&self) -> OicResult<(Epoch, Hash32)> {
@@ -188,8 +228,49 @@ impl<S: AuthorityStore> Authority<S> {
                     out.push(WindowExposure { asset_id: asset.clone(), window_seconds: *window, settled, outstanding });
                 }
             }
-            Ok(ExposureView { windows: out })
+            Ok(ExposureView { windows: out, native_fee_windows: Vec::new() })
         })
+    }
+
+    /// Exposure for every rolling window `policy` declares, ready to pass to
+    /// the policy kernel's `evaluate`.
+    ///
+    /// How to use: pass the active policy, the asset ids of the candidate's
+    /// outflows, and the networks it pays fees on (the asset's network and any
+    /// `claims.native_fees` network). The view holds one asset window per
+    /// (asset, `rolling_limits` window) and one fee window per (network,
+    /// `rolling_native_fee_limits` window) across all rules, so whichever rule
+    /// matches finds its data. Returns `BudgetExceeded` on arithmetic
+    /// overflow and `AuthorityUnavailable` when this writer is fenced. Used by
+    /// `oic_service_api::Api::submit`; see the
+    /// `native_fee_budget_counts_outstanding_reservations` test.
+    pub fn policy_exposure_view(
+        &self,
+        vault_id: &VaultId,
+        policy: &PolicyBundle,
+        asset_ids: &[AssetId],
+        fee_networks: &[NetworkId],
+        now: UnixSeconds,
+    ) -> OicResult<ExposureView> {
+        let windows = |f: fn(&PolicyRule) -> &[ExposureLimit]| -> Vec<u64> {
+            let set: std::collections::BTreeSet<u64> = policy.rules.iter().flat_map(|r| f(r).iter().map(|l| l.window_seconds)).collect();
+            set.into_iter().collect()
+        };
+        let mut view = self.exposure_view(vault_id, asset_ids, &windows(|r| &r.rolling_limits), now)?;
+        let fee_windows = windows(|r| &r.rolling_native_fee_limits);
+        view.native_fee_windows = self.view(|state| {
+            let mut out = Vec::new();
+            for network_id in fee_networks {
+                let budget = BudgetKey::NativeFee { network_id: network_id.clone() };
+                let outstanding = state.outstanding(vault_id, &budget).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                for window in &fee_windows {
+                    let settled = state.settled_in_window(vault_id, &budget, *window, now).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                    out.push(NativeFeeWindowExposure { network_id: network_id.clone(), window_seconds: *window, settled, outstanding });
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(view)
     }
 
     pub fn exposure(&self, vault_id: &VaultId, budget: &BudgetKey, window_seconds: u64) -> OicResult<Amount> {
@@ -259,8 +340,47 @@ impl<S: AuthorityStore> Authority<S> {
         if due { self.expire_approvals() } else { Ok(Vec::new()) }
     }
 
+    /// Durably raise the external high-water mark of signer ledger
+    /// `ledger_id` to at least `sequence` (RFC 0001 §6.3: one-time-state
+    /// freshness fenced under the authorization-state boundary).
+    ///
+    /// A signer process keeps its one-time-state ledger on its own disk;
+    /// adapt this method and [`Self::ledger_mark`] to
+    /// `oic_one_time_state_ledger::ExternalHighWater` and open the ledger
+    /// with `FileLedger::open_fenced`, so a disk snapshot restore of the
+    /// signer cannot reopen below what the authority recorded. A lower or
+    /// equal `sequence` is a no-op that commits nothing. Ids must be 1
+    /// through 128 bytes (`InvalidRequest` otherwise); a fenced writer gets
+    /// `AuthorityUnavailable`. Returns the commit sequence. Test:
+    /// `ledger_marks_only_rise_and_survive_reopen` in `tests/authority.rs`.
+    pub fn advance_ledger_mark(&self, ledger_id: &str, sequence: u64) -> OicResult<u64> {
+        let AuthorityOutput::Committed(seq) = self.execute(AuthorityCommand::AdvanceLedgerMark { ledger_id: ledger_id.to_owned(), sequence })? else {
+            unreachable!()
+        };
+        Ok(seq)
+    }
+
+    /// The external high-water mark recorded for `ledger_id`; `0` if none.
+    pub fn ledger_mark(&self, ledger_id: &str) -> OicResult<u64> {
+        self.view(|state| Ok(state.ledger_marks.get(ledger_id).copied().unwrap_or(0)))
+    }
+
     pub fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
         let command = AuthorityCommand::RecordObservation { family_id: family_id.clone(), candidate_id: candidate_id.clone(), observation };
+        let AuthorityOutput::Observed(lifecycle) = self.execute(command)? else { unreachable!() };
+        Ok(lifecycle)
+    }
+
+    /// Order `SIGNATURE_OBSERVED` for a released reservation (RFC 0003 §5
+    /// step 7) and return the candidate's lifecycle.
+    ///
+    /// Call it once the signed transaction verified natively, with the
+    /// envelope hash and session of the release. `NotFound` for an unknown
+    /// reservation; `Conflict` when the reservation is not released, the
+    /// binding differs, or a different signature is already recorded. An
+    /// identical repeat commits nothing. See [`SignatureObservation`].
+    pub fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        let command = AuthorityCommand::RecordSignature { reservation_id: reservation_id.clone(), observation };
         let AuthorityOutput::Observed(lifecycle) = self.execute(command)? else { unreachable!() };
         Ok(lifecycle)
     }

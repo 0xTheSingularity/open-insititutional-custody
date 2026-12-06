@@ -99,6 +99,18 @@ pub fn token_account(mint: Pubkey, owner: Pubkey) -> TokenAccountEvidence {
     }
 }
 
+/// An initialized 82-byte SPL Token mint owned by `program`.
+pub fn mint_account(program: Pubkey, decimals: u8) -> MintEvidence {
+    MintEvidence {
+        owner_program: Bytes(program.to_vec()),
+        data_len: 82,
+        decimals,
+        is_initialized: true,
+        mint_authority: Some(Bytes(vec![9; 32])),
+        freeze_authority: None,
+    }
+}
+
 pub fn canon<T: serde::Serialize>(v: &T) -> Bytes {
     Bytes(oic_canonical_encoding::canonical_bytes(v).unwrap())
 }
@@ -155,6 +167,7 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
             if let Ok(src) = associated_token_address(&wallet_addr, &m, &tp) {
                 items.insert(token_account_key(&src), canon(&token_account(m, wallet_addr)));
             }
+            items.insert(mint_key(&m), canon(&mint_account(tp, asset.decimals)));
         }
     }
     let evidence = EvidenceBundle {

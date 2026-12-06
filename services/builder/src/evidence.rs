@@ -6,8 +6,13 @@
 //!
 //! | Adapter | Asset | Items |
 //! |---|---|---|
-//! | EVM | native, ERC-20 | `chain_id`, `base_fee`, `priority_fee`, `gas_limit`, `nonce:<sender>`; ERC-20 adds `code:<contract>` |
-//! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>` and `token_account:<destination ATA>`; v0 candidates add `alt:<table>` per lookup table |
+//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `allowances:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>`, `code_bytes:<contract>` and the contract's proxy slots `storage:<contract>:<slot>` (`PROXY_SLOTS`) |
+//! | Bitcoin | native | `genesis_hash`, `fee_rate`, and `utxo:<txid>:<vout>` for every unspent output paying the wallet's `wpkh()` script |
+//! | XRPL | native | `network_id`, `ledger`, `account:<sender>`, `account:<destination>` (from the validated ledger) |
+//! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
+//! | Cosmos | native denom | `chain_id`, `gas_limit`, `fee_amount`, `account:<bech32 wallet>` |
+//! | Sui | native SUI | `chain_identifier`, `epoch`, `reference_gas_price`, `gas_budget`, `object:0x<id>` for every SUI coin the wallet owns (all become gas) |
+//! | Aptos | native APT | `chain_id`, `ledger_timestamp`, `gas_unit_price`, `max_gas_amount`, `account:0x<wallet>` |
 //!
 //! A source never invents an item. An absent account (for example a
 //! destination ATA that does not exist yet, or a source ATA that was never
@@ -18,8 +23,13 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_evm::address::Address;
 use oic_adapter_solana::address::{associated_token_address, to_pubkey, Pubkey};
 use oic_adapter_solana::message::Message;
-use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmSimulator};
+use oic_chain_simulator::bitcoin::{BitcoinEvidenceQuery, BitcoinSimulator};
+use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmGasCall, EvmSimulator};
+use oic_chain_simulator::aptos::{AptosEvidenceQuery, AptosSimulator};
+use oic_chain_simulator::cosmos::{CosmosEvidenceQuery, CosmosSimulator};
+use oic_chain_simulator::sui::{SuiEvidenceQuery, SuiSimulator};
 use oic_chain_simulator::solana::{SolanaEvidenceQuery, SolanaSimulator};
+use oic_chain_simulator::xrpl::{XrplEvidenceQuery, XrplSimulator};
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -43,6 +53,10 @@ pub struct EvidenceRequest {
     pub asset: Asset,
     pub destination: CounterpartyDestination,
     pub commitment: EvidenceCommitment,
+    /// Amount of the transfer the evidence is for, in base units. EVM
+    /// sources estimate gas for exactly this call (the adapter refuses an
+    /// estimate for any other call); Solana sources ignore it.
+    pub amount_base_units: Amount,
     /// Solana address lookup tables a (v0) candidate reads; empty for
     /// candidates the builder constructs (legacy messages) and always empty
     /// for EVM. See [`solana_lookup_tables`].
@@ -92,17 +106,25 @@ impl EvidenceSource for EvmSimulatorEvidence {
             return Err(OicError::invalid_request("EVM evidence has no address lookup tables"));
         }
         let sender = evm_address(&req.wallet.address, "wallet address")?;
+        let recipient = evm_address(&req.destination.address, "destination address")?;
+        // The sender's own code hash shows whether it is delegated (EIP-7702).
         let mut q = match req.commitment {
             EvidenceCommitment::Latest => EvmEvidenceQuery::latest(),
             EvidenceCommitment::Finalized => EvmEvidenceQuery::finalized(),
         }
-        .sender(sender);
+        .sender(sender)
+        .contract(sender)
+        .allowances(sender);
         match &req.asset.asset {
             AssetKind::Native => {}
-            AssetKind::Erc20 { contract } => q = q.contract(evm_address(contract, "ERC-20 contract")?),
+            AssetKind::Erc20 { contract } => {
+                let c = evm_address(contract, "ERC-20 contract")?;
+                q = q.contract(c).proxy_slots(c);
+            }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
         }
-        self.0.evidence(&q)
+        let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
+        self.0.evidence(&q.gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data }))
     }
 }
 
@@ -124,7 +146,10 @@ impl EvidenceSource for SolanaSimulatorEvidence {
                 let owner: Pubkey = to_pubkey(req.destination.address.as_slice(), "destination address")?;
                 let mint: Pubkey = to_pubkey(mint.as_slice(), "asset mint")?;
                 let program: Pubkey = to_pubkey(token_program.as_slice(), "asset token program")?;
-                q = q.token_account(associated_token_address(&wallet, &mint, &program)?).token_account(associated_token_address(&owner, &mint, &program)?);
+                q = q
+                    .token_account(associated_token_address(&wallet, &mint, &program)?)
+                    .token_account(associated_token_address(&owner, &mint, &program)?)
+                    .mint(mint);
             }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not a Solana asset"))),
         }
@@ -132,6 +157,135 @@ impl EvidenceSource for SolanaSimulatorEvidence {
             q = q.lookup_table(to_pubkey(t.as_slice(), "lookup table address")?);
         }
         self.0.evidence(&q)
+    }
+}
+
+/// Evidence from the in-process Bitcoin development simulator: every
+/// unspent output of the wallet script, at the head (`Latest`) or the depth
+/// finality view (`Finalized`). Refuses lookup tables and non-native assets.
+#[derive(Clone)]
+pub struct BitcoinSimulatorEvidence(pub Arc<BitcoinSimulator>);
+
+impl EvidenceSource for BitcoinSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::invalid_request("Bitcoin evidence has no address lookup tables"));
+        }
+        if req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported(format!("asset kind {:?} is not native BTC", req.asset.asset)));
+        }
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => BitcoinEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => BitcoinEvidenceQuery::finality(),
+        };
+        self.0.evidence(&q.script(req.wallet.address.as_slice()))
+    }
+}
+
+/// Evidence from the in-process XRPL development simulator: the sender's
+/// and destination's account roots. Account items always come from the
+/// validated ledger; `commitment` only chooses the bundle's anchor.
+/// Refuses lookup tables, non-native assets and a destination that is not
+/// an AccountID (+ tag).
+#[derive(Clone)]
+pub struct XrplSimulatorEvidence(pub Arc<XrplSimulator>);
+
+impl EvidenceSource for XrplSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::invalid_request("XRPL evidence has no address lookup tables"));
+        }
+        if req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported(format!("asset kind {:?} is not native XRP", req.asset.asset)));
+        }
+        let sender: [u8; 20] = req.wallet.address.as_slice().try_into().map_err(|_| OicError::scope("wallet address must be a 20-byte XRPL AccountID"))?;
+        let (dest, _) = oic_adapter_xrpl::address::split_destination(req.destination.address.as_slice())?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => XrplEvidenceQuery::current(),
+            EvidenceCommitment::Finalized => XrplEvidenceQuery::validated(),
+        };
+        self.0.evidence(&q.account(sender).account(dest))
+    }
+}
+
+/// Refusals shared by the native-asset-only simulators (Cosmos, Sui, Aptos):
+/// no lookup tables, only the native asset, and a wallet address of `len` bytes.
+fn native_only<const N: usize>(req: &EvidenceRequest, chain: &str) -> OicResult<[u8; N]> {
+    if !req.lookup_tables.is_empty() {
+        return Err(OicError::invalid_request(format!("{chain} evidence has no address lookup tables")));
+    }
+    if req.asset.asset != AssetKind::Native {
+        return Err(OicError::unsupported(format!("asset kind {:?} is not supported on {chain}; only the native asset is", req.asset.asset)));
+    }
+    req.wallet.address.as_slice().try_into().map_err(|_| OicError::scope(format!("wallet address must be a {N}-byte {chain} address")))
+}
+
+/// Evidence from the in-process Cosmos development simulator: the always-present
+/// items plus the wallet's `account:` item (absent until it is first funded,
+/// which the adapter refuses with `StaleEvidence`).
+///
+/// Wrap a shared simulator and pass it wherever an [`EvidenceSource`] is
+/// expected. Refuses (before reading the chain) a request for another
+/// profile or network (`ScopeMismatch`), lookup tables (`InvalidRequest`),
+/// a non-native asset (`UnsupportedCapability`) and a wallet address that is
+/// not 20 bytes (`ScopeMismatch`). Shown by
+/// `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct CosmosSimulatorEvidence(pub Arc<CosmosSimulator>);
+
+impl EvidenceSource for CosmosSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<20>(req, "Cosmos")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => CosmosEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => CosmosEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.account(wallet))
+    }
+}
+
+/// Evidence from the in-process Sui development simulator: the always-present
+/// items plus an `object:` item for every SUI coin the wallet owns, which the
+/// adapter spends as gas.
+///
+/// Same use and refusals as [`CosmosSimulatorEvidence`], with a 32-byte
+/// wallet address. Shown by `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct SuiSimulatorEvidence(pub Arc<SuiSimulator>);
+
+impl EvidenceSource for SuiSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<32>(req, "Sui")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => SuiEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => SuiEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.owner(wallet))
+    }
+}
+
+/// Evidence from the in-process Aptos development simulator: the
+/// always-present items plus the wallet's `account:` item (sequence number
+/// and authentication key).
+///
+/// Same use and refusals as [`CosmosSimulatorEvidence`], with a 32-byte
+/// wallet address. Shown by `services/builder/tests/cosmos_move.rs`.
+#[derive(Clone)]
+pub struct AptosSimulatorEvidence(pub Arc<AptosSimulator>);
+
+impl EvidenceSource for AptosSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        let wallet = native_only::<32>(req, "Aptos")?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => AptosEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => AptosEvidenceQuery::finalized(),
+        };
+        self.0.evidence(&q.account(wallet))
     }
 }
 
@@ -144,4 +298,96 @@ pub fn solana_lookup_tables(candidate: &Candidate) -> OicResult<Vec<Bytes>> {
     }
     let msg = Message::decode(candidate.native_unsigned_bytes.as_slice())?;
     Ok(msg.address_table_lookups.iter().map(|l| Bytes(l.account_key.to_vec())).collect())
+}
+
+/// One provider behind a [`CrossCheckedEvidence`] source.
+#[derive(Clone)]
+pub struct EvidenceProvider {
+    /// The operator / failure domain (for example the RPC company). Two
+    /// endpoints of one provider share one failure domain (RFC 0001 §12.3)
+    /// and count once.
+    pub provider: String,
+    pub source: Arc<dyn EvidenceSource>,
+}
+
+/// An [`EvidenceSource`] that asks several independent providers and returns
+/// evidence only when they agree, with a trust level derived from that
+/// agreement rather than declared by any provider (RFC 0001 §12.3).
+///
+/// How to use: wrap at least two providers from distinct failure domains and
+/// hand the result to the builder (or the API catalog) wherever a single
+/// source went before:
+///
+/// ```ignore
+/// let checked = CrossCheckedEvidence::new(vec![
+///     EvidenceProvider { provider: "provider-a".into(), source: a },
+///     EvidenceProvider { provider: "provider-b".into(), source: b },
+/// ])?;
+/// let bundle = checked.evidence(&request)?;
+/// assert_eq!(bundle.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked);
+/// ```
+///
+/// `evidence` queries every provider. All bundles must name the same chain
+/// profile, network, state (height, hash, commitment), verifier version,
+/// and items; the result carries every provider's source ids and the oldest
+/// `observed_at`. Its trust level is `ValidatingNode` when every provider
+/// reported `ValidatingNode`, otherwise `TrustedProviderCrossChecked`.
+///
+/// Refusals: [`CrossCheckedEvidence::new`] returns `InvalidRequest` for fewer
+/// than two distinct providers. `evidence` returns `UnverifiableTransaction`
+/// when providers disagree (do not build; retry, and investigate a provider
+/// that keeps disagreeing) or when a provider reports
+/// `DevelopmentSimulator` evidence, and passes through any provider error.
+/// Tests: `cross_checked_evidence_*` in `tests/builder.rs`.
+pub struct CrossCheckedEvidence {
+    providers: Vec<EvidenceProvider>,
+}
+
+impl CrossCheckedEvidence {
+    pub fn new(providers: Vec<EvidenceProvider>) -> OicResult<Self> {
+        let distinct: std::collections::BTreeSet<&str> = providers.iter().map(|p| p.provider.as_str()).collect();
+        if distinct.len() < 2 {
+            return Err(OicError::invalid_request("cross-checked evidence needs at least two distinct providers"));
+        }
+        Ok(CrossCheckedEvidence { providers })
+    }
+}
+
+impl EvidenceSource for CrossCheckedEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        let mut bundles = Vec::with_capacity(self.providers.len());
+        for p in &self.providers {
+            let b = p.source.evidence(req)?;
+            if b.trust_level == EvidenceTrustLevel::DevelopmentSimulator {
+                return Err(OicError::unverifiable(format!("provider {} returned development-simulator evidence", p.provider)));
+            }
+            bundles.push((p.provider.as_str(), b));
+        }
+        let (first_provider, first) = &bundles[0];
+        let mut out = first.clone();
+        let mut all_validating = true;
+        for (provider, b) in &bundles {
+            let same = b.chain_profile_id == first.chain_profile_id
+                && b.network_id == first.network_id
+                && b.state == first.state
+                && b.verifier_version == first.verifier_version
+                && b.items == first.items;
+            if !same {
+                return Err(OicError::unverifiable(format!(
+                    "evidence providers {first_provider} and {provider} disagree (state {} vs {}); nothing is built from conflicting sources",
+                    first.state.height, b.state.height
+                )));
+            }
+            all_validating &= b.trust_level == EvidenceTrustLevel::ValidatingNode;
+            out.observed_at = out.observed_at.min(b.observed_at);
+            out.max_staleness_seconds = out.max_staleness_seconds.min(b.max_staleness_seconds);
+            for s in &b.sources {
+                if !out.sources.contains(s) {
+                    out.sources.push(s.clone());
+                }
+            }
+        }
+        out.trust_level = if all_validating { EvidenceTrustLevel::ValidatingNode } else { EvidenceTrustLevel::TrustedProviderCrossChecked };
+        Ok(out)
+    }
 }

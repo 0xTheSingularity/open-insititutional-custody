@@ -2,10 +2,14 @@
 //! arbitrary digest, or skips the builder, policy, authority, and signer path.
 //! Mount behind institution-controlled TLS; bearer credentials are explicit,
 //! scoped capabilities, not approval grants. No production launcher is implied.
+mod governance;
 mod http;
 mod store;
+mod webhooks;
+pub use governance::*;
 pub use http::router;
 pub use store::ApiStore;
+pub use webhooks::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_approval_verifier::{verify_grant, ApproverCredential};
@@ -23,13 +27,42 @@ use oic_service_reconciler::Reconciler;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A capability an API bearer credential holds on its vaults (RFC 0001 §13.3).
+///
+/// How to use: give each credential only the role it serves, as
+/// `ApiCredential { scopes: vec![Scope::Audit], .. }` for an auditor. Roles:
+/// `propose` creates and cancels intents; `approve` records signed grants;
+/// `submit` dispatches approved intents (and may refresh them); `broadcast`
+/// polls chain evidence for operations (`POST /v1/operations/{id}/refresh`);
+/// `administer` creates vaults, proposes and signs configuration changes;
+/// `audit` reads everything including event replay, export, and webhook
+/// subscriptions; `reconcile` posts signed journal corrections; `recover`
+/// freezes a vault and proposes key ceremonies; `read` is plain read access.
+/// A scope gates a route only: transaction approval still needs signed
+/// grants and configuration still needs administrative signatures. See
+/// [`Scope::grants`] for the implied scopes and the
+/// `every_scope_reaches_only_its_routes` test in `tests/governance.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Read,
     Propose,
     Approve,
     Submit,
+    Broadcast,
+    Administer,
+    Audit,
+    Reconcile,
+    Recover,
+}
+
+impl Scope {
+    /// Whether holding `self` satisfies a route that requires `required`:
+    /// itself, plus `audit` satisfies `read`, and `submit` satisfies
+    /// `broadcast` (a submitter may poll what it submitted).
+    pub fn grants(self, required: Scope) -> bool {
+        self == required || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast))
+    }
 }
 
 /// Store only a SHA-256 digest of a randomly generated bearer token. Token
@@ -106,9 +139,11 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Check the active credential roster for the requested vault and permission.
-    /// Returns `ScopeMismatch` if the store and authority scopes differ or the
-    /// credential no longer has access. Retained copies of a credential do not
-    /// preserve access after removal from the roster.
+    /// A credential covers a vault listed in its `vaults` or granted with
+    /// [`Self::provision_vault`]. Returns `ScopeMismatch` if the store and
+    /// authority scopes differ or the credential no longer has access.
+    /// Retained copies of a credential do not preserve access after removal
+    /// from the roster.
     pub fn authorize(
         &self,
         principal: &ApiCredential,
@@ -120,17 +155,42 @@ impl<S: AuthorityStore> Api<S> {
             .check_scope(&config.institution_id, &config.environment_id)?;
         // Recheck the active roster instead of trusting a previously cloned
         // principal if an application retains it across credential rotation.
-        if !self.credentials.iter().any(|c| {
+        let Some(c) = self.credentials.iter().find(|c| {
             c.token_hash == principal.token_hash
                 && c.credential_id == principal.credential_id
-                && c.vaults.contains(vault)
-                && c.scopes.contains(&scope)
-        }) {
+                && c.scopes.iter().any(|s| s.grants(scope))
+        }) else {
+            return Err(OicError::scope(
+                "credential lacks the requested vault/scope",
+            ));
+        };
+        if !c.vaults.contains(vault) && !self.store.has_vault_grant(&c.credential_id, vault)? {
             return Err(OicError::scope(
                 "credential lacks the requested vault/scope",
             ));
         }
         Ok(())
+    }
+
+    /// Extend a rostered credential to one more vault, with the scopes it
+    /// already holds, and persist the grant in the API store.
+    ///
+    /// How to use: this is domain-local credential provisioning, deliberately
+    /// not an HTTP route of this crate. A deployment calls it from its own
+    /// provisioning path before `POST /v1/vaults` for that vault id (which
+    /// requires `administer` on the new id), as `oic-service-local-stack`'s
+    /// `POST /local/v1/vaults` does. Repeating a grant is a no-op. Returns
+    /// `NotFound` for a credential id absent from the roster and
+    /// `InvalidRequest` for an invalid vault id. Removing the credential from
+    /// the roster removes its grants' effect.
+    pub fn provision_vault(&self, credential_id: &CredentialId, vault: &VaultId) -> OicResult<()> {
+        if !self.credentials.iter().any(|c| &c.credential_id == credential_id) {
+            return Err(missing("credential"));
+        }
+        if VaultId::new(vault.to_string()).is_none() {
+            return Err(OicError::invalid_request("vault id"));
+        }
+        self.store.grant_vault(credential_id, vault)
     }
 
     /// Return a stored intent after checking access to its vault for `scope`.
@@ -250,30 +310,29 @@ impl<S: AuthorityStore> Api<S> {
             asset_id,
             destination_id,
             destination_version,
-            ..
+            amount_base_units,
         } = &intent.operation;
-        let wallet = c
-            .wallets
-            .get(&intent.chain_wallet_id)
-            .ok_or_else(|| missing("wallet"))?;
+        let (wallet, key) = self.wallet(&intent.chain_wallet_id)?;
+        if !wallet.active || wallet.vault_id != intent.vault_id {
+            return Err(OicError::policy_denied(
+                "wallet is not an active wallet of this vault; an enrolled wallet activates only after its configuration proposal",
+            ));
+        }
+        let wallet = &wallet;
         let profile = c
             .profiles
             .get(&intent.chain_profile_id)
             .ok_or_else(|| missing("profile"))?;
         let asset = c.assets.get(asset_id).ok_or_else(|| missing("asset"))?;
-        let destination = c
-            .destinations
-            .get(&(destination_id.clone(), *destination_version))
+        let versions = self.destination_versions(destination_id)?;
+        let destination = versions
+            .iter()
+            .find(|d| d.version == *destination_version)
             .ok_or_else(|| missing("destination version"))?;
         // Fail closed on superseded destinations: an older admin-signed
         // version (for example a replaced address) must not stay proposable
         // once a newer version is enrolled.
-        let newest = c
-            .destinations
-            .range((destination_id.clone(), 0)..=(destination_id.clone(), u32::MAX))
-            .map(|((_, v), _)| *v)
-            .max()
-            .unwrap_or(*destination_version);
+        let newest = versions.last().map_or(*destination_version, |d| d.version);
         if *destination_version < newest {
             return Err(OicError::policy_denied(format!(
                 "destination {destination_id:?} version {destination_version} is superseded by enrolled version {newest}; propose against the current version"
@@ -295,6 +354,7 @@ impl<S: AuthorityStore> Api<S> {
                 asset: asset.clone(),
                 destination: destination.clone(),
                 commitment: EvidenceCommitment::Latest,
+                amount_base_units: *amount_base_units,
                 lookup_tables: vec![],
             })?;
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
@@ -305,17 +365,9 @@ impl<S: AuthorityStore> Api<S> {
                 .as_ref(),
             &BuildInputs {
                 intent: intent.clone(),
-                vault: c
-                    .vaults
-                    .get(&intent.vault_id)
-                    .ok_or_else(|| missing("vault"))?
-                    .clone(),
+                vault: self.vault(&intent.vault_id)?,
                 wallet: wallet.clone(),
-                key: c
-                    .keys
-                    .get(&wallet.key_id)
-                    .ok_or_else(|| missing("key descriptor"))?
-                    .clone(),
+                key,
                 asset: asset.clone(),
                 destination: destination.clone(),
                 profile: profile.clone(),
@@ -445,11 +497,6 @@ impl<S: AuthorityStore> Api<S> {
         }
         let policy = &old.built.package.policy;
         let authority = self.coordinator.authority();
-        let windows: Vec<_> = policy
-            .rules
-            .iter()
-            .flat_map(|r| r.rolling_limits.iter().map(|l| l.window_seconds))
-            .collect();
         let assets: Vec<_> = old
             .built
             .verified
@@ -458,8 +505,24 @@ impl<S: AuthorityStore> Api<S> {
             .iter()
             .map(|o| o.asset_id.clone())
             .collect();
-        let exposure =
-            authority.exposure_view(&old.intent.vault_id, &assets, &windows, self.clock.now())?;
+        let mut fee_networks: Vec<_> = old
+            .built
+            .verified
+            .claims
+            .native_fees
+            .iter()
+            .map(|f| f.network_id.clone())
+            .chain([old.built.package.asset.network_id.clone()])
+            .collect();
+        fee_networks.sort();
+        fee_networks.dedup();
+        let exposure = authority.policy_exposure_view(
+            &old.intent.vault_id,
+            policy,
+            &assets,
+            &fee_networks,
+            self.clock.now(),
+        )?;
         let enrolled = authority.approval_credentials()?;
         let evaluation = builder::evaluate(
             &old.built,
@@ -499,12 +562,7 @@ impl<S: AuthorityStore> Api<S> {
                 return Err(OicError::policy_denied(detail));
             }
         }
-        let participants = self
-            .catalog
-            .participants
-            .get(&old.built.package.key.key_id)
-            .ok_or_else(|| missing("enrolled signing participant set"))?
-            .clone();
+        let participants = self.participants(&old.built.package.key)?;
         let profile = self
             .catalog
             .profiles
@@ -553,14 +611,32 @@ impl<S: AuthorityStore> Api<S> {
         Ok(signed)
     }
 
-    /// Persist cancellation while an intent is ready, requiring propose access.
-    /// Repeating cancellation returns the cancelled record. Once dispatch has
-    /// started, returns `IssuanceUncertain`; concurrent updates and store or
-    /// access errors propagate. No chain transaction is cancelled here.
+    /// Cancel an intent, requiring propose access (RFC 0001 §12.2).
+    ///
+    /// Before dispatch this is an internal transition: the record becomes
+    /// `Cancelled` and is returned; repeating it returns the same record.
+    ///
+    /// After a signature exists (`Signed`), cancel is only a request: the
+    /// broadcaster durably records it (`Broadcaster::request_cancel`, shown as
+    /// `submission.cancel_requested_at` on `GET /v1/operations/{id}`) and from
+    /// then on refuses rebroadcasts and replacement candidates, but the signed
+    /// bytes may still execute and the exposure stays reserved until chain
+    /// evidence resolves the operation. The call therefore still returns
+    /// `IssuanceUncertain`, never a promise that money cannot move. While
+    /// dispatch is in flight without a stored issuance it also returns
+    /// `IssuanceUncertain` and records nothing. Concurrent updates and store
+    /// or access errors propagate.
     pub fn cancel(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
         if old.dispatch == DispatchState::Cancelled {
             return Ok(old);
+        }
+        if old.issuance.is_some() {
+            self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "cancellation requested: no further broadcast or replacement, but the signed transaction may still execute; follow the operation for the outcome",
+            ));
         }
         if old.dispatch != DispatchState::Ready {
             return Err(OicError::new(

@@ -185,6 +185,40 @@ pub struct PolicyRule {
     pub exclude_proposer: bool,
     /// Operating window as seconds-of-day UTC; `None` = always.
     pub operating_window: Option<(u32, u32)>,
+    /// Vault risk tiers this rule may match (RFC 0001 §3.1, §4.1).
+    ///
+    /// How to use: list the tiers a rule is for, such as
+    /// `vec![VaultTier::Operating]` for a low-approval operating rule, so a
+    /// treasury or reserve vault listed in `vaults` by mistake still cannot
+    /// match it. Empty matches every tier. The policy kernel's `match_rule`
+    /// skips a rule whose list omits the vault's tier, so the next rule in
+    /// bundle order applies or the operation is denied with
+    /// `NO_MATCHING_RULE`. Left empty, the field is omitted from the
+    /// canonical encoding, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_tiers: Vec<VaultTier>,
+    /// Rolling budgets on native-unit network fees, per (vault, fee network)
+    /// and window (RFC 0001 §4.1, §5.3).
+    ///
+    /// How to use: add `ExposureLimit { window_seconds: 86_400,
+    /// max_outflow_base_units }` to cap the fees one vault may spend on a
+    /// network per day, counting settled fees in the window plus the maximum
+    /// fee of every outstanding reservation. The kernel denies with
+    /// `ROLLING_NATIVE_FEE_LIMIT_EXCEEDED` when this operation's maximum fee
+    /// would cross a limit, and the authority enforces the same limits
+    /// atomically when it reserves. Left empty, the field is omitted from
+    /// the canonical encoding, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolling_native_fee_limits: Vec<ExposureLimit>,
+    /// Device-bound authenticator allowlist (RFC 0003 §15.6). Empty means no
+    /// requirement. When nonempty, the authority records an approval for an
+    /// intent this rule matches only from a WebAuthn credential whose
+    /// admin-enrolled `aaguid` is listed; Ed25519 approval keys and passkeys
+    /// enrolled without an AAGUID (synced, unattested) are refused with
+    /// `PolicyDenied`. Each entry is a 16-byte AAGUID. Omitted from the
+    /// canonical encoding when empty, so existing policy hashes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_authenticator_aaguids: Vec<Bytes>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +234,23 @@ pub struct PolicyBundle {
     pub max_evidence_age_seconds: u64,
     pub allowlist_version: u32,
     pub activation_epoch: Epoch,
+    /// Delay before a widening configuration change takes effect (RFC 0001 §4.2).
+    ///
+    /// How to use: set it (for example `86_400`) on the active bundle; from
+    /// then on the authority holds every widening policy for this many seconds
+    /// (`Authority::propose_policy`, then `Authority::activate_scheduled_policy`
+    /// once due), and the API holds new beneficiaries the same way. Narrowing
+    /// changes still activate at once, so an emergency restriction is never
+    /// delayed. Lowering the delay is itself widening. Zero (the default) is
+    /// omitted from the canonical encoding, so existing policy hashes do not
+    /// change.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub privilege_expansion_delay_seconds: u64,
     pub administrative_signatures: Vec<CredentialSignature>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Signature by an enrolled credential over a domain-separated hash.

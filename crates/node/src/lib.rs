@@ -11,12 +11,14 @@
 //! No signer-core dependency or key is present here.
 
 mod extension;
+mod telemetry;
 mod transport;
 
 pub use extension::{
     EXTENSION_MAILBOX_CAPACITY, Extension, ExtensionChannel, ExtensionContext, ExtensionDispatch, ExtensionEvent, ExtensionHandle, ExtensionHost,
     ReceiptMonitor, ReceiptProgress,
 };
-pub use transport::{Config, Event, MAX_MESSAGE_SIZE, MAX_QUOTA, SendHandle, Transport, TransportStats};
+pub use telemetry::{handshake_failure_layer, handshake_failures};
+pub use transport::{Config, Event, MAX_MESSAGE_SIZE, MAX_QUOTA, SendHandle, StatsReader, Transport, TransportStats, unmeasured_identity};
 pub use oic_peer_wire::PaddingProfile;
 pub const COMMONWARE_RELEASE: &str = "2026.9.0";

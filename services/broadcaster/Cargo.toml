@@ -11,7 +11,13 @@ oic-canonical-encoding = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+oic-adapter-cosmos = { workspace = true }
+oic-adapter-sui = { workspace = true }
+oic-adapter-aptos = { workspace = true }
 oic-authorization-state = { workspace = true }
+oic-service-authority-rpc = { workspace = true }
 oic-chain-simulator = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }

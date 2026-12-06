@@ -34,6 +34,10 @@ pub struct AuthorityConfig {
 pub enum AuthorityEvent {
     Opened { fence_token: u64, authority_epoch: Epoch, commit_sequence: u64 },
     PolicyActivated { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
+    /// A widening policy was signed and is held until `activates_at`.
+    PolicyScheduled { policy_epoch: Epoch, policy_hash: Hash32, activates_at: UnixSeconds, commit_sequence: u64 },
+    /// A scheduled policy was dropped because a newer policy activated first.
+    PolicyScheduleDiscarded { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
     CredentialChanged { credential_id: CredentialId, active: bool, commit_sequence: u64 },
     ApprovalRecorded { intent_id: IntentId, credential_id: CredentialId, grant_id: GrantId, commit_sequence: u64 },
     Reserved { reservation_id: ReservationId, commit_sequence: u64 },
@@ -50,6 +54,30 @@ pub struct RegisteredIntent {
     pub operation_family_id: OperationFamilyId,
     /// False when an idempotent repeat returned the existing operation.
     pub created: bool,
+}
+
+/// The signature one released signing session produced (RFC 0003 §5 step 7).
+///
+/// Build it after the adapter verified the signed transaction natively, then
+/// order it with [`crate::Authority::record_signature`] (D1, also reachable
+/// over channel 12 as `AuthorityRequest::RecordSignature`). D2 replicas derive
+/// it themselves from `oic_replicated_authority::Command::RecordSignature`,
+/// which carries the raw signatures. `envelope_body_hash` and `signer_session_id`
+/// must be the values the release was committed under; anything else is a
+/// `Conflict`. `signed_transaction_hash` is `sha256` of the signed native
+/// bytes. It is a record, not evidence: D1 does not hold the candidate bytes
+/// and cannot check the signature, and the reservation's exposure is retained
+/// whatever is recorded here.
+///
+/// See `signature_observation_is_ordered_once_per_release` in
+/// `tests/authority.rs` for a full reserve, release, record sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureObservation {
+    pub envelope_body_hash: Hash32,
+    pub signer_session_id: SigningSessionId,
+    pub signed_tx_id: ChainTxId,
+    pub signed_transaction_hash: Hash32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +204,8 @@ fn limit_sort_key(l: &(AssetId, ExposureLimit)) -> (AssetId, u64, Amount) {
 pub enum AuthorityCommand {
     RegisterIntent { intent: Intent, intent_hash: Hash32, key: IdempotencyKey },
     SetPolicy { bundle: PolicyBundle },
+    ProposePolicy { bundle: PolicyBundle },
+    ActivateScheduledPolicy,
     ChangeCredential { proposal: crate::CredentialChange, signatures: Vec<CredentialSignature> },
     Approve { intent: Box<Intent>, grant: ApprovalGrant },
     Reserve { request: ReserveRequest },
@@ -186,6 +216,11 @@ pub enum AuthorityCommand {
     ApprovalExpired { reservation_id: ReservationId },
     ExpireApprovals,
     RecordObservation { family_id: OperationFamilyId, candidate_id: CandidateId, observation: ChainObservation },
+    /// Raise one signer ledger's external high-water mark (RFC 0001 §6.3).
+    AdvanceLedgerMark { ledger_id: String, sequence: u64 },
+    /// Order `SIGNATURE_OBSERVED` for a released reservation. Output is
+    /// [`AuthorityOutput::Observed`]; see [`SignatureObservation`].
+    RecordSignature { reservation_id: ReservationId, observation: SignatureObservation },
 }
 
 impl std::fmt::Debug for AuthorityCommand {
@@ -205,6 +240,17 @@ pub enum AuthorityOutput {
     Released { receipt: AuthorityReceiptBody, issuance: IssuanceRecord },
     Expired(Vec<ReservationId>),
     Observed(LifecycleState),
+    PolicyChange(PolicyChangeOutcome),
+}
+
+/// Result of [`crate::Authority::propose_policy`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyChangeOutcome {
+    /// The bundle is now the active policy.
+    Activated { commit_sequence: u64 },
+    /// The bundle widens the active policy and waits until `activates_at`.
+    Scheduled { activates_at: UnixSeconds, commit_sequence: u64 },
 }
 
 impl std::fmt::Debug for AuthorityOutput {
@@ -226,6 +272,8 @@ pub fn apply(
     let output = match command {
         AuthorityCommand::RegisterIntent { intent, intent_hash, key } => AuthorityOutput::Registered(transition.register_intent(&intent, intent_hash, key)?),
         AuthorityCommand::SetPolicy { bundle } => AuthorityOutput::Committed(transition.set_policy(&bundle)?),
+        AuthorityCommand::ProposePolicy { bundle } => AuthorityOutput::PolicyChange(transition.propose_policy(&bundle)?),
+        AuthorityCommand::ActivateScheduledPolicy => AuthorityOutput::Committed(transition.activate_scheduled_policy()?),
         AuthorityCommand::ChangeCredential { proposal, signatures } => {
             let (sequence, event) = transition.tx(|st, _| crate::approvals::change_credential(config, st, proposal, &signatures))?;
             transition.emit(event);
@@ -251,6 +299,10 @@ pub fn apply(
         AuthorityCommand::ExpireApprovals => AuthorityOutput::Expired(transition.expire_approvals()?),
         AuthorityCommand::RecordObservation { family_id, candidate_id, observation } => {
             AuthorityOutput::Observed(transition.record_observation(&family_id, &candidate_id, observation)?)
+        }
+        AuthorityCommand::AdvanceLedgerMark { ledger_id, sequence } => AuthorityOutput::Committed(transition.advance_ledger_mark(ledger_id, sequence)?),
+        AuthorityCommand::RecordSignature { reservation_id, observation } => {
+            AuthorityOutput::Observed(transition.record_signature(&reservation_id, observation)?)
         }
     };
     Ok((transition.state.into_inner(), output, transition.events.into_inner()))
@@ -378,7 +430,21 @@ impl Transition<'_> {
     /// Activate a policy bundle: an ordered configuration change requiring
     /// the administrative quorum over `policy_hash(bundle)` and a strictly
     /// increasing policy epoch (I6: stale or rolled-back epochs fail closed).
+    /// A bundle that widens the active policy while that policy sets a
+    /// privilege-expansion delay is refused with `PolicyDenied`; use
+    /// [`Self::propose_policy`] for it. Activating discards a scheduled policy
+    /// whose epoch is no newer than this one.
     pub fn set_policy(&self, bundle: &PolicyBundle) -> OicResult<u64> {
+        let h = self.check_policy(bundle)?;
+        let delay = self.state.borrow().policy.as_ref().map_or(0, |p| p.privilege_expansion_delay_seconds);
+        if delay > 0 && crate::policy_diff(self.state.borrow().policy.as_ref(), bundle).direction == crate::ChangeDirection::Widening {
+            return Err(OicError::policy_denied(format!("policy widens the active policy and must wait {delay}s: schedule it with propose_policy")));
+        }
+        self.activate(bundle, h)
+    }
+
+    /// Signature, scope, and epoch checks shared by every policy change.
+    fn check_policy(&self, bundle: &PolicyBundle) -> OicResult<Hash32> {
         verify_policy_admin_signatures(bundle, &self.config.admin_keys, self.config.admin_quorum)?;
         if bundle.institution_id != self.config.institution_id || bundle.environment_id != self.config.environment_id {
             return Err(OicError::scope("policy belongs to another institution or environment"));
@@ -386,18 +452,82 @@ impl Transition<'_> {
         if bundle.activation_epoch > bundle.policy_epoch {
             return Err(OicError::invalid_request("policy activation epoch is after its own epoch"));
         }
-        let h = policy_hash(bundle)?;
-        let seq = self.tx(|st, _| {
-            if bundle.policy_epoch <= st.policy_epoch {
-                return Err(err(ErrorCode::StalePolicy, format!("policy epoch {} is not newer than active {}", bundle.policy_epoch, st.policy_epoch)));
-            }
+        let active = self.state.borrow().policy_epoch;
+        if bundle.policy_epoch <= active {
+            return Err(err(ErrorCode::StalePolicy, format!("policy epoch {} is not newer than active {}", bundle.policy_epoch, active)));
+        }
+        policy_hash(bundle)
+    }
+
+    fn activate(&self, bundle: &PolicyBundle, h: Hash32) -> OicResult<u64> {
+        let (seq, discarded) = self.tx(|st, _| {
             st.policy = Some(bundle.clone());
             st.policy_epoch = bundle.policy_epoch;
             st.policy_hash = h;
-            Ok(Self::commit(st))
+            let discarded = match &st.scheduled_policy {
+                Some(s) if s.bundle.policy_epoch <= bundle.policy_epoch => st.scheduled_policy.take(),
+                _ => None,
+            };
+            Ok((Self::commit(st), discarded))
         })?;
+        if let Some(d) = discarded {
+            if d.policy_hash != h {
+                self.emit(AuthorityEvent::PolicyScheduleDiscarded { policy_epoch: d.bundle.policy_epoch, policy_hash: d.policy_hash, commit_sequence: seq });
+            }
+        }
         self.emit(AuthorityEvent::PolicyActivated { policy_epoch: bundle.policy_epoch, policy_hash: h, commit_sequence: seq });
         Ok(seq)
+    }
+
+    /// Apply a quorum-signed policy with the RFC 0001 §4.2 delay: activate it
+    /// now when it narrows the active policy (or no delay is configured), or
+    /// hold it as the scheduled policy until `now + delay` when it widens.
+    /// A newer scheduled bundle replaces an older one and restarts the delay;
+    /// a bundle whose epoch is not newer than the scheduled one is `StalePolicy`.
+    pub fn propose_policy(&self, bundle: &PolicyBundle) -> OicResult<PolicyChangeOutcome> {
+        let h = self.check_policy(bundle)?;
+        let (delay, widening) = {
+            let st = self.state.borrow();
+            let delay = st.policy.as_ref().map_or(0, |p| p.privilege_expansion_delay_seconds);
+            (delay, crate::policy_diff(st.policy.as_ref(), bundle).direction == crate::ChangeDirection::Widening)
+        };
+        if delay == 0 || !widening {
+            return Ok(PolicyChangeOutcome::Activated { commit_sequence: self.activate(bundle, h)? });
+        }
+        let activates_at = UnixSeconds(self.now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("privilege expansion delay overflows"))?);
+        let seq = self.tx(|st, now| {
+            if let Some(s) = &st.scheduled_policy {
+                if s.policy_hash == h {
+                    return Ok(None);
+                }
+                if bundle.policy_epoch <= s.bundle.policy_epoch {
+                    return Err(err(ErrorCode::StalePolicy, "a newer or equal policy epoch is already scheduled"));
+                }
+            }
+            let seq = Self::commit(st);
+            st.scheduled_policy = Some(crate::ScheduledPolicy { bundle: bundle.clone(), policy_hash: h, scheduled_at: now, activates_at, commit_sequence: seq });
+            Ok(Some(seq))
+        })?;
+        let Some(seq) = seq else {
+            // Idempotent repeat: report the existing schedule unchanged.
+            let s = self.state.borrow().scheduled_policy.clone().ok_or_else(|| OicError::internal("scheduled policy vanished"))?;
+            return Ok(PolicyChangeOutcome::Scheduled { activates_at: s.activates_at, commit_sequence: s.commit_sequence });
+        };
+        self.emit(AuthorityEvent::PolicyScheduled { policy_epoch: bundle.policy_epoch, policy_hash: h, activates_at, commit_sequence: seq });
+        Ok(PolicyChangeOutcome::Scheduled { activates_at, commit_sequence: seq })
+    }
+
+    /// Activate the scheduled policy once its delay has passed. Returns
+    /// `NotFound` when nothing is scheduled and `PolicyDenied` before
+    /// `activates_at`. Signatures were verified when it was scheduled and are
+    /// verified again here against the current administrative keys.
+    pub fn activate_scheduled_policy(&self) -> OicResult<u64> {
+        let scheduled = self.state.borrow().scheduled_policy.clone().ok_or_else(|| err(ErrorCode::NotFound, "no scheduled policy"))?;
+        if self.now < scheduled.activates_at {
+            return Err(OicError::policy_denied(format!("scheduled policy activates at {}", scheduled.activates_at.0)));
+        }
+        let h = self.check_policy(&scheduled.bundle)?;
+        self.activate(&scheduled.bundle, h)
     }
 
     // -----------------------------------------------------------------------
@@ -554,6 +684,7 @@ impl Transition<'_> {
                 envelope_body_hash: req.envelope_body_hash,
                 signer_session_id: req.signer_session_id.clone(),
                 candidate_lifecycle: LifecycleState::Reserved,
+                observed_signature: None,
                 recorded_grants: if st.ordered_approvals.is_some() { req.grants.clone() } else { Vec::new() },
                 reserved_freeze_epoch: st.freeze.freeze_epoch,
             };
@@ -569,6 +700,21 @@ impl Transition<'_> {
                         "exposure {total} would exceed limit {} over {}s for {asset_id}",
                         limit.max_outflow_base_units, limit.window_seconds
                     )));
+                }
+            }
+            // Native-fee budgets (§5.3): derived from the active rule, not the
+            // request, so the reserve wire format and receipt are unchanged.
+            let fee_networks: BTreeSet<&NetworkId> = req.claims.native_fees.iter().map(|f| &f.network_id).collect();
+            for limit in &rule.rolling_native_fee_limits {
+                for network_id in &fee_networks {
+                    let budget = BudgetKey::NativeFee { network_id: (*network_id).clone() };
+                    let total = st.exposure(&req.vault_id, &budget, limit.window_seconds, now).ok_or_else(|| OicError::budget("fee exposure arithmetic overflow"))?;
+                    if total > limit.max_outflow_base_units {
+                        return Err(OicError::budget(format!(
+                            "native fee exposure {total} would exceed limit {} over {}s on {network_id}",
+                            limit.max_outflow_base_units, limit.window_seconds
+                        )));
+                    }
                 }
             }
 
@@ -752,6 +898,26 @@ impl Transition<'_> {
         })?;
         self.emit(AuthorityEvent::Unfrozen { scope, commit_sequence: seq });
         Ok(seq)
+    }
+
+    // -----------------------------------------------------------------------
+    // Signer ledger marks (§6.3)
+    // -----------------------------------------------------------------------
+
+    /// Raise `ledger_id`'s mark to `sequence`. A mark at or above `sequence`
+    /// is left alone without a commit, so retries and late reports are
+    /// no-ops and the mark never moves backwards.
+    pub fn advance_ledger_mark(&self, ledger_id: String, sequence: u64) -> OicResult<u64> {
+        if ledger_id.is_empty() || ledger_id.len() > 128 {
+            return Err(OicError::invalid_request("ledger id must be 1 through 128 bytes"));
+        }
+        self.tx(|st, _| {
+            if st.ledger_marks.get(&ledger_id).is_some_and(|m| *m >= sequence) {
+                return Ok(st.commit_sequence);
+            }
+            st.ledger_marks.insert(ledger_id, sequence);
+            Ok(Self::commit(st))
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -962,6 +1128,48 @@ impl Transition<'_> {
         })?;
         if let Some(seq) = seq {
             self.emit(AuthorityEvent::Observed { family_id: family_id.clone(), candidate_id: candidate_id.clone(), lifecycle, commit_sequence: seq });
+        }
+        Ok(lifecycle)
+    }
+
+    /// Order the signature a released session produced: `ISSUANCE_COMMITTED`
+    /// becomes `SIGNATURE_OBSERVED` for the candidate and its family.
+    ///
+    /// The reservation must be released and `observation` must name the
+    /// envelope and session of that release (`Conflict` otherwise, `NotFound`
+    /// for an unknown reservation). Repeating the same observation returns the
+    /// current lifecycle without a new commit; a different signature for the
+    /// same release is a `Conflict`. A lifecycle already past
+    /// `SIGNATURE_OBSERVED` (for example `SUBMITTED`) is not moved back.
+    pub fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        let (lifecycle, committed) = self.tx(|st, _| {
+            let rec = st.reservations.get(reservation_id).ok_or_else(|| err(ErrorCode::NotFound, "reservation not found"))?;
+            if rec.envelope_body_hash != observation.envelope_body_hash || rec.signer_session_id != observation.signer_session_id {
+                return Err(err(ErrorCode::Conflict, "signature observation names a different envelope or signing session"));
+            }
+            if let Some(prior) = &rec.observed_signature {
+                if *prior != observation {
+                    return Err(err(ErrorCode::Conflict, "a different signature is already recorded for this release"));
+                }
+                return Ok((rec.candidate_lifecycle, None));
+            }
+            let ReservationState::Released { .. } = rec.state else {
+                return Err(err(ErrorCode::Conflict, "signature observation for a reservation that is not released and outstanding"));
+            };
+            let family_id = rec.reservation.operation_family_id.clone();
+            let candidate_id = rec.reservation.candidate_id.clone();
+            let current = rec.candidate_lifecycle;
+            st.reservations.get_mut(reservation_id).ok_or_else(|| OicError::internal("reservation vanished"))?.observed_signature = Some(observation);
+            let lifecycle = if current == LifecycleState::IssuanceCommitted {
+                Self::set_candidate_lifecycle(st, reservation_id, &family_id, LifecycleState::SignatureObserved)?;
+                LifecycleState::SignatureObserved
+            } else {
+                current
+            };
+            Ok((lifecycle, Some((family_id, candidate_id, Self::commit(st)))))
+        })?;
+        if let Some((family_id, candidate_id, commit_sequence)) = committed {
+            self.emit(AuthorityEvent::Observed { family_id, candidate_id, lifecycle, commit_sequence });
         }
         Ok(lifecycle)
     }

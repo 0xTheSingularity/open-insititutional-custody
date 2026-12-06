@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
+reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

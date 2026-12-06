@@ -1,0 +1,256 @@
+//! Broadcaster against the Bitcoin and XRPL development simulators with a
+//! real authority: submitted → included → finalized with two agreeing
+//! sources, a Bitcoin reorg corrected by rebroadcast (A31), and possibly
+//! issued candidates released only by a definitive invalidation proof
+//! (a final conflicting spend on Bitcoin, a passed LastLedgerSequence on
+//! XRPL).
+
+mod common;
+
+use common::*;
+use oic_adapter_api::*;
+use oic_adapter_bitcoin::psbt::Psbt;
+use oic_adapter_bitcoin::tx::{Transaction, TxIn, TxOut, SEQUENCE_RBF};
+use oic_adapter_bitcoin::BitcoinAdapter;
+use oic_adapter_xrpl::{XrplAdapter, LEDGER_WINDOW};
+use oic_authorization_state::*;
+use oic_chain_simulator::bitcoin::{self as btc, BitcoinEvidenceQuery, BitcoinSimConfig, BitcoinSimulator};
+use oic_chain_simulator::xrpl::{self as xrp, XrplEvidenceQuery, XrplSimConfig, XrplSimulator};
+use oic_chain_simulator::SimClock;
+use oic_domain_types::*;
+use oic_service_broadcaster::*;
+use std::sync::Arc;
+
+struct Fixture<S> {
+    sim: Arc<S>,
+    clock: SimClock,
+    auth: Arc<Authority<InMemoryAuthorityStore>>,
+    t: Transfer,
+    candidate: Candidate,
+    verified: VerifiedSignedTransaction,
+    reservation: ReservationId,
+}
+
+impl<S> Fixture<S> {
+    fn broadcaster(&self, adapter: Arc<dyn ChainAdapter>, client: Arc<dyn ChainClient>) -> Broadcaster<InMemoryAuthorityStore> {
+        let mut b = Broadcaster::new(self.auth.clone(), Arc::new(MemorySubmissionStore::new()), Arc::new(SimTime(self.clock.clone())));
+        b.register_network(self.t.profile.clone(), adapter, client).unwrap();
+        b
+    }
+
+    fn outstanding(&self) -> Amount {
+        outstanding(&self.auth, &self.clock, &self.t.asset.asset_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin
+// ---------------------------------------------------------------------------
+
+const SATS: u128 = 300_000;
+
+fn btc_key() -> k256::ecdsa::SigningKey {
+    k256::ecdsa::SigningKey::from_bytes(&[0x21u8; 32].into()).unwrap()
+}
+
+fn btc_dest() -> Vec<u8> {
+    btc::script_of(&k256::ecdsa::SigningKey::from_bytes(&[0x44u8; 32].into()).unwrap())
+}
+
+fn btc_fixture(seed: u8) -> Fixture<BitcoinSimulator> {
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature};
+    let clock = SimClock::default();
+    let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([seed; 32]), clock.clone()).unwrap());
+    let sk = btc_key();
+    let script = btc::script_of(&sk);
+    sim.fund(&script, 1_000_000).unwrap();
+    sim.mine().unwrap();
+    let p = sim.profile();
+    let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let party = party(&p, btc_scheme(), pk, script.clone(), "wpkh".into());
+    let a = asset(&p, AssetKind::Native, 8, "BTC");
+    let d = destination(&p, btc_dest(), "dest".into());
+    let t = Transfer::new(p, party, a, d, SATS, 10_000, 1);
+    let ev = sim.evidence(&BitcoinEvidenceQuery::latest().script(&script)).unwrap();
+    let candidate = BitcoinAdapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", clock.now())).unwrap();
+    let op = BitcoinAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&t.intent), &t.vctx(&ev)).unwrap();
+    let sigs: Vec<SignatureBytes> = candidate
+        .signing_payloads
+        .iter()
+        .map(|pl| {
+            let s: Signature = sk.sign_prehash(pl.message_or_digest.as_slice()).unwrap();
+            SignatureBytes { scheme: btc_scheme(), bytes: Bytes(s.normalize_s().unwrap_or(s).to_bytes().to_vec()) }
+        })
+        .collect();
+    let signed = BitcoinAdapter.assemble_signed_transaction(&candidate, &t.party.key, &sigs).unwrap();
+    let verified = BitcoinAdapter.verify_signed_transaction(&signed, &candidate, &t.party.key).unwrap();
+    let auth = authority(&clock);
+    let reservation = issue(&auth, &clock, &t, &candidate, &op.claims);
+    Fixture { sim, clock, auth, t, candidate, verified, reservation }
+}
+
+fn btc_scheme() -> SchemeId {
+    oic_adapter_bitcoin::SCHEME
+}
+
+fn btc_two_sources(sim: &Arc<BitcoinSimulator>) -> Arc<dyn ChainClient> {
+    Arc::new(BitcoinSimulatorClient::with_sources(sim.clone(), vec![EvidenceSourceId::unchecked(btc::SOURCE_ID), EvidenceSourceId::unchecked("devsim-bitcoin-second")]).unwrap())
+}
+
+#[test]
+fn bitcoin_submitted_to_depth_finality_with_two_agreeing_sources() {
+    let f = btc_fixture(1);
+    let b = f.broadcaster(Arc::new(BitcoinAdapter), btc_two_sources(&f.sim));
+    let fam = f.t.family();
+    assert_eq!(b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap().lifecycle, LifecycleState::Submitted);
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Submitted);
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    f.sim.mine_blocks(btc::DEFAULT_FINALITY_DEPTH - 2).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included, "one block short of the finality view");
+    assert_eq!(f.outstanding(), Amount(SATS));
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount(SATS));
+    assert_eq!(f.sim.balance_at(&f.sim.head(), &btc_dest(), &AssetKind::Native).unwrap(), Amount(SATS));
+}
+
+#[test]
+fn bitcoin_reorg_drops_inclusion_then_rebroadcast_finalizes() {
+    let f = btc_fixture(2);
+    let b = f.broadcaster(Arc::new(BitcoinAdapter), Arc::new(BitcoinSimulatorClient::new(f.sim.clone())));
+    let fam = f.t.family();
+    b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap();
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    f.sim.reorg(1, std::slice::from_ref(&f.verified.signed.chain_tx_id)).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Reorged);
+    assert_eq!(f.outstanding(), Amount(SATS));
+    // The inputs are still unspent: the same bytes are valid again.
+    assert_eq!(b.rebroadcast(&fam).unwrap().lifecycle, LifecycleState::Submitted);
+    f.sim.mine_blocks(btc::DEFAULT_FINALITY_DEPTH).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+}
+
+#[test]
+fn bitcoin_issuance_unknown_resolves_only_after_a_final_conflicting_spend() {
+    let f = btc_fixture(3);
+    let b = f.broadcaster(Arc::new(BitcoinAdapter), btc_two_sources(&f.sim));
+    let fam = f.t.family();
+    assert_eq!(b.register_possibly_issued(&fam, &f.candidate, &f.verified.signed, &f.t.profile.chain_profile_id).unwrap().lifecycle, LifecycleState::IssuanceUnknown);
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::IssuanceUnknown);
+    // The wallet spends the same UTXO elsewhere (e.g. a sweep after recovery).
+    let psbt = Psbt::decode_canonical(f.candidate.native_unsigned_bytes.as_slice()).unwrap();
+    let prevout = psbt.tx.inputs[0].prevout;
+    let value = psbt.inputs[0].witness_utxo.as_ref().unwrap().value;
+    let mut conflict = Transaction {
+        version: 2,
+        inputs: vec![TxIn { prevout, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }],
+        outputs: vec![TxOut { value: value - 5_000, script_pubkey: btc::script_of(&btc_key()) }],
+        lock_time: 0,
+    };
+    btc::sign_p2wpkh(&btc_key(), &mut conflict, &[value]).unwrap();
+    f.sim.submit(&conflict.encode()).unwrap();
+    f.sim.mine().unwrap();
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::IssuanceUnknown, "conflict not yet in the finality view");
+    assert_eq!(f.outstanding(), Amount(SATS));
+    f.sim.mine_blocks(btc::DEFAULT_FINALITY_DEPTH - 1).unwrap();
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO);
+}
+
+// ---------------------------------------------------------------------------
+// XRPL
+// ---------------------------------------------------------------------------
+
+const DROPS: u128 = 5_000_000;
+
+fn xrpl_fixture(seed: u8) -> Fixture<XrplSimulator> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let clock = SimClock::default();
+    let sim = Arc::new(XrplSimulator::new(XrplSimConfig::with_seed([seed; 32]), clock.clone()).unwrap());
+    let sk = SigningKey::from_bytes(&[0x31; 32]);
+    let me = xrp::account_of(&sk);
+    let dest = xrp::account_of(&SigningKey::from_bytes(&[0x77; 32]));
+    sim.fund(me, 100_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    let p = sim.profile();
+    let party = party(&p, SchemeId::Ed25519Pure, sk.verifying_key().to_bytes().to_vec(), me.to_vec(), "r-me".into());
+    let a = asset(&p, AssetKind::Native, 6, "XRP");
+    let d = destination(&p, dest.to_vec(), "r-dest".into());
+    let t = Transfer::new(p, party, a, d, DROPS, 100, 1);
+    let ev = sim.evidence(&XrplEvidenceQuery::validated().account(me).account(dest)).unwrap();
+    let candidate = XrplAdapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", clock.now())).unwrap();
+    let op = XrplAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&t.intent), &t.vctx(&ev)).unwrap();
+    let sig = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sk.sign(candidate.signing_payloads[0].message_or_digest.as_slice()).to_bytes().to_vec()) };
+    let signed = XrplAdapter.assemble_signed_transaction(&candidate, &t.party.key, &[sig]).unwrap();
+    let verified = XrplAdapter.verify_signed_transaction(&signed, &candidate, &t.party.key).unwrap();
+    let auth = authority(&clock);
+    let reservation = issue(&auth, &clock, &t, &candidate, &op.claims);
+    Fixture { sim, clock, auth, t, candidate, verified, reservation }
+}
+
+fn xrpl_two_sources(sim: &Arc<XrplSimulator>) -> Arc<dyn ChainClient> {
+    Arc::new(XrplSimulatorClient::with_sources(sim.clone(), vec![EvidenceSourceId::unchecked(xrp::SOURCE_ID), EvidenceSourceId::unchecked("devsim-xrpl-second")]).unwrap())
+}
+
+#[test]
+fn xrpl_submitted_to_validated_with_two_agreeing_sources() {
+    let f = xrpl_fixture(1);
+    let b = f.broadcaster(Arc::new(XrplAdapter), xrpl_two_sources(&f.sim));
+    let fam = f.t.family();
+    assert_eq!(b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap().lifecycle, LifecycleState::Submitted);
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Submitted);
+    f.sim.close_ledger().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included, "closed, not yet validated");
+    assert_eq!(f.outstanding(), Amount(DROPS));
+    f.sim.close_ledger().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount(DROPS));
+}
+
+#[test]
+fn xrpl_lying_source_quarantines_instead_of_finalizing() {
+    let f = xrpl_fixture(2);
+    let b = f.broadcaster(Arc::new(XrplAdapter), xrpl_two_sources(&f.sim));
+    let fam = f.t.family();
+    b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap();
+    let hash = oic_adapter_xrpl::codec::tx_hash(f.verified.signed.signed_bytes.as_slice());
+    let lie = oic_adapter_xrpl::evidence::TxObservation {
+        found: true,
+        validated: true,
+        ledger_index: 3,
+        ledger_hash: Bytes(vec![9; 32]),
+        result: "tesSUCCESS".into(),
+        fee_drops: 10,
+        delivered_drops: DROPS as u64,
+    };
+    f.sim.set_lie(&EvidenceSourceId::unchecked("devsim-xrpl-second"), hash, lie).unwrap();
+    f.sim.close_ledgers(2).unwrap();
+    b.poll(&fam).unwrap();
+    assert!(b.record(&fam).unwrap().unwrap().quarantined, "A30: disagreement quarantines");
+    assert_eq!(f.outstanding(), Amount(DROPS), "no premature release");
+}
+
+#[test]
+fn xrpl_issuance_unknown_resolves_after_last_ledger_sequence_passes() {
+    let f = xrpl_fixture(3);
+    let b = f.broadcaster(Arc::new(XrplAdapter), xrpl_two_sources(&f.sim));
+    let fam = f.t.family();
+    b.register_possibly_issued(&fam, &f.candidate, &f.verified.signed, &f.t.profile.chain_profile_id).unwrap();
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::IssuanceUnknown);
+    f.sim.close_ledgers(LEDGER_WINDOW).unwrap();
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::IssuanceUnknown, "validated ledger not yet past LastLedgerSequence");
+    assert_eq!(f.outstanding(), Amount(DROPS));
+    f.sim.close_ledgers(2).unwrap();
+    assert_eq!(b.resolve_unknown(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(b.rebroadcast(&fam).unwrap_err().code, ErrorCode::Conflict);
+}

@@ -1,0 +1,60 @@
+[
+  {
+    "name": "bitcoin-psbt-p2wpkh-bip143-sighash-all",
+    "adapter_id": "bitcoin",
+    "adapter_version": "0.1.0",
+    "verifier_build_hash_hex": "647f0133e3e0be8ee3fc2864a50be2c0b0144cbbc0be7907ce5f15956e14c14f",
+    "chain_profile": {
+      "accepted_trust_levels": [
+        "development_simulator"
+      ],
+      "accepted_versions": [
+        "psbt-v0-p2wpkh"
+      ],
+      "adapter_id": "bitcoin",
+      "chain_profile_id": "bitcoin-regtest-v1",
+      "display_name": "Bitcoin regtest",
+      "finality_commitment": "6-confirmations",
+      "finality_depth": 6,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0x06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f",
+      "network_id": "bitcoin-regtest"
+    },
+    "input": {
+      "descriptor": "wpkh(028d7500dd4c12685d1f568b4c2b5048e8534b873319f3a8daa612b469132ec7f7)#rn7vlwa2",
+      "format": "psbt-v0",
+      "inputs": [
+        {
+          "outpoint": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:1",
+          "sequence": 4294967293,
+          "sighash_type": "SIGHASH_ALL",
+          "value_sats": 150000
+        }
+      ],
+      "lock_time": 0,
+      "outputs": [
+        {
+          "role": "destination",
+          "script_pubkey_hex": "5120dededededededededededededededededededededededededededededededede",
+          "value_sats": 100000
+        },
+        {
+          "role": "change",
+          "script_pubkey_hex": "0014ece8d09c0de90c9855cb4fee2ee612f9831d8227",
+          "value_sats": 48590
+        }
+      ],
+      "version": 2
+    },
+    "native_unsigned_bytes_hex": "70736274ff01007d0200000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10100000000fdffffff02a086010000000000225120dedededededededededededededededededededededededededededededededecebd000000000000160014ece8d09c0de90c9855cb4fee2ee612f9831d8227000000000001011ff049020000000000160014ece8d09c0de90c9855cb4fee2ee612f9831d8227010304010000002206028d7500dd4c12685d1f568b4c2b5048e8534b873319f3a8daa612b469132ec7f704ece8d09c00002202028d7500dd4c12685d1f568b4c2b5048e8534b873319f3a8daa612b469132ec7f704ece8d09c00",
+    "signing_payload": {
+      "message_or_digest": "0x660151c8c224ed38d880b0becb1be1ee7af4de11811df92c1a385858eec81265",
+      "native_signing_context": "bitcoin-p2wpkh-bip143-sighash-all",
+      "payload_index": 0,
+      "required_key_id": "key-btc",
+      "scheme_id": "ecdsa_secp256k1_sha256d_prehashed"
+    },
+    "signing_payload_canonical_cbor_hex": "a569736368656d655f6964782165636473615f736563703235366b315f736861323536645f7072656861736865646d7061796c6f61645f696e646578006f72657175697265645f6b65795f6964676b65792d627463716d6573736167655f6f725f6469676573745820660151c8c224ed38d880b0becb1be1ee7af4de11811df92c1a385858eec81265766e61746976655f7369676e696e675f636f6e746578747821626974636f696e2d703277706b682d6269703134332d736967686173682d616c6c",
+    "differential": "bitcoin =0.32.102 Psbt::deserialize/serialize and SighashCache::p2wpkh_signature_hash"
+  }
+]

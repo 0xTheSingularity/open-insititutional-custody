@@ -1,10 +1,14 @@
 # The reference topology on one Docker host: three signers, one authority,
-# one gateway, each with its own container IP, talking over the production
+# one gateway and one witness, each with its own container IP, talking over the production
 # transport profile. `provision` runs once into the shared volume; every
-# node then mounts only its own directory.
+# node then mounts only its own directory; a signer also mounts the halt
+# issuer's floors read-only (`oic-node halt` raises them). The witness
+# writes `witness-retained/`; the authority reads its checkpoint from there
+# and refuses to open an older store (RFC 0003 §6.2).
 #
 #   docker compose -f deploy/docker/compose.yaml up -d
 #   docker compose -f deploy/docker/compose.yaml run --rm qualify
+#   docker compose -f deploy/docker/compose.yaml run --rm ceremony
 #
 # deploy/docker/qualify.sh runs the same sequence end to end.
 
@@ -30,13 +34,14 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - >-
-        test -f /state/node-4/node.json ||
+        test -f /state/node-5/node.json ||
         oic-node provision --out /state --address
         172.28.90.10:7420
         172.28.90.11:7420
         172.28.90.12:7420
         172.28.90.13:7420
         172.28.90.14:7420
+        172.28.90.15:7420
     volumes:
       - state:/state
     networks:
@@ -45,39 +50,53 @@ services:
 
   signer-0:
     <<: *node
-    command: ["run", "--dir", "/node"]
+    command: ["run", "--dir", "/node", "--halt-floor", "/halt-floors/node-0"]
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-0 } }
+      - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
     networks:
       custody:
         ipv4_address: 172.28.90.10
 
   signer-1:
     <<: *node
-    command: ["run", "--dir", "/node"]
+    command: ["run", "--dir", "/node", "--halt-floor", "/halt-floors/node-1"]
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-1 } }
+      - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
     networks:
       custody:
         ipv4_address: 172.28.90.11
 
   signer-2:
     <<: *node
-    command: ["run", "--dir", "/node"]
+    command: ["run", "--dir", "/node", "--halt-floor", "/halt-floors/node-2"]
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-2 } }
+      - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
     networks:
       custody:
         ipv4_address: 172.28.90.12
 
   authority:
     <<: *node
-    command: ["run", "--dir", "/node"]
+    command: ["run", "--dir", "/node", "--witness-checkpoint", "/witness-retained/authority-checkpoint"]
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-4 } }
+      - { type: volume, source: state, target: /witness-retained, read_only: true, volume: { subpath: witness-retained } }
     networks:
       custody:
         ipv4_address: 172.28.90.14
+
+  witness:
+    <<: *node
+    command: ["run", "--dir", "/node", "--retained", "/witness-retained"]
+    volumes:
+      - { type: volume, source: state, target: /node, volume: { subpath: node-5 } }
+      - { type: volume, source: state, target: /witness-retained, volume: { subpath: witness-retained } }
+    networks:
+      custody:
+        ipv4_address: 172.28.90.15
 
   # One-shot: converge from the gateway's view, then exit 0. The gateway
   # owns 172.28.90.13, so only this service may hold that address; run it
@@ -98,6 +117,26 @@ services:
     networks:
       custody:
         ipv4_address: 172.28.90.13
+
+  # RFC 0003 §8.3: generate the chain key among the running signers once
+  # they converged (`qualify` first). It reaches each signer core through the
+  # core socket in that signer's directory on the shared volume.
+  ceremony:
+    image: oic-node
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.node
+    restart: "no"
+    profiles: [qualify]
+    command: ["ceremony", "--base", "/topology"]
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+    volumes:
+      - state:/topology
+    networks:
+      custody:
+        ipv4_address: 172.28.90.3
 
 volumes:
   state:

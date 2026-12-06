@@ -142,6 +142,13 @@ pub struct PolicyBundleUnsignedOwned {
     pub max_evidence_age_seconds: u64,
     pub allowlist_version: u32,
     pub activation_epoch: Epoch,
+    /// Omitted when zero, as in the kernel's signed view.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub privilege_expansion_delay_seconds: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Every field of [`CounterpartyDestination`] except
@@ -247,6 +254,7 @@ fn policy_view(b: &PolicyBundle) -> PolicyBundleUnsignedOwned {
         max_evidence_age_seconds: b.max_evidence_age_seconds,
         allowlist_version: b.allowlist_version,
         activation_epoch: b.activation_epoch,
+        privilege_expansion_delay_seconds: b.privilege_expansion_delay_seconds,
     }
 }
 

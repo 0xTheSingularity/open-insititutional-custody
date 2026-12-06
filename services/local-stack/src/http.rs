@@ -1,6 +1,7 @@
 use crate::*;
+use oic_authorization_state::FreezeScope;
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,9 +13,15 @@ struct HttpError(StatusCode, OicError);
 impl From<OicError> for HttpError {
     fn from(e: OicError) -> Self {
         let status = match e.code {
-            ErrorCode::ScopeMismatch => StatusCode::FORBIDDEN,
+            ErrorCode::ScopeMismatch | ErrorCode::InvalidSignature => StatusCode::FORBIDDEN,
             ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-            ErrorCode::Conflict => StatusCode::CONFLICT,
+            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::Conflict
+            | ErrorCode::ResourceConflict
+            | ErrorCode::PolicyDenied
+            | ErrorCode::StalePolicy
+            | ErrorCode::ApprovalRequired
+            | ErrorCode::Frozen => StatusCode::CONFLICT,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
         Self(status, e)
@@ -46,6 +53,12 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/intents", get(intents))
         .route("/local/v1/status", get(status))
         .route("/local/v1/controls", post(control))
+        .route("/local/v1/vaults", post(create_vault))
+        .route("/local/v1/configuration-proposals/{id}/approve", post(approve_proposal))
+        .route("/local/v1/vaults/{id}/freeze", post(freeze_vault))
+        .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
+        .route("/local/v1/halt", post(halt))
+        .route("/local/v1/halt/lift", post(lift_halt))
         .with_state(stack.clone());
     oic_service_api::router(stack.api.clone())
         .merge(extensions)
@@ -108,4 +121,132 @@ async fn control(
     .await
     .map_err(io)??;
     Ok(Json(result))
+}
+
+// ---------------------------------------------------------------------------
+// DEVELOPMENT-ONLY governance helpers. Each route authenticates an API
+// bearer, signs exactly the object it submits with the install's development
+// admin or freeze-responder key (dev_admin.rs), and then calls the same
+// oic-service-api method the public /v1 route uses, so every scope, quorum,
+// and delay check still applies. None accepts a caller-chosen hash.
+// ---------------------------------------------------------------------------
+
+/// Run `f` with the authenticated principal and the development keys on a
+/// blocking thread. 401 without a valid bearer; 409 `CONFLICT` when the
+/// install predates the development keys.
+async fn governed<T: serde::Serialize + Send + 'static>(
+    s: Arc<Stack>,
+    h: &HeaderMap,
+    f: impl FnOnce(&Stack, &ApiCredential, &dev_admin::DevelopmentAdminKeys) -> OicResult<T> + Send + 'static,
+) -> Result<Json<T>, HttpError> {
+    let p = s.api.authenticate(bearer(h)?).map_err(|e| HttpError(StatusCode::UNAUTHORIZED, e))?;
+    let out = tokio::task::spawn_blocking(move || {
+        let keys = s.dev_admin.as_ref().ok_or_else(|| {
+            OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to use local governance helpers")
+        })?;
+        f(&s, &p, keys)
+    })
+    .await
+    .map_err(io)??;
+    Ok(Json(out))
+}
+
+fn body<T: serde::de::DeserializeOwned>(b: Result<Json<T>, axum::extract::rejection::JsonRejection>) -> Result<T, HttpError> {
+    b.map(|Json(v)| v).map_err(|e| OicError::invalid_request(format!("invalid JSON body: {e}")).into())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveAs {
+    credential_id: CredentialId,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reason {
+    reason: String,
+}
+
+/// `POST /local/v1/vaults` (administer on every vault): provision the
+/// caller's credential for the new vault id, then create it with
+/// `POST /v1/vaults` semantics.
+async fn create_vault(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    b: Result<Json<Vault>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Vault>, HttpError> {
+    let vault = body(b)?;
+    governed(s, &h, move |s, p, _| {
+        s.api.authorize_institution(p, Scope::Administer)?;
+        s.api.provision_vault(&p.credential_id, &vault.vault_id)?;
+        s.api.create_vault(p, vault)
+    })
+    .await
+}
+
+/// `POST /local/v1/configuration-proposals/{id}/approve` with
+/// `{"credential_id":"local-admin-1"}`: that development admin signs the
+/// proposal's `signed_hash` and the signature goes through
+/// `POST /v1/configuration-proposals/{id}/approvals` semantics.
+async fn approve_proposal(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<ApproveAs>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::ConfigurationProposal>, HttpError> {
+    let who = body(b)?;
+    governed(s, &h, move |s, p, keys| {
+        let proposal = s.api.configuration_proposal(p, &id)?;
+        let signature = keys.admin_sign(&who.credential_id, &proposal.signed_hash)?;
+        s.api.approve_configuration(p, &id, signature)
+    })
+    .await
+}
+
+fn freeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope, reason: String) -> OicResult<oic_service_api::FreezeReceipt> {
+    let (by, _) = keys.responder();
+    let (_, signature) = keys.responder_sign(&s.api.freeze_proposal(scope.clone(), &by, &reason).hash()?);
+    let request = oic_service_api::FreezeRequest { by, reason, signature };
+    match scope {
+        FreezeScope::Vault { vault_id } => s.api.freeze_vault(p, &vault_id, request),
+        FreezeScope::Global => s.api.halt(p, request),
+    }
+}
+
+fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope) -> OicResult<u64> {
+    let authority = s.api.coordinator.authority();
+    let record = authority.freeze_record(&scope)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "scope is not frozen"))?;
+    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), environment(), scope.clone(), record.at_commit_sequence).hash()?;
+    s.api.unfreeze(p, scope, keys.quorum_sign(&hash)?)
+}
+
+/// `POST /local/v1/vaults/{id}/freeze` with `{"reason":...}` (recover on the vault).
+async fn freeze_vault(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<Reason>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::FreezeReceipt>, HttpError> {
+    let Reason { reason } = body(b)?;
+    governed(s, &h, move |s, p, keys| freeze_with(s, p, keys, FreezeScope::Vault { vault_id: VaultId::unchecked(id) }, reason)).await
+}
+
+/// `POST /local/v1/halt` with `{"reason":...}` (recover on every vault): global freeze.
+async fn halt(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    b: Result<Json<Reason>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::FreezeReceipt>, HttpError> {
+    let Reason { reason } = body(b)?;
+    governed(s, &h, move |s, p, keys| freeze_with(s, p, keys, FreezeScope::Global, reason)).await
+}
+
+/// `POST /local/v1/vaults/{id}/unfreeze` (administer on the vault): the
+/// development admin quorum signs the current freeze's `UnfreezeProposal`.
+async fn unfreeze_vault(State(s): State<Arc<Stack>>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<u64>, HttpError> {
+    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Vault { vault_id: VaultId::unchecked(id) })).await
+}
+
+/// `POST /local/v1/halt/lift` (administer on every vault).
+async fn lift_halt(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<u64>, HttpError> {
+    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Global)).await
 }

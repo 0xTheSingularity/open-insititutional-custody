@@ -15,11 +15,11 @@ use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_evm::address::{keccak256, Address};
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, tx_key, TxObservation, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_LIMIT, KEY_PRIORITY_FEE,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
-use oic_adapter_evm::{network_binding_for_chain_id, recover_address, ADAPTER_ID, VERSION_TYPE2};
-use oic_chain_simulator::evm::{parse_tx_id, tx_id, transfer_topic0, FINALITY_COMMITMENT, LATEST_COMMITMENT};
+use oic_adapter_evm::{gas_limit_for_estimate, network_binding, recover_address, EvmFeeModel, ADAPTER_ID, VERSION_TYPE2};
+use oic_chain_simulator::evm::{parse_tx_id, tx_id, transfer_topic0, EvmGasCall, FINALITY_COMMITMENT, LATEST_COMMITMENT};
 use oic_chain_simulator::EVIDENCE_MAX_STALENESS_SECONDS;
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued};
@@ -34,6 +34,10 @@ pub const CHAIN_PROFILE_ID: &str = "evm-rpc-v1";
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
 /// How many recent blocks to scan for the transaction that consumed a nonce.
 const NONCE_SCAN_WINDOW: u64 = 64;
+/// OP Stack `GasPriceOracle` predeploy, which prices the L1 data fee.
+const OP_GAS_PRICE_ORACLE: Address = [
+    0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f,
+];
 
 /// Configuration for [`EvmRpcClient::connect`].
 pub struct EvmRpcConfig {
@@ -49,8 +53,10 @@ pub struct EvmRpcConfig {
     /// `finalized` tag, not this count; the adapter uses it only as an extra
     /// margin before it proves a candidate invalidated.
     pub finality_depth: u64,
-    /// Gas limit reported as build evidence (includes margin).
-    pub evidence_gas_limit: u64,
+    /// How the network charges fees, bound into the profile. With
+    /// [`EvmFeeModel::OpStack`] build evidence also carries `l1_fee_params`
+    /// read from the `GasPriceOracle` predeploy.
+    pub fee_model: EvmFeeModel,
     /// Also discover native value moved by internal call frames, through
     /// `debug_traceBlockByNumber` with the callTracer. Off by default:
     /// public providers often disable debug APIs, and the capability must
@@ -69,7 +75,7 @@ impl EvmRpcConfig {
             timeout: Duration::from_secs(10),
             trust_level: EvidenceTrustLevel::SingleProvider,
             finality_depth: 1,
-            evidence_gas_limit: 65_000,
+            fee_model: EvmFeeModel::L1,
             trace_internal_transfers: false,
         }
     }
@@ -80,15 +86,37 @@ pub struct EvmRpcClient {
     rpc: Endpoint,
     cfg: EvmRpcConfig,
     chain_id: u64,
+    genesis_hash: [u8; 32],
+    network_binding: Bytes,
 }
 
 impl EvmRpcClient {
-    /// Connect and bind to the node's chain id. The id is read once; the
-    /// adapter re-checks it against `network_binding` on every verification.
+    /// Connect and bind to the node's network: its chain id and the hash of
+    /// its block 0, together with the configured fee model, become the
+    /// profile's `network_binding` (see `oic_adapter_evm::EvmNetworkBinding`).
+    ///
+    /// Both are read once, here. Every evidence bundle then carries them as
+    /// `chain_id` and `genesis_hash`, and the adapter refuses a bundle whose
+    /// values differ from the profile, so a node later switched to another
+    /// network (a fork or a local chain reusing the chain id) fails closed
+    /// with `ScopeMismatch`. Enroll the profile only after checking the
+    /// genesis hash against a source you trust. Fails with `StaleEvidence`
+    /// when the node does not answer or has no block 0.
     pub fn connect(cfg: EvmRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let chain_id = quantity_u64(&rpc.call_value("eth_chainId", json!([]))?, "eth_chainId")?;
-        Ok(EvmRpcClient { rpc, cfg, chain_id })
+        let genesis = rpc.call_value("eth_getBlockByNumber", json!(["0x0", false]))?;
+        if genesis.is_null() {
+            return Err(OicError::stale_evidence("the node has no block 0"));
+        }
+        let genesis_hash: [u8; 32] = data_fixed(&genesis["hash"], "genesis block hash")?;
+        let network_binding = network_binding(chain_id, genesis_hash, cfg.fee_model)?;
+        Ok(EvmRpcClient { rpc, cfg, chain_id, genesis_hash, network_binding })
+    }
+
+    /// Hash of the node's block 0, as bound into [`Self::profile`].
+    pub fn genesis_hash(&self) -> [u8; 32] {
+        self.genesis_hash
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -100,7 +128,7 @@ impl EvmRpcClient {
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: self.network_id(),
-            network_binding: network_binding_for_chain_id(self.chain_id),
+            network_binding: self.network_binding.clone(),
             display_name: self.cfg.display_name.clone(),
             accepted_versions: vec![VERSION_TYPE2.to_string()],
             finality_commitment: FINALITY_COMMITMENT.to_string(),
@@ -110,22 +138,108 @@ impl EvmRpcClient {
         }
     }
 
-    /// Evidence for building a candidate: fees, gas, nonces and code hashes at
-    /// the requested view. The adapter validates everything it reads from it.
-    pub fn build_evidence(&self, senders: &[Address], contracts: &[Address], commitment: Commitment) -> OicResult<EvidenceBundle> {
+    /// Evidence for building or verifying a candidate, read at the
+    /// requested view block; the adapter validates everything it reads.
+    ///
+    /// Every bundle carries `chain_id`, `genesis_hash`, `base_fee` and
+    /// `priority_fee` (and `l1_fee_params` under [`EvmFeeModel::OpStack`]).
+    /// For each sender it adds `nonce:` and `code:` (the adapter refuses a
+    /// sender with code, such as an EIP-7702 delegation); for each contract
+    /// it adds `code:`, `code_bytes:` and every slot in `PROXY_SLOTS`; with `gas_call` it runs
+    /// `eth_estimateGas` for exactly that call and adds `gas_estimate`.
+    ///
+    /// For an adapter-built transfer pass the wallet as sender, the ERC-20
+    /// contract (if any) as contract, and the call from
+    /// `oic_adapter_evm::transfer_call(asset, recipient, amount)` as
+    /// `gas_call`. A call the node cannot estimate (it would revert, or the
+    /// sender cannot pay its value) fails with the node's error as
+    /// `StaleEvidence`; there is no fallback gas limit.
+    ///
+    /// The bundle does not carry the sender's `allowances:` item: a node
+    /// cannot list outstanding ERC-20 allowances, so the caller inserts the
+    /// inventory from `oic_service_reconciler::Reconciler::allowance_inventory`
+    /// (indexed from this client's Approval logs) under
+    /// `oic_adapter_evm::evidence::allowances_key(&sender)` before building
+    /// or verifying. Without it the adapter refuses with `StaleEvidence`.
+    pub fn build_evidence(&self, senders: &[Address], contracts: &[Address], gas_call: Option<&EvmGasCall>, commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.block_by_tag(tag(commitment))?;
         let mut items = self.base_items(&view)?;
         for sender in senders {
             items.insert(nonce_key(sender), self.nonce_item(sender, &view)?);
+            items.insert(code_key(sender), self.code_item(sender, &view)?);
         }
         for contract in contracts {
-            let code = data_bytes(
-                &self.rpc.call_value("eth_getCode", json!([to_hex(contract), block_ref(&view)]))?,
-                "eth_getCode",
-            )?;
+            let code = self.code(contract, &view)?;
             items.insert(code_key(contract), Bytes(keccak256(&code).to_vec()));
+            items.insert(code_bytes_key(contract), Bytes(code));
+            for (slot, _) in PROXY_SLOTS {
+                let word: [u8; 32] = data_fixed(
+                    &self.rpc.call_value("eth_getStorageAt", json!([to_hex(contract), to_hex(&slot), block_ref(&view)]))?,
+                    "eth_getStorageAt",
+                )?;
+                items.insert(storage_key(contract, &slot), Bytes(word.to_vec()));
+            }
+        }
+        // Without a gas call there is no gas limit to price the operator fee
+        // for; 0 makes the adapter refuse any transaction built on it.
+        let mut operator_fee_gas = 0;
+        if let Some(call) = gas_call {
+            let request = json!({ "from": to_hex(&call.from), "to": to_hex(&call.to), "value": format!("0x{:x}", call.value), "data": to_hex(&call.data) });
+            let gas = quantity_u64(&self.rpc.call_value("eth_estimateGas", json!([request, block_ref(&view)]))?, "eth_estimateGas")?;
+            let est = GasEstimate { from: Bytes(call.from.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data.clone()), gas };
+            items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est)?));
+            operator_fee_gas = gas_limit_for_estimate(gas).ok_or_else(|| OicError::stale_evidence("eth_estimateGas result overflows"))?;
+        }
+        if self.cfg.fee_model == EvmFeeModel::OpStack {
+            let params = self.l1_fee_params(&view, operator_fee_gas)?;
+            items.insert(KEY_L1_FEE_PARAMS.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&params)?));
         }
         self.bundle(view, commitment, items)
+    }
+
+    /// The account's runtime code at the view.
+    fn code(&self, account: &Address, view: &BlockHeader) -> OicResult<Vec<u8>> {
+        data_bytes(&self.rpc.call_value("eth_getCode", json!([to_hex(account), block_ref(view)]))?, "eth_getCode")
+    }
+
+    /// `keccak256` of the account's code at the view.
+    fn code_item(&self, account: &Address, view: &BlockHeader) -> OicResult<Bytes> {
+        Ok(Bytes(keccak256(&self.code(account, view)?).to_vec()))
+    }
+
+    /// One `uint256` read from the OP Stack `GasPriceOracle` at `block`
+    /// (an EIP-1898 reference), refused above `u128`.
+    fn oracle_read(&self, signature: &str, argument: Option<u64>, block: Value) -> OicResult<u128> {
+        let mut data = keccak256(signature.as_bytes())[..4].to_vec();
+        if let Some(a) = argument {
+            data.extend_from_slice(&[0u8; 24]);
+            data.extend_from_slice(&a.to_be_bytes());
+        }
+        let call = json!({ "to": to_hex(&OP_GAS_PRICE_ORACLE), "data": to_hex(&data) });
+        let word: [u8; 32] = data_fixed(&self.rpc.call_value("eth_call", json!([call, block]))?, signature)?;
+        if word[..16] != [0u8; 16] {
+            return Err(OicError::stale_evidence(format!("GasPriceOracle {signature} exceeds u128")));
+        }
+        Ok(u128::from_be_bytes(word[16..].try_into().expect("16 bytes")))
+    }
+
+    /// OP Stack fee parameters from the `GasPriceOracle` at the view, with
+    /// the operator fee priced for `operator_fee_gas`. An oracle without
+    /// `getOperatorFee` (a pre-Isthmus chain) fails the call, and so the
+    /// bundle: there is no silent zero.
+    fn l1_fee_params(&self, view: &BlockHeader, operator_fee_gas: u64) -> OicResult<L1FeeParams> {
+        let read = |signature: &str| self.oracle_read(signature, None, block_ref(view));
+        let scalar = |signature: &str| -> OicResult<u32> {
+            u32::try_from(read(signature)?).map_err(|_| OicError::stale_evidence(format!("GasPriceOracle {signature} exceeds u32")))
+        };
+        Ok(L1FeeParams {
+            l1_base_fee: Amount(read("l1BaseFee()")?),
+            base_fee_scalar: scalar("baseFeeScalar()")?,
+            blob_base_fee: Amount(read("blobBaseFee()")?),
+            blob_base_fee_scalar: scalar("blobBaseFeeScalar()")?,
+            operator_fee_gas,
+            operator_fee: Amount(self.oracle_read("getOperatorFee(uint256)", Some(operator_fee_gas), block_ref(view))?),
+        })
     }
 
     fn network_id(&self) -> NetworkId {
@@ -136,10 +250,10 @@ impl EvmRpcClient {
     fn base_items(&self, view: &BlockHeader) -> OicResult<BTreeMap<String, Bytes>> {
         let mut items = BTreeMap::new();
         items.insert(KEY_CHAIN_ID.to_string(), Bytes(self.chain_id.to_be_bytes().to_vec()));
+        items.insert(KEY_GENESIS_HASH.to_string(), Bytes(self.genesis_hash.to_vec()));
         items.insert(KEY_BASE_FEE.to_string(), Bytes(view.base_fee.to_be_bytes().to_vec()));
         let priority = quantity_u128(&self.rpc.call_value("eth_maxPriorityFeePerGas", json!([]))?, "eth_maxPriorityFeePerGas")?;
         items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(priority.to_be_bytes().to_vec()));
-        items.insert(KEY_GAS_LIMIT.to_string(), Bytes(self.cfg.evidence_gas_limit.to_be_bytes().to_vec()));
         Ok(items)
     }
 
@@ -200,6 +314,20 @@ impl EvmRpcClient {
                         success: quantity_u64(&receipt["status"], "receipt status")? == 1,
                         gas_used: quantity_u64(&receipt["gasUsed"], "receipt gasUsed")?,
                         effective_gas_price: Amount(quantity_u128(&receipt["effectiveGasPrice"], "receipt effectiveGasPrice")?),
+                        // OP Stack receipts report the L1 data fee; L1 receipts have no such field.
+                        l1_fee: match receipt.get("l1Fee").filter(|v| !v.is_null()) {
+                            Some(v) => Amount(quantity_u128(v, "receipt l1Fee")?),
+                            None => Amount::ZERO,
+                        },
+                        // Isthmus receipts carry the operator fee parameters only when
+                        // one is non-zero; the charge is the oracle's fee for gas used.
+                        operator_fee: if ["operatorFeeScalar", "operatorFeeConstant"].iter().any(|k| receipt.get(*k).is_some_and(|v| !v.is_null())) {
+                            let gas_used = quantity_u64(&receipt["gasUsed"], "receipt gasUsed")?;
+                            let at = json!({ "blockHash": to_hex(&block_hash), "requireCanonical": true });
+                            Amount(self.oracle_read("getOperatorFee(uint256)", Some(gas_used), at)?)
+                        } else {
+                            Amount::ZERO
+                        },
                         confirmations: view.height - height + 1,
                         nonce_consumed_by: None,
                     });
@@ -217,6 +345,8 @@ impl EvmRpcClient {
             success: false,
             gas_used: 0,
             effective_gas_price: Amount::ZERO,
+            l1_fee: Amount::ZERO,
+            operator_fee: Amount::ZERO,
             confirmations: 0,
             nonce_consumed_by,
         })
@@ -276,6 +406,20 @@ impl ChainClient for EvmRpcClient {
         let mut items = self.base_items(&view)?;
         let obs = self.observation(&view, &hash, &BTreeMap::new())?;
         items.insert(tx_key(&hash), Bytes(oic_canonical_encoding::canonical_bytes(&obs)?));
+        if self.cfg.fee_model == EvmFeeModel::OpStack {
+            // L1 settlement of the inclusion block (adapter `l2_settlement`).
+            let safe = self.block_by_tag("safe")?;
+            let finalized = self.block_by_tag("finalized")?;
+            // A finalized view sits below the safe head; everything in it is safe.
+            let (safe_height, safe_hash) = if safe.height > view.height { (view.height, view.hash) } else { (safe.height, safe.hash) };
+            let heads = L2SafetyHeads {
+                safe_height,
+                safe_hash: Bytes(safe_hash.to_vec()),
+                finalized_height: finalized.height,
+                finalized_hash: Bytes(finalized.hash.to_vec()),
+            };
+            items.insert(KEY_L2_SAFETY_HEADS.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&heads)?));
+        }
         self.bundle(view, commitment, items)
     }
 
@@ -369,6 +513,7 @@ impl BlockSource for EvmRpcClient {
         }
         let state = StateReference { height, hash: Bytes(header.hash.to_vec()), commitment: LATEST_COMMITMENT.to_string() };
         let mut effects = Vec::new();
+        let mut approvals = Vec::new();
         // Per transaction: the first effect index a trace leg may use, past
         // the fee, value and log legs numbered below.
         let mut trace_bases = Vec::with_capacity(txs.len());
@@ -422,6 +567,12 @@ impl BlockSource for EvmRpcClient {
                 let logs = receipt["logs"].as_array().ok_or_else(|| OicError::stale_evidence("receipt logs is not a list"))?;
                 for (i, log) in logs.iter().enumerate() {
                     let topics = log["topics"].as_array().ok_or_else(|| OicError::stale_evidence("log topics is not a list"))?;
+                    let words = topics.iter().map(|t| data_fixed::<32>(t, "log topic")).collect::<OicResult<Vec<_>>>()?;
+                    let emitter: Address = data_fixed(&log["address"], "log address")?;
+                    if let Some(a) = parse_approval_log(&emitter, &words, &data_bytes(&log["data"], "log data")?)? {
+                        approvals.push(a);
+                        continue;
+                    }
                     if topics.len() != 3 || data_fixed::<32>(&topics[0], "log topic0")? != transfer_topic0() {
                         continue;
                     }
@@ -449,7 +600,7 @@ impl BlockSource for EvmRpcClient {
         if self.cfg.trace_internal_transfers {
             self.trace_effects(txs, &trace_bases, &mut effects)?;
         }
-        Ok(IndexedBlock { state, parent_hash: Bytes(header.parent_hash.to_vec()), effects })
+        Ok(IndexedBlock { state, parent_hash: Bytes(header.parent_hash.to_vec()), effects, approvals })
     }
 
     fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {

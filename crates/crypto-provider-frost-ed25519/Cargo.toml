@@ -16,7 +16,16 @@ chacha20poly1305 = { workspace = true }
 zeroize = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
+curve25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+bs58 = { workspace = true }
+oic-webauthn = { workspace = true }
 
 [dev-dependencies]
 oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 rand = { workspace = true }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+base64 = "0.22"
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+curve25519-dalek = { workspace = true }

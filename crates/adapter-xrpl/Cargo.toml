@@ -1,0 +1,21 @@
+[package]
+name = "oic-adapter-xrpl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XRP Ledger chain adapter: canonical binary codec, native XRP Payment with Ed25519 master-key signing, LastLedgerSequence expiry, destination tags (RFC 0001 §11.5)"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+oic-adapter-api = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+ripemd = { workspace = true }
+bs58 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }

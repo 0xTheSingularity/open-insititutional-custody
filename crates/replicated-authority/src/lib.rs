@@ -6,6 +6,7 @@
 #[cfg(feature = "runtime")]
 mod application;
 mod block;
+mod evidence;
 mod execution;
 mod finality;
 #[cfg(feature = "runtime")]
@@ -16,6 +17,7 @@ pub mod runtime;
 #[cfg(feature = "runtime")]
 pub use application::*;
 pub use block::*;
+pub use evidence::*;
 pub use execution::*;
 pub use finality::*;
 #[cfg(feature = "runtime")]

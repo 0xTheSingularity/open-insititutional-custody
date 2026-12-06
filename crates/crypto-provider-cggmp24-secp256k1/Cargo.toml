@@ -1,0 +1,25 @@
+[package]
+name = "oic-crypto-provider-cggmp24-secp256k1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Threshold secp256k1 ECDSA (EVM) crypto provider over LFDT-Lockness cggmp24 0.7.0; not audited, never use with real funds (RFC 0001 §6)"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+oic-crypto-provider = { workspace = true }
+cggmp24 = { workspace = true }
+k256 = { workspace = true }
+rand_core = { workspace = true }
+rand_chacha = { workspace = true }
+chacha20poly1305 = { workspace = true }
+zeroize = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+generic-ec-zkp = { workspace = true }
+oic-one-time-state-ledger = { workspace = true }
+rand = { workspace = true }

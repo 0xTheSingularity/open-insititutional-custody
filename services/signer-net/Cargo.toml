@@ -17,6 +17,14 @@ oic-service-witness.workspace = true
 oic-membership.workspace = true
 oic-authorization-state.workspace = true
 oic-replicated-authority.workspace = true
+oic-at-rest.workspace = true
+oic-audit.workspace = true
+oic-service-coordinator.workspace = true
+oic-signer.workspace = true
+oic-adapter-api.workspace = true
+oic-crypto-provider.workspace = true
+oic-policy-kernel.workspace = true
+ed25519-dalek.workspace = true
 commonware-runtime = "=2026.9.0"
 commonware-actor = "=2026.9.0"
 commonware-p2p = "=2026.9.0"
@@ -33,22 +41,15 @@ commonware-consensus = "=2026.9.0"
 commonware-parallel = "=2026.9.0"
 rand-core-commonware = { package = "rand_core", version = "0.10.1" }
 rand.workspace = true
-oic-audit.workspace = true
-oic-service-coordinator.workspace = true
 oic-service-builder.workspace = true
 oic-service-broadcaster.workspace = true
-oic-signer.workspace = true
-oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true
 oic-crypto-provider-frost-ed25519.workspace = true
 oic-chain-simulator.workspace = true
-oic-policy-kernel.workspace = true
 oic-approval-verifier.workspace = true
 oic-one-time-state-ledger.workspace = true
-oic-adapter-api.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true
-ed25519-dalek.workspace = true
 tempfile.workspace = true
 oic-approver-client = { path = "../../apps/approver-client" }
 oic-webauthn.workspace = true

@@ -1,11 +1,13 @@
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, ChainProfile, VerifyContext, check_evidence_scope, decoded_operation_hash, evidence_hash};
 use oic_approval_verifier::{DisplayInputs, IndependentVerifier};
-use oic_authorization_state::{AuthorityCommand, AuthorityConfig, AuthorityEvent, AuthorityOutput, AuthorityState, BudgetKey, ReserveRequest, apply};
-use oic_canonical_encoding::domain_hash;
+use oic_authorization_state::{
+    AuthorityCommand, AuthorityConfig, AuthorityEvent, AuthorityOutput, AuthorityState, BudgetKey, ReserveRequest, SignatureObservation, apply,
+};
+use oic_canonical_encoding::{domain_hash, sha256};
 use oic_domain_types::*;
 use oic_policy_kernel::{
     asset_hash, chain_wallet_hash, destination_hash, evaluate, intent_hash, key_descriptor_hash, policy_hash, preview_hash, vault_hash,
-    verify_grants, ExposureView, PolicyInput, WindowExposure,
+    verify_grants, ExposureView, NativeFeeWindowExposure, PolicyInput, WindowExposure,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -40,13 +42,37 @@ impl std::fmt::Debug for ReserveCandidate {
     }
 }
 
-/// The D2 application deliberately refuses raw D1 Reserve and observation
-/// commands: neither a proposer's Allow nor an unverified settlement is proof.
+/// One ordered D2 authority command.
+///
+/// The D2 application deliberately refuses raw D1 `Reserve`,
+/// `RecordObservation` and `RecordSignature` commands: neither a proposer's
+/// Allow, an unverified settlement, nor a claimed signature is proof. Submit
+/// [`Command::Reserve`] with native evidence instead of a raw `Reserve`, and
+/// [`Command::RecordSignature`] with the aggregated signatures instead of a
+/// raw `RecordSignature`. Chain-settlement observations have no D2 form:
+/// replicas cannot verify unsigned chain evidence, so a D2 lifecycle stops at
+/// `SIGNATURE_OBSERVED` (docs/rfc-gap-audit.json, 0003-02).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Command {
     Authority(Box<AuthorityCommand>),
     Reserve(Box<ReserveCandidate>),
+    /// Order `SIGNATURE_OBSERVED` for a released reservation (RFC 0003 §5
+    /// step 7). Every replica assembles the signed transaction from the
+    /// retained native candidate and these signatures, verifies it with the
+    /// pinned adapter, and derives the `SignatureObservation` itself; a
+    /// proposer cannot name a transaction id or hash. Refused with the
+    /// adapter's error for a signature that does not verify, `NotFound` for
+    /// an unknown reservation, and `Conflict` before release or for a second,
+    /// different signature. `tests/contracts.rs::
+    /// record_signature_requires_a_natively_verifying_signature` shows the
+    /// refusals, and `signer-net/tests/finalized.rs::
+    /// gateway_drives_the_d2_lifecycle_through_replica_submission` orders one
+    /// after a live FROST signing session.
+    RecordSignature {
+        reservation_id: ReservationId,
+        signatures: Vec<SignatureBytes>,
+    },
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +128,7 @@ impl Executor {
             let command = match command {
                 Command::Authority(command) => {
                     match command.as_ref() {
-                        AuthorityCommand::Reserve { .. } | AuthorityCommand::RecordObservation { .. } => {
+                        AuthorityCommand::Reserve { .. } | AuthorityCommand::RecordObservation { .. } | AuthorityCommand::RecordSignature { .. } => {
                             return Err(OicError::invalid_request("D2 requires independently verifiable native evidence"));
                         }
                         AuthorityCommand::Release { request } => {
@@ -123,6 +149,10 @@ impl Executor {
                     state.reservations.insert(proof.envelope.budget_reservation_id.clone(), *proof.clone());
                     AuthorityCommand::Reserve { request: proof.request.clone() }
                 }
+                Command::RecordSignature { reservation_id, signatures } => AuthorityCommand::RecordSignature {
+                    reservation_id: reservation_id.clone(),
+                    observation: self.verify_signature(&state, reservation_id, signatures)?,
+                },
             };
             let (authority, output, emitted) = apply(&self.authority, state.authority, command, now)?;
             state.authority = authority;
@@ -130,6 +160,25 @@ impl Executor {
             events.extend(emitted);
         }
         Ok((state, outputs, events))
+    }
+
+    /// Assemble and natively verify the signed transaction for a retained
+    /// reservation proof, then derive the observation from verified bytes.
+    fn verify_signature(&self, state: &ReplicatedState, reservation_id: &ReservationId, signatures: &[SignatureBytes]) -> OicResult<SignatureObservation> {
+        if !state.authority.reservations.contains_key(reservation_id) {
+            return Err(OicError::new(ErrorCode::NotFound, "reservation absent"));
+        }
+        let proof = state.reservations.get(reservation_id).ok_or_else(|| OicError::unverifiable("reservation lacks native proof"))?;
+        let p = &proof.package;
+        let adapter = self.adapters.get(&p.candidate.adapter_id).ok_or_else(|| OicError::unsupported("adapter not pinned"))?;
+        let signed = adapter.assemble_signed_transaction(&p.candidate, &p.key, signatures)?;
+        let verified = adapter.verify_signed_transaction(&signed, &p.candidate, &p.key)?;
+        Ok(SignatureObservation {
+            envelope_body_hash: proof.request.envelope_body_hash,
+            signer_session_id: proof.request.signer_session_id.clone(),
+            signed_tx_id: verified.signed.chain_tx_id.clone(),
+            signed_transaction_hash: sha256(verified.signed.signed_bytes.as_slice()),
+        })
     }
 
     fn verify_reserve(&self, state: &AuthorityState, proof: &ReserveCandidate, now: UnixSeconds) -> OicResult<()> {
@@ -194,6 +243,23 @@ impl Executor {
                             .ok_or_else(|| OicError::policy_denied("settled exposure overflow"))?,
                         outstanding: accounting.outstanding(&p.vault.vault_id, &budget)
                             .ok_or_else(|| OicError::policy_denied("outstanding exposure overflow"))?,
+                    });
+                }
+            }
+        }
+        let fee_networks: std::collections::BTreeSet<&NetworkId> =
+            verified.claims.native_fees.iter().map(|f| &f.network_id).chain([&p.asset.network_id]).collect();
+        for rule in &policy.rules {
+            for limit in &rule.rolling_native_fee_limits {
+                for network_id in &fee_networks {
+                    if exposure.find_native_fee(network_id, limit.window_seconds).is_some() { continue; }
+                    let budget = BudgetKey::NativeFee { network_id: (*network_id).clone() };
+                    exposure.native_fee_windows.push(NativeFeeWindowExposure {
+                        network_id: (*network_id).clone(), window_seconds: limit.window_seconds,
+                        settled: accounting.settled_in_window(&p.vault.vault_id, &budget, limit.window_seconds, now)
+                            .ok_or_else(|| OicError::policy_denied("settled fee exposure overflow"))?,
+                        outstanding: accounting.outstanding(&p.vault.vault_id, &budget)
+                            .ok_or_else(|| OicError::policy_denied("outstanding fee exposure overflow"))?,
                     });
                 }
             }

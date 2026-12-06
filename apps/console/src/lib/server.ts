@@ -1,6 +1,7 @@
-import { mkdirSync, chmodSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openStore } from "./store";
+import { handleConsoleRoute, isConsoleRoute } from "./console-routes";
+import { authenticate, requireCapability, AuthError, type Capability } from "./auth";
 import { parse } from "csv-parse/sync";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import bs58 from "bs58";
@@ -243,31 +244,6 @@ function exactFields(body: Record<string, unknown>, keys: string[]) {
     throw new ApiError(422, `Command requires exactly: ${keys.join(", ")}.`);
 }
 
-function openStore(directory: string) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  chmodSync(directory, 0o700);
-  const path = join(directory, "console.sqlite");
-  const db = new DatabaseSync(path);
-  try {
-    chmodSync(path, 0o600);
-    db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; CREATE TABLE IF NOT EXISTS setup (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);",
-    );
-    db.prepare("INSERT OR IGNORE INTO setup (id, value) VALUES (1, ?)").run(
-      JSON.stringify({
-        revision: 0,
-        workspace_name: null,
-        inventory: [],
-        updated_at: 0,
-      } satisfies Setup),
-    );
-    return db;
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-}
-
 /** Next route-handler boundary. State is local public metadata, never custody authority. */
 export async function handle(
   request: Request,
@@ -287,6 +263,26 @@ export async function handle(
       "",
     );
     const mutation = request.method !== "GET";
+    if (isConsoleRoute(request.method, path)) {
+      if (demo)
+        throw new ApiError(
+          403,
+          "Sign-in and administration are unavailable in the public sample.",
+        );
+      if (!directory)
+        throw new ApiError(
+          503,
+          "OIC_CONSOLE_STATE_DIR is not configured. Set a private local state directory and restart the console.",
+        );
+      const routed = await handleConsoleRoute(
+        request,
+        path,
+        mutation ? await commandBody(request) : {},
+        directory,
+      );
+      if (routed.cookie) headers["Set-Cookie"] = routed.cookie;
+      return Response.json(routed.body, { status: routed.status, headers });
+    }
     const allowed =
       request.method === "GET"
         ? ["setup", "export"]
@@ -331,6 +327,15 @@ export async function handle(
           "OIC_CONSOLE_STATE_DIR is not configured. Set a private local state directory and restart the console.",
         );
       db = openStore(directory);
+      const need: Capability =
+        path === "setup"
+          ? "funds.read"
+          : path === "export"
+            ? "evidence.export"
+            : path === "workspace"
+              ? "config.request"
+              : "migration.manage";
+      requireCapability(authenticate(db, request), need);
       db.exec("BEGIN IMMEDIATE");
       const row = db.prepare("SELECT value FROM setup WHERE id = 1").get() as {
         value: string;
@@ -427,6 +432,11 @@ export async function handle(
     return Response.json(result, { headers });
   } catch (error) {
     // No raw input, public addresses or database paths enter error responses/logs.
+    if (error instanceof AuthError)
+      return Response.json(
+        { error: error.message },
+        { status: error.status, headers },
+      );
     return Response.json(
       {
         error:

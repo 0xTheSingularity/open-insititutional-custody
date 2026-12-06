@@ -151,6 +151,9 @@ async fn run(context: runtime::Context, dir: PathBuf, chain: d2::Chain) {
                 now: now(),
                 node_id: committee.keys[index].0.clone(),
                 transport_key: SigningKey::from_bytes(&[110 + index as u8; 32]),
+                generation: oic_node::unmeasured_identity(&committee.roster, &committee.keys[index].0).unwrap().0,
+                build_hash: oic_node::unmeasured_identity(&committee.roster, &committee.keys[index].0).unwrap().1,
+                journal: None,
             },
             PaddingProfile::Disabled,
         )

@@ -36,6 +36,34 @@ pub struct AuthorityState {
     /// state retains its original encoding/hash and trusted-kernel contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_approvals: Option<crate::OrderedApprovals>,
+    /// External high-water marks of signer one-time-state ledgers, by ledger
+    /// id (RFC 0001 §6.3). Raised only through
+    /// [`crate::Authority::advance_ledger_mark`]; never lowered. Absent when
+    /// no ledger reports here, so older state keeps its encoding and hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ledger_marks: BTreeMap<String, u64>,
+    /// A quorum-signed widening policy waiting out the active policy's
+    /// privilege-expansion delay. Absent state keeps its original encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_policy: Option<ScheduledPolicy>,
+}
+
+/// A widening policy bundle the administrative quorum signed, held until
+/// `activates_at` (RFC 0001 §4.2).
+///
+/// How to use: created by `Authority::propose_policy` when the bundle widens
+/// the active policy and that policy sets `privilege_expansion_delay_seconds`;
+/// read it with `Authority::scheduled_policy`; activate it with
+/// `Authority::activate_scheduled_policy` once `activates_at` has passed. A
+/// narrowing policy activated in the meantime discards it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledPolicy {
+    pub bundle: PolicyBundle,
+    pub policy_hash: Hash32,
+    pub scheduled_at: UnixSeconds,
+    pub activates_at: UnixSeconds,
+    /// Commit sequence of the scheduling transaction (its audit receipt).
+    pub commit_sequence: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -136,6 +164,11 @@ pub struct ReservationRecord {
     /// current, as the signer does; omitted when zero, like an empty grant list.
     #[serde(default, skip_serializing_if = "is_initial_epoch")]
     pub reserved_freeze_epoch: Epoch,
+    /// The signature a coordinator reported for this release, set by
+    /// [`crate::AuthorityCommand::RecordSignature`]. Omitted until then, so
+    /// state recorded before this field keeps its encoding and state hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_signature: Option<crate::SignatureObservation>,
 }
 
 fn is_initial_epoch(epoch: &Epoch) -> bool {

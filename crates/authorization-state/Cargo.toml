@@ -6,6 +6,7 @@ license.workspace = true
 description = "Authorization-state authority: reservations, native resource locks, policy epochs, freezes, issuance records, fencing, signed checkpoints (RFC 0001 §5)"
 
 [dependencies]
+oic-at-rest = { workspace = true }
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-policy-kernel = { workspace = true }
@@ -15,6 +16,7 @@ serde = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 oic-webauthn.workspace = true
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
 base64 = "0.22"

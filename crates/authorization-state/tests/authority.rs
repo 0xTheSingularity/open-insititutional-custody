@@ -72,6 +72,9 @@ fn rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::Automated],
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
+        allowed_authenticator_aaguids: vec![],
     }
 }
 
@@ -87,6 +90,7 @@ fn policy(epoch: u64, signers: &[u8]) -> PolicyBundle {
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
@@ -1103,6 +1107,50 @@ fn file_store_round_trip_and_rollback_refusal() {
     assert_eq!(code(FileAuthorityStore::open(&path, None)), ErrorCode::RecoveryRequired);
 }
 
+/// RFC 0003 §8.1 (audit 0003-12): a sealed store never writes an intent's
+/// Class C fields in plaintext, needs its key to reopen, and refuses a
+/// modified, foreign-key, or plaintext snapshot.
+#[test]
+fn sealed_store_never_writes_class_c_plaintext_and_needs_its_key() {
+    let dir = TempDir::new("sealed");
+    let path = dir.0.join("authority.state");
+    let clock = Arc::new(ManualClock::new(T0));
+    let key = || oic_at_rest::AtRestKey::from_bytes([42; 32]);
+    let sealed = |key| -> OicResult<Authority<FileAuthorityStore>> {
+        Authority::open(Arc::new(FileAuthorityStore::open_sealed(&path, None, key)?), 0, config(), authority_key(), clock.clone())
+    };
+    let i = intent(7);
+    let marker = b"ref-7"; // the intent's external_reference, Class C
+    {
+        let a = sealed(key()).unwrap();
+        a.set_policy(&policy(1, &[1, 2])).unwrap();
+        a.register_intent(&i, intent_hash(&i).unwrap(), IdempotencyKey { institution_id: inst(), route: "r".into(), key: "k".into() }).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(oic_at_rest::is_sealed(&bytes));
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker), "intent reference written in plaintext");
+    // Reopen with the key: the intent survived.
+    assert!(FileAuthorityStore::open_sealed(&path, None, key()).unwrap().snapshot().intents.contains_key(&i.intent_id));
+    // Without the key, or with another key, the snapshot does not open.
+    assert_eq!(code(FileAuthorityStore::open(&path, None)), ErrorCode::RecoveryRequired);
+    assert_eq!(code(FileAuthorityStore::open_sealed(&path, None, oic_at_rest::AtRestKey::from_bytes([43; 32]))), ErrorCode::RecoveryRequired);
+    // A flipped byte is detected rather than decoded.
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &tampered).unwrap();
+    assert_eq!(code(FileAuthorityStore::open_sealed(&path, None, key())), ErrorCode::RecoveryRequired);
+
+    // A plaintext snapshot does not open as a sealed store: swapping one in
+    // would bypass the authenticated encryption.
+    let plain_dir = TempDir::new("sealed-plaintext");
+    let plain = plain_dir.0.join("authority.state");
+    {
+        let a = file_authority(&plain, 0, clock.clone()).unwrap();
+        a.set_policy(&policy(1, &[1, 2])).unwrap();
+    }
+    assert_eq!(code(FileAuthorityStore::open_sealed(&plain, None, key())), ErrorCode::RecoveryRequired);
+}
+
 /// State grows with every settled payment. The snapshot must stay writable
 /// and readable well past 64 KiB of string and byte payload.
 #[test]
@@ -1312,4 +1360,274 @@ fn expire_due_approvals_commits_only_when_a_reservation_is_due() {
     assert_eq!(e.auth.expire_due_approvals().unwrap(), vec![rid]);
     assert_eq!(e.exposure(), Amount(0), "expired reservation released its exposure");
     assert_eq!(e.auth.family(&f.operation_family_id).unwrap().lifecycle, LifecycleState::ApprovalExpired);
+}
+
+#[test]
+fn ledger_marks_only_rise_and_survive_reopen() {
+    let dir = TempDir::new("ledger-marks");
+    let path = dir.0.join("authority.state");
+    let clock = Arc::new(ManualClock::new(T0));
+    let a = file_authority(&path, 0, clock.clone()).unwrap();
+    let empty_hash = a.checkpoint().unwrap().body.state_hash;
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 0);
+    let seq = a.advance_ledger_mark("signer-1", 7).unwrap();
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 7);
+    assert_ne!(a.checkpoint().unwrap().body.state_hash, empty_hash, "marks are part of checkpointed state");
+    assert_eq!(a.advance_ledger_mark("signer-1", 3).unwrap(), seq, "a lower report commits nothing");
+    assert_eq!(a.advance_ledger_mark("signer-1", 7).unwrap(), seq, "an equal report commits nothing");
+    assert_eq!(a.ledger_mark("signer-1").unwrap(), 7);
+    assert_eq!(a.ledger_mark("signer-2").unwrap(), 0, "marks are per ledger");
+    assert_eq!(code(a.advance_ledger_mark("", 1)), ErrorCode::InvalidRequest);
+    let fence = a.fence_token();
+    drop(a);
+    let reopened = file_authority(&path, fence, clock).unwrap();
+    assert_eq!(reopened.ledger_mark("signer-1").unwrap(), 7);
+}
+
+fn resign(mut b: PolicyBundle, signers: &[u8]) -> PolicyBundle {
+    let h = policy_hash(&b).unwrap();
+    b.administrative_signatures = signers.iter().map(|n| sign_cred(&admin(*n), &h)).collect();
+    b
+}
+
+#[test]
+fn native_fee_budget_counts_outstanding_reservations() {
+    let e = setup();
+    let mut p = policy(2, &[]);
+    p.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(100) }];
+    e.auth.set_policy(&resign(p.clone(), &[1, 2])).unwrap();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 10, 60));
+    e.auth.reserve(r1.clone()).unwrap();
+    // 60 outstanding + 50 > 100: refused even though the asset budget has room.
+    let f2 = e.register(2);
+    assert_eq!(code(e.auth.reserve(e.request(&f2, "c2", 1, evm_claims(2, 10, 50)))), ErrorCode::BudgetExceeded);
+    // Fees on another network draw on that network's own budget.
+    e.auth.reserve(e.request(&f2, "c2s", 1, solana_claims(7, 10))).unwrap();
+    let f3 = e.register(3);
+    e.auth.reserve(e.request(&f3, "c3", 1, evm_claims(3, 10, 40))).unwrap();
+    let sol = NetworkId::unchecked("solana-devnet");
+    let view = e.auth.policy_exposure_view(&vault(), &p, &[usdc()], &[net(), sol.clone()], e.clock.now()).unwrap();
+    let evm = view.native_fee_windows.iter().find(|w| w.network_id == net()).unwrap();
+    assert_eq!((evm.settled, evm.outstanding, evm.window_seconds), (Amount(0), Amount(100), DAY));
+    assert_eq!(view.native_fee_windows.iter().find(|w| w.network_id == sol).unwrap().outstanding, Amount(50));
+    // Finalization settles the fee actually paid and frees the rest.
+    e.auth.release(e.release_req(&r1)).unwrap();
+    e.auth
+        .record_observation(
+            &f1.operation_family_id,
+            &r1.candidate_id,
+            ChainObservation::Finalized {
+                tx_id: ChainTxId::unchecked("0xfee"),
+                state: StateReference { height: 3, hash: Bytes(vec![3; 32]), commitment: "finalized".into() },
+                execution_success: true,
+                fee_paid: Amount(30),
+                effects_hash: Hash32::ZERO,
+            },
+        )
+        .unwrap();
+    let view = e.auth.policy_exposure_view(&vault(), &p, &[usdc()], &[net()], e.clock.now()).unwrap();
+    assert_eq!((view.native_fee_windows[0].settled, view.native_fee_windows[0].outstanding), (Amount(30), Amount(40)));
+    let f4 = e.register(4);
+    assert_eq!(code(e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 31)))), ErrorCode::BudgetExceeded);
+    e.auth.reserve(e.request(&f4, "c4", 1, evm_claims(4, 10, 30))).unwrap();
+}
+
+#[test]
+fn widening_policy_waits_for_delay_and_narrowing_is_immediate() {
+    let sink = Arc::new(MemoryAuditSink::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let auth = Authority::open(Arc::new(InMemoryAuthorityStore::new()), 0, config(), authority_key(), clock.clone()).unwrap().with_audit(sink.clone());
+    auth.set_policy(&policy(1, &[1, 2])).unwrap();
+    // Raising the delay is not widening, so it activates at once.
+    let mut delayed = policy(2, &[]);
+    delayed.privilege_expansion_delay_seconds = DAY;
+    auth.set_policy(&resign(delayed.clone(), &[1, 2])).unwrap();
+
+    let mut wider = delayed.clone();
+    wider.policy_epoch = Epoch(3);
+    wider.activation_epoch = Epoch(3);
+    wider.rules[0].max_amount_per_operation = Amount(2000);
+    let wider = resign(wider, &[1, 3]);
+    assert_eq!(code(auth.set_policy(&wider)), ErrorCode::PolicyDenied, "the immediate path refuses expansion");
+    let scheduled = auth.propose_policy(&wider).unwrap();
+    let PolicyChangeOutcome::Scheduled { activates_at, .. } = scheduled else { panic!("{scheduled:?}") };
+    assert_eq!(activates_at, UnixSeconds(T0 + DAY));
+    assert_eq!(auth.propose_policy(&wider).unwrap(), scheduled, "repeat is idempotent");
+    assert_eq!(auth.current_policy().unwrap().0, Epoch(2));
+    clock.advance(DAY - 1);
+    assert_eq!(code(auth.activate_scheduled_policy()), ErrorCode::PolicyDenied);
+
+    // An emergency narrowing activates now and discards the pending expansion.
+    let mut narrower = delayed.clone();
+    narrower.policy_epoch = Epoch(4);
+    narrower.activation_epoch = Epoch(4);
+    narrower.rules[0].max_amount_per_operation = Amount(500);
+    assert!(matches!(auth.propose_policy(&resign(narrower, &[2, 3])).unwrap(), PolicyChangeOutcome::Activated { .. }));
+    assert_eq!(auth.scheduled_policy().unwrap(), None);
+    clock.advance(1);
+    assert_eq!(code(auth.activate_scheduled_policy()), ErrorCode::NotFound);
+
+    // A later expansion activates once its own delay has passed.
+    let mut wider = delayed;
+    wider.policy_epoch = Epoch(5);
+    wider.activation_epoch = Epoch(5);
+    wider.rules[0].required_approvals = 0;
+    wider.rules[0].max_amount_per_operation = Amount(5000);
+    assert!(matches!(auth.propose_policy(&resign(wider, &[1, 2])).unwrap(), PolicyChangeOutcome::Scheduled { .. }));
+    clock.advance(DAY);
+    auth.activate_scheduled_policy().unwrap();
+    assert_eq!(auth.current_policy().unwrap().0, Epoch(5));
+    assert_eq!(auth.scheduled_policy().unwrap(), None);
+
+    let kinds: Vec<&str> = sink
+        .events()
+        .iter()
+        .map(|e| match e {
+            AuthorityEvent::PolicyActivated { .. } => "activated",
+            AuthorityEvent::PolicyScheduled { .. } => "scheduled",
+            AuthorityEvent::PolicyScheduleDiscarded { .. } => "discarded",
+            _ => "other",
+        })
+        .filter(|k| *k != "other")
+        .collect();
+    assert_eq!(kinds, ["activated", "activated", "scheduled", "discarded", "activated", "scheduled", "activated"]);
+}
+
+#[test]
+fn policy_diff_classifies_widening_and_narrowing() {
+    let base = policy(1, &[]);
+    let dir = |f: &dyn Fn(&mut PolicyBundle)| {
+        let mut b = base.clone();
+        f(&mut b);
+        policy_diff(Some(&base), &b).direction
+    };
+    use ChangeDirection::*;
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits[0].max_outflow_base_units = Amount(LIMIT - 1)), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits[0].max_outflow_base_units = Amount(LIMIT + 1)), Widening);
+    assert_eq!(dir(&|b| b.rules[0].rolling_limits.clear()), Widening);
+    assert_eq!(dir(&|b| b.rules[0].assets.clear()), Widening, "empty scope matches every asset");
+    assert_eq!(dir(&|b| b.rules[0].vault_tiers = vec![VaultTier::Operating]), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(1) }]), Narrowing);
+    assert_eq!(dir(&|b| b.rules[0].operating_window = Some((0, 3600))), Narrowing);
+    assert_eq!(dir(&|b| b.denied_assets.push(usdc())), Narrowing);
+    assert_eq!(dir(&|b| b.rules.clear()), Narrowing);
+    assert_eq!(dir(&|b| b.max_evidence_age_seconds += 1), Widening);
+    let mut second = rule();
+    second.rule_id = "r-2".into();
+    assert_eq!(dir(&|b| b.rules.push(second.clone())), Widening);
+    let mut denied = base.clone();
+    denied.denied_assets.push(usdc());
+    assert_eq!(policy_diff(Some(&denied), &base).direction, Widening, "removing a hard denial widens");
+    let mut two = base.clone();
+    two.rules.push(second.clone());
+    let mut swapped = two.clone();
+    swapped.rules.reverse();
+    let d = policy_diff(Some(&two), &swapped);
+    assert_eq!((d.direction, d.entries[0].path.as_str()), (Widening, "rules.order"));
+    let d = policy_diff(Some(&base), &base);
+    assert!(d.entries.is_empty() && d.direction == Narrowing);
+    // First match wins: dropping r-1 exposes r-2 to what r-1 matched, while
+    // dropping the last rule only falls through to deny.
+    let mut only_second = two.clone();
+    only_second.rules.remove(0);
+    assert_eq!(policy_diff(Some(&two), &only_second).direction, Widening, "removing a shadowing rule widens");
+    let mut only_first = two.clone();
+    only_first.rules.pop();
+    assert_eq!(policy_diff(Some(&two), &only_first).direction, Narrowing, "removing the last rule narrows");
+    let mut pinned = base.clone();
+    pinned.rules[0].allowed_authenticator_aaguids = vec![Bytes(vec![7; 16])];
+    assert_eq!(policy_diff(Some(&pinned), &base).direction, Widening, "clearing the AAGUID allowlist admits every authenticator");
+    assert_eq!(policy_diff(Some(&base), &pinned).direction, Narrowing);
+
+    let dest = CounterpartyDestination {
+        destination_id: DestinationId::unchecked("dest-1"),
+        version: 1,
+        network_id: net(),
+        address: Bytes(vec![1; 20]),
+        address_display: "0x0101".into(),
+        display_name: "Counterparty".into(),
+        allowed_assets: vec![usdc()],
+        verification_evidence: "kyc".into(),
+        activation_epoch: Epoch(1),
+        administrative_signatures: vec![],
+    };
+    assert_eq!(destination_diff(None, &dest).direction, Widening);
+    let mut renamed = dest.clone();
+    renamed.version = 2;
+    renamed.display_name = "Counterparty Ltd".into();
+    renamed.allowed_assets.clear();
+    let d = destination_diff(Some(&dest), &renamed);
+    assert_eq!(d.direction, Widening, "unrestricting assets widens: {d:?}");
+    renamed.allowed_assets = vec![usdc()];
+    assert_eq!(destination_diff(Some(&dest), &renamed).direction, Narrowing);
+    renamed.address = Bytes(vec![2; 20]);
+    assert_eq!(destination_diff(Some(&dest), &renamed).direction, Widening, "same display, new address bytes");
+}
+
+#[test]
+fn signature_observation_is_ordered_once_per_release() {
+    let e = setup();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 500, 30));
+    let rid = reservation_id_for(&r1.family_id, &r1.candidate_id, r1.candidate_revision).unwrap();
+    let observation = |tx: &str| SignatureObservation {
+        envelope_body_hash: r1.envelope_body_hash,
+        signer_session_id: r1.signer_session_id.clone(),
+        signed_tx_id: ChainTxId::unchecked(tx),
+        signed_transaction_hash: oic_canonical_encoding::sha256(tx.as_bytes()),
+    };
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xa"))), ErrorCode::NotFound);
+    e.auth.reserve(r1.clone()).unwrap();
+    // Reserved but not released: no signature can exist, so none is recorded.
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xa"))), ErrorCode::Conflict);
+    e.auth.release(e.release_req(&r1)).unwrap();
+    assert_eq!(e.auth.family(&f1.operation_family_id).unwrap().lifecycle, LifecycleState::IssuanceCommitted);
+
+    let mut other_session = observation("0xa");
+    other_session.signer_session_id = SigningSessionId::unchecked("sess-other");
+    assert_eq!(code(e.auth.record_signature(&rid, other_session)), ErrorCode::Conflict);
+    let mut other_envelope = observation("0xa");
+    other_envelope.envelope_body_hash = Hash32::ZERO;
+    assert_eq!(code(e.auth.record_signature(&rid, other_envelope)), ErrorCode::Conflict);
+
+    let before = e.store.snapshot().commit_sequence;
+    assert_eq!(e.auth.record_signature(&rid, observation("0xa")).unwrap(), LifecycleState::SignatureObserved);
+    let recorded = e.store.snapshot();
+    assert_eq!(recorded.commit_sequence, before + 1);
+    assert_eq!(recorded.reservations[&rid].observed_signature, Some(observation("0xa")));
+    assert_eq!(recorded.reservations[&rid].candidate_lifecycle, LifecycleState::SignatureObserved);
+    assert_eq!(e.auth.family(&f1.operation_family_id).unwrap().lifecycle, LifecycleState::SignatureObserved);
+    // Still released and possibly issued: recording a signature frees nothing.
+    assert!(matches!(recorded.reservations[&rid].state, ReservationState::Released { .. }));
+    assert_eq!(e.view(), (Amount(0), Amount(500)));
+
+    // The same observation again commits nothing; a second signature conflicts.
+    assert_eq!(e.auth.record_signature(&rid, observation("0xa")).unwrap(), LifecycleState::SignatureObserved);
+    assert_eq!(e.store.snapshot().commit_sequence, before + 1);
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xb"))), ErrorCode::Conflict);
+
+    // Chain observations continue from SIGNATURE_OBSERVED.
+    let submitted = ChainObservation::Submitted { tx_id: ChainTxId::unchecked("0xa"), source: EvidenceSourceId::unchecked("src"), at: e.clock.now() };
+    assert_eq!(e.auth.record_observation(&f1.operation_family_id, &r1.candidate_id, submitted).unwrap(), LifecycleState::Submitted);
+}
+
+#[test]
+fn late_signature_observation_does_not_move_the_lifecycle_back() {
+    let e = setup();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 500, 30));
+    let rid = reservation_id_for(&r1.family_id, &r1.candidate_id, r1.candidate_revision).unwrap();
+    e.auth.reserve(r1.clone()).unwrap();
+    e.auth.release(e.release_req(&r1)).unwrap();
+    let submitted = ChainObservation::Submitted { tx_id: ChainTxId::unchecked("0xa"), source: EvidenceSourceId::unchecked("src"), at: e.clock.now() };
+    e.auth.record_observation(&f1.operation_family_id, &r1.candidate_id, submitted).unwrap();
+    let observation = SignatureObservation {
+        envelope_body_hash: r1.envelope_body_hash,
+        signer_session_id: r1.signer_session_id.clone(),
+        signed_tx_id: ChainTxId::unchecked("0xa"),
+        signed_transaction_hash: Hash32::ZERO,
+    };
+    assert_eq!(e.auth.record_signature(&rid, observation.clone()).unwrap(), LifecycleState::Submitted);
+    assert_eq!(e.store.snapshot().reservations[&rid].observed_signature, Some(observation));
 }

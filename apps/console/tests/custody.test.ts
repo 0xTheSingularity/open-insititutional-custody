@@ -6,7 +6,11 @@ import {
 } from "node:http";
 import { once } from "node:events";
 import { test, type TestContext } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { handleCustody } from "../src/lib/custody-server";
+import { signIn } from "./session";
 
 async function backend(
   t: TestContext,
@@ -24,9 +28,13 @@ async function backend(
   );
   const address = server.address();
   assert.ok(address && typeof address !== "string");
+  const state = mkdtempSync(join(tmpdir(), "oic-custody-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const cookie = signIn(state);
   const env = {
     OIC_CONSOLE_CUSTODY_ORIGIN: `http://127.0.0.1:${address.port}`,
     OIC_CONSOLE_CUSTODY_TOKEN: "test-only-console-capability",
+    OIC_CONSOLE_STATE_DIR: state,
   };
   const call = (
     path: string,
@@ -42,18 +50,19 @@ async function backend(
           host: "localhost:4174",
           "x-oic-console": "1",
           "content-type": "application/json",
+          cookie,
           ...headers,
         },
         body,
       }),
       { ...env, ...overrides },
     );
-  return { call, env };
+  return { call, env, state, cookie };
 }
 
 test("local custody bridge preserves exact request/response JSON and stable idempotency", async (t) => {
   const exact = '{"sequence":9007199254740993,"amount":"125000000000000001"}';
-  const { call } = await backend(t, async (request, response) => {
+  const { call, cookie } = await backend(t, async (request, response) => {
     assert.equal(
       request.headers.authorization,
       "Bearer test-only-console-capability",
@@ -98,7 +107,7 @@ test("local custody bridge preserves exact request/response JSON and stable idem
   ]) {
     const response = await call(path, "GET", undefined, {
       authorization: "Bearer caller-cannot-select-authority",
-      cookie: "browser-session=not-an-api-credential",
+      cookie: `browser-session=not-an-api-credential; ${cookie}`,
     });
     assert.equal(response.status, 200);
     assert.equal(await response.text(), exact);

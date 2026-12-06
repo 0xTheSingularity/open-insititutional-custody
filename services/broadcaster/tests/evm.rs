@@ -56,7 +56,8 @@ fn fixture() -> Fixture {
     let a = asset(&p, AssetKind::Native, 18, "ETH");
     let d = destination(&p, DEST.to_vec(), eip55(&DEST));
     let t = Transfer::new(p, party, a, d, AMOUNT, 10u128.pow(16), 1);
-    let ev = sim.evidence(&EvmEvidenceQuery::latest().sender(sender)).unwrap();
+    let gas_call = EvmGasCall { from: sender, to: DEST, value: AMOUNT, data: vec![] };
+    let ev = sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).gas_call(gas_call)).unwrap();
     let candidate = EvmAdapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", clock.now())).unwrap();
     let op = EvmAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&t.intent), &t.vctx(&ev)).unwrap();
     let sig = sign_digest(&sk, candidate.signing_payloads[0].message_or_digest.as_slice());
@@ -245,6 +246,8 @@ fn a30_conflicting_sources_quarantine_and_never_release() {
         success: true,
         gas_used: GAS_NATIVE_TRANSFER,
         effective_gas_price: Amount(DEFAULT_BASE_FEE),
+        l1_fee: Amount::ZERO,
+        operator_fee: Amount::ZERO,
         confirmations: 50,
         nonce_consumed_by: None,
     };
@@ -353,4 +356,130 @@ fn bindings_and_registration_are_checked() {
     assert!(matches!(again.attempts[1].outcome, AttemptOutcome::ErrorReported { code: ErrorCode::ResourceConflict, .. }));
     assert_eq!(again.lifecycle, LifecycleState::Submitted);
     assert!(Arc::ptr_eq(b.authority(), &f.auth));
+}
+
+/// Build, sign, and release a fee replacement (revision 2) of the fixture's
+/// candidate at the authority: a second possibly issued sibling.
+fn replacement(f: &Fixture) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
+    let sender = address_of(&key()).unwrap();
+    let gas_call = EvmGasCall { from: sender, to: DEST, value: AMOUNT, data: vec![] };
+    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender).allowances(sender).gas_call(gas_call)).unwrap();
+    let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
+    ctx.candidate_revision = 2;
+    let candidate = EvmAdapter.build_fee_replacement(&ctx, &f.candidate).unwrap();
+    let op = EvmAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&f.t.intent), &f.t.vctx(&ev)).unwrap();
+    let sig = sign_digest(&key(), candidate.signing_payloads[0].message_or_digest.as_slice());
+    let signed = EvmAdapter.assemble_signed_transaction(&candidate, &f.t.party.key, &[sig]).unwrap();
+    let verified = EvmAdapter.verify_signed_transaction(&signed, &candidate, &f.t.party.key).unwrap();
+    let reservation = release(&f.auth, &f.clock, &f.t.intent.intent_id, &candidate, &op.claims);
+    (candidate, verified, reservation)
+}
+
+/// Acknowledges every submission without handing it to the chain, so the
+/// earlier candidate already in the mempool is the one that executes.
+struct SwallowingClient(EvmSimulatorClient);
+
+impl ChainClient for SwallowingClient {
+    fn network_id(&self) -> NetworkId {
+        self.0.network_id()
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.0.sources()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        Ok(signed.chain_tx_id.clone())
+    }
+    fn evidence_for_tx(&self, s: &EvidenceSourceId, id: &ChainTxId, c: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_tx(s, id, c)
+    }
+    fn evidence_for_candidates(&self, s: &EvidenceSourceId, c: &[PossiblyIssued], k: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_candidates(s, c, k)
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+}
+
+#[test]
+fn replacement_is_broadcast_alongside_the_original_and_its_inclusion_invalidates_the_original() {
+    let f = fixture();
+    let b = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    let (cand2, ver2, res2) = replacement(&f);
+    // The same revision again, or the old revision, is not a replacement.
+    assert_eq!(b.submit(&fam, &f.candidate, &ver2, &profile).unwrap_err().code, ErrorCode::ScopeMismatch);
+    let rec = b.submit(&fam, &cand2, &ver2, &profile).unwrap();
+    assert_eq!(rec.candidate.candidate_id, cand2.candidate_id);
+    assert_eq!(rec.superseded.len(), 1);
+    assert_eq!(rec.superseded[0].candidate.candidate_id, f.candidate.candidate_id);
+    assert_eq!(rec.possibly_issued().len(), 2);
+    // Both may execute until the nonce is consumed: exposure counted once
+    // (mutually exclusive siblings), not released.
+    assert_eq!(outstanding(&f.auth, &f.clock, &f.t.asset.asset_id), Amount(AMOUNT));
+
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    assert_eq!(b.record(&fam).unwrap().unwrap().candidate.candidate_id, cand2.candidate_id);
+    f.sim.mine_blocks(2).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert!(matches!(f.auth.reservation(&res2).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(outstanding(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO);
+    assert_eq!(f.sim.balance(&DEST), AMOUNT, "paid exactly once");
+    // Resubmitting the included candidate is a no-op on a resolved family.
+    assert_eq!(b.submit(&fam, &cand2, &ver2, &profile).unwrap().lifecycle, LifecycleState::FinalizedSuccess);
+}
+
+#[test]
+fn replacement_when_the_original_executes_promotes_the_original() {
+    let f = fixture();
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    let real = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    real.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    // A broadcaster whose replacement never reaches the network.
+    let store = Arc::new(MemorySubmissionStore::new());
+    store.put(&real.record(&fam).unwrap().unwrap()).unwrap();
+    let b = broadcaster(&f, Arc::new(SwallowingClient(EvmSimulatorClient::new(f.sim.clone()))), store);
+    let (cand2, ver2, res2) = replacement(&f);
+    b.submit(&fam, &cand2, &ver2, &profile).unwrap();
+
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    let rec = b.record(&fam).unwrap().unwrap();
+    assert_eq!(rec.candidate.candidate_id, f.candidate.candidate_id, "the included original is current again");
+    assert_eq!(rec.superseded[0].candidate.candidate_id, cand2.candidate_id);
+    f.sim.mine_blocks(2).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert!(matches!(f.auth.reservation(&res2).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(f.sim.balance(&DEST), AMOUNT);
+}
+
+#[test]
+fn cancel_request_stops_rebroadcast_and_replacement_but_not_observation() {
+    let f = fixture();
+    let b = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    assert_eq!(b.request_cancel(&fam).unwrap_err().code, ErrorCode::NotFound);
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    let first = b.request_cancel(&fam).unwrap();
+    let at = first.cancel_requested_at.expect("recorded");
+    assert_eq!(b.request_cancel(&fam).unwrap().cancel_requested_at, Some(at), "idempotent");
+    assert_eq!(b.rebroadcast(&fam).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap_err().code, ErrorCode::Conflict, "a same-bytes retry is a broadcast too");
+    let (cand2, ver2, _) = replacement(&f);
+    assert_eq!(b.submit(&fam, &cand2, &ver2, &profile).unwrap_err().code, ErrorCode::Conflict);
+    // A request is not a guarantee: exposure stays, and the already sent
+    // bytes still land and are reported.
+    assert_eq!(outstanding(&f.auth, &f.clock, &f.t.asset.asset_id), Amount(AMOUNT));
+    f.sim.mine_blocks(3).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert_eq!(f.sim.balance(&DEST), AMOUNT);
 }

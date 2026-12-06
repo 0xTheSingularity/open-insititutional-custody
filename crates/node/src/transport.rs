@@ -5,9 +5,10 @@ use commonware_runtime::{Handle, IoBuf, Quota, Spawner as _, Supervisor as _, to
 use commonware_utils::ordered::Map;
 use ed25519_dalek::SigningKey;
 use oic_domain_types::*;
-use oic_membership::{AdminTrust, PeerClass, SignedRoster, roster_hash, validate_roster};
-use oic_peer_wire::{FrameKind, PaddingProfile, PeerFrameV1, RosterState};
-use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroUsize, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
+use oic_audit::AuditLog;
+use oic_membership::{AdminTrust, Node, PeerClass, SignedRoster, roster_hash, validate_roster};
+use oic_peer_wire::{FrameKind, Hello, PaddingProfile, PeerFrameV1};
+use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroUsize, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -27,7 +28,9 @@ const PREFIX_LEN: usize = 43;
 const HELLO: u8 = 0;
 const DATA: u8 = 1;
 
-/// Startup trust comes from local configuration, never a received peer record.
+/// Startup configuration for [`Transport::start`].
+///
+/// Trust comes from local configuration, never a received peer record.
 /// `previous`, when present, must be the caller's already-validated active roster
 /// (the same contract as membership::validate_roster). `genesis_hash` is the
 /// independently compared ceremony hash; `committed_roster_hash` is authority
@@ -44,6 +47,46 @@ pub struct Config {
     pub now: UnixSeconds,
     pub node_id: NodeId,
     pub transport_key: SigningKey,
+    /// Signer instance generation this node runs. A signer's net process
+    /// takes it from its own signer-core (`ipc::Client::identity`); other
+    /// roles use their roster `signer_instance_generation`. Start refuses a
+    /// value that differs from the roster (`StaleGeneration`).
+    pub generation: Epoch,
+    /// Verifier build hash this node measured for itself and advertises in
+    /// `Hello`. A signer's net process takes it from signer-core; a node with
+    /// no approved builds passes [`Hash32::ZERO`]. Start refuses a hash that is
+    /// not in the node's roster `approved_build_hashes` (`UnsupportedCapability`).
+    pub build_hash: Hash32,
+    /// Signed per-node journal (RFC 0003 §9). When present, start appends
+    /// `node.roster_applied` and every [`SendHandle::block`] appends
+    /// `peer.blocked`; start fails if the first append fails.
+    pub journal: Option<Arc<dyn AuditLog>>,
+}
+
+/// Generation and build hash a node without a signer-core advertises: its
+/// roster `signer_instance_generation` and first approved build, or
+/// `Hash32::ZERO` when it lists none. `None` if `node_id` is not in the roster.
+///
+/// Use it to fill [`Config::generation`] and [`Config::build_hash`] on a
+/// gateway, authority, witness, or extension node. A signer's net process
+/// must instead use what its signer-core measured (`ipc::Client::status`).
+pub fn unmeasured_identity(roster: &SignedRoster, node_id: &NodeId) -> Option<(Epoch, Hash32)> {
+    let node = roster.node(node_id)?;
+    Some((node.signer_instance_generation, node.approved_build_hashes.first().copied().unwrap_or(Hash32::ZERO)))
+}
+
+/// The `Hello` values a roster permits for one node: its pinned generation
+/// and any of its approved builds, or `Hash32::ZERO` when it lists none.
+fn permitted_hellos(node: &Node, epoch: u64, hash: Hash32) -> Vec<Hello> {
+    let builds = if node.approved_build_hashes.is_empty() { vec![Hash32::ZERO] } else { node.approved_build_hashes.clone() };
+    builds
+        .into_iter()
+        .map(|build_hash| Hello { roster_epoch: epoch, roster_hash: hash, generation: node.signer_instance_generation, build_hash })
+        .collect()
+}
+
+fn encode_hello(hello: &Hello, epoch: u64) -> OicResult<Vec<u8>> {
+    PeerFrameV1::encode_public(hello, epoch, FrameKind::Control, 256).map_err(|_| OicError::invalid_request("invalid roster convergence record"))
 }
 
 /// Authenticated node identity; contents remain untrusted to signer-core.
@@ -68,6 +111,12 @@ struct Stats {
     malformed_frames: AtomicU64,
     roster_mismatch_frames: AtomicU64,
     not_admitted_frames: AtomicU64,
+    hello_rejected: AtomicU64,
+    peers_blocked: AtomicU64,
+    blocked_frames: AtomicU64,
+    /// Last accepted `Hello` per peer, and peers blocked, as the actor sees them.
+    views: Mutex<BTreeMap<NodeId, Instant>>,
+    blocked: Mutex<BTreeSet<NodeId>>,
 }
 
 impl Stats {
@@ -78,6 +127,11 @@ impl Stats {
             malformed_frames: AtomicU64::new(0),
             roster_mismatch_frames: AtomicU64::new(0),
             not_admitted_frames: AtomicU64::new(0),
+            hello_rejected: AtomicU64::new(0),
+            peers_blocked: AtomicU64::new(0),
+            blocked_frames: AtomicU64::new(0),
+            views: Mutex::new(BTreeMap::new()),
+            blocked: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -96,12 +150,25 @@ impl Stats {
             malformed_frames: self.malformed_frames.load(Ordering::Relaxed),
             roster_mismatch_frames: self.roster_mismatch_frames.load(Ordering::Relaxed),
             not_admitted_frames: self.not_admitted_frames.load(Ordering::Relaxed),
+            hello_rejected: self.hello_rejected.load(Ordering::Relaxed),
+            peers_blocked: self.peers_blocked.load(Ordering::Relaxed),
+            blocked_frames: self.blocked_frames.load(Ordering::Relaxed),
+            handshake_failures: crate::handshake_failures(),
+            converged_peers: self.views.lock().unwrap().iter().filter(|(_, seen)| seen.elapsed() < CONVERGENCE_TTL).map(|(id, _)| id.clone()).collect(),
+            blocked_peers: self.blocked.lock().unwrap().clone(),
         }
     }
 }
 
-/// Totals since this transport started.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Drop, rejection, and connectivity totals since this transport started
+/// (RFC 0003 §9 observability), returned by [`Transport::stats`].
+///
+/// Use: poll it, or render it with [`TransportStats::prometheus`] for a
+/// metrics endpoint (the node API's `GET /v1/node/health` returns it as JSON).
+/// Labels are channel numbers and roster node ids only, never Class C or S
+/// content. `crates/node/tests/sockets.rs::real_socket_flood_on_one_channel_does_not_drop_another_channels_message`
+/// asserts a flood is counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct TransportStats {
     /// Arrivals dropped because the channel's inbound queue was full.
     pub inbound_dropped: BTreeMap<u64, u64>,
@@ -113,6 +180,55 @@ pub struct TransportStats {
     pub roster_mismatch_frames: u64,
     /// Frames the roster ACL or convergence state does not admit.
     pub not_admitted_frames: u64,
+    /// `Hello`s naming this roster but a generation or build the roster does
+    /// not permit for the sender (stale generation, unlisted build).
+    pub hello_rejected: u64,
+    /// Peers blocked through [`SendHandle::block`].
+    pub peers_blocked: u64,
+    /// Frames that arrived from a blocked peer before Commonware closed its
+    /// connection, and were discarded.
+    pub blocked_frames: u64,
+    /// Failed authenticated handshakes in this process (unknown key, foreign
+    /// namespace, clock skew), counted only once
+    /// [`crate::handshake_failure_layer`] is installed.
+    pub handshake_failures: u64,
+    /// Peers whose valid `Hello` arrived within the convergence TTL.
+    pub converged_peers: BTreeSet<NodeId>,
+    /// Peers blocked for the rest of this transport's lifetime.
+    pub blocked_peers: BTreeSet<NodeId>,
+}
+
+impl TransportStats {
+    /// Prometheus text exposition of these totals, with `oic_transport_`
+    /// metric names. Append it to the Commonware registry text from
+    /// [`Transport::metrics`] or serve it alone.
+    ///
+    /// ```
+    /// let text = oic_node::TransportStats::default().prometheus();
+    /// assert!(text.contains("oic_transport_malformed_frames_total 0"));
+    /// ```
+    pub fn prometheus(&self) -> String {
+        let mut out = String::new();
+        let mut counter = |name: &str, help: &str, rows: Vec<(String, u64)>| {
+            out.push_str(&format!("# HELP oic_transport_{name} {help}\n# TYPE oic_transport_{name} counter\n"));
+            for (labels, value) in rows {
+                out.push_str(&format!("oic_transport_{name}{labels} {value}\n"));
+            }
+        };
+        let per_channel = |m: &BTreeMap<u64, u64>| m.iter().map(|(c, n)| (format!("{{channel=\"{c}\"}}"), *n)).collect();
+        counter("inbound_dropped_total", "arrivals dropped because the channel inbound queue was full", per_channel(&self.inbound_dropped));
+        counter("events_dropped_total", "accepted messages dropped because the channel event queue was full", per_channel(&self.events_dropped));
+        counter("malformed_frames_total", "frames from unknown senders or with invalid size, version or padding", vec![(String::new(), self.malformed_frames)]);
+        counter("roster_mismatch_frames_total", "frames naming another roster epoch or hash (roster divergence)", vec![(String::new(), self.roster_mismatch_frames)]);
+        counter("not_admitted_frames_total", "frames refused by the channel ACL or convergence state", vec![(String::new(), self.not_admitted_frames)]);
+        counter("hello_rejected_total", "Hellos with a generation or build the roster does not permit", vec![(String::new(), self.hello_rejected)]);
+        counter("peers_blocked_total", "peers blocked by this node", vec![(String::new(), self.peers_blocked)]);
+        counter("handshake_failures_total", "failed authenticated p2p handshakes in this process", vec![(String::new(), self.handshake_failures)]);
+        counter("blocked_frames_total", "frames from blocked peers that were discarded", vec![(String::new(), self.blocked_frames)]);
+        out.push_str("# HELP oic_transport_converged_peers peers with a valid Hello within the convergence TTL\n# TYPE oic_transport_converged_peers gauge\n");
+        out.push_str(&format!("oic_transport_converged_peers {}\n", self.converged_peers.len()));
+        out
+    }
 }
 
 struct Policy {
@@ -124,6 +240,9 @@ struct Policy {
     identities: BTreeMap<ed25519::PublicKey, NodeId>,
     sizes: BTreeMap<u64, usize>,
     padding: PaddingProfile,
+    /// Exact `Hello` frame bodies each peer may send.
+    hellos: BTreeMap<ed25519::PublicKey, BTreeSet<Vec<u8>>>,
+    journal: Option<Arc<dyn AuditLog>>,
 }
 
 impl Policy {
@@ -178,7 +297,9 @@ pub struct SendHandle {
 
 impl SendHandle {
     /// Queue a named peer block without waiting on the networking reactor.
-    /// Commonware disconnects the authenticated transport key and applies its
+    /// With a configured journal the block is recorded as `peer.blocked`
+    /// (detail `peer=<node id>`); if that append fails the block still takes
+    /// effect and this returns `RecoveryRequired`. Commonware disconnects the authenticated transport key and applies its
     /// connection-block policy; the application router refuses it for the rest
     /// of this transport's lifetime. Queue refusal is an error, not a block.
     pub fn block(&self, to: &NodeId) -> OicResult<()> {
@@ -186,7 +307,15 @@ impl SendHandle {
             return Err(OicError::new(ErrorCode::PeerNotAdmitted, "block target is not an admitted remote node"));
         }
         self.commands.try_send(Command::Block { to: to.clone() })
-            .map_err(|_| OicError::new(ErrorCode::Conflict, "transport block queue unavailable"))
+            .map_err(|_| OicError::new(ErrorCode::Conflict, "transport block queue unavailable"))?;
+        Stats::bump(&self.policy.stats.peers_blocked, "peer blocked", 0);
+        match &self.policy.journal {
+            Some(journal) => journal
+                .append(self.policy.local.as_str(), "peer.blocked", BTreeMap::new(), Epoch(0), &format!("peer={to}"))
+                .map(|_| ())
+                .map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "peer block queued but its journal append failed")),
+            None => Ok(()),
+        }
     }
 
     /// Named recipient only. RosterMismatch means convergence is absent/stale;
@@ -216,10 +345,49 @@ impl SendHandle {
     }
 }
 
+/// Cloneable, `Send + Sync` handle that reads [`TransportStats`] and the
+/// metrics text after the transport itself moved into a bridge task.
+///
+/// Use: call [`Transport::stats_reader`] before handing the transport to
+/// `oic_service_signer_net::Bridge::new`, then give the reader to the
+/// operator API, which serves it at `GET /v1/node/health` and
+/// `GET /v1/node/metrics`. It keeps reading the final totals after the
+/// transport stops.
+#[derive(Clone)]
+pub struct StatsReader {
+    policy: Arc<Policy>,
+    metrics: Arc<Mutex<Context>>,
+}
+
+impl StatsReader {
+    /// Same as [`Transport::stats`].
+    pub fn stats(&self) -> TransportStats {
+        self.policy.stats.snapshot()
+    }
+
+    /// Same as [`Transport::metrics`].
+    pub fn metrics(&self) -> String {
+        let mut text = commonware_runtime::Metrics::encode(&*self.metrics.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        text.push_str(&self.stats().prometheus());
+        text
+    }
+
+    /// The validated roster this transport admits peers from.
+    pub fn roster(&self) -> &SignedRoster {
+        &self.policy.roster
+    }
+
+    /// This node's id.
+    pub fn node_id(&self) -> &NodeId {
+        &self.policy.local
+    }
+}
+
 pub struct Transport {
     sender: SendHandle,
     events: mpsc::Receiver<Event>,
     task: Option<Handle<()>>,
+    metrics: Arc<Mutex<Context>>,
 }
 
 impl Transport {
@@ -267,27 +435,32 @@ impl Transport {
         if local.transport_key.bytes.as_ref() != config.transport_key.verifying_key().as_bytes() {
             return Err(OicError::invalid_signature("local transport key does not match the roster"));
         }
+        if config.generation != local.signer_instance_generation {
+            return Err(OicError::new(ErrorCode::StaleGeneration, "local generation differs from the roster"));
+        }
+        let epoch = config.roster.body.roster_epoch;
+        let own = Hello { roster_epoch: epoch, roster_hash: hash, generation: config.generation, build_hash: config.build_hash };
+        if !permitted_hellos(local, epoch, hash).contains(&own) {
+            return Err(OicError::unsupported("local build hash is not approved for this node"));
+        }
         if config.roster.body.nodes.len() > 64 || config.roster.body.channel_acl.len() > 64 {
             return Err(OicError::invalid_request("transport supports at most 64 nodes and 64 channels"));
         }
-        let hello = PeerFrameV1::encode_public(
-            &RosterState { roster_epoch: config.roster.body.roster_epoch, roster_hash: hash },
-            config.roster.body.roster_epoch,
-            FrameKind::Control,
-            256,
-        )
-        .map_err(|_| OicError::invalid_request("invalid roster convergence record"))?;
+        let hello = encode_hello(&own, epoch)?;
         let sizes: BTreeMap<_, _> =
             config.roster.body.channel_acl.iter().map(|acl| (acl.channel, (acl.max_message_size as usize).min(MAX_MESSAGE_SIZE))).collect();
-        if sizes.get(&0).is_none_or(|limit| *limit < hello.len()) {
-            return Err(OicError::invalid_request("control ACL must allow the bounded convergence record"));
-        }
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         let mut peers = BTreeMap::new();
         let mut identities = BTreeMap::new();
+        let mut hellos = BTreeMap::new();
         for node in &config.roster.body.nodes {
             let key = ed25519::PublicKey::decode(node.transport_key.bytes.as_slice()).map_err(|_| OicError::invalid_request("invalid transport public key"))?;
+            let permitted = permitted_hellos(node, epoch, hash).iter().map(|h| encode_hello(h, epoch)).collect::<OicResult<BTreeSet<_>>>()?;
+            if permitted.iter().any(|h| sizes.get(&0).is_none_or(|limit| *limit < h.len())) {
+                return Err(OicError::invalid_request("control ACL must allow the bounded convergence record"));
+            }
+            hellos.insert(key.clone(), permitted);
             peers.insert(node.node_id.clone(), key.clone());
             identities.insert(key.clone(), node.node_id.clone());
             let entry = (key, Address::from(node.address));
@@ -317,17 +490,48 @@ impl Transport {
         let primary: Map<_, _> = primary.try_into().map_err(|_| OicError::invalid_request("duplicate primary transport key"))?;
         let secondary: Map<_, _> = secondary.try_into().map_err(|_| OicError::invalid_request("duplicate secondary transport key"))?;
         let stats = Stats::new(config.roster.body.channel_acl.iter().map(|acl| acl.channel));
-        let policy = Arc::new(Policy { stats, roster: config.roster, local: config.node_id, hash, peers, identities, sizes, padding });
+        if let Some(journal) = &config.journal {
+            journal
+                .append(config.node_id.as_str(), "node.roster_applied", BTreeMap::from([("roster".into(), hash)]), Epoch(0), "")
+                .map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "node journal unavailable"))?;
+        }
+        let policy = Arc::new(Policy {
+            stats,
+            roster: config.roster,
+            local: config.node_id,
+            hash,
+            peers,
+            identities,
+            sizes,
+            padding,
+            hellos,
+            journal: config.journal,
+        });
         let (commands, receive) = mpsc::channel(QUEUE_SIZE);
         let (events, event_receive) = mpsc::channel(QUEUE_SIZE);
         let actor_policy = policy.clone();
+        let metrics = Arc::new(Mutex::new(context.child("metrics")));
         let task = context.spawn(move |context| run(context, lookup, AddressableTrackedPeers::new(primary, secondary), actor_policy, hello, receive, events));
-        Ok(Self { sender: SendHandle { commands, policy }, events: event_receive, task: Some(task) })
+        Ok(Self { sender: SendHandle { commands, policy }, events: event_receive, task: Some(task), metrics })
     }
 
-    /// Drop and rejection totals since start.
+    /// Drop, rejection, and connectivity totals since start; see [`TransportStats`].
     pub fn stats(&self) -> TransportStats {
         self.sender.policy.stats.snapshot()
+    }
+
+    /// Prometheus text for this node: the Commonware runtime registry
+    /// (including p2p handshake counters such as `handshakes_blocked` and
+    /// per-channel rate limiting) followed by [`TransportStats::prometheus`].
+    /// Serve it from an operator-only endpoint.
+    pub fn metrics(&self) -> String {
+        self.stats_reader().metrics()
+    }
+
+    /// A cloneable reader of [`Transport::stats`] and [`Transport::metrics`]
+    /// that outlives a moved transport; see [`StatsReader`].
+    pub fn stats_reader(&self) -> StatsReader {
+        StatsReader { policy: self.sender.policy.clone(), metrics: self.metrics.clone() }
     }
 
     pub fn sender(&self) -> SendHandle {
@@ -398,6 +602,14 @@ fn next_fair<'a>(queues: &'a mut [mpsc::Receiver<Incoming>], next: &'a mut usize
     })
 }
 
+/// Whether `payload` decodes as a `Hello` for this roster (any generation/build).
+fn is_hello_for(payload: &[u8], epoch: u64, hash: Hash32) -> bool {
+    PeerFrameV1::decode(payload, epoch, FrameKind::Control, 256)
+        .ok()
+        .and_then(|frame| oic_canonical_encoding::from_canonical_bytes::<Hello>(frame.body()).ok())
+        .is_some_and(|h| h.roster_epoch == epoch && h.roster_hash == hash)
+}
+
 fn converged(peers: &BTreeMap<NodeId, Instant>, peer: &NodeId) -> bool {
     peers.get(peer).is_some_and(|seen| seen.elapsed() < CONVERGENCE_TTL)
 }
@@ -430,13 +642,19 @@ async fn run(
         inbound_queues.push(queue);
         let hello_incoming = hello_incoming.clone();
         let counters = policy.clone();
-        // Every valid Hello is these exact bytes; anything else, including a
-        // frame that only claims the Hello variant, goes to the data queue.
-        let canonical_hello: Vec<u8> = policy.packet(HELLO, &hello).as_ref().to_vec();
+        // Every valid Hello is one of the sender's exact permitted packets;
+        // anything else, including a frame that only claims the Hello
+        // variant, goes to the data queue.
+        let canonical_hellos: BTreeMap<ed25519::PublicKey, BTreeSet<Vec<u8>>> = policy
+            .hellos
+            .iter()
+            .map(|(key, bodies)| (key.clone(), bodies.iter().map(|b| policy.packet(HELLO, b).as_ref().to_vec()).collect()))
+            .collect();
         workers.push(context.child("inbound").with_attribute("channel", channel).spawn(move |_| async move {
             while let Ok((from, bytes)) = receiver.recv().await {
                 // A busy consumer drops this channel's arrivals only.
-                let queue = if channel == 0 && bytes.as_ref() == canonical_hello.as_slice() { &hello_incoming } else { &incoming };
+                let hello = channel == 0 && canonical_hellos.get(&from).is_some_and(|set| set.contains(bytes.as_ref()));
+                let queue = if hello { &hello_incoming } else { &incoming };
                 if queue.try_send(Incoming { from, channel, bytes }).is_err() {
                     Stats::bump(&counters.stats.inbound_dropped[&channel], "inbound queue full, arrival dropped", channel);
                 }
@@ -459,7 +677,7 @@ async fn run(
     let mut next_queue = 0;
     let mut network_task = network.start();
     let mut network_finished = false;
-    let mut views = BTreeMap::new();
+    let mut views: BTreeMap<NodeId, Instant> = BTreeMap::new();
     let mut blocked = BTreeSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -495,6 +713,8 @@ async fn run(
                 Some(Command::Block { to }) => {
                     views.remove(&to);
                     blocked.insert(to.clone());
+                    policy.stats.views.lock().unwrap().remove(&to);
+                    policy.stats.blocked.lock().unwrap().insert(to.clone());
                     if !oracle.block(policy.peers[&to].clone()).accepted() { break; }
                 }
                 Some(Command::Shutdown) | None => break,
@@ -505,7 +725,10 @@ async fn run(
                     Stats::bump(&stats.malformed_frames, "frame from unknown sender", inbound.channel);
                     continue;
                 };
-                if blocked.contains(from) { continue; }
+                if blocked.contains(from) {
+                    Stats::bump(&stats.blocked_frames, "frame from a blocked peer", inbound.channel);
+                    continue;
+                }
                 let bytes = inbound.bytes.as_ref();
                 let limit = policy.sizes[&inbound.channel];
                 if bytes.len() < PREFIX_LEN || bytes.len() > PREFIX_LEN + limit || bytes[..2] != 1u16.to_be_bytes() {
@@ -515,14 +738,24 @@ async fn run(
                 if bytes[3..11] != policy.roster.body.roster_epoch.to_be_bytes() || bytes[11..43] != policy.hash.0 {
                     Stats::bump(&stats.roster_mismatch_frames, "frame for another roster", inbound.channel);
                     views.remove(from);
+                    stats.views.lock().unwrap().remove(from);
                     continue;
                 }
                 let payload = &bytes[PREFIX_LEN..];
                 match bytes[2] {
                     HELLO if inbound.channel == 0
-                        // Exact canonical expected bytes: no arbitrary control
-                        // body or additional allocation is accepted internally.
-                        && payload == hello => { views.insert(from.clone(), Instant::now()); }
+                        // Exact permitted bytes for this sender: no arbitrary
+                        // control body or allocation is accepted internally.
+                        && policy.hellos.get(&inbound.from).is_some_and(|set| set.contains(payload)) => {
+                        let now = Instant::now();
+                        views.insert(from.clone(), now);
+                        stats.views.lock().unwrap().insert(from.clone(), now);
+                    }
+                    // Right roster, but a generation or build the roster does
+                    // not permit for this sender: never converges.
+                    HELLO if inbound.channel == 0 && is_hello_for(payload, policy.roster.body.roster_epoch, policy.hash) => {
+                        Stats::bump(&stats.hello_rejected, "Hello with a stale generation or unlisted build", inbound.channel);
+                    }
                     DATA if policy.roster.allows(inbound.channel, from, &policy.local)
                         && (inbound.channel == 0 || converged(&views, from)) => {
                         let payload = match padding_kind(inbound.channel) {

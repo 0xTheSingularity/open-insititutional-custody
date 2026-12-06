@@ -41,8 +41,13 @@ import {
   ActivityView,
 } from "@/components/workbench";
 import { TransferComposer } from "@/components/transfer-composer";
-import { AdministrationView } from "@/components/administration";
+import { AdministrationView, sectionsFor } from "@/components/administration";
 import { CustodyWorkspace } from "@/components/custody-workspace";
+import { SignIn } from "@/components/sign-in";
+import { Input } from "@/components/ui/input";
+import { useRouter } from "next/navigation";
+import { roleLabels } from "@/lib/roles";
+import type { Principal } from "@/lib/auth";
 import {
   Sheet,
   SheetContent,
@@ -52,6 +57,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import type { Snapshot, Preview } from "@/lib/contracts";
+import { LogOut, Search } from "lucide-react";
 
 class RequestError extends Error {
   constructor(
@@ -136,8 +142,15 @@ export default function Console() {
         pathname.startsWith(`${item.href}/`) ||
         (item.href === "/operations" && pathname.startsWith("/cases/")),
     ) ?? navigation[0];
+  const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const [data, setData] = useState<Snapshot | null>(null);
+  const [session, setSession] = useState<{
+    bootstrap_required: boolean;
+    principal: Principal | null;
+  } | null>(null);
+  const [demoMode, setDemoMode] = useState(false);
+  const [search, setSearch] = useState("");
   const [custodyConnected, setCustodyConnected] = useState(false);
   const [custodyRefresh, setCustodyRefresh] = useState(0);
   const demo = data?.mode === "demo";
@@ -188,11 +201,35 @@ export default function Console() {
 
   const reload = useCallback(async () => {
     await perform(async () => {
+      // Local mode: establish the console session first. The public sample
+      // has no sign-in and answers the session route with 403.
+      let current: typeof session = null;
+      try {
+        current = await api<NonNullable<typeof session>>("session");
+        setSession(current);
+      } catch (error) {
+        if (error instanceof RequestError && error.status === 403) setDemoMode(true);
+        else throw error;
+      }
+      if (current && !current.principal) {
+        setData(null);
+        return;
+      }
       setData(await api<Snapshot>("setup"));
       setCustodyRefresh((value) => value + 1);
       setStale(false);
     });
   }, [perform]);
+
+  const signOut = useCallback(async () => {
+    await perform(async () => {
+      await api("session/logout", "POST", {});
+      setSession({ bootstrap_required: false, principal: null });
+      setData(null);
+    });
+  }, [perform]);
+  const principal = session?.principal ?? null;
+  const canAdmin = sectionsFor(principal).length > 0;
 
   useEffect(() => {
     void reload();
@@ -214,6 +251,8 @@ export default function Console() {
           ? "Transfer details"
           : pathname.startsWith("/cases/")
             ? "Operational case"
+            : pathname === "/search"
+              ? "Search"
             : pathname.startsWith("/vaults/")
               ? "Vault details"
               : pathname === "/readiness"
@@ -222,9 +261,11 @@ export default function Console() {
                   ? "Workspace setup"
                   : current.label;
 
-  const links = navigation.map((item, index) => (
+  const links = navigation
+    .filter((item) => item.href !== "/administration" || demo || canAdmin)
+    .map((item, index, shown) => (
     <Fragment key={item.href}>
-      {(index === 0 || index === 7) && (
+      {(index === 0 || shown[index - 1]?.href === "/activity") && (
         <p className="console-nav-heading">
           {index === 0 ? "Operations" : "Workspace"}
         </p>
@@ -241,6 +282,14 @@ export default function Console() {
       </Button>
     </Fragment>
   ));
+
+  if (!demoMode && session && !session.principal)
+    return (
+      <SignIn
+        bootstrapRequired={session.bootstrap_required}
+        onSignedIn={() => void reload()}
+      />
+    );
 
   return (
     <>
@@ -331,7 +380,49 @@ export default function Console() {
                 ? "Local simulators"
                 : "Local test"}
           </Badge>
+          {!demo && principal && (
+            <form
+              role="search"
+              className="hidden items-center gap-2 md:flex"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (search.trim())
+                  router.push(`/search?q=${encodeURIComponent(search.trim())}`);
+              }}
+            >
+              <Search className="size-4 text-muted-foreground" aria-hidden="true" />
+              <Input
+                aria-label="Search references, intents, transactions, vaults, destinations, cases and events"
+                placeholder="Search everything you can see"
+                className="h-9 w-64"
+                maxLength={160}
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </form>
+          )}
+          {principal && (
+            <span className="hidden max-w-72 flex-col text-right leading-tight lg:flex">
+              <span className="truncate text-foreground">{principal.display_name}</span>
+              <span className="truncate text-muted-foreground">
+                {principal.roles.map((r) => roleLabels[r]).join(" + ")}
+                {principal.vaults.includes("*") ? " · all vaults" : ` · ${principal.vaults.join(", ")}`}
+              </span>
+            </span>
+          )}
           <ThemeToggle />
+          {principal && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9 gap-2"
+              onClick={() => void signOut()}
+              disabled={busy}
+            >
+              <LogOut aria-hidden="true" />
+              Sign out
+            </Button>
+          )}
         </header>
         <main
           id="main"
@@ -434,6 +525,7 @@ export default function Console() {
             <>
               {!demo && operator && (
                 <CustodyWorkspace
+                  principal={principal}
                   pathname={pathname}
                   refreshKey={custodyRefresh}
                   onConnection={setCustodyConnected}
@@ -509,6 +601,7 @@ export default function Console() {
               )}
               {current.href === "/administration" && (
                 <AdministrationView
+                  principal={principal}
                   snapshot={data}
                   section={pathname.split("/")[2]}
                 />
@@ -516,7 +609,12 @@ export default function Console() {
               {pathname === "/setup" && (
                 <SetupView
                   snapshot={data}
-                  disabled={busy || stale || demo}
+                  disabled={
+                    busy ||
+                    stale ||
+                    demo ||
+                    !principal?.capabilities.includes("config.request")
+                  }
                   onCreate={(name) =>
                     perform(async () => {
                       const saved = await api<Snapshot>("workspace", "PUT", {

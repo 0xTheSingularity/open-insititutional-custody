@@ -22,6 +22,9 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, watch};
 
+/// How long an accepted approval is resubmitted until it is finalized.
+const APPROVAL_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Provision an unpredictable session token outside this router, retain only
 /// its SHA-256 here, and use an HttpOnly cookie or an Authorization bearer.
 /// `None` cannot submit approvals; `Some` binds approval intake to that exact
@@ -35,6 +38,7 @@ pub struct NodeApi {
     history: FinalizedReader,
     progress: watch::Receiver<FinalizedSnapshot>,
     proposer: Option<oic_replicated_authority::Proposer>,
+    forward: Option<crate::submit::ProposalClient>,
     executor: Executor,
     credentials: BTreeMap<Hash32, Option<CredentialId>>,
     origin: HeaderValue,
@@ -77,6 +81,7 @@ impl NodeApi {
             history: runtime.history.clone(),
             progress: runtime.progress.clone(),
             proposer: runtime.proposer.clone(),
+            forward: None,
             executor,
             credentials: sessions,
             origin,
@@ -85,11 +90,31 @@ impl NodeApi {
         })
     }
 
+    /// On a node that is not a replica, forward accepted approvals to a D2
+    /// replica through `client` instead of refusing them with 403 (RFC 0003
+    /// §15.5 step 6). The node must hold the `Gateway` role, and the host must
+    /// pass its channel-12 events to `ProposalClient::deliver`. The local
+    /// preflight still runs first; the replica preflights again and every
+    /// replica re-executes. A replica's own proposer takes precedence.
+    ///
+    /// On either path `202 Accepted` means the grant passed preflight and this
+    /// node now resubmits it with `Submitter::submit_until` until it is
+    /// finalized, for up to two minutes, so a dropped request or a nullified
+    /// view does not lose it. Each such approval holds one of the eight intake
+    /// workers until then (a ninth concurrent one is `429`). Approvers read the
+    /// outcome from `/v1/node/log`; re-posting a grant that is already ordered
+    /// is refused by the preflight with `409`.
+    pub fn with_forwarding(mut self, client: crate::submit::ProposalClient) -> Self {
+        self.forward = Some(client);
+        self
+    }
+
     pub fn router(self) -> Router {
         let api = Arc::new(self);
         Router::new()
             .route("/v1/node/log", get(log).options(preflight))
             .route("/v1/node/approvals", post(approve).options(preflight))
+            .route("/v1/node/approvals/{intent_id}", get(approvals).options(preflight))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(api.clone(), security_headers))
             .with_state(api)
@@ -198,6 +223,40 @@ async fn log(
     Ok(Json(page).into_response())
 }
 
+/// `GET /v1/node/approvals/{intent_id}`: the approvals recorded for one
+/// intent on the finalized log (RFC 0003 §13.2), as of the follower's latest
+/// finalized floor.
+///
+/// Any node credential may read. Answers 200 with
+/// `{"floor": {height, digest}, "approvals": [RecordedApproval]}`, ordered by
+/// credential id (empty when none are recorded), 400 for a malformed intent
+/// id, and 503 before the follower has finalized anything. The test
+/// `services/signer-net/tests/consensus.rs::four_replicas_and_late_keyless_signer_finalize_catch_up_and_reopen` reads both grants back.
+async fn approvals(
+    State(api): State<Arc<NodeApi>>,
+    headers: HeaderMap,
+    axum::extract::Path(intent_id): axum::extract::Path<String>,
+) -> Result<Response, ApiError> {
+    api.credential(&headers)?;
+    let intent_id = IntentId::new(intent_id).ok_or(ApiError(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest))?;
+    if api.progress.has_changed().is_err() {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
+    }
+    let snapshot = api.progress.borrow().clone();
+    if snapshot.floor.height == 0 {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
+    }
+    let recorded: Vec<_> = snapshot
+        .state
+        .authority
+        .ordered_approvals
+        .as_ref()
+        .and_then(|a| a.grants.get(&intent_id))
+        .map(|grants| grants.values().cloned().collect())
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({ "floor": { "height": snapshot.floor.height, "digest": snapshot.floor.digest }, "approvals": recorded })).into_response())
+}
+
 async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Response, ApiError> {
     // Refuse unauthenticated and read-only sessions before reading or decoding
     // their bodies, not merely before the more expensive native preflight.
@@ -213,6 +272,7 @@ async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Re
     if grant.body.approver_credential_id != identity {
         return Err(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch));
     }
+    let intent = grant.body.intent_id.clone();
     if api.progress.has_changed().is_err() {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
     }
@@ -220,16 +280,29 @@ async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Re
     if snapshot.floor.height == 0 {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
     }
-    let proposer = api.proposer.clone().ok_or(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch))?;
+    let submitter = match (api.proposer.clone(), api.forward.clone()) {
+        (Some(proposer), _) => crate::submit::Submitter::Replica(proposer),
+        (None, Some(client)) => crate::submit::Submitter::Gateway(client),
+        (None, None) => return Err(ApiError(StatusCode::FORBIDDEN, ErrorCode::ScopeMismatch)),
+    };
     let permit = api.workers.clone().try_acquire_owned().map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, ErrorCode::Conflict))?;
     let executor = api.executor.clone();
     let now = api.clock.now();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let command = tokio::task::spawn_blocking(move || {
         executor.execute((*snapshot.state).clone(), std::slice::from_ref(&command), now)?;
-        proposer.submit(vec![command])
+        Ok::<_, OicError>(command)
     })
     .await
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::AuthorityUnavailable))??;
+    let progress = api.progress.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let ordered = move |state: &oic_replicated_authority::ReplicatedState| {
+            state.authority.ordered_approvals.as_ref().is_some_and(|a| a.grants.get(&intent).is_some_and(|grants| grants.contains_key(&identity)))
+        };
+        // The outcome is only ever read from the finalized log, by this task
+        // and by the approver; a deadline here leaves nothing half-applied.
+        let _ = submitter.submit_until(vec![command], &progress, ordered, APPROVAL_DEADLINE).await;
+    });
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "accepted": true }))).into_response())
 }

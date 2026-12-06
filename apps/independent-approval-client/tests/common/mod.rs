@@ -103,12 +103,16 @@ pub fn policy(asset: &AssetId, signers: &[u8]) -> PolicyBundle {
             approval_roles: vec![ApprovalRole::TreasuryApprover, ApprovalRole::SecurityApprover],
             exclude_proposer: true,
             operating_window: None,
+            vault_tiers: vec![],
+            rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: vec![],
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(4),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     b.administrative_signatures = admin_signatures(policy_hash(&b).unwrap(), signers);
@@ -212,6 +216,8 @@ fn wallet(profile: &ChainProfile, key: &KeyDescriptor, address: Vec<u8>, display
 // ---------------------------------------------------------------------------
 
 pub const EVM_CHAIN_ID: u64 = 11_155_111;
+/// Genesis hash the EVM test profile binds (with the chain id).
+pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
 
 pub fn token_contract() -> [u8; 20] {
     [0xc0; 20]
@@ -234,7 +240,7 @@ pub fn evm_profile() -> ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
-        network_binding: oic_adapter_evm::network_binding_for_chain_id(EVM_CHAIN_ID),
+        network_binding: oic_adapter_evm::network_binding(EVM_CHAIN_ID, EVM_GENESIS_HASH, oic_adapter_evm::EvmFeeModel::L1).unwrap(),
         display_name: "Sepolia".into(),
         accepted_versions: vec![oic_adapter_evm::VERSION_TYPE2.to_string()],
         finality_commitment: "finalized".into(),
@@ -289,9 +295,25 @@ pub fn evm_package(amount: u128, mode: ApprovalMode, paid_to: Option<[u8; 20]>) 
     items.insert(nonce_key(&sender), Bytes(5u64.to_be_bytes().to_vec()));
     items.insert(KEY_BASE_FEE.to_string(), Bytes(10_000_000_000u128.to_be_bytes().to_vec()));
     items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
-    items.insert(KEY_GAS_LIMIT.to_string(), Bytes(65_000u64.to_be_bytes().to_vec()));
     items.insert(KEY_CHAIN_ID.to_string(), Bytes(EVM_CHAIN_ID.to_be_bytes().to_vec()));
-    items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    // Plain (non-proxy) token code; `code:` is its keccak256.
+    let token_code = b"OIC test ERC-20 runtime code".to_vec();
+    items.insert(code_key(&token_contract()), Bytes(oic_adapter_evm::code_hash(&token_code).to_vec()));
+    items.insert(code_bytes_key(&token_contract()), Bytes(token_code));
+    // Network identity, sender code, proxy slots and the exact-call gas
+    // estimate the EVM adapter requires (audit 0001-08). An estimate of
+    // 54,166 gives the 65,000 gas limit (estimate + 20%).
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(EVM_GENESIS_HASH.to_vec()));
+    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    // No outstanding allowances, as of the evidence block (height 1000, hash [7; 32]).
+    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
+    items.insert(allowances_key(&sender), Bytes(oic_canonical_encoding::canonical_bytes(&inventory).unwrap()));
+    for (slot, _) in PROXY_SLOTS {
+        items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
+    }
+    let call = oic_adapter_evm::transfer_call(&asset.asset, &paid_to.unwrap_or_else(evm_dest_address), amount).unwrap();
+    let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
     let evidence = EvidenceBundle {
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),

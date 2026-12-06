@@ -185,9 +185,10 @@ risk against this code.
 - **No production ECDSA signing backend for EVM.** The EVM path uses a
   development single-key secp256k1 backend
   (`services/local-stack/src/provision.rs:195-196`); it is 1-of-1 and provides no
-  threshold security. The pinned production ECDSA candidate, `cggmp24`
-  (LFDT-Lockness), is **not integrated** (`handoff.md:58`;
-  `docs/getting-started.md:132`). Solana's FROST ed25519 2-of-3 threshold path
+  threshold security. A t-of-n threshold ECDSA provider over `cggmp24`
+  0.7.0 (LFDT-Lockness) exists (`crates/crypto-provider-cggmp24-secp256k1`)
+  but is not provisioned by the stack, and cggmp24 has no published audit:
+  not audited; never use with real funds. Solana's FROST ed25519 2-of-3 threshold path
   (`services/local-stack/src/provision.rs:179,210-212`;
   `crates/crypto-provider-frost-ed25519/src/lib.rs:4,13,551`) is real threshold
   signing, but is exercised against simulators, not a live chain.

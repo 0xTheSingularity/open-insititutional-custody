@@ -103,18 +103,46 @@ fn recovery(detail: impl Into<String>) -> OicError {
 /// Snapshots are bounded by the canonical decoder limits (4 MiB, 65 536
 /// items); a commit that would exceed them is refused rather than written
 /// unreadable.
+///
+/// Intents, approval grants, and policy in a snapshot are Class C (RFC 0003
+/// §8.1). A network node opens its store with [`FileAuthorityStore::open_sealed`],
+/// which encrypts every snapshot with an [`oic_at_rest::AtRestKey`];
+/// [`FileAuthorityStore::open`] writes plaintext and refuses a sealed snapshot.
 pub struct FileAuthorityStore {
     path: PathBuf,
     state: Mutex<AuthorityState>,
+    key: Option<oic_at_rest::AtRestKey>,
 }
+
+/// Purpose label authenticated into every sealed authority snapshot.
+pub const SEALED_SNAPSHOT_PURPOSE: &str = "OIC/AT_REST/authority-snapshot/v1";
 
 impl FileAuthorityStore {
     /// Open (or create) the snapshot at `path`. Refuses when the snapshot's
     /// commit sequence is below the sidecar high-water mark or below
     /// `expected_min_commit_sequence`.
     pub fn open(path: impl AsRef<Path>, expected_min_commit_sequence: Option<u64>) -> OicResult<Self> {
-        let path = path.as_ref().to_path_buf();
-        let state = load_snapshot(&path)?;
+        Self::open_keyed(path.as_ref(), expected_min_commit_sequence, None)
+    }
+
+    /// Open (or create) an encrypted snapshot at `path`, with the same
+    /// rollback checks as [`FileAuthorityStore::open`].
+    ///
+    /// Every commit is written sealed under `key` (XChaCha20-Poly1305, purpose
+    /// [`SEALED_SNAPSHOT_PURPOSE`]), so the authenticated encryption also
+    /// detects any modified byte. A snapshot sealed under another key, a
+    /// modified one, or a plaintext snapshot (which would let someone with
+    /// file access swap in unauthenticated state) fails with
+    /// `RecoveryRequired`. `services/node-runner` opens the D1 authority this
+    /// way with the node's `storage.key`; the test
+    /// `sealed_store_never_writes_class_c_plaintext_and_needs_its_key` shows it.
+    pub fn open_sealed(path: impl AsRef<Path>, expected_min_commit_sequence: Option<u64>, key: oic_at_rest::AtRestKey) -> OicResult<Self> {
+        Self::open_keyed(path.as_ref(), expected_min_commit_sequence, Some(key))
+    }
+
+    fn open_keyed(path: &Path, expected_min_commit_sequence: Option<u64>, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
+        let path = path.to_path_buf();
+        let state = load_snapshot(&path, key.as_ref())?;
         let hwm = read_hwm(&path)?;
         let floor = hwm.max(expected_min_commit_sequence.unwrap_or(0));
         if state.commit_sequence < floor {
@@ -123,15 +151,35 @@ impl FileAuthorityStore {
                 state.commit_sequence
             )));
         }
-        Ok(FileAuthorityStore { path, state: Mutex::new(state) })
+        Ok(FileAuthorityStore { path, state: Mutex::new(state), key })
     }
 
     /// Open, additionally requiring the snapshot to be at least as new as an
     /// independently held, authority-signed checkpoint, and identical to it
     /// at the same commit sequence.
     pub fn open_with_witness(path: impl AsRef<Path>, witness: &SignedCheckpoint, authority_pubkey: &VerifyingKey) -> OicResult<Self> {
+        Self::open_keyed_with_witness(path.as_ref(), witness, authority_pubkey, None)
+    }
+
+    /// Open a sealed snapshot (as [`FileAuthorityStore::open_sealed`]) with
+    /// the witness checks of [`FileAuthorityStore::open_with_witness`].
+    ///
+    /// Use this for an authority whose state is Class C at rest and whose
+    /// rollback floor is held by a witness: `services/node-runner` opens the
+    /// D1 authority this way with its `storage.key` and the witness's
+    /// retained checkpoint.
+    pub fn open_sealed_with_witness(
+        path: impl AsRef<Path>,
+        witness: &SignedCheckpoint,
+        authority_pubkey: &VerifyingKey,
+        key: oic_at_rest::AtRestKey,
+    ) -> OicResult<Self> {
+        Self::open_keyed_with_witness(path.as_ref(), witness, authority_pubkey, Some(key))
+    }
+
+    fn open_keyed_with_witness(path: &Path, witness: &SignedCheckpoint, authority_pubkey: &VerifyingKey, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
         verify_checkpoint(witness, authority_pubkey)?;
-        let store = Self::open(path, Some(witness.body.commit_sequence))?;
+        let store = Self::open_keyed(path, Some(witness.body.commit_sequence), key)?;
         {
             let st = store.state.lock();
             if st.commit_sequence == witness.body.commit_sequence && state_hash(&st)? != witness.body.state_hash {
@@ -155,6 +203,10 @@ impl FileAuthorityStore {
         if !is_canonical(&bytes) {
             return Err(unavailable("state exceeds canonical snapshot limits"));
         }
+        let bytes = match &self.key {
+            Some(key) => oic_at_rest::seal(key, SEALED_SNAPSHOT_PURPOSE, &bytes)?,
+            None => bytes,
+        };
         write_atomic(&self.path, &bytes)?;
         let hwm = read_hwm(&self.path)?.max(state.commit_sequence);
         write_atomic(&hwm_path(&self.path), hwm.to_string().as_bytes())
@@ -184,9 +236,15 @@ fn hwm_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn load_snapshot(path: &Path) -> OicResult<AuthorityState> {
+fn load_snapshot(path: &Path, key: Option<&oic_at_rest::AtRestKey>) -> OicResult<AuthorityState> {
     match fs::read(path) {
         Ok(bytes) => {
+            let bytes = match (oic_at_rest::is_sealed(&bytes), key) {
+                (true, Some(key)) => oic_at_rest::open(key, SEALED_SNAPSHOT_PURPOSE, &bytes)?,
+                (true, None) => return Err(recovery("snapshot is sealed; open it with its at-rest key")),
+                (false, Some(_)) => return Err(recovery("snapshot is plaintext but this store is sealed")),
+                (false, None) => bytes,
+            };
             let file: SnapshotFile = from_canonical_bytes(&bytes).map_err(|e| recovery(format!("snapshot unreadable: {}", e.detail)))?;
             match file.format.as_str() {
                 SNAPSHOT_FORMAT => Ok(file.state),

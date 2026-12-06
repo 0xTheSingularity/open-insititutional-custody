@@ -275,12 +275,16 @@ fn policy() -> PolicyBundle {
             approval_roles: vec![ApprovalRole::Automated],
             exclude_proposer: true,
             operating_window: None,
+            vault_tiers: vec![],
+            rolling_native_fee_limits: vec![],
+            allowed_authenticator_aaguids: vec![],
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
         max_evidence_age_seconds: 60,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).expect("policy hash");

@@ -34,7 +34,7 @@ pub const ADAPTER_ID: &str = "solana";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-solana/", env!("CARGO_PKG_VERSION"), "/verifier/strict-legacy-v0-sol-transfer-spl-transferchecked-ata-v1");
+    concat!("oic-adapter-solana/", env!("CARGO_PKG_VERSION"), "/verifier/strict-legacy-v0-sol-transfer-spl-transferchecked-ata-mint-evidence-v2");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 pub const VERSION_LEGACY: &str = "legacy";
@@ -305,6 +305,33 @@ fn check_destination_token_account(ev: &EvidenceBundle, account: &Pubkey, mint: 
     Ok(Some(ta))
 }
 
+/// Data length of an original SPL Token mint account.
+pub const SPL_MINT_LEN: u64 = 82;
+
+/// RFC 0001 §10.3 token program ownership: the mint account itself, read at
+/// the evidence state, must be an initialized 82-byte mint owned by the
+/// registered token program with the registered decimals. The registry alone
+/// is not evidence of what the chain holds at that address.
+fn check_mint_evidence(ev: &EvidenceBundle, mint: &Pubkey, program: &Pubkey, decimals: u8) -> OicResult<()> {
+    let m = get_mint(ev, mint)?;
+    if m.owner_program.as_slice() != program {
+        return Err(OicError::unverifiable("mint account is not owned by the registered token program"));
+    }
+    if m.data_len != SPL_MINT_LEN {
+        return Err(OicError::unsupported(format!(
+            "mint account data is {} bytes, not an {SPL_MINT_LEN}-byte SPL Token mint (extensions are unsupported)",
+            m.data_len
+        )));
+    }
+    if !m.is_initialized {
+        return Err(OicError::unverifiable("mint account is not initialized"));
+    }
+    if m.decimals != decimals {
+        return Err(OicError::unverifiable(format!("mint decimals {} differ from registered decimals {decimals}", m.decimals)));
+    }
+    Ok(())
+}
+
 fn decode_message(msg: &Message, message_bytes: &[u8], ctx: &VerifyContext<'_>, wallet: &Pubkey) -> OicResult<Decoded> {
     let ev = ctx.evidence;
     if msg.header.num_required_signatures != 1 {
@@ -424,6 +451,7 @@ fn decode_message(msg: &Message, message_bytes: &[u8], ctx: &VerifyContext<'_>, 
             if src.close_authority.as_ref().is_some_and(|c| c != &src.owner) {
                 return Err(OicError::unverifiable("source token account has a close authority other than its owner"));
             }
+            check_mint_evidence(ev, &mint, &asset_program, ctx.asset.decimals)?;
             // Establish the destination owner: PDA derivation against the registered
             // destination, or explicit token-account evidence. Never address shape.
             let registered = ctx.destination.address.as_slice();

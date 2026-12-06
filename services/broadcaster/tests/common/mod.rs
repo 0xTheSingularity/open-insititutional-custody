@@ -169,6 +169,9 @@ fn rule() -> PolicyRule {
         approval_roles: vec![ApprovalRole::Automated],
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
+        allowed_authenticator_aaguids: vec![],
     }
 }
 
@@ -196,6 +199,7 @@ pub fn authority(clock: &SimClock) -> Arc<Authority<InMemoryAuthorityStore>> {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
@@ -218,17 +222,24 @@ pub fn issue(auth: &Authority<InMemoryAuthorityStore>, clock: &SimClock, t: &Tra
         .register_intent(&t.intent, intent_hash(&t.intent).unwrap(), IdempotencyKey { institution_id: inst(), route: "POST /v1/intents".into(), key: t.intent.intent_id.to_string() })
         .unwrap();
     assert_eq!(reg.operation_family_id, candidate.operation_family_id);
+    release(auth, clock, &reg.intent_id, candidate, claims)
+}
+
+/// Reserve and release `candidate` of an already registered intent: its
+/// signature may exist from here on. A replacement of a released sibling is
+/// released only when the authority sees both claim the same native resource.
+pub fn release(auth: &Authority<InMemoryAuthorityStore>, clock: &SimClock, intent_id: &IntentId, candidate: &Candidate, claims: &ResourceClaims) -> ReservationId {
     let (epoch, hash) = auth.current_policy().unwrap();
     let envelope = oic_canonical_encoding::sha256(candidate.candidate_id.as_str().as_bytes());
     let session = SigningSessionId::unchecked(format!("sess-{}", candidate.candidate_id));
     let limits = claims.asset_outflows.iter().map(|o| (o.asset_id.clone(), rule().rolling_limits[0].clone())).collect();
     let (res, _) = auth
         .reserve(ReserveRequest {
-            family_id: reg.operation_family_id.clone(),
+            family_id: candidate.operation_family_id.clone(),
             candidate_id: candidate.candidate_id.clone(),
             candidate_revision: candidate.candidate_revision,
             vault_id: vault(),
-            intent_id: reg.intent_id.clone(),
+            intent_id: intent_id.clone(),
             policy_epoch: epoch,
             policy_hash: hash,
             claims: claims.clone(),

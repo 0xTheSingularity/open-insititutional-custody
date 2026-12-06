@@ -1804,6 +1804,7 @@ impl BlockSource for Scripted {
                 self.state(height - 1).hash
             },
             effects,
+            approvals: Vec::new(),
         })
     }
     fn balance(
@@ -1911,4 +1912,74 @@ fn spending_against_quarantined_credits_reconciles_with_a_shortfall_and_quorum_r
         .unwrap()
         .body
         .is_consistent());
+}
+
+/// RFC 0001 §9.3 inventory: `Approval` logs of an enrolled wallet become the
+/// `allowances:<owner>` evidence the EVM adapter checks, the last value per
+/// spender wins, zero revokes, and a reorged approval disappears.
+#[test]
+fn allowance_inventory_follows_approval_logs() {
+    use oic_adapter_evm::evidence::get_allowance_inventory;
+    let world = World::new();
+    let mut evm = evm_chain(&world);
+    // A wallet whose key this test holds, so it can sign `approve` itself.
+    let sk = k256::ecdsa::SigningKey::from_bytes(&[0x31; 32].into()).unwrap();
+    let owner = address_of(&sk).unwrap();
+    evm.chain.wallet.address = Bytes(owner.to_vec());
+    let c = &evm.chain;
+    let token: [u8; 20] = match &c.asset.asset {
+        AssetKind::Erc20 { contract } => contract.as_slice().try_into().unwrap(),
+        _ => unreachable!(),
+    };
+    evm.sim.fund(owner, 10u128.pow(18)).unwrap();
+    evm.sim.mine().unwrap();
+    let r = reconciler(Arc::new(OperationsStore::memory()));
+    let native = native(c);
+    enroll(&r, c, &native);
+    let source = EvmBlocks(evm.sim.clone());
+    let profile = c.profile.chain_profile_id.clone();
+    let mut nonce = 0;
+    let mut approve = |spender: [u8; 20], amount: [u8; 32]| {
+        let data = [SELECTOR_APPROVE.to_vec(), vec![0; 12], spender.to_vec(), amount.to_vec()].concat();
+        let (base, prio) = evm.sim.fees();
+        let tx = oic_adapter_evm::tx::Eip1559Tx {
+            chain_id: evm.sim.chain_id(),
+            nonce,
+            max_priority_fee_per_gas: prio,
+            max_fee_per_gas: 2 * base + prio,
+            gas_limit: 60_000,
+            to: token,
+            value: 0,
+            data,
+            access_list: vec![],
+        };
+        nonce += 1;
+        let id = evm.sim.submit(&sign_eip1559(&sk, &tx).unwrap()).unwrap();
+        evm.sim.mine().unwrap();
+        id
+    };
+    let mut amount = [0u8; 32];
+    amount[31] = 50;
+    approve([0x51; 20], [0xff; 32]);
+    approve([0x52; 20], amount);
+    approve([0x51; 20], [0; 32]); // revoke the first
+    r.sync(&source).unwrap();
+    let inv = r.allowance_inventory(&profile, &owner).unwrap();
+    assert_eq!(inv.as_of_height, evm.sim.head().height);
+    assert_eq!(inv.as_of_hash, evm.sim.head().hash);
+    assert_eq!(inv.entries.len(), 1);
+    assert_eq!((inv.entries[0].spender.as_slice(), inv.entries[0].amount.as_slice()), (&[0x52; 20][..], &amount[..]));
+    // It agrees with the chain's own inventory, and the adapter reads it.
+    let chain_view = evm.sim.evidence(&EvmEvidenceQuery::latest().allowances(owner)).unwrap();
+    assert_eq!(get_allowance_inventory(&chain_view, &owner).unwrap(), inv);
+
+    // Reorg out the block holding the remaining approval: it is gone after sync.
+    let last = approve([0x52; 20], [0; 32]);
+    r.sync(&source).unwrap();
+    assert!(r.allowance_inventory(&profile, &owner).unwrap().entries.is_empty());
+    evm.sim.reorg(1, std::slice::from_ref(&last)).unwrap();
+    r.sync(&source).unwrap();
+    assert_eq!(r.allowance_inventory(&profile, &owner).unwrap().entries.len(), 1);
+    // Owners that are not enrolled were never indexed.
+    assert_eq!(r.allowance_inventory(&profile, &[0x99; 20]).unwrap_err().code, ErrorCode::InvalidRequest);
 }

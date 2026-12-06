@@ -26,13 +26,13 @@ use crate::jsonrpc::Endpoint;
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_solana::address::{from_base58, to_base58, Pubkey, TOKEN_PROGRAM_ID};
 use oic_adapter_solana::evidence::{
-    last_valid_height_key, signed_tx_key, token_account_key, tx_key, TokenAccountEvidence, TxObservation, COMMITMENT_CONFIRMED,
+    last_valid_height_key, mint_key, signed_tx_key, token_account_key, tx_key, MintEvidence, TokenAccountEvidence, TxObservation, COMMITMENT_CONFIRMED,
     COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
     KEY_RECENT_BLOCKHASH, KEY_RENT_TOKEN_ACCOUNT,
 };
 use oic_adapter_solana::message::Transaction;
 use oic_adapter_solana::{ADAPTER_ID, VERSION_LEGACY, VERSION_V0};
-use oic_chain_simulator::solana::{parse_tx_id, tx_id, TOKEN_ACCOUNT_LEN};
+use oic_chain_simulator::solana::{parse_tx_id, tx_id, MintData, MINT_LEN, TOKEN_ACCOUNT_LEN};
 use oic_chain_simulator::{EVIDENCE_MAX_STALENESS_SECONDS, PROFILE_MAX_EVIDENCE_AGE_SECONDS};
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued};
@@ -112,15 +112,56 @@ impl SolanaRpcClient {
         }
     }
 
-    /// Evidence for building a candidate: the current blockhash, fees, rent,
-    /// and the named SPL token accounts at the requested view.
-    pub fn build_evidence(&self, token_accounts: &[Pubkey], commitment: Commitment) -> OicResult<EvidenceBundle> {
+    /// Evidence for building or verifying a candidate: the current
+    /// blockhash, fees, rent, the named SPL token accounts, and the named mint
+    /// accounts at the requested view.
+    ///
+    /// For an SPL transfer pass the source and destination associated token
+    /// accounts in `token_accounts` and the asset's mint in `mints`; the
+    /// adapter refuses an SPL transfer without the `mint:<mint>` item. Fails
+    /// with `StaleEvidence` when a named account does not exist, and with
+    /// `InvalidRequest` when a token account is not owned by the SPL Token
+    /// program or a mint's data is shorter than the 82-byte mint layout. The
+    /// mint's owning program is reported as the chain has it, never checked
+    /// here: the adapter compares it with the registered program. See
+    /// `services/chain-rpc/tests/solana_validator.rs` for a live call.
+    pub fn build_evidence(&self, token_accounts: &[Pubkey], mints: &[Pubkey], commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.view(commitment)?;
         let mut items = self.base_items(&view)?;
         for account in token_accounts {
             items.insert(token_account_key(account), Bytes(oic_canonical_encoding::canonical_bytes(&self.token_account(account, commitment)?)?));
         }
+        for mint in mints {
+            items.insert(mint_key(mint), Bytes(oic_canonical_encoding::canonical_bytes(&self.mint(mint, commitment)?)?));
+        }
         self.bundle(view, items)
+    }
+
+    /// Mint account at the commitment, with its owning program and data
+    /// length as the chain reports them.
+    fn mint(&self, mint: &Pubkey, commitment: Commitment) -> OicResult<MintEvidence> {
+        let c = Self::commitment_arg(commitment);
+        let v = self
+            .rpc
+            .call_value("getAccountInfo", json!([to_base58(mint), { "encoding": "base64", "commitment": c }]))?;
+        let value = &v["value"];
+        if value.is_null() {
+            return Err(OicError::stale_evidence(format!("mint {} does not exist at {c}", to_base58(mint))));
+        }
+        let owner = from_base58(value["owner"].as_str().ok_or_else(|| OicError::stale_evidence("account has no owner"))?)?;
+        let data = account_data(value)?;
+        if data.len() < MINT_LEN {
+            return Err(OicError::invalid_request(format!("account {} is too short to be an SPL mint", to_base58(mint))));
+        }
+        let d = MintData::unpack(&data[..MINT_LEN])?;
+        Ok(MintEvidence {
+            owner_program: Bytes(owner.to_vec()),
+            data_len: data.len() as u64,
+            decimals: d.decimals,
+            is_initialized: d.is_initialized,
+            mint_authority: d.mint_authority.map(|a| Bytes(a.to_vec())),
+            freeze_authority: d.freeze_authority.map(|a| Bytes(a.to_vec())),
+        })
     }
 
     fn commitment_arg(commitment: Commitment) -> &'static str {
@@ -485,7 +526,7 @@ impl BlockSource for SolanaRpcClient {
                 );
             }
         }
-        Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects })
+        Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects, approvals: Vec::new() })
     }
 
     /// Plain RPC has no historical balances: this answers only while the node

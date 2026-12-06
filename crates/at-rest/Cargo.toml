@@ -1,0 +1,16 @@
+[package]
+name = "oic-at-rest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Authenticated encryption of Class C records at rest (RFC 0003 §8.1)"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

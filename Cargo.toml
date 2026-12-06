@@ -7,16 +7,23 @@ members = [
     "crates/adapter-api",
     "crates/adapter-evm",
     "crates/adapter-solana",
+    "crates/adapter-cosmos",
+    "crates/adapter-sui",
+    "crates/adapter-aptos",
+    "crates/adapter-bitcoin",
+    "crates/adapter-xrpl",
     "crates/policy-kernel",
     "crates/authorization-state",
     "crates/replicated-authority",
     "crates/approval-verifier",
     "crates/webauthn",
+    "crates/at-rest",
     "crates/audit",
     "crates/one-time-state-ledger",
     "crates/chain-simulator",
     "crates/crypto-provider-dev",
     "crates/crypto-provider-frost-ed25519",
+    "crates/crypto-provider-cggmp24-secp256k1",
     "crates/signer",
     "crates/membership",
     "crates/peer-wire",
@@ -56,10 +63,12 @@ oic-authorization-state = { path = "crates/authorization-state" }
 oic-replicated-authority = { path = "crates/replicated-authority" }
 oic-approval-verifier = { path = "crates/approval-verifier" }
 oic-webauthn = { path = "crates/webauthn" }
+oic-at-rest = { path = "crates/at-rest" }
 oic-signer = { path = "crates/signer" }
 oic-crypto-provider = { path = "crates/crypto-provider" }
 oic-crypto-provider-dev = { path = "crates/crypto-provider-dev" }
 oic-crypto-provider-frost-ed25519 = { path = "crates/crypto-provider-frost-ed25519" }
+oic-crypto-provider-cggmp24-secp256k1 = { path = "crates/crypto-provider-cggmp24-secp256k1" }
 oic-adapter-api = { path = "crates/adapter-api" }
 oic-adapter-evm = { path = "crates/adapter-evm" }
 oic-adapter-solana = { path = "crates/adapter-solana" }
@@ -96,6 +105,8 @@ hex = "0.4"
 bs58 = "0.5"
 sha2 = "0.10"
 sha3 = "0.10"
+ripemd = "0.1"
+blake2 = "0.10"
 hmac = "0.12"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rand = "0.8"
@@ -104,6 +115,11 @@ curve25519-dalek = { version = "4.1" }
 k256 = { version = "0.13", features = ["ecdsa", "serde"] }
 frost-ed25519 = { version = "2.1" }
 frost-core = { version = "2.1" }
+# Threshold ECDSA (CGGMP24, LFDT-Lockness). num-bigint backend: rug is LGPL and needs GMP.
+cggmp24 = { version = "=0.7.0", default-features = false, features = ["std", "backend-num-bigint", "suite-secp256k1", "state-machine"] }
+rand_chacha = "0.3"
+# The Lagrange helper cggmp24 itself calls in signing_t_out_of_n (same version it resolves).
+generic-ec-zkp = { version = "=0.5.0", default-features = false }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
@@ -137,8 +153,39 @@ bincode = { version = "=1.3.3" }
 solana-compute-budget-interface = { version = "=3.1.0" }
 spl-token-interface = { version = "=3.0.0" }
 spl-associated-token-account-interface = { version = "=2.0.0" }
+# Cosmos reference libraries (differential tests only)
+cosmos-sdk-proto = { version = "=0.27.0", default-features = false, features = ["std"] }
+prost = { version = "=0.13.5", default-features = false, features = ["std"] }
+bech32 = { version = "=0.11.0" }
+# Sui reference libraries (differential tests only)
+sui-sdk-types = { version = "=0.5.0", features = ["serde", "hash"] }
+bcs = { version = "=0.1.6" }
+bitcoin = { version = "=0.32.102" }
 # JSON Schema validation of golden-vector inputs (tests/golden-vectors only)
 jsonschema = { version = "=0.58.6", default-features = false }
+
+# cggmp24's Paillier and zero-knowledge arithmetic is far too slow unoptimized;
+# debug builds and `cargo test` optimize just these crates.
+[profile.dev.package.num-bigint]
+opt-level = 3
+[profile.dev.package.paillier-zk]
+opt-level = 3
+[profile.dev.package.fast-paillier]
+opt-level = 3
+[profile.dev.package.generic-ec]
+opt-level = 3
+[profile.dev.package.generic-ec-curves]
+opt-level = 3
+[profile.dev.package.generic-ec-zkp]
+opt-level = 3
+[profile.dev.package.cggmp24]
+opt-level = 3
+[profile.dev.package.cggmp24-keygen]
+opt-level = 3
+[profile.dev.package.k256]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

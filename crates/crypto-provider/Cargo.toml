@@ -9,3 +9,5 @@ description = "Crypto-provider interface with declared capabilities (RFC 0001 §
 oic-domain-types = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }

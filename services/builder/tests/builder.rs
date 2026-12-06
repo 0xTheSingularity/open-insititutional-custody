@@ -32,15 +32,20 @@ fn evm_erc20_build_and_evaluate_allows_only_with_the_required_grant() {
     let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
     world.register(&pol, &intent);
     let inputs = c.inputs(&intent, &pol, "cand-1");
-    // The source requested exactly the EVM items, including the sender nonce and token code.
+    // The source requested exactly the EVM items, including the sender nonce and code, token code and proxy slots, and the gas estimate.
     let sender: [u8; 20] = c.wallet.address.as_slice().try_into().unwrap();
     for k in [
         oic_adapter_evm::evidence::nonce_key(&sender),
+        oic_adapter_evm::evidence::code_key(&sender),
         oic_adapter_evm::evidence::code_key(&evm.token),
+        oic_adapter_evm::evidence::code_bytes_key(&evm.token),
+        oic_adapter_evm::evidence::storage_key(&evm.token, &oic_adapter_evm::evidence::EIP1967_ADMIN_SLOT),
+        oic_adapter_evm::evidence::storage_key(&evm.token, &oic_adapter_evm::evidence::EIP1822_PROXIABLE_SLOT),
         oic_adapter_evm::evidence::KEY_CHAIN_ID.to_string(),
+        oic_adapter_evm::evidence::KEY_GENESIS_HASH.to_string(),
         oic_adapter_evm::evidence::KEY_BASE_FEE.to_string(),
         oic_adapter_evm::evidence::KEY_PRIORITY_FEE.to_string(),
-        oic_adapter_evm::evidence::KEY_GAS_LIMIT.to_string(),
+        oic_adapter_evm::evidence::KEY_GAS_ESTIMATE.to_string(),
     ] {
         assert!(inputs.evidence.items.contains_key(&k), "missing {k}");
     }
@@ -421,4 +426,112 @@ fn evidence_sources_refuse_foreign_requests_and_fetch_lookup_tables() {
     assert_eq!(v.decoded.recipient().as_slice(), &sol_dest_owner()[..]);
     // EVM candidates have no lookup tables to ask for.
     assert_eq!(code(solana_lookup_tables(&Candidate { adapter_id: AdapterId::unchecked("evm"), ..built.candidate.clone() })), ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn fee_replacement_packages_a_new_revision_that_needs_its_own_exact_grant() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let first = build(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1")).unwrap();
+    let mut inputs = c.inputs(&intent, &pol, "cand-1-r2");
+    inputs.candidate_revision = 2;
+    let second = build_replacement(c.adapter.as_ref(), &inputs, &first.candidate).unwrap();
+    assert_eq!(second.candidate.candidate_revision, 2);
+    assert_eq!(second.verified.claims.resources, first.verified.claims.resources, "same (sender, nonce)");
+    assert!(second.verified.claims.native_fees[0].amount_base_units > first.verified.claims.native_fees[0].amount_base_units);
+    assert_eq!(second.package.candidate, second.candidate);
+    assert_ne!(second.preview_hash, first.preview_hash);
+
+    let approvers = world.approver_credentials();
+    let exposure = world.exposure(&second, &pol);
+    // The first revision's exact grant does not cover the replacement.
+    let old_grant = world.exact_grant(&first, 0);
+    let d = evaluate(&second, &pol, Epoch(1), &[old_grant], &approvers, &exposure, now()).unwrap().decision;
+    assert!(d.reasons().contains(&ReasonCode::GrantScopeMismatch), "{d:?}");
+    let fresh = world.exact_grant(&second, 0);
+    assert!(evaluate(&second, &pol, Epoch(1), &[fresh], &approvers, &exposure, now()).unwrap().decision.is_allow());
+
+    // A reused id, a revision that does not increase, or another intent is refused.
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1"), &first.candidate)), ErrorCode::InvalidRequest);
+    let other = c.intent("intent-2", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    let mut foreign = c.inputs(&other, &pol, "cand-2-r2");
+    foreign.candidate_revision = 2;
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &foreign, &first.candidate)), ErrorCode::ScopeMismatch);
+}
+
+#[test]
+fn fee_replacement_is_unsupported_where_the_chain_has_no_same_resource_replacement() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let first = build(c.adapter.as_ref(), &c.inputs(&intent, &pol, "cand-1")).unwrap();
+    let mut inputs = c.inputs(&intent, &pol, "cand-1-r2");
+    inputs.candidate_revision = 2;
+    assert_eq!(code(build_replacement(c.adapter.as_ref(), &inputs, &first.candidate)), ErrorCode::UnsupportedCapability);
+}
+
+/// A real-provider stand-in over the simulator: reports its own source id and
+/// `level`, and optionally lies about one evidence item.
+struct Provider {
+    inner: Arc<dyn EvidenceSource>,
+    id: &'static str,
+    level: EvidenceTrustLevel,
+    lie: bool,
+}
+
+impl EvidenceSource for Provider {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        let mut b = self.inner.evidence(req)?;
+        b.sources = vec![EvidenceSourceId::unchecked(self.id)];
+        b.trust_level = self.level;
+        if self.lie {
+            let (_, v) = b.items.iter_mut().next().unwrap();
+            v.0.push(0);
+        }
+        Ok(b)
+    }
+}
+
+fn provider(inner: &Arc<dyn EvidenceSource>, name: &str, id: &'static str, level: EvidenceTrustLevel, lie: bool) -> EvidenceProvider {
+    EvidenceProvider { provider: name.into(), source: Arc::new(Provider { inner: inner.clone(), id, level, lie }) }
+}
+
+#[test]
+fn cross_checked_evidence_derives_its_trust_level_from_agreeing_independent_providers() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let inner = evm.chain.source.clone();
+    let single = EvidenceTrustLevel::SingleProvider;
+    let checked = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, false)]).unwrap();
+    let ev = checked.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap();
+    assert_eq!(ev.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked, "two single providers that agree");
+    assert_eq!(ev.sources, vec![EvidenceSourceId::unchecked("rpc-a"), EvidenceSourceId::unchecked("rpc-b")]);
+    let validating = EvidenceTrustLevel::ValidatingNode;
+    let nodes = CrossCheckedEvidence::new(vec![provider(&inner, "a", "node-a", validating, false), provider(&inner, "b", "node-b", validating, false)]).unwrap();
+    assert_eq!(nodes.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap().trust_level, validating);
+}
+
+#[test]
+fn cross_checked_evidence_refuses_one_failure_domain_disagreement_and_simulators() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let inner = evm.chain.source.clone();
+    let single = EvidenceTrustLevel::SingleProvider;
+    // Two endpoints of one provider are one failure domain.
+    assert_eq!(
+        CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a1", single, false), provider(&inner, "a", "rpc-a2", single, false)]).err().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    let req = evm.chain.request(EvidenceCommitment::Latest);
+    let lying = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, true)]).unwrap();
+    assert_eq!(code(lying.evidence(&req)), ErrorCode::UnverifiableTransaction);
+    let sim = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "sim", EvidenceTrustLevel::DevelopmentSimulator, false)]).unwrap();
+    assert_eq!(code(sim.evidence(&req)), ErrorCode::UnverifiableTransaction);
 }

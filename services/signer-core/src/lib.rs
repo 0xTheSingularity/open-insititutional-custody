@@ -2,8 +2,11 @@
 //! process gets only named-recipient MPC frames and release-gated public results.
 //! Gateway requests cannot supply the core clock or sign arbitrary messages.
 
+pub mod ceremony;
 pub mod ipc;
 pub mod remote;
+
+pub use ceremony::{ceremony_key_paths, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use oic_audit::{AuditLog, FileAuditLog};
@@ -14,7 +17,7 @@ use oic_domain_types::*;
 use oic_membership::{roster_hash, validate_roster, AdminTrust, CommitteeKind, Role, SignedRoster};
 use oic_peer_wire::{ExpectedPeerMessage, FrameKind, MessageScope, SessionControl, SessionReply, SessionResult, SignedPeerMessage, MAX_BODY_LEN};
 use oic_replicated_authority::VerifiedLog;
-use oic_signer::Signer;
+use oic_signer::{Signer, SigningMaterials};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
@@ -22,6 +25,12 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
 const MAX_SESSIONS: usize = 128;
 const HALT_DOMAIN: &str = "OIC/NODE_HALT/v1";
 
+/// Everything [`SignerCore::open`] needs besides the signer, participant key and clock.
+///
+/// Build it from the node's provisioned files, then call [`SignerCore::open`].
+/// Halt commands are authorized by the credentials that `roster` lists as
+/// administrators of this node's own trust domain, with public keys from
+/// `admins`; there is no separate operator key (RFC 0003 §10.1).
 pub struct CoreConfig {
     pub node_id: NodeId,
     pub roster: SignedRoster,
@@ -29,16 +38,23 @@ pub struct CoreConfig {
     pub admins: AdminTrust,
     pub committed_roster_hash: Hash32,
     pub halt_state_path: PathBuf,
-    /// Independent operator/witness floor; local disk alone cannot detect rollback.
+    /// The highest halt sequence the halt issuer delivered to this node, read
+    /// from a floor the issuer retains outside this node's storage (for
+    /// example `oic-node halt` keeps one per node). `open` refuses with
+    /// `RecoveryRequired` when the halt file on disk is below it, so restoring
+    /// an older unhalt from a snapshot cannot un-halt the node. Use 0 only
+    /// for a node that has never been sent a halt.
     pub minimum_halt_sequence: u64,
-    pub operator_key: VerifyingKey,
     /// Dedicated-key, fsynced evidence journal, opened against a witness floor.
     pub audit: Arc<FileAuditLog>,
 }
 
+/// One queued MPC frame: send `frame` to transport peer `to` on `channel`
+/// (20 for `mpc.sign`, [`CEREMONY_CHANNEL`] for `mpc.ceremony`).
 /// These bytes have exactly one permitted recipient. No general serde/debug.
 pub struct Outbound {
     pub to: NodeId,
+    pub channel: u64,
     pub frame: Vec<u8>,
 }
 
@@ -71,14 +87,56 @@ struct HaltState {
 struct State {
     halt: HaltState,
     sessions: BTreeMap<SigningSessionId, NetworkSession>,
+    ceremonies: BTreeMap<SigningSessionId, ceremony::Ceremony>,
     /// Refused session opens per roster node since start; journaled at
     /// powers of two so a misbehaving gateway cannot fill the journal.
     rejected_opens: BTreeMap<NodeId, u64>,
     /// Refused opens naming a sender outside the roster, pooled so invented
     /// identities cannot grow `rejected_opens` or each trigger an append.
     rejected_opens_unadmitted: u64,
+    /// Sessions aborted since start (halt, abort request, deadline, equivocation).
+    sessions_aborted: u64,
 }
 
+/// Public health of one signer-core, returned by [`SignerCore::status`] and
+/// over IPC by `ipc::Client::status`.
+///
+/// Use: a signer's net process reads `generation` and `build_hash` before it
+/// starts its transport and puts them in `oic_node::Config`, so the `Hello`
+/// it sends carries what signer-core measured; the node API's
+/// `GET /v1/node/health` returns the whole value. Contains no Class C or S data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreStatus {
+    pub generation: Epoch,
+    /// First of [`SignerCore::measured_builds`]; every measured build is in
+    /// this node's roster `approved_build_hashes` or the core would not have opened.
+    pub build_hash: Hash32,
+    pub halted: bool,
+    pub halt_sequence: u64,
+    pub open_sessions: u64,
+    pub sessions_aborted: u64,
+    pub opens_rejected: u64,
+}
+
+/// Public view of one session, returned by [`SignerCore::session`] for
+/// `GET /v1/node/sessions/{signer_session_id}`. Carries hashes and states only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub envelope_hash: Hash32,
+    pub policy_epoch: Epoch,
+    pub key_id: KeyId,
+    pub key_epoch: Epoch,
+    pub deadline: UnixSeconds,
+    /// `waiting`, `prepared`, `share_released`, `complete`, or `aborted`.
+    pub state: String,
+}
+
+/// The signed content of a local emergency halt or unhalt (RFC 0003 §10.1).
+///
+/// Set `sequence` to one above the node's current halt sequence (start at 1),
+/// keep `expires_at - issued_at` at most 120 seconds, hash it with
+/// [`halt_hash`], and sign the hash with a credential that administers the
+/// node's trust domain. See [`SignedHalt`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HaltBody {
     pub institution_id: InstitutionId,
@@ -91,14 +149,78 @@ pub struct HaltBody {
     pub expires_at: UnixSeconds,
 }
 
+/// A halt command as delivered to [`SignerCore::halt`] (or `ipc::Client::halt`).
+///
+/// `signature.credential_id` must be listed in the roster's `administrators`
+/// for the node's own trust domain, and its key in `CoreConfig::admins`;
+/// `signature.signature` is a pure Ed25519 signature over [`halt_hash`].
+/// [`sign_halt`] builds one. The test
+/// `local_halt_is_bound_to_the_node_domain_administrators` shows the call
+/// sequence and every refusal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedHalt {
     pub body: HaltBody,
-    pub signature: SignatureBytes,
+    pub signature: CredentialSignature,
 }
 
+/// `SHA256(OIC/NODE_HALT/v1 || CanonicalEncode(body))`, the bytes a halt credential signs.
 pub fn halt_hash(body: &HaltBody) -> OicResult<Hash32> {
     domain_hash(HALT_DOMAIN, body)
+}
+
+/// Sign `body` with the domain administrator credential `credential_id` / `key`.
+///
+/// The result is accepted by [`SignerCore::halt`] only if `credential_id`
+/// administers the target node's trust domain in the active roster. Returns
+/// an error only if `body` cannot be canonically encoded.
+///
+/// ```
+/// use ed25519_dalek::SigningKey;
+/// use oic_domain_types::*;
+/// use oic_service_signer_core::{halt_hash, sign_halt, HaltBody};
+/// let body = HaltBody {
+///     institution_id: InstitutionId::unchecked("inst"),
+///     environment_id: EnvironmentId::unchecked("env"),
+///     node_id: NodeId::unchecked("node-0"),
+///     roster_epoch: 0,
+///     sequence: 1,
+///     halted: true,
+///     issued_at: UnixSeconds(100),
+///     expires_at: UnixSeconds(130),
+/// };
+/// let key = SigningKey::from_bytes(&[7; 32]);
+/// let command = sign_halt(body, CredentialId::unchecked("domain-0-admin"), &key).unwrap();
+/// let hash = halt_hash(&command.body).unwrap();
+/// let signature = ed25519_dalek::Signature::from_slice(command.signature.signature.bytes.as_slice()).unwrap();
+/// key.verifying_key().verify_strict(hash.as_ref(), &signature).unwrap();
+/// ```
+pub fn sign_halt(body: HaltBody, credential_id: CredentialId, key: &SigningKey) -> OicResult<SignedHalt> {
+    use ed25519_dalek::Signer as _;
+    let hash = halt_hash(&body)?;
+    Ok(SignedHalt {
+        body,
+        signature: CredentialSignature {
+            credential_id,
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        },
+    })
+}
+
+/// Verify `command`'s signature under `admins`. With `domain_admins`, also
+/// require the credential to be one of them.
+fn verify_halt_signature(command: &SignedHalt, admins: &AdminTrust, domain_admins: Option<&[CredentialId]>) -> OicResult<()> {
+    let credential = &command.signature;
+    if domain_admins.is_some_and(|ids| !ids.contains(&credential.credential_id)) {
+        return Err(rejected(ErrorCode::InvalidSignature));
+    }
+    let key = admins.credentials.get(&credential.credential_id).ok_or_else(|| rejected(ErrorCode::InvalidSignature))?;
+    let bytes: &[u8; 32] = key.bytes.as_slice().try_into().map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    let key = VerifyingKey::from_bytes(bytes).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    let signature = Signature::from_slice(credential.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+    if key.is_weak() || credential.signature.scheme != SchemeId::Ed25519Pure {
+        return Err(rejected(ErrorCode::InvalidSignature));
+    }
+    key.verify_strict(halt_hash(&command.body)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))
 }
 
 pub struct SignerCore {
@@ -109,6 +231,20 @@ pub struct SignerCore {
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
     finalized_log: Option<tokio::sync::watch::Receiver<Option<VerifiedLog>>>,
+    build_hash: Hash32,
+    ceremonies: Option<ceremony::CeremonyKeys>,
+}
+
+/// Credentials the roster lists as administrators of `node_id`'s trust domain.
+fn domain_administrators<'a>(roster: &'a SignedRoster, node_id: &NodeId) -> OicResult<&'a [CredentialId]> {
+    let node = roster.node(node_id).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
+    roster
+        .body
+        .trust_domains
+        .iter()
+        .find(|d| d.domain_id == node.domain_id)
+        .map(|d| d.administrators.as_slice())
+        .ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))
 }
 
 fn rejected(code: ErrorCode) -> OicError {
@@ -136,19 +272,25 @@ impl SignerCore {
         {
             return Err(rejected(ErrorCode::StaleGeneration));
         }
+        // RFC 0003 §7: measure the build this process runs (its linked
+        // adapters' verifier builds) and refuse to start on an unlisted one.
+        let builds = signer.verifier_builds();
+        let build_hash = builds.first().map(|(_, hash)| *hash).ok_or_else(|| rejected(ErrorCode::UnsupportedCapability))?;
+        if builds.iter().any(|(_, hash)| !node.approved_build_hashes.contains(hash)) {
+            return Err(rejected(ErrorCode::UnsupportedCapability));
+        }
         let audit_key = config.audit.verifying_key();
-        if audit_key == config.operator_key
-            || [&audit_key, &config.operator_key].into_iter().any(|key| {
-                config.roster.body.nodes.iter().any(|n| {
-                    n.transport_key.bytes.as_slice() == key.as_bytes()
-                        || n.consensus_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key.as_bytes())
-                        || n.attestation_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key.as_bytes())
-                        || n.participant_keys.values().any(|k| k.bytes.as_slice() == key.as_bytes())
-                }) || config.admins.credentials.values().any(|k| k.bytes.as_slice() == key.as_bytes())
-            })
+        let key_bytes = audit_key.as_bytes();
+        if config.roster.body.nodes.iter().any(|n| {
+            n.transport_key.bytes.as_slice() == key_bytes
+                || n.consensus_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key_bytes)
+                || n.attestation_key.as_ref().is_some_and(|k| k.bytes.as_slice() == key_bytes)
+                || n.participant_keys.values().any(|k| k.bytes.as_slice() == key_bytes)
+        }) || config.admins.credentials.values().any(|k| k.bytes.as_slice() == key_bytes)
         {
             return Err(rejected(ErrorCode::InvalidRequest));
         }
+        let domain_admins = domain_administrators(&config.roster, &config.node_id)?.to_vec();
         let scope = MessageScope {
             institution_id: identity.institution_id.clone(),
             environment_id: identity.environment_id.clone(),
@@ -158,20 +300,22 @@ impl SignerCore {
         let halt = match std::fs::read(&config.halt_state_path) {
             Ok(bytes) => {
                 let command = from_canonical_bytes::<SignedHalt>(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                let signature = Signature::from_slice(command.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                config
-                    .operator_key
-                    .verify_strict(halt_hash(&command.body)?.as_ref(), &signature)
-                    .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                if command.signature.scheme != SchemeId::Ed25519Pure || command.body.sequence < config.minimum_halt_sequence {
+                // Any enrolled admin credential may have signed a persisted
+                // command under an earlier roster. If that credential no
+                // longer administers this node's domain, the node reopens
+                // halted: removing an administrator never lifts a halt, and a
+                // current domain administrator must sign the next unhalt.
+                verify_halt_signature(&command, &config.admins, None).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                if command.body.sequence < config.minimum_halt_sequence {
                     return Err(rejected(ErrorCode::RecoveryRequired));
                 }
+                let current = domain_admins.contains(&command.signature.credential_id);
                 HaltState {
                     institution_id: command.body.institution_id,
                     environment_id: command.body.environment_id,
                     node_id: command.body.node_id,
                     sequence: command.body.sequence,
-                    halted: command.body.halted,
+                    halted: command.body.halted || !current,
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && config.minimum_halt_sequence == 0 => HaltState {
@@ -189,8 +333,15 @@ impl SignerCore {
         // A restored older halt file (for example an unhalt at a lower
         // sequence) must not lower the halt sequence this node reached.
         signer.ratchet_floor("halt sequence", halt.sequence).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-        let core =
-            Self { signer, config, participant_key, scope, clock, state: Mutex::new(State { halt, sessions: BTreeMap::new(), rejected_opens: BTreeMap::new(), rejected_opens_unadmitted: 0 }), finalized_log: None };
+        let state = State {
+            halt,
+            sessions: BTreeMap::new(),
+            ceremonies: BTreeMap::new(),
+            rejected_opens: BTreeMap::new(),
+            rejected_opens_unadmitted: 0,
+            sessions_aborted: 0,
+        };
+        let core = Self { signer, config, participant_key, scope, clock, state: Mutex::new(state), finalized_log: None, build_hash, ceremonies: None };
         core.journal("node.roster_applied", BTreeMap::from([("roster".into(), core.scope.roster_hash)]), Epoch(0))?;
         Ok(core)
     }
@@ -232,6 +383,72 @@ impl SignerCore {
         &self.config.node_id
     }
 
+    /// Verifier builds this core measured at open; see `Signer::verifier_builds`.
+    pub fn measured_builds(&self) -> Vec<(AdapterId, Hash32)> {
+        self.signer.verifier_builds()
+    }
+
+    /// Current public status; see [`CoreStatus`].
+    pub fn status(&self) -> CoreStatus {
+        let state = self.state.lock();
+        CoreStatus {
+            generation: self.signer.generation(),
+            build_hash: self.build_hash,
+            halted: state.halt.halted,
+            halt_sequence: state.halt.sequence,
+            open_sessions: state.sessions.values().filter(|s| s.outcome.is_none()).count() as u64,
+            sessions_aborted: state.sessions_aborted,
+            opens_rejected: state.rejected_opens.values().sum::<u64>() + state.rejected_opens_unadmitted,
+        }
+    }
+
+    /// Public summary of a session this core holds, or `None` if it holds no
+    /// such session (never opened here, or swept after its deadline).
+    pub fn session(&self, id: &SigningSessionId) -> Option<SessionSummary> {
+        let state = self.state.lock();
+        let s = state.sessions.get(id)?;
+        let label = match &s.outcome {
+            None if s.buffered_package || s.backend == oic_crypto_provider_dev::BACKEND_ID => "prepared",
+            None => "waiting",
+            Some(SessionResult::Share(_)) => "share_released",
+            Some(SessionResult::Complete(_)) => "complete",
+            Some(SessionResult::Aborted) => "aborted",
+            Some(SessionResult::Accepted | SessionResult::Waiting) => "prepared",
+        };
+        Some(SessionSummary {
+            envelope_hash: s.envelope_hash,
+            policy_epoch: s.policy_epoch,
+            key_id: s.key_id.clone(),
+            key_epoch: s.key_epoch,
+            deadline: s.deadline,
+            state: label.into(),
+        })
+    }
+
+    /// Abort one session and journal `signer.session_aborted` once (RFC 0003
+    /// §9). Repeated calls on an aborted session do nothing more. A journal
+    /// failure returns `RecoveryRequired`; the session stays aborted.
+    fn abort_session(&self, id: &SigningSessionId, session: &mut NetworkSession, aborted: &mut u64, reason: &str) -> OicResult<()> {
+        self.signer.abort(id)?;
+        session.outbound.clear();
+        if matches!(session.outcome, Some(SessionResult::Aborted)) {
+            return Ok(());
+        }
+        session.outcome = Some(SessionResult::Aborted);
+        *aborted += 1;
+        self.config
+            .audit
+            .append(
+                self.config.node_id.as_str(),
+                "signer.session_aborted",
+                BTreeMap::from([("envelope".into(), session.envelope_hash), ("session".into(), sha256(id.as_str().as_bytes()))]),
+                session.policy_epoch,
+                &format!("reason={reason}"),
+            )
+            .map(|_| ())
+            .map_err(|_| rejected(ErrorCode::RecoveryRequired))
+    }
+
     fn journal(&self, action: &str, commitments: BTreeMap<String, Hash32>, epoch: Epoch) -> OicResult<()> {
         self.config
             .audit
@@ -240,7 +457,20 @@ impl SignerCore {
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
     }
 
-    /// Local domain-operator authorization; never depends on network ordering.
+    /// Apply a local emergency halt or unhalt (RFC 0003 §10.1); needs no consensus.
+    ///
+    /// The command must name this node, institution, environment and roster
+    /// epoch, carry `sequence` equal to the current halt sequence plus one,
+    /// be inside its at-most-120-second validity window, and be signed (see
+    /// [`sign_halt`]) by a credential the active roster lists as an
+    /// administrator of this node's own trust domain. Refusals: wrong
+    /// binding, sequence or window → `InvalidRequest`; an unknown credential,
+    /// another domain's administrator, or a bad signature →
+    /// `InvalidSignature`; a storage failure → `RecoveryRequired` with the
+    /// node left halted. On success every active session is aborted (for a
+    /// halt), the command is fsynced to `halt_state_path`, the ledger floor
+    /// is raised to `sequence`, and `node.halted` or `node.unhalted` is
+    /// appended to the audit journal.
     pub fn halt(&self, command: &SignedHalt) -> OicResult<()> {
         let mut state = self.state.lock();
         let b = &command.body;
@@ -253,12 +483,10 @@ impl SignerCore {
             || b.issued_at > now
             || b.expires_at <= now
             || b.expires_at.0.saturating_sub(b.issued_at.0) > 120
-            || command.signature.scheme != SchemeId::Ed25519Pure
         {
             return Err(rejected(ErrorCode::InvalidRequest));
         }
-        let signature = Signature::from_slice(command.signature.bytes.as_slice()).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
-        self.config.operator_key.verify_strict(halt_hash(b)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+        verify_halt_signature(command, &self.config.admins, Some(domain_administrators(&self.config.roster, &self.config.node_id)?))?;
         let next = HaltState {
             institution_id: b.institution_id.clone(),
             environment_id: b.environment_id.clone(),
@@ -269,11 +497,11 @@ impl SignerCore {
         // A storage failure must never leave the process contributing. For an
         // unhalt, remain stopped until the signed command is durably committed.
         state.halt.halted = true;
-        for (id, session) in &mut state.sessions {
-            self.signer.abort(id)?;
-            session.outbound.clear();
-            session.outcome = Some(SessionResult::Aborted);
+        let State { sessions, sessions_aborted, .. } = &mut *state;
+        for (id, session) in sessions.iter_mut() {
+            self.abort_session(id, session, sessions_aborted, "halt")?;
         }
+        self.abort_ceremonies(&mut state);
         // Raise the ledger floor before the file is written. If the write then
         // fails, the older file on disk is below the floor and reopening
         // fails closed (RecoveryRequired) rather than starting unhalted.
@@ -288,7 +516,16 @@ impl SignerCore {
         Ok(())
     }
 
-    pub fn control(&self, from: &NodeId, control: &SessionControl) -> SessionReply {
+    /// Apply one session control from gateway `from`.
+    ///
+    /// `Open` and `OpenFinalized` name their materials by content hash
+    /// (`oic_peer_wire::MaterialRefs`); the caller passes the resolved
+    /// objects in `materials`, and this refuses (`ScopeMismatch`) when they
+    /// are absent or do not hash to those references, before any
+    /// verification. Other controls ignore `materials`. The signer net
+    /// process resolves them from the gateway's content store; see
+    /// `oic_service_signer_net::Bridge`.
+    pub fn control(&self, from: &NodeId, control: &SessionControl, materials: Option<&SigningMaterials>) -> SessionReply {
         let request_id = match control {
             SessionControl::Open { request_id, .. }
             | SessionControl::Release { request_id, .. }
@@ -304,7 +541,8 @@ impl SignerCore {
             {
                 return Err(rejected(ErrorCode::PeerNotAdmitted));
             }
-            let mut state = self.state.lock();
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
             if state.halt.halted {
                 return Err(rejected(ErrorCode::NodeHalted));
             }
@@ -330,11 +568,13 @@ impl SignerCore {
             }
             match control {
                 SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } => {
-                    let (body, materials, legacy) = match control {
+                    let (body, refs, legacy) = match control {
                         SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope)),
                         SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None),
                         _ => unreachable!(),
                     };
+                    let materials = materials.ok_or_else(|| rejected(ErrorCode::ScopeMismatch))?;
+                    refs.check(materials).map_err(|_| rejected(ErrorCode::ScopeMismatch))?;
                     let id = &body.signer_session_id;
                     if state.sessions.contains_key(id) {
                         return Err(rejected(ErrorCode::SessionRejected));
@@ -435,7 +675,7 @@ impl SignerCore {
                 }
                 SessionControl::Status { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-                    self.check_deadline(session_id, session)?;
+                    self.check_deadline(session_id, session, &mut state.sessions_aborted)?;
                     Ok(session.outcome.clone().unwrap_or(if session.buffered_package || session.backend == oic_crypto_provider_dev::BACKEND_ID {
                         SessionResult::Accepted
                     } else {
@@ -444,7 +684,7 @@ impl SignerCore {
                 }
                 SessionControl::Release { session_id, .. } | SessionControl::ReleaseFinalized { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-                    self.check_deadline(session_id, session)?;
+                    self.check_deadline(session_id, session, &mut state.sessions_aborted)?;
                     if let Some(outcome) = &session.outcome {
                         return Ok(outcome.clone());
                     }
@@ -494,7 +734,7 @@ impl SignerCore {
                 }
                 SessionControl::Aggregate { session_id, shares, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-                    self.check_deadline(session_id, session)?;
+                    self.check_deadline(session_id, session, &mut state.sessions_aborted)?;
                     if !matches!(session.outcome, Some(SessionResult::Share(_)) | Some(SessionResult::Complete(_))) {
                         return Err(rejected(ErrorCode::SessionRejected));
                     }
@@ -502,9 +742,7 @@ impl SignerCore {
                 }
                 SessionControl::Abort { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-                    self.signer.abort(session_id)?;
-                    session.outcome = Some(SessionResult::Aborted);
-                    session.outbound.clear();
+                    self.abort_session(session_id, session, &mut state.sessions_aborted, "requested")?;
                     Ok(SessionResult::Aborted)
                 }
             }
@@ -559,11 +797,9 @@ impl SignerCore {
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
     }
 
-    fn check_deadline(&self, id: &SigningSessionId, session: &mut NetworkSession) -> OicResult<()> {
+    fn check_deadline(&self, id: &SigningSessionId, session: &mut NetworkSession, aborted: &mut u64) -> OicResult<()> {
         if self.clock.now() >= session.deadline {
-            self.signer.abort(id)?;
-            session.outbound.clear();
-            session.outcome = Some(SessionResult::Aborted);
+            self.abort_session(id, session, aborted, "deadline")?;
             return Err(rejected(ErrorCode::SessionRejected));
         }
         Ok(())
@@ -580,7 +816,7 @@ impl SignerCore {
             let frame = SignedPeerMessage::sign(directed, self.scope.clone(), &self.participant_key)
                 .and_then(|m| m.encode_point_to_point(FrameKind::MpcSign, MAX_BODY_LEN))
                 .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
-            session.outbound.push(Outbound { to: node.node_id.clone(), frame });
+            session.outbound.push(Outbound { to: node.node_id.clone(), channel: 20, frame });
         }
         Ok(())
     }
@@ -608,12 +844,13 @@ impl SignerCore {
         let key = origin.participant_keys.get(signed.sender()).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
         let key = VerifyingKey::from_bytes(key.bytes.as_slice().try_into().map_err(|_| rejected(ErrorCode::InvalidSignature))?)
             .map_err(|_| rejected(ErrorCode::InvalidSignature))?;
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
         if state.halt.halted {
             return Err(rejected(ErrorCode::NodeHalted));
         }
         let session = state.sessions.get_mut(signed.session_id()).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-        self.check_deadline(signed.session_id(), session)?;
+        self.check_deadline(signed.session_id(), session, &mut state.sessions_aborted)?;
         if !session.participants.contains(signed.sender()) || !matches!(signed.round(), 1 | 2) {
             return Err(rejected(ErrorCode::PeerNotAdmitted));
         }
@@ -636,9 +873,7 @@ impl SignerCore {
             if *previous == hash {
                 return Ok(());
             }
-            self.signer.abort(&message.session_id)?;
-            session.outcome = Some(SessionResult::Aborted);
-            session.outbound.clear();
+            self.abort_session(&message.session_id, session, &mut state.sessions_aborted, "equivocation")?;
             return Err(rejected(ErrorCode::SessionRejected));
         }
         if session.outcome.is_some() {
@@ -681,26 +916,44 @@ impl SignerCore {
     /// Idempotent retransmission source. Deadline and halt checks suppress stale
     /// frames, including after a participant has already produced its share.
     pub fn outbound_at(&self, offset: usize) -> Option<Outbound> {
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
         if state.halt.halted {
             return None;
         }
         let now = self.clock.now();
         // Polling is also the independent timeout sweep. The signer retains its
         // replay tombstone; the bounded network cache can drop expired bodies.
-        state.sessions.retain(|id, session| {
+        // An expired session is journaled as aborted before it is dropped; if
+        // that append fails the node halts rather than lose the record.
+        let mut journal_failed = false;
+        let State { sessions, sessions_aborted, .. } = state;
+        sessions.retain(|id, session| {
             if now < session.deadline {
                 return true;
             }
-            let _ = self.signer.abort(id);
+            journal_failed |= self.abort_session(id, session, sessions_aborted, "deadline").is_err();
             false
         });
+        if journal_failed {
+            state.halt.halted = true;
+            return None;
+        }
+        // A ceremony is swept after its deadline; a running one is aborted
+        // first so its round secrets are wiped. Its stored key, if any, stays.
+        let expired: Vec<SigningSessionId> = state.ceremonies.iter().filter(|(_, c)| now >= c.deadline()).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            if let Some(mut ceremony) = state.ceremonies.remove(&id) {
+                self.check_ceremony_deadline(&mut ceremony);
+            }
+        }
         state
             .sessions
             .values()
             .filter(|s| self.clock.now() < s.deadline)
             .flat_map(|s| s.outbound.iter())
+            .chain(state.ceremonies.values().flat_map(|c| c.outbound.iter()))
             .nth(offset)
-            .map(|m| Outbound { to: m.to.clone(), frame: m.frame.clone() })
+            .map(|m| Outbound { to: m.to.clone(), channel: m.channel, frame: m.frame.clone() })
     }
 }

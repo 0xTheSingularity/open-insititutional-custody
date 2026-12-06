@@ -11,6 +11,7 @@ oic-domain-types.workspace = true
 oic-canonical-encoding.workspace = true
 oic-membership.workspace = true
 oic-peer-wire.workspace = true
+oic-audit.workspace = true
 commonware-codec = "=2026.9.0"
 commonware-cryptography = { version = "=2026.9.0", features = ["std"] }
 commonware-p2p = "=2026.9.0"
@@ -20,6 +21,7 @@ serde.workspace = true
 ed25519-dalek.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 oic-crypto-provider.workspace = true

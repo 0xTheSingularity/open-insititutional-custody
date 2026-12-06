@@ -773,6 +773,115 @@ async fn simulator_reopen_recovers_torn_tail_but_rejects_changed_outcome_or_loca
     eprintln!("simulator journal: both-chain heads/balances survive torn-tail recovery; changed replay outcome and journal below retained floor fail closed");
 }
 
+/// Bootstrap hands out `administrator.json` (read, administer, recover); its
+/// bearer reaches the governance routes the console bearer cannot, and the
+/// credential and its proposals survive a restart from durable state.
+#[tokio::test]
+async fn administrator_credential_reaches_governance_routes_and_console_does_not() {
+    let install = Installation::new();
+    let handoff: Value =
+        serde_json::from_slice(&fs::read(install.handoff.join("administrator.json")).unwrap()).unwrap();
+    assert_eq!(handoff["scopes"], json!(["read", "administer", "recover"]));
+    assert_eq!(handoff["credential_id"], json!("local-administrator"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(install.handoff.join("administrator.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (admin, console) = (install.token("administrator"), install.token("console"));
+    assert_ne!(admin, console);
+    let catalog: Value = serde_json::from_slice(&fs::read(install.handoff.join("catalog.json")).unwrap()).unwrap();
+    let mut destination = catalog["destinations"][0].clone();
+    destination["version"] = json!(destination["version"].as_u64().unwrap() + 1);
+    destination["administrative_signatures"] = json!([]);
+    for restart in 0..2 {
+        let s = Server::start(&install, false).await;
+        let path = "/v1/destinations/proposals";
+        assert_eq!(s.call("POST", path, &console, Some(destination.clone())).await.0, StatusCode::FORBIDDEN);
+        // The same proposal again (and after a restart) returns the stored record.
+        let proposal = s.ok("POST", path, &admin, Some(destination.clone())).await;
+        assert_eq!(proposal["state"], json!("pending_approvals"), "restart {restart}: {proposal}");
+        assert_eq!(proposal["proposed_by"], json!("local-administrator"));
+        let read = s.ok("GET", &format!("/v1/configuration-proposals/{}", proposal["proposal_id"].as_str().unwrap()), &admin, None).await;
+        assert_eq!(read, proposal);
+        // The recover scope passes the halt route's scope gate (then the body is
+        // checked); the console bearer is refused before parsing.
+        assert_eq!(s.call("POST", "/v1/halt", &admin, Some(json!("malformed"))).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(s.call("POST", "/v1/halt", &console, Some(json!("malformed"))).await.0, StatusCode::FORBIDDEN);
+    }
+}
+
+/// DEVELOPMENT ONLY governance helpers on the real process: the
+/// administrator bearer finishes propose → approve → activate for a
+/// destination and a policy, creates and provisions a vault, and freezes and
+/// unfreezes a vault and the whole institution across a restart.
+#[tokio::test]
+async fn development_governance_flows_finish_end_to_end() {
+    let install = Installation::new();
+    let keys_path = install.state.join("development-admin-keys.json");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&keys_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(String::from_utf8(fs::read(&keys_path).unwrap()).unwrap().contains("DEVELOPMENT ONLY"));
+        assert!(!install.handoff.join("development-admin-keys.json").exists(), "private keys never enter the handoff directory");
+    }
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let catalog: Value = serde_json::from_slice(&fs::read(install.handoff.join("catalog.json")).unwrap()).unwrap();
+    let s = Server::start(&install, false).await;
+
+    // A new vault: provisioned for the administrator, which keeps institution-wide access.
+    let vault = json!({
+        "vault_id": "local-treasury", "institution_id": "local-institution", "environment_id": "dev",
+        "tier": "treasury", "policy_id": "local-policy", "display_name": "Treasury",
+    });
+    assert_eq!(s.call("POST", "/local/v1/vaults", &console, Some(vault.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(s.ok("POST", "/local/v1/vaults", &admin, Some(vault.clone())).await, vault);
+    assert_eq!(s.ok("POST", "/local/v1/vaults", &admin, Some(vault.clone())).await, vault, "repeat is idempotent");
+    let mut other = vault.clone();
+    other["vault_id"] = json!("local-reserve");
+    assert_eq!(s.call("POST", "/v1/vaults", &admin, Some(other)).await.0, StatusCode::FORBIDDEN, "the public route still needs provisioning first");
+
+    // Destination and policy: propose → two development admins approve → active.
+    let mut destination = catalog["destinations"][0].clone();
+    destination["version"] = json!(destination["version"].as_u64().unwrap() + 1);
+    destination["administrative_signatures"] = json!([]);
+    let mut policy = catalog["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    for (route, object) in [("/v1/destinations/proposals", destination), ("/v1/policies/proposals", policy)] {
+        let proposal = s.ok("POST", route, &admin, Some(object)).await;
+        let id = proposal["proposal_id"].as_str().unwrap().to_string();
+        let approve = format!("/local/v1/configuration-proposals/{id}/approve");
+        assert_eq!(s.call("POST", &approve, &console, Some(json!({"credential_id": "local-admin-1"}))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(s.call("POST", &approve, &admin, Some(json!({"credential_id": "nobody"}))).await.0, StatusCode::NOT_FOUND);
+        let one = s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        assert_eq!(one["state"], json!("pending_approvals"), "{one}");
+        let two = s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-2"}))).await;
+        assert!(two["state"]["active"].is_object(), "{route}: {two}");
+        let activated = s.ok("POST", &format!("/v1/configuration-proposals/{id}/activate"), &admin, None).await;
+        assert_eq!(activated, two, "activate returns the active proposal unchanged");
+    }
+    let events = s.ok("GET", "/v1/events?after=0&limit=1000", &reader, None).await;
+    let kinds: Vec<String> = events.as_array().unwrap().iter().filter_map(|e| e["body"]["kind"].as_object()?.keys().next().cloned()).collect();
+    assert!(kinds.contains(&"destination_activated".to_string()) && kinds.contains(&"policy_activated".to_string()), "{kinds:?}");
+
+    // Freeze → restart → unfreeze, then halt → lift.
+    let freeze = "/local/v1/vaults/operating/freeze";
+    let unfreeze = "/local/v1/vaults/operating/unfreeze";
+    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "nothing to unfreeze yet");
+    assert_eq!(s.call("POST", freeze, &console, Some(json!({"reason": "drill"}))).await.0, StatusCode::FORBIDDEN);
+    let receipt = s.ok("POST", freeze, &admin, Some(json!({"reason": "drill"}))).await;
+    assert!(receipt["commit_sequence"].is_u64() && receipt["unfreeze_hash"].is_string(), "{receipt}");
+    drop(s);
+    let s = Server::start(&install, false).await;
+    s.ok("POST", unfreeze, &admin, None).await;
+    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "lifted");
+    let halted = s.ok("POST", "/local/v1/halt", &admin, Some(json!({"reason": "drill"}))).await;
+    assert_eq!(halted["scope"], json!("global"), "{halted}");
+    s.ok("POST", "/local/v1/halt/lift", &admin, None).await;
+    assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, None).await.0, StatusCode::NOT_FOUND);
+}
+
 async fn assert_open_rejected(install: &Installation) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
         .arg("start")
@@ -796,4 +905,25 @@ async fn assert_open_rejected(install: &Installation) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[test]
+fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
+    let install = Installation::new();
+    let open = || oic_service_local_stack::Stack::open(&install.state, false, false);
+    drop(open().unwrap());
+    // Snapshot everything signer 0 keeps locally: its one-time-state ledger,
+    // the ledger's sidecar mark, and its generation store. Restoring all
+    // three together defeats every local check (the sidecar and the
+    // signer's generation probe agree with the restored ledger).
+    let files = ["ledger-0", "ledger-0.hwm", "generation-0.json"].map(|f| install.state.join(f));
+    let snapshot = files.clone().map(|f| fs::read(f).unwrap());
+    // Every start opens the signers again, which advances each ledger (the
+    // generation fence) and the authority-held mark with it.
+    drop(open().unwrap());
+    for (f, bytes) in files.iter().zip(snapshot) {
+        fs::write(f, bytes).unwrap();
+    }
+    let err = open().err().expect("a rolled-back signer ledger must not open");
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
 }

@@ -54,9 +54,11 @@ workspace dependency paths for `oic-service-api` and `oic-service-reconciler`.
 - Destinations are admin-quorum-signed objects (`CounterpartyDestination.administrative_signatures`
   over `destination_hash`); the envelope binds `destination_hash`; signer step 4b and the
   independent verifier enforce it (A02 destination-substitution closed).
-- Threshold backends: FROST ed25519 2-of-3 for Solana; EVM uses the dev single-key backend.
-  `cggmp24` (LFDT-Lockness) is the pinned production ECDSA candidate and is **not integrated**
-  (RFC 0001 G0 open item; surface to the owner).
+- Threshold backends: FROST ed25519 2-of-3 for Solana. EVM has `oic-crypto-provider-cggmp24-secp256k1`
+  (cggmp24 0.7.0, t-of-n threshold ECDSA, exactly t signers; **not audited; never use with real
+  funds**) with the coordinator's `Cggmp24Secp256k1Driver`; the local stack, node runner and
+  signer network still provision EVM with the dev single-key backend. No backend refreshes or
+  recovers shares (gap 0001-04 stays partial; RFC 0001 G0 open item; surface to the owner).
 - Canonical encoding: deterministic CBOR; serde enums externally tagged; `Bytes`/`Hash32` hex in
   JSON, raw in CBOR; `Amount(u128)` decimal string.
 - Coordinator failure semantics: any error before `authority.release` → `abort_before_issuance`

@@ -5,6 +5,12 @@
 //! stay in different address spaces, exactly like the integration harness
 //! this was promoted from. Everything comes from the provisioned files; no
 //! key material is derived from constants.
+//!
+//! The chain key is not provisioned: the core runs with networked key
+//! generation enabled (`SignerCore::with_ceremonies`, store `<dir>/keys`), and
+//! `oic-node ceremony` generates it among the running signers (RFC 0003
+//! §8.3). At every later start the core loads the generated key from that
+//! store.
 
 use crate::files::{self, Role};
 use ed25519_dalek::SigningKey;
@@ -14,8 +20,8 @@ use oic_authorization_state::SystemClock;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{roster_hash, AdminTrust, SignedRoster};
-use oic_one_time_state_ledger::FileLedger;
-use oic_service_signer_core::{ipc, CoreConfig, SignerCore};
+use oic_one_time_state_ledger::{FileHighWater, FileLedger};
+use oic_service_signer_core::{ceremony_key_paths, ipc, CoreConfig, SignerCore};
 use oic_signer::{FileGenerationStore, Signer, SignerIdentity};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,8 +29,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Runs until the parent writes `<dir>/stop` or the process receives SIGTERM.
-pub fn run(dir: &Path) -> OicResult<()> {
+/// Run the signer core of `dir` until the parent writes `<dir>/stop` or SIGTERM.
+///
+/// `halt_floor` is the issuer-held floor file `oic-node halt` maintains
+/// (`<topology>/halt-floors/node-N`). Its value becomes
+/// `CoreConfig::minimum_halt_sequence`, so the core refuses to start
+/// (`RecoveryRequired`) when the halt file in `dir` is older than the last
+/// halt or unhalt the issuer delivered. A missing or unreadable floor file
+/// is an error, never a zero floor.
+pub fn run(dir: &Path, halt_floor: &Path) -> OicResult<()> {
     let config = files::read_config(dir)?;
     if config.role != Role::Signer {
         return Err(OicError::invalid_request("`core` runs only in a signer directory"));
@@ -32,18 +45,19 @@ pub fn run(dir: &Path) -> OicResult<()> {
     let index = config.index;
     let roster: SignedRoster = files::read_canonical(dir, "roster.bin")?;
     let (threshold, credentials): (u16, BTreeMap<CredentialId, PublicKey>) = files::read_canonical(dir, "admins.bin")?;
-    let descriptor: KeyDescriptor = files::read_canonical(dir, "descriptor.bin")?;
     let roots: files::ProvisionedRoots = files::read_canonical(dir, "roots.bin")?;
-    let sealed = Bytes(files::read_private(dir, "share.sealed")?);
     let sealing = files::read_key32(dir, "sealing.key")?;
     let peer_key = SigningKey::from_bytes(&files::read_key32(dir, "peer.key")?);
     let audit_key = SigningKey::from_bytes(&files::read_key32(dir, "audit.key")?);
-    let operator_key = ed25519_dalek::VerifyingKey::from_bytes(&files::read_key32(dir, "operator.pub")?)
-        .map_err(|_| OicError::invalid_request("operator.pub is not a valid Ed25519 point"))?;
+    let minimum_halt_sequence = crate::halt::read_floor(halt_floor)?;
 
     let clock = Arc::new(SystemClock);
     let provider = Arc::new(FrostEd25519Provider::with_os_rng(files::participant(index), sealing)?);
-    let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0))?);
+    let witness = config.ledger_witness.clone().ok_or_else(|| {
+        OicError::invalid_request("node.json names no ledger_witness: re-provision this signer (RFC 0001 §6.3 external ledger fence)")
+    })?;
+    let ledger = Arc::new(FileLedger::open_fenced(dir.join("ledger"), Arc::new(FileHighWater::new(witness)))?);
+    let key_store = dir.join("keys");
     let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_solana::SolanaAdapter);
     let signer = Arc::new(Signer::open(
         SignerIdentity {
@@ -53,11 +67,21 @@ pub fn run(dir: &Path) -> OicResult<()> {
         },
         roots.into_roots()?,
         BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
-        provider,
+        provider.clone(),
         ledger,
         Arc::new(FileGenerationStore::new(dir.join("generation"))),
     )?);
-    signer.load_key(&descriptor, &sealed)?;
+    // The chain key a networked ceremony generated earlier, if any. A key
+    // directory without its descriptor is an interrupted write: the
+    // descriptor is written last, so it is ignored and the ceremony can rerun.
+    let key_epoch = crate::ceremony::chain_key_epoch(&roster)?;
+    let (descriptor_path, _) = ceremony_key_paths(&key_store, &files::key_id(), key_epoch);
+    if descriptor_path.exists() {
+        let key_dir = descriptor_path.parent().ok_or_else(|| OicError::internal("key path has no directory"))?;
+        let descriptor: KeyDescriptor = files::read_canonical(key_dir, "descriptor.bin")?;
+        let sealed = Bytes(files::read_private(key_dir, "share.sealed")?);
+        signer.load_key(&descriptor, &sealed)?;
+    }
     let audit = Arc::new(FileAuditLog::open(
         dir.join("audit"),
         Some(0),
@@ -75,14 +99,14 @@ pub fn run(dir: &Path) -> OicResult<()> {
                 .transpose()?,
             admins: AdminTrust { threshold, credentials },
             halt_state_path: dir.join("halt"),
-            minimum_halt_sequence: 0,
-            operator_key,
+            minimum_halt_sequence,
             audit,
         },
         signer,
         peer_key,
         clock,
-    )?);
+    )?
+    .with_ceremonies(provider, key_store)?);
 
     // Stop protocol: the parent writes `<dir>/stop`. A hard kill is also
     // safe: the one-time-state ledger is durable before any share-revealing

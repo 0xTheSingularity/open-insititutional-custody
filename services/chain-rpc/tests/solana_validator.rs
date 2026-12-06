@@ -211,7 +211,7 @@ fn real_validator_frost_2_of_3_native_transfer() {
     let client = connect(&validator.url);
 
     // Build evidence carries the adapter-documented items.
-    let build = client.build_evidence(&[], Commitment::Latest).unwrap();
+    let build = client.build_evidence(&[], &[], Commitment::Latest).unwrap();
     assert_eq!(get_hash(&build, KEY_GENESIS_HASH).unwrap(), client.genesis_hash());
     let recent_blockhash = get_hash(&build, KEY_RECENT_BLOCKHASH).unwrap();
     assert!(get_u64(&build, KEY_BLOCKHASH_LAST_VALID_HEIGHT).unwrap() > 0);

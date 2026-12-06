@@ -148,6 +148,9 @@ fn config(roster: &SignedRoster, admins: &AdminTrust, node: u8) -> Config {
         now: now(),
         node_id: node_id(node),
         transport_key: key(100 + node),
+        generation: oic_node::unmeasured_identity(roster, &node_id(node)).unwrap().0,
+        build_hash: oic_node::unmeasured_identity(roster, &node_id(node)).unwrap().1,
+        journal: None,
     }
 }
 fn frame(checkpoint: &SignedCheckpoint) -> Vec<u8> {

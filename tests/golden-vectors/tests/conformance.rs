@@ -379,3 +379,55 @@ fn native_solana_vectors_match_adapter_and_solana_sdk() {
         vt.verify_and_hash_message().unwrap_or_else(|e| panic!("{}: SDK rejects a signature over the payload: {e}", v.name));
     }
 }
+
+#[test]
+fn native_bitcoin_vectors_match_adapter_and_rust_bitcoin() {
+    use bitcoin::hashes::Hash;
+    let key = common::btc_key();
+    let vs = read_native("native-bitcoin.json");
+    assert_eq!(vs.len(), 1);
+    for v in &vs {
+        let p = check_payload_common(v, &oic_adapter_bitcoin::BitcoinAdapter, &key);
+        let bytes = unhex(&v.native_unsigned_bytes_hex);
+        // (a)+(b): the recorded input is the PSBT the fixture builds, and it decodes canonically.
+        let (built, input) = common::btc_psbt();
+        assert_eq!(built, bytes, "{}", v.name);
+        assert_eq!(input, v.input);
+        oic_adapter_bitcoin::psbt::Psbt::decode_canonical(&bytes).unwrap();
+        assert_eq!(p.scheme_id, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
+        assert_eq!(p.native_signing_context, oic_adapter_bitcoin::SIGNING_CONTEXT);
+        assert_eq!(p.required_key_id, key.key_id);
+        // (c) differential: rust-bitcoin parses and re-serializes the PSBT and
+        // computes the same BIP-143 SIGHASH_ALL digest.
+        let reference = bitcoin::psbt::Psbt::deserialize(&bytes).unwrap();
+        assert_eq!(reference.serialize(), bytes);
+        let utxo = reference.inputs[0].witness_utxo.as_ref().unwrap();
+        let h = bitcoin::sighash::SighashCache::new(&reference.unsigned_tx)
+            .p2wpkh_signature_hash(0, &utxo.script_pubkey, utxo.value, bitcoin::EcdsaSighashType::All)
+            .unwrap();
+        assert_eq!(h.to_byte_array().as_slice(), p.message_or_digest.as_slice(), "{}: rust-bitcoin BIP-143 digest", v.name);
+    }
+}
+
+#[test]
+fn native_xrpl_vectors_match_adapter_and_xrpl_js() {
+    let key = common::xrpl_key();
+    let vs = read_native("native-xrpl.json");
+    let reference = common::xrpljs_vectors();
+    let cases = reference["vectors"].as_array().unwrap();
+    assert_eq!(vs.len(), cases.len());
+    for (v, c) in vs.iter().zip(cases) {
+        let p = check_payload_common(v, &oic_adapter_xrpl::XrplAdapter, &key);
+        let bytes = unhex(&v.native_unsigned_bytes_hex);
+        // (a)+(b): the bytes strictly decode, and the input is the xrpl.js JSON they encode.
+        oic_adapter_xrpl::codec::Payment::decode(&bytes).unwrap();
+        assert_eq!(v.input, c["tx"], "{}", v.name);
+        assert_eq!(p.scheme_id, SchemeId::Ed25519Pure);
+        assert_eq!(p.native_signing_context, oic_adapter_xrpl::SIGNING_CONTEXT);
+        // (c) differential: xrpl.js produced these exact unsigned bytes and
+        // signing message, and verified a signature over that message.
+        assert_eq!(hex::encode_upper(&bytes), c["unsigned_hex"].as_str().unwrap(), "{}: ripple-binary-codec encode", v.name);
+        assert_eq!(hex::encode_upper(p.message_or_digest.as_slice()), c["signing_hex"].as_str().unwrap(), "{}: encodeForSigning", v.name);
+        assert_eq!(c["verifies"], serde_json::Value::Bool(true));
+    }
+}

@@ -9,26 +9,36 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
-use oic_authorization_state::{ManualClock, ReservationState};
+use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
+use oic_policy_kernel::intent_hash;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::OneTimeStateRecord;
-use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
+use oic_crypto_provider::{CryptoProvider, KeygenCeremony, OneTimeStateRecord, PeerMessage, ProtocolStep};
+use oic_crypto_provider_frost_ed25519::{FrostEd25519Provider, PROTOCOL_VERSION, build_signing_package};
 use oic_domain_types::*;
 use oic_membership::{
-    Activation, AdminTrust, ChannelSpec, Committee, CommitteeKind, Node, PeerClass, Role,
-    RosterBody, SignedRoster, TrustDomain, roster_hash,
+    Activation, AdminTrust, AttestationRequirement, ChannelSpec, Committee, CommitteeKind, Node,
+    PeerClass, Role, RosterBody, SignedRoster, TrustDomain, VerificationDecision, roster_hash,
+    sign_attestation,
 };
 use oic_node::{Config, PaddingProfile, Transport};
-use oic_one_time_state_ledger::FileLedger;
-use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, PeerFrameV1, SessionControl};
-use oic_service_authority_rpc::{AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer};
+use oic_one_time_state_ledger::{FileLedger, InMemoryLedger};
+use oic_peer_wire::{AuthorityRequest, CeremonyOpen, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
+use oic_service_authority_rpc::{
+    AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer, LifecycleEndpoint,
+};
 use oic_service_coordinator::{
     InMemoryOperationStore, OperationStore, SignerEndpoint, SigningCoordinator,
 };
-use oic_service_signer_core::{CoreConfig, SignerCore, ipc, remote::RemoteSigner};
-use oic_service_signer_net::{AuthorityHandler, Bridge, Gateway};
+use oic_service_signer_core::{
+    CeremonyStatus, CoreConfig, SignerCore, ceremony_key_paths, ipc, remote::RemoteSigner,
+};
+use oic_service_signer_net::{
+    AuthorityHandler, Bridge, Gateway, VerifierHandler,
+    content::ContentStore,
+    attest::{Attestor, NetworkAttestationGate, QuarantineStore},
+};
 use oic_signer::{
-    FileGenerationStore, GenerationStore, Signer, SignerEvent, SignerIdentity,
+    FileGenerationStore, GenerationStore, PolicyVerifier, Signer, SignerEvent, SignerIdentity,
     TrustRoots,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +63,8 @@ use tokio::sync::oneshot;
 const GATEWAY: usize = 3;
 const AUTHORITY: usize = 4;
 const CORE_DIR: &str = "OIC_E2E_CORE_DIRECTORY";
+/// The key the roster's `dkg-key` committee generates over the network.
+const DKG_KEY: &str = "networked-dkg-key";
 
 fn node_id(index: usize) -> NodeId {
     NodeId::unchecked(format!("node-{index}"))
@@ -196,6 +208,9 @@ fn signer_core_process() {
         )
         .unwrap(),
     );
+    let keys = dir.join("keys");
+    fs::create_dir(&keys).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
     let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0)).unwrap());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -209,7 +224,7 @@ fn signer_core_process() {
             },
             fixture.roots.into_roots(),
             BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
-            provider,
+            provider.clone(),
             ledger.clone(),
             Arc::new(FileGenerationStore::new(dir.join("generation"))),
         )
@@ -242,13 +257,14 @@ fn signer_core_process() {
                 },
                 halt_state_path: dir.join("halt"),
                 minimum_halt_sequence: 0,
-                operator_key: key(220 + fixture.index as u8).verifying_key(),
                 audit: audit.clone(),
             },
             signer,
             key(80 + fixture.index as u8),
             clock,
         )
+        .unwrap()
+        .with_ceremonies(provider, keys)
         .unwrap(),
     );
     for name in ["ledger", "generation", "audit"] {
@@ -377,6 +393,8 @@ enum Fault {
     None,
     DropSignerControl,
     DropReleaseReply,
+    /// Verifier node-2 signs `Deny` for inputs its kernel allows (N22).
+    LyingVerifier,
 }
 
 fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
@@ -450,6 +468,23 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 threshold: 2,
             },
             Committee {
+                committee_id: CommitteeId::unchecked("verifiers"),
+                kind: CommitteeKind::Verification,
+                members: (0..3).map(node_id).collect(),
+                threshold: 2,
+            },
+            Committee {
+                committee_id: CommitteeId::unchecked("dkg-key"),
+                kind: CommitteeKind::Key {
+                    key_id: KeyId::unchecked(DKG_KEY),
+                    key_epoch: Epoch(1),
+                    participants: chain.key.participants.clone(),
+                    backend: chain.nodes[0].signer.backend().clone(),
+                },
+                members: (0..3).map(node_id).collect(),
+                threshold: 2,
+            },
+            Committee {
                 committee_id: CommitteeId::unchecked("authority"),
                 kind: CommitteeKind::AuthorityD1,
                 members: vec![node_id(AUTHORITY)],
@@ -463,12 +498,14 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 vec![Role::Gateway, Role::Signer],
                 vec![Role::Gateway, Role::Signer],
             ),
+            acl(11, vec![Role::Signer], vec![Role::Gateway]),
             acl(
                 12,
                 vec![Role::Gateway, Role::Authority],
                 vec![Role::Gateway, Role::Authority],
             ),
             acl(20, vec![Role::Signer], vec![Role::Signer]),
+            acl(21, vec![Role::Signer], vec![Role::Signer]),
         ],
         tolerated_domain_compromises: 1,
         activation: Activation {
@@ -506,22 +543,64 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
     (SignedRoster { body, signatures }, admins, listeners)
 }
 
+/// The verifier on signer node `index`: the signer's own checks under its
+/// roster attestation key, run in the node's network process.
+fn verifier(
+    world: &World,
+    roster: &SignedRoster,
+    roots: &TrustRoots,
+    chain: &Chain,
+    index: usize,
+    fault: Fault,
+) -> VerifierHandler {
+    let adapters = BTreeMap::from([(chain.adapter.manifest().adapter_id, chain.adapter.clone())]);
+    let policy = PolicyVerifier::new(inst(), env_id(), roots.clone(), adapters).unwrap();
+    let attestor = Attestor::new(
+        roster.clone(),
+        node_id(index),
+        policy,
+        key(140 + index as u8),
+        world.clock.clone(),
+        600,
+    )
+    .unwrap()
+    .handler();
+    if !(index == 2 && fault == Fault::LyingVerifier) {
+        return attestor;
+    }
+    // A compromised or buggy build: a genuine, roster-keyed attestation whose
+    // decision differs from what the kernel decided for the same inputs.
+    Arc::new(move |from: &NodeId, frame: &[u8]| {
+        let mut reply = VerificationReply::decode(&attestor(from, frame)?, 0, MAX_BODY_LEN).unwrap();
+        if let Ok(attestation) = &mut reply.result {
+            let mut body = attestation.body.clone();
+            body.decision = VerificationDecision::Deny;
+            *attestation = sign_attestation(&key(142), body).unwrap();
+        }
+        Ok(reply.encode(0, MAX_BODY_LEN).unwrap())
+    })
+}
+
 struct Network {
     gateway: Gateway,
     sender: oic_node::SendHandle,
     authority_sender: oic_node::SendHandle,
     signer_senders: Vec<oic_node::SendHandle>,
+    stats: Vec<oic_node::StatsReader>,
     runtime: tokio::runtime::Handle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Network {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         world: &World,
         roster: SignedRoster,
         admins: AdminTrust,
         placeholders: Vec<TcpListener>,
         clients: Vec<ipc::Client>,
+        content: Arc<ContentStore>,
+        verifiers: Vec<VerifierHandler>,
         fault: Fault,
         calls: Arc<Mutex<Vec<&'static str>>>,
     ) -> Self {
@@ -536,6 +615,16 @@ impl Network {
                 let mut stops = Vec::new();
                 let mut signer_senders = Vec::new();
                 let mut gateway_parts = None;
+                let measured: Vec<(Epoch, Hash32)> = (0..placeholders.len())
+                    .map(|index| match clients.get(index) {
+                        Some(core) => {
+                            let status = core.status().unwrap();
+                            (status.generation, status.build_hash)
+                        }
+                        None => oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap(),
+                    })
+                    .collect();
+                let mut stats = Vec::new();
                 for (index, placeholder) in placeholders.into_iter().enumerate() {
                     let hash = roster_hash(&roster.body).unwrap();
                     // `roster` reserved this port. Hold it until just before
@@ -558,11 +647,17 @@ impl Network {
                             now: now(),
                             node_id: node_id(index),
                             transport_key: key(120 + index as u8),
+                            // Signer net processes advertise what their own
+                            // signer-core measured (RFC 0003 §7, §13.3 Hello).
+                            generation: measured[index].0,
+                            build_hash: measured[index].1,
+                            journal: None,
                         },
                         PaddingProfile::Disabled,
                     )
                     .unwrap();
                     let send = transport.sender();
+                    stats.push(transport.stats_reader());
                     if index < 3 {
                         signer_senders.push(send.clone());
                     }
@@ -576,7 +671,10 @@ impl Network {
                                 Some(AuthorityRequest::Reserve { .. }) => Some("reserve"),
                                 Some(AuthorityRequest::Release { .. }) => Some("release"),
                                 Some(AuthorityRequest::AbortBeforeIssuance { .. }) => Some("abort"),
-                                Some(AuthorityRequest::ChangeCredential { .. } | AuthorityRequest::Approve { .. }) | None => None,
+                                Some(AuthorityRequest::RecordSignature { .. }) => Some("record_signature"),
+                                Some(AuthorityRequest::RegisterIntent { .. }) => Some("register"),
+                                Some(AuthorityRequest::Observe { .. }) => Some("observe"),
+                                Some(_) | None => None,
                             };
                             if let Some(kind) = kind {
                                 calls.lock().unwrap().push(kind);
@@ -607,6 +705,12 @@ impl Network {
                         .filter(|_| !(index == 1 && fault == Fault::DropSignerControl))
                         .cloned();
                     let (bridge, gateway) = Bridge::new(transport, 0, core, handler);
+                    // The gateway serves signing materials by hash from its sealed store.
+                    let bridge = if index == GATEWAY { bridge.with_content(content.clone()).unwrap() } else { bridge };
+                    let bridge = match verifiers.get(index) {
+                        Some(verifier) => bridge.with_verifier(verifier.clone()),
+                        None => bridge,
+                    };
                     let (stop, stopped) = oneshot::channel();
                     stops.push(stop);
                     tasks.push(tokio::spawn(bridge.run(stopped)));
@@ -620,6 +724,7 @@ impl Network {
                                 gateway_sender,
                                 send,
                                 std::mem::take(&mut signer_senders),
+                                std::mem::take(&mut stats),
                                 tokio::runtime::Handle::current(),
                             ))
                             .unwrap();
@@ -635,13 +740,14 @@ impl Network {
             });
             fs::remove_dir_all(storage).unwrap();
         });
-        let (gateway, sender, authority_sender, signer_senders, runtime) =
+        let (gateway, sender, authority_sender, signer_senders, stats, runtime) =
             receive.recv_timeout(Duration::from_secs(20)).unwrap();
         Self {
             gateway,
             sender,
             authority_sender,
             signer_senders,
+            stats,
             runtime,
             stop: Some(stop),
             thread: Some(thread),
@@ -659,7 +765,7 @@ impl Network {
                 let result = client.request(SessionControl::Status {
                     request_id: 90_000 + index as u64,
                     session_id: SigningSessionId::unchecked("startup-no-session"),
-                });
+                }, None);
                 match result {
                     Ok(reply) => {
                         assert_eq!(reply.result.unwrap_err().code, ErrorCode::NotFound);
@@ -786,12 +892,29 @@ impl Harness {
             })
             .collect::<Vec<_>>();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let gateway_journal = Arc::new(
+            FileAuditLog::open(
+                dir.path().join("gateway-audit"),
+                Some(0),
+                AuditLogConfig::new(KeyId::unchecked("gateway-audit"), key(241), Arc::new(ManualClock::new(NOW))),
+            )
+            .unwrap(),
+        );
+        let content = Arc::new(
+            ContentStore::open(dir.path().join("gateway-content"), oic_at_rest::AtRestKey::from_bytes([5; 32]), roster.clone(), node_id(GATEWAY), gateway_journal)
+                .unwrap(),
+        );
+        let verifiers = (0..3)
+            .map(|index| verifier(world, &roster, &roots, &sol.chain, index, fault))
+            .collect();
         let network = Network::start(
             world,
             roster.clone(),
             admins,
             placeholders,
             cores.iter().map(CoreProcess::client).collect(),
+            content,
+            verifiers,
             fault,
             calls.clone(),
         );
@@ -838,6 +961,38 @@ impl Harness {
         )
         .unwrap()
     }
+    /// A gate requiring a 2-of-3 `Allow` quorum from the signers' verifiers
+    /// for the test vault, quarantining into `store`.
+    fn attestation_gate(&self, world: &World, store: Arc<QuarantineStore>) -> Arc<NetworkAttestationGate> {
+        let requirement = AttestationRequirement {
+            committee_id: CommitteeId::unchecked("verifiers"),
+            threshold: 2,
+            require_distinct_domains: true,
+        };
+        Arc::new(
+            NetworkAttestationGate::new(
+                self.network.gateway.clone(),
+                self.roster.clone(),
+                BTreeMap::from([(vault_id(), requirement)]),
+                store,
+                world.clock.clone(),
+            )
+            .unwrap(),
+        )
+    }
+    /// The gateway's channel-12 client for registration, family reads and
+    /// chain observations; nothing here calls the authority in-process.
+    fn lifecycle(&self) -> Arc<AuthorityRpcClient<Gateway>> {
+        Arc::new(
+            AuthorityRpcClient::new(
+                self.network.gateway.clone(),
+                &self.roster,
+                &node_id(GATEWAY),
+                &node_id(AUTHORITY),
+            )
+            .unwrap(),
+        )
+    }
     fn finish(mut self) -> Vec<Report> {
         self.network.shutdown();
         self.cores
@@ -867,11 +1022,14 @@ impl Harness {
                 )
                 .unwrap();
                 assert_eq!(report.audit[0].body.action, "node.roster_applied");
+                // Details never carry Class C content: only the fixed
+                // session-abort reasons (RFC 0003 §9) may appear.
                 assert!(
-                    report
-                        .audit
-                        .iter()
-                        .all(|event| event.body.detail.is_empty())
+                    report.audit.iter().all(|event| event.body.detail.is_empty()
+                        || (event.body.action == "signer.session_aborted"
+                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))),
+                    "{:?}",
+                    report.audit.iter().map(|event| (&event.body.action, &event.body.detail)).collect::<Vec<_>>()
                 );
                 report
             })
@@ -925,13 +1083,17 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
     assert_eq!(sol.sim.lamports(&sol_dest_owner()), SOL / 3);
     assert_eq!(txid, issued.signed.signed.chain_tx_id);
     assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
-    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release"]);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
     let expected_hash = sha256(
         issued.envelope.body.native_signing_payloads[0]
             .message_or_digest
             .as_slice(),
     );
+    materials_are_fetched_by_hash(&harness, &issued.envelope);
+    operator_api_reads_and_halts_the_idle_signer(&world, &harness, &issued.envelope.body.signer_session_id);
     let reports = harness.finish();
+    // The halt over the node API reached signer-core's own journal.
+    assert!(reports[2].audit.iter().any(|event| event.body.action == "node.halted"));
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
     for report in &reports[..2] {
         let release = report
@@ -1074,3 +1236,397 @@ fn lost_committed_release_reply_times_out_without_retry_abort_or_signer_output()
         reports.iter().map(shares).collect::<Vec<_>>()
     );
 }
+
+/// RFC 0003 §8.3, §13.3 (gap 0003-13): three separate signer-core processes
+/// run the FROST DKG over production Commonware sockets on `mpc.ceremony`.
+/// Every frame is a participant-signed `SignedPeerMessage` to one named
+/// participant, and round-2 dealings are encrypted to the recipient's roster
+/// participant key. All three cores agree on one descriptor and store their
+/// own sealed share, and a 2-of-3 subset of the stored shares signs a message
+/// that ed25519-dalek verifies under the group key.
+#[test]
+fn networked_dkg_over_real_sockets_yields_one_key_that_signs() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let chain_key = sol.chain.key.clone();
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let clients: Vec<ipc::Client> = harness.cores.iter().map(CoreProcess::client).collect();
+    let open = CeremonyOpen {
+        ceremony_id: SigningSessionId::unchecked("dkg-run-1"),
+        ceremony: KeygenCeremony {
+            key_id: KeyId::unchecked(DKG_KEY),
+            key_epoch: Epoch(1),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: chain_key.participants.clone(),
+            threshold: 2,
+            networks: chain_key.networks.clone(),
+            recovery_profile: chain_key.recovery_profile.clone(),
+        },
+        deadline: UnixSeconds(NOW + 300),
+    };
+    // Only a key committee the roster lists, exactly as listed, can be generated.
+    let mut unlisted = open.clone();
+    unlisted.ceremony.key_id = KeyId::unchecked("not-in-the-roster");
+    assert_eq!(clients[0].open_ceremony(unlisted).unwrap_err().code, ErrorCode::PeerNotAdmitted);
+    let mut lower = open.clone();
+    lower.ceremony.threshold = 3;
+    assert_eq!(clients[0].open_ceremony(lower).unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    let started = Instant::now();
+    clients[0].open_ceremony(open.clone()).unwrap();
+    let deadline = started + Duration::from_secs(120);
+    let descriptors: Vec<KeyDescriptor> = clients
+        .iter()
+        .map(|client| loop {
+            match client.ceremony_status(&open.ceremony_id) {
+                Ok(CeremonyStatus::Complete(descriptor)) => break *descriptor,
+                Ok(CeremonyStatus::Aborted) => panic!("ceremony aborted"),
+                Ok(CeremonyStatus::Running) | Err(_) => {
+                    assert!(Instant::now() < deadline, "networked DKG deadline");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .collect();
+    println!("networked DKG over real sockets: {}ms", started.elapsed().as_millis());
+    let descriptor = descriptors[0].clone();
+    assert!(descriptors.iter().all(|d| *d == descriptor));
+    assert_eq!(descriptor.key_id.as_str(), DKG_KEY);
+    assert_eq!((descriptor.threshold, &descriptor.participants), (2, &chain_key.participants));
+    assert_ne!(descriptor.public_key, chain_key.public_key);
+    // A generated key is never generated again.
+    let mut again = open.clone();
+    again.ceremony_id = SigningSessionId::unchecked("dkg-run-2");
+    assert_eq!(clients[1].open_ceremony(again).unwrap_err().code, ErrorCode::Conflict);
+
+    // Each core stored its own sealed share; fresh providers with the same
+    // participant and sealing key reload them (load_share checks the share
+    // against the descriptor's group key).
+    let providers: Vec<FrostEd25519Provider> = harness
+        .cores
+        .iter()
+        .enumerate()
+        .map(|(index, core)| {
+            let (descriptor_path, share_path) = ceremony_key_paths(&core.dir.join("keys"), &descriptor.key_id, descriptor.key_epoch);
+            let stored: KeyDescriptor = from_canonical_bytes(&fs::read(descriptor_path).unwrap()).unwrap();
+            assert_eq!(stored, descriptor);
+            let provider = FrostEd25519Provider::with_os_rng(pid(index as u8 + 1), [0x50 + index as u8; 32]).unwrap();
+            provider.load_share(&descriptor, &pid(index as u8 + 1), &Bytes(fs::read(share_path).unwrap())).unwrap();
+            provider
+        })
+        .collect();
+    let reports = harness.finish();
+    for report in &reports {
+        let actions: Vec<&str> = report.audit.iter().map(|e| e.body.action.as_str()).collect();
+        assert_eq!(actions.iter().filter(|a| **a == "signer.ceremony_opened").count(), 1);
+        assert_eq!(actions.iter().filter(|a| **a == "signer.ceremony_completed").count(), 1);
+    }
+
+    // Participants 1 and 3 (not the opener pair) sign with the stored shares.
+    let message = b"signed by a key generated over the network";
+    let session = SigningSessionId::unchecked("dkg-key-signs");
+    let signers = [&providers[0], &providers[2]];
+    let set: Vec<ParticipantId> = signers.iter().map(|p| p.participant().clone()).collect();
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::Ed25519Pure,
+        message_or_digest: Bytes(message.to_vec()),
+        required_key_id: descriptor.key_id.clone(),
+        native_signing_context: "solana-message-v0".into(),
+    };
+    let mut commitments = Vec::new();
+    for (signer, ledger) in signers.iter().zip(&ledgers) {
+        match signer.start_signing_session(&session, &descriptor.key_id, &payload, &set, ledger, Epoch(1)).unwrap() {
+            ProtocolStep::Send(messages) => commitments.extend(messages),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    for commitment in &commitments {
+        for (signer, ledger) in signers.iter().zip(&ledgers) {
+            if signer.participant() != &commitment.from {
+                signer.advance_protocol(&session, commitment, ledger).unwrap();
+            }
+        }
+    }
+    let pairs: Vec<(ParticipantId, Bytes)> = commitments.iter().map(|m| (m.from.clone(), m.payload.clone())).collect();
+    let package = build_signing_package(&pairs, message).unwrap();
+    let shares: Vec<(ParticipantId, Bytes)> = signers
+        .iter()
+        .zip(&ledgers)
+        .map(|(signer, ledger)| {
+            let round2 = PeerMessage {
+                session_id: session.clone(),
+                key_id: descriptor.key_id.clone(),
+                key_epoch: descriptor.key_epoch,
+                from: ParticipantId::unchecked("coordinator"),
+                from_generation: Epoch(1),
+                to: Some(signer.participant().clone()),
+                round: 2,
+                sequence: 2,
+                protocol_version: PROTOCOL_VERSION.into(),
+                payload: package.clone(),
+            };
+            match signer.advance_protocol(&session, &round2, ledger).unwrap() {
+                ProtocolStep::Share(share) => (signer.participant().clone(), share),
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .collect();
+    let signature = signers[0].aggregate(&session, &shares).unwrap();
+    let group: [u8; 32] = descriptor.public_key.bytes.as_slice().try_into().unwrap();
+    VerifyingKey::from_bytes(&group)
+        .unwrap()
+        .verify_strict(message, &ed25519_dalek::Signature::from_slice(signature.bytes.as_slice()).unwrap())
+        .unwrap();
+}
+
+/// RFC 0003 §2, §7: the opens above carried only `MaterialRefs`; each
+/// signer fetched the materials from the gateway's sealed store by hash. Here
+/// the idle signer 2 is sent opens whose content the gateway does not hold,
+/// or holds tampered: both are refused before signer-core sees them.
+fn materials_are_fetched_by_hash(harness: &Harness, envelope: &AuthorizationEnvelope) {
+    let content = harness._dir.path().join("gateway-content");
+    let mut stored = BTreeMap::new();
+    for entry in fs::read_dir(&content).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert!(oic_at_rest::is_sealed(&bytes), "{path:?} is not sealed");
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let (kind, hash) = name.rsplit_once('-').unwrap();
+        stored.insert(kind.to_owned(), Hash32::from_hex(hash).unwrap());
+    }
+    assert_eq!(stored.len(), 9, "{stored:?}");
+    let refs = MaterialRefs {
+        intent: stored["intent"],
+        candidate: stored["candidate"],
+        vault: stored["vault"],
+        wallet: stored["wallet"],
+        key: stored["key"],
+        asset: stored["asset"],
+        destination: stored["destination"],
+        policy: stored["policy"],
+        evidence: stored["evidence"],
+    };
+    let client = harness.network.gateway.signer(node_id(2));
+    let open = |request_id, materials| SessionControl::Open { request_id, envelope: envelope.clone(), materials };
+    let missing = MaterialRefs { candidate: Hash32([9; 32]), ..refs.clone() };
+    assert_eq!(client.request(open(77_001, missing), None).unwrap().result.unwrap_err().code, ErrorCode::NotFound);
+    fs::write(content.join(format!("policy-{}", refs.policy)), b"tampered").unwrap();
+    assert_eq!(client.request(open(77_002, refs), None).unwrap().result.unwrap_err().code, ErrorCode::RecoveryRequired);
+}
+
+/// RFC 0003 §13.2 over the D1 operator API of signer node 2, which did not
+/// take part in the signing: health and metrics show what its real
+/// signer-core process measured, the halt is applied by that process, and
+/// every route refuses a request without the operator token.
+fn operator_api_reads_and_halts_the_idle_signer(world: &World, harness: &Harness, other_session: &SigningSessionId) {
+    use oic_service_signer_core::HaltBody;
+    use oic_service_signer_net::operator::OperatorApi;
+    use tower::ServiceExt as _;
+    const TOKEN: &str = "operator-token-for-the-network-test-0123456789";
+    let journal = Arc::new(
+        FileAuditLog::open(
+            harness._dir.path().join("net-audit-2"),
+            Some(0),
+            AuditLogConfig::new(KeyId::unchecked("net-audit-2"), key(240), Arc::new(ManualClock::new(NOW))),
+        )
+        .unwrap(),
+    );
+    journal.append("node-2", "node.roster_applied", BTreeMap::new(), Epoch(0), "").unwrap();
+    let router = OperatorApi::new(harness.network.stats[2].clone(), journal, vec![sha256(TOKEN.as_bytes())])
+        .unwrap()
+        .with_signer_core(harness.cores[2].client())
+        .router();
+    let call = |method: &str, path: &str, token: Option<&str>, body: Option<String>| {
+        let mut request = axum::http::Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = harness
+            .network
+            .runtime
+            .block_on(router.clone().oneshot(request.body(axum::body::Body::from(body.unwrap_or_default())).unwrap()))
+            .unwrap();
+        let status = response.status();
+        let bytes = harness.network.runtime.block_on(axum::body::to_bytes(response.into_body(), 1 << 22)).unwrap();
+        (status, bytes)
+    };
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    for path in ["/v1/node/health", "/v1/node/metrics", "/v1/node/roster", "/v1/node/audit/export"] {
+        assert_eq!(call("GET", path, None, None).0, axum::http::StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(call("GET", path, Some("wrong-token-that-is-long-enough-0123456789"), None).0, axum::http::StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = call("GET", "/v1/node/health", Some(TOKEN), None);
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let health = json(&body);
+    assert_eq!(health["node_id"], "node-2");
+    assert_eq!(health["signer_core"]["halted"], false);
+    // The build the core measured from its linked adapter, not a roster value it was told.
+    assert_eq!(health["signer_core"]["build_hash"], oic_adapter_solana::verifier_build_hash().to_hex());
+    assert!(health["transport"]["converged_peers"].as_array().unwrap().iter().any(|peer| peer == "node-3"));
+    let (_, roster) = call("GET", "/v1/node/roster", Some(TOKEN), None);
+    assert_eq!(json(&roster)["roster_hash"], roster_hash(&harness.roster.body).unwrap().to_hex());
+    let (_, export) = call("GET", "/v1/node/audit/export?after=0&limit=10", Some(TOKEN), None);
+    assert_eq!(json(&export)["events"][0]["body"]["action"], "node.roster_applied");
+    // Node 2 never opened the session the other two signed.
+    assert_eq!(call("GET", &format!("/v1/node/sessions/{other_session}"), Some(TOKEN), None).0, axum::http::StatusCode::NOT_FOUND);
+    let body = HaltBody {
+        institution_id: inst(),
+        environment_id: env_id(),
+        node_id: node_id(2),
+        roster_epoch: 0,
+        sequence: 1,
+        halted: true,
+        issued_at: UnixSeconds(NOW),
+        expires_at: UnixSeconds(NOW + 30),
+    };
+    // The roster names world.admins[0] as the administrator of every domain.
+    let signed = |signing: &SigningKey| {
+        serde_json::to_string(&oic_service_signer_core::sign_halt(body.clone(), world.admins[0].0.clone(), signing).unwrap()).unwrap()
+    };
+    let admin = &world.admins[0].1;
+    assert_eq!(call("POST", "/v1/node/halt", None, Some(signed(admin))).0, axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(&key(221)))).0, axum::http::StatusCode::FORBIDDEN, "not the domain administrator's key");
+    let (status, halted) = call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(admin)));
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(json(&halted)["halted"], true);
+    assert_eq!(json(&call("GET", "/v1/node/health", Some(TOKEN), None).1)["signer_core"]["halted"], true);
+    let (_, metrics) = call("GET", "/v1/node/metrics", Some(TOKEN), None);
+    let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+    assert!(metrics.contains("oic_signer_halted 1"), "{metrics}");
+    assert!(metrics.contains("oic_transport_malformed_frames_total"));
+    // A gateway-only route on a signer answers 404, not a fabricated store.
+    assert_eq!(call("POST", "/v1/node/requests", Some(TOKEN), Some("{}".into())).0, axum::http::StatusCode::NOT_FOUND);
+}
+
+/// Simulator time for the broadcaster's evidence-freshness checks.
+struct SimTime(oic_chain_simulator::SimClock);
+impl oic_authorization_state::Clock for SimTime {
+    fn now(&self) -> UnixSeconds {
+        self.0.now()
+    }
+}
+
+/// RFC 0003 §5 end to end over real TCP and separate signer-core processes:
+/// the gateway registers the intent, a 2-of-3 verifier quorum attests `Allow`
+/// over channels 10 and 11, the coordinator reserves, signs and
+/// records SIGNATURE_OBSERVED, and the broadcaster orders chain observations
+/// to FINALIZED_SUCCESS, all through channel 12. Only the admin `SetPolicy`
+/// step runs on the authority host.
+#[test]
+fn networked_lifecycle_reaches_chain_finality() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let lifecycle = harness.lifecycle();
+    let chain = &sol.chain;
+    let intent = chain.intent("networked-lifecycle", (SOL / 3).into(), 10_000, ApprovalMode::ExactCandidate);
+    let policy = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 100 * SOL as u128)]));
+    world.authority.set_policy(&policy).unwrap();
+
+    let key = IdempotencyKey { institution_id: inst(), route: "transfers".into(), key: intent.intent_id.to_string() };
+    let registered = lifecycle.register_intent(&intent, intent_hash(&intent).unwrap(), key.clone()).unwrap();
+    assert!(registered.created);
+    assert!(!lifecycle.register_intent(&intent, intent_hash(&intent).unwrap(), key).unwrap().created);
+    let family = registered.operation_family_id;
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::Draft);
+
+    let job = job(&world, chain, &policy, &intent, "candidate-networked-lifecycle", 1, vec![pid(1), pid(2)]);
+    let candidate = job.built.candidate.clone();
+    let store = Arc::new(InMemoryOperationStore::new());
+    let quarantine_dir = tempfile::tempdir().unwrap();
+    let quarantine = Arc::new(QuarantineStore::open(quarantine_dir.path().join("quarantine")).unwrap());
+    let issued = harness
+        .coordinator(&world, chain, store.clone())
+        .with_attestation_gate(harness.attestation_gate(&world, quarantine.clone()))
+        .execute(job)
+        .unwrap();
+    assert!(quarantine.records().is_empty(), "honest verifiers agree");
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::SignatureObserved);
+    let reservation = world.authority.reservation(&issued.envelope.body.budget_reservation_id).unwrap();
+    assert_eq!(reservation.observed_signature.unwrap().signed_tx_id, issued.signed.signed.chain_tx_id);
+
+    let mut broadcaster = oic_service_broadcaster::ChainBroadcaster::new(
+        lifecycle.clone(),
+        Arc::new(oic_service_broadcaster::MemorySubmissionStore::new()),
+        Arc::new(SimTime(sol.sim.clock().clone())),
+    );
+    broadcaster
+        .register_network(
+            chain.profile.clone(),
+            chain.adapter.clone(),
+            Arc::new(oic_service_broadcaster::SolanaSimulatorClient::new(sol.sim.clone())),
+        )
+        .unwrap();
+    let profile = &chain.profile.chain_profile_id;
+    assert_eq!(broadcaster.submit(&family, &candidate, &issued.signed, profile).unwrap().lifecycle, LifecycleState::Submitted);
+    sol.sim.advance_slot().unwrap();
+    assert_eq!(broadcaster.poll(&family).unwrap(), LifecycleState::Included);
+    assert!(outstanding(&world, &chain.asset.asset_id).0 > 0, "inclusion keeps exposure");
+    sol.sim.advance_slots(4).unwrap();
+    assert_eq!(broadcaster.poll(&family).unwrap(), LifecycleState::FinalizedSuccess);
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::FinalizedSuccess);
+    assert!(matches!(
+        world.authority.reservation(&issued.envelope.body.budget_reservation_id).unwrap().state,
+        ReservationState::Settled { success: true, .. }
+    ));
+    assert_eq!(outstanding(&world, &chain.asset.asset_id), Amount(0));
+    assert_eq!(sol.sim.lamports(&sol_dest_owner()), SOL / 3);
+
+    let calls = harness.calls.lock().unwrap().clone();
+    assert_eq!(calls[..4], ["register", "register", "reserve", "release"]);
+    assert_eq!(calls[4], "record_signature");
+    assert!(calls[5..].len() >= 3 && calls[5..].iter().all(|call| *call == "observe"), "{calls:?}");
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
+    println!("networked lifecycle: authority calls {calls:?}; final lifecycle FinalizedSuccess; beneficiary={} lamports", sol.sim.lamports(&sol_dest_owner()));
+}
+
+/// N22 over real TCP: one roster verifier signs `Deny` where the others'
+/// kernels allow the same inputs. The gateway quarantines the inputs durably
+/// and refuses the job before the authority sees a reservation; a reopened
+/// store still refuses them.
+#[test]
+fn verifier_disagreement_quarantines_before_reservation() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::LyingVerifier);
+    let job = signing_job(&world, &sol.chain, "verifier-disagreement");
+    let family = job.built.candidate.operation_family_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quarantine");
+    let quarantine = Arc::new(QuarantineStore::open(&path).unwrap());
+    let store = Arc::new(InMemoryOperationStore::new());
+    let coordinator = harness
+        .coordinator(&world, &sol.chain, store.clone())
+        .with_attestation_gate(harness.attestation_gate(&world, quarantine.clone()));
+    let error = coordinator.execute(job.clone()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AttestationDisagreement);
+    assert_eq!(store.lifecycle(&family), LifecycleState::Rejected);
+    let records = quarantine.records();
+    assert_eq!(records.len(), 1);
+    let decisions = [records[0].first.body.decision, records[0].second.body.decision];
+    assert!(decisions.contains(&VerificationDecision::Allow) && decisions.contains(&VerificationDecision::Deny), "{decisions:?}");
+    assert_eq!(records[0].second.body.node_id, node_id(2));
+
+    // The record survives a restart and refuses the same inputs without
+    // asking the verifiers again.
+    let reopened = Arc::new(QuarantineStore::open(&path).unwrap());
+    assert_eq!(reopened.records(), records);
+    let error = harness
+        .coordinator(&world, &sol.chain, store)
+        .with_attestation_gate(harness.attestation_gate(&world, reopened))
+        .execute(job)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::AttestationDisagreement);
+    assert!(harness.calls.lock().unwrap().is_empty(), "nothing reached the authority");
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [0, 0, 0]);
+}
+

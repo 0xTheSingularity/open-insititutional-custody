@@ -10,6 +10,7 @@ oic-domain-types = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
 oic-policy-kernel = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-approval-verifier = { workspace = true }
@@ -18,8 +19,13 @@ oic-chain-simulator = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+oic-adapter-cosmos = { workspace = true }
+oic-adapter-sui = { workspace = true }
+oic-adapter-aptos = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-crypto-provider-dev = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
 ed25519-dalek = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+k256 = { workspace = true }

@@ -152,12 +152,16 @@ impl Env {
                 approval_roles: vec![],
                 exclude_proposer: false,
                 operating_window: None,
+                vault_tiers: vec![],
+                rolling_native_fee_limits: vec![],
+                allowed_authenticator_aaguids: vec![],
             }],
             denied_destinations: vec![],
             denied_assets: vec![],
             max_evidence_age_seconds: 60,
             allowlist_version: 1,
             activation_epoch: Epoch(3),
+            privilege_expansion_delay_seconds: 0,
             administrative_signatures: vec![],
         };
         policy.administrative_signatures = vec![credential_signature(policy_hash(&policy).unwrap())];
@@ -484,6 +488,60 @@ fn actual_reserve_release_freeze_and_abort_semantics_survive_wire_codec() {
     let sequence = endpoint.abort_before_issuance(&pending.reservation_id).unwrap();
     assert_eq!(sequence, env.store.snapshot().commit_sequence);
     assert_eq!(env.authority.reservation(&pending.reservation_id).unwrap().state, ReservationState::Aborted { reason: AbortReason::BeforeIssuance });
+}
+
+/// RFC 0003 §5 steps 1, 7 and 8 over the channel-12 codec: a gateway
+/// registers the intent, records the verified signature and orders chain
+/// observations to finality without calling the authority in-process.
+#[test]
+fn remote_lifecycle_registers_records_signature_and_observes_finality() {
+    let env = Env::new();
+    let endpoint = client(&env, None, Arc::default());
+    let intent = env.intent(1);
+    let key = IdempotencyKey { institution_id: intent.institution_id.clone(), route: "register".into(), key: "idempotency-1".into() };
+    let registered = endpoint.register_intent(&intent, intent_hash(&intent).unwrap(), key.clone()).unwrap();
+    assert!(registered.created);
+    // Idempotent repeat; a different body under the same key is refused.
+    assert!(!endpoint.register_intent(&intent, intent_hash(&intent).unwrap(), key.clone()).unwrap().created);
+    let mut other = intent.clone();
+    other.external_reference = "changed".into();
+    assert_eq!(endpoint.register_intent(&other, intent_hash(&other).unwrap(), key).unwrap_err().code, ErrorCode::Conflict);
+    // The authority recomputes the hash; a caller cannot claim another.
+    let wrong = IdempotencyKey { institution_id: intent.institution_id.clone(), route: "register".into(), key: "idempotency-x".into() };
+    assert_eq!(endpoint.register_intent(&intent, Hash32::ZERO, wrong).unwrap_err().code, ErrorCode::InvalidRequest);
+    let family = registered.operation_family_id;
+    assert_eq!(endpoint.family(&family).unwrap(), env.authority.family(&family).unwrap());
+    assert_eq!(endpoint.family(&OperationFamilyId::unchecked("absent")).unwrap_err().code, ErrorCode::NotFound);
+
+    let request = env.request(1); // reuses the registration above
+    assert_eq!(request.family_id, family);
+    let (reservation, _) = endpoint.reserve(request.clone()).unwrap();
+    let observation = SignatureObservation {
+        envelope_body_hash: request.envelope_body_hash,
+        signer_session_id: request.signer_session_id.clone(),
+        signed_tx_id: ChainTxId::unchecked("0xsigned"),
+        signed_transaction_hash: Hash32([9; 32]),
+    };
+    // No signature can exist before release.
+    assert_eq!(endpoint.record_signature(&reservation.reservation_id, observation.clone()).unwrap_err().code, ErrorCode::Conflict);
+    endpoint.release(env.release(&request)).unwrap();
+    assert_eq!(endpoint.family(&family).unwrap().lifecycle, LifecycleState::IssuanceCommitted);
+    assert_eq!(endpoint.record_signature(&reservation.reservation_id, observation.clone()).unwrap(), LifecycleState::SignatureObserved);
+    let committed = env.store.snapshot().commit_sequence;
+    assert_eq!(endpoint.record_signature(&reservation.reservation_id, observation.clone()).unwrap(), LifecycleState::SignatureObserved);
+    assert_eq!(env.store.snapshot().commit_sequence, committed, "identical repeat commits nothing");
+    let mut second = observation;
+    second.signed_tx_id = ChainTxId::unchecked("0xother");
+    assert_eq!(endpoint.record_signature(&reservation.reservation_id, second).unwrap_err().code, ErrorCode::Conflict);
+
+    let tx_id = ChainTxId::unchecked("0xsigned");
+    let state = StateReference { height: 7, hash: Bytes(vec![7; 32]), commitment: "finalized".into() };
+    let submitted = ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked("source"), at: UnixSeconds(NOW) };
+    assert_eq!(endpoint.record_observation(&family, &request.candidate_id, submitted).unwrap(), LifecycleState::Submitted);
+    let finalized = ChainObservation::Finalized { tx_id, state, execution_success: true, fee_paid: Amount(0), effects_hash: Hash32([3; 32]) };
+    assert_eq!(endpoint.record_observation(&family, &request.candidate_id, finalized).unwrap(), LifecycleState::FinalizedSuccess);
+    assert_eq!(endpoint.family(&family).unwrap().lifecycle, LifecycleState::FinalizedSuccess);
+    assert!(matches!(env.authority.reservation(&reservation.reservation_id).unwrap().state, ReservationState::Settled { success: true, .. }));
 }
 
 #[test]

@@ -16,17 +16,28 @@
 //! 2. Static preparation: adapter, backend driver ([`driver_for`]),
 //!    participant endpoints, a fresh UUID signer session id, and the
 //!    envelope body ([`oic_service_builder::envelope_body`]).
+//!    With an [`AttestationGate`] installed, the gate must pass for that body
+//!    (RFC 0003 §5.1 verification attestations); otherwise the job is refused
+//!    before anything is reserved.
 //! 3. `Authority::reserve` with the matched rule's exposure limits; the
 //!    Reserved receipt completes the envelope. Lifecycle `RESERVED`.
 //! 4. Every participant opens its session (and re-verifies everything);
 //!    round-1 messages are relayed and the share-round messages delivered,
-//!    which signers buffer. Lifecycle `AUTHORIZED`.
+//!    which signers buffer. Messages a signer sends in reply to a delivery
+//!    (multi-round backends such as cggmp24) are routed by the driver's
+//!    [`BackendDriver::relay_reply`] until nothing is left to deliver, at
+//!    most [`MAX_PRE_RELEASE_DELIVERIES`]. Lifecycle `AUTHORIZED`.
 //! 5. `Authority::release` with a fresh freshness context. Lifecycle
 //!    `ISSUANCE_COMMITTED`: from here on a signature may exist.
 //! 6. The release receipt — exactly the one the authority returned — goes to
-//!    every participant; their outputs are aggregated on one participant;
-//!    the adapter assembles and verifies the signed transaction. Lifecycle
-//!    `SIGNATURE_OBSERVED`.
+//!    every participant, which must answer with exactly one share or
+//!    signature (`Waiting` steps from buffered messages that did not
+//!    complete the round are skipped); their outputs are aggregated on one
+//!    participant;
+//!    the adapter assembles and verifies the signed transaction, and the
+//!    signature is ordered at the authority with
+//!    [`AuthorityEndpoint::record_signature`] (locally or over channel 12).
+//!    Lifecycle `SIGNATURE_OBSERVED`, at the authority and in the local log.
 //!
 //! ## Failure semantics (§5.4, §12.2)
 //!
@@ -38,6 +49,12 @@
 //!   (its exposure stays outstanding until chain evidence resolves it),
 //!   lifecycle `ISSUANCE_UNKNOWN`, and `IssuanceUncertain` is returned naming
 //!   the reservation and the signer session.
+//! * The coordinator process stops mid-job: on restart, construct the
+//!   coordinator over the same durable [`OperationStore`] and call
+//!   [`SigningCoordinator::recover`] before new jobs. It applies the two
+//!   rules above to every candidate the log shows in flight: before release
+//!   it aborts and frees the exposure, after release it records
+//!   `ISSUANCE_UNKNOWN`. `oic-service-local-stack` does this at startup.
 
 mod driver;
 mod endpoint;
@@ -48,15 +65,19 @@ pub use endpoint::*;
 pub use store::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile, VerifiedSignedTransaction};
-use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest};
+use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest, SignatureObservation};
 use oic_crypto_provider::ProtocolStep;
 use oic_domain_types::*;
 use oic_policy_kernel::{policy_hash, Decision};
 use oic_service_authority_rpc::AuthorityEndpoint;
 use oic_service_builder::{envelope_body, signing_materials, BuiltCandidate, Evaluation};
 use oic_signer::envelope_body_hash;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+
+/// Upper bound on messages the coordinator delivers before release in one
+/// session; a 16-signer cggmp24 session needs 1,200.
+pub const MAX_PRE_RELEASE_DELIVERIES: usize = 4096;
 
 /// One authorized candidate to sign.
 #[derive(Clone, Debug)]
@@ -90,6 +111,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     clock: Arc<dyn Clock>,
     store: Arc<dyn OperationStore>,
+    attestation: Option<Arc<dyn AttestationGate>>,
 }
 
 /// Fields shared by every transition of one job.
@@ -100,6 +122,34 @@ struct JobRecord {
     session_id: SigningSessionId,
     reservation_id: ReservationId,
     envelope_body_hash: Hash32,
+}
+
+/// Latest values recorded for one candidate revision, folded by `recover`.
+#[derive(Default)]
+struct JobRecordParts {
+    state: Option<LifecycleState>,
+    session_id: Option<SigningSessionId>,
+    reservation_id: Option<ReservationId>,
+    envelope_body_hash: Option<Hash32>,
+    issuance_id: Option<IssuanceId>,
+}
+
+/// What [`SigningCoordinator::recover`] did to one in-flight candidate.
+///
+/// Read `to` for the lifecycle now recorded in the operation store; `to ==
+/// from` with `error: Some(_)` means nothing changed and a later `recover`
+/// call retries the candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredCandidate {
+    pub family: OperationFamilyId,
+    pub candidate_id: CandidateId,
+    pub candidate_revision: u32,
+    /// State the previous process left the candidate in.
+    pub from: LifecycleState,
+    /// State recorded by recovery.
+    pub to: LifecycleState,
+    /// Why the candidate could not be moved, if it was not.
+    pub error: Option<OicError>,
 }
 
 fn uncertain(reservation_id: &ReservationId, session_id: &SigningSessionId, cause: &OicError) -> OicError {
@@ -153,7 +203,13 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None })
+    }
+
+    /// Require `gate` to pass before every reservation; see [`AttestationGate`].
+    pub fn with_attestation_gate(mut self, gate: Arc<dyn AttestationGate>) -> Self {
+        self.attestation = Some(gate);
+        self
     }
 
     pub fn store(&self) -> &Arc<dyn OperationStore> {
@@ -162,6 +218,86 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
     pub fn authority(&self) -> &Arc<A> {
         &self.authority
+    }
+
+    /// Reconcile every candidate a previous coordinator process left in
+    /// flight (RFC 0003 §10, "coordinator crashes mid-session").
+    ///
+    /// Call it once after constructing the coordinator over a durable
+    /// [`OperationStore`] and before accepting new jobs, the same way
+    /// `Broadcaster::recover` runs at startup:
+    ///
+    /// 1. For every family in the store, take each candidate revision's
+    ///    latest recorded state.
+    /// 2. `RESERVED` or `AUTHORIZED` (crashed before release): every
+    ///    configured signer endpoint is told to abort the session (endpoints
+    ///    that never opened it, or lost it in the crash, may refuse; that is
+    ///    ignored because no release receipt exists for it), then
+    ///    `abort_before_issuance` releases the exposure and the candidate is
+    ///    recorded `ABORTED_BEFORE_ISSUANCE`. If the authority answers
+    ///    `IssuanceUncertain`, the release committed before the crash and
+    ///    the candidate is recorded `ISSUANCE_UNKNOWN`. A `Conflict` means the
+    ///    reservation was already aborted (for example by the authority's
+    ///    approval-expiry sweep) and is recorded `ABORTED_BEFORE_ISSUANCE`.
+    /// 3. `ISSUANCE_COMMITTED` (crashed after release, before a signature
+    ///    was observed): recorded `ISSUANCE_UNKNOWN`; the exposure stays
+    ///    reserved until chain evidence resolves it.
+    ///
+    /// Every other state is left alone. A reservation committed by the
+    /// authority whose `RESERVED` transition never reached the store is not
+    /// visible here; the authority's approval-expiry sweep
+    /// (`oic_authorization_state::spawn_approval_expiry_sweep`) releases it
+    /// once its issuance deadline passes.
+    ///
+    /// Returns one [`RecoveredCandidate`] per candidate it changed. An
+    /// authority or store error for one candidate is returned in that entry's
+    /// `error` and the candidate keeps its state, so calling `recover` again
+    /// retries it. See the `coordinator_restart_*` tests in
+    /// `tests/coordinator.rs`.
+    pub fn recover(&self) -> Vec<RecoveredCandidate> {
+        let mut out = Vec::new();
+        for family in self.store.families() {
+            let transitions = self.store.transitions(&family);
+            let mut latest: BTreeMap<(CandidateId, u32), JobRecordParts> = BTreeMap::new();
+            for t in &transitions {
+                let e = latest.entry((t.candidate_id.clone(), t.candidate_revision)).or_default();
+                e.state = Some(t.state);
+                e.session_id = t.session_id.clone().or(e.session_id.take());
+                e.reservation_id = t.reservation_id.clone().or(e.reservation_id.take());
+                e.envelope_body_hash = t.envelope_body_hash.or(e.envelope_body_hash);
+                e.issuance_id = t.issuance_id.clone().or(e.issuance_id.take());
+            }
+            for ((candidate_id, candidate_revision), parts) in latest {
+                let Some(from) = parts.state.filter(|s| matches!(s, LifecycleState::Reserved | LifecycleState::Authorized | LifecycleState::IssuanceCommitted)) else {
+                    continue;
+                };
+                let (Some(session_id), Some(reservation_id), Some(envelope_body_hash)) = (parts.session_id, parts.reservation_id, parts.envelope_body_hash) else {
+                    continue;
+                };
+                let job = JobRecord { family: family.clone(), candidate_id, candidate_revision, session_id, reservation_id, envelope_body_hash };
+                let (to, cause) = if from == LifecycleState::IssuanceCommitted {
+                    (LifecycleState::IssuanceUnknown, None)
+                } else {
+                    for ep in self.signers.values() {
+                        let _ = ep.abort(&job.session_id);
+                    }
+                    match self.authority.abort_before_issuance(&job.reservation_id) {
+                        Ok(_) => (LifecycleState::AbortedBeforeIssuance, None),
+                        Err(e) if e.code == ErrorCode::IssuanceUncertain => (LifecycleState::IssuanceUnknown, Some(e)),
+                        Err(e) if e.code == ErrorCode::Conflict => (LifecycleState::AbortedBeforeIssuance, Some(e)),
+                        Err(e) => {
+                            out.push(RecoveredCandidate { family: job.family, candidate_id: job.candidate_id, candidate_revision, from, to: from, error: Some(e) });
+                            continue;
+                        }
+                    }
+                };
+                let crashed = OicError::new(ErrorCode::IssuanceUncertain, format!("coordinator restarted with this candidate in {from:?}"));
+                let error = self.record(&job, to, parts.issuance_id, None, Some(cause.unwrap_or(crashed))).err();
+                let to = if error.is_some() { from } else { to };
+                out.push(RecoveredCandidate { family: job.family, candidate_id: job.candidate_id, candidate_revision, from, to, error });
+            }
+        }
+        out
     }
 
     fn record(&self, job: &JobRecord, state: LifecycleState, issuance_id: Option<IssuanceId>, signed_tx_id: Option<ChainTxId>, error: Option<OicError>) -> OicResult<()> {
@@ -246,6 +382,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             Ok((rule.clone(), adapter, driver, endpoints, body, payload))
         })();
         let (rule, adapter, driver, endpoints, body, payload) = prepared.map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
+        if let Some(gate) = &self.attestation {
+            gate.require(&body, &signing_materials(&built.package)).map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
+        }
         let jr = JobRecord {
             family: c.operation_family_id.clone(),
             candidate_id: c.candidate_id.clone(),
@@ -315,6 +454,18 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             .record(&jr, LifecycleState::IssuanceCommitted, Some(issuance_record.issuance_id.clone()), None, None)
             .and_then(|_| self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints))
             .and_then(|signed| {
+                // Order the observation at the authority before reporting it
+                // locally. A failure here is IssuanceUnknown: the signature
+                // exists, and the signers return the same one on a retry.
+                self.authority.record_signature(
+                    &jr.reservation_id,
+                    SignatureObservation {
+                        envelope_body_hash: jr.envelope_body_hash,
+                        signer_session_id: jr.session_id.clone(),
+                        signed_tx_id: signed.signed.chain_tx_id.clone(),
+                        signed_transaction_hash: oic_canonical_encoding::sha256(signed.signed.signed_bytes.as_slice()),
+                    },
+                )?;
                 self.record(&jr, LifecycleState::SignatureObserved, Some(issuance_record.issuance_id.clone()), Some(signed.signed.chain_tx_id.clone()), None)?;
                 Ok(signed)
             });
@@ -363,11 +514,17 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             return Ok(());
         }
         let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
-        let deliveries = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?);
-        for d in deliveries {
+        let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?).collect();
+        let mut delivered = 0usize;
+        while let Some(d) = queue.pop_front() {
+            delivered += 1;
+            if delivered > MAX_PRE_RELEASE_DELIVERIES {
+                return Err(OicError::internal(format!("more than {MAX_PRE_RELEASE_DELIVERIES} pre-release deliveries in one session")));
+            }
             let ep = endpoints.iter().find(|(p, _)| *p == d.to).map(|(_, e)| e).ok_or_else(|| OicError::internal(format!("driver addressed non-participant {}", d.to)))?;
             match ep.receive(session_id, &d.message)? {
                 ProtocolStep::Waiting => {}
+                ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(&ctx, &d.to, messages)?),
                 other => return Err(OicError::internal(format!("{} answered a pre-release message with {other:?}", d.to))),
             }
         }
@@ -389,7 +546,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let mut shares = Vec::with_capacity(endpoints.len());
         for (p, ep) in endpoints {
             let steps = ep.release(session_id, release_receipt, now)?;
-            let share = match steps.as_slice() {
+            let outputs: Vec<ProtocolStep> = steps.into_iter().filter(|s| *s != ProtocolStep::Waiting).collect();
+            let share = match outputs.as_slice() {
                 [ProtocolStep::Share(b)] => b.clone(),
                 [ProtocolStep::Complete(sig)] => sig.bytes.clone(),
                 other => return Err(OicError::internal(format!("{p} produced {other:?} on release instead of one share"))),

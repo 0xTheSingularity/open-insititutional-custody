@@ -69,8 +69,10 @@ that a listener leaked.
 | Signer control unavailable | An actual network request times out before release. The reservation aborts, exposure clears, and no signer produces a share. |
 | Release reply lost after commit | The real authority commits release but its response is withheld. The coordinator records `IssuanceUnknown`, retains exposure, and neither retries release nor aborts. No receipt reaches the cores, so they produce no shares. |
 
-DKG is offline fixture provisioning. The parent drops fixture signers before
-starting any network reactor. During the network run, only the child processes
+The signing key in these scenarios comes from offline fixture provisioning;
+`networked_dkg_over_real_sockets_yields_one_key_that_signs` generates a second
+key over the network instead (see "Networked key generation"). The parent
+drops fixture signers before starting any network reactor. During the network run, only the child processes
 load shares and participant private keys. Private fixture files contain sealed
 share ciphertext, not plaintext shares. Fixture keys and sealing seeds are
 development constants; they must never be used for real assets.
@@ -99,7 +101,7 @@ Provision and retain trust outside the network:
 - Compare the genesis roster hash independently. For later epochs, supply the
   trusted active predecessor, authority-committed hash, and activation time.
   Lookup methods and quorum collectors assume the roster was validated first.
-- Keep transport, participant, attestation, authority receipt, operator, audit,
+- Keep transport, participant, attestation, authority receipt, audit,
   administrator, approval, and share keys purpose-distinct. Constructors reject
   observable aliases; provisioning must compare keys not carried in their inputs.
 - Open signer ledgers, generation stores, authority stores, and audit logs against
@@ -108,8 +110,11 @@ Provision and retain trust outside the network:
 - Put IPC sockets in private mode-0700 directories. The server creates mode-0600
   sockets, bounds requests, and refuses to replace an existing endpoint.
 - Supply a dedicated-key `FileAuditLog` to each core. Release output is withheld
-  if its evidence cannot be fsynced. A signed local halt remains effective across
-  restart; its monotone sequence also needs an independent floor.
+  if its evidence cannot be fsynced. A local halt is signed by an administrator
+  of the node's own trust domain (`sign_halt`; other domains' credentials are
+  refused) and remains effective across restart. Pass the issuer's retained
+  floor as `CoreConfig::minimum_halt_sequence`; `oic-node halt` keeps it in
+  `<topology>/halt-floors/node-N` and `oic-node run --halt-floor` reads it.
 - Restart transports, bridges, and RPC endpoints on roster activation. This
   implementation does not order or automatically apply roster updates. A removed
   participant still holds its share; removal alone is not cryptographic revocation.
@@ -194,9 +199,63 @@ each accepted floor outside the signer's rollback domain.
 The current runtime pins one committee and execution registry. It refuses raw D1
 reservation and observation commands; a proposer's claimed Allow or settlement is
 not chain evidence. Ordered roster activation, committee handoff, verified chain
-observations, encrypted deployment storage, and production qualification remain
-unfinished. Commonware journals contain confidential candidates and grants; these
-libraries do not encrypt those journals themselves.
+observations, and production qualification remain unfinished. Class C data is
+encrypted at rest (`oic-at-rest`, XChaCha20-Poly1305 under a per-node 0600
+`storage.key`) in the D1 authority snapshot (`FileAuthorityStore::open_sealed`)
+and the gateway content store (`oic_service_signer_net::content`). The D2
+Commonware journals still contain confidential candidates and grants in
+plaintext, and the coordinator's `FileOperationStore` holds only identifiers
+and hashes.
+
+## Witnesses and equivocation evidence
+
+A D1 authority publishes its signed checkpoints to every roster witness with
+`witness::publish_checkpoints` (channel 30, one named recipient at a time,
+resent each tick because mailboxes may drop frames). `follow_witness` records
+each new checkpoint and reports the newest in
+`WitnessProgress::authority_checkpoint`. Retain that value outside the
+authority's domain and reopen the authority with
+`FileAuthorityStore::open_with_witness`, which refuses a store rolled back
+below it. `oic-node` wires both ends: see `deploy/README.md`, "Witness".
+
+A D2 replica keeps every Simplex fault it observes (`ConflictingNotarize`,
+`ConflictingFinalize`, `NullifyFinalize`) as `EquivocationEvidence` after
+verifying both votes, in a durable journal, and publishes the list on
+`runtime::Running::equivocations`. Put it in `ExportArtifacts::equivocations`;
+`verify_export` re-verifies each record against the genesis roster's D2
+committee and names the faulty replicas.
+
+## Networked key generation
+
+Signer-core runs the FROST-Ed25519 DKG over `mpc.ceremony` (channel 21,
+RFC 0003 §8.3, §13.3). Open each core with `SignerCore::with_ceremonies(provider,
+key_store)`, grant channel 21 between signers in the roster ACL, and list the
+key as a `CommitteeKind::Key` committee. Then call `ipc::Client::open_ceremony`
+with a `CeremonyOpen` on one participant and poll `ceremony_status` on each
+until it reports `Complete(descriptor)`. The net process only relays: the
+bridge sends each queued `Outbound` on its channel and hands channel-21
+arrivals to `deliver_ceremony`.
+
+Every frame, including `CeremonyOpen` and `CeremonyResult{KeyDescriptor}`, is a
+participant-signed `SignedPeerMessage` addressed to one participant. Round-2
+dealings are also encrypted to the recipient's roster participant key:
+ephemeral X25519 to the Ed25519 key's Montgomery form, a SHA-256 key derivation
+and ChaCha20-Poly1305, bound to the roster, ceremony, key and both
+participants. This is this repository's answer to RFC 0003 §19.5 and a
+choice, not a reviewed standard: **it needs specialist cryptography review**
+(Ed25519 participant keys reused for X25519, the SHA-256 key derivation, a
+fixed nonce under per-message keys) before it protects real key material. A core
+stores the key under `ceremony_key_paths(key_store, ..)` and loads it only
+when all participants report the same descriptor. An equivocating peer, a
+dealing that does not decrypt, disagreeing results, a local halt, or the
+ceremony deadline abort it and wipe the round secrets.
+
+`oic-node` uses it for the reference topology: `provision` generates no chain
+key, every signer core runs with ceremonies enabled and a private
+`<node>/keys/` store, and `oic-node ceremony --base <topology>`, run once the
+topology converges, generates the key among the running signers and has the
+development admins enroll it at material-enrollment epoch 2. Cores load the
+key from their store at every later start.
 
 ## Public extensions are bounded host capabilities
 
@@ -365,7 +424,7 @@ dependency requires a newer compiler. Use 1.95 or newer for this composition.
 | RFC003 area | Current boundary |
 | --- | --- |
 | N0/N1: pinning, admission, wire, transport | Implemented libraries, seeded Commonware simulation, and real-socket admission tests. |
-| N2: D1 signing | Separate-process FROST/Solana simulator E2E plus core tamper/replay/forgery/halt checks. Not the complete A01–A12 matrix over a live chain. No production node launcher, network DKG, automatic roster activation, or ordered generation-fence integration. |
+| N2: D1 signing | Separate-process FROST/Solana simulator E2E plus core tamper/replay/forgery/halt checks. Not the complete A01–A12 matrix over a live chain. No production node launcher, automatic roster activation, or ordered generation-fence integration. |
 | N3: attestations and audit | Signed attestations/quorums, fsynced signer evidence, Commonware witness journal, authenticated TCP checkpoint following, and offline export reconstruction. D1 checkpoint comparisons detect attributable conflicts, not consensus safety. |
 | N4: D2 authority | Pure native re-execution, Simplex/marshal simulation and authenticated TCP, independent keyless followers, synced capabilities, IPC/FROST signing, and bounded Stateright composition. Fixed committee only; committee handoff and independently verified chain observations remain unfinished. |
 | N5: hardening/extensions | Bounded public extension API, reference receipt consumer, real TCP flood/RPC tests, and opt-in fixed-bucket content/MPC padding. No TEE profile, traffic-analysis safety result, generic confidential extension grants, or upgrade/rollback qualification. |

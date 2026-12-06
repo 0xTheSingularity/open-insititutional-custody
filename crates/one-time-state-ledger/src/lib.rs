@@ -21,17 +21,32 @@
 //!   the replayed mutation sequence is below the caller-supplied minimum or
 //!   the `<path>.hwm` high-water-mark sidecar (restored backup / snapshot
 //!   rollback, A12/A13).
+//! * [`FileLedger::open_fenced`] additionally keeps an [`ExternalHighWater`]
+//!   mark outside the ledger's own storage: it refuses to open below that
+//!   mark and advances the mark after every durable mutation, before the
+//!   mutating call returns. A consumption is therefore recorded outside the
+//!   rollback domain before any dependent protocol output can be released.
+//!   [`FileHighWater`] keeps the mark in a file on independently configured
+//!   storage; a deployment can instead keep it in the authorization-state
+//!   authority (RFC 0001 §6.3), as `oic-service-local-stack` does.
 //! * [`OneTimeStateLedger::tombstone_generations_before`] permanently retires
 //!   every unconsumed record of older signer generations and raises a per-key
 //!   generation floor: later allocations for an older generation are refused.
+//! * [`OneTimeStateLedger::claim_native_nonce`] binds a native replay slot
+//!   `(chain, account, nonce)` to one operation and that operation to that
+//!   slot, durably (logged like any other mutation). The same operation at
+//!   the same slot again is a no-op (a retry or a fee bump); a different
+//!   operation at the slot, or the operation at another slot, fails with
+//!   [`ErrorCode::ResourceConflict`]. Super wallet user sessions call it on
+//!   both the user side and every validator before a share leaves.
 //!
 //! ## What it does not guarantee
 //!
-//! * Rollback detection is only as strong as the minimum sequence the caller
-//!   supplies from an *independent* source (e.g. the authorization-state
-//!   authority). Rolling back the log file and its sidecar together, without
-//!   such a witness, is undetectable locally — local disk state alone does not
-//!   establish freshness (§6.3).
+//! * Rollback detection is only as strong as the external mark: rolling back
+//!   the log, its sidecar, *and* the external mark together is undetectable.
+//!   [`FileLedger::open`] without a minimum has no external mark at all —
+//!   local disk state alone does not establish freshness (§6.3) — so
+//!   production callers use [`FileLedger::open_fenced`].
 //! * The ledger stores record identities and consumption state only; it never
 //!   stores secret nonce material.
 //! * It does not take an OS-level lock on the log file; running two
@@ -42,7 +57,7 @@
 //!   Any other malformed frame is treated as corruption and refuses to open.
 
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::{OneTimeStateLedger, OneTimeStateRecord};
+use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
 use oic_domain_types::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -50,6 +65,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Fault-injection / durability hook, called with the operation name
 /// ([`OP_ALLOCATE`], [`OP_CONSUME`], [`OP_TOMBSTONE`]) and the record as it
@@ -104,6 +120,7 @@ enum Mutation {
     Allocate { record: OneTimeStateRecord },
     Consume { record_id: String, message_hash: Hash32 },
     Tombstone { key_id: KeyId, generation: Epoch },
+    ClaimNativeNonce { slot_id: String, operation: OperationFamilyId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +139,10 @@ struct LedgerState {
     counter: u64,
     /// Number of applied mutations.
     sequence: u64,
+    /// Native replay slot id → the only operation it may sign.
+    nonce_claims: BTreeMap<String, OperationFamilyId>,
+    /// Operation → the only native replay slot id it may sign at.
+    operation_claims: BTreeMap<OperationFamilyId, String>,
 }
 
 /// A planned mutation plus the records it changes (for the fault hook).
@@ -223,6 +244,22 @@ impl LedgerState {
         })
     }
 
+    /// `None` when the slot and the operation are already bound to each
+    /// other (a retry or a fee bump).
+    fn plan_claim(&self, slot_id: &str, operation: &OperationFamilyId) -> OicResult<Option<Mutation>> {
+        match (self.nonce_claims.get(slot_id), self.operation_claims.get(operation)) {
+            (Some(bound), _) if bound != operation => Err(OicError::resource_conflict(format!(
+                "native nonce slot {slot_id} is bound to operation {bound}; a different operation at the same nonce is refused"
+            ))),
+            (_, Some(bound)) if bound != slot_id => Err(OicError::resource_conflict(format!(
+                "operation {operation} already claimed native nonce slot {bound}; one operation signs at one nonce only"
+            ))),
+            (Some(_), Some(_)) => Ok(None),
+            (None, None) => Ok(Some(Mutation::ClaimNativeNonce { slot_id: slot_id.to_string(), operation: operation.clone() })),
+            _ => Err(OicError::internal("native nonce claims are inconsistent")),
+        }
+    }
+
     /// Apply a mutation, re-validating it. Used both for live commits (after
     /// planning) and log replay.
     fn apply(&mut self, m: &Mutation) -> OicResult<()> {
@@ -253,6 +290,13 @@ impl LedgerState {
                 if *floor < *generation {
                     *floor = *generation;
                 }
+            }
+            Mutation::ClaimNativeNonce { slot_id, operation } => {
+                if self.plan_claim(slot_id, operation)?.is_none() {
+                    return Err(OicError::internal("native nonce claim repeats an existing binding"));
+                }
+                self.nonce_claims.insert(slot_id.clone(), operation.clone());
+                self.operation_claims.insert(operation.clone(), slot_id.clone());
             }
         }
         self.sequence += 1;
@@ -367,6 +411,16 @@ impl OneTimeStateLedger for InMemoryLedger {
             }
         }
     }
+
+    /// See [`OneTimeStateLedger::claim_native_nonce`]. The fault hook is not
+    /// called: a claim changes no one-time record.
+    fn claim_native_nonce(&self, slot: &NativeNonceSlot, operation: &OperationFamilyId) -> OicResult<()> {
+        let mut st = self.state.lock();
+        match st.plan_claim(&slot.slot_id(), operation)? {
+            None => Ok(()),
+            Some(m) => st.apply(&m),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +459,71 @@ struct FileInner {
 pub struct FileLedger {
     path: PathBuf,
     inner: Mutex<FileInner>,
+    witness: Option<Arc<dyn ExternalHighWater>>,
+}
+
+/// A high-water mark for one ledger, stored outside that ledger's storage
+/// and rollback domain (RFC 0001 §6.3: local disk alone does not establish
+/// freshness).
+///
+/// Pass one to [`FileLedger::open_fenced`]. Implementations must make
+/// `advance` durable before returning and must never lower the mark: a
+/// lower `sequence` is a no-op, not an error. Two implementations exist:
+/// [`FileHighWater`] (a file on separately configured storage) and the
+/// authority-backed mark in `oic-service-local-stack`
+/// (`Authority::advance_ledger_mark`).
+pub trait ExternalHighWater: Send + Sync {
+    /// The highest sequence ever advanced to; `0` when none was recorded.
+    fn load(&self) -> OicResult<u64>;
+    /// Durably raise the mark to at least `sequence`.
+    fn advance(&self, sequence: u64) -> OicResult<()>;
+}
+
+/// [`ExternalHighWater`] kept in one file, written atomically.
+///
+/// Put the file on storage that is not snapshotted or restored with the
+/// ledger (another volume or host); in the same directory it is no
+/// stronger than the built-in `<path>.hwm` sidecar. `oic-node provision`
+/// places it under `<out>/ledger-witness/`, outside every node directory.
+///
+/// ```
+/// use oic_one_time_state_ledger::{ExternalHighWater, FileHighWater};
+/// let dir = tempfile::tempdir().unwrap();
+/// let mark = FileHighWater::new(dir.path().join("signer-1.hwm"));
+/// assert_eq!(mark.load().unwrap(), 0);
+/// mark.advance(5).unwrap();
+/// mark.advance(3).unwrap(); // never lowers
+/// assert_eq!(mark.load().unwrap(), 5);
+/// ```
+pub struct FileHighWater {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileHighWater {
+    /// Use (or later create) the mark file at `path`. Nothing is read or
+    /// written until the first call.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        FileHighWater { path: path.into(), lock: Mutex::new(()) }
+    }
+}
+
+impl ExternalHighWater for FileHighWater {
+    fn load(&self) -> OicResult<u64> {
+        match fs::read_to_string(&self.path) {
+            Ok(s) => s.trim().parse::<u64>().map_err(|_| recovery("external one-time ledger high-water mark is corrupt")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    fn advance(&self, sequence: u64) -> OicResult<()> {
+        let _held = self.lock.lock();
+        if self.load()? >= sequence {
+            return Ok(());
+        }
+        write_atomic(&self.path, sequence.to_string().as_bytes())
+    }
 }
 
 impl FileLedger {
@@ -413,7 +532,54 @@ impl FileLedger {
     /// sequence is below `expected_min_sequence` or the high-water-mark
     /// sidecar (rollback / restored backup).
     pub fn open(path: impl AsRef<Path>, expected_min_sequence: Option<u64>) -> OicResult<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), expected_min_sequence, None)
+    }
+
+    /// Open (or create) the log at `path`, fenced by an external high-water
+    /// mark kept outside the log's storage. Production callers use this.
+    ///
+    /// Steps: read `witness`; replay the log; refuse with
+    /// `RecoveryRequired` if the replayed sequence is below the mark or the
+    /// local sidecar (the log was rolled back, restored from a backup, or
+    /// replaced). If the log is ahead of the mark (a crash after a durable
+    /// append, before the mark advanced), the mark is advanced now. After
+    /// that, every allocate, consume, and tombstone advances the mark before
+    /// returning; if the mark cannot be advanced the call fails with
+    /// `AuthorityUnavailable` and the caller must not release output that
+    /// depends on it (the mutation itself is durable and the next successful
+    /// call covers it). A brand-new log against a fresh mark opens at 0.
+    ///
+    /// ```
+    /// use oic_crypto_provider::OneTimeStateLedger;
+    /// use oic_domain_types::*;
+    /// use oic_one_time_state_ledger::{ExternalHighWater, FileHighWater, FileLedger};
+    /// use std::sync::Arc;
+    /// let disk = tempfile::tempdir().unwrap();
+    /// let elsewhere = tempfile::tempdir().unwrap();
+    /// let mark = Arc::new(FileHighWater::new(elsewhere.path().join("mark")));
+    /// let log = disk.path().join("ledger");
+    /// let ledger = FileLedger::open_fenced(&log, mark.clone()).unwrap();
+    /// ledger.allocate(&KeyId::unchecked("k"), Epoch(1), Epoch(1), &SigningSessionId::unchecked("s")).unwrap();
+    /// assert_eq!(mark.load().unwrap(), 1);
+    /// drop(ledger);
+    /// // A whole-disk restore of `disk` cannot bring the log below the mark:
+    /// std::fs::remove_file(&log).unwrap();
+    /// let err = FileLedger::open_fenced(&log, mark).err().unwrap();
+    /// assert_eq!(err.code, ErrorCode::RecoveryRequired);
+    /// ```
+    /// Tests: `fenced_ledger_*` in `tests/ledger.rs`.
+    pub fn open_fenced(path: impl AsRef<Path>, witness: Arc<dyn ExternalHighWater>) -> OicResult<Self> {
+        let floor = witness.load()?;
+        let ledger = Self::open_inner(path.as_ref(), Some(floor), Some(witness.clone()))?;
+        let sequence = ledger.sequence();
+        if sequence > floor {
+            witness.advance(sequence)?;
+        }
+        Ok(ledger)
+    }
+
+    fn open_inner(path: &Path, expected_min_sequence: Option<u64>, witness: Option<Arc<dyn ExternalHighWater>>) -> OicResult<Self> {
+        let path = path.to_path_buf();
         let existed = path.exists();
         let mut file = fs::OpenOptions::new().read(true).append(true).create(true).open(&path).map_err(unavailable)?;
         if !existed {
@@ -438,7 +604,7 @@ impl FileLedger {
             file.set_len(good_len).map_err(unavailable)?;
             file.sync_all().map_err(unavailable)?;
         }
-        Ok(FileLedger { path, inner: Mutex::new(FileInner { state, file, len: good_len, poisoned: false }) })
+        Ok(FileLedger { path, inner: Mutex::new(FileInner { state, file, len: good_len, poisoned: false }), witness })
     }
 
     pub fn path(&self) -> &Path {
@@ -491,7 +657,13 @@ impl FileLedger {
         // The mutation is durable in the log from here on; a failing sidecar
         // write is reported but does not undo it (replay would re-apply it).
         write_atomic(&hwm_path(&self.path), inner.state.sequence.to_string().as_bytes())
-            .map_err(|e| unavailable(format!("mutation durable but high-water mark not advanced: {}", e.detail)))
+            .map_err(|e| unavailable(format!("mutation durable but high-water mark not advanced: {}", e.detail)))?;
+        if let Some(witness) = &self.witness {
+            witness
+                .advance(inner.state.sequence)
+                .map_err(|e| unavailable(format!("mutation durable but external high-water mark not advanced: {}", e.detail)))?;
+        }
+        Ok(())
     }
 }
 
@@ -521,6 +693,16 @@ impl OneTimeStateLedger for FileLedger {
                 self.commit(&mut inner, &plan.mutation)?;
                 Ok(output_count(plan.output))
             }
+        }
+    }
+
+    /// See [`OneTimeStateLedger::claim_native_nonce`]. The claim is in the
+    /// fsync'd log before this returns, so it survives a restart.
+    fn claim_native_nonce(&self, slot: &NativeNonceSlot, operation: &OperationFamilyId) -> OicResult<()> {
+        let mut inner = self.inner.lock();
+        match inner.state.plan_claim(&slot.slot_id(), operation)? {
+            None => Ok(()),
+            Some(m) => self.commit(&mut inner, &m),
         }
     }
 }

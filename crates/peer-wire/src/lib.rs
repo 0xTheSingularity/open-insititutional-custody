@@ -43,18 +43,24 @@
 //! }
 //! ```
 
+mod attest;
 mod authority;
+mod ceremony;
 mod consensus;
 mod control;
 mod frame;
 mod message;
+mod proposal;
 mod witness;
 
+pub use attest::{VERIFICATION_REFUSED, VerificationReply, VerificationRequest};
 pub use authority::{AuthorityReply, AuthorityRequest, AuthorityResult};
+pub use ceremony::{CEREMONY_OPEN, CEREMONY_PROTOCOL_VERSION, CEREMONY_RESULT, CEREMONY_ROUND1, CEREMONY_ROUND2, CeremonyOpen, CeremonyResult};
 pub use consensus::ConsensusFrame;
-pub use control::{SessionControl, SessionReply, SessionResult};
-pub use frame::{ConfidentialBody, FrameKind, HEADER_LEN, MAX_BODY_LEN, PADDING_BUCKETS_V1, PaddingProfile, PeerFrameV1, PublicBody, RosterState, WIRE_VERSION};
+pub use control::{ContentMessage, MaterialRefs, SessionControl, SessionReply, SessionResult, candidate_hash};
+pub use frame::{ConfidentialBody, FrameKind, HEADER_LEN, Hello, MAX_BODY_LEN, PADDING_BUCKETS_V1, PaddingProfile, PeerFrameV1, PublicBody, RosterState, WIRE_VERSION};
 pub use message::{ExpectedPeerMessage, MAX_PAYLOAD_LEN, MAX_PROTOCOL_VERSION_LEN, MessageScope, SignedPeerMessage};
+pub use proposal::{ProposalQueued, ProposalReply, ProposalRequest};
 pub use witness::WitnessMessage;
 
 /// Bounded rejection reasons. Errors never contain payloads or attacker input.

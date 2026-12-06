@@ -7,12 +7,17 @@ use common::*;
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_authorization_state::{receipt_hash, reservation_id_for, AbortReason, InMemoryAuthorityStore, ReservationState};
 use oic_chain_simulator::solana::SolanaTxStatus;
-use oic_crypto_provider::{PeerMessage, ProtocolStep};
+use oic_adapter_api::ChainAdapter;
+use oic_chain_simulator::evm::{EvmSimConfig, EvmSimulator};
+use oic_chain_simulator::SimClock;
+use oic_crypto_provider::{DistributedKeyResult, KeygenCeremony, PeerMessage, ProtocolStep};
+use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
+use oic_service_builder::EvmSimulatorEvidence;
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_service_coordinator::*;
 use oic_signer::{envelope_body_hash, SigningMaterials};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn code<T: std::fmt::Debug>(r: OicResult<T>) -> ErrorCode {
     r.expect_err("expected an error").code
@@ -145,6 +150,13 @@ fn evm_erc20_end_to_end_signs_and_mines_in_the_simulator() {
     let rid = iss.envelope.body.budget_reservation_id.clone();
     assert_eq!(rec.reservation_id, Some(rid.clone()));
     assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Released { .. }));
+    // SIGNATURE_OBSERVED is ordered at the authority, not only in this log.
+    let reservation = world.authority.reservation(&rid).unwrap();
+    assert_eq!(reservation.candidate_lifecycle, LifecycleState::SignatureObserved);
+    let observed = reservation.observed_signature.unwrap();
+    assert_eq!(observed.signed_tx_id, iss.signed.signed.chain_tx_id);
+    assert_eq!(observed.signed_transaction_hash, oic_canonical_encoding::sha256(iss.signed.signed.signed_bytes.as_slice()));
+    assert_eq!(world.authority.family(&family).unwrap().lifecycle, LifecycleState::SignatureObserved);
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "exposure stays outstanding until finality");
     assert_eq!(c.nodes[0].shares_produced(), 1);
 }
@@ -179,6 +191,126 @@ fn solana_frost_2_of_3_end_to_end_for_every_signing_pair() {
         }
         assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
     }
+}
+
+// cggmp24 2-of-3 EVM fixture. It lives here, not in `common`, because other
+// crates include `common/mod.rs` without depending on the cggmp24 provider.
+
+/// One cggmp24 2-of-3 key ceremony per test binary (it takes tens of
+/// seconds), enrolled for `network`, the EVM simulator's network.
+fn cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
+    static KEY: OnceLock<DistributedKeyResult> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let primes: Vec<oic_crypto_provider_cggmp24_secp256k1::Primes> =
+            serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+        let providers: Vec<Cggmp24Secp256k1Provider> = (1..=3).map(|i| Cggmp24Secp256k1Provider::with_os_rng(pid(i), [0x60 + i; 32])).collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+        oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+            &refs,
+            &KeygenCeremony {
+                key_id: KeyId::unchecked("key-evm-cggmp"),
+                key_epoch: Epoch(1),
+                institution_id: inst(),
+                environment_id: env_id(),
+                participants: (1..=3).map(pid).collect(),
+                threshold: 2,
+                networks: vec![network.clone()],
+                recovery_profile: "dkg".into(),
+            },
+            primes,
+        )
+        .unwrap()
+    })
+}
+
+/// EVM simulator with a cggmp24 2-of-3 threshold wallet holding ETH and an
+/// ERC-20; three signer nodes, each with a fresh provider instance that
+/// loaded its sealed share.
+fn evm_cggmp_chain(world: &World) -> EvmChain {
+    let sim = Arc::new(EvmSimulator::new(EvmSimConfig::with_seed([7; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let dkg = cggmp_key(&profile.network_id);
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_evm::EvmAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-evm-cggmp");
+    let sender: [u8; 20] = wallet.address.as_slice().try_into().unwrap();
+    sim.fund(sender, 10u128.pow(18)).unwrap();
+    let token = sim.deploy_erc20("USDC", 6, sender, 1_000_000_000_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-usdc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Erc20 { contract: Bytes(token.to_vec()) },
+        decimals: 6,
+        symbol: "USDC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest_addr = [0xde; 20];
+    let destination = world.sign_destination(destination(&profile, "dest-evm", dest_addr.to_vec(), oic_adapter_evm::address::eip55(&dest_addr)));
+    let mut nodes = Vec::new();
+    for (i, (p, sealed)) in dkg.sealed_shares.iter().enumerate() {
+        let provider = Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x61 + i as u8; 32]));
+        let mut roots = world.trust_roots(vec![profile.clone()]);
+        roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+        let node = open_node(p, roots, adapter.clone(), provider);
+        node.signer.load_key(&key, sealed).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let chain = Chain { profile, adapter, source: Arc::new(EvmSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
+    EvmChain { chain, sim, token }
+}
+
+#[test]
+fn evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
+    for set in [[1u8, 2], [2, 3], [3, 1]] {
+        let world = World::new();
+        let evm = evm_cggmp_chain(&world);
+        let c = &evm.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let store = mem_store();
+        let coord = coordinator(&world, c, in_process(&c.nodes), store.clone());
+        let participants: Vec<ParticipantId> = set.iter().map(|n| pid(*n)).collect();
+        let j = job(&world, c, &pol, &intent, "cand-1", 1, participants.clone());
+        let family = j.built.candidate.operation_family_id.clone();
+        let iss = coord.execute(j).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        assert_eq!(iss.envelope.body.participant_set, participants);
+
+        let id = evm.sim.submit(iss.signed.signed.signed_bytes.as_slice()).unwrap();
+        evm.sim.mine().unwrap();
+        assert!(evm.sim.receipt(&id).unwrap().expect("mined").success, "{set:?}");
+        assert_eq!(evm.sim.erc20_balance(&evm.token, &[0xde; 20]).unwrap(), 1_000_000);
+        for n in &c.nodes {
+            let expected = usize::from(participants.contains(&n.id));
+            assert_eq!(n.shares_produced(), expected, "{set:?} {}", n.id);
+        }
+        assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
+}
+
+#[test]
+fn evm_cggmp24_refuses_a_signing_set_other_than_the_threshold() {
+    let world = World::new();
+    let evm = evm_cggmp_chain(&world);
+    let c = &evm.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-1", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, c, in_process(&c.nodes), store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-1", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    assert_eq!(code(coord.execute(j)), ErrorCode::InvalidRequest);
+    assert_eq!(states(store.as_ref(), &family), vec![LifecycleState::Rejected], "refused before anything was reserved");
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(0));
 }
 
 #[test]
@@ -283,6 +415,9 @@ fn lost_authority_release_reply_never_aborts_or_releases_exposure() {
         }
         fn abort_before_issuance(&self, id: &ReservationId) -> OicResult<u64> {
             self.0.abort_before_issuance(id)
+        }
+        fn record_signature(&self, id: &ReservationId, observation: oic_authorization_state::SignatureObservation) -> OicResult<LifecycleState> {
+            self.0.record_signature(id, observation)
         }
     }
 
@@ -457,4 +592,184 @@ fn misconfigured_jobs_fail_before_anything_is_reserved() {
     dup.push(dup[0].clone());
     assert!(Coordinator::<InMemoryAuthorityStore>::new(world.authority.clone(), dup, vec![], world.clock.clone(), store.clone()).is_err());
     assert!(Coordinator::<InMemoryAuthorityStore>::new(world.authority.clone(), vec![], vec![c.adapter.clone(), c.adapter.clone()], world.clock.clone(), store).is_err());
+}
+
+/// Authority seam whose `release` stops the coordinator process (a panic
+/// unwinding out of `execute`) before or after the authority commits.
+struct CrashAtRelease {
+    inner: Arc<oic_authorization_state::Authority<InMemoryAuthorityStore>>,
+    commit_first: bool,
+}
+
+impl oic_service_authority_rpc::AuthorityEndpoint for CrashAtRelease {
+    fn reserve(&self, request: oic_authorization_state::ReserveRequest) -> OicResult<(Reservation, AuthorityReceipt)> {
+        self.inner.reserve(request)
+    }
+    fn release(&self, request: oic_authorization_state::ReleaseRequest) -> OicResult<(AuthorityReceipt, IssuanceRecord)> {
+        if self.commit_first {
+            self.inner.release(request)?;
+        }
+        panic!("coordinator process crashed at release");
+    }
+    fn abort_before_issuance(&self, id: &ReservationId) -> OicResult<u64> {
+        self.inner.abort_before_issuance(id)
+    }
+    fn record_signature(&self, reservation_id: &ReservationId, observation: oic_authorization_state::SignatureObservation) -> OicResult<LifecycleState> {
+        self.inner.record_signature(reservation_id, observation)
+    }
+}
+
+/// Run `job` on a coordinator that crashes at release, then return the
+/// store it left behind and the family.
+fn crash_at_release(world: &World, c: &Chain, job: SigningJob, commit_first: bool) -> (Arc<InMemoryOperationStore>, OperationFamilyId) {
+    let store = mem_store();
+    let family = job.built.candidate.operation_family_id.clone();
+    let crashing = SigningCoordinator::new(
+        Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first }),
+        in_process(&c.nodes),
+        vec![c.adapter.clone()],
+        world.clock.clone(),
+        store.clone(),
+    )
+    .unwrap();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(job)));
+    assert!(crashed.is_err(), "the coordinator must stop at release");
+    assert_eq!(states(store.as_ref(), &family), vec![LifecycleState::Reserved, LifecycleState::Authorized]);
+    (store, family)
+}
+
+#[test]
+fn coordinator_restart_aborts_a_candidate_stranded_before_release_and_frees_its_exposure() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 1_500_000);
+    let intent = c.intent("intent-crash-pre", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, c, &pol, &intent, "cand-crash-pre", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, c, j, false);
+    let rid = store.operation(&family).unwrap().reservation_id.unwrap();
+    assert_eq!(world.authority.reservation(&rid).unwrap().state, ReservationState::Reserved);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "the crash stranded the exposure");
+
+    // Restart: a new coordinator over the same durable log reconciles it.
+    let restarted = coordinator(&world, c, in_process(&c.nodes), store.clone());
+    let recovered = restarted.recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to, recovered[0].error.clone()), (LifecycleState::Authorized, LifecycleState::AbortedBeforeIssuance, None));
+    assert_eq!(store.lifecycle(&family), LifecycleState::AbortedBeforeIssuance);
+    assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Aborted { reason: AbortReason::BeforeIssuance }));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO, "exposure released");
+    let session = store.operation(&family).unwrap().session_id.unwrap();
+    assert!(c.nodes[..2].iter().all(|n| n.aborted(&session)), "opened sessions were aborted");
+    assert!(restarted.recover().is_empty(), "a second recovery finds nothing in flight");
+
+    // The freed budget is usable: a second intent of the same size now fits
+    // the 1.5M limit that the stranded reservation would have exceeded.
+    let intent2 = c.intent("intent-crash-pre-2", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent2);
+    let j2 = job(&world, c, &pol, &intent2, "cand-crash-pre-2", 1, vec![pid(1), pid(2)]);
+    restarted.execute(j2).expect("budget freed by recovery");
+}
+
+#[test]
+fn coordinator_restart_after_a_committed_release_records_issuance_unknown_and_keeps_exposure() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-post", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, c, &pol, &intent, "cand-crash-post", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, c, j, true);
+    let rid = store.operation(&family).unwrap().reservation_id.unwrap();
+
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::Authorized, LifecycleState::IssuanceUnknown));
+    assert_eq!(recovered[0].error, None);
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceUnknown);
+    assert_eq!(store.operation(&family).unwrap().last_error.unwrap().code, ErrorCode::IssuanceUncertain);
+    assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Released { .. }));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "a possibly issued signature keeps its exposure");
+}
+
+#[test]
+fn coordinator_restart_after_issuance_committed_records_issuance_unknown() {
+    struct CrashAfterCommit(Arc<dyn SignerEndpoint>);
+    impl SignerEndpoint for CrashAfterCommit {
+        fn participant_id(&self) -> ParticipantId {
+            self.0.participant_id()
+        }
+        fn generation(&self) -> Epoch {
+            self.0.generation()
+        }
+        fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+            self.0.open_session(e, m, now)
+        }
+        fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+            self.0.receive(s, m)
+        }
+        fn release(&self, _: &SigningSessionId, _: &AuthorityReceipt, _: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+            panic!("coordinator process crashed while delivering the release receipt");
+        }
+        fn aggregate(&self, s: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+            self.0.aggregate(s, shares)
+        }
+        fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+            self.0.abort(s)
+        }
+    }
+
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-commit", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(CrashAfterCommit(eps[0].clone()));
+    let store = mem_store();
+    let j = job(&world, c, &pol, &intent, "cand-crash-commit", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    let crashing = coordinator(&world, c, eps, store.clone());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceCommitted);
+
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::IssuanceCommitted, LifecycleState::IssuanceUnknown));
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceUnknown);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000));
+}
+
+#[test]
+fn coordinator_restart_over_a_file_store_recovers_after_reopen() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-file", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coordinator.jsonl");
+    let j = job(&world, c, &pol, &intent, "cand-crash-file", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    {
+        let crashing = SigningCoordinator::new(
+            Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first: false }),
+            in_process(&c.nodes),
+            vec![c.adapter.clone()],
+            world.clock.clone(),
+            Arc::new(FileOperationStore::open(&path).unwrap()),
+        )
+        .unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    }
+    let store = Arc::new(FileOperationStore::open(&path).unwrap());
+    assert_eq!(store.families(), vec![family.clone()]);
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.iter().map(|r| r.to).collect::<Vec<_>>(), vec![LifecycleState::AbortedBeforeIssuance]);
+    assert_eq!(FileOperationStore::open(&path).unwrap().lifecycle(&family), LifecycleState::AbortedBeforeIssuance, "durable");
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
 }

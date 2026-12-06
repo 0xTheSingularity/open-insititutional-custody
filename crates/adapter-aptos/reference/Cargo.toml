@@ -1,0 +1,27 @@
+# Standalone differential check of oic-adapter-aptos against aptos-sdk.
+#
+# It is its own workspace on purpose: aptos-sdk forces serde_json's
+# `preserve_order` feature, which would otherwise be unified into every
+# workspace crate during `cargo test --workspace` and change JSON key order
+# (the golden-vector files are compared as text). Run it with
+#   cargo +1.95.0 test --manifest-path crates/adapter-aptos/reference/Cargo.toml
+[package]
+name = "oic-adapter-aptos-reference"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+oic-adapter-aptos = { path = ".." }
+oic-adapter-api = { path = "../../adapter-api" }
+oic-domain-types = { path = "../../domain-types" }
+oic-canonical-encoding = { path = "../../canonical-encoding" }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+proptest = "1"
+aptos-sdk = { version = "=0.8.1", default-features = false, features = ["ed25519"] }

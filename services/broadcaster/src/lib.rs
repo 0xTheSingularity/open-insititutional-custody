@@ -21,6 +21,13 @@
 //!   and otherwise asks the adapter to `prove_invalidation` from the
 //!   possibly issued signed bytes; only unanimous `Definitive` proofs release
 //!   the reservation.
+//! * Replacement and cancellation after dispatch (§9.4, §12.2):
+//!   [`Broadcaster::submit`] of a higher revision of the same family keeps
+//!   the earlier candidate in [`SubmissionRecord::superseded`] and watches
+//!   both; [`Broadcaster::request_cancel`] records a cancel request that
+//!   stops rebroadcasts and replacements but guarantees nothing on chain.
+//! * [`ChainBroadcaster`] works over any authority seam: the local
+//!   `Authority` ([`Broadcaster`]) or a channel-12 RPC client on a gateway.
 //! * [`SubmissionStore`] has in-memory and append-only fsynced JSON-lines
 //!   file implementations.
 

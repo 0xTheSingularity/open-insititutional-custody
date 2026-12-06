@@ -16,6 +16,8 @@
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_adapter_api::*;
+
+pub mod gate_e;
 use oic_adapter_solana::message::{AddressTableLookup, CompiledInstruction, Message as SolMessage, MessageHeader, MessageVersion};
 use oic_approval_verifier::{sign_grant, ApproverCredential};
 use oic_audit::{AuditLog, AuditLogConfig, AuthorityAuditSink, MemoryAuditLog};
@@ -218,6 +220,9 @@ pub fn rule(asset: &AssetId, required_approvals: u8) -> PolicyRule {
         },
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
+        allowed_authenticator_aaguids: vec![],
     }
 }
 
@@ -233,6 +238,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     }
 }
@@ -276,6 +282,8 @@ pub fn intent_for(id: &str, wallet: &ChainWallet, asset: &Asset, dest: &Counterp
 // ---------------------------------------------------------------------------
 
 pub const EVM_CHAIN_ID: u64 = 11_155_111;
+/// Genesis hash the EVM test profile binds (with the chain id).
+pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
 pub const EVM_NONCE: u64 = 5;
 
 pub fn evm_profile() -> ChainProfile {
@@ -283,7 +291,7 @@ pub fn evm_profile() -> ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
-        network_binding: oic_adapter_evm::network_binding_for_chain_id(EVM_CHAIN_ID),
+        network_binding: oic_adapter_evm::network_binding(EVM_CHAIN_ID, EVM_GENESIS_HASH, oic_adapter_evm::EvmFeeModel::L1).unwrap(),
         display_name: "Sepolia".into(),
         accepted_versions: vec![oic_adapter_evm::VERSION_TYPE2.to_string()],
         finality_commitment: "finalized".into(),
@@ -329,9 +337,25 @@ pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
     items.insert(nonce_key(sender), Bytes(nonce.to_be_bytes().to_vec()));
     items.insert(KEY_BASE_FEE.to_string(), Bytes(10_000_000_000u128.to_be_bytes().to_vec()));
     items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
-    items.insert(KEY_GAS_LIMIT.to_string(), Bytes(65_000u64.to_be_bytes().to_vec()));
     items.insert(KEY_CHAIN_ID.to_string(), Bytes(EVM_CHAIN_ID.to_be_bytes().to_vec()));
-    items.insert(code_key(&token_contract()), Bytes(vec![0xab; 32]));
+    // Plain (non-proxy) token code; `code:` is its keccak256.
+    let token_code = b"OIC test ERC-20 runtime code".to_vec();
+    items.insert(code_key(&token_contract()), Bytes(oic_adapter_evm::code_hash(&token_code).to_vec()));
+    items.insert(code_bytes_key(&token_contract()), Bytes(token_code));
+    // Network identity, sender code, proxy slots and the exact-call gas
+    // estimate the EVM adapter requires (audit 0001-08). An estimate of
+    // 54,166 gives the 65,000 gas limit (estimate + 20%).
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(EVM_GENESIS_HASH.to_vec()));
+    items.insert(code_key(sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    // No outstanding allowances, as of the evidence block (height 1000, hash [7; 32]).
+    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
+    items.insert(allowances_key(sender), Bytes(oic_canonical_encoding::canonical_bytes(&inventory).unwrap()));
+    for (slot, _) in PROXY_SLOTS {
+        items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
+    }
+    let call = oic_adapter_evm::transfer_call(&erc20_asset().asset, &[0xde; 20], 1_000_000).unwrap();
+    let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
     EvidenceBundle {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -1060,6 +1084,14 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
 
     // POLICY (unsigned view; input carries the real admin signatures)
     out.push(v("policy-bundle-admin-signed", d::POLICY, "PolicyBundle", &f.m.policy, policy_hash(&f.m.policy).unwrap()));
+    // Optional RFC 0001 §4.1/§4.2 fields: vault tiers, rolling native-fee
+    // budget, and the privilege-expansion delay. Present only when set.
+    let mut tiered = f.m.policy.clone();
+    tiered.rules[0].vault_tiers = vec![VaultTier::Operating, VaultTier::Treasury];
+    tiered.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(5 * 10u128.pow(16)) }];
+    tiered.privilege_expansion_delay_seconds = DAY;
+    tiered.administrative_signatures = w.admin_quorum_signatures(policy_hash(&tiered).unwrap());
+    out.push(v("policy-bundle-vault-tier-fee-budget-delay", d::POLICY, "PolicyBundle", &tiered, policy_hash(&tiered).unwrap()));
 
     // APPROVAL
     let mut g = v("grant-exact-candidate", d::APPROVAL, "ApprovalGrantBody", &f.grant.body, oic_approval_verifier::grant_signing_hash(&f.grant.body).unwrap());
@@ -1437,7 +1469,155 @@ pub fn build_native_vectors() -> BTreeMap<String, Vec<NativeVector>> {
     let mut out = BTreeMap::new();
     out.insert("native-evm.json".to_string(), evm_vectors);
     out.insert("native-solana.json".to_string(), sol_vectors);
+    out.extend(gate_e::build());
+    out.insert("native-bitcoin.json".to_string(), btc_native_vectors());
+    out.insert("native-xrpl.json".to_string(), xrpl_native_vectors());
     out
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin and XRPL native vectors
+// ---------------------------------------------------------------------------
+
+fn external_key(profile: &ChainProfile, scheme: SchemeId, public_key: Vec<u8>, id: &str) -> KeyDescriptor {
+    KeyDescriptor {
+        key_id: KeyId::unchecked(id),
+        key_epoch: Epoch(1),
+        scheme,
+        public_key: PublicKey { scheme, bytes: Bytes(public_key) },
+        backend_id: "vector".into(),
+        backend_commit: "vector".into(),
+        participants: vec![],
+        threshold: 1,
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("dev"),
+        networks: vec![profile.network_id.clone()],
+        recovery_profile: "none".into(),
+    }
+}
+
+/// Bitcoin regtest profile of the native vectors (regtest genesis hash, internal order).
+pub fn btc_profile() -> ChainProfile {
+    let mut genesis: [u8; 32] = hex::decode("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206").unwrap().try_into().unwrap();
+    genesis.reverse();
+    ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+        network_id: NetworkId::unchecked("bitcoin-regtest"),
+        network_binding: oic_adapter_bitcoin::network_binding_for_genesis(&genesis),
+        display_name: "Bitcoin regtest".into(),
+        accepted_versions: vec![oic_adapter_bitcoin::VERSION_PSBT_P2WPKH.into()],
+        finality_commitment: "6-confirmations".into(),
+        finality_depth: 6,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    }
+}
+
+/// Secret key of the Bitcoin vectors (fixed; development only).
+pub fn btc_signing_key() -> k256::ecdsa::SigningKey {
+    k256::ecdsa::SigningKey::from_bytes(&[0x21u8; 32].into()).unwrap()
+}
+
+pub fn btc_key() -> KeyDescriptor {
+    let pk = btc_signing_key().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    external_key(&btc_profile(), oic_adapter_bitcoin::SCHEME, pk, "key-btc")
+}
+
+/// One-input PSBT paying a P2TR destination with descriptor change, as the
+/// builder emits it, and its JSON description.
+pub fn btc_psbt() -> (Vec<u8>, Value) {
+    use oic_adapter_bitcoin::descriptor::WalletDescriptor;
+    use oic_adapter_bitcoin::psbt::Psbt;
+    use oic_adapter_bitcoin::tx::{OutPoint, Transaction, TxIn, TxOut, SEQUENCE_RBF, SIGHASH_ALL};
+    let desc = WalletDescriptor::from_public_key(btc_key().public_key.bytes.as_slice()).unwrap();
+    let mut dest = vec![0x51, 0x20];
+    dest.extend_from_slice(&[0xde; 32]);
+    let prevout = OutPoint { txid: [0xa1; 32], vout: 1 };
+    let (input_value, amount, change) = (150_000u64, 100_000u64, 48_590u64);
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn { prevout, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }],
+        outputs: vec![TxOut { value: amount, script_pubkey: dest.clone() }, TxOut { value: change, script_pubkey: desc.script_pubkey() }],
+        lock_time: 0,
+    };
+    let mut psbt = Psbt::new(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(TxOut { value: input_value, script_pubkey: desc.script_pubkey() });
+    psbt.inputs[0].sighash_type = Some(SIGHASH_ALL);
+    psbt.inputs[0].bip32_derivation = vec![(desc.public_key, oic_adapter_bitcoin::wallet_key_origin(&desc))];
+    psbt.outputs[1].bip32_derivation = vec![(desc.public_key, oic_adapter_bitcoin::wallet_key_origin(&desc))];
+    let input = json!({
+        "format": "psbt-v0",
+        "descriptor": desc.to_string_with_checksum(),
+        "inputs": [{ "outpoint": prevout.display(), "value_sats": input_value, "sequence": SEQUENCE_RBF, "sighash_type": "SIGHASH_ALL" }],
+        "outputs": [
+            { "script_pubkey_hex": hex::encode(&dest), "value_sats": amount, "role": "destination" },
+            { "script_pubkey_hex": hex::encode(desc.script_pubkey()), "value_sats": change, "role": "change" },
+        ],
+        "version": 2,
+        "lock_time": 0,
+    });
+    (psbt.encode(), input)
+}
+
+fn btc_native_vectors() -> Vec<NativeVector> {
+    let (bytes, input) = btc_psbt();
+    vec![native_vector(
+        "bitcoin-psbt-p2wpkh-bip143-sighash-all",
+        &oic_adapter_bitcoin::BitcoinAdapter,
+        &btc_profile(),
+        input,
+        &bytes,
+        &btc_key(),
+        "bitcoin =0.32.102 Psbt::deserialize/serialize and SighashCache::p2wpkh_signature_hash",
+    )]
+}
+
+/// Reference vectors produced by xrpl.js (crates/adapter-xrpl/tests/vectors/generate.mjs).
+pub fn xrpljs_vectors() -> Value {
+    serde_json::from_str(include_str!("../../../../crates/adapter-xrpl/tests/vectors/xrpljs.json")).unwrap()
+}
+
+pub fn xrpl_profile() -> ChainProfile {
+    ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("xrpl-mainnet-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+        network_id: NetworkId::unchecked("xrpl-mainnet"),
+        network_binding: oic_adapter_xrpl::network_binding_for(0),
+        display_name: "XRP Ledger".into(),
+        accepted_versions: vec![oic_adapter_xrpl::VERSION_PAYMENT.into()],
+        finality_commitment: "validated".into(),
+        finality_depth: 1,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    }
+}
+
+/// Key of the xrpl.js vectors' sender (its Ed25519 public key without the 0xED prefix).
+pub fn xrpl_key() -> KeyDescriptor {
+    let spk = hex::decode(xrpljs_vectors()["sender"]["public_key"].as_str().unwrap()).unwrap();
+    external_key(&xrpl_profile(), SchemeId::Ed25519Pure, spk[1..].to_vec(), "key-xrpl")
+}
+
+fn xrpl_native_vectors() -> Vec<NativeVector> {
+    let refv = xrpljs_vectors();
+    refv["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let bytes = hex::decode(c["unsigned_hex"].as_str().unwrap()).unwrap();
+            native_vector(
+                &format!("xrpl-payment-{}", c["name"].as_str().unwrap()),
+                &oic_adapter_xrpl::XrplAdapter,
+                &xrpl_profile(),
+                c["tx"].clone(),
+                &bytes,
+                &xrpl_key(),
+                "xrpl.js: ripple-binary-codec =2.11.1 encode/encodeForSigning, ripple-keypairs =2.1.0 sign/verify",
+            )
+        })
+        .collect()
 }
 
 /// Plain SHA-256 used where the tests recompute hashes independently.

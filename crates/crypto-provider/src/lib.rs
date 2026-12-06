@@ -24,9 +24,12 @@
 //! dependent protocol output to the coordinator. Backends never consume
 //! implicitly.
 
+pub mod user_share;
+
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+pub use user_share::*;
 
 /// Threshold topology the backend has been reviewed to support.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,31 @@ pub trait OneTimeStateLedger: Send + Sync {
     fn get(&self, record_id: &str) -> OicResult<Option<OneTimeStateRecord>>;
     /// Discard all unconsumed records of older generations (after uncertain restore).
     fn tombstone_generations_before(&self, key_id: &KeyId, generation: Epoch) -> OicResult<u64>;
+
+    /// Bind a native replay slot `(chain, account, nonce)` to one
+    /// operation, durably, before a share for that operation leaves this
+    /// party. One operation signs at one nonce only.
+    ///
+    /// Use: in a user-party session both the user side and every validator
+    /// call it with [`UserParty::nonce_slot`] and [`UserParty::operation`]
+    /// right before releasing a share. Outcomes:
+    /// * first claim of both the slot and the operation: binds them, `Ok`;
+    /// * the same operation at the same slot again: `Ok`. This is a retry or
+    ///   a fee bump (new transaction bytes for the same operation);
+    /// * a different operation at an already claimed slot:
+    ///   [`ErrorCode::ResourceConflict`];
+    /// * an already claimed operation at any other slot, on any chain:
+    ///   [`ErrorCode::ResourceConflict`].
+    ///
+    /// On an error the caller aborts without releasing a share.
+    ///
+    /// The default returns [`ErrorCode::UnsupportedCapability`], so a ledger
+    /// without native nonce records can never co-sign for a user.
+    /// `oic_one_time_state_ledger::{InMemoryLedger, FileLedger}` implement
+    /// it; see the test `native_nonce_slot_binds_one_operation_and_survives_reopen`.
+    fn claim_native_nonce(&self, _slot: &NativeNonceSlot, _operation: &OperationFamilyId) -> OicResult<()> {
+        Err(OicError::unsupported("this ledger keeps no native nonce records"))
+    }
 }
 
 /// Ceremony output contains Class S sealed shares, not just its public descriptor.
@@ -212,6 +240,46 @@ pub trait CryptoProvider: Send + Sync {
         ledger: &dyn OneTimeStateLedger,
         signer_generation: Epoch,
     ) -> OicResult<ProtocolStep>;
+
+    /// Begin a signing session for a user's super wallet key
+    /// `X_u = A_u + X_net + tau_u*G` (see [`user_share`]), where this
+    /// instance holds a share of the network key `key_id` (`x_net`) and the
+    /// user holds `a_u`.
+    ///
+    /// Call sequence: the user has registered `A_u` with this instance (a
+    /// backend-specific call with a proof of knowledge); the coordinator then
+    /// calls this on each of `t` or more validators and starts the user side
+    /// with the same `session_id`, payload, validator set and
+    /// [`UserParty::nonce_slot`]; from there the session runs through
+    /// [`CryptoProvider::advance_protocol`] and [`CryptoProvider::aggregate`]
+    /// like [`CryptoProvider::start_signing_session`].
+    ///
+    /// Preconditions: `payload.required_key_id == user.key.key_id()` and the
+    /// payload scheme is `user.key.scheme`. `participants` lists the
+    /// validators and `user.participant`; without the user party the backend
+    /// refuses unless the user opted in to network delegation. Before any
+    /// share leaves, the backend claims `(user.nonce_slot, user.operation)`
+    /// with [`OneTimeStateLedger::claim_native_nonce`] and consumes its
+    /// one-time record.
+    ///
+    /// The default returns [`ErrorCode::UnsupportedCapability`]: backends
+    /// without user-share support never sign for a user key.
+    /// FROST Ed25519 implements it (test
+    /// `user_plus_any_three_of_five_validators_sign_for_the_user_address` in
+    /// `oic-crypto-provider-frost-ed25519`).
+    #[allow(clippy::too_many_arguments)]
+    fn start_user_signing_session(
+        &self,
+        _session_id: &SigningSessionId,
+        _key_id: &KeyId,
+        _payload: &NativeSigningPayload,
+        _participants: &[ParticipantId],
+        _user: &UserParty,
+        _ledger: &dyn OneTimeStateLedger,
+        _signer_generation: Epoch,
+    ) -> OicResult<ProtocolStep> {
+        Err(OicError::unsupported("backend does not support a user party"))
+    }
 
     /// Feed one authenticated peer message. The backend MUST consume its
     /// one-time record via `ledger` before returning a step that reveals a

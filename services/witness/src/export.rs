@@ -12,6 +12,7 @@ use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
 use oic_membership::{COMMONWARE_RELEASE, SignedRoster};
 use oic_policy_kernel::{policy_hash, verify_policy_admin_signatures};
+use oic_replicated_authority::{EquivocationEvidence, FinalityTrust};
 use oic_service_reconciler::OperationsExport;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +67,13 @@ pub struct ExportArtifacts {
     pub journals: Vec<NodeJournal>,
     pub signatures: Vec<ReleasedSignature>,
     pub builds: Vec<BuildMetadata>,
+    /// D2 only: every equivocation the replicas kept (RFC 0003 §9 "exportable
+    /// equivocation evidence"). Fill it from each replica's
+    /// `runtime::Running::equivocations`; leave it empty for D1. `verify_export`
+    /// checks every record against the D2 committee of the bundle's genesis
+    /// roster and reports the faulty replicas in
+    /// `Reconstruction::equivocating_replicas`.
+    pub equivocations: Vec<EquivocationEvidence>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +113,10 @@ pub struct Reconstruction {
     pub operations_revision: u64,
     pub journal_head: (u64, Hash32),
     pub lifecycle_sequence: u64,
+    /// D2 replicas proven to have equivocated by verified evidence in the
+    /// bundle. Nonempty means at least one replica is Byzantine: remove it
+    /// from the committee (RFC 0003 §10).
+    pub equivocating_replicas: BTreeSet<NodeId>,
 }
 
 /// Pure offline verification: uses no local witness storage and contacts no
@@ -300,6 +312,7 @@ pub fn verify_export(
             "offline build not roster approved",
         )?;
     }
+    let equivocating_replicas = verify_equivocations(&artifacts.equivocations, &trust, now)?;
     let journal_head = artifacts
         .operations
         .journal
@@ -318,7 +331,39 @@ pub fn verify_export(
         operations_revision: artifacts.operations.revision,
         journal_head,
         lifecycle_sequence: artifacts.operations.events.len() as u64,
+        equivocating_replicas,
     })
+}
+
+/// Verify D2 equivocation evidence against the committee that the validated
+/// genesis roster of `trust` declares, and return the faulty replicas. Each
+/// record must verify and appear once; any failure rejects the export.
+fn verify_equivocations(evidence: &[EquivocationEvidence], trust: &WitnessTrust, now: UnixSeconds) -> OicResult<BTreeSet<NodeId>> {
+    if evidence.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let genesis = trust.roster(0)?;
+    let committed = *trust
+        .committed_roster_hashes
+        .get(&0)
+        .ok_or_else(|| invalid("offline equivocation evidence lacks a committed genesis roster"))?;
+    let finality = FinalityTrust::from_genesis(
+        genesis.clone(),
+        &trust.admins,
+        &trust.institution_id,
+        &trust.environment_id,
+        committed,
+        now,
+    )?;
+    let mut rng = rand_commonware::rng();
+    let mut seen = BTreeSet::new();
+    let mut replicas = BTreeSet::new();
+    for record in evidence {
+        require(seen.insert(record.hash()?), "duplicate offline equivocation evidence")?;
+        record.verify(&finality, &mut rng)?;
+        replicas.insert(record.replica.clone());
+    }
+    Ok(replicas)
 }
 
 fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> OicResult<()> {
@@ -327,7 +372,11 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
             && operations.environment_id.as_ref() == Some(&trust.environment_id),
         "offline operations scope mismatch",
     )?;
-    operations.verify(&trust.operations.key)?;
+    let key = trust
+        .operations
+        .as_ref()
+        .ok_or_else(|| invalid("offline export verification needs the operations key"))?;
+    operations.verify(&key.key)?;
     for entry in &operations.journal {
         require(
             entry.body.institution_id == trust.institution_id
@@ -337,7 +386,7 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
     }
     for event in &operations.events {
         require(
-            event.signing_key_id == trust.operations.key_id
+            event.signing_key_id == key.key_id
                 && event.body.institution_id == trust.institution_id
                 && event.body.environment_id == trust.environment_id,
             "offline lifecycle scope or key mismatch",
@@ -347,7 +396,7 @@ fn verify_operations(operations: &OperationsExport, trust: &WitnessTrust) -> Oic
         operations
             .checkpoints
             .iter()
-            .all(|c| c.reconciler_key_id == trust.operations.key_id),
+            .all(|c| c.reconciler_key_id == key.key_id),
         "offline reconciler key identity mismatch",
     )
 }

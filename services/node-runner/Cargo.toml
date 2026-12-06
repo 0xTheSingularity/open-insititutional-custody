@@ -17,6 +17,7 @@ oic-membership = { workspace = true }
 oic-node = { workspace = true }
 oic-signer = { workspace = true }
 oic-audit = { workspace = true }
+oic-at-rest = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true }
@@ -25,6 +26,7 @@ oic-adapter-api = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-peer-wire = { workspace = true }
 oic-service-signer-net = { workspace = true }
+oic-service-witness = { workspace = true }
 oic-service-signer-core = { workspace = true }
 oic-service-authority-rpc = { workspace = true }
 commonware-runtime = "=2026.9.0"
@@ -34,6 +36,8 @@ serde_json = { workspace = true }
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true }
+axum = { workspace = true }
+hex = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]

@@ -2,9 +2,10 @@
 //! invalidation proofs, all reported to the authorization-state authority.
 
 use crate::client::{ChainClient, Commitment, PossiblyIssued};
-use crate::store::{AttemptOutcome, SubmissionAttempt, SubmissionRecord, SubmissionStore};
+use crate::store::{AttemptOutcome, SubmissionAttempt, SubmissionRecord, SubmissionStore, SupersededCandidate};
 use oic_adapter_api::*;
-use oic_authorization_state::{Authority, AuthorityStore, Clock};
+use oic_authorization_state::{Authority, Clock};
+use oic_service_authority_rpc::LifecycleEndpoint;
 use oic_domain_types::*;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -27,10 +28,22 @@ struct Network {
     client: Arc<dyn ChainClient>,
 }
 
-/// Broadcaster service core. Holds no keys; it can only hand already signed
-/// bytes to a chain and report what the chain shows.
-pub struct Broadcaster<S: AuthorityStore> {
-    authority: Arc<Authority<S>>,
+/// The in-process broadcaster over a local `Authority`, as used by the API and
+/// local stack. Build one with `Broadcaster::new(authority, store, clock)`.
+pub type Broadcaster<S> = ChainBroadcaster<Authority<S>>;
+
+/// Broadcaster service core over any [`LifecycleEndpoint`]. Holds no keys; it
+/// can only hand already signed bytes to a chain and report what the chain
+/// shows.
+///
+/// For a gateway that reaches the D1 authority over channel 12, pass an
+/// `oic_service_authority_rpc::AuthorityRpcClient` (or `Arc<dyn
+/// LifecycleEndpoint>`) to [`ChainBroadcaster::new`]; every `family` read and
+/// observation then travels as an `AuthorityRequest::Family`/`Observe`.
+/// `signer-net/tests/network.rs::networked_lifecycle_reaches_chain_finality`
+/// shows that path reaching `FINALIZED_SUCCESS`.
+pub struct ChainBroadcaster<A: LifecycleEndpoint + ?Sized> {
+    authority: Arc<A>,
     clients: BTreeMap<NetworkId, Arc<dyn ChainClient>>,
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     profiles: BTreeMap<ChainProfileId, ChainProfile>,
@@ -47,9 +60,10 @@ fn not_found(detail: impl Into<String>) -> OicError {
     OicError::new(ErrorCode::NotFound, detail)
 }
 
-impl<S: AuthorityStore> Broadcaster<S> {
-    pub fn new(authority: Arc<Authority<S>>, store: Arc<dyn SubmissionStore>, clock: Arc<dyn Clock>) -> Self {
-        Broadcaster { authority, clients: BTreeMap::new(), adapters: BTreeMap::new(), profiles: BTreeMap::new(), store, clock, locks: Mutex::new(BTreeMap::new()) }
+impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
+    /// Start with no networks; add each with [`Self::register_network`].
+    pub fn new(authority: Arc<A>, store: Arc<dyn SubmissionStore>, clock: Arc<dyn Clock>) -> Self {
+        ChainBroadcaster { authority, clients: BTreeMap::new(), adapters: BTreeMap::new(), profiles: BTreeMap::new(), store, clock, locks: Mutex::new(BTreeMap::new()) }
     }
 
     /// The claim for one family's record. Public mutating entry points hold it
@@ -76,7 +90,7 @@ impl<S: AuthorityStore> Broadcaster<S> {
         Ok(())
     }
 
-    pub fn authority(&self) -> &Arc<Authority<S>> {
+    pub fn authority(&self) -> &Arc<A> {
         &self.authority
     }
 
@@ -142,6 +156,8 @@ impl<S: AuthorityStore> Broadcaster<S> {
             quarantined: false,
             created_at: now,
             updated_at: now,
+            superseded: vec![],
+            cancel_requested_at: None,
         };
         self.put(&mut rec)?;
         Ok(rec)
@@ -155,6 +171,19 @@ impl<S: AuthorityStore> Broadcaster<S> {
     /// serialize, each reloads the newest record, and a record that already
     /// shows inclusion or a terminal lifecycle is returned without another
     /// network hand-off, so stored evidence never regresses.
+    ///
+    /// Replacement (RFC 0001 §9.4): submitting a different candidate of a
+    /// family that already has a record broadcasts it as a replacement. The
+    /// earlier candidate moves to [`SubmissionRecord::superseded`] and stays
+    /// watched, because its signed bytes may still execute; `poll` reports
+    /// whichever one the chain includes. Call sequence: build the
+    /// replacement with `oic_service_builder::build_replacement`, approve and
+    /// sign it through the coordinator (the authority releases it only when
+    /// it is mutually exclusive with every possibly issued sibling), then
+    /// call `submit` with it. Refused with `Conflict` when its revision is
+    /// not above the current one, when a candidate of the family is already
+    /// included or the family is resolved (wait for `poll`), or after
+    /// [`Self::request_cancel`]. Test: `replacement_*` in `tests/evm.rs`.
     pub fn submit(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &VerifiedSignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
         let signed = &signed.signed;
         Self::check_binding(candidate, signed, family, profile_id)?;
@@ -176,9 +205,23 @@ impl<S: AuthorityStore> Broadcaster<S> {
                 if existing.lifecycle.terminal_released() || existing.last_inclusion.is_some() {
                     return Ok(existing);
                 }
+                // A retry of the same bytes is still a new broadcast: after
+                // request_cancel it is refused like rebroadcast.
+                if existing.cancel_requested_at.is_some() {
+                    return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not broadcast again"));
+                }
                 existing
             }
-            Some(_) => return Err(OicError::new(ErrorCode::Conflict, "family already has a different recorded candidate; resolve it before broadcasting a replacement")),
+            Some(mut existing) => {
+                Self::check_replacement(&existing, candidate)?;
+                let replaced = SupersededCandidate {
+                    candidate: std::mem::replace(&mut existing.candidate, candidate.clone()),
+                    signed: std::mem::replace(&mut existing.signed, signed.clone()),
+                    attempts: std::mem::take(&mut existing.attempts),
+                };
+                existing.superseded.push(replaced);
+                existing
+            }
             None => SubmissionRecord {
                 operation_family_id: family.clone(),
                 chain_profile_id: profile_id.clone(),
@@ -192,19 +235,65 @@ impl<S: AuthorityStore> Broadcaster<S> {
                 quarantined: false,
                 created_at: now,
                 updated_at: now,
+                superseded: vec![],
+                cancel_requested_at: None,
             },
         };
         self.attempt(&mut rec, &net)?;
         Ok(rec)
     }
 
+    /// Refuse to broadcast `candidate` in place of the current one of
+    /// `existing` unless it is a proper replacement (see [`Self::submit`]).
+    fn check_replacement(existing: &SubmissionRecord, candidate: &Candidate) -> OicResult<()> {
+        if existing.cancel_requested_at.is_some() {
+            return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; no replacement is broadcast"));
+        }
+        if existing.lifecycle.terminal_released() || existing.last_inclusion.is_some() {
+            return Err(OicError::new(ErrorCode::Conflict, format!("a candidate of this family is already included or resolved ({:?}); poll it instead", existing.lifecycle)));
+        }
+        if candidate.candidate_revision <= existing.candidate.candidate_revision || existing.possibly_issued().iter().any(|(c, _)| c.candidate_id == candidate.candidate_id) {
+            return Err(OicError::new(ErrorCode::Conflict, "a replacement needs a new candidate id and a revision above the current candidate"));
+        }
+        Ok(())
+    }
+
+    /// Record a cancellation request for a family whose signature may exist
+    /// (RFC 0001 §12.2: after issuance, cancel is a request, never a
+    /// guarantee that money cannot move).
+    ///
+    /// How to use: call it when a caller cancels an operation after
+    /// dispatch. It durably sets [`SubmissionRecord::cancel_requested_at`]
+    /// (the first request's time; repeating returns the record unchanged)
+    /// and from then on [`Self::rebroadcast`] and replacement submits are
+    /// refused with `Conflict`, so the platform stops helping the transfer
+    /// land. Nothing on chain changes: the exposure stays reserved and
+    /// `poll` / `resolve_unknown` still report what the chain does, which
+    /// may be inclusion. `NotFound` when the family has no record. Test:
+    /// `cancel_request_stops_rebroadcast_and_replacement_but_not_observation`
+    /// in `tests/evm.rs`.
+    pub fn request_cancel(&self, family: &OperationFamilyId) -> OicResult<SubmissionRecord> {
+        let claim = self.family_claim(family);
+        let _claimed = claim.lock();
+        let mut rec = self.load(family)?;
+        if rec.cancel_requested_at.is_none() {
+            rec.cancel_requested_at = Some(self.clock.now());
+            self.put(&mut rec)?;
+        }
+        Ok(rec)
+    }
+
     /// Hand the recorded signed bytes to the chain again (the same bytes; no
     /// new signature can be created here). Used after a reorg dropped the
-    /// transaction or after an unacknowledged attempt.
+    /// transaction or after an unacknowledged attempt. Refused with
+    /// `Conflict` after [`Self::request_cancel`].
     pub fn rebroadcast(&self, family: &OperationFamilyId) -> OicResult<SubmissionRecord> {
         let claim = self.family_claim(family);
         let _claimed = claim.lock();
         let mut rec = self.load(family)?;
+        if rec.cancel_requested_at.is_some() {
+            return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not rebroadcast"));
+        }
         if rec.quarantined || self.authority.family(family)?.quarantined {
             return Err(OicError::new(ErrorCode::IssuanceUncertain, "operation family is quarantined by conflicting chain evidence"));
         }
@@ -359,8 +448,25 @@ impl<S: AuthorityStore> Broadcaster<S> {
             return self.put(rec);
         }
         let net = self.network(&rec.chain_profile_id)?;
+        let mut seen = self.observe_all(&net, &rec.signed.chain_tx_id)?;
+        if seen == Ok(Seen::NotVisible) {
+            // A replaced candidate shares the native resource (EVM nonce), so
+            // at most one of them can be included; report whichever it is.
+            for i in 0..rec.superseded.len() {
+                let other = self.observe_all(&net, &rec.superseded[i].signed.chain_tx_id)?;
+                if other != Ok(Seen::NotVisible) {
+                    if let Some(previous_state) = rec.last_inclusion.take() {
+                        let tx_id = rec.signed.chain_tx_id.clone();
+                        self.feed(rec, ChainObservation::Reorged { tx_id, previous_state })?;
+                    }
+                    rec.promote(i);
+                    seen = other;
+                    break;
+                }
+            }
+        }
         let tx_id = rec.signed.chain_tx_id.clone();
-        match self.observe_all(&net, &tx_id)? {
+        match seen {
             Err(conflict) => {
                 self.feed(rec, conflict)?;
                 rec.quarantined = true;
@@ -404,12 +510,16 @@ impl<S: AuthorityStore> Broadcaster<S> {
             return Ok(rec.lifecycle);
         }
         let net = self.network(&rec.chain_profile_id)?;
-        let issued = [PossiblyIssued { candidate: rec.candidate.clone(), signed: rec.signed.clone() }];
+        // Every candidate whose signature may exist must be accounted for,
+        // including replaced ones (§9.4: a replacement is not proof that
+        // the original is invalidated).
+        let issued: Vec<PossiblyIssued> = rec.possibly_issued().into_iter().map(|(c, s)| PossiblyIssued { candidate: c.clone(), signed: s.clone() }).collect();
+        let candidates: Vec<Candidate> = issued.iter().map(|p| p.candidate.clone()).collect();
         let mut proof: Option<(String, StateReference)> = None;
         for s in net.client.sources() {
             let ev = net.client.evidence_for_candidates(&s, &issued, Commitment::Finalized)?;
             check_evidence_scope(&net.profile, &ev, Some(self.clock.now()))?;
-            match net.adapter.prove_invalidation(family, std::slice::from_ref(&rec.candidate), &net.profile, &ev)? {
+            match net.adapter.prove_invalidation(family, &candidates, &net.profile, &ev)? {
                 InvalidationEvidence::Definitive { reason, state } => {
                     if proof.is_none() {
                         proof = Some((reason, state));
@@ -419,7 +529,14 @@ impl<S: AuthorityStore> Broadcaster<S> {
             }
         }
         let (reason, state) = proof.ok_or_else(|| OicError::internal("client has no sources"))?;
-        self.feed(&mut rec, ChainObservation::DefinitivelyInvalidated { reason, state })?;
+        for candidate_id in candidates.iter().rev().map(|c| c.candidate_id.clone()) {
+            // Superseded candidates first and the current one last, so the
+            // recorded lifecycle is the authority's answer for the family
+            // once every sibling is invalidated.
+            let obs = ChainObservation::DefinitivelyInvalidated { reason: reason.clone(), state: state.clone() };
+            rec.lifecycle = self.authority.record_observation(&rec.operation_family_id, &candidate_id, obs.clone())?;
+            rec.last_observation = Some(obs);
+        }
         self.put(&mut rec)?;
         Ok(rec.lifecycle)
     }

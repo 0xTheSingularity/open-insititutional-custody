@@ -668,3 +668,16 @@ fn padding_rejects_mixed_profiles_malformed_envelopes_and_other_carriers() {
         assert_eq!(padding.decode_point_to_point(&padded, 21, kind, limit).unwrap_err(), WireError::WrongCarrier);
     }
 }
+
+#[test]
+fn verification_refusals_travel_on_attest_without_detail() {
+    let refused = VerificationReply::refused(7, ErrorCode::ScopeMismatch);
+    let frame = refused.encode(21, MAX_BODY_LEN).unwrap();
+    assert_eq!(VerificationReply::decode(&frame, 21, MAX_BODY_LEN).unwrap(), refused);
+    assert_eq!(VerificationReply::decode(&frame, 22, MAX_BODY_LEN).unwrap_err(), WireError::UnexpectedEpoch);
+    assert_eq!(VerificationRequest::decode(&frame, 21, MAX_BODY_LEN).unwrap_err(), WireError::UnexpectedKind);
+    // A refusal that would echo Class C detail onto the public channel cannot be encoded.
+    let leaking = VerificationReply { request_id: 7, result: Err(OicError::scope("destination 0xabc differs")) };
+    assert_eq!(leaking.encode(21, MAX_BODY_LEN).unwrap_err(), WireError::InvalidBody);
+    assert_eq!(PeerFrameV1::encode_public(&refused, 21, FrameKind::Audit, MAX_BODY_LEN).unwrap_err(), WireError::WrongCarrier);
+}

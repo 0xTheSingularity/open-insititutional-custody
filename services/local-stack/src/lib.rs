@@ -1,6 +1,7 @@
 //! Development-only D1 custody composition. Not a production deployment profile.
 
 mod chain;
+mod dev_admin;
 mod http;
 mod provision;
 mod storage;
@@ -16,7 +17,7 @@ use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
-use oic_one_time_state_ledger::FileLedger;
+use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
 use oic_service_api::{Api, ApiCredential, ApiStore, Catalog, Scope};
 use oic_service_broadcaster::{Broadcaster, FileSubmissionStore};
 use oic_service_coordinator::{Coordinator, FileOperationStore, InProcessSigner, SignerEndpoint};
@@ -47,6 +48,9 @@ pub struct Stack {
     operator_hash: Hash32,
     faults: bool,
     events_public_key: [u8; 32],
+    /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
+    /// bootstrapped before they were kept.
+    dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
     _lock: File,
 }
 
@@ -145,6 +149,7 @@ impl Stack {
         }
         let p: Provisioned = read(&state.join("provisioned.json"))?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
+        let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         if p.schema_version != 2
             || p.keys.len() != 2
             || p.sealed.len() != 2
@@ -171,7 +176,7 @@ impl Stack {
                 authority_key_id: authority_key_id(),
                 admin_keys: admins(&p)?,
                 admin_quorum: 2,
-                freeze_responders: vec![],
+                freeze_responders: dev_admin.iter().map(|k| k.responder()).collect(),
                 release_receipt_ttl_seconds: 60,
                 max_clock_skew_seconds: 30,
             },
@@ -220,7 +225,13 @@ impl Stack {
                         adapter_list[key_index].clone(),
                     )]),
                     provider,
-                    Arc::new(FileLedger::open(state.join(format!("ledger-{i}")), None)?),
+                    Arc::new(FileLedger::open_fenced(
+                        state.join(format!("ledger-{i}")),
+                        Arc::new(AuthorityLedgerMark {
+                            authority: authority.clone(),
+                            ledger_id: format!("local-signer-ledger-{i}"),
+                        }),
+                    )?),
                     Arc::new(FileGenerationStore::new(
                         state.join(format!("generation-{i}.json")),
                     )),
@@ -257,6 +268,11 @@ impl Stack {
             clock.clone(),
             Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
         )?);
+        // A previous process may have stopped mid-session: abort what never
+        // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
+        if let Some(e) = coordinator.recover().into_iter().find_map(|r| r.error) {
+            return Err(e);
+        }
         let mut broadcaster = Broadcaster::new(
             authority.clone(),
             Arc::new(FileSubmissionStore::open(state.join("submissions.jsonl"))?),
@@ -338,6 +354,12 @@ impl Stack {
             ),
         ]
         .into_iter()
+        // Administer and recover gate the configuration-proposal, vault,
+        // freeze, and halt routes; approving a proposal still needs the
+        // administrative quorum's signatures, which this bearer is not.
+        .chain(secrets.administrator.as_ref().map(|token| {
+            (token, administrator(), vec![Scope::Read, Scope::Administer, Scope::Recover])
+        }))
         .map(|(token, id, scopes)| ApiCredential {
             token_hash: oic_canonical_encoding::sha256(token.as_bytes()),
             credential_id: id,
@@ -369,6 +391,7 @@ impl Stack {
             events_public_key: SigningKey::from_bytes(&secrets.events)
                 .verifying_key()
                 .to_bytes(),
+            dev_admin,
             _lock: lock,
         }))
     }
@@ -479,6 +502,28 @@ impl Stack {
             balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"head":source.head(),"wallet_balance":source.balance(&source.head(),&p.wallets[i].address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&p.wallets[i].chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(p.wallets[i].chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
+    }
+}
+
+/// One signer ledger's external high-water mark, kept in the local
+/// authority (RFC 0001 §6.3). [`Stack::open`] opens every signer ledger with
+/// `FileLedger::open_fenced` over one of these, so a ledger file restored to
+/// an older copy refuses to open with `RecoveryRequired` while the
+/// authority remembers the newer sequence. The mark is only as fresh as the
+/// authority's own store: restoring the whole state directory rolls both
+/// back together.
+struct AuthorityLedgerMark {
+    authority: Arc<Authority<FileAuthorityStore>>,
+    ledger_id: String,
+}
+
+impl ExternalHighWater for AuthorityLedgerMark {
+    fn load(&self) -> OicResult<u64> {
+        self.authority.ledger_mark(&self.ledger_id)
+    }
+
+    fn advance(&self, sequence: u64) -> OicResult<()> {
+        self.authority.advance_ledger_mark(&self.ledger_id, sequence).map(|_| ())
     }
 }
 

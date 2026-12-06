@@ -67,6 +67,9 @@ fn build_and_sign(sim: &SolanaSimulator, clock: &SimClock, t: &Transfer, sk: &Si
     for a in token_accounts {
         q = q.token_account(*a);
     }
+    if let AssetKind::SplToken { mint, .. } = &t.asset.asset {
+        q = q.mint(mint.as_slice().try_into().unwrap());
+    }
     let ev = sim.evidence(&q).unwrap();
     SolanaAdapter.identify_network(&t.profile, &ev).unwrap();
     let c = SolanaAdapter.build_candidate(&t.build_ctx(ev.clone(), cand, 1, clock.now())).unwrap();

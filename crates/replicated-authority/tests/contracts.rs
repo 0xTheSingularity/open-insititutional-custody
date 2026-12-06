@@ -1103,6 +1103,44 @@ fn follower_sync_reopen_independent_floor_and_gap_replay_contract() {
 
 /// Grants bind the registered intent hash, but a zero-approval rule has none.
 /// A proposer still must not reserve another intent body under a registered id.
+/// D2 never orders a claimed signature: the raw D1 command is refused and a
+/// signature that does not verify natively against the retained candidate is
+/// refused by every replica. The accepting path runs live in
+/// `signer-net/tests/finalized.rs` with a real FROST signature.
+#[test]
+fn record_signature_requires_a_natively_verifying_signature() {
+    for chain in [Chain::Evm, Chain::Solana] {
+        let fixture = Fixture::new(chain, 2);
+        let proof = fixture.proof();
+        let id = proof.envelope.budget_reservation_id.clone();
+        let (released, _, _) = fixture
+            .executor
+            .execute(ready(&fixture), &[Command::Reserve(Box::new(proof.clone())), fixture.release()], now())
+            .unwrap();
+        let raw = authority(AuthorityCommand::RecordSignature {
+            reservation_id: id.clone(),
+            observation: oic_authorization_state::SignatureObservation {
+                envelope_body_hash: proof.request.envelope_body_hash,
+                signer_session_id: proof.request.signer_session_id.clone(),
+                signed_tx_id: ChainTxId::unchecked("claimed"),
+                signed_transaction_hash: Hash32::ZERO,
+            },
+        });
+        let refused = fixture.executor.execute(released.clone(), &[raw], now()).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest, "{chain:?}");
+        let scheme = fixture.built.package.key.scheme;
+        let forged = Command::RecordSignature {
+            reservation_id: id.clone(),
+            signatures: vec![SignatureBytes { scheme, bytes: Bytes(vec![1; if matches!(chain, Chain::Evm) { 65 } else { 64 }]) }],
+        };
+        assert!(fixture.executor.execute(released.clone(), &[forged], now()).is_err(), "{chain:?}");
+        let unknown = Command::RecordSignature { reservation_id: ReservationId::unchecked("absent"), signatures: vec![] };
+        assert_eq!(fixture.executor.execute(released.clone(), &[unknown], now()).unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(released.authority.reservations[&id].observed_signature, None);
+        assert_eq!(released.authority.reservations[&id].candidate_lifecycle, LifecycleState::IssuanceCommitted);
+    }
+}
+
 #[test]
 fn reserve_rejects_an_intent_body_that_was_not_registered() {
     for chain in [Chain::Evm, Chain::Solana] {

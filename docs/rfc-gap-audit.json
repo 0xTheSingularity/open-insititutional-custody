@@ -40,7 +40,7 @@
         {
           "id": "0001-03",
           "section": "§13.1",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "Most public API resources absent: no /v1/vaults, wallets enrollment, destination/policy/configuration proposals, freeze, or recovery-ceremony routes. Freeze exists only as a library call; no SDK directory; CLI has only demo and display-inputs.",
           "evidence": [
@@ -48,20 +48,25 @@
             "services/authority-rpc/src/lib.rs:66",
             "services/node-runner/src/main.rs:308",
             "cli/oic/src/main.rs"
-          ]
+          ],
+          "fixed_in": "services/api routes every RFC 0001 §13.1 resource: POST /v1/vaults, POST /v1/vaults/{vault_id}/wallets, GET /v1/wallets/{wallet_id}, POST /v1/destinations/proposals, POST /v1/policies/proposals, GET /v1/configuration-proposals/{id}, POST /v1/configuration-proposals/{id}/approvals, POST /v1/vaults/{vault_id}/freeze and POST /v1/recovery-ceremonies/proposals, plus POST /v1/configuration-proposals/{id}/activate, POST /v1/vaults/{id}/unfreeze, POST /v1/halt and /v1/halt/lift (global freeze), POST /v1/reconciliation/corrections, and POST/GET /v1/webhooks. services/api/openapi.json documents each; openapi_documents_every_routed_operation fails if the router and the document diverge. Tests: services/api/tests/governance.rs (cargo test -p oic-service-api --test governance).",
+          "note": "Outside this closure: no SDK directory and no CLI subcommands beyond demo (RFC 0002 deliverables). Vaults, wallets, and destination versions activated through the API reach signers only after the administrative quorum signs a new MaterialEnrollment that lists them; until then signers refuse them (fail closed). An active recovery-ceremony proposal authorizes a ceremony but the API does not run it (ceremony support is 0001-04)."
         },
         {
           "id": "0001-04",
           "section": "§6.1, §1.2",
-          "status": "missing",
+          "status": "partial",
           "severity": "high",
-          "summary": "EVM has no threshold backend (dev single-key signer; cggmp24 not integrated). FROST declares supports_refresh=false and supports_recover_or_replace=false.",
+          "summary": "EVM now has a t-of-n threshold ECDSA backend: crates/crypto-provider-cggmp24-secp256k1 over cggmp24 0.7.0 (not audited; never use with real funds), with the coordinator's Cggmp24Secp256k1Driver. Still open: no backend supports share refresh or recover/replace (FROST and cggmp24 both declare supports_refresh=false and supports_recover_or_replace=false), and the local stack, node runner and signer network still provision EVM with the dev single-key backend.",
           "evidence": [
-            "crates/crypto-provider-dev",
-            "docs/audit-readiness.md:65",
+            "crates/crypto-provider-cggmp24-secp256k1/src/lib.rs",
+            "crates/crypto-provider-cggmp24-secp256k1/tests/cggmp_provider.rs",
+            "services/coordinator/src/driver.rs (Cggmp24Secp256k1Driver, driver_for)",
+            "services/coordinator/tests/coordinator.rs (evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair)",
+            "crates/signer/tests/evm_threshold.rs",
             "crates/crypto-provider-frost-ed25519/src/lib.rs:552-553"
           ],
-          "note": "Share refresh is a reserved design decision (RFC-0002 §3 decision 1); blocks A33."
+          "note": "cggmp24 0.7.0 has no published audit; Kudelski's 2023-09-21 report covered cggmp21 commit d2b8494a, before cggmp21 0.1.0. Share refresh is a reserved design decision (RFC-0002 §3 decision 1); blocks A33."
         },
         {
           "id": "0001-05",
@@ -72,7 +77,9 @@
           "evidence": [
             "crates/authorization-state/src/transition.rs:381-401",
             "crates/signer/src/lib.rs:164-175"
-          ]
+          ],
+          "fixed_in": "Policy changes are ordered configuration transactions in the authority: crates/authorization-state/src/config_change.rs computes a before/after ConfigDiff classifying each entry as widening or narrowing; Authority::propose_policy activates a narrowing bundle at once and schedules a widening one for the active policy's privilege_expansion_delay_seconds (signed in policy_hash, omitted when zero), Authority::activate_scheduled_policy applies it when due, set_policy refuses expansion while a delay is set, and PolicyScheduled/PolicyScheduleDiscarded reach the audit log. The API applies the same diff, quorum and delay to destination versions, wallet enrollment, and recovery-ceremony proposals. Tests: widening_policy_waits_for_delay_and_narrowing_is_immediate and policy_diff_classifies_widening_and_narrowing (oic-authorization-state), widening_destination_waits_for_the_delay_and_narrowing_applies_at_once and widening_policy_is_scheduled_and_narrowing_policy_is_immediate (oic-service-api).",
+          "note": "Still open: signer TrustRoots (accepted verifier builds, chain profiles) remain static per-signer settings, not ordered admin-quorum transactions with a diff and delay; MaterialEnrollment updates likewise take effect when a signer loads them, with no delay."
         },
         {
           "id": "0001-06",
@@ -84,19 +91,21 @@
             "services/api/src/lib.rs:311",
             "services/api/src/lib.rs:546-561",
             "services/broadcaster/src/broadcaster.rs:181"
-          ]
+          ],
+          "fixed_in": "Fee replacement after dispatch: ChainAdapter::build_fee_replacement (default UnsupportedCapability; EVM keeps sender, nonce, gas limit, recipient, value and calldata, bumps both fee fields to at least 110% or the fresh fee market, within the intent's max fee), oic_service_builder::build_replacement (new candidate id, higher revision, same family; exact-candidate grants of the earlier revision do not cover it), and Broadcaster::submit of a higher revision, which keeps the earlier candidate in SubmissionRecord.superseded, watches every possibly issued candidate, promotes whichever the chain includes, and makes resolve_unknown account for all of them; the authority already releases a replacement only when it is mutually exclusive with every possibly issued sibling. Cancel after a signature exists is a recorded request (Broadcaster::request_cancel; API cancel records it and still answers IssuanceUncertain): it stops rebroadcasts and replacements and guarantees nothing on chain. Tests: fee_replacement_* (adapter-evm, builder), replacement_is_broadcast_alongside_the_original_and_its_inclusion_invalidates_the_original, replacement_when_the_original_executes_promotes_the_original, cancel_request_stops_rebroadcast_and_replacement_but_not_observation (broadcaster). Remaining: the public API has no replace route (IntentRecord holds one candidate, so revision n+1 with its own approvals needs a new intake record shape), and a same-nonce EVM cancel transaction (self-transfer of 0) needs a new authorization target across adapter-api, signer, policy kernel and approval client."
         },
         {
           "id": "0001-07",
           "section": "§6.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "One-time-state rollback fencing is local only: production callers open the ledger without an external high-water mark, so a whole-disk snapshot restore rolls back the sidecar too.",
           "evidence": [
             "services/local-stack/src/lib.rs (FileLedger::open .. None)",
             "services/node-runner/src/corerun.rs:46",
             "crates/one-time-state-ledger/src/lib.rs (header)"
-          ]
+          ],
+          "fixed_in": "FileLedger::open_fenced keeps an ExternalHighWater mark outside the ledger's storage: it refuses to open (RecoveryRequired) when the replayed sequence is below the mark, catches a lagging mark up at open, and advances the mark after every allocate/consume/tombstone before returning (AuthorityUnavailable, output withheld, if it cannot). FileHighWater keeps the mark in a file on separate storage; the authority keeps marks as ordered state (AdvanceLedgerMark, Authority::advance_ledger_mark / ledger_mark; only rises; omitted from the state encoding when empty, so golden vectors are unchanged). The local stack fences every signer ledger against the authority-held mark; node-runner signers read ledger_witness from node.json (provision puts it under <out>/ledger-witness/, outside every node directory) and refuse to start without it. Tests: fenced_ledger_* and the open_fenced doctest (oic-one-time-state-ledger), ledger_marks_only_rise_and_survive_reopen (oic-authorization-state), signer_ledger_restored_from_an_older_copy_refuses_to_start (oic-service-local-stack; fails with the unfenced open). Limit: restoring the ledger and its external mark together (e.g. the whole local-stack state directory, authority included) is still undetectable; the mark must live in a separate rollback domain."
         },
         {
           "id": "0001-08",
@@ -109,16 +118,16 @@
             "services/chain-rpc/src/evm.rs:69-70",
             "crates/adapter-evm/src/lib.rs:665"
           ],
-          "fixed_in": "PR #41: the EVM adapter reports Finalized only for evidence taken at the profile's finality commitment (the chain's finalized view). Inclusion inside that view is final; the view already trails the head by the finality depth, so no second confirmation count applies. Before this, the live client's latest-head evidence with the default finality_depth of 1 made a transaction final one block after inclusion, and the broadcaster accepted that. Test observe_maps_lifecycle; chain-rpc live-node tests and oic demo pass. Remaining: chain-id-only network identity (no genesis binding), fixed 65,000 gas limit with no estimation or simulation, no L2 data-fee component, and no proxy implementation check."
+          "fixed_in": "PR #41: the EVM adapter reports Finalized only for evidence taken at the profile's finality commitment (the chain's finalized view). Inclusion inside that view is final; the view already trails the head by the finality depth, so no second confirmation count applies. Before this, the live client's latest-head evidence with the default finality_depth of 1 made a transaction final one block after inclusion, and the broadcaster accepted that. Test observe_maps_lifecycle; chain-rpc live-node tests and oic demo pass. Then (audit 0001-08 follow-up): the profile's network_binding is an EvmNetworkBinding {chain_id, genesis_hash, fee_model} and evidence chain_id and genesis_hash must match it in identify_network, build and verify (test network_identity_is_bound_to_genesis); the fixed gas_limit item is gone: the gas limit comes from an eth_estimateGas result bound to the exact call (gas_estimate) plus 20%, and verification refuses a limit outside [estimate, estimate+20%] or an estimate for another call (test gas_limit_is_bound_to_the_estimated_call); OP Stack profiles add a bound on the L1 data fee from GasPriceOracle parameters to the worst-case fee, and observe adds the receipt l1Fee to the fee paid (test op_stack_profile_adds_l1_data_fee_cap); an ERC-20 with either EIP-1967 proxy slot set is refused (test eip1967_proxy_token_is_refused); a sender with code, such as an EIP-7702 delegation, is refused (test delegated_sender_is_refused). Remaining: inventory of existing token allowances on the sender (§9.3) is not checked; reporting L2 inclusion and L1 settlement as separate fields (§9.4) is not done; the L1 data fee has no on-chain cap and the OP Stack operator fee is not modelled; proxy patterns other than EIP-1967 are not detected. Then (second hardening pass): ERC-20 evidence must carry `code_bytes:<contract>` hashing to `code:`, and the adapter refuses an EIP-1167/ERC-7511 minimal proxy and any set slot in PROXY_SLOTS (EIP-1967 implementation, beacon and admin, EIP-1822 PROXIABLE) (tests proxy_slot_constants_match_their_definitions, proxy_patterns_are_refused); L1FeeParams carries GasPriceOracle.getOperatorFee(gas) for at least the gas limit, the worst-case fee adds it and observe adds the receipt operator fee (test op_stack_profile_adds_operator_fee_cap); the sender's `allowances:` AllowanceInventory, indexed by the reconciler from Approval logs of enrolled owners (Reconciler::allowance_inventory, test allowance_inventory_follows_approval_logs), is required at or after the evidence block by build and verify, and any outstanding allowance is refused (tests outstanding_allowance_is_refused, approve_emits_approval_and_inventory_blocks_sending); l2_settlement(profile, tx_hash, evidence) reports UnsafeL2 / SafeOnL1 / FinalizedOnL1 from an `l2_safety_heads` item the live client reads from the safe and finalized tags (test l2_settlement_separates_inclusion_from_l1_settlement). Remaining: (1) §9.4 asks for L2 inclusion and L1 settlement as distinct fields; the adapter reports them through l2_settlement next to observe, but ChainObservation (domain-types) has no settlement field and the broadcaster does not consume it; adding it changes the shared domain type, outside this pass. (2) §9.3's 'compatible policy profile' for wallets with allowances is not defined by the spec, so every outstanding allowance is refused rather than admitted under a profile. (3) The inventory covers ERC-20 Approval events only: Permit2 allowances and allowances set without an Approval event are not listed. (4) Diamond (EIP-2535) and custom-slot proxies are not detected; §9.2 asks only to identify what was verified at the evidence block, which code_bytes and the slot words do. (5) The L1 data fee and operator fee have no on-chain cap: oracle parameters can rise between evidence and inclusion (§9.2 says not to claim a pinned read prevents that race). (6) The live EvmRpcClient does not emit `allowances:`; callers insert Reconciler::allowance_inventory (documented on build_evidence)."
         },
         {
           "id": "0001-09",
           "section": "§10.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Solana delegate/close-authority checks run only on the destination token account; an existing source delegate is not detected; mint owner program taken from the registry, not evidence.",
           "evidence": ["crates/adapter-solana/src/lib.rs:297-304", "crates/adapter-solana/src/lib.rs:408-418"],
-          "fixed_in": "PR #41: the source token account is now refused when it has a delegate or a close authority other than its owner (test spl_source_with_delegate_or_foreign_close_authority_is_rejected). Remaining: the mint account's owning program is still taken from the registry; verifying it needs a new evidence item from the chain clients. The transfer instruction targets the SPL Token program, which rejects a mint it does not own at execution."
+          "fixed_in": "PR #41: the source token account is now refused when it has a delegate or a close authority other than its owner (test spl_source_with_delegate_or_foreign_close_authority_is_rejected). Remaining: the mint account's owning program is still taken from the registry; verifying it needs a new evidence item from the chain clients. The transfer instruction targets the SPL Token program, which rejects a mint it does not own at execution. Closed: SPL transfers now require a `mint:<mint>` evidence item (MintEvidence) read from the chain by the simulator, the builder's evidence source and the live RPC client; the adapter refuses a mint owned by another program, not exactly 82 bytes (extensions), not initialized, or with decimals other than the registered ones (test spl_mint_evidence_must_match_program_layout_and_decimals)."
         },
         {
           "id": "0001-10",
@@ -126,24 +135,26 @@
           "status": "partial",
           "severity": "medium",
           "summary": "Evidence trust weakly enforced: trust_level is declared by untrusted callers, the bundle is unsigned, SingleProvider is blocked only when environment_id is literally 'mainnet', and pre-sign evidence is never cross-checked across sources.",
-          "evidence": ["crates/policy-kernel/src/lib.rs:226-232", "services/chain-rpc/src/evm.rs:62"]
+          "evidence": ["crates/policy-kernel/src/lib.rs:226-232", "services/chain-rpc/src/evm.rs:62"],
+          "fixed_in": "SingleProvider evidence is accepted only in the environments named by oic_policy_kernel::SINGLE_PROVIDER_ENVIRONMENTS (dev, test, testnet); every other environment id fails closed with EvidenceTrustInsufficient, not just the literal 'mainnet' (test evidence_trust_by_environment). oic_service_builder::CrossCheckedEvidence queries at least two providers from distinct failure domains, refuses disagreement and simulator evidence, and derives the trust level from the agreement (TrustedProviderCrossChecked, or ValidatingNode when every provider is one) instead of any provider's declaration (tests cross_checked_evidence_*). Remaining: evidence bundles are still unsigned and EvidenceBundle.trust_level is still a field the producer fills, so the signer cannot tell a cross-checked bundle from a relabeled one; closing that needs enrolled evidence-source keys and attestations in ChainProfile/EvidenceBundle (a hashed-object and golden-vector change touching the signer and adapter threads' crates)."
         },
         {
           "id": "0001-11",
           "section": "§13.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "API scopes limited to Read/Propose/Approve/Submit; spec also requires administrator, broadcaster, auditor, recovery roles. Webhooks are pull-only; WebhookSubscription type is unused.",
-          "evidence": ["services/api/src/lib.rs:28-33", "crates/domain-types/src/operations.rs:704"]
+          "evidence": ["services/api/src/lib.rs:28-33", "crates/domain-types/src/operations.rs:704"],
+          "fixed_in": "Scope now has the full RFC 0001 §13.3 role set: read, propose, approve, submit, broadcast (operation refresh), administer (vaults, wallet enrollment, configuration proposals and approvals, unfreeze), audit (superset of read; webhook subscriptions), reconcile (signed journal corrections), and recover (freeze, halt, recovery-ceremony proposals); Scope::grants lets submit satisfy broadcast and audit satisfy read so existing credentials keep their access. Webhooks are pushed: POST /v1/webhooks stores a WebhookSubscription and Api::deliver_webhooks sends each signed LifecycleEvent in sequence order, advancing the cursor only on 2xx, so delivery is at least once and retried. Tests: every_scope_reaches_only_its_routes and webhooks_deliver_signed_events_in_order_and_retry (cargo test -p oic-service-api --test governance)."
         },
         {
           "id": "0001-12",
           "section": "§4.1",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "PolicyRule has no vault-tier dimension; fees have only a per-operation maximum (no rolling native-fee budget applied).",
           "evidence": ["crates/domain-types/src/objects.rs:171-188", "crates/authorization-state/src/transition.rs:153-166"],
-          "fixed_in": "Not fixed in PR #41, on purpose: a rolling native-fee budget changes ReserveRequest.exposure_limits, which the authority commits to and the D2 replica recomputes, so it is a protocol change with golden-vector impact. It needs its own PR with an optional, skipped-when-empty PolicyRule field so existing policy hashes stay stable."
+          "fixed_in": "PolicyRule gained vault_tiers (match_rule skips a rule whose tiers omit the vault's tier) and rolling_native_fee_limits (per fee network and window, counting settled fees plus outstanding maximum fees). Both are omitted from the canonical encoding when empty, so existing policy hashes and golden vectors are unchanged; the new vector policy-bundle-vault-tier-fee-budget-delay covers them. The kernel denies with ROLLING_NATIVE_FEE_LIMIT_EXCEEDED / MISSING_NATIVE_FEE_EXPOSURE_DATA; the authority enforces the same limits atomically in reserve, derived from the active rule, so ReserveRequest and receipts are unchanged; the signer and the D2 replica supply fee windows too. Tests: vault_tier_restricts_rule_matching and rolling_native_fee_limit_counts_settled_and_outstanding (oic-policy-kernel), native_fee_budget_counts_outstanding_reservations (oic-authorization-state)."
         },
         {
           "id": "0001-13",
@@ -156,10 +167,19 @@
         {
           "id": "0001-14",
           "section": "§11",
-          "status": "missing",
+          "status": "partial",
           "severity": "medium",
-          "summary": "No Bitcoin/Cosmos/Sui/Aptos/XRPL adapters; only NativeResource placeholder variants. Gate E scope; blocks A25-A29.",
-          "evidence": ["crates/domain-types/src/objects.rs:369-373"]
+          "summary": "Bitcoin (wpkh PSBT v0, SIGHASH_ALL, descriptor-recognised change) and XRPL (Ed25519 Payment) adapters are real ChainAdapter crates with simulators, broadcaster clients, builder evidence, reconciler block sources, golden vectors and differential tests against rust-bitcoin and xrpl.js; A25 and A26 are cited. XRPL is signed end to end by FROST Ed25519 signer nodes. Open: no crypto backend implements EcdsaSecp256k1Sha256dPrehashed, so Bitcoin has no signer or coordinator end-to-end path; Bitcoin and XRPL are not yet registered in local-stack, cli or approver-client; Cosmos, Sui and Aptos adapters (A27-A29) are built separately.",
+          "evidence": [
+            "crates/adapter-bitcoin/src/lib.rs",
+            "crates/adapter-bitcoin/tests/adapter.rs",
+            "crates/adapter-xrpl/src/lib.rs",
+            "crates/chain-simulator/src/bitcoin.rs",
+            "crates/chain-simulator/src/xrpl.rs",
+            "services/reconciler/src/source.rs",
+            "services/reconciler/tests/bitcoin_xrpl.rs",
+            "crates/signer/tests/xrpl.rs"
+          ]
         }
       ],
       "covered": "§3.2-§3.4, §5.1-§5.4, I1/I4/I5/I7 signer checks, §8 adapter contract, §10.1-10.2/10.4-10.5, §12.1-12.2, §13.2, §13.3 idempotency and error codes, §4.3 credential distinctness."
@@ -206,42 +226,48 @@
         {
           "id": "0003-01",
           "section": "§5 step 2, §5.1, §7, §2, N22",
-          "status": "missing",
+          "status": "closed",
           "severity": "critical",
           "summary": "Attestation flow is a library with no network wiring: no VerificationRequest in peer-wire, nothing uses channel 11, no verifier node runtime, required_attestations policy absent, verifier-disagreement quarantine in memory only.",
-          "evidence": ["crates/membership/src/attestation.rs", "crates/peer-wire/src/"]
+          "evidence": ["crates/membership/src/attestation.rs", "crates/peer-wire/src/"],
+          "fixed_in": "peer-wire VerificationRequest (Class C, channel 10, carrying the body and materials the verifier evaluates, because §4.2 admits only verifiers as channel-11 senders) and VerificationReply (Class P, channel 11; refusals carry only a stable code). oic_signer::PolicyVerifier runs the signer's own checks 1-7 without a share or receipt. signer-net attest::Attestor answers requests on any verifier bridge (Bridge::with_verifier) and signs with the roster attestation key; attest::NetworkAttestationGate, installed with SigningCoordinator::with_attestation_gate, requires an Allow quorum from the committee before reservation. required_attestations is gateway configuration keyed by vault (§19.9 leaves kernel vs authority open). Disagreement is written to the fsynced QuarantineStore and refused, also after reopen. Tests: signer-net tests/network.rs networked_lifecycle_reaches_chain_finality (2-of-3 quorum before Reserve) and verifier_disagreement_quarantines_before_reservation (N22); signer tests/solana.rs policy_verifier_reports_the_kernel_decision_and_refuses_forged_materials; peer-wire tests/wire.rs verification_refusals_travel_on_attest_without_detail."
         },
         {
           "id": "0003-02",
           "section": "§5 steps 7-8, §13.3",
-          "status": "missing",
+          "status": "partial",
           "severity": "critical",
           "summary": "Networked lifecycle cannot pass ISSUANCE_COMMITTED: AuthorityRequest lacks RegisterIntent and Observe; intent registration requires a process on the authority host; SignatureObserved is local to the coordinator; D2 refuses RecordObservation.",
-          "evidence": ["crates/peer-wire/src/authority.rs:22", "crates/authorization-state/src/transition.rs:425", "services/coordinator/src/lib.rs:318", "crates/replicated-authority/src/execution.rs:104"]
+          "evidence": ["crates/peer-wire/src/authority.rs:22", "crates/authorization-state/src/transition.rs:425", "services/coordinator/src/lib.rs:318", "crates/replicated-authority/src/execution.rs:104"],
+          "fixed_in": "D1 closed end to end: AuthorityRequest gained RegisterIntent, RecordSignature, Observe and Family; AuthorityCommand::RecordSignature orders SIGNATURE_OBSERVED at the authority (Authority::record_signature); authority-rpc LifecycleEndpoint serves registration, family reads and observations over channel 12; the coordinator records the signature at the authority; ChainBroadcaster runs over any LifecycleEndpoint. signer-net tests/network.rs networked_lifecycle_reaches_chain_finality goes from RegisterIntent to FINALIZED_SUCCESS over TCP with only SetPolicy on the authority host. D2 reaches SIGNATURE_OBSERVED through Command::RecordSignature, which every replica verifies natively (replicated-authority tests/contracts.rs record_signature_requires_a_natively_verifying_signature; signer-net tests/finalized.rs gateway_drives_the_d2_lifecycle_through_replica_submission).",
+          "remaining": "D2 still refuses RecordObservation: replicas cannot verify unsigned chain-settlement evidence, so a D2 lifecycle stops at SIGNATURE_OBSERVED and its exposure stays retained. Closing it needs a verifiable settlement-evidence design (for example signed multi-source observations or a chain light client); that is a design decision, not wiring."
         },
         {
           "id": "0003-03",
           "section": "§5 steps 4-5, §13.2, §15.5",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "D2 has no gateway submission path (Proposer::submit is replica-local; NodeApi 403s without a replica proposer) and no OpenFinalized/ReleaseFinalized coordinator driver.",
-          "evidence": ["crates/replicated-authority/src/application.rs:34", "services/signer-net/src/http.rs:223", "services/signer-core/src/remote.rs:50-57"]
+          "evidence": ["crates/replicated-authority/src/application.rs:34", "services/signer-net/src/http.rs:223", "services/signer-core/src/remote.rs:50-57"],
+          "fixed_in": "peer-wire ProposalRequest/ProposalReply (Class C, channel 12); membership admits channel 12 between gateways and D2 replicas. signer-net submit::ProposalServer preflights a gateway batch against the replica's finalized state and queues it on its Proposer; submit::ProposalClient submits from a non-replica gateway; NodeApi::with_forwarding forwards approvals instead of answering 403. d2::FinalizedCoordinator drives Reserve, Release, OpenFinalized, ReleaseFinalized, aggregation and RecordSignature against finalized state. Test: signer-net tests/finalized.rs gateway_drives_the_d2_lifecycle_through_replica_submission (real TCP Simplex, four replicas, keyless signer+gateway follower, FROST 2-of-3, SIGNATURE_OBSERVED on every replica)."
         },
         {
           "id": "0003-04",
           "section": "§6.3, §9, N15",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "D2 equivocation evidence (ConflictingNotarize/ConflictingFinalize/NullifyFinalize) is never kept or exported; ExportBundle covers D1 only; no N15 test.",
-          "evidence": ["crates/replicated-authority/src/runtime.rs:224-226", "services/witness/src/export.rs:61-78"]
+          "evidence": ["crates/replicated-authority/src/runtime.rs:224-226", "services/witness/src/export.rs:61-78"],
+          "fixed_in": "Closed (0003-04): each D2 replica runtime registers a second Simplex reporter (runtime::FaultReporter via commonware Reporters) that forwards ConflictingNotarize, ConflictingFinalize and NullifyFinalize; the runtime verifies both votes against the committee (Simplex reports a fault before checking the second vote), attributes the signer to its roster node (FinalityTrust::replica), keeps each fault once in an fsynced <partition>-equivocations journal replayed on restart, and publishes them on runtime::Running::equivocations (crates/replicated-authority/src/runtime.rs:123, 163-241; crates/replicated-authority/src/evidence.rs:64-127). ExportArtifacts.equivocations carries the records offline; verify_export checks each against the D2 committee of the bundle's committed genesis roster, rejects duplicates, misattribution and tampering, and reports Reconstruction::equivocating_replicas (services/witness/src/export.rs:76, 341). Tests: N15 replicated_runtime_keeps_and_exports_equivocation_evidence (a fourth committee key signs conflicting notarizes against three real Simplex engines; the honest three still finalize one history, each keeps verified evidence against replica-3, a restart replays it, and re-attributed, re-indexed or tampered copies fail), every_simplex_fault_kind_becomes_attributable_evidence, and offline_export_verifies_and_attributes_d2_equivocation_evidence."
         },
         {
           "id": "0003-05",
           "section": "§6.2, §9, §10, §12, T08",
-          "status": "missing",
+          "status": "closed",
           "severity": "high",
           "summary": "Nothing publishes authority checkpoints to witnesses (consumer exists, no producer); node-runner opens the store without witness rollback detection; D1 reference topology has no witness node though §12 requires one.",
-          "evidence": ["crates/authorization-state/src/authority.rs:265", "services/node-runner/src/main.rs:290", "services/node-runner/src/provision.rs:100-102"]
+          "evidence": ["crates/authorization-state/src/authority.rs:265", "services/node-runner/src/main.rs:290", "services/node-runner/src/provision.rs:100-102"],
+          "fixed_in": "Closed (0003-05): signer-net witness::publish_checkpoints sends the D1 authority's signed checkpoint to every roster witness on channel 30 (named recipients, resent each tick since mailboxes drop); follow_witness now reports the newest retained checkpoint in WitnessProgress::authority_checkpoint (services/signer-net/src/witness.rs). The reference topology has a witness: oic-node provision writes six nodes (node-5: secondary witness, channel-30 ACL authority->witness) and <topology>/witness-retained/{floor,authority-checkpoint}; the authority runs with --witness-checkpoint and opens its store with FileAuthorityStore::open_with_witness, publishing checkpoints every 5 s; the witness runs with --retained, keeps its roster chain from genesis, and atomically rewrites the retained floor and checkpoint after every synced record (services/node-runner/src/main.rs open_authority, witness_trust, run_witness; provision.rs). WitnessTrust.operations became optional so a checkpoint-only witness needs no reconciler key. Tests: authority_publishes_checkpoints_the_witness_retains_for_rollback_detection (real Authority over production sockets; a whole-directory store rollback passes FileAuthorityStore::open but open_with_witness refuses it), provisioned_witness_retains_the_checkpoint_the_authority_reopens_against, and the ignored real-process provisioned_topology_converges_across_real_processes (witness follows the authority across restarts and the readmit roll; an authority restored from its provisioned store refuses to start)."
         },
         {
           "id": "0003-06",
@@ -255,80 +281,84 @@
         {
           "id": "0003-07",
           "section": "§9, §5.1",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "No metrics or logs from network crates; inbound and event drops silently discarded; handshake failures, roster divergence, session aborts, attestation disagreements, nullifications not exposed.",
           "evidence": ["crates/node/src/transport.rs:340,414"],
-          "fixed_in": "PR #41: the node transport counts every dropped or refused arrival (inbound or event queue full, per channel; malformed, foreign-roster, and not-admitted frames), exposes the totals through Transport::stats(), and logs a tracing warning when a counter reaches a power of two. The flood test asserts the overflow is counted. Remaining: handshake failures, roster divergence, session aborts, and attestation disagreements are not yet counted, and no metrics endpoint exports the totals."
+          "fixed_in": "PR #41: the node transport counts every dropped or refused arrival (inbound or event queue full, per channel; malformed, foreign-roster, and not-admitted frames), exposes the totals through Transport::stats(), and logs a tracing warning when a counter reaches a power of two. The flood test asserts the overflow is counted. Remaining: handshake failures, roster divergence, session aborts, and attestation disagreements are not yet counted, and no metrics endpoint exports the totals. Then: Every refusal and drop in the node transport is counted (no silent drops): per-channel inbound/event overflow, malformed, foreign-roster (roster divergence), not-admitted, Hellos with a stale generation or unlisted build (hello_rejected), frames from blocked peers, peers blocked, plus converged/blocked peer sets. Handshake failures, which Commonware 2026.9.0 only logs, are counted by oic_node::handshake_failure_layer (installed by node-runner). Session aborts are journaled with a reason and counted in CoreStatus; attestation disagreements on identical inputs are journaled and counted by the gateway ContentStore. Transport::metrics / StatsReader::metrics export the whole Commonware runtime registry (p2p handshake blocks and rate limits, and on a D2 host the simplex consensus metrics) plus these counters as Prometheus text, served at GET /v1/node/metrics with signer-core and gateway counters. Labels are channel numbers and roster node ids only. Tests: real_socket_unknown_key_foreign_namespace_and_unregistered_source_ip_do_not_connect (foreign-namespace handshake failures counted), hello_with_stale_generation_or_unlisted_build_never_converges, real_socket_flood_on_one_channel_does_not_drop_another_channels_message, gateway_content_store_is_sealed_content_addressed_and_journaled, real_process_frost_2_of_3_native_solana_transfer (metrics over the API). Not test-covered: that D2 nullification metrics appear in a host's registry text."
         },
         {
           "id": "0003-08",
           "section": "§10",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Coordinator crash recovery: no reconciliation of in-flight operations on restart; approval expiry unreachable over authority.rpc, so a crash before Release strands reserved exposure.",
           "evidence": ["crates/authorization-state/src/authority.rs:239-247"],
-          "fixed_in": "PR #41: nothing in production called expire_approvals, so reserved exposure whose approvals expired stayed reserved. Authority::expire_due_approvals (commits only when a reservation is due, so an idle check is a read) now runs every 5 s on a background thread in the node-runner authority and the local stack, released when the authority is dropped. Test expire_due_approvals_commits_only_when_a_reservation_is_due. Remaining: the coordinator does not reconcile its in-flight OperationStore records on restart."
+          "fixed_in": "PR #41: nothing in production called expire_approvals, so reserved exposure whose approvals expired stayed reserved. Authority::expire_due_approvals (commits only when a reservation is due, so an idle check is a read) now runs every 5 s on a background thread in the node-runner authority and the local stack, released when the authority is dropped. Test expire_due_approvals_commits_only_when_a_reservation_is_due. Coordinator restart: SigningCoordinator::recover reads every family from the durable OperationStore (new OperationStore::families) and reconciles each candidate left in flight: RESERVED/AUTHORIZED are aborted at every signer endpoint and at the authority (exposure freed, ABORTED_BEFORE_ISSUANCE), or recorded ISSUANCE_UNKNOWN when the authority shows the release committed; ISSUANCE_COMMITTED becomes ISSUANCE_UNKNOWN with exposure retained. The local stack runs it at startup. Tests coordinator_restart_* in services/coordinator/tests/coordinator.rs (panic-at-release crash, committed release, crash after IssuanceCommitted, FileOperationStore reopen)."
         },
         {
           "id": "0003-09",
           "section": "§13.2, §2, §13.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Node API has 2 of ~11 spec'd endpoints (log, approvals); halt only via local IPC; no content-addressed gateway store; materials travel inline in SessionControl.",
-          "evidence": ["services/signer-net/src/http.rs:91-92", "services/signer-core/src/ipc.rs:121", "services/signer-net/src/lib.rs:126"]
+          "evidence": ["services/signer-net/src/http.rs:91-92", "services/signer-core/src/ipc.rs:121", "services/signer-net/src/lib.rs:126"],
+          "fixed_in": "D1 operator node API (oic_service_signer_net::operator::OperatorApi, served by node-runner with --operator-listen and a bearer token from operator.token): GET health, GET metrics, GET roster, GET sessions/{id}, POST halt (domain-operator-signed, applied by signer-core over IPC), GET audit/export, POST requests, GET requests/{candidate_hash}/attestations. D2 NodeApi gained GET approvals/{intent_id} from finalized state. Content-addressed gateway store: oic_service_signer_net::content::ContentStore keeps intents, candidates, and evidence under their binding hashes, sealed at rest, plus verified attestations, journaling every write. Tests: real_process_frost_2_of_3_native_solana_transfer (health/roster/export/sessions/halt against a real signer-core child process), gateway_content_store_is_sealed_content_addressed_and_journaled, four_replicas_and_late_keyless_signer_finalize_catch_up_and_reopen (approvals read-back), provisioned_topology_converges_across_real_processes (operator API in the real runner). POST /v1/node/roster/proposals validates an unsigned successor with oic_membership::validate_roster_proposal (every validate_roster check except the admin signatures, committed hash, and activation time), journals roster.proposed, and returns {roster_hash, body} for the admin quorum; it never signs or applies (tests: proposal_validation_skips_only_signatures_commit_and_activation_time, gateway_content_store_is_sealed_content_addressed_and_journaled). SessionControl::Open/OpenFinalized carry oic_peer_wire::MaterialRefs instead of inline materials: the gateway puts them in its sealed ContentStore (Bridge::with_content) and the signer's net process fetches them over channel 10 with ContentMessage::Get and checks every hash before signer-core sees them; missing content is NotFound, tampered content RecoveryRequired (test: real_process_frost_2_of_3_native_solana_transfer via materials_are_fetched_by_hash). Integration note: attestations reach the store by library call; feeding them from channel 11 is part of the 0003-01 lifecycle work."
         },
         {
           "id": "0003-10",
           "section": "§7, §13.3 Hello",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "signer-core never measures its own build (checks only claimed hashes); Hello lacks the generation and build_hash fields.",
-          "evidence": ["services/signer-core/src/lib.rs:337", "crates/peer-wire/src/frame.rs:202"]
+          "evidence": ["services/signer-core/src/lib.rs:337", "crates/peer-wire/src/frame.rs:202"],
+          "fixed_in": "Hello now carries {roster_epoch, roster_hash, generation, build_hash} (oic_peer_wire::Hello). Signer::verifier_builds reads the verifier builds of the adapters actually linked; SignerCore::open refuses to start on any build not in its roster entry's approved_build_hashes, and CoreStatus/ipc::Client::status report what it measured. The transport refuses to start advertising a generation or build its roster entry does not permit, and a peer whose Hello carries a stale generation or unlisted build never converges (counted). Signer net processes advertise what their core measured (node-runner, and the real-process network test). Tests: core_refuses_to_start_on_an_unlisted_build, hello_with_stale_generation_or_unlisted_build_never_converges, real_process_frost_2_of_3_native_solana_transfer (health shows the measured Solana verifier build)."
         },
         {
           "id": "0003-11",
           "section": "§9",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Per-node journal incomplete: session rejection reasons, peer blocks, attestations not journaled; gateway/authority-rpc/transport keep no signed journal.",
           "evidence": ["crates/node/src/transport.rs:122"],
-          "fixed_in": "PR #41: signer-core journals every refused session open (Open and OpenFinalized) as signer.session_rejected with session, sender, and error code; status polling is not journaled, so it cannot fill the journal. Remaining: peer blocks and attestations are not journaled, and the gateway, authority-rpc, and transport nodes keep no signed journal."
+          "fixed_in": "PR #41: signer-core journals every refused session open (Open and OpenFinalized) as signer.session_rejected with session, sender, and error code; status polling is not journaled, so it cannot fill the journal. Remaining: peer blocks and attestations are not journaled, and the gateway, authority-rpc, and transport nodes keep no signed journal. Then: Per-node signed journals: signer-core journals roster applied, session opened, rejected (with reason), aborted (reason halt/deadline/requested/equivocation, once per session), share released, halt and unhalt. The network process of every node keeps its own journal under a distinct net-audit.key (node.roster_applied, peer.blocked). The gateway journals gateway.request_stored, attestation.recorded and attestation.disagreement. Journals are exported over GET /v1/node/audit/export with a signed checkpoint. Tests: local_halt_is_signed_durable_and_stops_active_sessions (session_aborted reason=halt), hello_with_stale_generation_or_unlisted_build_never_converges (peer.blocked), gateway_content_store_is_sealed_content_addressed_and_journaled (gateway journal order), real_process_frost_2_of_3_native_solana_transfer (node.halted via the API). Attestations are journaled where the gateway records them (attestation.recorded); a verifier node that issues them does not exist yet, and the verifier runtime added under 0003-01 must journal attestation.issued on the same net-audit journal."
         },
         {
           "id": "0003-12",
           "section": "§8.1",
-          "status": "missing",
+          "status": "partial",
           "severity": "medium",
           "summary": "Class C data (intents, candidates, grants) plaintext at rest in journals and stores; disclosed in docs.",
-          "evidence": ["docs/signer-network.md:198-199"]
+          "evidence": ["docs/signer-network.md:198-199"],
+          "fixed_in": "New crate oic-at-rest (XChaCha20-Poly1305, purpose string authenticated as associated data, random nonce per record, 0600 key files that are never overwritten). FileAuthorityStore::open_sealed seals every D1 authority snapshot and refuses a plaintext, foreign-key, or modified snapshot; plain open refuses a sealed one. The gateway content store is sealed. node-runner provisions storage.key for the authority and gateway and opens both sealed. Tests: sealed_records_hide_plaintext_and_refuse_tampering_wrong_key_and_wrong_purpose, key_files_are_private_never_overwritten_and_round_trip, sealed_store_never_writes_class_c_plaintext_and_needs_its_key, gateway_content_store_is_sealed_content_addressed_and_journaled, provisioned_topology_converges_across_real_processes (sealed authority.json). Remaining: D2 Commonware journals (replicated-authority, owned by the equivocation/witness work) still hold candidates and grants in plaintext. The coordinator's FileOperationStore holds only identifiers and hashes, and audit journals hold commitments, so neither carries Class C content."
         },
         {
           "id": "0003-13",
           "section": "§8.3-§8.4, §13.3",
-          "status": "missing",
+          "status": "closed",
           "severity": "medium",
           "summary": "No networked DKG (CeremonyOpen/CeremonyResult absent); DKG is offline fixture provisioning; no point-to-point payload encryption to signer-core keys. Disclosed.",
-          "evidence": ["docs/signer-network.md"]
+          "evidence": ["docs/signer-network.md"],
+          "fixed_in": "Closed (0003-13): signer-core runs the FROST-Ed25519 DKG over mpc.ceremony (channel 21) in services/signer-core/src/ceremony.rs: SignerCore::with_ceremonies, open_ceremony, deliver_ceremony, ceremony_status (also ipc::Client). Message kinds CeremonyOpen, round-1, round-2 and CeremonyResult{KeyDescriptor} are defined in crates/peer-wire/src/ceremony.rs; every one is a participant-signed SignedPeerMessage to one named participant (never All). Round-2 dealings are encrypted to the recipient's roster participant key (ephemeral X25519 to the Ed25519 key's Montgomery form, SHA-256 KDF, ChaCha20-Poly1305 bound to roster scope, ceremony, key and both participants; the RFC 0003 section 19.5 choice, which is this repository's own construction and NEEDS SPECIALIST CRYPTOGRAPHY REVIEW before it protects real key material). A core stores and loads the key only when all n results agree; equivocation, undecryptable dealings, disagreeing results, halt or deadline abort and wipe round secrets (FrostEd25519Provider::dkg_abort). The signer-net bridge relays channel 21. Tests: networked_dkg_over_real_sockets_yields_one_key_that_signs (three separate core processes over production Commonware sockets; 2-of-3 of the stored shares sign and ed25519-dalek verifies) and ceremony::tests::dealings_open_only_for_their_recipient_and_binding. oic-node wiring: provision generates no chain key and grants channel 21 between signers; signer cores run with_ceremonies and a private keys/ store and load the generated key at every start; `oic-node ceremony --base <topology>` generates the key among the running signers and enrolls it at material-enrollment epoch 2 (services/node-runner/src/ceremony.rs, corerun.rs, provision.rs). Tests: provisioned_roots_enroll_the_networked_key_only_after_the_ceremony and the ignored real-process provisioned_topology_converges_across_real_processes (ceremony among the running signer processes, identical stored descriptors, a second ceremony refused, every core reloads the key after the readmission roll)."
         },
         {
           "id": "0003-14",
           "section": "§10.1",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Halt key is a free-standing operator key, unbound to roster administrators; minimum_halt_sequence hardcoded 0 (no rollback floor); unhalt only in the local journal.",
           "evidence": ["services/signer-core/src/lib.rs:25-35", "services/node-runner/src/corerun.rs:78"],
-          "fixed_in": "PR #41: the signer keeps the highest halt sequence a node reached as a floor in its one-time-state ledger (Signer::ratchet_floor), raised after each halt command is durable and checked when signer-core opens, so deleting or restoring the halt file no longer un-halts a node even with minimum_halt_sequence 0 (test local_halt_is_signed_durable_and_stops_active_sessions). Remaining: the halt key is still a free-standing operator key not bound to the roster administrators; unhalt is journaled locally only; SignerFence and RosterActivate are not authority commands."
+          "fixed_in": "PR #41: the signer keeps the highest halt sequence a node reached as a floor in its one-time-state ledger (Signer::ratchet_floor), raised after each halt command is durable and checked when signer-core opens, so deleting or restoring the halt file no longer un-halts a node even with minimum_halt_sequence 0 (test local_halt_is_signed_durable_and_stops_active_sessions). Remaining: the halt key is still a free-standing operator key not bound to the roster administrators; unhalt is journaled locally only; SignerFence and RosterActivate are not authority commands. Closed (0003-14): CoreConfig has no operator key; SignedHalt carries a CredentialSignature that SignerCore::halt accepts only from a credential the active roster lists as an administrator of the node's own trust domain (services/signer-core/src/lib.rs:155-205, 350). A persisted command whose credential no longer administers the domain reopens the node halted, so removing an administrator never lifts a halt. minimum_halt_sequence is no longer hardcoded: oic-node halt (services/node-runner/src/halt.rs:52) signs with the domain administrator, delivers the command to the core, then raises an issuer-held floor <topology>/halt-floors/node-N kept outside the node directory, and oic-node run --halt-floor passes it to the core (services/node-runner/src/corerun.rs:48), which refuses a halt file below it with RecoveryRequired; a missing floor file is an error, never zero. Tests: local_halt_is_bound_to_the_node_domain_administrators (other-domain admin, unknown credential, wrong key refused; floor refusal; admin rotation reopens halted) and halt_issuer_binds_the_floor_into_core_startup (a whole-node snapshot restored from before the halt starts unhalted with a zero floor and is refused with the issuer floor). Unhalt is recorded in the node's signed audit journal (node.unhalted), which is the log §9 names for halt toggles and which the witness export carries. SignerFence and RosterActivate as ordered authority commands are §3.4/§6.3 roster-lifecycle work, not §10.1."
         },
         {
           "id": "0003-15",
           "section": "§15.6",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "Passkey sign_count parsed but never compared (no clone alert); no AAGUID allowlist.",
           "evidence": ["crates/policy-kernel/src/approvals.rs:100-109"],
           "fix_shape": "Clone detection needs a persisted monotonic counter per enrolled credential. ApproverCredential is an admin-signed stored object, so adding last_sign_count is a schema and enrollment-flow change, not a patch.",
-          "fixed_in": "PR #41: the authority records each passkey credential's highest WebAuthn signature counter and refuses an approval whose counter did not increase when either value is nonzero (possible cloned authenticator); a replay of an already recorded grant still returns Conflict. Zero counters are not encoded, so existing authority state keeps its hash and golden vectors are unchanged. Test passkey_signature_counter_must_increase_across_approvals. Remaining: no AAGUID allowlist for device-bound authenticators."
+          "fixed_in": "PR #41: the authority records each passkey credential's highest WebAuthn signature counter and refuses an approval whose counter did not increase when either value is nonzero (possible cloned authenticator); a replay of an already recorded grant still returns Conflict. Zero counters are not encoded, so existing authority state keeps its hash and golden vectors are unchanged. Test passkey_signature_counter_must_increase_across_approvals. Remaining: no AAGUID allowlist for device-bound authenticators. Then: Sign-count clone alert from PR #41, plus the AAGUID allowlist: PolicyRule.allowed_authenticator_aaguids and ApproverKey::WebAuthn.aaguid (admin-enrolled from attestation; 16 bytes enforced; both omitted from the encoding when empty, so existing hashes and golden vectors are unchanged). check_authenticator_allowlist runs in the authority's Approve and refuses Ed25519 keys, passkeys enrolled without an AAGUID, and unlisted AAGUIDs with PolicyDenied. Tests: passkey_signature_counter_must_increase_across_approvals, aaguid_allowlist_refuses_unlisted_and_unattested_authenticators, plus the check_authenticator_allowlist doctest. Limit: vendor attestation chains are not verified; the AAGUID is trusted as admin-quorum-signed enrollment configuration."
         }
       ],
       "covered": "§3.2-§3.3 roster validation, §4.1-§4.2 ACLs, §6.3 D2 re-execution, §8.1 Class S fences, §8.3 signed MPC frames, §10 generation fencing, §15 WebAuthn verification and proposer-exclusion, Stateright model."
@@ -340,26 +370,29 @@
         {
           "id": "0004-01",
           "section": "§3, §10, F7, S17",
-          "status": "missing",
+          "status": "closed",
           "severity": "critical",
           "summary": "No authentication, RBAC, or scoping: boundary.ts gives CSRF-style protection only; one server-held bearer for every caller; Administration always visible.",
-          "evidence": ["apps/console/src/lib/boundary.ts", "apps/console/src/lib/custody-server.ts:100-125", "apps/console/src/app/console.tsx:112"]
+          "evidence": ["apps/console/src/lib/boundary.ts", "apps/console/src/lib/custody-server.ts:100-125", "apps/console/src/app/console.tsx:112"],
+          "fixed_in": "Console accounts (one-time bootstrap code, 24h invitations, scrypt passwords, 8h HttpOnly SameSite=Strict sessions, lockout after 5 failures) with the six RFC 004 §3 role presets mapped to capabilities (src/lib/auth.ts, roles.ts). Every console and custody bridge route checks capability and vault scope server-side; reads use a separate read-only bearer (OIC_CONSOLE_CUSTODY_READ_TOKEN). Administration navigation follows the person's capabilities. Tests: tests/auth.test.ts, tests/console-routes.test.ts."
         },
         {
           "id": "0004-02",
           "section": "S17-S24, F4/F7/F8/F9/F10",
-          "status": "missing",
+          "status": "partial",
           "severity": "high",
           "summary": "Admin/governance screens are placeholder requirement tables; mutation button permanently disabled; no policy draft/simulation/diff, admin quorum, verifier handoff, offboarding, freeze/halt, recovery drill, credentials or webhooks.",
-          "evidence": ["apps/console/src/components/administration.tsx:357"]
+          "evidence": ["apps/console/src/components/administration.tsx:357"],
+          "fixed_in": "Administration screens are real: people (invite, roles/scope, revoke sessions, disable, six-row offboarding view), policy drafts (restricted-schema validation, before/after diff with privilege-expansion marking, simulation against persisted intents), signer/authority facts, recovery evidence, integrations (event feed completeness), freshness and console audit, all with revisioned, audited mutations. Remaining, blocked on custody API endpoints: submitting a draft to the administrative quorum and activation receipt, freeze/halt, signer roster, recovery drills, API credentials and webhooks; each is shown as unsupported with the endpoint it needs."
         },
         {
           "id": "0004-03",
           "section": "S14, F5",
-          "status": "missing",
+          "status": "closed",
           "severity": "medium",
           "summary": "No operations workflows (fee funding, sweeps, paused states) and no receive/deposit panel (no address or QR).",
-          "evidence": ["apps/console/src/components/workbench.tsx:199", "apps/console/src/components/custody-workspace.tsx:280-284"]
+          "evidence": ["apps/console/src/components/workbench.tsx:199", "apps/console/src/components/custody-workspace.tsx:280-284"],
+          "fixed_in": "Receive panel on vault detail with full address, QR (qrcode 1.5.4), activation evidence and monitoring freshness; watch-only, inactive or stale addresses never show as ready. Operations shows fee-funding/sweep workflows (trigger, pause reason, remaining native allowance, unmet dependencies, per-step attempts) and inbound/outbound movements from /v1/export. Tests: tests/models.test.ts."
         },
         {
           "id": "0004-04",
@@ -367,7 +400,8 @@
           "status": "partial",
           "severity": "medium",
           "summary": "Case detail exists for sample fixtures only; real records get an inline alert; no case object, owner, RPC-disagreement/reorg handling, or identical-bytes rebroadcast.",
-          "evidence": ["apps/console/src/app/[section]/[[...detail]]/page.tsx:25-32", "apps/console/src/components/custody-workspace.tsx:732-781"]
+          "evidence": ["apps/console/src/app/[section]/[[...detail]]/page.tsx:25-32", "apps/console/src/components/custody-workspace.tsx:732-781"],
+          "fixed_in": "Cases are derived from custody facts on every read (uncertain issuance, reorg, reconciler cases, stale index) with the four RFC 004 F6 facts and safe actions, and an owner assigned through PUT cases/{ref} (revisioned, audited, owner must hold an acting role). Remaining: an identical-bytes rebroadcast control on the case page and RPC-disagreement evidence, which need a case-scoped API."
         },
         {
           "id": "0004-05",
@@ -389,10 +423,10 @@
         {
           "id": "0004-07",
           "section": "§7, §9 lifecycle display",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Raw state names; only FINALIZED_SUCCESS green, failures amber instead of red; no per-state labels/safe actions; no real-record operation timeline. Uncertain states correctly block retry/cancel.",
-          "fixed_in": "PR #41: every lifecycle state maps to its RFC 004 §7 label and safe action, and §9 tone (green only for FINALIZED_SUCCESS; red for rejected, expired, failed, invalidated; amber for wait and uncertainty); the detail view shows the exact state. Remaining: a per-stage timeline with time and source for real records."
+          "fixed_in": "PR #41 labels plus a real-record transfer timeline (OperationTimeline) built from issuance transitions, submission attempts and the reconciler's signed lifecycle events, each with time and source."
         },
         {
           "id": "0004-08",
@@ -405,25 +439,26 @@
         {
           "id": "0004-09",
           "section": "S24, F2",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
-          "summary": "Migration is CSV watch-only import only (works well); no manifest, semantic-gap report, canary, batch approval, or reconciliation."
+          "summary": "Migration is CSV watch-only import only (works well); no manifest, semantic-gap report, canary, batch approval, or reconciliation.",
+          "fixed_in": "Staged migration manifests beyond CSV import: target from ready receive addresses, semantic-gap report per row, exactly one canary, source acknowledgement kept apart from chain receipt, receipt matched against observed movements (amount, asset, target, acceptance, canonicality, time), batch approval only after the canary is received and only by a security administrator other than the owner. Tests: tests/console-routes.test.ts, tests/models.test.ts."
         },
         {
           "id": "0004-10",
           "section": "S16, F9, §5",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "No event search/filtering or sequence-gap detection in local mode; no global search; export limited to custody export plus first 1000 events.",
-          "fixed_in": "PR #41: in local mode the transfers and approvals tables filter by a case-insensitive search across reference, intent, operation family, candidate, vault, wallet, destination (id, name, address), asset, and transaction id. Remaining: event search and filtering, sequence-gap detection, and a search box that spans every screen."
+          "fixed_in": "Activity replays the event feed page by page, filters by kind and text, and reports sequence gaps and duplicates; a header search spans references, intents, transactions, vaults, destinations, cases and events within the person's scope. Vault-scoped people get no event feed until the API offers a vault-filtered one."
         },
         {
           "id": "0004-11",
           "section": "§9 freshness",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "Generic stale banner only; no per-scope age thresholds; balances shown without freshness check.",
-          "fixed_in": "PR #41: each reconciliation checkpoint shows how long before the read it was taken, and reads as a current match only within CHECKPOINT_STALE_SECONDS (120); older matches are amber and labelled stale, exceptions red. A checkpoint without its timestamp is rejected. Remaining: available balances carry only a head height, no observation time, so they cannot get an age until the status API reports one."
+          "fixed_in": "Per-scope thresholds (checkpoint, index, events) with per-chain-profile overrides, edited in Administration → Freshness; balances and deposit monitoring carry the index cursor age and are marked stale beyond the threshold. An observation time on balances themselves would still be more precise than the cursor time."
         }
       ],
       "covered": "Navigation matches §5; bridge/demo/watch-only boundaries (§3, §10) enforced: loopback-only upstream, route allowlist, idempotency key, body cap, demo write-block, watch-only never enrolls authority."

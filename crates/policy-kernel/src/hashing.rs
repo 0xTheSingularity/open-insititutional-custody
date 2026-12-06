@@ -20,6 +20,14 @@ pub struct PolicyBundleUnsigned<'a> {
     pub max_evidence_age_seconds: u64,
     pub allowlist_version: u32,
     pub activation_epoch: Epoch,
+    /// Signed with the rest of the bundle; zero is omitted so bundles from
+    /// before this field existed keep their hash.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub privilege_expansion_delay_seconds: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl<'a> From<&'a PolicyBundle> for PolicyBundleUnsigned<'a> {
@@ -35,6 +43,7 @@ impl<'a> From<&'a PolicyBundle> for PolicyBundleUnsigned<'a> {
             max_evidence_age_seconds: b.max_evidence_age_seconds,
             allowlist_version: b.allowlist_version,
             activation_epoch: b.activation_epoch,
+            privilege_expansion_delay_seconds: b.privilege_expansion_delay_seconds,
         }
     }
 }

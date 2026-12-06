@@ -260,6 +260,9 @@ pub fn rule(asset: &AssetId, required_approvals: u8, daily_limit: u128) -> Polic
         },
         exclude_proposer: true,
         operating_window: None,
+        vault_tiers: vec![],
+        rolling_native_fee_limits: vec![],
+        allowed_authenticator_aaguids: vec![],
     }
 }
 
@@ -275,6 +278,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         max_evidence_age_seconds: 120,
         allowlist_version: 1,
         activation_epoch: Epoch(1),
+        privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     }
 }
@@ -405,13 +409,17 @@ impl Chain {
             asset: self.asset.clone(),
             destination: self.destination.clone(),
             commitment,
+            // Only the EVM gas estimate depends on the amount; `inputs` sets the intent's.
+            amount_base_units: Amount::ZERO,
             lookup_tables: vec![],
         }
     }
 
     /// Build inputs for `intent` from fresh evidence of the chain's source.
     pub fn inputs(&self, intent: &Intent, policy: &PolicyBundle, candidate: &str) -> BuildInputs {
-        let evidence = self.source.evidence(&self.request(EvidenceCommitment::Latest)).expect("evidence");
+        let IntentOperation::AssetTransfer { amount_base_units, .. } = &intent.operation;
+        let req = EvidenceRequest { amount_base_units: *amount_base_units, ..self.request(EvidenceCommitment::Latest) };
+        let evidence = self.source.evidence(&req).expect("evidence");
         BuildInputs {
             intent: intent.clone(),
             vault: vault(),

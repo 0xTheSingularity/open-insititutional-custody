@@ -24,7 +24,7 @@ uncited test may still cover a scenario.
 | A08 | Concurrent requests each below remaining limit but over it together | `crates/authorization-state/tests/authority.rs` |
 | A09 | Split views sent to A+C and B+C | `crates/authorization-state/tests/authority.rs` |
 | A10 | Authority unavailable | `crates/authorization-state/src/store.rs`<br>`crates/authorization-state/tests/authority.rs` |
-| A11 | Crash before/after every MPC state write/output | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/evm.rs` |
+| A11 | Crash before/after every MPC state write/output | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/evm.rs`<br>`services/node-runner/src/corerun.rs` |
 | A12 | Snapshot clone/rollback and duplicate active signer | `crates/authorization-state/src/receipts.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/generation.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/generation.rs`<br>`crates/signer/tests/solana.rs` |
 | A13 | Restore old preprocessing backup | `crates/authorization-state/src/receipts.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/generation.rs` |
 | A14 | Old policy/configuration presented after privilege revocation | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs`<br>`crates/signer/tests/evm.rs` |
@@ -38,30 +38,33 @@ uncited test may still cover a scenario.
 | A22 | Solana transfer includes extra authority/close instruction | `crates/adapter-solana/tests/adapter.rs` |
 | A23 | Solana timeout followed by fresh-blockhash retry | `crates/adapter-solana/tests/adapter.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/chain-simulator/src/lib.rs` |
 | A24 | Token-2022 mint has unknown hook/delegate extension | `crates/adapter-solana/tests/adapter.rs` |
-| A25 | Bitcoin attacker labels external output as change | **no reference** |
-| A26 | Bitcoin unauthorized sighash mode or misleading input value | **no reference** |
-| A27 | Cosmos unknown message/authz hidden in a batch | **no reference** |
-| A28 | Sui stale/conflicting object or altered gas owner | **no reference** |
-| A29 | Aptos changes fee payer, signer set, expiration, or chain ID | **no reference** |
-| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/evm.rs` |
-| A31 | Reorg reverses previously observed inclusion | `crates/chain-simulator/src/lib.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/evm.rs` |
+| A25 | Bitcoin attacker labels external output as change | `crates/adapter-bitcoin/src/descriptor.rs`<br>`crates/adapter-bitcoin/src/lib.rs`<br>`crates/adapter-bitcoin/tests/adapter.rs` |
+| A26 | Bitcoin unauthorized sighash mode or misleading input value | `crates/adapter-bitcoin/src/lib.rs`<br>`crates/adapter-bitcoin/tests/adapter.rs` |
+| A27 | Cosmos unknown message/authz hidden in a batch | `crates/adapter-cosmos/src/lib.rs`<br>`crates/adapter-cosmos/tests/adapter.rs`<br>`crates/chain-simulator/src/lib.rs` |
+| A28 | Sui stale/conflicting object or altered gas owner | `crates/adapter-sui/src/lib.rs`<br>`crates/adapter-sui/tests/adapter.rs`<br>`crates/chain-simulator/tests/sui.rs` |
+| A29 | Aptos changes fee payer, signer set, expiration, or chain ID | `crates/adapter-aptos/src/lib.rs`<br>`crates/adapter-aptos/tests/adapter.rs`<br>`crates/chain-simulator/tests/aptos.rs` |
+| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/aptos.rs`<br>`crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/cosmos.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/sui.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/cosmos_move.rs`<br>`services/broadcaster/tests/evm.rs` |
+| A31 | Reorg reverses previously observed inclusion | `crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/tests/bitcoin.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A32 | Loss of a permitted signer domain | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` |
 | A33 | Removed signer retains old material | **no reference** |
 | A34 | All approvers use compromised primary web frontend | `apps/independent-approval-client/src/lib.rs`<br>`apps/independent-approval-client/tests/approval_client.rs`<br>`crates/approval-verifier/src/display.rs`<br>`crates/approval-verifier/tests/display.rs` |
 | A35 | Incoming/outgoing effect differs from expected contract behavior | `services/reconciler/tests/money_loop.rs` |
 | A36 | Signed transaction held across daily budget reset | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs` |
-| A37 | Unexpected parser encoding/oversized transaction | `crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/domain-types/src/primitives.rs` |
+| A37 | Unexpected parser encoding/oversized transaction | `crates/adapter-bitcoin/tests/adapter.rs`<br>`crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/adapter-xrpl/tests/adapter.rs`<br>`crates/domain-types/src/primitives.rs` |
 | A38 | Unauthorized plugin/update or debug image attempts key unseal | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs`<br>`crates/signer/tests/evm.rs` |
 
-32 of 38 ids are referenced.
+37 of 38 ids are referenced.
 
 <!-- /AUTOGENERATED -->
 
 ## The ids with no reference, triaged
 
-**Chain families without adapters (5).** A25 and A26 (Bitcoin), A27
-(Cosmos), A28 (Sui) and A29 (Aptos) test adapters that do not exist yet.
-They become reachable when RFC 0002 Gate E adds a chain, not before.
+**Chain families without adapters (2).** A25 and A26 (Bitcoin) test an
+adapter that does not exist yet. They become reachable when RFC 0002 Gate E
+adds that chain, not before. A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
+this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
+`oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
+or `a29_` test that rejects every variant the row names.
 
 **Operational scope not built yet (1).** A33 (removed signer's residual
 authority) needs share refresh or forced migration, a reserved design decision

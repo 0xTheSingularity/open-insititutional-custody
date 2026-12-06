@@ -7,11 +7,18 @@
 //! domain; the source list is a declaration, not a proof of independence.
 
 use oic_adapter_api::SignedTransaction;
+use oic_adapter_bitcoin::psbt::Psbt;
 use oic_adapter_evm::recover_address;
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
 use oic_adapter_solana::message::Transaction as SolanaTransaction;
+use oic_adapter_xrpl::codec::{tx_hash as xrpl_tx_hash, Payment};
+use oic_chain_simulator::bitcoin::{BitcoinEvidenceQuery, BitcoinSimulator, SOURCE_ID as BITCOIN_SOURCE_ID};
+use oic_chain_simulator::aptos::{self, AptosEvidenceQuery, AptosSimulator, SOURCE_ID as APTOS_SOURCE_ID};
+use oic_chain_simulator::cosmos::{self, CosmosEvidenceQuery, CosmosSimulator, SOURCE_ID as COSMOS_SOURCE_ID};
 use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmSimulator, SOURCE_ID as EVM_SOURCE_ID};
+use oic_chain_simulator::sui::{self, SuiEvidenceQuery, SuiSimulator, SOURCE_ID as SUI_SOURCE_ID};
 use oic_chain_simulator::solana::{SolanaEvidenceQuery, SolanaSimulator, SOURCE_ID as SOLANA_SOURCE_ID};
+use oic_chain_simulator::xrpl::{XrplEvidenceQuery, XrplSimulator, SOURCE_ID as XRPL_SOURCE_ID};
 use oic_domain_types::*;
 use std::sync::Arc;
 
@@ -176,3 +183,255 @@ impl ChainClient for SolanaSimulatorClient {
         self.sim.finalized()
     }
 }
+
+/// Client for the development Bitcoin simulator.
+///
+/// `Commitment::Latest` reads the head; `Commitment::Finalized` reads the
+/// depth finality view. `evidence_for_candidates` asks for each candidate's
+/// `tx:<txid>` (a SegWit txid is fixed before signing) and `spent:` for
+/// every input, which is what `prove_invalidation` needs. Construct with
+/// [`BitcoinSimulatorClient::new`] (one honest source) or
+/// [`BitcoinSimulatorClient::with_sources`] (cross-checked, refuses an
+/// empty list); `services/broadcaster/tests/bitcoin_xrpl.rs` shows both.
+pub struct BitcoinSimulatorClient {
+    sim: Arc<BitcoinSimulator>,
+    sources: Vec<EvidenceSourceId>,
+}
+
+impl BitcoinSimulatorClient {
+    /// One honest source, the simulator's own `SOURCE_ID`.
+    pub fn new(sim: Arc<BitcoinSimulator>) -> Self {
+        BitcoinSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(BITCOIN_SOURCE_ID)] }
+    }
+
+    /// Cross-checked named sources (each read through `evidence_from`);
+    /// an empty list fails with `InvalidRequest`.
+    pub fn with_sources(sim: Arc<BitcoinSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
+        Ok(BitcoinSimulatorClient { sim, sources: non_empty(sources)? })
+    }
+
+    fn query(commitment: Commitment) -> BitcoinEvidenceQuery {
+        match commitment {
+            Commitment::Latest => BitcoinEvidenceQuery::latest(),
+            Commitment::Finalized => BitcoinEvidenceQuery::finality(),
+        }
+    }
+}
+
+impl ChainClient for BitcoinSimulatorClient {
+    fn network_id(&self) -> NetworkId {
+        self.sim.profile().network_id
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.sources.clone()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        self.sim.submit(signed.signed_bytes.as_slice())
+    }
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        check_source(&self.sources, source)?;
+        self.sim.evidence_from(source, &Self::query(commitment).tx_id(tx_id)?)
+    }
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        check_source(&self.sources, source)?;
+        let mut q = Self::query(commitment);
+        for c in candidates {
+            let tx = Psbt::decode_canonical(c.candidate.native_unsigned_bytes.as_slice())?.tx;
+            q = q.tx(tx.txid());
+            for i in &tx.inputs {
+                q = q.outpoint(i.prevout);
+            }
+        }
+        self.sim.evidence_from(source, &q)
+    }
+    fn head(&self) -> StateReference {
+        self.sim.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.sim.finalized()
+    }
+}
+
+/// Client for the development XRPL simulator.
+///
+/// `Commitment::Latest` reads the last closed ledger; `Commitment::Finalized`
+/// reads the latest validated ledger. `evidence_for_candidates` asks for each
+/// signed transaction's `tx:<HASH>` and its sender's `account:` item, which
+/// is what `prove_invalidation` needs. Construct like
+/// [`BitcoinSimulatorClient`].
+pub struct XrplSimulatorClient {
+    sim: Arc<XrplSimulator>,
+    sources: Vec<EvidenceSourceId>,
+}
+
+impl XrplSimulatorClient {
+    /// One honest source, the simulator's own `SOURCE_ID`.
+    pub fn new(sim: Arc<XrplSimulator>) -> Self {
+        XrplSimulatorClient { sim, sources: vec![EvidenceSourceId::unchecked(XRPL_SOURCE_ID)] }
+    }
+
+    /// Cross-checked named sources (each read through `evidence_from`);
+    /// an empty list fails with `InvalidRequest`.
+    pub fn with_sources(sim: Arc<XrplSimulator>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
+        Ok(XrplSimulatorClient { sim, sources: non_empty(sources)? })
+    }
+
+    fn query(commitment: Commitment) -> XrplEvidenceQuery {
+        match commitment {
+            Commitment::Latest => XrplEvidenceQuery::current(),
+            Commitment::Finalized => XrplEvidenceQuery::validated(),
+        }
+    }
+}
+
+impl ChainClient for XrplSimulatorClient {
+    fn network_id(&self) -> NetworkId {
+        self.sim.profile().network_id
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.sources.clone()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        self.sim.submit(signed.signed_bytes.as_slice())
+    }
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        check_source(&self.sources, source)?;
+        self.sim.evidence_from(source, &Self::query(commitment).tx_id(tx_id)?)
+    }
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        check_source(&self.sources, source)?;
+        let mut q = Self::query(commitment);
+        for c in candidates {
+            let p = Payment::decode(c.signed.signed_bytes.as_slice())?;
+            q = q.account(p.account).tx(xrpl_tx_hash(c.signed.signed_bytes.as_slice()));
+        }
+        self.sim.evidence_from(source, &q)
+    }
+    fn head(&self) -> StateReference {
+        self.sim.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.sim.finalized()
+    }
+}
+/// Generates a client for a development simulator whose transactions are
+/// identified from their signed bytes alone. `$extend` adds, for one
+/// possibly issued candidate, the items its adapter's `prove_invalidation`
+/// reads to the query.
+macro_rules! simulator_client {
+    ($(#[$doc:meta])* $client:ident, $sim:ty, $query:ty, $source:expr, $latest:ident, $extend:expr) => {
+        $(#[$doc])*
+        pub struct $client {
+            sim: Arc<$sim>,
+            sources: Vec<EvidenceSourceId>,
+        }
+
+        impl $client {
+            /// A client reading only the simulator's honest source.
+            pub fn new(sim: Arc<$sim>) -> Self {
+                $client { sim, sources: vec![EvidenceSourceId::unchecked($source)] }
+            }
+
+            /// A client cross-checking `sources` (each read through
+            /// `evidence_from`); `InvalidRequest` when `sources` is empty.
+            pub fn with_sources(sim: Arc<$sim>, sources: Vec<EvidenceSourceId>) -> OicResult<Self> {
+                Ok($client { sim, sources: non_empty(sources)? })
+            }
+
+            fn query(commitment: Commitment) -> $query {
+                match commitment {
+                    Commitment::Latest => <$query>::$latest(),
+                    Commitment::Finalized => <$query>::finalized(),
+                }
+            }
+        }
+
+        impl ChainClient for $client {
+            fn network_id(&self) -> NetworkId {
+                self.sim.profile().network_id
+            }
+            fn sources(&self) -> Vec<EvidenceSourceId> {
+                self.sources.clone()
+            }
+            fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+                self.sim.submit(signed.signed_bytes.as_slice())
+            }
+            fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+                check_source(&self.sources, source)?;
+                self.sim.evidence_from(source, &Self::query(commitment).tx_id(tx_id)?)
+            }
+            fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+                check_source(&self.sources, source)?;
+                let extend: fn($query, &[u8]) -> OicResult<$query> = $extend;
+                let mut q = Self::query(commitment);
+                for c in candidates {
+                    let bytes = c.signed.signed_bytes.as_slice();
+                    q = extend(q, bytes)?.signed(c.candidate.candidate_id.as_str(), c.candidate.candidate_revision, bytes.to_vec());
+                }
+                self.sim.evidence_from(source, &q)
+            }
+            fn head(&self) -> StateReference {
+                self.sim.head()
+            }
+            fn finalized(&self) -> StateReference {
+                self.sim.finalized()
+            }
+        }
+    };
+}
+
+simulator_client!(
+    /// Client for the development Cosmos simulator.
+    ///
+    /// `submit` runs CheckTx; evidence for candidates carries each signer's
+    /// `account:` item, `tx:<hash>` and `signed_tx`, which is what
+    /// `CosmosAdapter::prove_invalidation` needs to show a sequence was
+    /// consumed or a `timeout_height` passed. Shown by
+    /// `services/broadcaster/tests/cosmos_move.rs`.
+    CosmosSimulatorClient,
+    CosmosSimulator,
+    CosmosEvidenceQuery,
+    COSMOS_SOURCE_ID,
+    latest,
+    |q, bytes| Ok(q.account(cosmos::sender_of(bytes)?).tx(oic_adapter_cosmos::tx_hash(bytes)))
+);
+
+simulator_client!(
+    /// Client for the development Sui simulator.
+    ///
+    /// `submit` certifies and locks the gas coin versions; evidence for
+    /// candidates carries every gas coin's `object:` item, `tx:<digest>` and
+    /// `signed_tx`, which is what `SuiAdapter::prove_invalidation` needs to
+    /// show a coin version moved or the expiration epoch passed. Shown by
+    /// `services/broadcaster/tests/cosmos_move.rs`.
+    SuiSimulatorClient,
+    SuiSimulator,
+    SuiEvidenceQuery,
+    SUI_SOURCE_ID,
+    latest,
+    |mut q, bytes| {
+        let (_, gas) = sui::inputs_of(bytes)?;
+        for id in gas {
+            q = q.object(id);
+        }
+        let (st, _) = oic_adapter_sui::tx::SignedTransaction::decode(bytes)?;
+        Ok(q.tx(oic_adapter_sui::tx::transaction_digest(&st.tx_bcs)))
+    }
+);
+
+simulator_client!(
+    /// Client for the development Aptos simulator.
+    ///
+    /// `submit` is mempool admission. `head`/`finalized` are ledger versions,
+    /// the unit Aptos evidence is anchored at. Evidence for candidates
+    /// carries the sender's `account:` item, `tx:<hash>` and `signed_tx`,
+    /// which is what `AptosAdapter::prove_invalidation` needs to show a
+    /// sequence number was consumed or the expiration passed. Shown by
+    /// `services/broadcaster/tests/cosmos_move.rs`.
+    AptosSimulatorClient,
+    AptosSimulator,
+    AptosEvidenceQuery,
+    APTOS_SOURCE_ID,
+    latest,
+    |q, bytes| Ok(q.account(aptos::sender_of(bytes)?).tx(oic_adapter_aptos::tx::transaction_hash(bytes)))
+);
