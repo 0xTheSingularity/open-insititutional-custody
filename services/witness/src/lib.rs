@@ -1,3 +1,5 @@
+//! # oic-service-witness
+//!
 //! Read-only RFC003 witness. The caller authenticates the connection's NodeId,
 //! supplies trust anchors, and stores each returned floor independently of this
 //! journal. No observation authorizes signing or changes authority state.
@@ -6,6 +8,26 @@
 //! offline business data and has no public-message conversion. D1 checkpoints
 //! are unlinked: a higher sequence raises a rollback floor, not a consistency
 //! proof. A same-sequence conflict is attributable evidence. Quarantine is sticky.
+//!
+//! How to use it: build a [`WitnessTrust`] from independently obtained
+//! rosters, roster commitments and service keys, then [`Witness::open`] a
+//! Commonware storage partition with the [`JournalFloor`] you retained last
+//! time ([`JournalFloor::EMPTY`] only on first install). Feed every
+//! authenticated channel-30 frame to [`Witness::handle_authenticated`] and
+//! store [`Witness::floor`] outside the witness's storage after each one.
+//! signer-net's `witness::follow_witness` does this over the network. For an
+//! offline audit, [`Witness::export`] an [`ExportBundle`], deliver
+//! [`export_hash`] separately, and check it with [`verify_export`].
+//!
+//! What it refuses: a sender or channel outside the roster's channel-30 ACL
+//! is `PeerNotAdmitted`; a malformed, oversized, out-of-scope or
+//! wrong-roster message, a journal below the retained floor, and an export
+//! whose hash or floor does not match are `RecoveryRequired`. Tests:
+//! `tests/contracts.rs` (for example
+//! `honest_extension_reopen_and_independent_rollback_floors`,
+//! `unauthenticated_wrong_scope_expired_or_malformed_input_never_poisons`,
+//! `genuine_late_authority_equivocation_remains_quarantined_after_reopen` and
+//! `offline_reconstruction_needs_no_live_store_and_rejects_tampering`).
 
 mod export;
 mod trust;
@@ -24,6 +46,7 @@ pub use oic_peer_wire::WitnessMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The transport channel witness traffic uses.
 pub const WITNESS_CHANNEL: u64 = 30;
 const RECORD_DOMAIN: &str = "OIC/WITNESS_RECORD/v1";
 const INPUT_DOMAIN: &str = "OIC/WITNESS_INPUT/v1";
@@ -34,7 +57,9 @@ const MAX_RECORD_BYTES: usize = 2 * MAX_BYTES_LEN;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalFloor {
+    /// Number of records the journal held.
     pub records: u64,
+    /// Hash of the last record (zero when empty).
     pub head_hash: Hash32,
 }
 
@@ -51,24 +76,39 @@ impl JournalFloor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WitnessRecord {
+    /// One-based position in the journal.
     pub sequence: u64,
+    /// [`witness_record_hash`] of the previous record (zero for the first).
     pub previous_hash: Hash32,
+    /// Roster epoch the sender was admitted under.
     pub roster_epoch: u64,
+    /// Hash of that roster body.
     pub roster_hash: Hash32,
+    /// Authenticated transport sender.
     pub from: NodeId,
+    /// Local observation time.
     pub observed_at: UnixSeconds,
+    /// The message as received.
     pub message: WitnessMessage,
 }
 
+/// The domain-separated hash that links records and forms the floor's
+/// `head_hash`.
 pub fn witness_record_hash(record: &WitnessRecord) -> OicResult<Hash32> {
     domain_hash(RECORD_DOMAIN, record)
 }
 
+/// What two retained records prove.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
+    /// Two different signed authority checkpoints at one sequence.
     AuthorityEquivocation,
+    /// Two signed audit checkpoints of audit key `key_id` that fork at
+    /// `at_sequence`.
     AuditDivergence { key_id: KeyId, at_sequence: u64 },
+    /// Two valid attestations that disagree on the inputs hashed to
+    /// `input_hash`.
     AttestationDisagreement { input_hash: Hash32 },
 }
 
@@ -77,15 +117,23 @@ pub enum EvidenceKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DivergenceEvidence {
+    /// What the pair proves.
     pub kind: EvidenceKind,
+    /// The earlier record of the pair.
     pub first_record: u64,
+    /// The later record of the pair.
     pub second_record: u64,
 }
 
+/// What [`Witness::handle_authenticated`] did with one message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
+    /// New information, durably appended.
     Recorded,
+    /// Nothing new (a duplicate or an older checkpoint); not appended.
     Unchanged,
+    /// The witness holds divergence evidence; it stays quarantined, also
+    /// after reopen.
     Quarantined,
 }
 
@@ -287,6 +335,11 @@ pub struct Witness<E: Storage + Metrics> {
 }
 
 impl<E: Storage + Metrics + BufferPooler> Witness<E> {
+    /// Validate `trust` at `now`, replay the journal in `partition` and
+    /// re-verify every record. Refuses with `RecoveryRequired` when the
+    /// journal does not extend `floor` (a rollback) or a record fails
+    /// verification, and with the trust validation error when the roster
+    /// chain or commitments are inconsistent.
     pub async fn open(
         context: E,
         partition: String,
@@ -412,27 +465,36 @@ impl<E: Storage + Metrics + BufferPooler> Witness<E> {
         Ok(outcome)
     }
 
+    /// This witness's own node id.
     pub fn node_id(&self) -> &NodeId {
         &self.trust.witness_id
     }
+    /// The roster of the trust chain that is active at `now`.
     pub fn active_roster(&self, now: UnixSeconds) -> OicResult<&SignedRoster> {
         self.trust.active_roster(now)
     }
+    /// The current floor; store it outside this witness after every append.
     pub fn floor(&self) -> JournalFloor {
         self.floor
     }
+    /// Every retained record, in sequence order.
     pub fn records(&self) -> &[WitnessRecord] {
         &self.records
     }
+    /// All divergence evidence found so far.
     pub fn evidence(&self) -> &[DivergenceEvidence] {
         &self.history.evidence
     }
+    /// True once any evidence exists; never cleared.
     pub fn quarantined(&self) -> bool {
         !self.history.evidence.is_empty()
     }
+    /// Newest authority checkpoint seen. Retain it for the authority's next
+    /// open (`FileAuthorityStore::open_with_witness`).
     pub fn authority_checkpoint(&self) -> Option<&SignedCheckpoint> {
         self.history.authority.as_ref().map(|(_, c)| c)
     }
+    /// Newest audit checkpoint seen for audit key `key_id`.
     pub fn audit_checkpoint(&self, key_id: &KeyId) -> Option<&AuditCheckpoint> {
         self.history.audits.get(key_id).map(|(_, c)| c)
     }
