@@ -1,8 +1,17 @@
-//! Typed Class C D1 authority RPC. Encoding does not authenticate a peer or
-//! authorize a mutation; channel 12 admission belongs to the server/transport.
+//! Typed Class C D1 authority RPC (channel 12, RFC 0003 §13.3).
+//!
+//! A gateway builds an [`AuthorityRequest`], encodes it with
+//! [`AuthorityRequest::encode`] at the active roster epoch, and sends it to the
+//! D1 authority node; the authority answers with an [`AuthorityReply`] carrying
+//! the same `request_id`. `oic_service_authority_rpc::AuthorityRpcClient` and
+//! `AuthorityRpcServer` do both halves, so callers rarely build these by hand.
+//! Encoding does not authenticate a peer or authorize a mutation; channel 12
+//! admission belongs to the server and transport.
 
 use crate::{FrameKind, PeerFrameV1, WireError};
-use oic_authorization_state::{CredentialChange, ReleaseRequest, ReserveRequest};
+use oic_authorization_state::{
+    CredentialChange, FamilyRecord, IdempotencyKey, RegisteredIntent, ReleaseRequest, ReserveRequest, SignatureObservation,
+};
 use oic_canonical_encoding::from_canonical_bytes;
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
@@ -16,10 +25,25 @@ use serde::{Deserialize, Serialize};
 ///     PeerFrameV1::encode_public(request, 0, FrameKind::Audit, MAX_BODY_LEN).unwrap();
 /// }
 /// ```
+///
+/// Every variant maps to one `oic_authorization_state::Authority` call; the
+/// matching [`AuthorityResult`] variant is named on each. The lifecycle variants
+/// (`RegisterIntent`, `RecordSignature`, `Observe`, `Family`) let a gateway
+/// carry an operation from registration to chain finality without a process
+/// on the authority host (RFC 0003 §5 steps 1, 7, 8).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum AuthorityRequest {
+    /// `Authority::register_intent`; answered by [`AuthorityResult::IntentRegistered`].
+    RegisterIntent {
+        request_id: u64,
+        intent: Intent,
+        /// The caller's canonical intent hash; the authority recomputes it.
+        intent_hash: Hash32,
+        key: IdempotencyKey,
+    },
+    /// `Authority::reserve`; answered by [`AuthorityResult::Reserved`].
     Reserve {
         request_id: u64,
         #[serde(with = "ReserveRequestDef")]
@@ -44,8 +68,33 @@ pub enum AuthorityRequest {
         intent: Intent,
         grant: ApprovalGrant,
     },
+    /// `Authority::record_signature` (`SIGNATURE_OBSERVED`); answered by
+    /// [`AuthorityResult::Observed`].
+    RecordSignature {
+        request_id: u64,
+        reservation_id: ReservationId,
+        observation: SignatureObservation,
+    },
+    /// `Authority::record_observation` (chain evidence); answered by
+    /// [`AuthorityResult::Observed`].
+    Observe {
+        request_id: u64,
+        family_id: OperationFamilyId,
+        candidate_id: CandidateId,
+        observation: ChainObservation,
+    },
+    /// Read-only `Authority::family`; answered by [`AuthorityResult::Family`].
+    Family {
+        request_id: u64,
+        family_id: OperationFamilyId,
+    },
 }
 
+/// The authority's answer to one [`AuthorityRequest`].
+///
+/// Decode it with [`AuthorityReply::decode`] and drop it unless `request_id`
+/// matches the request you sent. `result` errors carry stable codes only; the
+/// server strips details because they might contain Class C content.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityReply {
@@ -53,6 +102,8 @@ pub struct AuthorityReply {
     pub result: OicResult<AuthorityResult>,
 }
 
+/// Successful outcome of one [`AuthorityRequest`]; each request names the one
+/// variant a correct server returns, and clients treat any other as a lost reply.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
@@ -62,12 +113,21 @@ pub enum AuthorityResult {
     Aborted { commit_sequence: u64 },
     CredentialChanged { commit_sequence: u64 },
     Approved { commit_sequence: u64 },
+    IntentRegistered { registration: RegisteredIntent },
+    /// The candidate's lifecycle after a `RecordSignature` or `Observe`.
+    Observed { lifecycle: LifecycleState },
+    Family { family: FamilyRecord },
 }
 
 impl AuthorityRequest {
+    /// The correlation id the reply must echo.
     pub fn request_id(&self) -> u64 {
         match self {
-            Self::Reserve { request_id, .. }
+            Self::RegisterIntent { request_id, .. }
+            | Self::RecordSignature { request_id, .. }
+            | Self::Observe { request_id, .. }
+            | Self::Family { request_id, .. }
+            | Self::Reserve { request_id, .. }
             | Self::Release { request_id, .. }
             | Self::AbortBeforeIssuance { request_id, .. }
             | Self::ChangeCredential { request_id, .. }

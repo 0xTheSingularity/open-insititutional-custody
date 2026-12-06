@@ -31,8 +31,10 @@
 //!    signature (`Waiting` steps from buffered messages that did not
 //!    complete the round are skipped); their outputs are aggregated on one
 //!    participant;
-//!    the adapter assembles and verifies the signed transaction. Lifecycle
-//!    `SIGNATURE_OBSERVED`.
+//!    the adapter assembles and verifies the signed transaction, and the
+//!    signature is ordered at the authority with
+//!    [`AuthorityEndpoint::record_signature`] (locally or over channel 12).
+//!    Lifecycle `SIGNATURE_OBSERVED`, at the authority and in the local log.
 //!
 //! ## Failure semantics (§5.4, §12.2)
 //!
@@ -60,7 +62,7 @@ pub use endpoint::*;
 pub use store::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile, VerifiedSignedTransaction};
-use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest};
+use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest, SignatureObservation};
 use oic_crypto_provider::ProtocolStep;
 use oic_domain_types::*;
 use oic_policy_kernel::{policy_hash, Decision};
@@ -439,6 +441,18 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             .record(&jr, LifecycleState::IssuanceCommitted, Some(issuance_record.issuance_id.clone()), None, None)
             .and_then(|_| self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints))
             .and_then(|signed| {
+                // Order the observation at the authority before reporting it
+                // locally. A failure here is IssuanceUnknown: the signature
+                // exists, and the signers return the same one on a retry.
+                self.authority.record_signature(
+                    &jr.reservation_id,
+                    SignatureObservation {
+                        envelope_body_hash: jr.envelope_body_hash,
+                        signer_session_id: jr.session_id.clone(),
+                        signed_tx_id: signed.signed.chain_tx_id.clone(),
+                        signed_transaction_hash: oic_canonical_encoding::sha256(signed.signed.signed_bytes.as_slice()),
+                    },
+                )?;
                 self.record(&jr, LifecycleState::SignatureObserved, Some(issuance_record.issuance_id.clone()), Some(signed.signed.chain_tx_id.clone()), None)?;
                 Ok(signed)
             });

@@ -1,9 +1,26 @@
-//! D1 RPC for the existing trusted, single-writer authority. This adds no
-//! consensus, policy evaluation, retry loop, authentication, or audit storage.
-//! Transport authenticates NodeIds; callers validate/activate rosters before
-//! constructing either endpoint and replace them when that roster changes.
+//! D1 RPC for the existing trusted, single-writer authority (RFC 0003 §6.2,
+//! channel 12). This adds no consensus, policy evaluation, retry loop,
+//! authentication, or audit storage. Transport authenticates NodeIds; callers
+//! validate/activate rosters before constructing either endpoint and replace
+//! them when that roster changes.
+//!
+//! How to use it:
+//! 1. On the authority node, wrap the local `Authority` in
+//!    [`AuthorityRpcServer::new`] and pass every authenticated channel-12 frame
+//!    to [`AuthorityRpcServer::handle`] (signer-net's `AuthorityHandler`).
+//! 2. On a gateway, build an [`AuthorityRpcClient`] over the signer-net
+//!    `Gateway` transport. It implements [`AuthorityEndpoint`] for the
+//!    coordinator and [`LifecycleEndpoint`] for intent registration and the
+//!    broadcaster, so the whole lifecycle from `RegisterIntent` to chain
+//!    finality runs without a process on the authority host.
+//!
+//! `signer-net/tests/network.rs::networked_lifecycle_reaches_chain_finality`
+//! runs both halves over real TCP.
 
-use oic_authorization_state::{Authority, AuthorityStore, CredentialChange, ReleaseRequest, ReserveRequest};
+use oic_authorization_state::{
+    Authority, AuthorityStore, CredentialChange, FamilyRecord, IdempotencyKey, RegisteredIntent, ReleaseRequest, ReserveRequest,
+    SignatureObservation,
+};
 use oic_domain_types::*;
 use oic_membership::{CommitteeKind, Role, SignedRoster};
 use oic_peer_wire::{AuthorityReply, AuthorityRequest, AuthorityResult, HEADER_LEN, MAX_BODY_LEN};
@@ -14,10 +31,47 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The coordinator's authority seam. The in-process implementation preserves
 /// the authority's own policy, freeze, freshness, fencing and release semantics.
+///
+/// The coordinator calls `reserve`, then `release`, then, once the adapter
+/// verified the signed transaction natively, `record_signature`. Any failure
+/// before `release` succeeds is followed by `abort_before_issuance`. Use the
+/// `Authority` itself in-process or an [`AuthorityRpcClient`] over channel 12.
 pub trait AuthorityEndpoint: Send + Sync {
     fn reserve(&self, request: ReserveRequest) -> OicResult<(Reservation, AuthorityReceipt)>;
     fn release(&self, request: ReleaseRequest) -> OicResult<(AuthorityReceipt, IssuanceRecord)>;
     fn abort_before_issuance(&self, reservation_id: &ReservationId) -> OicResult<u64>;
+    /// Order `SIGNATURE_OBSERVED` for a released reservation and return the
+    /// candidate lifecycle; see `oic_authorization_state::SignatureObservation`
+    /// for the binding rules and the `Conflict`/`NotFound` refusals.
+    fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState>;
+}
+
+/// The operation-lifecycle seam outside signing: registration before the
+/// coordinator runs and chain observations after it (RFC 0003 §5 steps 1, 8).
+///
+/// Call `register_intent` once per intent with an idempotency key (a repeat
+/// with the same body returns the existing family; a different body is
+/// `Conflict`). The broadcaster reads `family` and orders each cross-checked
+/// chain observation with `record_observation`. Implemented by the local
+/// `Authority` and by [`AuthorityRpcClient`].
+pub trait LifecycleEndpoint: Send + Sync {
+    fn register_intent(&self, intent: &Intent, intent_hash: Hash32, key: IdempotencyKey) -> OicResult<RegisteredIntent>;
+    fn family(&self, family_id: &OperationFamilyId) -> OicResult<FamilyRecord>;
+    fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState>;
+}
+
+impl<S: AuthorityStore> LifecycleEndpoint for Authority<S> {
+    fn register_intent(&self, intent: &Intent, intent_hash: Hash32, key: IdempotencyKey) -> OicResult<RegisteredIntent> {
+        Authority::register_intent(self, intent, intent_hash, key)
+    }
+
+    fn family(&self, family_id: &OperationFamilyId) -> OicResult<FamilyRecord> {
+        Authority::family(self, family_id)
+    }
+
+    fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
+        Authority::record_observation(self, family_id, candidate_id, observation)
+    }
 }
 
 impl<S: AuthorityStore> AuthorityEndpoint for Authority<S> {
@@ -31,6 +85,10 @@ impl<S: AuthorityStore> AuthorityEndpoint for Authority<S> {
 
     fn abort_before_issuance(&self, reservation_id: &ReservationId) -> OicResult<u64> {
         Authority::abort_before_issuance(self, reservation_id)
+    }
+
+    fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        Authority::record_signature(self, reservation_id, observation)
     }
 }
 
@@ -95,7 +153,11 @@ impl<'a, S: AuthorityStore> AuthorityRpcServer<'a, S> {
         Ok(Self { authority, roster, authority_node_id: authority_node_id.clone(), max_body_len: body_limit(roster)? })
     }
 
-    /// Admission and strict epoch/kind/size/CBOR checks precede any mutation.
+    /// Answer one channel-12 frame from `authenticated_sender` with an encoded
+    /// [`AuthorityReply`]. Admission and strict epoch/kind/size/CBOR checks
+    /// precede any mutation: a non-gateway sender is `PeerNotAdmitted` and a
+    /// malformed frame `InvalidRequest`, both with no reply frame. Authority
+    /// refusals are encoded in the reply with their code and no detail.
     /// A lost or unencodable reply does not roll a committed issuance back.
     pub fn handle(&self, authenticated_sender: &NodeId, frame: &[u8]) -> OicResult<Vec<u8>> {
         if !gateway_allowed(self.roster, authenticated_sender, &self.authority_node_id) {
@@ -120,6 +182,16 @@ impl<'a, S: AuthorityStore> AuthorityRpcServer<'a, S> {
             AuthorityRequest::Approve { intent, grant, .. } => {
                 self.authority.approve(&intent, grant).map(|commit_sequence| AuthorityResult::Approved { commit_sequence })
             }
+            AuthorityRequest::RegisterIntent { intent, intent_hash, key, .. } => {
+                self.authority.register_intent(&intent, intent_hash, key).map(|registration| AuthorityResult::IntentRegistered { registration })
+            }
+            AuthorityRequest::RecordSignature { reservation_id, observation, .. } => {
+                self.authority.record_signature(&reservation_id, observation).map(|lifecycle| AuthorityResult::Observed { lifecycle })
+            }
+            AuthorityRequest::Observe { family_id, candidate_id, observation, .. } => {
+                self.authority.record_observation(&family_id, &candidate_id, observation).map(|lifecycle| AuthorityResult::Observed { lifecycle })
+            }
+            AuthorityRequest::Family { family_id, .. } => self.authority.family(&family_id).map(|family| AuthorityResult::Family { family }),
         };
         // Preserve stable codes but never transmit authority error details that
         // might include claims, identifiers, or policy contents (Class C).
@@ -185,6 +257,13 @@ impl<T: AuthorityRpcTransport> AuthorityRpcClient<T> {
         }
     }
 
+    fn lifecycle(&self, request: AuthorityRequest) -> OicResult<LifecycleState> {
+        match self.exchange(request)? {
+            AuthorityResult::Observed { lifecycle } => Ok(lifecycle),
+            _ => unreachable!("exchange validates the result variant"),
+        }
+    }
+
     // `try_update` is newer than this crate's MSRV (Rust 1.85).
     #[allow(deprecated)]
     fn next_id() -> OicResult<u64> {
@@ -218,6 +297,10 @@ impl<T: AuthorityRpcTransport> AuthorityRpcClient<T> {
                         | (AuthorityRequest::AbortBeforeIssuance { .. }, AuthorityResult::Aborted { .. })
                         | (AuthorityRequest::ChangeCredential { .. }, AuthorityResult::CredentialChanged { .. })
                         | (AuthorityRequest::Approve { .. }, AuthorityResult::Approved { .. })
+                        | (AuthorityRequest::RegisterIntent { .. }, AuthorityResult::IntentRegistered { .. })
+                        | (AuthorityRequest::RecordSignature { .. }, AuthorityResult::Observed { .. })
+                        | (AuthorityRequest::Observe { .. }, AuthorityResult::Observed { .. })
+                        | (AuthorityRequest::Family { .. }, AuthorityResult::Family { .. })
                 );
                 if matches {
                     Ok(result)
@@ -256,5 +339,38 @@ impl<T: AuthorityRpcTransport> AuthorityEndpoint for AuthorityRpcClient<T> {
             AuthorityResult::Aborted { commit_sequence } => Ok(commit_sequence),
             _ => unreachable!("exchange validates the result variant"),
         }
+    }
+
+    /// A lost reply is `AuthorityUnavailable`; the signature may already be
+    /// recorded, and an identical retry is harmless (it commits nothing).
+    fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        self.lifecycle(AuthorityRequest::RecordSignature { request_id: Self::next_id()?, reservation_id: reservation_id.clone(), observation })
+    }
+}
+
+/// Remote registration, family reads and chain observations. A lost reply is
+/// `AuthorityUnavailable`: read `family` before resubmitting a mutation.
+impl<T: AuthorityRpcTransport> LifecycleEndpoint for AuthorityRpcClient<T> {
+    fn register_intent(&self, intent: &Intent, intent_hash: Hash32, key: IdempotencyKey) -> OicResult<RegisteredIntent> {
+        match self.exchange(AuthorityRequest::RegisterIntent { request_id: Self::next_id()?, intent: intent.clone(), intent_hash, key })? {
+            AuthorityResult::IntentRegistered { registration } => Ok(registration),
+            _ => unreachable!("exchange validates the result variant"),
+        }
+    }
+
+    fn family(&self, family_id: &OperationFamilyId) -> OicResult<FamilyRecord> {
+        match self.exchange(AuthorityRequest::Family { request_id: Self::next_id()?, family_id: family_id.clone() })? {
+            AuthorityResult::Family { family } => Ok(family),
+            _ => unreachable!("exchange validates the result variant"),
+        }
+    }
+
+    fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
+        self.lifecycle(AuthorityRequest::Observe {
+            request_id: Self::next_id()?,
+            family_id: family_id.clone(),
+            candidate_id: candidate_id.clone(),
+            observation,
+        })
     }
 }

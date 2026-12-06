@@ -14,6 +14,7 @@ oic-adapter-solana = { workspace = true }
 oic-adapter-bitcoin = { workspace = true }
 oic-adapter-xrpl = { workspace = true }
 oic-authorization-state = { workspace = true }
+oic-service-authority-rpc = { workspace = true }
 oic-chain-simulator = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }

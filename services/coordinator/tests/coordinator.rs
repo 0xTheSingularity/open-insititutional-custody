@@ -150,6 +150,13 @@ fn evm_erc20_end_to_end_signs_and_mines_in_the_simulator() {
     let rid = iss.envelope.body.budget_reservation_id.clone();
     assert_eq!(rec.reservation_id, Some(rid.clone()));
     assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Released { .. }));
+    // SIGNATURE_OBSERVED is ordered at the authority, not only in this log.
+    let reservation = world.authority.reservation(&rid).unwrap();
+    assert_eq!(reservation.candidate_lifecycle, LifecycleState::SignatureObserved);
+    let observed = reservation.observed_signature.unwrap();
+    assert_eq!(observed.signed_tx_id, iss.signed.signed.chain_tx_id);
+    assert_eq!(observed.signed_transaction_hash, oic_canonical_encoding::sha256(iss.signed.signed.signed_bytes.as_slice()));
+    assert_eq!(world.authority.family(&family).unwrap().lifecycle, LifecycleState::SignatureObserved);
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "exposure stays outstanding until finality");
     assert_eq!(c.nodes[0].shares_produced(), 1);
 }
@@ -408,6 +415,9 @@ fn lost_authority_release_reply_never_aborts_or_releases_exposure() {
         }
         fn abort_before_issuance(&self, id: &ReservationId) -> OicResult<u64> {
             self.0.abort_before_issuance(id)
+        }
+        fn record_signature(&self, id: &ReservationId, observation: oic_authorization_state::SignatureObservation) -> OicResult<LifecycleState> {
+            self.0.record_signature(id, observation)
         }
     }
 

@@ -4898,6 +4898,7 @@ dependencies = [
  "oic-chain-simulator",
  "oic-domain-types",
  "oic-policy-kernel",
+ "oic-service-authority-rpc",
  "parking_lot",
  "serde",
  "serde_json",

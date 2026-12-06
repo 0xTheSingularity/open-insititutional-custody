@@ -9,7 +9,8 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
-use oic_authorization_state::{ManualClock, ReservationState};
+use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
+use oic_policy_kernel::intent_hash;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
 use oic_crypto_provider::OneTimeStateRecord;
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
@@ -21,7 +22,9 @@ use oic_membership::{
 use oic_node::{Config, PaddingProfile, Transport};
 use oic_one_time_state_ledger::FileLedger;
 use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl};
-use oic_service_authority_rpc::{AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer};
+use oic_service_authority_rpc::{
+    AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer, LifecycleEndpoint,
+};
 use oic_service_coordinator::{
     InMemoryOperationStore, OperationStore, SignerEndpoint, SigningCoordinator,
 };
@@ -595,7 +598,10 @@ impl Network {
                                 Some(AuthorityRequest::Reserve { .. }) => Some("reserve"),
                                 Some(AuthorityRequest::Release { .. }) => Some("release"),
                                 Some(AuthorityRequest::AbortBeforeIssuance { .. }) => Some("abort"),
-                                Some(AuthorityRequest::ChangeCredential { .. } | AuthorityRequest::Approve { .. }) | None => None,
+                                Some(AuthorityRequest::RecordSignature { .. }) => Some("record_signature"),
+                                Some(AuthorityRequest::RegisterIntent { .. }) => Some("register"),
+                                Some(AuthorityRequest::Observe { .. }) => Some("observe"),
+                                Some(_) | None => None,
                             };
                             if let Some(kind) = kind {
                                 calls.lock().unwrap().push(kind);
@@ -874,6 +880,19 @@ impl Harness {
         )
         .unwrap()
     }
+    /// The gateway's channel-12 client for registration, family reads and
+    /// chain observations; nothing here calls the authority in-process.
+    fn lifecycle(&self) -> Arc<AuthorityRpcClient<Gateway>> {
+        Arc::new(
+            AuthorityRpcClient::new(
+                self.network.gateway.clone(),
+                &self.roster,
+                &node_id(GATEWAY),
+                &node_id(AUTHORITY),
+            )
+            .unwrap(),
+        )
+    }
     fn finish(mut self) -> Vec<Report> {
         self.network.shutdown();
         self.cores
@@ -964,7 +983,7 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
     assert_eq!(sol.sim.lamports(&sol_dest_owner()), SOL / 3);
     assert_eq!(txid, issued.signed.signed.chain_tx_id);
     assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
-    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release"]);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
     let expected_hash = sha256(
         issued.envelope.body.native_signing_payloads[0]
             .message_or_digest
@@ -1240,4 +1259,80 @@ fn operator_api_reads_and_halts_the_idle_signer(harness: &Harness, other_session
     assert!(metrics.contains("oic_transport_malformed_frames_total"));
     // A gateway-only route on a signer answers 404, not a fabricated store.
     assert_eq!(call("POST", "/v1/node/requests", Some(TOKEN), Some("{}".into())).0, axum::http::StatusCode::NOT_FOUND);
+}
+
+/// Simulator time for the broadcaster's evidence-freshness checks.
+struct SimTime(oic_chain_simulator::SimClock);
+impl oic_authorization_state::Clock for SimTime {
+    fn now(&self) -> UnixSeconds {
+        self.0.now()
+    }
+}
+
+/// RFC 0003 §5 end to end over real TCP and separate signer-core processes:
+/// the gateway registers the intent, the coordinator reserves, signs and
+/// records SIGNATURE_OBSERVED, and the broadcaster orders chain observations
+/// to FINALIZED_SUCCESS, all through channel 12. Only the admin `SetPolicy`
+/// step runs on the authority host.
+#[test]
+fn networked_lifecycle_reaches_chain_finality() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let lifecycle = harness.lifecycle();
+    let chain = &sol.chain;
+    let intent = chain.intent("networked-lifecycle", (SOL / 3).into(), 10_000, ApprovalMode::ExactCandidate);
+    let policy = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 100 * SOL as u128)]));
+    world.authority.set_policy(&policy).unwrap();
+
+    let key = IdempotencyKey { institution_id: inst(), route: "transfers".into(), key: intent.intent_id.to_string() };
+    let registered = lifecycle.register_intent(&intent, intent_hash(&intent).unwrap(), key.clone()).unwrap();
+    assert!(registered.created);
+    assert!(!lifecycle.register_intent(&intent, intent_hash(&intent).unwrap(), key).unwrap().created);
+    let family = registered.operation_family_id;
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::Draft);
+
+    let job = job(&world, chain, &policy, &intent, "candidate-networked-lifecycle", 1, vec![pid(1), pid(2)]);
+    let candidate = job.built.candidate.clone();
+    let store = Arc::new(InMemoryOperationStore::new());
+    let issued = harness.coordinator(&world, chain, store.clone()).execute(job).unwrap();
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::SignatureObserved);
+    let reservation = world.authority.reservation(&issued.envelope.body.budget_reservation_id).unwrap();
+    assert_eq!(reservation.observed_signature.unwrap().signed_tx_id, issued.signed.signed.chain_tx_id);
+
+    let mut broadcaster = oic_service_broadcaster::ChainBroadcaster::new(
+        lifecycle.clone(),
+        Arc::new(oic_service_broadcaster::MemorySubmissionStore::new()),
+        Arc::new(SimTime(sol.sim.clock().clone())),
+    );
+    broadcaster
+        .register_network(
+            chain.profile.clone(),
+            chain.adapter.clone(),
+            Arc::new(oic_service_broadcaster::SolanaSimulatorClient::new(sol.sim.clone())),
+        )
+        .unwrap();
+    let profile = &chain.profile.chain_profile_id;
+    assert_eq!(broadcaster.submit(&family, &candidate, &issued.signed, profile).unwrap().lifecycle, LifecycleState::Submitted);
+    sol.sim.advance_slot().unwrap();
+    assert_eq!(broadcaster.poll(&family).unwrap(), LifecycleState::Included);
+    assert!(outstanding(&world, &chain.asset.asset_id).0 > 0, "inclusion keeps exposure");
+    sol.sim.advance_slots(4).unwrap();
+    assert_eq!(broadcaster.poll(&family).unwrap(), LifecycleState::FinalizedSuccess);
+    assert_eq!(lifecycle.family(&family).unwrap().lifecycle, LifecycleState::FinalizedSuccess);
+    assert!(matches!(
+        world.authority.reservation(&issued.envelope.body.budget_reservation_id).unwrap().state,
+        ReservationState::Settled { success: true, .. }
+    ));
+    assert_eq!(outstanding(&world, &chain.asset.asset_id), Amount(0));
+    assert_eq!(sol.sim.lamports(&sol_dest_owner()), SOL / 3);
+
+    let calls = harness.calls.lock().unwrap().clone();
+    assert_eq!(calls[..4], ["register", "register", "reserve", "release"]);
+    assert_eq!(calls[4], "record_signature");
+    assert!(calls[5..].len() >= 3 && calls[5..].iter().all(|call| *call == "observe"), "{calls:?}");
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
+    println!("networked lifecycle: authority calls {calls:?}; final lifecycle FinalizedSuccess; beneficiary={} lamports", sol.sim.lamports(&sol_dest_owner()));
 }

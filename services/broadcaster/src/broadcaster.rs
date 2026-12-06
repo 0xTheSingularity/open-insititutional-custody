@@ -4,7 +4,8 @@
 use crate::client::{ChainClient, Commitment, PossiblyIssued};
 use crate::store::{AttemptOutcome, SubmissionAttempt, SubmissionRecord, SubmissionStore, SupersededCandidate};
 use oic_adapter_api::*;
-use oic_authorization_state::{Authority, AuthorityStore, Clock};
+use oic_authorization_state::{Authority, Clock};
+use oic_service_authority_rpc::LifecycleEndpoint;
 use oic_domain_types::*;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -27,10 +28,22 @@ struct Network {
     client: Arc<dyn ChainClient>,
 }
 
-/// Broadcaster service core. Holds no keys; it can only hand already signed
-/// bytes to a chain and report what the chain shows.
-pub struct Broadcaster<S: AuthorityStore> {
-    authority: Arc<Authority<S>>,
+/// The in-process broadcaster over a local `Authority`, as used by the API and
+/// local stack. Build one with `Broadcaster::new(authority, store, clock)`.
+pub type Broadcaster<S> = ChainBroadcaster<Authority<S>>;
+
+/// Broadcaster service core over any [`LifecycleEndpoint`]. Holds no keys; it
+/// can only hand already signed bytes to a chain and report what the chain
+/// shows.
+///
+/// For a gateway that reaches the D1 authority over channel 12, pass an
+/// `oic_service_authority_rpc::AuthorityRpcClient` (or `Arc<dyn
+/// LifecycleEndpoint>`) to [`ChainBroadcaster::new`]; every `family` read and
+/// observation then travels as an `AuthorityRequest::Family`/`Observe`.
+/// `signer-net/tests/network.rs::networked_lifecycle_reaches_chain_finality`
+/// shows that path reaching `FINALIZED_SUCCESS`.
+pub struct ChainBroadcaster<A: LifecycleEndpoint + ?Sized> {
+    authority: Arc<A>,
     clients: BTreeMap<NetworkId, Arc<dyn ChainClient>>,
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     profiles: BTreeMap<ChainProfileId, ChainProfile>,
@@ -47,9 +60,10 @@ fn not_found(detail: impl Into<String>) -> OicError {
     OicError::new(ErrorCode::NotFound, detail)
 }
 
-impl<S: AuthorityStore> Broadcaster<S> {
-    pub fn new(authority: Arc<Authority<S>>, store: Arc<dyn SubmissionStore>, clock: Arc<dyn Clock>) -> Self {
-        Broadcaster { authority, clients: BTreeMap::new(), adapters: BTreeMap::new(), profiles: BTreeMap::new(), store, clock, locks: Mutex::new(BTreeMap::new()) }
+impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
+    /// Start with no networks; add each with [`Self::register_network`].
+    pub fn new(authority: Arc<A>, store: Arc<dyn SubmissionStore>, clock: Arc<dyn Clock>) -> Self {
+        ChainBroadcaster { authority, clients: BTreeMap::new(), adapters: BTreeMap::new(), profiles: BTreeMap::new(), store, clock, locks: Mutex::new(BTreeMap::new()) }
     }
 
     /// The claim for one family's record. Public mutating entry points hold it
@@ -76,7 +90,7 @@ impl<S: AuthorityStore> Broadcaster<S> {
         Ok(())
     }
 
-    pub fn authority(&self) -> &Arc<Authority<S>> {
+    pub fn authority(&self) -> &Arc<A> {
         &self.authority
     }
 
