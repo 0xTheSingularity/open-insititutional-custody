@@ -32,6 +32,11 @@
 //! * [`OneTimeStateLedger::tombstone_generations_before`] permanently retires
 //!   every unconsumed record of older signer generations and raises a per-key
 //!   generation floor: later allocations for an older generation are refused.
+//! * [`OneTimeStateLedger::claim_native_nonce`] binds a native replay slot
+//!   `(chain, account, nonce)` to one payload hash, durably (logged like any
+//!   other mutation): the same hash again is a no-op, a different hash fails
+//!   with [`ErrorCode::ResourceConflict`]. Super wallet user sessions call it
+//!   on both the user side and every validator before a share leaves.
 //!
 //! ## What it does not guarantee
 //!
@@ -50,7 +55,7 @@
 //!   Any other malformed frame is treated as corruption and refuses to open.
 
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::{OneTimeStateLedger, OneTimeStateRecord};
+use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
 use oic_domain_types::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -113,6 +118,7 @@ enum Mutation {
     Allocate { record: OneTimeStateRecord },
     Consume { record_id: String, message_hash: Hash32 },
     Tombstone { key_id: KeyId, generation: Epoch },
+    ClaimNativeNonce { slot_id: String, message_hash: Hash32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +137,8 @@ struct LedgerState {
     counter: u64,
     /// Number of applied mutations.
     sequence: u64,
+    /// Native replay slot id → the only payload hash it may sign.
+    nonce_claims: BTreeMap<String, Hash32>,
 }
 
 /// A planned mutation plus the records it changes (for the fault hook).
@@ -232,6 +240,17 @@ impl LedgerState {
         })
     }
 
+    /// `None` when the slot is already bound to this hash (a retry).
+    fn plan_claim(&self, slot_id: &str, message_hash: Hash32) -> OicResult<Option<Mutation>> {
+        match self.nonce_claims.get(slot_id) {
+            Some(bound) if *bound == message_hash => Ok(None),
+            Some(_) => Err(OicError::resource_conflict(format!(
+                "native nonce slot {slot_id} is already bound to a different payload; a second payload for the same nonce is refused"
+            ))),
+            None => Ok(Some(Mutation::ClaimNativeNonce { slot_id: slot_id.to_string(), message_hash })),
+        }
+    }
+
     /// Apply a mutation, re-validating it. Used both for live commits (after
     /// planning) and log replay.
     fn apply(&mut self, m: &Mutation) -> OicResult<()> {
@@ -262,6 +281,12 @@ impl LedgerState {
                 if *floor < *generation {
                     *floor = *generation;
                 }
+            }
+            Mutation::ClaimNativeNonce { slot_id, message_hash } => {
+                if self.plan_claim(slot_id, *message_hash)?.is_none() {
+                    return Err(OicError::internal("native nonce claim repeats an existing binding"));
+                }
+                self.nonce_claims.insert(slot_id.clone(), *message_hash);
             }
         }
         self.sequence += 1;
@@ -374,6 +399,16 @@ impl OneTimeStateLedger for InMemoryLedger {
                 self.commit(&mut st, &plan)?;
                 Ok(output_count(plan.output))
             }
+        }
+    }
+
+    /// See [`OneTimeStateLedger::claim_native_nonce`]. The fault hook is not
+    /// called: a claim changes no one-time record.
+    fn claim_native_nonce(&self, slot: &NativeNonceSlot, message_hash: Hash32) -> OicResult<()> {
+        let mut st = self.state.lock();
+        match st.plan_claim(&slot.slot_id(), message_hash)? {
+            None => Ok(()),
+            Some(m) => st.apply(&m),
         }
     }
 }
@@ -648,6 +683,16 @@ impl OneTimeStateLedger for FileLedger {
                 self.commit(&mut inner, &plan.mutation)?;
                 Ok(output_count(plan.output))
             }
+        }
+    }
+
+    /// See [`OneTimeStateLedger::claim_native_nonce`]. The claim is in the
+    /// fsync'd log before this returns, so it survives a restart.
+    fn claim_native_nonce(&self, slot: &NativeNonceSlot, message_hash: Hash32) -> OicResult<()> {
+        let mut inner = self.inner.lock();
+        match inner.state.plan_claim(&slot.slot_id(), message_hash)? {
+            None => Ok(()),
+            Some(m) => self.commit(&mut inner, &m),
         }
     }
 }

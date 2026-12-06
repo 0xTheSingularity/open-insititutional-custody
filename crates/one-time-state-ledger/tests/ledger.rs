@@ -1,5 +1,5 @@
 use oic_canonical_encoding::sha256;
-use oic_crypto_provider::{OneTimeStateLedger, OneTimeStateRecord};
+use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
 use oic_domain_types::*;
 use oic_one_time_state_ledger::*;
 use proptest::prelude::*;
@@ -191,6 +191,37 @@ fn crash_restore_state_identical() {
     l.consume(&open_id, h(2)).unwrap();
     // Floor survived.
     assert!(l.allocate(&KeyId::unchecked("other"), Epoch(1), Epoch(4), &sess(3)).is_err());
+}
+
+/// Super wallet rule: one payload per `(chain, account, nonce)`, on every side.
+fn nonce_slot_contract(l: &dyn OneTimeStateLedger, slot: &NativeNonceSlot) {
+    l.claim_native_nonce(slot, h(1)).unwrap();
+    // A retry of the same payload is accepted.
+    l.claim_native_nonce(slot, h(1)).unwrap();
+    // A second payload for the same nonce is refused.
+    assert_eq!(l.claim_native_nonce(slot, h(2)).unwrap_err().code, ErrorCode::ResourceConflict);
+    // The next nonce is a different slot.
+    let mut next = slot.clone();
+    next.nonce += 1;
+    l.claim_native_nonce(&next, h(2)).unwrap();
+}
+
+#[test]
+fn native_nonce_slot_binds_one_payload_and_survives_reopen() {
+    let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "payer".into(), nonce: 41 };
+    nonce_slot_contract(&InMemoryLedger::new(), &slot);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.log");
+    let l = FileLedger::open(&path, None).unwrap();
+    nonce_slot_contract(&l, &slot);
+    // Only the two first claims were logged; the retry and the refusal wrote nothing.
+    assert_eq!(l.sequence(), 2);
+    drop(l);
+    let reopened = FileLedger::open(&path, None).unwrap();
+    assert_eq!(reopened.sequence(), 2);
+    assert_eq!(reopened.claim_native_nonce(&slot, h(2)).unwrap_err().code, ErrorCode::ResourceConflict);
+    reopened.claim_native_nonce(&slot, h(1)).unwrap();
 }
 
 #[test]
