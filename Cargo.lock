@@ -4147,6 +4147,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-at-rest"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305 0.10.1",
+ "oic-domain-types",
+ "rand 0.8.8",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "oic-audit"
 version = "0.1.0"
 dependencies = [
@@ -4168,6 +4179,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-domain-types",
  "oic-policy-kernel",
@@ -4177,6 +4189,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -4379,6 +4392,7 @@ dependencies = [
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-audit",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-crypto-provider",
@@ -4395,6 +4409,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4661,11 +4676,14 @@ dependencies = [
 name = "oic-service-node-runner"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "commonware-runtime",
  "ed25519-dalek",
+ "hex",
  "oic-adapter-api",
  "oic-adapter-solana",
+ "oic-at-rest",
  "oic-audit",
  "oic-authorization-state",
  "oic-canonical-encoding",
@@ -4776,6 +4794,7 @@ dependencies = [
  "oic-adapter-solana",
  "oic-approval-verifier",
  "oic-approver-client",
+ "oic-at-rest",
  "oic-audit",
  "oic-authorization-state",
  "oic-canonical-encoding",

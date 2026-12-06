@@ -15,6 +15,7 @@ members = [
     "crates/replicated-authority",
     "crates/approval-verifier",
     "crates/webauthn",
+    "crates/at-rest",
     "crates/audit",
     "crates/one-time-state-ledger",
     "crates/chain-simulator",
@@ -59,6 +60,7 @@ oic-authorization-state = { path = "crates/authorization-state" }
 oic-replicated-authority = { path = "crates/replicated-authority" }
 oic-approval-verifier = { path = "crates/approval-verifier" }
 oic-webauthn = { path = "crates/webauthn" }
+oic-at-rest = { path = "crates/at-rest" }
 oic-signer = { path = "crates/signer" }
 oic-crypto-provider = { path = "crates/crypto-provider" }
 oic-crypto-provider-dev = { path = "crates/crypto-provider-dev" }

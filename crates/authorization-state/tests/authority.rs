@@ -1107,6 +1107,50 @@ fn file_store_round_trip_and_rollback_refusal() {
     assert_eq!(code(FileAuthorityStore::open(&path, None)), ErrorCode::RecoveryRequired);
 }
 
+/// RFC 0003 §8.1 (audit 0003-12): a sealed store never writes an intent's
+/// Class C fields in plaintext, needs its key to reopen, and refuses a
+/// modified, foreign-key, or plaintext snapshot.
+#[test]
+fn sealed_store_never_writes_class_c_plaintext_and_needs_its_key() {
+    let dir = TempDir::new("sealed");
+    let path = dir.0.join("authority.state");
+    let clock = Arc::new(ManualClock::new(T0));
+    let key = || oic_at_rest::AtRestKey::from_bytes([42; 32]);
+    let sealed = |key| -> OicResult<Authority<FileAuthorityStore>> {
+        Authority::open(Arc::new(FileAuthorityStore::open_sealed(&path, None, key)?), 0, config(), authority_key(), clock.clone())
+    };
+    let i = intent(7);
+    let marker = b"ref-7"; // the intent's external_reference, Class C
+    {
+        let a = sealed(key()).unwrap();
+        a.set_policy(&policy(1, &[1, 2])).unwrap();
+        a.register_intent(&i, intent_hash(&i).unwrap(), IdempotencyKey { institution_id: inst(), route: "r".into(), key: "k".into() }).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(oic_at_rest::is_sealed(&bytes));
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker), "intent reference written in plaintext");
+    // Reopen with the key: the intent survived.
+    assert!(FileAuthorityStore::open_sealed(&path, None, key()).unwrap().snapshot().intents.contains_key(&i.intent_id));
+    // Without the key, or with another key, the snapshot does not open.
+    assert_eq!(code(FileAuthorityStore::open(&path, None)), ErrorCode::RecoveryRequired);
+    assert_eq!(code(FileAuthorityStore::open_sealed(&path, None, oic_at_rest::AtRestKey::from_bytes([43; 32]))), ErrorCode::RecoveryRequired);
+    // A flipped byte is detected rather than decoded.
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &tampered).unwrap();
+    assert_eq!(code(FileAuthorityStore::open_sealed(&path, None, key())), ErrorCode::RecoveryRequired);
+
+    // A plaintext snapshot does not open as a sealed store: swapping one in
+    // would bypass the authenticated encryption.
+    let plain_dir = TempDir::new("sealed-plaintext");
+    let plain = plain_dir.0.join("authority.state");
+    {
+        let a = file_authority(&plain, 0, clock.clone()).unwrap();
+        a.set_policy(&policy(1, &[1, 2])).unwrap();
+    }
+    assert_eq!(code(FileAuthorityStore::open_sealed(&plain, None, key())), ErrorCode::RecoveryRequired);
+}
+
 /// State grows with every settled payment. The snapshot must stay writable
 /// and readable well past 64 KiB of string and byte payload.
 #[test]
