@@ -421,7 +421,7 @@ fn user_alone_cannot_sign() {
 }
 
 #[test]
-fn registration_refuses_rogue_points_and_foreign_proofs() {
+fn ac3_registration_without_a_proof_of_knowledge_is_rejected() {
     let (vs, dkg) = network(3, 2);
     let v = &vs[0];
     let honest = prf_key(1).register(&root(), &mut rng(1)).unwrap();
@@ -441,9 +441,17 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     // An honest proof replayed for another root id is refused.
     let other = UserRegistration { root_id: RootId::from_canonical_address("other-wallet").unwrap(), ..honest.clone() };
     assert_eq!(v.register_user(&net(), &other).unwrap_err().code, ErrorCode::InvalidSignature);
-    // Garbage proof, identity point.
+    // No proof at all, a garbage proof, a proof by another key over the
+    // right statement, and the identity point.
+    let missing = UserRegistration { proof: Bytes(Vec::new()), ..honest.clone() };
+    assert_eq!(v.register_user(&net(), &missing).unwrap_err().code, ErrorCode::InvalidSignature);
     let garbage = UserRegistration { proof: Bytes(vec![0; 64]), ..honest.clone() };
     assert!(v.register_user(&net(), &garbage).is_err());
+    let statement = lp(&[b"SW/register/v1", b"ed25519", root().as_bytes(), honest.user_point.as_slice()]);
+    let other_key = frost::SigningKey::deserialize(&Scalar::from_bytes_mod_order([7; 32]).to_bytes()).unwrap().sign(rng(4), &statement);
+    let wrong_signer = UserRegistration { proof: Bytes(other_key.serialize().unwrap()), ..honest.clone() };
+    assert_eq!(v.register_user(&net(), &wrong_signer).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(v.user_view(&net(), &root()).unwrap_err().code, ErrorCode::NotFound, "nothing was registered");
     let mut identity = [0u8; 32];
     identity[0] = 1;
     let id_point = UserRegistration { user_point: Bytes(identity.to_vec()), ..honest.clone() };
@@ -983,7 +991,7 @@ fn reshare_to_new_committee(vs: &[FrostEd25519Provider], dkg: &DistributedKeyRes
 }
 
 #[test]
-fn escrow_recovery_is_refused_for_users_who_did_not_opt_in() {
+fn ac35_escrow_recovery_is_refused_for_users_who_did_not_opt_in() {
     let (vs, _) = network(5, 3);
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
     let view = enroll(&all, &prf_key(1));
@@ -1017,7 +1025,7 @@ fn escrow_recovery_is_refused_for_users_who_did_not_opt_in() {
 }
 
 #[test]
-fn escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
+fn ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     let (vs, dkg) = network(5, 3);
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
     let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
@@ -1112,4 +1120,545 @@ fn escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     let new_user = signer(UserShareKey::derive(&root(), &wallet_secret(33).0).unwrap(), &rotated[0], 23);
     let out = sign(&[&vs[2], &vs[3], &n1], Some(&new_user), "new-user", b"mine again", &slot(30), &mut ledgers).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"mine again", &out.signature));
+}
+
+// ---------------------------------------------------------------------------
+// Backup factor recovery, exit authority order, and ETO acceptance criteria.
+// Test names carry the ETO acceptance criterion they show (acNN_...).
+// ---------------------------------------------------------------------------
+
+const WEEK: u64 = 7 * DAY;
+
+/// The backup factor: a second wallet W2, under the same root id.
+fn backup_secret() -> ShareSecret {
+    wallet_secret(51).0
+}
+
+fn backup_key() -> UserShareKey {
+    UserShareKey::derive(&root(), &backup_secret()).unwrap()
+}
+
+/// Independent `a = H_c("SW/share/v1" || root || secret)` for `root()`.
+fn share_scalar(secret: &[u8]) -> Scalar {
+    h_c("SW/share/v1", &[root().as_bytes(), secret])
+}
+
+/// Sign `statement` with a raw scalar, as an attacker who knows `x` would.
+fn sign_raw(x: &Scalar, statement: &[u8], seed: u64) -> Bytes {
+    Bytes(frost::SigningKey::deserialize(&x.to_bytes()).unwrap().sign(rng(seed), statement).serialize().unwrap())
+}
+
+/// What `t` colluding validators get by pooling their shares of one dealing
+/// (independent Lagrange interpolation at 0).
+fn pool(shares: &BTreeMap<ParticipantId, zeroize::Zeroizing<[u8; 32]>>, t: usize) -> Scalar {
+    let picked: Vec<(Scalar, Scalar)> = shares
+        .iter()
+        .take(t)
+        .map(|(p, s)| {
+            let id: [u8; 32] = participant_identifier(p).unwrap().serialize().try_into().unwrap();
+            (Scalar::from_canonical_bytes(id).unwrap(), Scalar::from_canonical_bytes(**s).unwrap())
+        })
+        .collect();
+    let mut sum = Scalar::ZERO;
+    for (j, (xj, yj)) in picked.iter().enumerate() {
+        let (mut num, mut den) = (Scalar::ONE, Scalar::ONE);
+        for (k, (xk, _)) in picked.iter().enumerate() {
+            if k != j {
+                num *= xk;
+                den *= xk - xj;
+            }
+        }
+        sum += yj * num * den.invert();
+    }
+    sum
+}
+
+/// Enroll `key` with a second-wallet backup under `exit`; all validators
+/// must return the same view.
+fn enroll_with_backup(vs: &[&FrostEd25519Provider], key: &UserShareKey, exit: ExitAuthority, t: u16) -> (UserKeyView, BackupDeal) {
+    let committee: Vec<ParticipantId> = vs.iter().map(|v| v.participant().clone()).collect();
+    let deal = key.backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &exit, &root(), &committee, t, &mut rng(30)).unwrap();
+    let reg = key.register(&root(), &mut rng(7)).unwrap();
+    let views: Vec<UserKeyView> =
+        vs.iter().map(|v| v.register_user_with_recovery(&net(), &reg, None, Some((&deal.public, &deal.shares[v.participant()]))).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    (views[0].clone(), deal)
+}
+
+/// The view every validator returned; they must all agree.
+fn agreed(views: Vec<UserKeyView>) -> UserKeyView {
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    views[0].clone()
+}
+
+fn backup_holder() -> String {
+    format!("backup factor (second_wallet) of {}", user_participant_id(&root()))
+}
+
+#[test]
+fn ac31_first_committed_rotation_wins_and_a_concurrent_second_is_refused() {
+    // No backup, so no exit authority record: rotations apply at once.
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let first = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(1)).unwrap();
+    let second = prf_key(1).rotation_deal(&prf_key(3), &view, &mut rng(2)).unwrap();
+    for v in &all {
+        assert_eq!(v.accept_user_deal(&net(), &first.public, &first.shares[v.participant()]).unwrap().user_point.as_slice(), prf_key(2).user_point().as_slice());
+        let err = v.accept_user_deal(&net(), &second.public, &second.shares[v.participant()]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSignature, "the second deal was authorized by the now retired point");
+    }
+    let after = vs[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(FrostEd25519UserSigner::new(prf_key(3), after.clone(), Box::new(rng(3))).err().unwrap().code, ErrorCode::ScopeMismatch);
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(prf_key(2), &after, 4)), "winner", b"w", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"w", &out.signature));
+
+    // With a backup and the default exit authority, W's rotation waits the 24 h primary delay;
+    // a concurrent second rotation is refused while the first is pending, and after it commits.
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let (view, _) = enroll_with_backup(&all, &prf_key(1), ExitAuthority::default(), 2);
+    let first = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(1)).unwrap();
+    let second = prf_key(1).rotation_deal(&prf_key(3), &view, &mut rng(2)).unwrap();
+    for v in &all {
+        assert_eq!(v.accept_user_deal(&net(), &first.public, &first.shares[v.participant()]).unwrap_err().code, ErrorCode::PolicyDenied, "needs the clock");
+        let pending = v.accept_user_deal_at(&net(), &first.public, &first.shares[v.participant()], T0).unwrap();
+        assert_eq!(pending.pending_rotation, Some(PendingRotationView { new_user_point: Bytes(prf_key(2).user_point().to_vec()), ready_at: T0 + DAY }));
+        assert_eq!(pending.user_point, view.user_point, "nothing moved yet");
+        assert_eq!(v.accept_user_deal_at(&net(), &second.public, &second.shares[v.participant()], T0 + 1).unwrap_err().code, ErrorCode::ResourceConflict);
+        assert_eq!(v.complete_user_rotation(&net(), &root(), T0 + DAY - 1).unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+    // W's current share still signs during the primary delay.
+    let mut ledgers = Ledgers::new();
+    sign(&all[..2], Some(&signer(prf_key(1), &view, 5)), "during", b"d", &slot(0), &mut ledgers).unwrap();
+    let committed: Vec<UserKeyView> = all.iter().map(|v| v.complete_user_rotation(&net(), &root(), T0 + DAY).unwrap()).collect();
+    assert!(committed.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(committed[0].user_point.as_slice(), prf_key(2).user_point().as_slice());
+    assert_eq!(committed[0].pending_rotation, None);
+    assert_eq!(committed[0].address_key, view.address_key);
+    for v in &all {
+        assert_eq!(v.accept_user_deal_at(&net(), &second.public, &second.shares[v.participant()], T0 + DAY).unwrap_err().code, ErrorCode::InvalidSignature);
+    }
+    let out = sign(&all[1..], Some(&signer(prf_key(2), &committed[0], 6)), "winner", b"w", &slot(1), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"w", &out.signature));
+}
+
+#[test]
+fn ac31_backup_recovery_waits_for_the_longer_delay_and_keeps_the_address() {
+    let (vs, dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let (view, deal) = enroll_with_backup(&all, &prf_key(1), ExitAuthority::default(), 3);
+
+    // The record names both key holders: W primary (can cancel), the backup secondary.
+    let b = view.backup.clone().unwrap();
+    assert_eq!((b.factor, b.exit, b.next_attempt, b.pending), (RecoveryFactor::SecondWallet, ExitAuthority::default(), 0, None));
+    assert_eq!(b.backup_point.as_slice(), backup_key().user_point().as_slice());
+    let user_id = user_participant_id(&root());
+    assert!(holds(&view, user_id.as_str(), KeyPower::Rotate) && holds(&view, user_id.as_str(), KeyPower::CancelRecovery));
+    assert!(holds(&view, &backup_holder(), KeyPower::Recover) && holds(&view, &backup_holder(), KeyPower::RestrictAgent));
+    // Independent: the dealt secret is a_u - a_backup + m_b, m_b = H_c("SW/backup-mask/v1" || root || a_backup).
+    let a_u = share_scalar(&[1; 32]);
+    let a_b = share_scalar(backup_secret().as_bytes());
+    let m_b = h_c("SW/backup-mask/v1", &[root().as_bytes(), &a_b.to_bytes()]);
+    assert_eq!(deal.public.mask_point.as_slice(), EdwardsPoint::mul_base(&m_b).compress().as_bytes());
+    assert_eq!(&deal.public.commitment.as_slice()[..32], EdwardsPoint::mul_base(&(a_u - a_b + m_b)).compress().as_bytes());
+
+    // Before any recovery W signs, and the backup's share is not the user share.
+    let user = signer(prf_key(1), &view, 1);
+    let mut ledgers = Ledgers::new();
+    sign(&all[..3], Some(&user), "before", b"before", &slot(0), &mut ledgers).unwrap();
+    assert_eq!(FrostEd25519UserSigner::new(backup_key(), view.clone(), Box::new(rng(2))).err().unwrap().code, ErrorCode::ScopeMismatch);
+
+    // The backup requests at T0 with a fresh proof; the 7-day delay starts.
+    let request = backup_key().sign_backup_request(&view, &mut rng(11)).unwrap();
+    let pending: Vec<UserKeyView> = all.iter().map(|v| v.request_backup_recovery(&net(), &root(), &request, T0).unwrap()).collect();
+    assert_eq!(pending[0].backup.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 0, ready_at: T0 + WEEK }));
+    let mask = backup_key().backup_unseal_mask(&view).unwrap();
+    assert_eq!(*mask, m_b.to_bytes());
+    // Nothing completes before the longer delay, not even after the primary's 24 h.
+    for now in [T0 + DAY, T0 + WEEK - 1] {
+        assert_eq!(vs[0].complete_backup_recovery(&net(), &root(), &mask, now).unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+    // W still signs during the delay.
+    sign(&all[..3], Some(&user), "during", b"during", &slot(1), &mut ledgers).unwrap();
+
+    // A committee change while the recovery is pending carries the sealed deal and the request.
+    let n1 = reshare_to_new_committee(&vs, &dkg);
+    let receivers: Vec<&FrostEd25519Provider> = vec![&vs[1], &vs[2], &vs[3], &n1];
+    let resharded: Vec<UserKeyView> = receivers.iter().map(|r| r.user_view(&net(), &root()).unwrap()).collect();
+    assert!(resharded.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(resharded[0].backup.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 0, ready_at: T0 + WEEK }));
+    assert_eq!(&resharded[0].backup.as_ref().unwrap().commitment.as_slice()[..32], &deal.public.commitment.as_slice()[..32], "the seal stays");
+
+    // After the delay the mask opens the seal: A_backup becomes the user point; the address stays.
+    let recovered: Vec<UserKeyView> = receivers.iter().map(|r| r.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect();
+    assert!(recovered.windows(2).all(|w| w[0] == w[1]));
+    let recovered = recovered[0].clone();
+    assert_eq!(recovered.address_key, view.address_key);
+    assert_eq!(recovered.user_point.as_slice(), backup_key().user_point().as_slice());
+    assert_eq!(&recovered.addend_commitment.as_slice()[..32], EdwardsPoint::mul_base(&(a_u - a_b)).compress().as_bytes());
+    assert_eq!(recovered.backup, None, "the backup is used up");
+    assert!(!holds(&recovered, &backup_holder(), KeyPower::Recover));
+
+    // The backup co-signs with any 3 of the new committee for the same address.
+    let restored = signer(backup_key(), &recovered, 20);
+    for (n, chosen) in [vec![&vs[1], &vs[2], &n1], vec![&vs[3], &n1, &vs[2]]].into_iter().enumerate() {
+        let out = sign(&chosen, Some(&restored), &format!("restored{n}"), b"recovered", &slot(10 + n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), b"recovered", &out.signature));
+    }
+    // The lost share is refused at aggregation and cannot pair with the new view.
+    let lost = signer(prf_key(1), &resharded[0], 21);
+    let err = sign(&[&vs[1], &vs[2], &n1], Some(&lost), "lost", b"lost", &slot(20), &mut ledgers).err().unwrap();
+    assert_eq!(err.code, ErrorCode::InvalidSignature);
+    assert!(err.detail.contains(lost.participant().as_str()), "{}", err.detail);
+    assert_eq!(FrostEd25519UserSigner::new(prf_key(1), recovered.clone(), Box::new(rng(22))).err().unwrap().code, ErrorCode::ScopeMismatch);
+    // The lost point is retired: rotating back to it is refused.
+    let back = backup_key().rotation_deal(&prf_key(1), &recovered, &mut rng(23)).unwrap();
+    assert_eq!(n1.accept_user_deal(&net(), &back.public, &back.shares[n1.participant()]).unwrap_err().code, ErrorCode::ResourceConflict);
+    // The backup cannot be used twice.
+    assert_eq!(n1.request_backup_recovery(&net(), &root(), &request, T0 + WEEK).unwrap_err().code, ErrorCode::PolicyDenied);
+}
+
+#[test]
+fn ac31_w_cancels_a_pending_backup_recovery_during_the_veto_delay() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let (view, _) = enroll_with_backup(&all, &prf_key(1), ExitAuthority::default(), 2);
+    let request0 = backup_key().sign_backup_request(&view, &mut rng(1)).unwrap();
+    let pending: Vec<UserKeyView> = all.iter().map(|v| v.request_backup_recovery(&net(), &root(), &request0, T0).unwrap()).collect();
+    assert_eq!(pending[0].backup.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 0, ready_at: T0 + WEEK }));
+
+    // Only W can veto: the backup's own key cannot cancel.
+    let by_backup = backup_key().sign_backup_cancel(&pending[0], &mut rng(2)).unwrap();
+    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &by_backup).unwrap_err().code, ErrorCode::InvalidSignature);
+    let veto = prf_key(1).sign_backup_cancel(&pending[0], &mut rng(3)).unwrap();
+    for v in &all {
+        assert_eq!(v.cancel_backup_recovery(&net(), &root(), &veto).unwrap().backup.unwrap().pending, None);
+    }
+    // Nothing completes, even long after the delay; the cancelled request cannot be replayed.
+    let mask = backup_key().backup_unseal_mask(&view).unwrap();
+    assert_eq!(vs[0].complete_backup_recovery(&net(), &root(), &mask, T0 + 30 * DAY).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(vs[0].request_backup_recovery(&net(), &root(), &request0, T0 + DAY).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::NotFound);
+
+    // W keeps signing; the backup stays enrolled and may ask again (attempt 1).
+    let current = vs[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(current.user_point, view.user_point);
+    assert_eq!(current.backup.as_ref().unwrap().next_attempt, 1);
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(prf_key(1), &current, 4)), "w", b"still mine", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"still mine", &out.signature));
+    let request1 = backup_key().sign_backup_request(&current, &mut rng(5)).unwrap();
+    let again = vs[0].request_backup_recovery(&net(), &root(), &request1, T0 + DAY).unwrap();
+    assert_eq!(again.backup.unwrap().pending, Some(PendingRecovery { attempt: 1, ready_at: T0 + DAY + WEEK }));
+}
+
+#[test]
+fn ac31_backup_delay_must_be_strictly_longer_than_the_primary_delay() {
+    assert_eq!(ExitAuthority::default(), ExitAuthority { primary_delay_seconds: DAY, backup_delay_seconds: WEEK });
+    let (vs, _) = network(3, 2);
+    let c = committee(&vs);
+    for (p, b) in [(DAY, DAY), (2 * DAY, DAY), (0, 0)] {
+        let exit = ExitAuthority { primary_delay_seconds: p, backup_delay_seconds: b };
+        let err = prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &exit, &root(), &c, 2, &mut rng(1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{p} / {b}");
+    }
+    // Only user-held factors can be the backup, and not W's own share.
+    for f in [RecoveryFactor::QuorumDecryptable, RecoveryFactor::FrostRepair, RecoveryFactor::CompanyEscrow] {
+        let err = prf_key(1).backup_deal(&backup_key(), f, &ExitAuthority::default(), &root(), &c, 2, &mut rng(1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied, "{f:?}");
+    }
+    assert_eq!(prf_key(1).backup_deal(&prf_key(1), RecoveryFactor::PasskeyPrf, &ExitAuthority::default(), &root(), &c, 2, &mut rng(1)).unwrap_err().code, ErrorCode::InvalidRequest);
+
+    // A tampered exit authority in an honest enrollment is refused and stores nothing:
+    // equal delays fail the order check; a still-ordered change fails W's signature.
+    let deal = prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &ExitAuthority::default(), &root(), &c, 2, &mut rng(2)).unwrap();
+    let reg = prf_key(1).register(&root(), &mut rng(3)).unwrap();
+    let enroll_at = |v: &FrostEd25519Provider, public: &BackupEnrollment, share: &[u8; 32]| v.register_user_with_recovery(&net(), &reg, None, Some((public, share)));
+    let mut equal = deal.public.clone();
+    equal.exit.backup_delay_seconds = DAY;
+    assert_eq!(enroll_at(&vs[0], &equal, &deal.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::InvalidRequest);
+    let mut shorter = deal.public.clone();
+    shorter.exit.backup_delay_seconds = DAY + 1;
+    assert_eq!(enroll_at(&vs[0], &shorter, &deal.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::InvalidSignature);
+    let mut other_kind = deal.public.clone();
+    other_kind.factor = RecoveryFactor::PasskeyPrf;
+    assert_eq!(enroll_at(&vs[0], &other_kind, &deal.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(enroll_at(&vs[0], &deal.public, &deal.shares[vs[1].participant()]).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(vs[0].user_view(&net(), &root()).unwrap_err().code, ErrorCode::NotFound);
+    // The honest enrollment is stored with the defaults.
+    assert_eq!(enroll_at(&vs[0], &deal.public, &deal.shares[vs[0].participant()]).unwrap().backup.unwrap().exit, ExitAuthority::default());
+}
+
+#[test]
+fn ac31_backup_recovery_is_refused_without_the_backup_factors_proof() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let exit = ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: WEEK };
+    let (view, deal) = enroll_with_backup(&all, &prf_key(1), exit, 2);
+    let b = view.backup.clone().unwrap();
+    let a_u = share_scalar(&[1; 32]);
+    let a_b = share_scalar(backup_secret().as_bytes());
+    let m_b = h_c("SW/backup-mask/v1", &[root().as_bytes(), &a_b.to_bytes()]);
+    let statement = |user_point: &Bytes, attempt: u64| recover_statement(&root(), &net(), &b.backup_point, user_point, &b.commitment, attempt);
+    // Independent encoding of the proof statement.
+    let independent =
+        lp(&[b"SW/recover/v1", b"ed25519", root().as_bytes(), NET.as_bytes(), b.backup_point.as_slice(), view.user_point.as_slice(), b.commitment.as_slice(), &0u64.to_be_bytes()]);
+    assert_eq!(statement(&view.user_point, 0), independent);
+    let refused = |proof: &Bytes| vs[0].request_backup_recovery(&net(), &root(), proof, T0).unwrap_err().code;
+
+    // No proof, garbage, W's own share, a key the quorum makes up.
+    assert_eq!(refused(&Bytes(Vec::new())), ErrorCode::InvalidSignature);
+    assert_eq!(refused(&Bytes(vec![0; 64])), ErrorCode::InvalidSignature);
+    assert_eq!(refused(&sign_raw(&a_u, &statement(&view.user_point, 0), 1)), ErrorCode::InvalidSignature);
+    assert_eq!(refused(&sign_raw(&Scalar::from_bytes_mod_order([77; 32]), &statement(&view.user_point, 0), 2)), ErrorCode::InvalidSignature);
+    // Forged with the backup's key: another context, another root id, a future attempt, the enrollment proof.
+    let register_context = lp(&[b"SW/register/v1", b"ed25519", root().as_bytes(), b.backup_point.as_slice()]);
+    assert_eq!(refused(&sign_raw(&a_b, &register_context, 3)), ErrorCode::InvalidSignature);
+    let other_root = recover_statement(&RootId::from_canonical_address("other-wallet").unwrap(), &net(), &b.backup_point, &view.user_point, &b.commitment, 0);
+    assert_eq!(refused(&sign_raw(&a_b, &other_root, 4)), ErrorCode::InvalidSignature);
+    assert_eq!(refused(&sign_raw(&a_b, &statement(&view.user_point, 1), 5)), ErrorCode::InvalidSignature);
+    assert_eq!(refused(&deal.public.backup_proof), ErrorCode::InvalidSignature);
+
+    // A backup that was not enrolled: another second wallet with a well-formed proof.
+    let stranger_secret = wallet_secret(52).0;
+    let stranger = UserShareKey::derive(&root(), &stranger_secret).unwrap();
+    assert_eq!(stranger.sign_backup_request(&view, &mut rng(6)).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(refused(&sign_raw(&share_scalar(stranger_secret.as_bytes()), &statement(&view.user_point, 0), 7)), ErrorCode::InvalidSignature);
+    // A user who enrolled no backup has nothing to request or complete.
+    let root2 = RootId::from_canonical_address("no-backup-wallet").unwrap();
+    let k2 = UserShareKey::derive(&root2, &ShareSecret::from_prf_output([2; 32])).unwrap();
+    let reg2 = k2.register(&root2, &mut rng(8)).unwrap();
+    let view2 = agreed(all.iter().map(|v| v.register_user(&net(), &reg2).unwrap()).collect());
+    assert_eq!(view2.backup, None);
+    assert!(view2.key_holders.iter().all(|h| !h.powers.contains(&KeyPower::Recover)));
+    assert_eq!(backup_key().sign_backup_request(&view2, &mut rng(9)).unwrap_err().code, ErrorCode::PolicyDenied);
+    for v in &all {
+        assert_eq!(v.request_backup_recovery(&net(), &root2, &deal.public.backup_proof, T0).unwrap_err().code, ErrorCode::PolicyDenied);
+        assert_eq!(v.complete_backup_recovery(&net(), &root2, &m_b.to_bytes(), T0 + 100 * DAY).unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+
+    // The quorum alone: t validators pooling their sealed shares learn a_u - a_backup + m_b only.
+    let sealed = pool(&deal.shares, 2);
+    assert_eq!(sealed, a_u - a_b + m_b);
+    assert_ne!(sealed, a_u - a_b);
+    // The company plus the quorum, for a user who also opted in to escrow: they rebuild a_u from the
+    // escrow dealing, but a_u minus the sealed value is a_backup - m_b, not the backup key.
+    let root3 = RootId::from_canonical_address("escrow-and-backup-wallet").unwrap();
+    let k3 = UserShareKey::derive(&root3, &ShareSecret::from_prf_output([3; 32])).unwrap();
+    let b3_secret = wallet_secret(53).0;
+    let b3 = UserShareKey::derive(&root3, &b3_secret).unwrap();
+    let edeal = k3.escrow_deal(&escrow_key(), &root3, &consent(), &committee(&vs), 2, &mut rng(10)).unwrap();
+    let bdeal = k3.backup_deal(&b3, RecoveryFactor::SecondWallet, &exit, &root3, &committee(&vs), 2, &mut rng(11)).unwrap();
+    let reg3 = k3.register(&root3, &mut rng(12)).unwrap();
+    for v in &all {
+        let e = (&edeal.public, &*edeal.shares[v.participant()]);
+        let bk = (&bdeal.public, &*bdeal.shares[v.participant()]);
+        v.register_user_with_recovery(&net(), &reg3, Some(e), Some(bk)).unwrap();
+    }
+    let view3 = vs[0].user_view(&net(), &root3).unwrap();
+    let a_u3 = h_c("SW/share/v1", &[root3.as_bytes(), &[3; 32]]);
+    let escrowed = pool(&edeal.shares, 2);
+    assert_eq!(EdwardsPoint::mul_base(&escrowed), point(reg3.user_point.as_slice()) - point(edeal.public.escrow_point.as_slice()), "a_u - a_esc");
+    let guess = a_u3 - pool(&bdeal.shares, 2);
+    let b3_point = view3.backup.as_ref().unwrap().backup_point.clone();
+    assert_ne!(EdwardsPoint::mul_base(&guess).compress().as_bytes(), b3_point.as_slice());
+    assert_eq!(EdwardsPoint::mul_base(&(h_c("SW/share/v1", &[root3.as_bytes(), b3_secret.as_bytes()]))).compress().as_bytes(), b3_point.as_slice());
+    let st3 = recover_statement(&root3, &net(), &b3_point, &view3.user_point, &view3.backup.as_ref().unwrap().commitment, 0);
+    assert_eq!(vs[0].request_backup_recovery(&net(), &root3, &sign_raw(&guess, &st3, 13), T0).unwrap_err().code, ErrorCode::InvalidSignature);
+    // Nothing above changed the record.
+    assert_eq!(vs[0].user_view(&net(), &root()).unwrap(), view);
+
+    // Freshness: a proof made before W rotates no longer verifies after.
+    let early = backup_key().sign_backup_request(&view, &mut rng(14)).unwrap();
+    let rot = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(15)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &rot.public, &rot.shares[v.participant()]).unwrap();
+    }
+    assert_eq!(refused(&early), ErrorCode::InvalidSignature);
+    // A W rotation to the backup point itself is refused, so the backup stays a separate factor.
+    let rotated = vs[0].user_view(&net(), &root()).unwrap();
+    let to_backup = prf_key(2).rotation_deal(&backup_key(), &rotated, &mut rng(16)).unwrap();
+    assert_eq!(vs[0].accept_user_deal(&net(), &to_backup.public, &to_backup.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::ResourceConflict);
+
+    // A fresh request; at completion a wrong mask, or the quorum's pooled value, does not open the seal.
+    let request = backup_key().sign_backup_request(&rotated, &mut rng(17)).unwrap();
+    for v in &all {
+        v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    for wrong in [Scalar::from_bytes_mod_order([5; 32]).to_bytes(), sealed.to_bytes()] {
+        assert_eq!(vs[0].complete_backup_recovery(&net(), &root(), &wrong, T0 + WEEK).unwrap_err().code, ErrorCode::ScopeMismatch);
+    }
+    let mask = backup_key().backup_unseal_mask(&rotated).unwrap();
+    let recovered: Vec<UserKeyView> = all.iter().map(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect();
+    assert!(recovered.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(recovered[0].address_key, view.address_key);
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(backup_key(), &recovered[0], 18)), "restored", b"r", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"r", &out.signature));
+    // Both earlier shares are now retired.
+    for (n, old) in [prf_key(1), prf_key(2)].into_iter().enumerate() {
+        let old = signer(old, if n == 0 { &view } else { &rotated }, 19 + n as u64);
+        assert_eq!(sign(&all[1..], Some(&old), &format!("old{n}"), b"o", &slot(1 + n as u64), &mut ledgers).err().unwrap().code, ErrorCode::InvalidSignature);
+    }
+}
+
+#[test]
+fn ac35_escrow_consent_is_withdrawn_only_with_the_user_share() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let deal = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 2, &mut rng(8)).unwrap();
+    let view = agreed(all.iter().map(|v| v.register_user_with_escrow(&net(), &reg, &deal.public, &deal.shares[v.participant()]).unwrap()).collect());
+    let user_id = user_participant_id(&root());
+    assert!(holds(&view, user_id.as_str(), KeyPower::WithdrawEscrow));
+    assert!(holds(&view, HOLDER, KeyPower::Recover));
+    let request = escrow_key().sign_escrow_request(&view, &mut rng(9)).unwrap();
+    for v in &all {
+        v.request_escrow_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    let pending = vs[0].user_view(&net(), &root()).unwrap();
+
+    // The holder cannot withdraw the user's consent, nor can a share the user rotated away from.
+    let by_holder = escrow_key().sign_escrow_withdrawal(&pending, &mut rng(10)).unwrap();
+    assert_eq!(vs[0].withdraw_escrow_consent(&net(), &root(), &by_holder).unwrap_err().code, ErrorCode::InvalidSignature);
+    let rot = prf_key(1).rotation_deal(&prf_key(2), &pending, &mut rng(11)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &rot.public, &rot.shares[v.participant()]).unwrap();
+    }
+    let rotated = vs[0].user_view(&net(), &root()).unwrap();
+    let stale = prf_key(1).sign_escrow_withdrawal(&rotated, &mut rng(12)).unwrap();
+    assert_eq!(vs[0].withdraw_escrow_consent(&net(), &root(), &stale).unwrap_err().code, ErrorCode::InvalidSignature);
+
+    // W withdraws: the dealing is erased, the pending recovery ends, the holder leaves the record.
+    let withdrawal = prf_key(2).sign_escrow_withdrawal(&rotated, &mut rng(13)).unwrap();
+    let after: Vec<UserKeyView> = all.iter().map(|v| v.withdraw_escrow_consent(&net(), &root(), &withdrawal).unwrap()).collect();
+    assert!(after.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(after[0].escrow, None);
+    assert!(!holds(&after[0], HOLDER, KeyPower::Recover));
+    assert!(!holds(&after[0], user_id.as_str(), KeyPower::WithdrawEscrow) && !holds(&after[0], user_id.as_str(), KeyPower::CancelRecovery));
+    assert_eq!(after[0].address_key, view.address_key);
+    for v in &all {
+        assert_eq!(v.request_escrow_recovery(&net(), &root(), &request, T0 + DAY).unwrap_err().code, ErrorCode::PolicyDenied);
+        assert_eq!(v.complete_escrow_recovery(&net(), &root(), T0 + 100 * DAY).unwrap_err().code, ErrorCode::PolicyDenied);
+        assert_eq!(v.withdraw_escrow_consent(&net(), &root(), &withdrawal).unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+    assert_eq!(escrow_key().sign_escrow_request(&after[0], &mut rng(14)).unwrap_err().code, ErrorCode::PolicyDenied);
+    // Opting back in is impossible: escrow exists at enrollment only.
+    assert_eq!(vs[0].register_user_with_escrow(&net(), &reg, &deal.public, &deal.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::ResourceConflict);
+
+    // Under an agent capability the share is the agent's: it cannot remove the user's escrow path.
+    let root2 = RootId::from_canonical_address("agent-wallet").unwrap();
+    let k2 = UserShareKey::derive(&root2, &ShareSecret::from_prf_output([4; 32])).unwrap();
+    let deal2 = k2.escrow_deal(&escrow_key(), &root2, &consent(), &committee(&vs), 2, &mut rng(15)).unwrap();
+    let reg2 = k2.register(&root2, &mut rng(16)).unwrap();
+    for v in &all {
+        v.register_user_with_escrow(&net(), &reg2, &deal2.public, &deal2.shares[v.participant()]).unwrap();
+    }
+    let cap = AgentCapability { networks: vec![NetworkId::unchecked(DEVNET)], max_sessions: 5 };
+    let sig = k2.sign_agent_capability(&root2, &cap, &mut rng(17)).unwrap();
+    for v in &all {
+        v.grant_agent_capability(&net(), &root2, &cap, &sig).unwrap();
+    }
+    let view2 = vs[0].user_view(&net(), &root2).unwrap();
+    assert!(!holds(&view2, user_participant_id(&root2).as_str(), KeyPower::WithdrawEscrow));
+    let by_agent = k2.sign_escrow_withdrawal(&view2, &mut rng(18)).unwrap();
+    assert_eq!(vs[0].withdraw_escrow_consent(&net(), &root2, &by_agent).unwrap_err().code, ErrorCode::PolicyDenied);
+    assert!(vs[0].user_view(&net(), &root2).unwrap().escrow.is_some());
+}
+
+/// No ETO acceptance criterion was assigned to agent capability lowering
+/// and revocation; this test is named by behavior.
+#[test]
+fn agent_capability_is_lowered_or_revoked_only_with_the_backup_factor() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let exit = ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: WEEK };
+    let (_, _) = enroll_with_backup(&all, &prf_key(1), exit, 2);
+    let dev = NetworkId::unchecked(DEVNET);
+    let main = NetworkId::unchecked("solana-mainnet");
+    let cap = AgentCapability { networks: vec![dev.clone(), main.clone()], max_sessions: 3 };
+    let sig = prf_key(1).sign_agent_capability(&root(), &cap, &mut rng(1)).unwrap();
+    for v in &all {
+        v.grant_agent_capability(&net(), &root(), &cap, &sig).unwrap();
+    }
+    let view = vs[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(view.agent, Some(AgentView { capability: cap.clone(), revoked: false }));
+    let change = |v: &FrostEd25519Provider, c: &AgentCapabilityChange, s: &Bytes| v.change_agent_capability(&net(), &root(), c, s);
+
+    // The agent holds W's share; that share cannot lower (or touch) the cap.
+    let lower = AgentCapabilityChange::Lower(AgentCapability { networks: vec![dev.clone()], max_sessions: 1 });
+    let by_agent = prf_key(1).sign_agent_change(&view, &lower, &mut rng(2)).unwrap();
+    assert_eq!(change(&vs[0], &lower, &by_agent).unwrap_err().code, ErrorCode::InvalidSignature);
+    // The backup cannot widen it, and a no-op change is refused.
+    for (wider, code) in [
+        (AgentCapability { networks: vec![dev.clone(), main.clone()], max_sessions: 4 }, ErrorCode::PolicyDenied),
+        (AgentCapability { networks: vec![dev.clone(), NetworkId::unchecked("solana-testnet")], max_sessions: 3 }, ErrorCode::PolicyDenied),
+        (AgentCapability { networks: vec![main.clone(), dev.clone()], max_sessions: 3 }, ErrorCode::InvalidRequest),
+    ] {
+        let c = AgentCapabilityChange::Lower(wider);
+        assert_eq!(change(&vs[0], &c, &backup_key().sign_agent_change(&view, &c, &mut rng(3)).unwrap()).unwrap_err().code, code);
+    }
+    // The backup lowers it to devnet and one session; the signature cannot be replayed.
+    let by_backup = backup_key().sign_agent_change(&view, &lower, &mut rng(4)).unwrap();
+    for v in &all {
+        assert_eq!(change(v, &lower, &by_backup).unwrap().agent.unwrap().capability, AgentCapability { networks: vec![dev.clone()], max_sessions: 1 });
+    }
+    assert_eq!(change(&vs[0], &lower, &by_backup).unwrap_err().code, ErrorCode::InvalidSignature);
+    let agent = signer(prf_key(1), &view, 5);
+    let mut ledgers = Ledgers::new();
+    let mainnet = NativeNonceSlot { network: main.clone(), ..slot(0) };
+    assert_eq!(sign(&all[..2], Some(&agent), "main", b"m", &mainnet, &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
+    sign(&all[..2], Some(&agent), "one", b"m", &slot(0), &mut ledgers).unwrap();
+    assert_eq!(sign(&all[..2], Some(&agent), "two", b"m", &slot(1), &mut ledgers).err().unwrap().code, ErrorCode::BudgetExceeded);
+
+    // Revoke: every session of the agent's share is refused, and the record drops the agent.
+    let lowered = vs[0].user_view(&net(), &root()).unwrap();
+    let revoke = backup_key().sign_agent_change(&lowered, &AgentCapabilityChange::Revoke, &mut rng(6)).unwrap();
+    for v in &all {
+        let after = change(v, &AgentCapabilityChange::Revoke, &revoke).unwrap();
+        assert!(after.agent.unwrap().revoked);
+        assert!(after.key_holders.iter().all(|h| !h.holder.starts_with("agent")));
+    }
+    assert_eq!(sign(&all[1..], Some(&agent), "revoked", b"m", &slot(2), &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
+    assert_eq!(change(&vs[0], &AgentCapabilityChange::Revoke, &revoke).unwrap_err().code, ErrorCode::ResourceConflict);
+    // The revocation follows the share when the agent rotates away to a key of its own.
+    let revoked = vs[0].user_view(&net(), &root()).unwrap();
+    let escape = prf_key(1).rotation_deal(&prf_key(5), &revoked, &mut rng(7)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &escape.public, &escape.shares[v.participant()]).unwrap();
+    }
+    let escaped = vs[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(sign(&all[..2], Some(&signer(prf_key(5), &escaped, 8)), "escaped", b"m", &slot(3), &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
+
+    // Only a backup recovery ends it, and the revoked agent's share cannot veto that recovery.
+    let request = backup_key().sign_backup_request(&escaped, &mut rng(9)).unwrap();
+    for v in &all {
+        v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    let pending = vs[0].user_view(&net(), &root()).unwrap();
+    assert!(!holds(&pending, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
+    let veto = prf_key(5).sign_backup_cancel(&pending, &mut rng(10)).unwrap();
+    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::PolicyDenied);
+    let mask = backup_key().backup_unseal_mask(&escaped).unwrap();
+    let recovered: Vec<UserKeyView> = all.iter().map(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect();
+    assert_eq!(recovered[0].agent, None);
+    let restored = signer(backup_key(), &recovered[0], 11);
+    for (n, s) in [slot(4), NativeNonceSlot { network: main, ..slot(5) }].iter().enumerate() {
+        let out = sign(&all[..2], Some(&restored), &format!("free{n}"), b"free", s, &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), b"free", &out.signature));
+    }
+
+    // Without an enrolled backup, nothing can lower a capability.
+    let root2 = RootId::from_canonical_address("agent-no-backup").unwrap();
+    let k2 = UserShareKey::derive(&root2, &ShareSecret::from_prf_output([6; 32])).unwrap();
+    let reg2 = k2.register(&root2, &mut rng(12)).unwrap();
+    let sig2 = k2.sign_agent_capability(&root2, &cap, &mut rng(13)).unwrap();
+    for v in &all {
+        v.register_user(&net(), &reg2).unwrap();
+        v.grant_agent_capability(&net(), &root2, &cap, &sig2).unwrap();
+    }
+    let err = vs[0].change_agent_capability(&net(), &root2, &AgentCapabilityChange::Revoke, &sig2).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicyDenied);
 }
