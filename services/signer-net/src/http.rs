@@ -90,6 +90,7 @@ impl NodeApi {
         Router::new()
             .route("/v1/node/log", get(log).options(preflight))
             .route("/v1/node/approvals", post(approve).options(preflight))
+            .route("/v1/node/approvals/{intent_id}", get(approvals).options(preflight))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(api.clone(), security_headers))
             .with_state(api)
@@ -196,6 +197,40 @@ async fn log(
     .await
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::AuthorityUnavailable))??;
     Ok(Json(page).into_response())
+}
+
+/// `GET /v1/node/approvals/{intent_id}`: the approvals recorded for one
+/// intent on the finalized log (RFC 0003 §13.2), as of the follower's latest
+/// finalized floor.
+///
+/// Any node credential may read. Answers 200 with
+/// `{"floor": {height, digest}, "approvals": [RecordedApproval]}`, ordered by
+/// credential id (empty when none are recorded), 400 for a malformed intent
+/// id, and 503 before the follower has finalized anything. The test
+/// `services/signer-net/tests/consensus.rs::four_replicas_and_late_keyless_signer_finalize_catch_up_and_reopen` reads both grants back.
+async fn approvals(
+    State(api): State<Arc<NodeApi>>,
+    headers: HeaderMap,
+    axum::extract::Path(intent_id): axum::extract::Path<String>,
+) -> Result<Response, ApiError> {
+    api.credential(&headers)?;
+    let intent_id = IntentId::new(intent_id).ok_or(ApiError(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest))?;
+    if api.progress.has_changed().is_err() {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
+    }
+    let snapshot = api.progress.borrow().clone();
+    if snapshot.floor.height == 0 {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::RecoveryRequired));
+    }
+    let recorded: Vec<_> = snapshot
+        .state
+        .authority
+        .ordered_approvals
+        .as_ref()
+        .and_then(|a| a.grants.get(&intent_id))
+        .map(|grants| grants.values().cloned().collect())
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({ "floor": { "height": snapshot.floor.height, "digest": snapshot.floor.digest }, "approvals": recorded })).into_response())
 }
 
 async fn approve(State(api): State<Arc<NodeApi>>, request: Request) -> Result<Response, ApiError> {

@@ -30,9 +30,14 @@ unsafe fn libc_kill(pid: i32) {
 }
 
 fn spawn(dir: &Path, name: &'static str) -> Node {
+    spawn_with(dir, name, &[])
+}
+
+fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
     let child = oic_node()
         .args(["run", "--dir"])
         .arg(dir)
+        .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -68,7 +73,13 @@ fn provisioned_topology_converges_across_real_processes() {
     // prove convergence. The production profile shares one IP here, so the
     // per-IP handshake quota and cooldown dominate startup time.
     let started = Instant::now();
-    let _signers: Vec<Node> = (0..3).map(|i| spawn(&base.join(format!("node-{i}")), "signer")).collect();
+    let operator = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let _signers: Vec<Node> = (0..3)
+        .map(|i| {
+            let extra: &[&str] = if i == 0 { &["--operator-listen", &operator] } else { &[] };
+            spawn_with(&base.join(format!("node-{i}")), "signer", extra)
+        })
+        .collect();
     let authority = spawn(&base.join("node-4"), "authority");
     let check = oic_node()
         .args(["run", "--check", "--check-budget", "600", "--dir"])
@@ -77,6 +88,18 @@ fn provisioned_topology_converges_across_real_processes() {
         .expect("run the gateway check");
     assert!(check.success(), "the topology did not converge");
     println!("topology converged across real processes in {}ms", started.elapsed().as_millis());
+
+    // RFC 0003 §13.2 / §8.1: signer 0's operator API reports what its core
+    // measured, refuses a missing token, and the authority snapshot is sealed.
+    let token = std::fs::read_to_string(base.join("node-0/operator.token")).unwrap();
+    let (status, body) = http_get(&operator, "/v1/node/health", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"signer_core\"") && body.contains("\"halted\":false"), "{body}");
+    assert_eq!(http_get(&operator, "/v1/node/health", None).0, 401);
+    let (status, metrics) = http_get(&operator, "/v1/node/metrics", Some(&token));
+    assert!(status == 200 && metrics.contains("oic_transport_handshake_failures_total"), "{metrics}");
+    let snapshot = std::fs::read(base.join("node-4/authority.json")).unwrap();
+    assert!(snapshot.starts_with(b"OIC/SEALED"), "the authority snapshot is not sealed at rest");
 
     // Loss drill, part 1: a cleanly stopped signer must NOT be able to
     // rejoin on its own. Signer::open bumps the persisted instance
@@ -162,4 +185,17 @@ fn provisioned_topology_converges_across_real_processes() {
         };
         assert!(status.success(), "{} exited uncleanly: {status}", node.name);
     }
+}
+
+/// One HTTP/1.1 GET over a plain socket; returns the status and body.
+fn http_get(address: &str, path: &str, token: Option<&str>) -> (u16, String) {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to the operator API");
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body = response.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    (status, body)
 }

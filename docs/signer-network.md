@@ -194,9 +194,13 @@ each accepted floor outside the signer's rollback domain.
 The current runtime pins one committee and execution registry. It refuses raw D1
 reservation and observation commands; a proposer's claimed Allow or settlement is
 not chain evidence. Ordered roster activation, committee handoff, verified chain
-observations, encrypted deployment storage, and production qualification remain
-unfinished. Commonware journals contain confidential candidates and grants; these
-libraries do not encrypt those journals themselves.
+observations, and production qualification remain unfinished. Class C data is
+encrypted at rest (`oic-at-rest`, XChaCha20-Poly1305 under a per-node 0600
+`storage.key`) in the D1 authority snapshot (`FileAuthorityStore::open_sealed`)
+and the gateway content store (`oic_service_signer_net::content`). The D2
+Commonware journals still contain confidential candidates and grants in
+plaintext, and the coordinator's `FileOperationStore` holds only identifiers
+and hashes.
 
 ## Public extensions are bounded host capabilities
 

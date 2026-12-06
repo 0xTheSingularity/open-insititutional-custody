@@ -3,6 +3,8 @@
 //! coordinator/client calls in `spawn_blocking`, not on this bridge's reactor.
 
 pub mod consensus;
+pub mod content;
+pub mod operator;
 pub mod http;
 pub mod witness;
 

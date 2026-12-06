@@ -197,6 +197,8 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;
         files::write_secret(&dir.join("transport.key"), &transport_keys[index].to_bytes())?;
         files::write_secret(&dir.join("net-audit.key"), &net_audit_keys[index].to_bytes())?;
+        // Bearer token for the operator node API (`run --operator-listen`).
+        files::write_secret(&dir.join("operator.token"), hex::encode(random_secret()).as_bytes())?;
         match files::role_of(index) {
             Role::Signer => {
                 files::write_secret(&dir.join("sealing.key"), &sealing[index])?;
@@ -209,8 +211,13 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             }
             Role::Authority => {
                 files::write_secret(&dir.join("authority.key"), &authority_key.to_bytes())?;
+                // Seals the authority snapshot (Class C) at rest.
+                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
             }
-            Role::Gateway => {}
+            Role::Gateway => {
+                // Seals the gateway content store (Class C) at rest.
+                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+            }
         }
     }
     // DEVELOPMENT ONLY: keep the admin credential keys beside the topology

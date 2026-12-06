@@ -70,6 +70,12 @@ enum Cmd {
         /// the surviving nodes still serve after a signer loss.
         #[arg(long, default_value_t = provision::SIGNERS)]
         check_require: usize,
+        /// Serve the operator node API (RFC 0003 §13.2: health, metrics,
+        /// roster, sessions, halt, audit export, gateway intake) on this
+        /// address, authenticated by the bearer token in `operator.token`.
+        /// Bind it to an operator network, never the P2P address.
+        #[arg(long)]
+        operator_listen: Option<std::net::SocketAddr>,
     },
     /// DEVELOPMENT ONLY: stage the next roster epoch so stopped signers can
     /// rejoin. Pins each signer's next instance generation, signs the update
@@ -89,15 +95,18 @@ enum Cmd {
 }
 
 fn main() -> std::process::ExitCode {
-    // Transport diagnostics land on stderr; RUST_LOG picks the level.
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
+    // Transport diagnostics land on stderr; RUST_LOG picks the level. The
+    // handshake-failure counter has its own filter, so it counts whatever
+    // level is printed (RFC 0003 §9).
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+    tracing_subscriber::registry()
+        .with(oic_node::handshake_failure_layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(tracing_subscriber::EnvFilter::from_default_env()))
         .init();
     let result = match Cli::parse().command {
         Cmd::Provision { out, address } => provision::provision(&out, &address, wall_clock()),
-        Cmd::Run { dir, check, check_budget, check_require } => {
-            run(&dir, check, Duration::from_secs(check_budget), check_require)
+        Cmd::Run { dir, check, check_budget, check_require, operator_listen } => {
+            run(&dir, check, Duration::from_secs(check_budget), check_require, operator_listen)
         }
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
         Cmd::Core { dir } => corerun::run(&dir),
@@ -115,7 +124,7 @@ fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs())
 }
 
-fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) -> OicResult<()> {
+fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize, operator_listen: Option<std::net::SocketAddr>) -> OicResult<()> {
     let config = files::read_config(dir)?;
     if check && (config.role != Role::Gateway || config.index != provision::GATEWAY) {
         return Err(OicError::invalid_request("--check runs on the gateway node"));
@@ -164,6 +173,7 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) ->
     };
     // The network process keeps its own signed journal (peer blocks, roster
     // applied), under a key distinct from the signer-core audit key.
+    let operator_core = core_client.clone();
     let journal: Arc<dyn oic_audit::AuditLog> = Arc::new(oic_audit::FileAuditLog::open(
         dir.join("net-audit"),
         Some(0),
@@ -193,10 +203,14 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) ->
                 transport_key,
                 generation,
                 build_hash,
-                journal: Some(journal),
+                journal: Some(journal.clone()),
             },
         )?;
         let sender = transport.sender();
+        let operator = match operator_listen {
+            Some(address) => Some(operator_api(&dir, role, address, transport.stats_reader(), journal, operator_core.clone()).await?),
+            None => None,
+        };
         let (bridge, gateway) = Bridge::new(transport, 0, core_client, authority_handler);
         let (stop, stopped) = oneshot::channel();
         let bridge_task = tokio::spawn(bridge.run(stopped));
@@ -224,6 +238,9 @@ fn run(dir: &Path, check: bool, check_budget: Duration, check_require: usize) ->
         eprintln!("oic-node: {node_id} stopping");
         let _ = stop.send(());
         let _ = bridge_task.await;
+        if let Some(operator) = operator {
+            operator.abort();
+        }
         if role == Role::Signer {
             let _ = std::fs::write(dir.join("stop"), []);
         }
@@ -310,7 +327,8 @@ fn converged(gateway: &oic_service_signer_net::Gateway, sender: &oic_node::SendH
 
 fn authority_handler(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, node_id: &NodeId) -> OicResult<AuthorityHandler> {
     let authority_key = SigningKey::from_bytes(&files::read_key32(dir, "authority.key")?);
-    let store = Arc::new(FileAuthorityStore::open(dir.join("authority.json"), None)?);
+    // Intents, grants, and policy in the snapshot are Class C: sealed at rest (RFC 0003 §8.1).
+    let store = Arc::new(FileAuthorityStore::open_sealed(dir.join("authority.json"), None, oic_at_rest::AtRestKey::load(dir.join("storage.key"))?)?);
     let fence = store.read(|s| s.fence_token)?;
     let authority = Arc::new(Authority::open(
         store,
@@ -344,6 +362,41 @@ fn authority_handler(dir: &Path, roster: &SignedRoster, admins: &AdminTrust, nod
         // Decoding is the server's job; this closure only routes.
         let _ = AuthorityRequest::decode(frame, 0, MAX_BODY_LEN);
         AuthorityRpcServer::new(authority.as_ref(), &roster, &node_id)?.handle(from, frame)
+    }))
+}
+
+/// Start the operator node API for this node on `address`. A signer serves
+/// its signer-core's status, sessions, and halt; a gateway also opens its
+/// sealed content store under `storage.key`.
+async fn operator_api(
+    dir: &Path,
+    role: Role,
+    address: std::net::SocketAddr,
+    stats: oic_node::StatsReader,
+    journal: Arc<dyn oic_audit::AuditLog>,
+    core: Option<ipc::Client>,
+) -> OicResult<tokio::task::JoinHandle<()>> {
+    let token = files::read_private(dir, "operator.token")?;
+    let mut api = oic_service_signer_net::operator::OperatorApi::new(stats.clone(), journal.clone(), vec![oic_canonical_encoding::sha256(&token)])?;
+    if let Some(core) = core {
+        api = api.with_signer_core(core);
+    }
+    if role == Role::Gateway {
+        let store = oic_service_signer_net::content::ContentStore::open(
+            dir.join("content"),
+            oic_at_rest::AtRestKey::load(dir.join("storage.key"))?,
+            stats.roster().clone(),
+            stats.node_id().clone(),
+            journal,
+        )?;
+        api = api.with_content(Arc::new(store));
+    }
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|e| OicError::internal(format!("binding the operator API on {address}: {e}")))?;
+    let router = api.router();
+    Ok(tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
     }))
 }
 

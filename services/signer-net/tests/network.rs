@@ -511,6 +511,7 @@ struct Network {
     sender: oic_node::SendHandle,
     authority_sender: oic_node::SendHandle,
     signer_senders: Vec<oic_node::SendHandle>,
+    stats: Vec<oic_node::StatsReader>,
     runtime: tokio::runtime::Handle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -536,6 +537,16 @@ impl Network {
                 let mut stops = Vec::new();
                 let mut signer_senders = Vec::new();
                 let mut gateway_parts = None;
+                let measured: Vec<(Epoch, Hash32)> = (0..placeholders.len())
+                    .map(|index| match clients.get(index) {
+                        Some(core) => {
+                            let status = core.status().unwrap();
+                            (status.generation, status.build_hash)
+                        }
+                        None => oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap(),
+                    })
+                    .collect();
+                let mut stats = Vec::new();
                 for (index, placeholder) in placeholders.into_iter().enumerate() {
                     let hash = roster_hash(&roster.body).unwrap();
                     // `roster` reserved this port. Hold it until just before
@@ -558,14 +569,17 @@ impl Network {
                             now: now(),
                             node_id: node_id(index),
                             transport_key: key(120 + index as u8),
-                            generation: oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap().0,
-                            build_hash: oic_node::unmeasured_identity(&roster, &node_id(index)).unwrap().1,
+                            // Signer net processes advertise what their own
+                            // signer-core measured (RFC 0003 §7, §13.3 Hello).
+                            generation: measured[index].0,
+                            build_hash: measured[index].1,
                             journal: None,
                         },
                         PaddingProfile::Disabled,
                     )
                     .unwrap();
                     let send = transport.sender();
+                    stats.push(transport.stats_reader());
                     if index < 3 {
                         signer_senders.push(send.clone());
                     }
@@ -623,6 +637,7 @@ impl Network {
                                 gateway_sender,
                                 send,
                                 std::mem::take(&mut signer_senders),
+                                std::mem::take(&mut stats),
                                 tokio::runtime::Handle::current(),
                             ))
                             .unwrap();
@@ -638,13 +653,14 @@ impl Network {
             });
             fs::remove_dir_all(storage).unwrap();
         });
-        let (gateway, sender, authority_sender, signer_senders, runtime) =
+        let (gateway, sender, authority_sender, signer_senders, stats, runtime) =
             receive.recv_timeout(Duration::from_secs(20)).unwrap();
         Self {
             gateway,
             sender,
             authority_sender,
             signer_senders,
+            stats,
             runtime,
             stop: Some(stop),
             thread: Some(thread),
@@ -937,7 +953,10 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
             .message_or_digest
             .as_slice(),
     );
+    operator_api_reads_and_halts_the_idle_signer(&harness, &issued.envelope.body.signer_session_id);
     let reports = harness.finish();
+    // The halt over the node API reached signer-core's own journal.
+    assert!(reports[2].audit.iter().any(|event| event.body.action == "node.halted"));
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
     for report in &reports[..2] {
         let release = report
@@ -1079,4 +1098,90 @@ fn lost_committed_release_reply_times_out_without_retry_abort_or_signer_output()
         outstanding(&world, &sol.chain.asset.asset_id).0,
         reports.iter().map(shares).collect::<Vec<_>>()
     );
+}
+
+/// RFC 0003 §13.2 over the D1 operator API of signer node 2, which did not
+/// take part in the signing: health and metrics show what its real
+/// signer-core process measured, the halt is applied by that process, and
+/// every route refuses a request without the operator token.
+fn operator_api_reads_and_halts_the_idle_signer(harness: &Harness, other_session: &SigningSessionId) {
+    use oic_service_signer_core::{HaltBody, SignedHalt, halt_hash};
+    use oic_service_signer_net::operator::OperatorApi;
+    use tower::ServiceExt as _;
+    const TOKEN: &str = "operator-token-for-the-network-test-0123456789";
+    let journal = Arc::new(
+        FileAuditLog::open(
+            harness._dir.path().join("net-audit-2"),
+            Some(0),
+            AuditLogConfig::new(KeyId::unchecked("net-audit-2"), key(240), Arc::new(ManualClock::new(NOW))),
+        )
+        .unwrap(),
+    );
+    journal.append("node-2", "node.roster_applied", BTreeMap::new(), Epoch(0), "").unwrap();
+    let router = OperatorApi::new(harness.network.stats[2].clone(), journal, vec![sha256(TOKEN.as_bytes())])
+        .unwrap()
+        .with_signer_core(harness.cores[2].client())
+        .router();
+    let call = |method: &str, path: &str, token: Option<&str>, body: Option<String>| {
+        let mut request = axum::http::Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = harness
+            .network
+            .runtime
+            .block_on(router.clone().oneshot(request.body(axum::body::Body::from(body.unwrap_or_default())).unwrap()))
+            .unwrap();
+        let status = response.status();
+        let bytes = harness.network.runtime.block_on(axum::body::to_bytes(response.into_body(), 1 << 22)).unwrap();
+        (status, bytes)
+    };
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    for path in ["/v1/node/health", "/v1/node/metrics", "/v1/node/roster", "/v1/node/audit/export"] {
+        assert_eq!(call("GET", path, None, None).0, axum::http::StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(call("GET", path, Some("wrong-token-that-is-long-enough-0123456789"), None).0, axum::http::StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = call("GET", "/v1/node/health", Some(TOKEN), None);
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let health = json(&body);
+    assert_eq!(health["node_id"], "node-2");
+    assert_eq!(health["signer_core"]["halted"], false);
+    // The build the core measured from its linked adapter, not a roster value it was told.
+    assert_eq!(health["signer_core"]["build_hash"], oic_adapter_solana::verifier_build_hash().to_hex());
+    assert!(health["transport"]["converged_peers"].as_array().unwrap().iter().any(|peer| peer == "node-3"));
+    let (_, roster) = call("GET", "/v1/node/roster", Some(TOKEN), None);
+    assert_eq!(json(&roster)["roster_hash"], roster_hash(&harness.roster.body).unwrap().to_hex());
+    let (_, export) = call("GET", "/v1/node/audit/export?after=0&limit=10", Some(TOKEN), None);
+    assert_eq!(json(&export)["events"][0]["body"]["action"], "node.roster_applied");
+    // Node 2 never opened the session the other two signed.
+    assert_eq!(call("GET", &format!("/v1/node/sessions/{other_session}"), Some(TOKEN), None).0, axum::http::StatusCode::NOT_FOUND);
+    let body = HaltBody {
+        institution_id: inst(),
+        environment_id: env_id(),
+        node_id: node_id(2),
+        roster_epoch: 0,
+        sequence: 1,
+        halted: true,
+        issued_at: UnixSeconds(NOW),
+        expires_at: UnixSeconds(NOW + 30),
+    };
+    let signed = |signer: u8| {
+        serde_json::to_string(&SignedHalt {
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key(signer).sign(halt_hash(&body).unwrap().as_ref()).to_bytes().to_vec().into() },
+            body: body.clone(),
+        })
+        .unwrap()
+    };
+    assert_eq!(call("POST", "/v1/node/halt", None, Some(signed(222))).0, axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(221))).0, axum::http::StatusCode::FORBIDDEN, "another node's operator key");
+    let (status, halted) = call("POST", "/v1/node/halt", Some(TOKEN), Some(signed(222)));
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(json(&halted)["halted"], true);
+    assert_eq!(json(&call("GET", "/v1/node/health", Some(TOKEN), None).1)["signer_core"]["halted"], true);
+    let (_, metrics) = call("GET", "/v1/node/metrics", Some(TOKEN), None);
+    let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+    assert!(metrics.contains("oic_signer_halted 1"), "{metrics}");
+    assert!(metrics.contains("oic_transport_malformed_frames_total"));
+    // A gateway-only route on a signer answers 404, not a fabricated store.
+    assert_eq!(call("POST", "/v1/node/requests", Some(TOKEN), Some("{}".into())).0, axum::http::StatusCode::NOT_FOUND);
 }

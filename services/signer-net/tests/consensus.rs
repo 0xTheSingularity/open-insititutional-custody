@@ -421,6 +421,19 @@ fn four_replicas_and_late_keyless_signer_finalize_catch_up_and_reopen() {
         })
         .await;
         println!("authenticated HTTP approval intake rejects wrong scopes/origins/signatures; real Simplex finalized both accepted grants");
+        // RFC 0003 §13.2: GET /v1/node/approvals/{intent_id} reads both back from the finalized state.
+        let Command::Authority(inner) = &approvals[0] else { unreachable!() };
+        let AuthorityCommand::Approve { grant, .. } = inner.as_ref() else { unreachable!() };
+        let read_path = format!("/v1/node/approvals/{}", grant.body.intent_id);
+        let response = node_request(&api, "GET", &read_path, Some(READER_TOKEN), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(body["approvals"].as_array().unwrap().len(), 2);
+        assert!(body["floor"]["height"].as_u64().unwrap() > 0);
+        assert_eq!(node_request(&api, "GET", &read_path, None, None).await.status(), StatusCode::UNAUTHORIZED);
+        let none = node_request(&api, "GET", "/v1/node/approvals/intent-never-registered", Some(READER_TOKEN), None).await;
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(none.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert!(body["approvals"].as_array().unwrap().is_empty());
         hosts[0].runtime().proposer.as_ref().unwrap().submit(vec![Command::Reserve(Box::new(proof.clone()))]).unwrap();
         wait_for(|| hosts.iter().all(|host| host.runtime().progress.borrow().state.authority.reservations.len() == 1)).await;
         for host in &hosts {
