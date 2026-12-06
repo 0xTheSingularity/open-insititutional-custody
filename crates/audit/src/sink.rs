@@ -14,21 +14,34 @@ use std::sync::Arc;
 
 /// `SHA256("OIC/AUDIT_OBJECT/v1" || CanonicalEncode((kind, id)))`: the
 /// commitment used for objects an authority event names only by identifier.
+///
+/// Use it to recompute an audit event's `object_commitments` entry from a
+/// known identifier, for example to find every event about one reservation.
 pub fn object_commitment(kind: &str, id: &str) -> OicResult<Hash32> {
     domain_hash(audit_domains::AUDIT_OBJECT, &(kind, id))
 }
 
 /// `SHA256("OIC/AUTHORITY_EVENT/v1" || CanonicalEncode(event))`.
+///
+/// Stored under the `authority_event` key of every entry that
+/// [`authority_event_entry`] builds, so a holder of the full authority event
+/// can prove which audit event recorded it.
 pub fn authority_event_commitment(event: &AuthorityEvent) -> OicResult<Hash32> {
     domain_hash(audit_domains::AUTHORITY_EVENT, event)
 }
 
-/// The audit entry one authority event maps to.
+/// The audit entry one authority event maps to. Build it with
+/// [`authority_event_entry`]; its fields are the arguments to
+/// [`AuditLog::append`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AuthorityAuditEntry {
+    /// `authority.<variant>`, such as `authority.reserved`.
     pub action: String,
+    /// `authority_event` plus one commitment per object the event names.
     pub object_commitments: BTreeMap<String, Hash32>,
+    /// Policy epoch in force; `Epoch(0)` when unknown.
     pub policy_epoch: Epoch,
+    /// `key=value` pairs with the commit sequence and identifiers.
     pub detail: String,
 }
 
@@ -61,6 +74,10 @@ fn abort_text(r: &AbortReason) -> &'static str {
 ///   `known_policy_epoch`; when that is unknown it is `Epoch(0)` and the
 ///   detail says `policy_epoch=unknown`.
 /// * `detail` is `key=value` pairs with the commit sequence and identifiers.
+///
+/// [`AuthorityAuditSink`] calls this for you. Fails only if canonical encoding
+/// fails. See `authority_event_mapping_covers_every_variant` in
+/// `tests/audit.rs`.
 pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<Epoch>) -> OicResult<AuthorityAuditEntry> {
     let mut c = BTreeMap::new();
     c.insert("authority_event".to_string(), authority_event_commitment(event)?);
@@ -140,6 +157,12 @@ pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<
 /// The sink remembers the latest policy epoch it has seen (from
 /// `PolicyActivated`, or seeded with [`with_policy_epoch`](Self::with_policy_epoch))
 /// and stamps it on subsequent events.
+///
+/// How to use it: build it with [`AuthorityAuditSink::new`] over an
+/// `Arc<dyn AuditLog>`, optionally seed [`with_policy_epoch`](Self::with_policy_epoch),
+/// and pass it to the authority as its `AuditSink`. See
+/// `authority_sink_round_trip`, `authority_sink_reports_failures`, and
+/// `authority_sink_on_file_log_survives_reopen` in `tests/audit.rs`.
 pub struct AuthorityAuditSink {
     log: Arc<dyn AuditLog>,
     actor: String,
