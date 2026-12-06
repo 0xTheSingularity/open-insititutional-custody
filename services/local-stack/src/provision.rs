@@ -25,6 +25,9 @@ pub(crate) fn proposer() -> CredentialId {
 pub(crate) fn approver() -> CredentialId {
     CredentialId::unchecked("independent-approver")
 }
+pub(crate) fn administrator() -> CredentialId {
+    CredentialId::unchecked("local-administrator")
+}
 pub(crate) fn authority_key_id() -> KeyId {
     KeyId::unchecked("local-d1-authority")
 }
@@ -46,6 +49,11 @@ pub(crate) struct Secrets {
     pub reader: String,
     pub approval: String,
     pub operator: String,
+    /// Bearer for the administer and recover API scopes (`administrator.json`).
+    /// Absent in installs bootstrapped before it existed; they get no
+    /// administrator credential, never an empty token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -159,6 +167,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         reader: bearer(),
         approval: bearer(),
         operator: bearer(),
+        administrator: Some(bearer()),
     };
     let admin_keys: Vec<_> = (1..=3)
         .map(|i| {
@@ -367,6 +376,12 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         &handoff.join("approval.json"),
         &json!({"token":secrets.approval,"credential_id":approver(),"scopes":["read","approve"]}),
     )?;
+    if let Some(token) = &secrets.administrator {
+        write_new(
+            &handoff.join("administrator.json"),
+            &json!({"token":token,"credential_id":administrator(),"scopes":["read","administer","recover"]}),
+        )?;
+    }
     write_new(
         &handoff.join("operator.json"),
         &json!({"token":secrets.operator,"scopes":["local_simulator_control"]}),

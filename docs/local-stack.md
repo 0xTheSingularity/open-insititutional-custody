@@ -69,6 +69,7 @@ Bootstrap creates private mode-0600 handoff files in `$INSTALL/handoff`:
 | `console.json`, `console.env` | Read, Propose, Submit for the local vault; no approval |
 | `reader.json` | Read only |
 | `approval.json` | Read and ingest signed approval grants; not a signing key |
+| `administrator.json` | Read, Administer, Recover for the local vault: configuration proposals, vaults, wallet enrollment, freeze/halt routes; not an admin signature |
 | `operator.json` | Local simulator mutation only; not an API approval/admin vote |
 | `trust.json`, `catalog.json` | Public trust configuration and enrolled catalog |
 
@@ -83,6 +84,27 @@ set -a; source "$INSTALL/handoff/console.env"; set +a
 It contains exactly two variables: `OIC_CONSOLE_CUSTODY_ORIGIN`
 (`http://127.0.0.1:8787`) and `OIC_CONSOLE_CUSTODY_TOKEN` (the local
 Read/Propose/Submit bearer).
+
+The console's governance screens (policy and destination proposals, freeze,
+halt) use the separate `administrator.json` bearer, held server-side like the
+console token:
+
+```bash
+ADMIN_TOKEN=$(jq -r .token "$INSTALL/handoff/administrator.json")
+curl -sS -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  --data @destination-v2.json http://127.0.0.1:8787/v1/destinations/proposals
+```
+
+The bearer only reaches the routes. A proposal stays `pending_approvals` until
+the administrative quorum posts Ed25519 signatures over its `signed_hash` to
+`/v1/configuration-proposals/{id}/approvals`. Bootstrap uses the local admin
+keys to sign the initial policy, destinations, and enrollment, then discards
+them, and it configures no freeze responder. So on a local stack, proposals can
+be created and read but not approved, and `/v1/vaults/{id}/freeze` and
+`/v1/halt` refuse every signature (HTTP 403). `POST /v1/vaults` also needs the
+credential provisioned for the new vault id, which `administrator.json` is not.
+Installs bootstrapped before this credential existed have no
+`administrator.json`; bootstrap a new install to get one.
 
 Do not copy the installation, approval/operator credentials, or approval keys
 into browser storage, the console repository, Vercel, or a hosted demo.

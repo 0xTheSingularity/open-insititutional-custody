@@ -773,6 +773,44 @@ async fn simulator_reopen_recovers_torn_tail_but_rejects_changed_outcome_or_loca
     eprintln!("simulator journal: both-chain heads/balances survive torn-tail recovery; changed replay outcome and journal below retained floor fail closed");
 }
 
+/// Bootstrap hands out `administrator.json` (read, administer, recover); its
+/// bearer reaches the governance routes the console bearer cannot, and the
+/// credential and its proposals survive a restart from durable state.
+#[tokio::test]
+async fn administrator_credential_reaches_governance_routes_and_console_does_not() {
+    let install = Installation::new();
+    let handoff: Value =
+        serde_json::from_slice(&fs::read(install.handoff.join("administrator.json")).unwrap()).unwrap();
+    assert_eq!(handoff["scopes"], json!(["read", "administer", "recover"]));
+    assert_eq!(handoff["credential_id"], json!("local-administrator"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(install.handoff.join("administrator.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (admin, console) = (install.token("administrator"), install.token("console"));
+    assert_ne!(admin, console);
+    let catalog: Value = serde_json::from_slice(&fs::read(install.handoff.join("catalog.json")).unwrap()).unwrap();
+    let mut destination = catalog["destinations"][0].clone();
+    destination["version"] = json!(destination["version"].as_u64().unwrap() + 1);
+    destination["administrative_signatures"] = json!([]);
+    for restart in 0..2 {
+        let s = Server::start(&install, false).await;
+        let path = "/v1/destinations/proposals";
+        assert_eq!(s.call("POST", path, &console, Some(destination.clone())).await.0, StatusCode::FORBIDDEN);
+        // The same proposal again (and after a restart) returns the stored record.
+        let proposal = s.ok("POST", path, &admin, Some(destination.clone())).await;
+        assert_eq!(proposal["state"], json!("pending_approvals"), "restart {restart}: {proposal}");
+        assert_eq!(proposal["proposed_by"], json!("local-administrator"));
+        let read = s.ok("GET", &format!("/v1/configuration-proposals/{}", proposal["proposal_id"].as_str().unwrap()), &admin, None).await;
+        assert_eq!(read, proposal);
+        // The recover scope passes the halt route's scope gate (then the body is
+        // checked); the console bearer is refused before parsing.
+        assert_eq!(s.call("POST", "/v1/halt", &admin, Some(json!("malformed"))).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(s.call("POST", "/v1/halt", &console, Some(json!("malformed"))).await.0, StatusCode::FORBIDDEN);
+    }
+}
+
 async fn assert_open_rejected(install: &Installation) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
         .arg("start")

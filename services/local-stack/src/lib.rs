@@ -349,6 +349,12 @@ impl Stack {
             ),
         ]
         .into_iter()
+        // Administer and recover gate the configuration-proposal, vault,
+        // freeze, and halt routes; approving a proposal still needs the
+        // administrative quorum's signatures, which this bearer is not.
+        .chain(secrets.administrator.as_ref().map(|token| {
+            (token, administrator(), vec![Scope::Read, Scope::Administer, Scope::Recover])
+        }))
         .map(|(token, id, scopes)| ApiCredential {
             token_hash: oic_canonical_encoding::sha256(token.as_bytes()),
             credential_id: id,
