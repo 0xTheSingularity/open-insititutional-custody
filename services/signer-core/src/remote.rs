@@ -131,6 +131,31 @@ impl SignerEndpoint for RemoteSigner {
         }
     }
 
+    /// Send `SessionControl::OpenUser` with the user's round-1 payload and
+    /// return this core's own round-1 message (from `SessionResult::Round1`),
+    /// rebuilt with the network key id the user expects. The core refuses a
+    /// user key through any other open control.
+    fn open_user_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, _now: UnixSeconds, user_round1: &PeerMessage) -> OicResult<PeerMessage> {
+        let network = oic_crypto_provider::user_key_network(&materials.key).ok_or_else(|| OicError::invalid_request("not a super wallet user key"))?;
+        let refs = MaterialRefs::of(materials)?;
+        let user_commitment = user_round1.payload.clone();
+        match self.call_with(Some(materials), |request_id| SessionControl::OpenUser { request_id, envelope: envelope.clone(), materials: refs, user_commitment })? {
+            SessionResult::Round1(payload) => Ok(PeerMessage {
+                session_id: envelope.body.signer_session_id.clone(),
+                key_id: network,
+                key_epoch: materials.key.key_epoch,
+                from: self.participant.clone(),
+                from_generation: self.generation,
+                to: None,
+                round: 1,
+                sequence: 1,
+                protocol_version: oic_crypto_provider_frost_ed25519::user_share::USER_PROTOCOL_VERSION.into(),
+                payload,
+            }),
+            _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer user-session open result")),
+        }
+    }
+
     fn await_prepared(&self, session_id: &SigningSessionId) -> OicResult<()> {
         let start = Instant::now();
         loop {
