@@ -69,6 +69,15 @@ impl SignedPeerMessage {
         self.message.round
     }
 
+    /// Untrusted routing hint: the key and key epoch the message claims.
+    ///
+    /// Use it only to build the [`ExpectedPeerMessage`] for a message that
+    /// starts state, such as a `CeremonyOpen`, then check the verified
+    /// payload names the same key before acting on it.
+    pub fn key_hint(&self) -> (&KeyId, Epoch) {
+        (&self.message.key_id, self.message.key_epoch)
+    }
+
     /// Sign with the participant key held by signer-core. Broadcast (`to=None`)
     /// is rejected; logically broadcast rounds must sign each named recipient.
     pub fn sign(

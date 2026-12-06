@@ -2,8 +2,11 @@
 //! process gets only named-recipient MPC frames and release-gated public results.
 //! Gateway requests cannot supply the core clock or sign arbitrary messages.
 
+pub mod ceremony;
 pub mod ipc;
 pub mod remote;
+
+pub use ceremony::{ceremony_key_paths, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use oic_audit::{AuditLog, FileAuditLog};
@@ -46,9 +49,12 @@ pub struct CoreConfig {
     pub audit: Arc<FileAuditLog>,
 }
 
+/// One queued MPC frame: send `frame` to transport peer `to` on `channel`
+/// (20 for `mpc.sign`, [`CEREMONY_CHANNEL`] for `mpc.ceremony`).
 /// These bytes have exactly one permitted recipient. No general serde/debug.
 pub struct Outbound {
     pub to: NodeId,
+    pub channel: u64,
     pub frame: Vec<u8>,
 }
 
@@ -81,6 +87,7 @@ struct HaltState {
 struct State {
     halt: HaltState,
     sessions: BTreeMap<SigningSessionId, NetworkSession>,
+    ceremonies: BTreeMap<SigningSessionId, ceremony::Ceremony>,
     /// Refused session opens per roster node since start; journaled at
     /// powers of two so a misbehaving gateway cannot fill the journal.
     rejected_opens: BTreeMap<NodeId, u64>,
@@ -225,6 +232,7 @@ pub struct SignerCore {
     state: Mutex<State>,
     finalized_log: Option<tokio::sync::watch::Receiver<Option<VerifiedLog>>>,
     build_hash: Hash32,
+    ceremonies: Option<ceremony::CeremonyKeys>,
 }
 
 /// Credentials the roster lists as administrators of `node_id`'s trust domain.
@@ -325,8 +333,15 @@ impl SignerCore {
         // A restored older halt file (for example an unhalt at a lower
         // sequence) must not lower the halt sequence this node reached.
         signer.ratchet_floor("halt sequence", halt.sequence).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-        let state = State { halt, sessions: BTreeMap::new(), rejected_opens: BTreeMap::new(), rejected_opens_unadmitted: 0, sessions_aborted: 0 };
-        let core = Self { signer, config, participant_key, scope, clock, state: Mutex::new(state), finalized_log: None, build_hash };
+        let state = State {
+            halt,
+            sessions: BTreeMap::new(),
+            ceremonies: BTreeMap::new(),
+            rejected_opens: BTreeMap::new(),
+            rejected_opens_unadmitted: 0,
+            sessions_aborted: 0,
+        };
+        let core = Self { signer, config, participant_key, scope, clock, state: Mutex::new(state), finalized_log: None, build_hash, ceremonies: None };
         core.journal("node.roster_applied", BTreeMap::from([("roster".into(), core.scope.roster_hash)]), Epoch(0))?;
         Ok(core)
     }
@@ -486,6 +501,7 @@ impl SignerCore {
         for (id, session) in sessions.iter_mut() {
             self.abort_session(id, session, sessions_aborted, "halt")?;
         }
+        self.abort_ceremonies(&mut state);
         // Raise the ledger floor before the file is written. If the write then
         // fails, the older file on disk is below the floor and reopening
         // fails closed (RecoveryRequired) rather than starting unhalted.
@@ -800,7 +816,7 @@ impl SignerCore {
             let frame = SignedPeerMessage::sign(directed, self.scope.clone(), &self.participant_key)
                 .and_then(|m| m.encode_point_to_point(FrameKind::MpcSign, MAX_BODY_LEN))
                 .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
-            session.outbound.push(Outbound { to: node.node_id.clone(), frame });
+            session.outbound.push(Outbound { to: node.node_id.clone(), channel: 20, frame });
         }
         Ok(())
     }
@@ -923,12 +939,21 @@ impl SignerCore {
             state.halt.halted = true;
             return None;
         }
+        // A ceremony is swept after its deadline; a running one is aborted
+        // first so its round secrets are wiped. Its stored key, if any, stays.
+        let expired: Vec<SigningSessionId> = state.ceremonies.iter().filter(|(_, c)| now >= c.deadline()).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            if let Some(mut ceremony) = state.ceremonies.remove(&id) {
+                self.check_ceremony_deadline(&mut ceremony);
+            }
+        }
         state
             .sessions
             .values()
             .filter(|s| self.clock.now() < s.deadline)
             .flat_map(|s| s.outbound.iter())
+            .chain(state.ceremonies.values().flat_map(|c| c.outbound.iter()))
             .nth(offset)
-            .map(|m| Outbound { to: m.to.clone(), frame: m.frame.clone() })
+            .map(|m| Outbound { to: m.to.clone(), channel: m.channel, frame: m.frame.clone() })
     }
 }

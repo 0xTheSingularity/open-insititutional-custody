@@ -362,7 +362,7 @@ impl Bridge {
                             for message in messages {
                                 // Submission errors are retried by the next
                                 // sweep, without constructing fresh MPC rounds.
-                                let _ = self.transport.send(&message.to, 20, message.frame).await;
+                                let _ = self.transport.send(&message.to, message.channel, message.frame).await;
                             }
                         }
                     }
@@ -389,6 +389,13 @@ impl Bridge {
             20 => {
                 if let Some(core) = self.core.clone() {
                     let _ = tokio::task::spawn_blocking(move || core.deliver(&event.from, event.bytes)).await;
+                }
+            }
+            // mpc.ceremony: relay only; signer-core authenticates, decrypts
+            // and advances the DKG (RFC 0003 §8.3).
+            21 => {
+                if let Some(core) = self.core.clone() {
+                    let _ = tokio::task::spawn_blocking(move || core.deliver_ceremony(&event.from, event.bytes)).await;
                 }
             }
             10 => {

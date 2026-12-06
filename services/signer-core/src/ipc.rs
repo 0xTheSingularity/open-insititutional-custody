@@ -2,10 +2,10 @@
 //! The socket directory must be provisioned privately for the core/net pair;
 //! neither participant nor chain private keys cross this interface.
 
-use crate::{CoreStatus, Outbound, SessionSummary, SignedHalt, SignerCore};
+use crate::{CeremonyStatus, CoreStatus, Outbound, SessionSummary, SignedHalt, SignerCore};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_domain_types::*;
-use oic_peer_wire::{SessionControl, SessionReply, MAX_BODY_LEN};
+use oic_peer_wire::{CeremonyOpen, SessionControl, SessionReply, MAX_BODY_LEN};
 use oic_signer::SigningMaterials;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -34,12 +34,16 @@ enum Request {
     Halt(SignedHalt),
     Status,
     Session(SigningSessionId),
+    OpenCeremony(Box<CeremonyOpen>),
+    DeliverCeremony { from: NodeId, frame: Bytes },
+    CeremonyStatus { ceremony_id: SigningSessionId },
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Control(Box<SessionReply>),
-    Outbound(Option<(NodeId, Bytes)>),
+    Outbound(Option<(NodeId, u64, Bytes)>),
+    Ceremony(CeremonyStatus),
     Done,
     Status(CoreStatus),
     Session(Option<SessionSummary>),
@@ -122,10 +126,13 @@ impl Server {
         let response = match read::<Request>(stream)? {
             Request::Control { from, body, materials } => Ok(Reply::Control(Box::new(self.core.control(&from, &body, materials.as_deref())))),
             Request::Deliver { from, frame } => self.core.deliver(&from, frame.as_slice()).map(|_| Reply::Done),
-            Request::Outbound { offset } => Ok(Reply::Outbound(self.core.outbound_at(offset).map(|m| (m.to, Bytes(m.frame))))),
+            Request::Outbound { offset } => Ok(Reply::Outbound(self.core.outbound_at(offset).map(|m| (m.to, m.channel, Bytes(m.frame))))),
             Request::Halt(command) => self.core.halt(&command).map(|_| Reply::Done),
             Request::Status => Ok(Reply::Status(self.core.status())),
             Request::Session(id) => Ok(Reply::Session(self.core.session(&id))),
+            Request::OpenCeremony(open) => self.core.open_ceremony(*open).map(|_| Reply::Done),
+            Request::DeliverCeremony { from, frame } => self.core.deliver_ceremony(&from, frame.as_slice()).map(|_| Reply::Done),
+            Request::CeremonyStatus { ceremony_id } => self.core.ceremony_status(&ceremony_id).map(Reply::Ceremony),
         };
         write(stream, &response)
     }
@@ -176,7 +183,7 @@ impl Client {
     /// at most one directed frame, so session count never widens the IPC cap.
     pub fn outbound_at(&self, offset: usize) -> OicResult<Option<Outbound>> {
         match self.call(Request::Outbound { offset })? {
-            Reply::Outbound(message) => Ok(message.map(|(to, frame)| Outbound { to, frame: frame.0 })),
+            Reply::Outbound(message) => Ok(message.map(|(to, channel, frame)| Outbound { to, channel, frame: frame.0 })),
             _ => Err(failure()),
         }
     }
@@ -201,10 +208,36 @@ impl Client {
         }
     }
 
+    /// [`SignerCore::open_ceremony`] over this socket: start a key-generation
+    /// ceremony with this core as the opening participant.
+    pub fn open_ceremony(&self, open: CeremonyOpen) -> OicResult<()> {
+        match self.call(Request::OpenCeremony(Box::new(open)))? {
+            Reply::Done => Ok(()),
+            _ => Err(failure()),
+        }
+    }
+
     /// Read the public [`SessionSummary`] of one session, `None` if absent.
     pub fn session(&self, id: &SigningSessionId) -> OicResult<Option<SessionSummary>> {
         match self.call(Request::Session(id.clone()))? {
             Reply::Session(summary) => Ok(summary),
+            _ => Err(failure()),
+        }
+    }
+
+    /// [`SignerCore::deliver_ceremony`] over this socket: hand the core a
+    /// frame the net process received on channel 21 from `from`.
+    pub fn deliver_ceremony(&self, from: &NodeId, frame: Vec<u8>) -> OicResult<()> {
+        match self.call(Request::DeliverCeremony { from: from.clone(), frame: Bytes(frame) })? {
+            Reply::Done => Ok(()),
+            _ => Err(failure()),
+        }
+    }
+
+    /// [`SignerCore::ceremony_status`] over this socket.
+    pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
+        match self.call(Request::CeremonyStatus { ceremony_id: ceremony_id.clone() })? {
+            Reply::Ceremony(status) => Ok(status),
             _ => Err(failure()),
         }
     }

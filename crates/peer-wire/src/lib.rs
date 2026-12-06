@@ -45,6 +45,7 @@
 
 mod attest;
 mod authority;
+mod ceremony;
 mod consensus;
 mod control;
 mod frame;
@@ -54,6 +55,7 @@ mod witness;
 
 pub use attest::{VERIFICATION_REFUSED, VerificationReply, VerificationRequest};
 pub use authority::{AuthorityReply, AuthorityRequest, AuthorityResult};
+pub use ceremony::{CEREMONY_OPEN, CEREMONY_PROTOCOL_VERSION, CEREMONY_RESULT, CEREMONY_ROUND1, CEREMONY_ROUND2, CeremonyOpen, CeremonyResult};
 pub use consensus::ConsensusFrame;
 pub use control::{ContentMessage, MaterialRefs, SessionControl, SessionReply, SessionResult, candidate_hash};
 pub use frame::{ConfidentialBody, FrameKind, HEADER_LEN, Hello, MAX_BODY_LEN, PADDING_BUCKETS_V1, PaddingProfile, PeerFrameV1, PublicBody, RosterState, WIRE_VERSION};

@@ -52,6 +52,14 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   store older than the witness's retained checkpoint; the witness requires
   `run --retained <dir>`. Existing node-runner directories must be
   provisioned again. `WitnessTrust::operations` is now optional.
+- Signer network: networked key generation. Signer-core runs the
+  FROST-Ed25519 DKG on `mpc.ceremony` (channel 21) with signed
+  `CeremonyOpen`, round-1, encrypted round-2 and
+  `CeremonyResult{KeyDescriptor}` messages, each sent to one named
+  participant (`SignerCore::with_ceremonies`, `open_ceremony`,
+  `deliver_ceremony`, `ceremony_status`, also over `ipc::Client`). The
+  bridge relays channel 21. `Outbound` gained a `channel` field.
+  `FrostEd25519Provider::dkg_abort` drops an in-progress DKG.
 - Solana: a source token account with a delegate, or with a close
   authority other than its owner, is refused.
 - Signer network: each channel has its own transport queues, so a peer

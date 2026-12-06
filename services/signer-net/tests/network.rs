@@ -12,8 +12,8 @@ use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
 use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
 use oic_policy_kernel::intent_hash;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::OneTimeStateRecord;
-use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
+use oic_crypto_provider::{CryptoProvider, KeygenCeremony, OneTimeStateRecord, PeerMessage, ProtocolStep};
+use oic_crypto_provider_frost_ed25519::{FrostEd25519Provider, PROTOCOL_VERSION, build_signing_package};
 use oic_domain_types::*;
 use oic_membership::{
     Activation, AdminTrust, AttestationRequirement, ChannelSpec, Committee, CommitteeKind, Node,
@@ -21,15 +21,17 @@ use oic_membership::{
     sign_attestation,
 };
 use oic_node::{Config, PaddingProfile, Transport};
-use oic_one_time_state_ledger::FileLedger;
-use oic_peer_wire::{AuthorityRequest, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
+use oic_one_time_state_ledger::{FileLedger, InMemoryLedger};
+use oic_peer_wire::{AuthorityRequest, CeremonyOpen, FrameKind, MAX_BODY_LEN, MaterialRefs, PeerFrameV1, SessionControl, VerificationReply};
 use oic_service_authority_rpc::{
     AuthorityEndpoint, AuthorityRpcClient, AuthorityRpcServer, LifecycleEndpoint,
 };
 use oic_service_coordinator::{
     InMemoryOperationStore, OperationStore, SignerEndpoint, SigningCoordinator,
 };
-use oic_service_signer_core::{CoreConfig, SignerCore, ipc, remote::RemoteSigner};
+use oic_service_signer_core::{
+    CeremonyStatus, CoreConfig, SignerCore, ceremony_key_paths, ipc, remote::RemoteSigner,
+};
 use oic_service_signer_net::{
     AuthorityHandler, Bridge, Gateway, VerifierHandler,
     content::ContentStore,
@@ -61,6 +63,8 @@ use tokio::sync::oneshot;
 const GATEWAY: usize = 3;
 const AUTHORITY: usize = 4;
 const CORE_DIR: &str = "OIC_E2E_CORE_DIRECTORY";
+/// The key the roster's `dkg-key` committee generates over the network.
+const DKG_KEY: &str = "networked-dkg-key";
 
 fn node_id(index: usize) -> NodeId {
     NodeId::unchecked(format!("node-{index}"))
@@ -204,6 +208,9 @@ fn signer_core_process() {
         )
         .unwrap(),
     );
+    let keys = dir.join("keys");
+    fs::create_dir(&keys).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
     let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0)).unwrap());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -217,7 +224,7 @@ fn signer_core_process() {
             },
             fixture.roots.into_roots(),
             BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
-            provider,
+            provider.clone(),
             ledger.clone(),
             Arc::new(FileGenerationStore::new(dir.join("generation"))),
         )
@@ -256,6 +263,8 @@ fn signer_core_process() {
             key(80 + fixture.index as u8),
             clock,
         )
+        .unwrap()
+        .with_ceremonies(provider, keys)
         .unwrap(),
     );
     for name in ["ledger", "generation", "audit"] {
@@ -465,6 +474,17 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 threshold: 2,
             },
             Committee {
+                committee_id: CommitteeId::unchecked("dkg-key"),
+                kind: CommitteeKind::Key {
+                    key_id: KeyId::unchecked(DKG_KEY),
+                    key_epoch: Epoch(1),
+                    participants: chain.key.participants.clone(),
+                    backend: chain.nodes[0].signer.backend().clone(),
+                },
+                members: (0..3).map(node_id).collect(),
+                threshold: 2,
+            },
+            Committee {
                 committee_id: CommitteeId::unchecked("authority"),
                 kind: CommitteeKind::AuthorityD1,
                 members: vec![node_id(AUTHORITY)],
@@ -485,6 +505,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 vec![Role::Gateway, Role::Authority],
             ),
             acl(20, vec![Role::Signer], vec![Role::Signer]),
+            acl(21, vec![Role::Signer], vec![Role::Signer]),
         ],
         tolerated_domain_compromises: 1,
         activation: Activation {
@@ -1214,6 +1235,151 @@ fn lost_committed_release_reply_times_out_without_retry_abort_or_signer_output()
         outstanding(&world, &sol.chain.asset.asset_id).0,
         reports.iter().map(shares).collect::<Vec<_>>()
     );
+}
+
+/// RFC 0003 §8.3, §13.3 (gap 0003-13): three separate signer-core processes
+/// run the FROST DKG over production Commonware sockets on `mpc.ceremony`.
+/// Every frame is a participant-signed `SignedPeerMessage` to one named
+/// participant, and round-2 dealings are encrypted to the recipient's roster
+/// participant key. All three cores agree on one descriptor and store their
+/// own sealed share, and a 2-of-3 subset of the stored shares signs a message
+/// that ed25519-dalek verifies under the group key.
+#[test]
+fn networked_dkg_over_real_sockets_yields_one_key_that_signs() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let chain_key = sol.chain.key.clone();
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let clients: Vec<ipc::Client> = harness.cores.iter().map(CoreProcess::client).collect();
+    let open = CeremonyOpen {
+        ceremony_id: SigningSessionId::unchecked("dkg-run-1"),
+        ceremony: KeygenCeremony {
+            key_id: KeyId::unchecked(DKG_KEY),
+            key_epoch: Epoch(1),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: chain_key.participants.clone(),
+            threshold: 2,
+            networks: chain_key.networks.clone(),
+            recovery_profile: chain_key.recovery_profile.clone(),
+        },
+        deadline: UnixSeconds(NOW + 300),
+    };
+    // Only a key committee the roster lists, exactly as listed, can be generated.
+    let mut unlisted = open.clone();
+    unlisted.ceremony.key_id = KeyId::unchecked("not-in-the-roster");
+    assert_eq!(clients[0].open_ceremony(unlisted).unwrap_err().code, ErrorCode::PeerNotAdmitted);
+    let mut lower = open.clone();
+    lower.ceremony.threshold = 3;
+    assert_eq!(clients[0].open_ceremony(lower).unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    let started = Instant::now();
+    clients[0].open_ceremony(open.clone()).unwrap();
+    let deadline = started + Duration::from_secs(120);
+    let descriptors: Vec<KeyDescriptor> = clients
+        .iter()
+        .map(|client| loop {
+            match client.ceremony_status(&open.ceremony_id) {
+                Ok(CeremonyStatus::Complete(descriptor)) => break *descriptor,
+                Ok(CeremonyStatus::Aborted) => panic!("ceremony aborted"),
+                Ok(CeremonyStatus::Running) | Err(_) => {
+                    assert!(Instant::now() < deadline, "networked DKG deadline");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .collect();
+    println!("networked DKG over real sockets: {}ms", started.elapsed().as_millis());
+    let descriptor = descriptors[0].clone();
+    assert!(descriptors.iter().all(|d| *d == descriptor));
+    assert_eq!(descriptor.key_id.as_str(), DKG_KEY);
+    assert_eq!((descriptor.threshold, &descriptor.participants), (2, &chain_key.participants));
+    assert_ne!(descriptor.public_key, chain_key.public_key);
+    // A generated key is never generated again.
+    let mut again = open.clone();
+    again.ceremony_id = SigningSessionId::unchecked("dkg-run-2");
+    assert_eq!(clients[1].open_ceremony(again).unwrap_err().code, ErrorCode::Conflict);
+
+    // Each core stored its own sealed share; fresh providers with the same
+    // participant and sealing key reload them (load_share checks the share
+    // against the descriptor's group key).
+    let providers: Vec<FrostEd25519Provider> = harness
+        .cores
+        .iter()
+        .enumerate()
+        .map(|(index, core)| {
+            let (descriptor_path, share_path) = ceremony_key_paths(&core.dir.join("keys"), &descriptor.key_id, descriptor.key_epoch);
+            let stored: KeyDescriptor = from_canonical_bytes(&fs::read(descriptor_path).unwrap()).unwrap();
+            assert_eq!(stored, descriptor);
+            let provider = FrostEd25519Provider::with_os_rng(pid(index as u8 + 1), [0x50 + index as u8; 32]).unwrap();
+            provider.load_share(&descriptor, &pid(index as u8 + 1), &Bytes(fs::read(share_path).unwrap())).unwrap();
+            provider
+        })
+        .collect();
+    let reports = harness.finish();
+    for report in &reports {
+        let actions: Vec<&str> = report.audit.iter().map(|e| e.body.action.as_str()).collect();
+        assert_eq!(actions.iter().filter(|a| **a == "signer.ceremony_opened").count(), 1);
+        assert_eq!(actions.iter().filter(|a| **a == "signer.ceremony_completed").count(), 1);
+    }
+
+    // Participants 1 and 3 (not the opener pair) sign with the stored shares.
+    let message = b"signed by a key generated over the network";
+    let session = SigningSessionId::unchecked("dkg-key-signs");
+    let signers = [&providers[0], &providers[2]];
+    let set: Vec<ParticipantId> = signers.iter().map(|p| p.participant().clone()).collect();
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::Ed25519Pure,
+        message_or_digest: Bytes(message.to_vec()),
+        required_key_id: descriptor.key_id.clone(),
+        native_signing_context: "solana-message-v0".into(),
+    };
+    let mut commitments = Vec::new();
+    for (signer, ledger) in signers.iter().zip(&ledgers) {
+        match signer.start_signing_session(&session, &descriptor.key_id, &payload, &set, ledger, Epoch(1)).unwrap() {
+            ProtocolStep::Send(messages) => commitments.extend(messages),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    for commitment in &commitments {
+        for (signer, ledger) in signers.iter().zip(&ledgers) {
+            if signer.participant() != &commitment.from {
+                signer.advance_protocol(&session, commitment, ledger).unwrap();
+            }
+        }
+    }
+    let pairs: Vec<(ParticipantId, Bytes)> = commitments.iter().map(|m| (m.from.clone(), m.payload.clone())).collect();
+    let package = build_signing_package(&pairs, message).unwrap();
+    let shares: Vec<(ParticipantId, Bytes)> = signers
+        .iter()
+        .zip(&ledgers)
+        .map(|(signer, ledger)| {
+            let round2 = PeerMessage {
+                session_id: session.clone(),
+                key_id: descriptor.key_id.clone(),
+                key_epoch: descriptor.key_epoch,
+                from: ParticipantId::unchecked("coordinator"),
+                from_generation: Epoch(1),
+                to: Some(signer.participant().clone()),
+                round: 2,
+                sequence: 2,
+                protocol_version: PROTOCOL_VERSION.into(),
+                payload: package.clone(),
+            };
+            match signer.advance_protocol(&session, &round2, ledger).unwrap() {
+                ProtocolStep::Share(share) => (signer.participant().clone(), share),
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .collect();
+    let signature = signers[0].aggregate(&session, &shares).unwrap();
+    let group: [u8; 32] = descriptor.public_key.bytes.as_slice().try_into().unwrap();
+    VerifyingKey::from_bytes(&group)
+        .unwrap()
+        .verify_strict(message, &ed25519_dalek::Signature::from_slice(signature.bytes.as_slice()).unwrap())
+        .unwrap();
 }
 
 /// RFC 0003 §2, §7: the opens above carried only `MaterialRefs`; each

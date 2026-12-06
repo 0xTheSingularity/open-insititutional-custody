@@ -69,8 +69,10 @@ that a listener leaked.
 | Signer control unavailable | An actual network request times out before release. The reservation aborts, exposure clears, and no signer produces a share. |
 | Release reply lost after commit | The real authority commits release but its response is withheld. The coordinator records `IssuanceUnknown`, retains exposure, and neither retries release nor aborts. No receipt reaches the cores, so they produce no shares. |
 
-DKG is offline fixture provisioning. The parent drops fixture signers before
-starting any network reactor. During the network run, only the child processes
+The signing key in these scenarios comes from offline fixture provisioning;
+`networked_dkg_over_real_sockets_yields_one_key_that_signs` generates a second
+key over the network instead (see "Networked key generation"). The parent
+drops fixture signers before starting any network reactor. During the network run, only the child processes
 load shares and participant private keys. Private fixture files contain sealed
 share ciphertext, not plaintext shares. Fixture keys and sealing seeds are
 development constants; they must never be used for real assets.
@@ -222,6 +224,29 @@ verifying both votes, in a durable journal, and publishes the list on
 `runtime::Running::equivocations`. Put it in `ExportArtifacts::equivocations`;
 `verify_export` re-verifies each record against the genesis roster's D2
 committee and names the faulty replicas.
+
+## Networked key generation
+
+Signer-core runs the FROST-Ed25519 DKG over `mpc.ceremony` (channel 21,
+RFC 0003 §8.3, §13.3). Open each core with `SignerCore::with_ceremonies(provider,
+key_store)`, grant channel 21 between signers in the roster ACL, and list the
+key as a `CommitteeKind::Key` committee. Then call `ipc::Client::open_ceremony`
+with a `CeremonyOpen` on one participant and poll `ceremony_status` on each
+until it reports `Complete(descriptor)`. The net process only relays: the
+bridge sends each queued `Outbound` on its channel and hands channel-21
+arrivals to `deliver_ceremony`.
+
+Every frame, including `CeremonyOpen` and `CeremonyResult{KeyDescriptor}`, is a
+participant-signed `SignedPeerMessage` addressed to one participant. Round-2
+dealings are also encrypted to the recipient's roster participant key:
+ephemeral X25519 to the Ed25519 key's Montgomery form, a SHA-256 key derivation
+and ChaCha20-Poly1305, bound to the roster, ceremony, key and both
+participants. This is this repository's answer to RFC 0003 §19.5. A core
+stores the key under `ceremony_key_paths(key_store, ..)` and loads it only
+when all participants report the same descriptor. An equivocating peer, a
+dealing that does not decrypt, disagreeing results, a local halt, or the
+ceremony deadline abort it and wipe the round secrets. `oic-node` still
+provisions its reference key offline; it does not run ceremonies yet.
 
 ## Public extensions are bounded host capabilities
 
@@ -390,7 +415,7 @@ dependency requires a newer compiler. Use 1.95 or newer for this composition.
 | RFC003 area | Current boundary |
 | --- | --- |
 | N0/N1: pinning, admission, wire, transport | Implemented libraries, seeded Commonware simulation, and real-socket admission tests. |
-| N2: D1 signing | Separate-process FROST/Solana simulator E2E plus core tamper/replay/forgery/halt checks. Not the complete A01–A12 matrix over a live chain. No production node launcher, network DKG, automatic roster activation, or ordered generation-fence integration. |
+| N2: D1 signing | Separate-process FROST/Solana simulator E2E plus core tamper/replay/forgery/halt checks. Not the complete A01–A12 matrix over a live chain. No production node launcher, automatic roster activation, or ordered generation-fence integration. |
 | N3: attestations and audit | Signed attestations/quorums, fsynced signer evidence, Commonware witness journal, authenticated TCP checkpoint following, and offline export reconstruction. D1 checkpoint comparisons detect attributable conflicts, not consensus safety. |
 | N4: D2 authority | Pure native re-execution, Simplex/marshal simulation and authenticated TCP, independent keyless followers, synced capabilities, IPC/FROST signing, and bounded Stateright composition. Fixed committee only; committee handoff and independently verified chain observations remain unfinished. |
 | N5: hardening/extensions | Bounded public extension API, reference receipt consumer, real TCP flood/RPC tests, and opt-in fixed-bucket content/MPC padding. No TEE profile, traffic-analysis safety result, generic confidential extension grants, or upgrade/rollback qualification. |

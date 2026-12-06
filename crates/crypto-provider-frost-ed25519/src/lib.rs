@@ -489,6 +489,18 @@ impl FrostEd25519Provider {
         Ok((descriptor, sealed))
     }
 
+    /// Drop this participant's in-progress DKG for `key_id`, wiping its
+    /// round secrets, so a failed or timed-out ceremony does not block a new
+    /// [`dkg_part1`](Self::dkg_part1) for the same key.
+    ///
+    /// Call it when a networked ceremony aborts (signer-core does so on a
+    /// deadline, an equivocating peer or a disagreeing result). Returns
+    /// whether a DKG was in progress; never fails. A completed DKG has no
+    /// state left here and is unaffected: its share stays installed.
+    pub fn dkg_abort(&self, key_id: &KeyId) -> bool {
+        self.dkg.lock().remove(key_id).is_some()
+    }
+
     fn check_peer(&self, ceremony: &KeygenCeremony, p: &ParticipantId) -> OicResult<()> {
         if *p == self.participant || !ceremony.participants.contains(p) {
             return Err(OicError::scope(format!("{p} is not a peer in this ceremony")));
