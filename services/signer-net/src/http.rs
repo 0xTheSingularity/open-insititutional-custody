@@ -30,10 +30,19 @@ const APPROVAL_DEADLINE: Duration = Duration::from_secs(120);
 /// `None` cannot submit approvals; `Some` binds approval intake to that exact
 /// ordered credential. Possession of the session is not a passkey signature.
 pub struct NodeCredential {
+    /// SHA-256 of the session token.
     pub token_hash: Hash32,
+    /// The approver credential this session may submit grants for; `None`
+    /// for read-only sessions.
     pub approver: Option<CredentialId>,
 }
 
+/// The D2 node HTTP API: `GET /v1/node/log`, `POST /v1/node/approvals` and
+/// `GET /v1/node/approvals/{intent_id}`. Build it with [`NodeApi::new`], add
+/// [`NodeApi::with_forwarding`] on a node without a local proposer, and
+/// serve [`NodeApi::router`] behind operator TLS. Shown by
+/// `tests/finalized.rs::gateway_drives_the_d2_lifecycle_through_replica_submission`
+/// and `examples/approver_network.rs`.
 pub struct NodeApi {
     history: FinalizedReader,
     progress: watch::Receiver<FinalizedSnapshot>,
@@ -109,6 +118,8 @@ impl NodeApi {
         self
     }
 
+    /// The axum router with the three routes, a 1 MiB body limit and
+    /// security headers.
     pub fn router(self) -> Router {
         let api = Arc::new(self);
         Router::new()

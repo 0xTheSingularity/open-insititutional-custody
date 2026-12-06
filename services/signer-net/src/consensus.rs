@@ -127,6 +127,8 @@ impl ConsensusHost {
         Ok(Self { running, sender, events: incoming, stop, router })
     }
 
+    /// The re-executing D2 runtime this host drives (finalized reads,
+    /// proposer, floor).
     pub fn runtime(&self) -> &Running {
         &self.running
     }
@@ -137,6 +139,8 @@ impl ConsensusHost {
         self.sender.clone()
     }
 
+    /// The next transport event that is not consensus traffic; `None` once
+    /// the host stopped.
     pub async fn recv(&mut self) -> Option<Event> {
         self.events.recv().await
     }
