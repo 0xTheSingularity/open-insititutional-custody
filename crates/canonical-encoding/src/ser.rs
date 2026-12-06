@@ -8,12 +8,17 @@
 //! * `Option::None` → null, `Some(v)` → v
 //! * `u128`/`i128` → rejected (domain types encode amounts as decimal text)
 //! * floats → rejected
+//!
+//! Call [`to_value`]; the crate-level `canonical_bytes` does this and then
+//! encodes. Rejections come back as [`SerError`].
 
 use crate::value::{map_insert, Value};
 use serde::ser::{self, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Why a value could not be mapped into the canonical profile, such as a
+/// float or a 128-bit integer. The string is the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SerError(pub String);
 
@@ -29,21 +34,30 @@ impl ser::Error for SerError {
     }
 }
 
+/// The serde serializer behind [`to_value`]. Use [`to_value`] instead of
+/// driving it directly.
 pub struct Serializer;
 
+/// Map any `Serialize` value to a canonical [`Value`] tree using the rules in
+/// the module docs. Fails with [`SerError`] for floats, `u128`/`i128`, and
+/// other unsupported shapes.
 pub fn to_value<T: Serialize + ?Sized>(v: &T) -> Result<Value, SerError> {
     v.serialize(Serializer)
 }
 
+/// serde state for sequences and tuples; created by [`Serializer`].
 pub struct SeqSer(Vec<Value>);
+/// serde state for maps and structs; created by [`Serializer`].
 pub struct MapSer {
     map: BTreeMap<Vec<u8>, (Value, Value)>,
     pending_key: Option<Value>,
 }
+/// serde state for tuple enum variants; created by [`Serializer`].
 pub struct VariantSer {
     variant: &'static str,
     inner: Vec<Value>,
 }
+/// serde state for struct enum variants; created by [`Serializer`].
 pub struct StructVariantSer {
     variant: &'static str,
     inner: MapSer,
