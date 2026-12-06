@@ -4643,9 +4643,12 @@ name = "oic-service-builder"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "k256",
  "oic-adapter-api",
+ "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
+ "oic-adapter-xrpl",
  "oic-approval-verifier",
  "oic-authorization-state",
  "oic-chain-simulator",

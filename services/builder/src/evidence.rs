@@ -7,6 +7,8 @@
 //! | Adapter | Asset | Items |
 //! |---|---|---|
 //! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>` and the contract's two EIP-1967 proxy slots `storage:<contract>:<slot>` |
+//! | Bitcoin | native | `genesis_hash`, `fee_rate`, and `utxo:<txid>:<vout>` for every unspent output paying the wallet's `wpkh()` script |
+//! | XRPL | native | `network_id`, `ledger`, `account:<sender>`, `account:<destination>` (from the validated ledger) |
 //! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
 //!
 //! A source never invents an item. An absent account (for example a
@@ -18,8 +20,10 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_evm::address::Address;
 use oic_adapter_solana::address::{associated_token_address, to_pubkey, Pubkey};
 use oic_adapter_solana::message::Message;
+use oic_chain_simulator::bitcoin::{BitcoinEvidenceQuery, BitcoinSimulator};
 use oic_chain_simulator::evm::{EvmEvidenceQuery, EvmGasCall, EvmSimulator};
 use oic_chain_simulator::solana::{SolanaEvidenceQuery, SolanaSimulator};
+use oic_chain_simulator::xrpl::{XrplEvidenceQuery, XrplSimulator};
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -146,6 +150,56 @@ impl EvidenceSource for SolanaSimulatorEvidence {
             q = q.lookup_table(to_pubkey(t.as_slice(), "lookup table address")?);
         }
         self.0.evidence(&q)
+    }
+}
+
+/// Evidence from the in-process Bitcoin development simulator: every
+/// unspent output of the wallet script, at the head (`Latest`) or the depth
+/// finality view (`Finalized`). Refuses lookup tables and non-native assets.
+#[derive(Clone)]
+pub struct BitcoinSimulatorEvidence(pub Arc<BitcoinSimulator>);
+
+impl EvidenceSource for BitcoinSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::invalid_request("Bitcoin evidence has no address lookup tables"));
+        }
+        if req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported(format!("asset kind {:?} is not native BTC", req.asset.asset)));
+        }
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => BitcoinEvidenceQuery::latest(),
+            EvidenceCommitment::Finalized => BitcoinEvidenceQuery::finality(),
+        };
+        self.0.evidence(&q.script(req.wallet.address.as_slice()))
+    }
+}
+
+/// Evidence from the in-process XRPL development simulator: the sender's
+/// and destination's account roots. Account items always come from the
+/// validated ledger; `commitment` only chooses the bundle's anchor.
+/// Refuses lookup tables, non-native assets and a destination that is not
+/// an AccountID (+ tag).
+#[derive(Clone)]
+pub struct XrplSimulatorEvidence(pub Arc<XrplSimulator>);
+
+impl EvidenceSource for XrplSimulatorEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_request_scope(req, &self.0.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::invalid_request("XRPL evidence has no address lookup tables"));
+        }
+        if req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported(format!("asset kind {:?} is not native XRP", req.asset.asset)));
+        }
+        let sender: [u8; 20] = req.wallet.address.as_slice().try_into().map_err(|_| OicError::scope("wallet address must be a 20-byte XRPL AccountID"))?;
+        let (dest, _) = oic_adapter_xrpl::address::split_destination(req.destination.address.as_slice())?;
+        let q = match req.commitment {
+            EvidenceCommitment::Latest => XrplEvidenceQuery::current(),
+            EvidenceCommitment::Finalized => XrplEvidenceQuery::validated(),
+        };
+        self.0.evidence(&q.account(sender).account(dest))
     }
 }
 
