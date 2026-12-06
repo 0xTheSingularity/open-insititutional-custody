@@ -54,6 +54,8 @@ services:
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-0 } }
       - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
+      # The external ledger mark: node.json names /state/ledger-witness/node-0.hwm.
+      - { type: volume, source: state, target: /state/ledger-witness, volume: { subpath: ledger-witness } }
     networks:
       custody:
         ipv4_address: 172.28.90.10
@@ -64,6 +66,8 @@ services:
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-1 } }
       - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
+      # The external ledger mark: node.json names /state/ledger-witness/node-1.hwm.
+      - { type: volume, source: state, target: /state/ledger-witness, volume: { subpath: ledger-witness } }
     networks:
       custody:
         ipv4_address: 172.28.90.11
@@ -74,6 +78,8 @@ services:
     volumes:
       - { type: volume, source: state, target: /node, volume: { subpath: node-2 } }
       - { type: volume, source: state, target: /halt-floors, read_only: true, volume: { subpath: halt-floors } }
+      # The external ledger mark: node.json names /state/ledger-witness/node-2.hwm.
+      - { type: volume, source: state, target: /state/ledger-witness, volume: { subpath: ledger-witness } }
     networks:
       custody:
         ipv4_address: 172.28.90.12
