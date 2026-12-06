@@ -16,8 +16,10 @@
 //!   [`KeyId`] string form `sw-user-key/<scheme>/<root hex>`.
 //! * [`UserParty`]: the non-validator party passed to
 //!   [`crate::CryptoProvider::start_user_signing_session`], carrying the
-//!   user's participant id, its [`UserKeyId`], and the [`NativeNonceSlot`]
-//!   `(chain, account, nonce)` the payload spends.
+//!   user's participant id, its [`UserKeyId`], the [`NativeNonceSlot`]
+//!   `(chain, account, nonce)` the payload spends, and the operation
+//!   ([`OperationFamilyId`]) it belongs to. One operation signs at one nonce
+//!   only; a fee bump re-signs the same operation at the same nonce.
 //! * [`ShareSecret`]: the secret `s` the user's share is derived from, from a
 //!   deterministic wallet signature asked for twice
 //!   ([`ShareSecret::from_wallet_signatures`]) or from a WebAuthn PRF output
@@ -44,7 +46,7 @@
 //! let key = UserKeyId::new(root, SchemeId::Ed25519Pure);
 //! assert_eq!(UserKeyId::parse(&key.key_id()).unwrap(), key);
 //! let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "7EcD...".into(), nonce: 7 };
-//! let party = UserParty::new(key, slot);
+//! let party = UserParty::new(key, slot, OperationFamilyId::unchecked("op-1"));
 //! assert!(is_user_participant(&party.participant));
 //! // Wallet signatures must repeat exactly, or the source is refused.
 //! assert!(ShareSecret::from_wallet_signatures(b"sig", b"sig").is_ok());
@@ -214,12 +216,14 @@ impl UserKeyId {
 
 /// The native replay slot a payload spends: `(chain, account, nonce)`.
 ///
-/// Use: every user-party signing session names one slot. The user side and
-/// each validator claim it in their own ledger with
+/// Use: every user-party signing session names one slot and one operation.
+/// The user side and each validator claim the pair in their own ledger with
 /// [`crate::OneTimeStateLedger::claim_native_nonce`] before releasing a
-/// share; a second, different payload for the same slot is refused, an
-/// identical payload (a retry) is accepted. `account` is the chain's native
-/// account string (Solana: base58 fee payer or durable-nonce account).
+/// share. The same operation at the same slot is accepted again (a retry,
+/// or a fee bump with new transaction bytes); a different operation at a
+/// claimed slot, and a claimed operation at any other slot, are refused.
+/// `account` is the chain's native account string (Solana: base58 fee payer
+/// or durable-nonce account).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NativeNonceSlot {
     pub network: NetworkId,
@@ -253,18 +257,21 @@ pub fn is_user_participant(participant: &ParticipantId) -> bool {
 /// [`crate::CryptoProvider::start_user_signing_session`]. Include
 /// `participant` in the session's participant list for a co-signed session;
 /// leave it out only when the user opted in to network delegation.
+/// `operation` names the operation the payload carries out; every candidate
+/// of one operation (the original and its fee bumps) uses the same id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserParty {
     /// Always [`user_participant_id`] of `key.root_id`.
     pub participant: ParticipantId,
     pub key: UserKeyId,
     pub nonce_slot: NativeNonceSlot,
+    pub operation: OperationFamilyId,
 }
 
 impl UserParty {
-    /// The user party for `key`, spending `nonce_slot`.
-    pub fn new(key: UserKeyId, nonce_slot: NativeNonceSlot) -> Self {
-        UserParty { participant: user_participant_id(&key.root_id), key, nonce_slot }
+    /// The user party for `key`, carrying out `operation` at `nonce_slot`.
+    pub fn new(key: UserKeyId, nonce_slot: NativeNonceSlot, operation: OperationFamilyId) -> Self {
+        UserParty { participant: user_participant_id(&key.root_id), key, nonce_slot, operation }
     }
 }
 
@@ -353,8 +360,8 @@ pub fn enrollment_message(domain: &str, uri: &str, account_kind: &str, address: 
 /// The 32-byte statement a user approves for one signing session (for
 /// example as the WebAuthn challenge of a passkey assertion):
 /// `SHA-256(lp("SW/approve/v1") || lp(session) || lp(network key) ||
-/// lp(user key id) || lp(user participant) || lp(slot id) || lp(SHA-256(message)) ||
-/// lp(validator ids sorted, joined by ","))`.
+/// lp(user key id) || lp(user participant) || lp(slot id) || lp(operation) ||
+/// lp(SHA-256(message)) || lp(validator ids sorted, joined by ","))`.
 ///
 /// Use: the user side computes it before releasing its share and checks the
 /// approval against it; see `FrostEd25519UserSigner::start_session` and the
@@ -379,6 +386,7 @@ pub fn user_session_approval_hash(
         user_key.as_str().as_bytes(),
         user.participant.as_str().as_bytes(),
         user.nonce_slot.slot_id().as_bytes(),
+        user.operation.as_str().as_bytes(),
         &message_hash.0,
         joined.as_bytes(),
     ]))

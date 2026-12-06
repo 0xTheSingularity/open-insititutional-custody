@@ -719,7 +719,10 @@ impl CryptoProvider for FrostEd25519Provider {
     /// the user opted in to network delegation, fewer than `t` validators, an
     /// agent capability that does not cover the slot's network or is spent,
     /// and public user state that does not add up to the address key. Round
-    /// 2 claims the nonce slot before consuming the one-time record.
+    /// 2 claims `(user.nonce_slot, user.operation)` before consuming the
+    /// one-time record: a fee bump of the same operation at the same nonce is
+    /// accepted, a different operation at that nonce or the operation at a
+    /// second nonce is refused.
     fn start_user_signing_session(
         &self,
         session_id: &SigningSessionId,
@@ -809,7 +812,7 @@ impl CryptoProvider for FrostEd25519Provider {
                 s.last_sequence.insert(message.from.clone(), message.sequence);
 
                 if let Some(ctx) = &s.user {
-                    if let Err(e) = self.spend_user_session(&s.key_id, ctx, s.payload.message_or_digest.as_slice(), ledger) {
+                    if let Err(e) = self.spend_user_session(&s.key_id, ctx, ledger) {
                         s.abort(format!("user session refused: {}", e.detail));
                         return Err(e);
                     }

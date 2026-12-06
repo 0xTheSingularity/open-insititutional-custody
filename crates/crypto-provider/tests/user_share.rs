@@ -77,7 +77,7 @@ fn nonce_slots_differ_by_chain_account_and_nonce() {
 #[test]
 fn user_party_participant_is_marked_and_bound_to_the_root() {
     let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "a".into(), nonce: 0 };
-    let party = UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot);
+    let party = UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot, OperationFamilyId::unchecked("op-1"));
     assert_eq!(party.participant.as_str(), format!("sw-user:{}", root().to_hex()));
     assert!(is_user_participant(&party.participant));
     assert!(!is_user_participant(&ParticipantId::unchecked("validator-1")));
@@ -113,7 +113,7 @@ fn enrollment_message_is_deterministic_eip4361_and_refuses_injection() {
 #[test]
 fn approval_hash_binds_every_session_field() {
     let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "a".into(), nonce: 0 };
-    let party = UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot.clone());
+    let party = UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot.clone(), OperationFamilyId::unchecked("op-1"));
     let v = |s: &[&str]| s.iter().map(|x| ParticipantId::unchecked(*x)).collect::<Vec<_>>();
     let session = SigningSessionId::unchecked("s1");
     let net = KeyId::unchecked("net");
@@ -127,6 +127,9 @@ fn approval_hash_binds_every_session_field() {
     let mut moved = party.clone();
     moved.nonce_slot.nonce = 1;
     assert_ne!(base, user_session_approval_hash(&session, &net, &moved, b"msg", &v(&["a", "b"])));
+    let mut other_op = party.clone();
+    other_op.operation = OperationFamilyId::unchecked("op-2");
+    assert_ne!(base, user_session_approval_hash(&session, &net, &other_op, b"msg", &v(&["a", "b"])));
 }
 
 #[test]
@@ -156,5 +159,5 @@ fn default_trait_methods_refuse_user_parties() {
         }
     }
     let slot = NativeNonceSlot { network: NetworkId::unchecked("n"), account: "a".into(), nonce: 0 };
-    assert_eq!(NoNonces.claim_native_nonce(&slot, Hash32::ZERO).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(NoNonces.claim_native_nonce(&slot, &OperationFamilyId::unchecked("op")).unwrap_err().code, ErrorCode::UnsupportedCapability);
 }

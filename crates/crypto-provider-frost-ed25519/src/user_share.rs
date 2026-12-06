@@ -49,7 +49,8 @@
 //! 3. The user builds a [`FrostEd25519UserSigner`] from its key and the view.
 //! 4. Per payload: each validator runs
 //!    `CryptoProvider::start_user_signing_session`, the user runs
-//!    [`FrostEd25519UserSigner::start_session`]; round-1 messages go to every
+//!    [`FrostEd25519UserSigner::start_session`] with the payload's
+//!    `(chain, account, nonce)` slot and operation id; round-1 messages go to every
 //!    party; the coordinator builds the signing package from
 //!    [`user_round1_commitments`] with [`crate::build_signing_package`]; each
 //!    party answers round 2 with a share; a validator or the user aggregates.
@@ -632,12 +633,15 @@ fn decode_round1(message: &PeerMessage) -> OicResult<UserRound1> {
 
 /// Bytes a validator signs with its identity key in round 1:
 /// `lp("SW/co-sign/v1") || lp(session) || lp(network key) || lp(user key id) ||
-/// lp(slot id) || lp(SHA-256(message)) || lp(participant) || lp(commitments)`.
+/// lp(slot id) || lp(operation) || lp(SHA-256(message)) || lp(participant) ||
+/// lp(commitments)`.
+#[allow(clippy::too_many_arguments)]
 pub fn co_sign_statement(
     session_id: &SigningSessionId,
     network_key_id: &KeyId,
     user_key: &UserKeyId,
     slot: &NativeNonceSlot,
+    operation: &OperationFamilyId,
     message_hash: &Hash32,
     participant: &ParticipantId,
     commitments: &[u8],
@@ -649,6 +653,7 @@ pub fn co_sign_statement(
         network_key_id.as_str().as_bytes(),
         user_key.as_str().as_bytes(),
         slot.slot_id().as_bytes(),
+        operation.as_str().as_bytes(),
         &message_hash.0,
         participant.as_str().as_bytes(),
         commitments,
@@ -683,6 +688,7 @@ pub struct CoSignRecord {
     pub network_key_id: KeyId,
     pub user_key: UserKeyId,
     pub nonce_slot: NativeNonceSlot,
+    pub operation: OperationFamilyId,
     pub message_hash: Hash32,
     pub entries: Vec<CoSignEntry>,
 }
@@ -704,6 +710,7 @@ impl CoSignRecord {
             network_key_id: network_key_id.clone(),
             user_key: user.key,
             nonce_slot: user.nonce_slot.clone(),
+            operation: user.operation.clone(),
             message_hash: sha256(message),
             entries: entries.into_values().collect(),
         })
@@ -728,7 +735,16 @@ impl CoSignRecord {
             let key = identities.get(&e.participant).ok_or_else(|| OicError::scope(format!("{} has no identity key in the roster", e.participant)))?;
             let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| OicError::invalid_request("invalid identity key"))?;
             let statement =
-                co_sign_statement(&self.session_id, &self.network_key_id, &self.user_key, &self.nonce_slot, &self.message_hash, &e.participant, e.commitments.as_slice());
+                co_sign_statement(
+                &self.session_id,
+                &self.network_key_id,
+                &self.user_key,
+                &self.nonce_slot,
+                &self.operation,
+                &self.message_hash,
+                &e.participant,
+                e.commitments.as_slice(),
+            );
             verify_identity(&key, &statement, e.attestation.as_slice())?;
             let id = participant_identifier(&e.participant)?;
             let c = SigningCommitments::deserialize(e.commitments.as_slice()).map_err(|err| frost_err("signing commitments", err))?;
@@ -832,8 +848,9 @@ impl Drop for UserSession {
 /// message and with the coordinator's round-2 signing package (returns the
 /// user's share), then [`FrostEd25519UserSigner::aggregate`] if the user
 /// aggregates. Before its share leaves, it claims the session's
-/// [`NativeNonceSlot`] in its own ledger, so it never co-signs a second
-/// payload for the same `(chain, account, nonce)`.
+/// [`NativeNonceSlot`] and operation in its own ledger, so it never co-signs
+/// a second operation at one `(chain, account, nonce)`, nor one operation at
+/// two nonces; fee bumps of the same operation at the same nonce are allowed.
 pub struct FrostEd25519UserSigner {
     participant: ParticipantId,
     key: UserShareKey,
@@ -869,7 +886,8 @@ impl FrostEd25519UserSigner {
     }
 
     /// Start the user side of a session. `validators` is the validator part
-    /// of the signing set (at least the network threshold). When a passkey is
+    /// of the signing set (at least the network threshold); `operation` is the
+    /// operation the payload carries out (the same id for its fee bumps). When a passkey is
     /// enrolled, `approval` must be an assertion whose challenge is
     /// [`user_session_approval_hash`] of exactly this session; it is refused
     /// otherwise. Also refuses: a payload not for this user's key id or not
@@ -880,9 +898,10 @@ impl FrostEd25519UserSigner {
         payload: &NativeSigningPayload,
         validators: &[ParticipantId],
         slot: &NativeNonceSlot,
+        operation: &OperationFamilyId,
         approval: Option<oic_webauthn::Assertion<'_>>,
     ) -> OicResult<PeerMessage> {
-        let party = UserParty::new(self.view.user_key_id(), slot.clone());
+        let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
         if payload.scheme_id != SchemeId::Ed25519Pure || payload.required_key_id != party.key.key_id() {
             return Err(OicError::scope("payload is not an Ed25519Pure payload for this user key"));
         }
@@ -938,9 +957,11 @@ impl FrostEd25519UserSigner {
     /// Feed a validator's round-1 message (returns `Waiting`) or the
     /// coordinator's round-2 signing package (returns `Share`). Round 2
     /// refuses a package whose message, participant set or commitments
-    /// differ from the session, then claims the nonce slot in `ledger`
-    /// (`ResourceConflict` for a second payload at the same nonce aborts the
-    /// session) before signing.
+    /// differ from the session, then claims `(nonce slot, operation)` in
+    /// `ledger` before signing. A fee bump (same operation, new bytes, same
+    /// nonce) is accepted; a different operation at a claimed nonce, or this
+    /// operation at a second nonce, returns `ResourceConflict` and aborts the
+    /// session.
     pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
         let mut sessions = self.sessions.lock();
         let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
@@ -991,7 +1012,7 @@ impl FrostEd25519UserSigner {
                     }
                 }
                 s.last_sequence.insert(message.from.clone(), message.sequence);
-                if let Err(e) = ledger.claim_native_nonce(&s.party.nonce_slot, sha256(s.message.as_slice())) {
+                if let Err(e) = ledger.claim_native_nonce(&s.party.nonce_slot, &s.party.operation) {
                     s.abort(format!("native nonce claim refused: {}", e.detail));
                     return Err(e);
                 }
@@ -1089,7 +1110,16 @@ pub(crate) fn open_round1(ctx: &UserSessionCtx, session_id: &SigningSessionId, n
     if msg.from != ctx.party.participant {
         let key = ctx.identities.get(&msg.from).ok_or_else(|| OicError::scope(format!("no identity key for {}", msg.from)))?;
         let statement =
-            co_sign_statement(session_id, network_key_id, &ctx.party.key, &ctx.party.nonce_slot, &sha256(payload_message), &msg.from, r.commitments.as_slice());
+            co_sign_statement(
+            session_id,
+            network_key_id,
+            &ctx.party.key,
+            &ctx.party.nonce_slot,
+            &ctx.party.operation,
+            &sha256(payload_message),
+            &msg.from,
+            r.commitments.as_slice(),
+        );
         verify_identity(key, &statement, r.attestation.as_slice())?;
     }
     Ok(r.commitments)
@@ -1680,7 +1710,16 @@ impl FrostEd25519Provider {
             frost::round1::commit(adhoc.key_package.signing_share(), &mut rng)
         };
         let c = commitments.serialize().map_err(|e| frost_err("signing commitments", e))?;
-        let statement = co_sign_statement(session_id, key_id, &user.key, &user.nonce_slot, &sha256(payload.message_or_digest.as_slice()), &self.participant, &c);
+        let statement = co_sign_statement(
+            session_id,
+            key_id,
+            &user.key,
+            &user.nonce_slot,
+            &user.operation,
+            &sha256(payload.message_or_digest.as_slice()),
+            &self.participant,
+            &c,
+        );
         let attestation = ed25519_dalek::Signer::sign(&identity, &statement).to_bytes().to_vec();
         let body = canonical_bytes(&UserRound1 { commitments: Bytes(c), attestation: Bytes(attestation) })?;
         let ids = adhoc.ids.clone();
@@ -1718,9 +1757,9 @@ impl FrostEd25519Provider {
 
     /// Round-2 gate of a user session, before the one-time record is
     /// consumed: the user point must still be current (a rotation since the
-    /// start aborts), an agent capability's budget is charged, and the native
-    /// nonce slot is claimed.
-    pub(crate) fn spend_user_session(&self, key_id: &KeyId, ctx: &UserSessionCtx, message: &[u8], ledger: &dyn OneTimeStateLedger) -> OicResult<()> {
+    /// start aborts), an agent capability's budget is charged, and the
+    /// `(nonce slot, operation)` pair is claimed.
+    pub(crate) fn spend_user_session(&self, key_id: &KeyId, ctx: &UserSessionCtx, ledger: &dyn OneTimeStateLedger) -> OicResult<()> {
         {
             let mut users = self.users.lock();
             let rec = users.get_mut(&(key_id.clone(), ctx.party.key.root_id)).ok_or_else(|| not_found("user is no longer registered"))?;
@@ -1734,6 +1773,6 @@ impl FrostEd25519Provider {
                 *used += 1;
             }
         }
-        ledger.claim_native_nonce(&ctx.party.nonce_slot, sha256(message))
+        ledger.claim_native_nonce(&ctx.party.nonce_slot, &ctx.party.operation)
     }
 }

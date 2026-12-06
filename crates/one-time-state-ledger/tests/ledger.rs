@@ -193,21 +193,36 @@ fn crash_restore_state_identical() {
     assert!(l.allocate(&KeyId::unchecked("other"), Epoch(1), Epoch(4), &sess(3)).is_err());
 }
 
-/// Super wallet rule: one payload per `(chain, account, nonce)`, on every side.
+fn operation(n: &str) -> OperationFamilyId {
+    OperationFamilyId::unchecked(n)
+}
+
+/// Super wallet rule: one operation per `(chain, account, nonce)`, and one
+/// nonce per operation, on every side.
 fn nonce_slot_contract(l: &dyn OneTimeStateLedger, slot: &NativeNonceSlot) {
-    l.claim_native_nonce(slot, h(1)).unwrap();
-    // A retry of the same payload is accepted.
-    l.claim_native_nonce(slot, h(1)).unwrap();
-    // A second payload for the same nonce is refused.
-    assert_eq!(l.claim_native_nonce(slot, h(2)).unwrap_err().code, ErrorCode::ResourceConflict);
-    // The next nonce is a different slot.
+    l.claim_native_nonce(slot, &operation("op-a")).unwrap();
+    // Same operation, same nonce again: a retry or a fee bump with new bytes.
+    l.claim_native_nonce(slot, &operation("op-a")).unwrap();
+    // A different operation at the claimed nonce is refused.
+    let err = l.claim_native_nonce(slot, &operation("op-b")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    assert!(err.detail.contains("different operation"), "{}", err.detail);
+    // The same operation at a second nonce is refused, on this chain or any other.
     let mut next = slot.clone();
     next.nonce += 1;
-    l.claim_native_nonce(&next, h(2)).unwrap();
+    let mut other_chain = slot.clone();
+    other_chain.network = NetworkId::unchecked("solana-mainnet");
+    for second in [&next, &other_chain] {
+        let err = l.claim_native_nonce(second, &operation("op-a")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceConflict);
+        assert!(err.detail.contains("one nonce only"), "{}", err.detail);
+    }
+    // The refused operation op-b is still free to claim an unused nonce.
+    l.claim_native_nonce(&next, &operation("op-b")).unwrap();
 }
 
 #[test]
-fn native_nonce_slot_binds_one_payload_and_survives_reopen() {
+fn native_nonce_slot_binds_one_operation_and_survives_reopen() {
     let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "payer".into(), nonce: 41 };
     nonce_slot_contract(&InMemoryLedger::new(), &slot);
 
@@ -215,13 +230,18 @@ fn native_nonce_slot_binds_one_payload_and_survives_reopen() {
     let path = dir.path().join("ledger.log");
     let l = FileLedger::open(&path, None).unwrap();
     nonce_slot_contract(&l, &slot);
-    // Only the two first claims were logged; the retry and the refusal wrote nothing.
+    // Only the two binding claims were logged; retries and refusals wrote nothing.
     assert_eq!(l.sequence(), 2);
     drop(l);
     let reopened = FileLedger::open(&path, None).unwrap();
     assert_eq!(reopened.sequence(), 2);
-    assert_eq!(reopened.claim_native_nonce(&slot, h(2)).unwrap_err().code, ErrorCode::ResourceConflict);
-    reopened.claim_native_nonce(&slot, h(1)).unwrap();
+    // All three rules hold after replay.
+    reopened.claim_native_nonce(&slot, &operation("op-a")).unwrap();
+    assert_eq!(reopened.claim_native_nonce(&slot, &operation("op-c")).unwrap_err().code, ErrorCode::ResourceConflict);
+    let mut later = slot.clone();
+    later.nonce = 99;
+    assert_eq!(reopened.claim_native_nonce(&later, &operation("op-a")).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert_eq!(reopened.sequence(), 2);
 }
 
 #[test]

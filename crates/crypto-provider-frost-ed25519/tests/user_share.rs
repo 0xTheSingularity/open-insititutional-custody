@@ -101,8 +101,17 @@ fn slot(nonce: u64) -> NativeNonceSlot {
     NativeNonceSlot { network: NetworkId::unchecked(DEVNET), account: WALLET.into(), nonce }
 }
 
+/// The default operation id for a slot: one operation per nonce.
+fn op_for(slot: &NativeNonceSlot) -> OperationFamilyId {
+    OperationFamilyId::unchecked(format!("op-{}-{}", slot.network, slot.nonce))
+}
+
 fn party(slot: &NativeNonceSlot) -> UserParty {
-    UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot.clone())
+    party_op(slot, &op_for(slot))
+}
+
+fn party_op(slot: &NativeNonceSlot, op: &OperationFamilyId) -> UserParty {
+    UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot.clone(), op.clone())
 }
 
 fn payload(msg: &[u8]) -> NativeSigningPayload {
@@ -178,30 +187,30 @@ fn round2(session: &SigningSessionId, to: &ParticipantId, epoch: Epoch, pkg: &By
 }
 
 /// Start every party of a user session and return the round-1 messages.
+#[allow(clippy::too_many_arguments)]
 fn start(
     vs: &[&FrostEd25519Provider],
     user: Option<&FrostEd25519UserSigner>,
     session: &SigningSessionId,
     msg: &[u8],
-    slot: &NativeNonceSlot,
+    party: &UserParty,
     ledgers: &mut Ledgers,
     approval: Option<oic_webauthn::Assertion<'_>>,
 ) -> OicResult<Vec<PeerMessage>> {
     let validators: Vec<ParticipantId> = vs.iter().map(|v| v.participant().clone()).collect();
-    let party = party(slot);
     let mut participants = validators.clone();
     if user.is_some() {
         participants.push(party.participant.clone());
     }
     let mut round1 = Vec::new();
     for v in vs {
-        match v.start_user_signing_session(session, &net(), &payload(msg), &participants, &party, ledgers.of(v.participant()), Epoch(1))? {
+        match v.start_user_signing_session(session, &net(), &payload(msg), &participants, party, ledgers.of(v.participant()), Epoch(1))? {
             ProtocolStep::Send(m) => round1.extend(m),
             other => panic!("unexpected {other:?}"),
         }
     }
     if let Some(u) = user {
-        round1.push(u.start_session(session, &payload(msg), &validators, slot, approval)?);
+        round1.push(u.start_session(session, &payload(msg), &validators, &party.nonce_slot, &party.operation, approval)?);
     }
     Ok(round1)
 }
@@ -212,7 +221,7 @@ fn finish(
     user: Option<&FrostEd25519UserSigner>,
     session: &SigningSessionId,
     msg: &[u8],
-    slot: &NativeNonceSlot,
+    party: &UserParty,
     ledgers: &mut Ledgers,
     round1: &[PeerMessage],
 ) -> OicResult<Outcome> {
@@ -244,7 +253,7 @@ fn finish(
     if let Some(u) = user {
         assert_eq!(u.aggregate(session, &shares)?, signature, "user-side aggregation gives the same signature");
     }
-    let record = CoSignRecord::collect(session, &net(), &party(slot), msg, round1)?;
+    let record = CoSignRecord::collect(session, &net(), party, msg, round1)?;
     Ok(Outcome { signature, record, package })
 }
 
@@ -256,9 +265,21 @@ fn sign(
     slot: &NativeNonceSlot,
     ledgers: &mut Ledgers,
 ) -> OicResult<Outcome> {
+    sign_as(vs, user, session, msg, &party(slot), ledgers)
+}
+
+/// [`sign`] with an explicit user party (slot and operation).
+fn sign_as(
+    vs: &[&FrostEd25519Provider],
+    user: Option<&FrostEd25519UserSigner>,
+    session: &str,
+    msg: &[u8],
+    party: &UserParty,
+    ledgers: &mut Ledgers,
+) -> OicResult<Outcome> {
     let session = SigningSessionId::unchecked(session);
-    let round1 = start(vs, user, &session, msg, slot, ledgers, None)?;
-    finish(vs, user, &session, msg, slot, ledgers, &round1)
+    let round1 = start(vs, user, &session, msg, party, ledgers, None)?;
+    finish(vs, user, &session, msg, party, ledgers, &round1)
 }
 
 fn identities(vs: &[&FrostEd25519Provider]) -> BTreeMap<ParticipantId, [u8; 32]> {
@@ -346,7 +367,7 @@ fn validators_alone_cannot_sign_for_the_user() {
     let user = signer(prf_key(1), &view, 1);
     let three: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
     let session = SigningSessionId::unchecked("drop-user");
-    let round1 = start(&three, Some(&user), &session, b"m", &slot(1), &mut ledgers, None).unwrap();
+    let round1 = start(&three, Some(&user), &session, b"m", &party(&slot(1)), &mut ledgers, None).unwrap();
     for m in &round1 {
         for v in three.iter().filter(|v| *v.participant() != m.from) {
             v.advance_protocol(&session, m, ledgers.of(v.participant())).unwrap();
@@ -368,10 +389,10 @@ fn user_alone_cannot_sign() {
 
     // Fewer than t validators: refused by the user side.
     let two = [pid("v1"), pid("v2")];
-    let err = user.start_session(&SigningSessionId::unchecked("s"), &payload(b"m"), &two, &slot(0), None).unwrap_err();
+    let err = user.start_session(&SigningSessionId::unchecked("s"), &payload(b"m"), &two, &slot(0), &op_for(&slot(0)), None).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     // No validators at all.
-    assert!(user.start_session(&SigningSessionId::unchecked("s0"), &payload(b"m"), &[], &slot(0), None).is_err());
+    assert!(user.start_session(&SigningSessionId::unchecked("s0"), &payload(b"m"), &[], &slot(0), &op_for(&slot(0)), None).is_err());
 
     // The user's whole weight a_u + tau_u signs for A_u + tau_u*G, not for X_u.
     let a = h_c("SW/share/v1", &[root().as_bytes(), &[1; 32]]);
@@ -386,7 +407,7 @@ fn user_alone_cannot_sign() {
     let three: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
     let session = SigningSessionId::unchecked("only-user");
     let mut ledgers = Ledgers::new();
-    let round1 = start(&three, Some(&user), &session, b"m", &slot(1), &mut ledgers, None).unwrap();
+    let round1 = start(&three, Some(&user), &session, b"m", &party(&slot(1)), &mut ledgers, None).unwrap();
     for m in round1.iter().filter(|m| m.from != *user.participant()) {
         user.advance(&session, m, &ledgers.user).unwrap();
     }
@@ -434,32 +455,99 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     assert_eq!(v.register_user(&net(), &again).unwrap_err().code, ErrorCode::ResourceConflict);
 }
 
+/// A signer pair whose user and validators keep their own ledgers, with
+/// helpers to lose either side's records (a forgetful client or a colluding
+/// quorum), so each refusal is shown on each side separately.
+struct NonceFixture {
+    vs: Vec<FrostEd25519Provider>,
+    user: FrostEd25519UserSigner,
+    view: UserKeyView,
+    ledgers: Ledgers,
+    sessions: u32,
+}
+
+impl NonceFixture {
+    fn new() -> Self {
+        let (vs, _) = network(5, 3);
+        let view = enroll(&vs.iter().collect::<Vec<_>>(), &prf_key(1));
+        let user = signer(prf_key(1), &view, 1);
+        NonceFixture { vs, user, view, ledgers: Ledgers::new(), sessions: 0 }
+    }
+
+    fn sign(&mut self, msg: &[u8], party: &UserParty) -> OicResult<Outcome> {
+        self.sessions += 1;
+        let three: Vec<&FrostEd25519Provider> = self.vs[..3].iter().collect();
+        sign_as(&three, Some(&self.user), &format!("n{}", self.sessions), msg, party, &mut self.ledgers)
+    }
+
+    /// Sign with a user client that lost its records: only the validators' ledgers guard.
+    fn sign_with_forgetful_user(&mut self, msg: &[u8], party: &UserParty) -> OicResult<Outcome> {
+        let kept = std::mem::replace(&mut self.ledgers.user, InMemoryLedger::new());
+        let out = self.sign(msg, party);
+        self.ledgers.user = kept;
+        out
+    }
+
+    /// Sign with validators that lost their records (or collude): only the user's ledger guards.
+    fn sign_with_forgetful_validators(&mut self, msg: &[u8], party: &UserParty) -> OicResult<Outcome> {
+        let kept = std::mem::take(&mut self.ledgers.validators);
+        let out = self.sign(msg, party);
+        self.ledgers.validators = kept;
+        out
+    }
+}
+
+fn operation(n: &str) -> OperationFamilyId {
+    OperationFamilyId::unchecked(n)
+}
+
 #[test]
-fn second_payload_for_the_same_nonce_is_refused_on_both_sides() {
-    let (vs, _) = network(5, 3);
-    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
-    let view = enroll(&all, &prf_key(1));
-    let user = signer(prf_key(1), &view, 1);
-    let three: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
-    let mut ledgers = Ledgers::new();
-    sign(&three, Some(&user), "first", b"pay A", &slot(5), &mut ledgers).unwrap();
+fn fee_bump_of_the_same_operation_at_the_same_nonce_is_accepted_on_both_sides() {
+    let mut f = NonceFixture::new();
+    let pay = party_op(&slot(5), &operation("op-pay"));
+    let first = f.sign(b"pay 10, fee 1", &pay).unwrap();
+    // The fee bump: new transaction bytes, same operation, same nonce.
+    let bump = f.sign(b"pay 10, fee 3", &pay).unwrap();
+    assert!(dalek_verify(f.view.address_key.as_slice(), b"pay 10, fee 1", &first.signature));
+    assert!(dalek_verify(f.view.address_key.as_slice(), b"pay 10, fee 3", &bump.signature));
+    // A second bump is accepted as well, and each side's records alone accept it.
+    f.sign_with_forgetful_user(b"pay 10, fee 5", &pay).unwrap();
+    f.sign_with_forgetful_validators(b"pay 10, fee 7", &pay).unwrap();
+}
 
-    // A user client that lost its record: the validators still refuse payload B at nonce 5.
-    let mut forgetful_user = Ledgers { validators: std::mem::take(&mut ledgers.validators), user: InMemoryLedger::new() };
-    let err = sign(&three, Some(&user), "second", b"pay B", &slot(5), &mut forgetful_user).err().unwrap();
+#[test]
+fn the_same_operation_at_a_second_nonce_is_refused_on_both_sides() {
+    let mut f = NonceFixture::new();
+    f.sign(b"pay at 5", &party_op(&slot(5), &operation("op-pay"))).unwrap();
+    let mainnet6 = NativeNonceSlot { network: NetworkId::unchecked("solana-mainnet"), ..slot(6) };
+    for second in [slot(6), mainnet6] {
+        let moved = party_op(&second, &operation("op-pay"));
+        // The validators refuse it even when the user forgot.
+        let err = f.sign_with_forgetful_user(b"pay again", &moved).err().unwrap();
+        assert_eq!(err.code, ErrorCode::ResourceConflict);
+        assert!(err.detail.contains("one nonce only"), "{}", err.detail);
+        // The user refuses it even when the validators forgot (or collude).
+        let err = f.sign_with_forgetful_validators(b"pay again", &moved).err().unwrap();
+        assert_eq!(err.code, ErrorCode::ResourceConflict);
+        assert!(err.detail.contains("one nonce only"), "{}", err.detail);
+    }
+}
+
+#[test]
+fn a_different_operation_at_a_claimed_nonce_is_refused_on_both_sides() {
+    let mut f = NonceFixture::new();
+    f.sign(b"pay A", &party_op(&slot(5), &operation("op-a"))).unwrap();
+    let other = party_op(&slot(5), &operation("op-b"));
+    let err = f.sign_with_forgetful_user(b"pay B", &other).err().unwrap();
     assert_eq!(err.code, ErrorCode::ResourceConflict);
-    ledgers.validators = forgetful_user.validators;
-
-    // Validators that lost their records (or collude): the user refuses payload B at nonce 5.
-    let mut fresh_validators = Ledgers { validators: BTreeMap::new(), user: std::mem::take(&mut ledgers.user) };
-    let err = sign(&three, Some(&user), "third", b"pay B", &slot(5), &mut fresh_validators).err().unwrap();
+    assert!(err.detail.contains("different operation"), "{}", err.detail);
+    let err = f.sign_with_forgetful_validators(b"pay B", &other).err().unwrap();
     assert_eq!(err.code, ErrorCode::ResourceConflict);
-    assert!(err.detail.contains("different payload"), "{}", err.detail);
-    ledgers.user = fresh_validators.user;
-
-    // Re-signing the same payload at the same nonce (a retry) is accepted.
-    let out = sign(&three, Some(&user), "retry", b"pay A", &slot(5), &mut ledgers).unwrap();
-    assert!(dalek_verify(view.address_key.as_slice(), b"pay A", &out.signature));
+    assert!(err.detail.contains("different operation"), "{}", err.detail);
+    // Neither refusal burned anything: op-b still signs at a fresh nonce,
+    // and op-a still fee-bumps at its own nonce.
+    f.sign(b"pay B", &party_op(&slot(6), &operation("op-b"))).unwrap();
+    f.sign(b"pay A, more fee", &party_op(&slot(5), &operation("op-a"))).unwrap();
 }
 
 /// The deterministic wallet source: `W` signs `M(W)` twice.
@@ -610,7 +698,7 @@ fn co_sign_record_names_each_validator_and_refuses_forgery() {
 
     // A validator refuses a peer's round-1 message whose attestation is forged.
     let session = SigningSessionId::unchecked("forged");
-    let round1 = start(&chosen, Some(&user), &session, b"m2", &slot(1), &mut ledgers, None).unwrap();
+    let round1 = start(&chosen, Some(&user), &session, b"m2", &party(&slot(1)), &mut ledgers, None).unwrap();
     let mut forged = round1[1].clone();
     let mut body: BTreeMap<String, Bytes> = oic_canonical_encoding::from_canonical_bytes(forged.payload.as_slice()).unwrap();
     body.get_mut("attestation").unwrap().0[5] ^= 1;
@@ -732,19 +820,20 @@ fn passkey_assertion_approves_the_user_side_session() {
     let statement = user_session_approval_hash(&session, &net(), &party(&slot(0)), b"pay", &validators);
 
     // No approval, or an approval of another statement (other nonce), is refused.
-    assert_eq!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), None).unwrap_err().code, ErrorCode::InvalidSignature);
+    let op0 = op_for(&slot(0));
+    assert_eq!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), &op0, None).unwrap_err().code, ErrorCode::InvalidSignature);
     let other = user_session_approval_hash(&session, &net(), &party(&slot(1)), b"pay", &validators);
     let wrong = PasskeyAssertion::new(&passkey, &other);
-    assert_eq!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), Some(wrong.get())).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), &op0, Some(wrong.get())).unwrap_err().code, ErrorCode::InvalidSignature);
     // Another key's assertion over the right statement is refused.
     let stranger = PasskeyAssertion::new(&p256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap(), &statement);
-    assert!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), Some(stranger.get())).is_err());
+    assert!(user.start_session(&session, &payload(b"pay"), &validators, &slot(0), &op0, Some(stranger.get())).is_err());
 
     // The genuine assertion approves exactly this session, which then signs.
     let genuine = PasskeyAssertion::new(&passkey, &statement);
     let mut ledgers = Ledgers::new();
-    let round1 = start(&two, Some(&user), &session, b"pay", &slot(0), &mut ledgers, Some(genuine.get())).unwrap();
-    let out = finish(&two, Some(&user), &session, b"pay", &slot(0), &mut ledgers, &round1).unwrap();
+    let round1 = start(&two, Some(&user), &session, b"pay", &party(&slot(0)), &mut ledgers, Some(genuine.get())).unwrap();
+    let out = finish(&two, Some(&user), &session, b"pay", &party(&slot(0)), &mut ledgers, &round1).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"pay", &out.signature));
 }
 

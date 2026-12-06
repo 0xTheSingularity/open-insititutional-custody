@@ -173,22 +173,28 @@ pub trait OneTimeStateLedger: Send + Sync {
     /// Discard all unconsumed records of older generations (after uncertain restore).
     fn tombstone_generations_before(&self, key_id: &KeyId, generation: Epoch) -> OicResult<u64>;
 
-    /// Bind a native replay slot `(chain, account, nonce)` to one payload
-    /// hash, durably, before a share for that payload leaves this party.
+    /// Bind a native replay slot `(chain, account, nonce)` to one
+    /// operation, durably, before a share for that operation leaves this
+    /// party. One operation signs at one nonce only.
     ///
     /// Use: in a user-party session both the user side and every validator
-    /// call it with [`NativeNonceSlot`] from the [`UserParty`] and
-    /// `SHA-256(message)` right before releasing a share. The first claim
-    /// binds the slot; the same hash again returns `Ok` (a retry of the same
-    /// payload); a different hash fails with [`ErrorCode::ResourceConflict`]
-    /// and the caller must abort without releasing a share. Fee bumps that
-    /// change the payload bytes are refused by this rule.
+    /// call it with [`UserParty::nonce_slot`] and [`UserParty::operation`]
+    /// right before releasing a share. Outcomes:
+    /// * first claim of both the slot and the operation: binds them, `Ok`;
+    /// * the same operation at the same slot again: `Ok`. This is a retry or
+    ///   a fee bump (new transaction bytes for the same operation);
+    /// * a different operation at an already claimed slot:
+    ///   [`ErrorCode::ResourceConflict`];
+    /// * an already claimed operation at any other slot, on any chain:
+    ///   [`ErrorCode::ResourceConflict`].
+    ///
+    /// On an error the caller aborts without releasing a share.
     ///
     /// The default returns [`ErrorCode::UnsupportedCapability`], so a ledger
     /// without native nonce records can never co-sign for a user.
     /// `oic_one_time_state_ledger::{InMemoryLedger, FileLedger}` implement
-    /// it; see the test `native_nonce_slot_binds_one_payload_and_survives_reopen`.
-    fn claim_native_nonce(&self, _slot: &NativeNonceSlot, _message_hash: Hash32) -> OicResult<()> {
+    /// it; see the test `native_nonce_slot_binds_one_operation_and_survives_reopen`.
+    fn claim_native_nonce(&self, _slot: &NativeNonceSlot, _operation: &OperationFamilyId) -> OicResult<()> {
         Err(OicError::unsupported("this ledger keeps no native nonce records"))
     }
 }
@@ -252,9 +258,9 @@ pub trait CryptoProvider: Send + Sync {
     /// payload scheme is `user.key.scheme`. `participants` lists the
     /// validators and `user.participant`; without the user party the backend
     /// refuses unless the user opted in to network delegation. Before any
-    /// share leaves, the backend claims `user.nonce_slot` with
-    /// [`OneTimeStateLedger::claim_native_nonce`] and consumes its one-time
-    /// record.
+    /// share leaves, the backend claims `(user.nonce_slot, user.operation)`
+    /// with [`OneTimeStateLedger::claim_native_nonce`] and consumes its
+    /// one-time record.
     ///
     /// The default returns [`ErrorCode::UnsupportedCapability`]: backends
     /// without user-share support never sign for a user key.
