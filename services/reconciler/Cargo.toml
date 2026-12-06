@@ -21,6 +21,9 @@ tempfile.workspace = true
 fs2 = "=0.4.3"
 
 [dev-dependencies]
+oic-adapter-cosmos.workspace = true
+oic-adapter-sui.workspace = true
+oic-adapter-aptos.workspace = true
 k256.workspace = true
 oic-policy-kernel.workspace = true
 oic-approval-verifier.workspace = true

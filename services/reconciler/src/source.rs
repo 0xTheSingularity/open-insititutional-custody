@@ -4,7 +4,13 @@
 //! Bitcoin covers net native value per scriptPubKey per transaction, with the
 //! fee charged to the first input's owner. XRPL covers native XRP Payments:
 //! the fee on every included transaction and the delivered amount on success.
+//! Cosmos, Sui and Aptos cover the native asset only: the fee or gas each
+//! committed transaction charged (also when it failed) and the amount a
+//! successful transfer moved.
 use oic_adapter_api::ChainProfile;
+use oic_chain_simulator::aptos::AptosSimulator;
+use oic_chain_simulator::cosmos::CosmosSimulator;
+use oic_chain_simulator::sui::SuiSimulator;
 use oic_chain_simulator::{bitcoin::BitcoinSimulator, evm::*, solana::*, xrpl::XrplSimulator};
 use oic_domain_types::*;
 use std::sync::Arc;
@@ -716,5 +722,163 @@ impl BlockSource for XrplBlocks {
             effects,
             approvals: Vec::new(),
         })
+    }
+}
+
+/// One committed native transfer as the Cosmos, Sui and Aptos feeds report it.
+struct NativeTx<'a> {
+    tx_id: ChainTxId,
+    from: &'a [u8],
+    to: &'a [u8],
+    fee: u128,
+    /// Zero unless the transfer succeeded.
+    amount: u128,
+}
+
+/// The fee leg (index 0) and, when `amount > 0`, the outbound (1) and
+/// inbound (2) transfer legs of `tx`, in the shape [`EvmBlocks`] uses.
+/// Zero-amount legs are omitted.
+fn native_legs(effects: &mut Vec<ChainEffect>, tx: NativeTx<'_>, fee_mechanism: DiscoveryMechanism, transfer_mechanism: DiscoveryMechanism) {
+    let legs = [
+        (0, tx.from, &[][..], MovementDirection::Outbound, tx.fee, fee_mechanism, EffectKind::Fee),
+        (1, tx.from, tx.to, MovementDirection::Outbound, tx.amount, transfer_mechanism, EffectKind::Transfer),
+        (2, tx.to, tx.from, MovementDirection::Inbound, tx.amount, transfer_mechanism, EffectKind::Transfer),
+    ];
+    for (index, address, counterparty, direction, amount, mechanism, kind) in legs {
+        if amount > 0 {
+            effects.push(ChainEffect {
+                tx_id: tx.tx_id.clone(),
+                index,
+                address: Bytes(address.to_vec()),
+                counterparty: Bytes(counterparty.to_vec()),
+                direction,
+                asset: AssetKind::Native,
+                amount: Amount(amount),
+                mechanism,
+                kind,
+            });
+        }
+    }
+}
+
+/// Indexer feed over the Cosmos development simulator.
+///
+/// Each committed transaction contributes its fee (charged whatever the
+/// ABCI code) and, for code 0, the bank send's two legs, all as
+/// `DiscoveryMechanism::CosmosBankEvent` on the native denom. Use it like
+/// [`EvmBlocks`]: `reconciler.sync(&CosmosBlocks(sim.clone()))`, then
+/// `reconcile`. `balance` refuses an address that is not 20 bytes
+/// (`InvalidRequest`). Shown by `services/reconciler/tests/cosmos_move.rs`.
+pub struct CosmosBlocks(pub Arc<CosmosSimulator>);
+
+impl BlockSource for CosmosBlocks {
+    fn profile(&self) -> ChainProfile {
+        self.0.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        EvidenceSourceId::unchecked(oic_chain_simulator::cosmos::SOURCE_ID)
+    }
+    fn now(&self) -> UnixSeconds {
+        self.0.clock().now()
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.0.balance_at(state, &address.as_slice().try_into().map_err(|_| OicError::invalid_request("Cosmos address length"))?, asset)
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        let b = self.0.block(height).ok_or_else(missing)?;
+        let mut effects = Vec::new();
+        for tx in &b.transactions {
+            let t = NativeTx { tx_id: tx.tx_id(), from: &tx.from, to: &tx.to, fee: tx.fee, amount: tx.amount };
+            native_legs(&mut effects, t, DiscoveryMechanism::CosmosBankEvent, DiscoveryMechanism::CosmosBankEvent);
+        }
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects })
+    }
+}
+
+/// Indexer feed over the Sui development simulator, by checkpoint sequence.
+///
+/// Each executed transaction contributes the gas it was charged (also on
+/// failure) and, on success, the transfer's two legs: the sender's and
+/// recipient's `balanceChanges`, with gas split out as a `Fee` leg, all as
+/// `DiscoveryMechanism::SuiBalanceChange` on native SUI. Use it like
+/// [`EvmBlocks`]. `balance` refuses an address that is not 32 bytes
+/// (`InvalidRequest`). Shown by `services/reconciler/tests/cosmos_move.rs`.
+pub struct SuiBlocks(pub Arc<SuiSimulator>);
+
+impl BlockSource for SuiBlocks {
+    fn profile(&self) -> ChainProfile {
+        self.0.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        EvidenceSourceId::unchecked(oic_chain_simulator::sui::SOURCE_ID)
+    }
+    fn now(&self) -> UnixSeconds {
+        self.0.clock().now()
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.0.balance_at(state, &address.as_slice().try_into().map_err(|_| OicError::invalid_request("Sui address length"))?, asset)
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        let c = self.0.checkpoint(height).ok_or_else(missing)?;
+        let mut effects = Vec::new();
+        for tx in &c.transactions {
+            let t = NativeTx { tx_id: tx.tx_id(), from: &tx.sender, to: &tx.recipient, fee: tx.gas_charged as u128, amount: tx.amount as u128 };
+            native_legs(&mut effects, t, DiscoveryMechanism::SuiBalanceChange, DiscoveryMechanism::SuiBalanceChange);
+        }
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(c.digest.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(c.previous_digest.to_vec()), effects })
+    }
+}
+
+/// Indexer feed over the Aptos development simulator, by **block height**
+/// (not ledger version, which is what the adapter's evidence uses).
+///
+/// Each committed user transaction contributes `gas_used * gas_unit_price`
+/// as a `Fee` leg (`DiscoveryMechanism::AptosGasFee`, also on failure) and,
+/// on success, the withdraw/deposit legs of the APT transfer
+/// (`DiscoveryMechanism::AptosFungibleAssetEvent`). Use it like
+/// [`EvmBlocks`]; `head`/`finalized`/`balance` use the simulator's
+/// block-height references. `balance` refuses an address that is not 32
+/// bytes (`InvalidRequest`). Shown by `services/reconciler/tests/cosmos_move.rs`.
+pub struct AptosBlocks(pub Arc<AptosSimulator>);
+
+impl BlockSource for AptosBlocks {
+    fn profile(&self) -> ChainProfile {
+        self.0.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        EvidenceSourceId::unchecked(oic_chain_simulator::aptos::SOURCE_ID)
+    }
+    fn now(&self) -> UnixSeconds {
+        self.0.clock().now()
+    }
+    fn head(&self) -> StateReference {
+        self.0.head_block()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized_block()
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.0.balance_at(state, &address.as_slice().try_into().map_err(|_| OicError::invalid_request("Aptos address length"))?, asset)
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        let b = self.0.block(height).ok_or_else(missing)?;
+        let mut effects = Vec::new();
+        for tx in &b.transactions {
+            let t = NativeTx { tx_id: tx.tx_id(), from: &tx.sender, to: &tx.recipient, fee: tx.fee() as u128, amount: tx.amount as u128 };
+            native_legs(&mut effects, t, DiscoveryMechanism::AptosGasFee, DiscoveryMechanism::AptosFungibleAssetEvent);
+        }
+        Ok(IndexedBlock { state: StateReference { height, hash: Bytes(b.hash.to_vec()), commitment: "latest".into() }, parent_hash: Bytes(b.parent_hash.to_vec()), effects })
     }
 }
