@@ -1551,4 +1551,68 @@ fn policy_diff_classifies_widening_and_narrowing() {
     assert_eq!(destination_diff(Some(&dest), &renamed).direction, Narrowing);
     renamed.address = Bytes(vec![2; 20]);
     assert_eq!(destination_diff(Some(&dest), &renamed).direction, Widening, "same display, new address bytes");
+fn signature_observation_is_ordered_once_per_release() {
+    let e = setup();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 500, 30));
+    let rid = reservation_id_for(&r1.family_id, &r1.candidate_id, r1.candidate_revision).unwrap();
+    let observation = |tx: &str| SignatureObservation {
+        envelope_body_hash: r1.envelope_body_hash,
+        signer_session_id: r1.signer_session_id.clone(),
+        signed_tx_id: ChainTxId::unchecked(tx),
+        signed_transaction_hash: oic_canonical_encoding::sha256(tx.as_bytes()),
+    };
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xa"))), ErrorCode::NotFound);
+    e.auth.reserve(r1.clone()).unwrap();
+    // Reserved but not released: no signature can exist, so none is recorded.
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xa"))), ErrorCode::Conflict);
+    e.auth.release(e.release_req(&r1)).unwrap();
+    assert_eq!(e.auth.family(&f1.operation_family_id).unwrap().lifecycle, LifecycleState::IssuanceCommitted);
+
+    let mut other_session = observation("0xa");
+    other_session.signer_session_id = SigningSessionId::unchecked("sess-other");
+    assert_eq!(code(e.auth.record_signature(&rid, other_session)), ErrorCode::Conflict);
+    let mut other_envelope = observation("0xa");
+    other_envelope.envelope_body_hash = Hash32::ZERO;
+    assert_eq!(code(e.auth.record_signature(&rid, other_envelope)), ErrorCode::Conflict);
+
+    let before = e.store.snapshot().commit_sequence;
+    assert_eq!(e.auth.record_signature(&rid, observation("0xa")).unwrap(), LifecycleState::SignatureObserved);
+    let recorded = e.store.snapshot();
+    assert_eq!(recorded.commit_sequence, before + 1);
+    assert_eq!(recorded.reservations[&rid].observed_signature, Some(observation("0xa")));
+    assert_eq!(recorded.reservations[&rid].candidate_lifecycle, LifecycleState::SignatureObserved);
+    assert_eq!(e.auth.family(&f1.operation_family_id).unwrap().lifecycle, LifecycleState::SignatureObserved);
+    // Still released and possibly issued: recording a signature frees nothing.
+    assert!(matches!(recorded.reservations[&rid].state, ReservationState::Released { .. }));
+    assert_eq!(e.view(), (Amount(0), Amount(500)));
+
+    // The same observation again commits nothing; a second signature conflicts.
+    assert_eq!(e.auth.record_signature(&rid, observation("0xa")).unwrap(), LifecycleState::SignatureObserved);
+    assert_eq!(e.store.snapshot().commit_sequence, before + 1);
+    assert_eq!(code(e.auth.record_signature(&rid, observation("0xb"))), ErrorCode::Conflict);
+
+    // Chain observations continue from SIGNATURE_OBSERVED.
+    let submitted = ChainObservation::Submitted { tx_id: ChainTxId::unchecked("0xa"), source: EvidenceSourceId::unchecked("src"), at: e.clock.now() };
+    assert_eq!(e.auth.record_observation(&f1.operation_family_id, &r1.candidate_id, submitted).unwrap(), LifecycleState::Submitted);
+}
+
+#[test]
+fn late_signature_observation_does_not_move_the_lifecycle_back() {
+    let e = setup();
+    let f1 = e.register(1);
+    let r1 = e.request(&f1, "c1", 1, evm_claims(1, 500, 30));
+    let rid = reservation_id_for(&r1.family_id, &r1.candidate_id, r1.candidate_revision).unwrap();
+    e.auth.reserve(r1.clone()).unwrap();
+    e.auth.release(e.release_req(&r1)).unwrap();
+    let submitted = ChainObservation::Submitted { tx_id: ChainTxId::unchecked("0xa"), source: EvidenceSourceId::unchecked("src"), at: e.clock.now() };
+    e.auth.record_observation(&f1.operation_family_id, &r1.candidate_id, submitted).unwrap();
+    let observation = SignatureObservation {
+        envelope_body_hash: r1.envelope_body_hash,
+        signer_session_id: r1.signer_session_id.clone(),
+        signed_tx_id: ChainTxId::unchecked("0xa"),
+        signed_transaction_hash: Hash32::ZERO,
+    };
+    assert_eq!(e.auth.record_signature(&rid, observation.clone()).unwrap(), LifecycleState::Submitted);
+    assert_eq!(e.store.snapshot().reservations[&rid].observed_signature, Some(observation));
 }

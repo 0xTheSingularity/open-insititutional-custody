@@ -164,6 +164,11 @@ pub struct ReservationRecord {
     /// current, as the signer does; omitted when zero, like an empty grant list.
     #[serde(default, skip_serializing_if = "is_initial_epoch")]
     pub reserved_freeze_epoch: Epoch,
+    /// The signature a coordinator reported for this release, set by
+    /// [`crate::AuthorityCommand::RecordSignature`]. Omitted until then, so
+    /// state recorded before this field keeps its encoding and state hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_signature: Option<crate::SignatureObservation>,
 }
 
 fn is_initial_epoch(epoch: &Epoch) -> bool {

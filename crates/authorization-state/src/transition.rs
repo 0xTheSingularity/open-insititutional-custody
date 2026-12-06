@@ -56,6 +56,30 @@ pub struct RegisteredIntent {
     pub created: bool,
 }
 
+/// The signature one released signing session produced (RFC 0003 §5 step 7).
+///
+/// Build it after the adapter verified the signed transaction natively, then
+/// order it with [`crate::Authority::record_signature`] (D1, also reachable
+/// over channel 12 as `AuthorityRequest::RecordSignature`). D2 replicas derive
+/// it themselves from `oic_replicated_authority::Command::RecordSignature`,
+/// which carries the raw signatures. `envelope_body_hash` and `signer_session_id`
+/// must be the values the release was committed under; anything else is a
+/// `Conflict`. `signed_transaction_hash` is `sha256` of the signed native
+/// bytes. It is a record, not evidence: D1 does not hold the candidate bytes
+/// and cannot check the signature, and the reservation's exposure is retained
+/// whatever is recorded here.
+///
+/// See `signature_observation_is_ordered_once_per_release` in
+/// `tests/authority.rs` for a full reserve, release, record sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureObservation {
+    pub envelope_body_hash: Hash32,
+    pub signer_session_id: SigningSessionId,
+    pub signed_tx_id: ChainTxId,
+    pub signed_transaction_hash: Hash32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReserveRequest {
     pub family_id: OperationFamilyId,
@@ -194,6 +218,9 @@ pub enum AuthorityCommand {
     RecordObservation { family_id: OperationFamilyId, candidate_id: CandidateId, observation: ChainObservation },
     /// Raise one signer ledger's external high-water mark (RFC 0001 §6.3).
     AdvanceLedgerMark { ledger_id: String, sequence: u64 },
+    /// Order `SIGNATURE_OBSERVED` for a released reservation. Output is
+    /// [`AuthorityOutput::Observed`]; see [`SignatureObservation`].
+    RecordSignature { reservation_id: ReservationId, observation: SignatureObservation },
 }
 
 impl std::fmt::Debug for AuthorityCommand {
@@ -274,6 +301,9 @@ pub fn apply(
             AuthorityOutput::Observed(transition.record_observation(&family_id, &candidate_id, observation)?)
         }
         AuthorityCommand::AdvanceLedgerMark { ledger_id, sequence } => AuthorityOutput::Committed(transition.advance_ledger_mark(ledger_id, sequence)?),
+        AuthorityCommand::RecordSignature { reservation_id, observation } => {
+            AuthorityOutput::Observed(transition.record_signature(&reservation_id, observation)?)
+        }
     };
     Ok((transition.state.into_inner(), output, transition.events.into_inner()))
 }
@@ -654,6 +684,7 @@ impl Transition<'_> {
                 envelope_body_hash: req.envelope_body_hash,
                 signer_session_id: req.signer_session_id.clone(),
                 candidate_lifecycle: LifecycleState::Reserved,
+                observed_signature: None,
                 recorded_grants: if st.ordered_approvals.is_some() { req.grants.clone() } else { Vec::new() },
                 reserved_freeze_epoch: st.freeze.freeze_epoch,
             };
@@ -1097,6 +1128,48 @@ impl Transition<'_> {
         })?;
         if let Some(seq) = seq {
             self.emit(AuthorityEvent::Observed { family_id: family_id.clone(), candidate_id: candidate_id.clone(), lifecycle, commit_sequence: seq });
+        }
+        Ok(lifecycle)
+    }
+
+    /// Order the signature a released session produced: `ISSUANCE_COMMITTED`
+    /// becomes `SIGNATURE_OBSERVED` for the candidate and its family.
+    ///
+    /// The reservation must be released and `observation` must name the
+    /// envelope and session of that release (`Conflict` otherwise, `NotFound`
+    /// for an unknown reservation). Repeating the same observation returns the
+    /// current lifecycle without a new commit; a different signature for the
+    /// same release is a `Conflict`. A lifecycle already past
+    /// `SIGNATURE_OBSERVED` (for example `SUBMITTED`) is not moved back.
+    pub fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        let (lifecycle, committed) = self.tx(|st, _| {
+            let rec = st.reservations.get(reservation_id).ok_or_else(|| err(ErrorCode::NotFound, "reservation not found"))?;
+            if rec.envelope_body_hash != observation.envelope_body_hash || rec.signer_session_id != observation.signer_session_id {
+                return Err(err(ErrorCode::Conflict, "signature observation names a different envelope or signing session"));
+            }
+            if let Some(prior) = &rec.observed_signature {
+                if *prior != observation {
+                    return Err(err(ErrorCode::Conflict, "a different signature is already recorded for this release"));
+                }
+                return Ok((rec.candidate_lifecycle, None));
+            }
+            let ReservationState::Released { .. } = rec.state else {
+                return Err(err(ErrorCode::Conflict, "signature observation for a reservation that is not released and outstanding"));
+            };
+            let family_id = rec.reservation.operation_family_id.clone();
+            let candidate_id = rec.reservation.candidate_id.clone();
+            let current = rec.candidate_lifecycle;
+            st.reservations.get_mut(reservation_id).ok_or_else(|| OicError::internal("reservation vanished"))?.observed_signature = Some(observation);
+            let lifecycle = if current == LifecycleState::IssuanceCommitted {
+                Self::set_candidate_lifecycle(st, reservation_id, &family_id, LifecycleState::SignatureObserved)?;
+                LifecycleState::SignatureObserved
+            } else {
+                current
+            };
+            Ok((lifecycle, Some((family_id, candidate_id, Self::commit(st)))))
+        })?;
+        if let Some((family_id, candidate_id, commit_sequence)) = committed {
+            self.emit(AuthorityEvent::Observed { family_id, candidate_id, lifecycle, commit_sequence });
         }
         Ok(lifecycle)
     }

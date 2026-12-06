@@ -371,6 +371,20 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(lifecycle)
     }
 
+    /// Order `SIGNATURE_OBSERVED` for a released reservation (RFC 0003 §5
+    /// step 7) and return the candidate's lifecycle.
+    ///
+    /// Call it once the signed transaction verified natively, with the
+    /// envelope hash and session of the release. `NotFound` for an unknown
+    /// reservation; `Conflict` when the reservation is not released, the
+    /// binding differs, or a different signature is already recorded. An
+    /// identical repeat commits nothing. See [`SignatureObservation`].
+    pub fn record_signature(&self, reservation_id: &ReservationId, observation: SignatureObservation) -> OicResult<LifecycleState> {
+        let command = AuthorityCommand::RecordSignature { reservation_id: reservation_id.clone(), observation };
+        let AuthorityOutput::Observed(lifecycle) = self.execute(command)? else { unreachable!() };
+        Ok(lifecycle)
+    }
+
     pub fn reservation(&self, id: &ReservationId) -> OicResult<ReservationRecord> {
         self.view(|state| state.reservations.get(id).cloned().ok_or_else(|| OicError::new(ErrorCode::NotFound, "reservation not found")))
     }
