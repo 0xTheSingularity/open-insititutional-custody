@@ -78,6 +78,14 @@ pub struct ObservationAttestationBody {
     pub observation: ChainObservation,
     pub observer: NodeId,
     pub attested_at: UnixSeconds,
+    /// For `DefinitivelyInvalidated` only: `sha256` of every signed
+    /// transaction whose invalidation the observer proved, sorted. Replicas
+    /// accept the attestation only when it contains the signed-transaction
+    /// hash `Command::RecordSignature` ordered for the target candidate, so
+    /// proving an expired sibling cannot release a live replacement. Empty
+    /// (and omitted from the encoding) for `Finalized`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proven_transactions: Vec<Hash32>,
 }
 
 /// A signed [`ObservationAttestationBody`].
@@ -114,15 +122,36 @@ pub fn sign_observation(key: &SigningKey, body: ObservationAttestationBody) -> O
     Ok(ObservationAttestation { body, signature })
 }
 
+/// Whether two observations report the same settlement.
+///
+/// Two `Finalized` observations agree when their stable settlement facts
+/// agree: transaction id, inclusion block (height and hash), execution
+/// result and fee paid. Their `effects_hash` and commitment label are
+/// ignored because they depend on when the evidence was read: the EVM
+/// adapter hashes the receipt item including its confirmation count, which
+/// grows with every block. Any other pair agrees only when equal. Replicas
+/// use this to match attestations to the ordered observation, and observers
+/// to compare their own reading with the one they are asked to sign.
+pub fn same_settlement(a: &ChainObservation, b: &ChainObservation) -> bool {
+    use ChainObservation::*;
+    match (a, b) {
+        (
+            Finalized { tx_id, state, execution_success, fee_paid, .. },
+            Finalized { tx_id: tx_b, state: state_b, execution_success: success_b, fee_paid: fee_b, .. },
+        ) => tx_id == tx_b && state.height == state_b.height && state.hash == state_b.hash && execution_success == success_b && fee_paid == fee_b,
+        _ => a == b,
+    }
+}
+
 /// Whether two observations of one candidate are contradicting settlements:
-/// two different `Finalized` results, or `Finalized` against
-/// `DefinitivelyInvalidated`. Two invalidation proofs may name different
-/// states and reasons and are not a contradiction; lifecycle-only
+/// two `Finalized` results that are not [`same_settlement`], or `Finalized`
+/// against `DefinitivelyInvalidated`. Two invalidation proofs may name
+/// different states and reasons and are not a contradiction; lifecycle-only
 /// observations never are.
 pub fn settlements_conflict(a: &ChainObservation, b: &ChainObservation) -> bool {
     use ChainObservation::*;
     match (a, b) {
-        (Finalized { .. }, Finalized { .. }) => a != b,
+        (Finalized { .. }, Finalized { .. }) => !same_settlement(a, b),
         (Finalized { .. }, DefinitivelyInvalidated { .. }) | (DefinitivelyInvalidated { .. }, Finalized { .. }) => true,
         _ => false,
     }
@@ -185,7 +214,8 @@ impl SettlementTrust {
     }
 
     /// Require at least `threshold` distinct pinned observers to have signed
-    /// exactly `observation` for this family and candidate. Every supplied
+    /// `observation` ([`same_settlement`]) for this family and candidate.
+    /// Every supplied
     /// attestation must verify and match (a mismatching one is refused, not
     /// skipped), so a command cannot hide a dissenting observer behind a
     /// quorum.
@@ -203,7 +233,7 @@ impl SettlementTrust {
         for attestation in attestations {
             self.verify(attestation, institution, environment)?;
             let body = &attestation.body;
-            if &body.operation_family_id != family_id || &body.candidate_id != candidate_id || &body.observation != observation {
+            if &body.operation_family_id != family_id || &body.candidate_id != candidate_id || !same_settlement(&body.observation, observation) {
                 return Err(OicError::scope("an observation attestation is for another candidate or observation"));
             }
             if !signers.insert(&body.observer) {

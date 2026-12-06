@@ -34,12 +34,16 @@ use oic_adapter_api::{ChainAdapter, ChainProfile, InvalidationEvidence, check_ev
 use oic_authorization_state::{AuthorityCommand, Clock, FamilyRecord, IdempotencyKey, RegisteredIntent};
 use oic_domain_types::*;
 use oic_replicated_authority::{
-    Command, ObservationAttestation, ObservationAttestationBody, ObserverEquivocation, ReplicatedState, SettlementTrust, needs_quorum,
-    runtime::FinalizedSnapshot, settlements_conflict, sign_observation,
+    Command, ObservationAttestation, ObservationAttestationBody, ObservationLog, ObserverEquivocation, ReplicatedState, SettlementTrust,
+    needs_quorum, observation_identity, runtime::FinalizedSnapshot, same_settlement, settlements_conflict, sign_observation,
 };
+use oic_canonical_encoding::sha256;
 use oic_service_authority_rpc::LifecycleEndpoint;
 use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued, SubmissionStore};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{runtime::Handle, sync::watch};
 
 /// A settlement observer: reads the chain through its own client and signs
@@ -86,13 +90,21 @@ impl ChainObserver {
     }
 
     /// Sign `observation` for `candidate_id` of `family_id` if, and only if,
-    /// every source of this observer's client shows exactly it:
+    /// every source of this observer's client shows it:
     /// - `Finalized`: evidence at the profile's finality commitment, no
     ///   higher than the client's finalized head, on which the adapter's
-    ///   `observe` returns this observation;
+    ///   `observe` returns the same settlement (`same_settlement`: equal
+    ///   transaction, inclusion block, result and fee; the read-time
+    ///   `effects_hash` may differ);
     /// - `DefinitivelyInvalidated`: the adapter's `prove_invalidation` over
     ///   `issued` (every possibly issued candidate of the family with its
-    ///   signed bytes) is `Definitive` with this reason and state.
+    ///   signed bytes) is `Definitive` with this reason and state. `issued`
+    ///   must include `candidate_id` itself, and each entry's signed bytes
+    ///   must name its own candidate and revision (`InvalidRequest`
+    ///   otherwise): proving an expired sibling says nothing about the
+    ///   target. The attestation lists `sha256` of every proven signed
+    ///   transaction in `proven_transactions`, and replicas require the
+    ///   target's ordered signature among them.
     ///
     /// Refuses `UnverifiableTransaction` when a source shows anything else,
     /// propagates evidence errors, and refuses (`InvalidRequest`) the
@@ -105,6 +117,22 @@ impl ChainObserver {
         issued: &[PossiblyIssued],
     ) -> OicResult<ObservationAttestation> {
         let now = self.clock.now();
+        let mut proven_transactions = Vec::new();
+        if let ChainObservation::DefinitivelyInvalidated { .. } = observation {
+            if !issued.iter().any(|p| &p.candidate.candidate_id == candidate_id) {
+                return Err(OicError::invalid_request("the target candidate is not among the candidates whose invalidation is proven"));
+            }
+            if issued.iter().any(|p| {
+                &p.candidate.operation_family_id != family_id
+                    || p.signed.candidate_id != p.candidate.candidate_id
+                    || p.signed.candidate_revision != p.candidate.candidate_revision
+            }) {
+                return Err(OicError::invalid_request("invalidation needs the family's candidates with their own signed bytes"));
+            }
+            proven_transactions = issued.iter().map(|p| sha256(p.signed.signed_bytes.as_slice())).collect();
+            proven_transactions.sort();
+            proven_transactions.dedup();
+        }
         for source in self.client.sources() {
             match observation {
                 ChainObservation::Finalized { tx_id, .. } => {
@@ -113,14 +141,11 @@ impl ChainObserver {
                     if evidence.state.commitment != self.profile.finality_commitment || evidence.state.height > self.client.finalized().height {
                         return Err(differs());
                     }
-                    if self.adapter.observe(tx_id, &self.profile, &evidence)? != *observation {
+                    if !same_settlement(&self.adapter.observe(tx_id, &self.profile, &evidence)?, observation) {
                         return Err(differs());
                     }
                 }
                 ChainObservation::DefinitivelyInvalidated { reason, state } => {
-                    if issued.is_empty() || issued.iter().any(|p| &p.candidate.operation_family_id != family_id) {
-                        return Err(OicError::invalid_request("invalidation needs the family's possibly issued candidates"));
-                    }
                     let candidates: Vec<Candidate> = issued.iter().map(|p| p.candidate.clone()).collect();
                     let evidence = self.client.evidence_for_candidates(&source, issued, Commitment::Finalized)?;
                     check_evidence_scope(&self.profile, &evidence, Some(now))?;
@@ -142,6 +167,7 @@ impl ChainObserver {
                 observation: observation.clone(),
                 observer: self.observer.clone(),
                 attested_at: now,
+                proven_transactions,
             },
         )
     }
@@ -265,12 +291,39 @@ impl LifecycleEndpoint for D2Lifecycle {
     /// Order `observation` with the family's next sequence number, with an
     /// observer quorum when it settles, resubmitting until it is finalized;
     /// return the family's finalized lifecycle.
+    ///
+    /// Another gateway can take the same sequence with a different
+    /// observation. Once the sequence is finalized, this checks the family's
+    /// `ObservationLog::entries` for this observation's identity and, when
+    /// another command took the slot, resubmits with the next sequence until
+    /// `finality_timeout` has passed (`OrderingUnavailable`). An observation
+    /// the other command made invalid (for example `Included` after
+    /// `Finalized`) is refused by the replicas and returns their error.
     fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
         let attestations = if needs_quorum(&observation) { self.quorum(family_id, candidate_id, &observation)? } else { Vec::new() };
-        let sequence = self.state().observations.get(family_id).map_or(0, |log| log.applied) + 1;
-        let family = family_id.clone();
-        let command = Command::RecordObservation { family_id: family_id.clone(), candidate_id: candidate_id.clone(), sequence, observation, attestations };
-        self.submit_until(vec![command], move |state| state.observations.get(&family).is_some_and(|log| log.applied >= sequence))?;
-        Ok(self.family(family_id)?.lifecycle)
+        let identity = observation_identity(candidate_id, &observation)?;
+        let applied = |state: &ReplicatedState, family: &OperationFamilyId| state.observations.get(family).map_or(0, ObservationLog::applied);
+        let first = applied(&self.state(), family_id);
+        let end = Instant::now() + self.finality_timeout;
+        loop {
+            let sequence = applied(&self.state(), family_id) + 1;
+            let family = family_id.clone();
+            let command = Command::RecordObservation {
+                family_id: family_id.clone(),
+                candidate_id: candidate_id.clone(),
+                sequence,
+                observation: observation.clone(),
+                attestations: attestations.clone(),
+            };
+            self.submit_until(vec![command], move |state| applied(state, &family) >= sequence)?;
+            let state = self.state();
+            let ordered = state.observations.get(family_id).is_some_and(|log| log.entries.iter().skip(first as usize).any(|entry| *entry == identity));
+            if ordered {
+                return Ok(self.family(family_id)?.lifecycle);
+            }
+            if Instant::now() >= end {
+                return Err(OicError::new(ErrorCode::OrderingUnavailable, "other observations kept taking this family's next sequence"));
+            }
+        }
     }
 }
