@@ -257,6 +257,9 @@ pub enum SchemeId {
     SchnorrBip340,
     /// secp256k1 ECDSA over SHA-256d (Bitcoin legacy/SegWit). Named, not supported.
     EcdsaSecp256k1Sha256dPrehashed,
-    /// secp256k1 ECDSA over SHA-256 (Cosmos SDK). Named, not supported.
+    /// secp256k1 ECDSA over a 32-byte SHA-256 digest (Cosmos SDK
+    /// `SIGN_MODE_DIRECT`, used by `oic-adapter-cosmos`). The key is the
+    /// 33-byte compressed point; the signature is 64-byte low-s `r || s`
+    /// with no recovery id.
     EcdsaSecp256k1Sha256Prehashed,
 }

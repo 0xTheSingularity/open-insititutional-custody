@@ -7,6 +7,7 @@ members = [
     "crates/adapter-api",
     "crates/adapter-evm",
     "crates/adapter-solana",
+    "crates/adapter-cosmos",
     "crates/policy-kernel",
     "crates/authorization-state",
     "crates/replicated-authority",
@@ -96,6 +97,7 @@ hex = "0.4"
 bs58 = "0.5"
 sha2 = "0.10"
 sha3 = "0.10"
+ripemd = "0.1"
 hmac = "0.12"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rand = "0.8"
@@ -137,6 +139,10 @@ bincode = { version = "=1.3.3" }
 solana-compute-budget-interface = { version = "=3.1.0" }
 spl-token-interface = { version = "=3.0.0" }
 spl-associated-token-account-interface = { version = "=2.0.0" }
+# Cosmos reference libraries (differential tests only)
+cosmos-sdk-proto = { version = "=0.27.0", default-features = false, features = ["std"] }
+prost = { version = "=0.13.5", default-features = false, features = ["std"] }
+bech32 = { version = "=0.11.0" }
 # JSON Schema validation of golden-vector inputs (tests/golden-vectors only)
 jsonschema = { version = "=0.58.6", default-features = false }
 
