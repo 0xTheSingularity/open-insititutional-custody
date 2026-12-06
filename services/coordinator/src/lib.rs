@@ -38,6 +38,12 @@
 //!   (its exposure stays outstanding until chain evidence resolves it),
 //!   lifecycle `ISSUANCE_UNKNOWN`, and `IssuanceUncertain` is returned naming
 //!   the reservation and the signer session.
+//! * The coordinator process stops mid-job: on restart, construct the
+//!   coordinator over the same durable [`OperationStore`] and call
+//!   [`SigningCoordinator::recover`] before new jobs. It applies the two
+//!   rules above to every candidate the log shows in flight: before release
+//!   it aborts and frees the exposure, after release it records
+//!   `ISSUANCE_UNKNOWN`. `oic-service-local-stack` does this at startup.
 
 mod driver;
 mod endpoint;
@@ -102,6 +108,34 @@ struct JobRecord {
     envelope_body_hash: Hash32,
 }
 
+/// Latest values recorded for one candidate revision, folded by `recover`.
+#[derive(Default)]
+struct JobRecordParts {
+    state: Option<LifecycleState>,
+    session_id: Option<SigningSessionId>,
+    reservation_id: Option<ReservationId>,
+    envelope_body_hash: Option<Hash32>,
+    issuance_id: Option<IssuanceId>,
+}
+
+/// What [`SigningCoordinator::recover`] did to one in-flight candidate.
+///
+/// Read `to` for the lifecycle now recorded in the operation store; `to ==
+/// from` with `error: Some(_)` means nothing changed and a later `recover`
+/// call retries the candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredCandidate {
+    pub family: OperationFamilyId,
+    pub candidate_id: CandidateId,
+    pub candidate_revision: u32,
+    /// State the previous process left the candidate in.
+    pub from: LifecycleState,
+    /// State recorded by recovery.
+    pub to: LifecycleState,
+    /// Why the candidate could not be moved, if it was not.
+    pub error: Option<OicError>,
+}
+
 fn uncertain(reservation_id: &ReservationId, session_id: &SigningSessionId, cause: &OicError) -> OicError {
     OicError::new(
         ErrorCode::IssuanceUncertain,
@@ -162,6 +196,86 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
     pub fn authority(&self) -> &Arc<A> {
         &self.authority
+    }
+
+    /// Reconcile every candidate a previous coordinator process left in
+    /// flight (RFC 0003 §10, "coordinator crashes mid-session").
+    ///
+    /// Call it once after constructing the coordinator over a durable
+    /// [`OperationStore`] and before accepting new jobs, the same way
+    /// `Broadcaster::recover` runs at startup:
+    ///
+    /// 1. For every family in the store, take each candidate revision's
+    ///    latest recorded state.
+    /// 2. `RESERVED` or `AUTHORIZED` (crashed before release): every
+    ///    configured signer endpoint is told to abort the session (endpoints
+    ///    that never opened it, or lost it in the crash, may refuse; that is
+    ///    ignored because no release receipt exists for it), then
+    ///    `abort_before_issuance` releases the exposure and the candidate is
+    ///    recorded `ABORTED_BEFORE_ISSUANCE`. If the authority answers
+    ///    `IssuanceUncertain`, the release committed before the crash and
+    ///    the candidate is recorded `ISSUANCE_UNKNOWN`. A `Conflict` means the
+    ///    reservation was already aborted (for example by the authority's
+    ///    approval-expiry sweep) and is recorded `ABORTED_BEFORE_ISSUANCE`.
+    /// 3. `ISSUANCE_COMMITTED` (crashed after release, before a signature
+    ///    was observed): recorded `ISSUANCE_UNKNOWN`; the exposure stays
+    ///    reserved until chain evidence resolves it.
+    ///
+    /// Every other state is left alone. A reservation committed by the
+    /// authority whose `RESERVED` transition never reached the store is not
+    /// visible here; the authority's approval-expiry sweep
+    /// (`oic_authorization_state::spawn_approval_expiry_sweep`) releases it
+    /// once its issuance deadline passes.
+    ///
+    /// Returns one [`RecoveredCandidate`] per candidate it changed. An
+    /// authority or store error for one candidate is returned in that entry's
+    /// `error` and the candidate keeps its state, so calling `recover` again
+    /// retries it. See the `coordinator_restart_*` tests in
+    /// `tests/coordinator.rs`.
+    pub fn recover(&self) -> Vec<RecoveredCandidate> {
+        let mut out = Vec::new();
+        for family in self.store.families() {
+            let transitions = self.store.transitions(&family);
+            let mut latest: BTreeMap<(CandidateId, u32), JobRecordParts> = BTreeMap::new();
+            for t in &transitions {
+                let e = latest.entry((t.candidate_id.clone(), t.candidate_revision)).or_default();
+                e.state = Some(t.state);
+                e.session_id = t.session_id.clone().or(e.session_id.take());
+                e.reservation_id = t.reservation_id.clone().or(e.reservation_id.take());
+                e.envelope_body_hash = t.envelope_body_hash.or(e.envelope_body_hash);
+                e.issuance_id = t.issuance_id.clone().or(e.issuance_id.take());
+            }
+            for ((candidate_id, candidate_revision), parts) in latest {
+                let Some(from) = parts.state.filter(|s| matches!(s, LifecycleState::Reserved | LifecycleState::Authorized | LifecycleState::IssuanceCommitted)) else {
+                    continue;
+                };
+                let (Some(session_id), Some(reservation_id), Some(envelope_body_hash)) = (parts.session_id, parts.reservation_id, parts.envelope_body_hash) else {
+                    continue;
+                };
+                let job = JobRecord { family: family.clone(), candidate_id, candidate_revision, session_id, reservation_id, envelope_body_hash };
+                let (to, cause) = if from == LifecycleState::IssuanceCommitted {
+                    (LifecycleState::IssuanceUnknown, None)
+                } else {
+                    for ep in self.signers.values() {
+                        let _ = ep.abort(&job.session_id);
+                    }
+                    match self.authority.abort_before_issuance(&job.reservation_id) {
+                        Ok(_) => (LifecycleState::AbortedBeforeIssuance, None),
+                        Err(e) if e.code == ErrorCode::IssuanceUncertain => (LifecycleState::IssuanceUnknown, Some(e)),
+                        Err(e) if e.code == ErrorCode::Conflict => (LifecycleState::AbortedBeforeIssuance, Some(e)),
+                        Err(e) => {
+                            out.push(RecoveredCandidate { family: job.family, candidate_id: job.candidate_id, candidate_revision, from, to: from, error: Some(e) });
+                            continue;
+                        }
+                    }
+                };
+                let crashed = OicError::new(ErrorCode::IssuanceUncertain, format!("coordinator restarted with this candidate in {from:?}"));
+                let error = self.record(&job, to, parts.issuance_id, None, Some(cause.unwrap_or(crashed))).err();
+                let to = if error.is_some() { from } else { to };
+                out.push(RecoveredCandidate { family: job.family, candidate_id: job.candidate_id, candidate_revision, from, to, error });
+            }
+        }
+        out
     }
 
     fn record(&self, job: &JobRecord, state: LifecycleState, issuance_id: Option<IssuanceId>, signed_tx_id: Option<ChainTxId>, error: Option<OicError>) -> OicResult<()> {

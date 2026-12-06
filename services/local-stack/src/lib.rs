@@ -257,6 +257,11 @@ impl Stack {
             clock.clone(),
             Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
         )?);
+        // A previous process may have stopped mid-session: abort what never
+        // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
+        if let Some(e) = coordinator.recover().into_iter().find_map(|r| r.error) {
+            return Err(e);
+        }
         let mut broadcaster = Broadcaster::new(
             authority.clone(),
             Arc::new(FileSubmissionStore::open(state.join("submissions.jsonl"))?),

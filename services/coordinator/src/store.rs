@@ -76,6 +76,13 @@ pub trait OperationStore: Send + Sync {
     /// Every transition of `family`, in append order.
     fn transitions(&self, family: &OperationFamilyId) -> Vec<Transition>;
 
+    /// Every family with at least one recorded transition, in id order.
+    ///
+    /// Use it to enumerate the log after a restart, as
+    /// [`crate::SigningCoordinator::recover`] does: list the families, then
+    /// read each one with [`Self::transitions`] or [`Self::operation`].
+    fn families(&self) -> Vec<OperationFamilyId>;
+
     /// Folded record of `family`, `None` if nothing was recorded.
     fn operation(&self, family: &OperationFamilyId) -> Option<OperationRecord> {
         fold(family, self.transitions(family))
@@ -160,6 +167,10 @@ impl Index {
     fn get(&self, family: &OperationFamilyId) -> Vec<Transition> {
         self.0.get(family).cloned().unwrap_or_default()
     }
+
+    fn families(&self) -> Vec<OperationFamilyId> {
+        self.0.keys().cloned().collect()
+    }
 }
 
 /// Volatile store (tests, embedding).
@@ -182,6 +193,10 @@ impl OperationStore for InMemoryOperationStore {
 
     fn transitions(&self, family: &OperationFamilyId) -> Vec<Transition> {
         self.0.lock().get(family)
+    }
+
+    fn families(&self) -> Vec<OperationFamilyId> {
+        self.0.lock().families()
     }
 }
 
@@ -256,5 +271,9 @@ impl OperationStore for FileOperationStore {
 
     fn transitions(&self, family: &OperationFamilyId) -> Vec<Transition> {
         self.inner.lock().index.get(family)
+    }
+
+    fn families(&self) -> Vec<OperationFamilyId> {
+        self.inner.lock().index.families()
     }
 }

@@ -264,11 +264,11 @@
         {
           "id": "0003-08",
           "section": "§10",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Coordinator crash recovery: no reconciliation of in-flight operations on restart; approval expiry unreachable over authority.rpc, so a crash before Release strands reserved exposure.",
           "evidence": ["crates/authorization-state/src/authority.rs:239-247"],
-          "fixed_in": "PR #41: nothing in production called expire_approvals, so reserved exposure whose approvals expired stayed reserved. Authority::expire_due_approvals (commits only when a reservation is due, so an idle check is a read) now runs every 5 s on a background thread in the node-runner authority and the local stack, released when the authority is dropped. Test expire_due_approvals_commits_only_when_a_reservation_is_due. Remaining: the coordinator does not reconcile its in-flight OperationStore records on restart."
+          "fixed_in": "PR #41: nothing in production called expire_approvals, so reserved exposure whose approvals expired stayed reserved. Authority::expire_due_approvals (commits only when a reservation is due, so an idle check is a read) now runs every 5 s on a background thread in the node-runner authority and the local stack, released when the authority is dropped. Test expire_due_approvals_commits_only_when_a_reservation_is_due. Coordinator restart: SigningCoordinator::recover reads every family from the durable OperationStore (new OperationStore::families) and reconciles each candidate left in flight: RESERVED/AUTHORIZED are aborted at every signer endpoint and at the authority (exposure freed, ABORTED_BEFORE_ISSUANCE), or recorded ISSUANCE_UNKNOWN when the authority shows the release committed; ISSUANCE_COMMITTED becomes ISSUANCE_UNKNOWN with exposure retained. The local stack runs it at startup. Tests coordinator_restart_* in services/coordinator/tests/coordinator.rs (panic-at-release crash, committed release, crash after IssuanceCommitted, FileOperationStore reopen)."
         },
         {
           "id": "0003-09",

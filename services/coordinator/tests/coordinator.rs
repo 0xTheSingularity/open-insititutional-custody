@@ -458,3 +458,180 @@ fn misconfigured_jobs_fail_before_anything_is_reserved() {
     assert!(Coordinator::<InMemoryAuthorityStore>::new(world.authority.clone(), dup, vec![], world.clock.clone(), store.clone()).is_err());
     assert!(Coordinator::<InMemoryAuthorityStore>::new(world.authority.clone(), vec![], vec![c.adapter.clone(), c.adapter.clone()], world.clock.clone(), store).is_err());
 }
+
+/// Authority seam whose `release` stops the coordinator process (a panic
+/// unwinding out of `execute`) before or after the authority commits.
+struct CrashAtRelease {
+    inner: Arc<oic_authorization_state::Authority<InMemoryAuthorityStore>>,
+    commit_first: bool,
+}
+
+impl oic_service_authority_rpc::AuthorityEndpoint for CrashAtRelease {
+    fn reserve(&self, request: oic_authorization_state::ReserveRequest) -> OicResult<(Reservation, AuthorityReceipt)> {
+        self.inner.reserve(request)
+    }
+    fn release(&self, request: oic_authorization_state::ReleaseRequest) -> OicResult<(AuthorityReceipt, IssuanceRecord)> {
+        if self.commit_first {
+            self.inner.release(request)?;
+        }
+        panic!("coordinator process crashed at release");
+    }
+    fn abort_before_issuance(&self, id: &ReservationId) -> OicResult<u64> {
+        self.inner.abort_before_issuance(id)
+    }
+}
+
+/// Run `job` on a coordinator that crashes at release, then return the
+/// store it left behind and the family.
+fn crash_at_release(world: &World, c: &Chain, job: SigningJob, commit_first: bool) -> (Arc<InMemoryOperationStore>, OperationFamilyId) {
+    let store = mem_store();
+    let family = job.built.candidate.operation_family_id.clone();
+    let crashing = SigningCoordinator::new(
+        Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first }),
+        in_process(&c.nodes),
+        vec![c.adapter.clone()],
+        world.clock.clone(),
+        store.clone(),
+    )
+    .unwrap();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(job)));
+    assert!(crashed.is_err(), "the coordinator must stop at release");
+    assert_eq!(states(store.as_ref(), &family), vec![LifecycleState::Reserved, LifecycleState::Authorized]);
+    (store, family)
+}
+
+#[test]
+fn coordinator_restart_aborts_a_candidate_stranded_before_release_and_frees_its_exposure() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 1_500_000);
+    let intent = c.intent("intent-crash-pre", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, c, &pol, &intent, "cand-crash-pre", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, c, j, false);
+    let rid = store.operation(&family).unwrap().reservation_id.unwrap();
+    assert_eq!(world.authority.reservation(&rid).unwrap().state, ReservationState::Reserved);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "the crash stranded the exposure");
+
+    // Restart: a new coordinator over the same durable log reconciles it.
+    let restarted = coordinator(&world, c, in_process(&c.nodes), store.clone());
+    let recovered = restarted.recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to, recovered[0].error.clone()), (LifecycleState::Authorized, LifecycleState::AbortedBeforeIssuance, None));
+    assert_eq!(store.lifecycle(&family), LifecycleState::AbortedBeforeIssuance);
+    assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Aborted { reason: AbortReason::BeforeIssuance }));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO, "exposure released");
+    let session = store.operation(&family).unwrap().session_id.unwrap();
+    assert!(c.nodes[..2].iter().all(|n| n.aborted(&session)), "opened sessions were aborted");
+    assert!(restarted.recover().is_empty(), "a second recovery finds nothing in flight");
+
+    // The freed budget is usable: a second intent of the same size now fits
+    // the 1.5M limit that the stranded reservation would have exceeded.
+    let intent2 = c.intent("intent-crash-pre-2", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent2);
+    let j2 = job(&world, c, &pol, &intent2, "cand-crash-pre-2", 1, vec![pid(1), pid(2)]);
+    restarted.execute(j2).expect("budget freed by recovery");
+}
+
+#[test]
+fn coordinator_restart_after_a_committed_release_records_issuance_unknown_and_keeps_exposure() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-post", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, c, &pol, &intent, "cand-crash-post", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, c, j, true);
+    let rid = store.operation(&family).unwrap().reservation_id.unwrap();
+
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::Authorized, LifecycleState::IssuanceUnknown));
+    assert_eq!(recovered[0].error, None);
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceUnknown);
+    assert_eq!(store.operation(&family).unwrap().last_error.unwrap().code, ErrorCode::IssuanceUncertain);
+    assert!(matches!(world.authority.reservation(&rid).unwrap().state, ReservationState::Released { .. }));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "a possibly issued signature keeps its exposure");
+}
+
+#[test]
+fn coordinator_restart_after_issuance_committed_records_issuance_unknown() {
+    struct CrashAfterCommit(Arc<dyn SignerEndpoint>);
+    impl SignerEndpoint for CrashAfterCommit {
+        fn participant_id(&self) -> ParticipantId {
+            self.0.participant_id()
+        }
+        fn generation(&self) -> Epoch {
+            self.0.generation()
+        }
+        fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+            self.0.open_session(e, m, now)
+        }
+        fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+            self.0.receive(s, m)
+        }
+        fn release(&self, _: &SigningSessionId, _: &AuthorityReceipt, _: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+            panic!("coordinator process crashed while delivering the release receipt");
+        }
+        fn aggregate(&self, s: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+            self.0.aggregate(s, shares)
+        }
+        fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+            self.0.abort(s)
+        }
+    }
+
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-commit", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(CrashAfterCommit(eps[0].clone()));
+    let store = mem_store();
+    let j = job(&world, c, &pol, &intent, "cand-crash-commit", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    let crashing = coordinator(&world, c, eps, store.clone());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceCommitted);
+
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::IssuanceCommitted, LifecycleState::IssuanceUnknown));
+    assert_eq!(store.lifecycle(&family), LifecycleState::IssuanceUnknown);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000));
+}
+
+#[test]
+fn coordinator_restart_over_a_file_store_recovers_after_reopen() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-file", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coordinator.jsonl");
+    let j = job(&world, c, &pol, &intent, "cand-crash-file", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    {
+        let crashing = SigningCoordinator::new(
+            Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first: false }),
+            in_process(&c.nodes),
+            vec![c.adapter.clone()],
+            world.clock.clone(),
+            Arc::new(FileOperationStore::open(&path).unwrap()),
+        )
+        .unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    }
+    let store = Arc::new(FileOperationStore::open(&path).unwrap());
+    assert_eq!(store.families(), vec![family.clone()]);
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store.clone()).recover();
+    assert_eq!(recovered.iter().map(|r| r.to).collect::<Vec<_>>(), vec![LifecycleState::AbortedBeforeIssuance]);
+    assert_eq!(FileOperationStore::open(&path).unwrap().lifecycle(&family), LifecycleState::AbortedBeforeIssuance, "durable");
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+}
