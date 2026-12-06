@@ -7,7 +7,7 @@
 //! | Adapter | Asset | Items |
 //! |---|---|---|
 //! | EVM | native, ERC-20 | `chain_id`, `base_fee`, `priority_fee`, `gas_limit`, `nonce:<sender>`; ERC-20 adds `code:<contract>` |
-//! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>` and `token_account:<destination ATA>`; v0 candidates add `alt:<table>` per lookup table |
+//! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |
 //!
 //! A source never invents an item. An absent account (for example a
 //! destination ATA that does not exist yet, or a source ATA that was never
@@ -124,7 +124,10 @@ impl EvidenceSource for SolanaSimulatorEvidence {
                 let owner: Pubkey = to_pubkey(req.destination.address.as_slice(), "destination address")?;
                 let mint: Pubkey = to_pubkey(mint.as_slice(), "asset mint")?;
                 let program: Pubkey = to_pubkey(token_program.as_slice(), "asset token program")?;
-                q = q.token_account(associated_token_address(&wallet, &mint, &program)?).token_account(associated_token_address(&owner, &mint, &program)?);
+                q = q
+                    .token_account(associated_token_address(&wallet, &mint, &program)?)
+                    .token_account(associated_token_address(&owner, &mint, &program)?)
+                    .mint(mint);
             }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not a Solana asset"))),
         }

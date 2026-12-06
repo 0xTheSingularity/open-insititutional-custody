@@ -201,6 +201,37 @@ fn spl_source_with_delegate_or_foreign_close_authority_is_rejected() {
     f4.verify(&c).unwrap();
 }
 
+/// RFC 0001 §10.3 token program ownership: the mint is checked against its
+/// own account evidence, not the asset registry (audit 0001-09).
+#[test]
+fn spl_mint_evidence_must_match_program_layout_and_decimals() {
+    let fx = spl_fixture();
+    let c = fx.build();
+    fx.verify(&c).unwrap();
+    let good = get_mint(&fx.evidence, &mint()).unwrap();
+    let with = |m: Option<MintEvidence>| {
+        let mut f = spl_fixture();
+        match m {
+            Some(m) => f.evidence.items.insert(mint_key(&mint()), canon(&m)),
+            None => f.evidence.items.remove(&mint_key(&mint())),
+        };
+        f.verify(&c)
+    };
+    // Missing mint evidence: the registry alone is not enough.
+    assert_eq!(code(with(None)), ErrorCode::StaleEvidence);
+    // A mint owned by another program (Token-2022 here) at the registered address.
+    assert_eq!(
+        code(with(Some(MintEvidence { owner_program: Bytes(TOKEN_2022_PROGRAM_ID.to_vec()), ..good.clone() }))),
+        ErrorCode::UnverifiableTransaction
+    );
+    // Extension-bearing layout (longer than 82 bytes).
+    assert_eq!(code(with(Some(MintEvidence { data_len: 170, ..good.clone() }))), ErrorCode::UnsupportedCapability);
+    assert_eq!(code(with(Some(MintEvidence { is_initialized: false, ..good.clone() }))), ErrorCode::UnverifiableTransaction);
+    assert_eq!(code(with(Some(MintEvidence { decimals: good.decimals + 1, ..good.clone() }))), ErrorCode::UnverifiableTransaction);
+    // Freeze and mint authorities are known external authorities, not refusals.
+    with(Some(MintEvidence { freeze_authority: Some(Bytes(vec![3; 32])), ..good })).unwrap();
+}
+
 #[test]
 fn spl_non_ata_destination_requires_evidence() {
     let fx = spl_fixture();

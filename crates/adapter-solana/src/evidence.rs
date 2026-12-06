@@ -14,6 +14,7 @@
 //! | `cu_price`                                   | 8-byte LE compute-unit price in micro-lamports (build only, optional) |
 //! | `alt:<table>`                                | canonical [`AddressLookupTableEvidence`]                      |
 //! | `token_account:<account>`                    | canonical [`TokenAccountEvidence`]                            |
+//! | `mint:<mint>`                                | canonical [`MintEvidence`] (required for every SPL transfer)  |
 //! | `tx:<signature>`                             | canonical [`TxObservation`]                                   |
 //! | `signed_tx:<candidate_id>:<rev>`             | signed transaction bytes for a possibly-issued candidate      |
 
@@ -45,6 +46,20 @@ pub fn alt_key(table: &Pubkey) -> String {
 
 pub fn token_account_key(account: &Pubkey) -> String {
     format!("token_account:{}", to_base58(account))
+}
+
+/// Evidence key of a mint account, for building and reading [`MintEvidence`].
+///
+/// Evidence sources insert `mint_key(&mint)` with the canonical bytes of a
+/// [`MintEvidence`] read at the bundle's state; the adapter reads it back
+/// with [`get_mint`].
+///
+/// ```
+/// use oic_adapter_solana::evidence::mint_key;
+/// assert_eq!(mint_key(&[0u8; 32]), "mint:11111111111111111111111111111111");
+/// ```
+pub fn mint_key(mint: &Pubkey) -> String {
+    format!("mint:{}", to_base58(mint))
 }
 
 pub fn tx_key(signature: &[u8; 64]) -> String {
@@ -79,6 +94,31 @@ pub struct TokenAccountEvidence {
     pub close_authority: Option<Bytes>,
     /// 0 = uninitialized, 1 = initialized, 2 = frozen.
     pub state: u8,
+}
+
+/// Mint account as read from the chain at the evidence state, so the adapter
+/// checks the mint's owning program and layout against chain state rather
+/// than the asset registry (RFC 0001 §10.3 "token program ownership").
+///
+/// How to produce it: read the mint account (`getAccountInfo`), copy the
+/// account's `owner` into `owner_program` and the data length into
+/// `data_len`, and decode `decimals` (byte 44), `is_initialized` (byte 45),
+/// and the two `COption<Pubkey>` authorities of the 82-byte SPL Token layout.
+/// Insert it under [`mint_key`]. The adapter refuses a transfer whose mint is
+/// not owned by the registered token program, is not exactly 82 bytes, is not
+/// initialized, or whose decimals differ from the registration. The test
+/// `spl_mint_evidence_must_match_program_layout_and_decimals` in
+/// `crates/adapter-solana/tests/adapter.rs` shows each refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintEvidence {
+    /// Program that owns the mint account.
+    pub owner_program: Bytes,
+    /// Length of the account data in bytes (82 for an original SPL Token mint).
+    pub data_len: u64,
+    pub decimals: u8,
+    pub is_initialized: bool,
+    pub mint_authority: Option<Bytes>,
+    pub freeze_authority: Option<Bytes>,
 }
 
 /// Signature-status observation of one transaction.
@@ -162,6 +202,24 @@ pub fn get_token_account(ev: &EvidenceBundle, account: &Pubkey) -> OicResult<Tok
         return Err(OicError::stale_evidence(format!("evidence item `{key}` has unknown token account state {}", ta.state)));
     }
     Ok(ta)
+}
+
+/// Read and shape-check the [`MintEvidence`] for `mint`.
+///
+/// Returns `StaleEvidence` when the item is missing or not canonical, or when
+/// the owner program or an authority is not 32 bytes. Semantic checks
+/// (program, layout, decimals) belong to the caller, which knows the
+/// registered asset.
+pub fn get_mint(ev: &EvidenceBundle, mint: &Pubkey) -> OicResult<MintEvidence> {
+    let key = mint_key(mint);
+    let m: MintEvidence = canonical(ev, &key, "MintEvidence")?;
+    check_32(&m.owner_program, &key, "owner_program")?;
+    for (field, v) in [("mint_authority", &m.mint_authority), ("freeze_authority", &m.freeze_authority)] {
+        if let Some(a) = v {
+            check_32(a, &key, field)?;
+        }
+    }
+    Ok(m)
 }
 
 /// Rank of a commitment level; `None` for an unknown string.

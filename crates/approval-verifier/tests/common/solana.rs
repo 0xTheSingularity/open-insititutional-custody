@@ -140,6 +140,15 @@ pub fn world(asset: Asset, amount: u128, mode: ApprovalMode, paid_to: Option<Pub
             state: TOKEN_ACCOUNT_INITIALIZED,
         };
         items.insert(token_account_key(&src), Bytes(oic_canonical_encoding::canonical_bytes(&acct).unwrap()));
+        let mint_ev = MintEvidence {
+            owner_program: Bytes(TOKEN_PROGRAM_ID.to_vec()),
+            data_len: 82,
+            decimals: asset.decimals,
+            is_initialized: true,
+            mint_authority: None,
+            freeze_authority: None,
+        };
+        items.insert(mint_key(&mint()), Bytes(oic_canonical_encoding::canonical_bytes(&mint_ev).unwrap()));
         // A compromised builder paying someone else also supplies (and binds by
         // hash) evidence for that owner's existing token account.
         if let Some(owner) = paid_to {

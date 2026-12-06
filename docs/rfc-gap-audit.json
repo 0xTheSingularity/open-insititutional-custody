@@ -120,11 +120,11 @@
         {
           "id": "0001-09",
           "section": "§10.3",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Solana delegate/close-authority checks run only on the destination token account; an existing source delegate is not detected; mint owner program taken from the registry, not evidence.",
           "evidence": ["crates/adapter-solana/src/lib.rs:297-304", "crates/adapter-solana/src/lib.rs:408-418"],
-          "fixed_in": "PR #41: the source token account is now refused when it has a delegate or a close authority other than its owner (test spl_source_with_delegate_or_foreign_close_authority_is_rejected). Remaining: the mint account's owning program is still taken from the registry; verifying it needs a new evidence item from the chain clients. The transfer instruction targets the SPL Token program, which rejects a mint it does not own at execution."
+          "fixed_in": "PR #41: the source token account is now refused when it has a delegate or a close authority other than its owner (test spl_source_with_delegate_or_foreign_close_authority_is_rejected). Remaining: the mint account's owning program is still taken from the registry; verifying it needs a new evidence item from the chain clients. The transfer instruction targets the SPL Token program, which rejects a mint it does not own at execution. Closed: SPL transfers now require a `mint:<mint>` evidence item (MintEvidence) read from the chain by the simulator, the builder's evidence source and the live RPC client; the adapter refuses a mint owned by another program, not exactly 82 bytes (extensions), not initialized, or with decimals other than the registered ones (test spl_mint_evidence_must_match_program_layout_and_decimals)."
         },
         {
           "id": "0001-10",
