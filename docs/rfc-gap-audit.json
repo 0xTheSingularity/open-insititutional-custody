@@ -263,11 +263,11 @@
         {
           "id": "0003-07",
           "section": "§9, §5.1",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "No metrics or logs from network crates; inbound and event drops silently discarded; handshake failures, roster divergence, session aborts, attestation disagreements, nullifications not exposed.",
           "evidence": ["crates/node/src/transport.rs:340,414"],
-          "fixed_in": "PR #41: the node transport counts every dropped or refused arrival (inbound or event queue full, per channel; malformed, foreign-roster, and not-admitted frames), exposes the totals through Transport::stats(), and logs a tracing warning when a counter reaches a power of two. The flood test asserts the overflow is counted. Remaining: handshake failures, roster divergence, session aborts, and attestation disagreements are not yet counted, and no metrics endpoint exports the totals."
+          "fixed_in": "PR #41: the node transport counts every dropped or refused arrival (inbound or event queue full, per channel; malformed, foreign-roster, and not-admitted frames), exposes the totals through Transport::stats(), and logs a tracing warning when a counter reaches a power of two. The flood test asserts the overflow is counted. Remaining: handshake failures, roster divergence, session aborts, and attestation disagreements are not yet counted, and no metrics endpoint exports the totals. Then: Every refusal and drop in the node transport is counted (no silent drops): per-channel inbound/event overflow, malformed, foreign-roster (roster divergence), not-admitted, Hellos with a stale generation or unlisted build (hello_rejected), frames from blocked peers, peers blocked, plus converged/blocked peer sets. Handshake failures, which Commonware 2026.9.0 only logs, are counted by oic_node::handshake_failure_layer (installed by node-runner). Session aborts are journaled with a reason and counted in CoreStatus; attestation disagreements on identical inputs are journaled and counted by the gateway ContentStore. Transport::metrics / StatsReader::metrics export the whole Commonware runtime registry (p2p handshake blocks and rate limits, and on a D2 host the simplex consensus metrics) plus these counters as Prometheus text, served at GET /v1/node/metrics with signer-core and gateway counters. Labels are channel numbers and roster node ids only. Tests: real_socket_unknown_key_foreign_namespace_and_unregistered_source_ip_do_not_connect (foreign-namespace handshake failures counted), hello_with_stale_generation_or_unlisted_build_never_converges, real_socket_flood_on_one_channel_does_not_drop_another_channels_message, gateway_content_store_is_sealed_content_addressed_and_journaled, real_process_frost_2_of_3_native_solana_transfer (metrics over the API). Not test-covered: that D2 nullification metrics appear in a host's registry text."
         },
         {
           "id": "0003-08",
@@ -284,32 +284,35 @@
           "status": "partial",
           "severity": "medium",
           "summary": "Node API has 2 of ~11 spec'd endpoints (log, approvals); halt only via local IPC; no content-addressed gateway store; materials travel inline in SessionControl.",
-          "evidence": ["services/signer-net/src/http.rs:91-92", "services/signer-core/src/ipc.rs:121", "services/signer-net/src/lib.rs:126"]
+          "evidence": ["services/signer-net/src/http.rs:91-92", "services/signer-core/src/ipc.rs:121", "services/signer-net/src/lib.rs:126"],
+          "fixed_in": "D1 operator node API (oic_service_signer_net::operator::OperatorApi, served by node-runner with --operator-listen and a bearer token from operator.token): GET health, GET metrics, GET roster, GET sessions/{id}, POST halt (domain-operator-signed, applied by signer-core over IPC), GET audit/export, POST requests, GET requests/{candidate_hash}/attestations. D2 NodeApi gained GET approvals/{intent_id} from finalized state. Content-addressed gateway store: oic_service_signer_net::content::ContentStore keeps intents, candidates, and evidence under their binding hashes, sealed at rest, plus verified attestations, journaling every write. Tests: real_process_frost_2_of_3_native_solana_transfer (health/roster/export/sessions/halt against a real signer-core child process), gateway_content_store_is_sealed_content_addressed_and_journaled, four_replicas_and_late_keyless_signer_finalize_catch_up_and_reopen (approvals read-back), provisioned_topology_converges_across_real_processes (operator API in the real runner). Remaining: POST /v1/node/roster/proposals is not implemented (roster lifecycle belongs to the roster-propagation work); SessionControl still carries materials inline rather than by content hash over the content channel; attestations reach the store only by library call until 0003-01 wires channel 11."
         },
         {
           "id": "0003-10",
           "section": "§7, §13.3 Hello",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "signer-core never measures its own build (checks only claimed hashes); Hello lacks the generation and build_hash fields.",
-          "evidence": ["services/signer-core/src/lib.rs:337", "crates/peer-wire/src/frame.rs:202"]
+          "evidence": ["services/signer-core/src/lib.rs:337", "crates/peer-wire/src/frame.rs:202"],
+          "fixed_in": "Hello now carries {roster_epoch, roster_hash, generation, build_hash} (oic_peer_wire::Hello). Signer::verifier_builds reads the verifier builds of the adapters actually linked; SignerCore::open refuses to start on any build not in its roster entry's approved_build_hashes, and CoreStatus/ipc::Client::status report what it measured. The transport refuses to start advertising a generation or build its roster entry does not permit, and a peer whose Hello carries a stale generation or unlisted build never converges (counted). Signer net processes advertise what their core measured (node-runner, and the real-process network test). Tests: core_refuses_to_start_on_an_unlisted_build, hello_with_stale_generation_or_unlisted_build_never_converges, real_process_frost_2_of_3_native_solana_transfer (health shows the measured Solana verifier build)."
         },
         {
           "id": "0003-11",
           "section": "§9",
-          "status": "partial",
+          "status": "closed",
           "severity": "medium",
           "summary": "Per-node journal incomplete: session rejection reasons, peer blocks, attestations not journaled; gateway/authority-rpc/transport keep no signed journal.",
           "evidence": ["crates/node/src/transport.rs:122"],
-          "fixed_in": "PR #41: signer-core journals every refused session open (Open and OpenFinalized) as signer.session_rejected with session, sender, and error code; status polling is not journaled, so it cannot fill the journal. Remaining: peer blocks and attestations are not journaled, and the gateway, authority-rpc, and transport nodes keep no signed journal."
+          "fixed_in": "PR #41: signer-core journals every refused session open (Open and OpenFinalized) as signer.session_rejected with session, sender, and error code; status polling is not journaled, so it cannot fill the journal. Remaining: peer blocks and attestations are not journaled, and the gateway, authority-rpc, and transport nodes keep no signed journal. Then: Per-node signed journals: signer-core journals roster applied, session opened, rejected (with reason), aborted (reason halt/deadline/requested/equivocation, once per session), share released, halt and unhalt. The network process of every node keeps its own journal under a distinct net-audit.key (node.roster_applied, peer.blocked). The gateway journals gateway.request_stored, attestation.recorded and attestation.disagreement. Journals are exported over GET /v1/node/audit/export with a signed checkpoint. Tests: local_halt_is_signed_durable_and_stops_active_sessions (session_aborted reason=halt), hello_with_stale_generation_or_unlisted_build_never_converges (peer.blocked), gateway_content_store_is_sealed_content_addressed_and_journaled (gateway journal order), real_process_frost_2_of_3_native_solana_transfer (node.halted via the API). Attestations are journaled where the gateway records them (attestation.recorded); a verifier node that issues them does not exist yet, and the verifier runtime added under 0003-01 must journal attestation.issued on the same net-audit journal."
         },
         {
           "id": "0003-12",
           "section": "§8.1",
-          "status": "missing",
+          "status": "partial",
           "severity": "medium",
           "summary": "Class C data (intents, candidates, grants) plaintext at rest in journals and stores; disclosed in docs.",
-          "evidence": ["docs/signer-network.md:198-199"]
+          "evidence": ["docs/signer-network.md:198-199"],
+          "fixed_in": "New crate oic-at-rest (XChaCha20-Poly1305, purpose string authenticated as associated data, random nonce per record, 0600 key files that are never overwritten). FileAuthorityStore::open_sealed seals every D1 authority snapshot and refuses a plaintext, foreign-key, or modified snapshot; plain open refuses a sealed one. The gateway content store is sealed. node-runner provisions storage.key for the authority and gateway and opens both sealed. Tests: sealed_records_hide_plaintext_and_refuse_tampering_wrong_key_and_wrong_purpose, key_files_are_private_never_overwritten_and_round_trip, sealed_store_never_writes_class_c_plaintext_and_needs_its_key, gateway_content_store_is_sealed_content_addressed_and_journaled, provisioned_topology_converges_across_real_processes (sealed authority.json). Remaining: D2 Commonware journals (replicated-authority, owned by the equivocation/witness work) still hold candidates and grants in plaintext. The coordinator's FileOperationStore holds only identifiers and hashes, and audit journals hold commitments, so neither carries Class C content."
         },
         {
           "id": "0003-13",
@@ -331,12 +334,12 @@
         {
           "id": "0003-15",
           "section": "§15.6",
-          "status": "partial",
+          "status": "closed",
           "severity": "low",
           "summary": "Passkey sign_count parsed but never compared (no clone alert); no AAGUID allowlist.",
           "evidence": ["crates/policy-kernel/src/approvals.rs:100-109"],
           "fix_shape": "Clone detection needs a persisted monotonic counter per enrolled credential. ApproverCredential is an admin-signed stored object, so adding last_sign_count is a schema and enrollment-flow change, not a patch.",
-          "fixed_in": "PR #41: the authority records each passkey credential's highest WebAuthn signature counter and refuses an approval whose counter did not increase when either value is nonzero (possible cloned authenticator); a replay of an already recorded grant still returns Conflict. Zero counters are not encoded, so existing authority state keeps its hash and golden vectors are unchanged. Test passkey_signature_counter_must_increase_across_approvals. Remaining: no AAGUID allowlist for device-bound authenticators."
+          "fixed_in": "PR #41: the authority records each passkey credential's highest WebAuthn signature counter and refuses an approval whose counter did not increase when either value is nonzero (possible cloned authenticator); a replay of an already recorded grant still returns Conflict. Zero counters are not encoded, so existing authority state keeps its hash and golden vectors are unchanged. Test passkey_signature_counter_must_increase_across_approvals. Remaining: no AAGUID allowlist for device-bound authenticators. Then: Sign-count clone alert from PR #41, plus the AAGUID allowlist: PolicyRule.allowed_authenticator_aaguids and ApproverKey::WebAuthn.aaguid (admin-enrolled from attestation; 16 bytes enforced; both omitted from the encoding when empty, so existing hashes and golden vectors are unchanged). check_authenticator_allowlist runs in the authority's Approve and refuses Ed25519 keys, passkeys enrolled without an AAGUID, and unlisted AAGUIDs with PolicyDenied. Tests: passkey_signature_counter_must_increase_across_approvals, aaguid_allowlist_refuses_unlisted_and_unattested_authenticators, plus the check_authenticator_allowlist doctest. Limit: vendor attestation chains are not verified; the AAGUID is trusted as admin-quorum-signed enrollment configuration."
         }
       ],
       "covered": "§3.2-§3.3 roster validation, §4.1-§4.2 ACLs, §6.3 D2 re-execution, §8.1 Class S fences, §8.3 signed MPC frames, §10 generation fencing, §15 WebAuthn verification and proposer-exclusion, Stateright model."
