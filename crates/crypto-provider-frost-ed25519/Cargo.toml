@@ -9,6 +9,7 @@ description = "FROST(Ed25519, SHA-512) t-of-n threshold crypto provider over the
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-crypto-provider = { workspace = true }
+oic-at-rest = { workspace = true }
 frost-ed25519 = { workspace = true }
 frost-core = { workspace = true }
 ed25519-dalek = { workspace = true }

@@ -326,10 +326,37 @@ impl Cggmp24Secp256k1Provider {
     /// The instance signs `EcdsaSecp256k1Keccak256Prehashed` (EVM); use
     /// [`Self::for_scheme`] for Bitcoin.
     pub fn new(participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> Self {
+        Self::build(participant, SealingKey::new(sealing_key), rng)
+    }
+
+    /// [`Self::new`] with shares sealed by a key-protection backend, such as
+    /// `oic_key_protection_pkcs11`'s token key, so the sealing key never
+    /// enters this process. Shares it seals start with `OICSEAL2` and open
+    /// only through the same backend. For the Bitcoin scheme, call
+    /// [`Self::for_scheme_with_key_protection`].
+    pub fn with_key_protection(participant: ParticipantId, sealing: Arc<dyn oic_at_rest::KeyProtection>, rng: Box<dyn CryptoRngCore + Send>) -> Self {
+        Self::build(participant, SealingKey::protected(sealing), rng)
+    }
+
+    /// [`Self::for_scheme`] with shares sealed by a key-protection backend
+    /// (see [`Self::with_key_protection`]).
+    pub fn for_scheme_with_key_protection(
+        scheme: SchemeId,
+        participant: ParticipantId,
+        sealing: Arc<dyn oic_at_rest::KeyProtection>,
+        rng: Box<dyn CryptoRngCore + Send>,
+    ) -> OicResult<Self> {
+        if !SCHEMES.contains(&scheme) {
+            return Err(OicError::unsupported(format!("{BACKEND_ID} signs {SCHEMES:?}, not {scheme:?}")));
+        }
+        Ok(Cggmp24Secp256k1Provider { scheme, ..Self::with_key_protection(participant, sealing, rng) })
+    }
+
+    fn build(participant: ParticipantId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> Self {
         Cggmp24Secp256k1Provider {
             participant,
             scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
-            sealing: SealingKey::new(sealing_key),
+            sealing,
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
