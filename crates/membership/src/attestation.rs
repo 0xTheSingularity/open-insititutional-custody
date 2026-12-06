@@ -4,6 +4,13 @@
 //! Constructing a collector does not activate a policy rule. The caller must
 //! choose the requirement and independently derive the expected input snapshot
 //! from trusted candidate, evidence, and committed policy/roster state.
+//!
+//! How to use it: a verifier evaluates the inputs locally and calls
+//! [`sign_attestation`]. A caller that wants a quorum builds its own
+//! [`VerificationInputs`], creates an [`AttestationQuorum`] over the active
+//! roster, [`add`](AttestationQuorum::add)s each received attestation, and
+//! gates on [`require_allow`](AttestationQuorum::require_allow). See
+//! `tests/attestations/mod.rs`.
 
 use super::{require, roster_hash, verifying_key, CommitteeKind, PeerClass, SignedRoster};
 use ed25519_dalek::{Signature, Signer, SigningKey};
@@ -16,41 +23,70 @@ use std::collections::{BTreeMap, BTreeSet};
 /// attestation timestamps; independent verifiers may differ on those fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+///
+/// Every field must match the caller's own snapshot exactly; the institution,
+/// environment, roster epoch, and roster hash must match the active roster.
 pub struct VerificationInputs {
+    /// Institution of the operation.
     pub institution_id: InstitutionId,
+    /// Environment of the operation.
     pub environment_id: EnvironmentId,
+    /// Epoch of the roster the verifier used.
     pub roster_epoch: u64,
+    /// [`roster_hash`] of that roster.
     pub roster_hash: Hash32,
+    /// Chain adapter that decoded the candidate.
     pub adapter_id: AdapterId,
+    /// Version of that adapter.
     pub adapter_version: String,
+    /// Hash of the intent.
     pub intent_hash: Hash32,
+    /// Candidate evaluated.
     pub candidate_id: CandidateId,
+    /// Candidate revision evaluated.
     pub candidate_revision: u32,
+    /// Hash of the operation decoded from the candidate bytes.
     pub decoded_operation_hash: Hash32,
+    /// Hash of the evidence bundle used.
     pub evidence_bundle_hash: Hash32,
+    /// Policy evaluated.
     pub policy_id: PolicyId,
+    /// Policy epoch evaluated.
     pub policy_epoch: Epoch,
+    /// Hash of that policy.
     pub policy_hash: Hash32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// A verifier's outcome for one input snapshot. Verifiers that disagree on
+/// identical inputs quarantine an [`AttestationQuorum`].
 pub enum VerificationDecision {
+    /// The operation passes this verifier's evaluation.
     Allow,
+    /// The operation is refused.
     Deny,
+    /// The operation needs human approvals first.
     RequireApprovals,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// The signed content of a [`VerificationAttestation`].
 pub struct VerificationAttestationBody {
+    /// The snapshot evaluated.
     pub inputs: VerificationInputs,
+    /// The attesting roster node.
     pub node_id: NodeId,
+    /// The verifier build that evaluated it; must be in the node's
+    /// `approved_build_hashes`.
     pub verifier_build_hash: Hash32,
+    /// The outcome.
     pub decision: VerificationDecision,
     /// Stable operator-facing codes. They are signed but are not a different
     /// decision when only ordering or explanatory detail differs.
     pub reason_codes: Vec<String>,
+    /// When the attestation was made; not before the roster's activation.
     pub attested_at: UnixSeconds,
     /// Exclusive upper bound, committed by the signature.
     pub expires_at: UnixSeconds,
@@ -58,17 +94,25 @@ pub struct VerificationAttestationBody {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// A verifier's signed decision. Create one with [`sign_attestation`]; check
+/// one with [`verify_attestation`].
 pub struct VerificationAttestation {
+    /// What was attested.
     pub body: VerificationAttestationBody,
+    /// Ed25519 signature by the node's roster attestation key over
+    /// [`attestation_hash`] of `body`.
     pub signature: SignatureBytes,
 }
 
+/// `SHA256(domains::VERIFY_ATTESTATION || CanonicalEncode(body))`: the value
+/// an attestation signs.
 pub fn attestation_hash(body: &VerificationAttestationBody) -> OicResult<Hash32> {
     domain_hash(domains::VERIFY_ATTESTATION, body)
 }
 
 /// Signing does not endorse the body or run the kernel. The caller must first
 /// evaluate the exact bound inputs locally using an approved verifier build.
+/// `key` must be the node's roster attestation key, or verification fails.
 pub fn sign_attestation(key: &SigningKey, body: VerificationAttestationBody) -> OicResult<VerificationAttestation> {
     let hash = attestation_hash(&body)?;
     let signature = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(key.sign(hash.as_ref()).to_bytes().to_vec()) };
@@ -88,6 +132,13 @@ fn check_inputs(roster: &SignedRoster, inputs: &VerificationInputs) -> OicResult
 
 /// Verify evidence against an already-validated active roster and a locally
 /// derived expected snapshot, not fields taken from the received attestation.
+///
+/// Errors: `ScopeMismatch` for a different institution, environment, or input
+/// snapshot; `RosterMismatch` when `expected` names another roster;
+/// `PeerNotAdmitted` for a node that is not a primary roster verifier;
+/// `PolicyDenied` for an unapproved build; `StaleEvidence` outside
+/// `attested_at..expires_at`; `InvalidSignature` for a bad signature. See
+/// `roster_role_build_scope_and_exclusive_expiry_are_checked`.
 pub fn verify_attestation(attestation: &VerificationAttestation, roster: &SignedRoster, expected: &VerificationInputs, now: UnixSeconds) -> OicResult<()> {
     check_inputs(roster, expected)?;
     let b = &attestation.body;
@@ -117,17 +168,26 @@ pub fn verify_attestation(attestation: &VerificationAttestation, roster: &Signed
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// What an [`AttestationQuorum`] counts: which verification committee, how
+/// many attestations, and whether they must come from distinct trust domains.
 pub struct AttestationRequirement {
+    /// A `Verification` committee in the roster.
     pub committee_id: CommitteeId,
+    /// Attestations needed; at least the committee's own threshold.
     pub threshold: u16,
+    /// Also require `threshold` distinct trust domains.
     pub require_distinct_domains: bool,
 }
 
+/// Where an [`AttestationQuorum`] stands. Only
+/// [`AttestationQuorum::require_allow`] turns it into a go/no-go answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuorumStatus {
+    /// Not enough valid, unexpired committee attestations yet.
     Pending,
     /// A deny/approval quorum is evidence of that decision, not authorization.
     Reached(VerificationDecision),
+    /// Verifiers disagreed on identical inputs; permanent for this collector.
     Quarantined,
 }
 
@@ -135,6 +195,10 @@ pub enum QuorumStatus {
 /// The roster borrow prevents changing membership underneath this collector.
 /// After disagreement, both signed objects remain available for caller-owned
 /// audit/alert storage; this collector can never clear its quarantine.
+///
+/// See `quorum_counts_distinct_nodes_and_domains_and_rechecks_expiration`,
+/// `real_disagreement_quarantines_after_quorum_and_retains_both_signed_decisions`,
+/// and `non_allow_quorums_and_invalid_requirements_never_authorize`.
 pub struct AttestationQuorum<'a> {
     roster: &'a SignedRoster,
     inputs: VerificationInputs,
@@ -146,6 +210,11 @@ pub struct AttestationQuorum<'a> {
 
 impl<'a> AttestationQuorum<'a> {
     /// The requirement must not weaken the roster committee's threshold.
+    ///
+    /// Fails with `InvalidRequest` for an unknown or non-verification
+    /// committee, an invalid member, or a threshold the committee cannot
+    /// reach; and like [`verify_attestation`] when `inputs` names another
+    /// scope or roster.
     pub fn new(roster: &'a SignedRoster, inputs: VerificationInputs, requirement: AttestationRequirement) -> OicResult<Self> {
         check_inputs(roster, &inputs)?;
         let committee = roster
@@ -175,6 +244,10 @@ impl<'a> AttestationQuorum<'a> {
     /// Invalid or different-input objects are rejected without changing state.
     /// Every authenticated roster verifier can expose disagreement, including
     /// non-quorum members; only the selected committee counts toward quorum.
+    ///
+    /// Returns the new [`QuorumStatus`]. A disagreeing attestation quarantines
+    /// the collector and returns `AttestationDisagreement`, as does every
+    /// later call. A node's newer attestation replaces its older one.
     pub fn add(&mut self, attestation: VerificationAttestation, now: UnixSeconds) -> OicResult<QuorumStatus> {
         if self.conflict.is_some() {
             return Err(OicError::new(ErrorCode::AttestationDisagreement, "verification input is quarantined"));
@@ -193,6 +266,7 @@ impl<'a> AttestationQuorum<'a> {
     }
 
     /// Expiration is re-evaluated on every use, not only at ingestion.
+    /// Read-only; it never fails.
     pub fn status(&self, now: UnixSeconds) -> QuorumStatus {
         if self.conflict.is_some() {
             return QuorumStatus::Quarantined;
@@ -218,6 +292,10 @@ impl<'a> AttestationQuorum<'a> {
 
     /// The fail-closed caller gate: a reached DENY or REQUIRE_APPROVALS quorum
     /// never becomes success merely because the signature count is sufficient.
+    ///
+    /// `Ok` only for a reached Allow quorum. Otherwise `PolicyDenied` (deny),
+    /// `ApprovalRequired` (require approvals, or pending), or
+    /// `AttestationDisagreement` (quarantined).
     pub fn require_allow(&self, now: UnixSeconds) -> OicResult<()> {
         match self.status(now) {
             QuorumStatus::Reached(VerificationDecision::Allow) => Ok(()),
@@ -230,6 +308,8 @@ impl<'a> AttestationQuorum<'a> {
         }
     }
 
+    /// The two disagreeing signed attestations once quarantined, for the
+    /// caller's audit or alert storage; `None` otherwise.
     pub fn conflict(&self) -> Option<(&VerificationAttestation, &VerificationAttestation)> {
         self.conflict.as_ref().map(|(first, second)| (first, second))
     }

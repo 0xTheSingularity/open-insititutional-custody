@@ -6,6 +6,34 @@
 //! the authority's committed hash come from the caller, never from the roster.
 //! Call [`validate_roster`] before using any lookup or ACL method. A previous
 //! roster must be the caller's already-validated active roster, not peer input.
+//!
+//! ## How to use it
+//!
+//! 1. Bootstrap: build an epoch-zero [`RosterBody`], have administrators sign
+//!    [`roster_hash`] of it, and call [`validate_roster`] with `previous =
+//!    None`, your [`AdminTrust`], and the hash agreed at the genesis ceremony.
+//! 2. Change: build the next body, check it with [`validate_roster_proposal`]
+//!    against the active roster, collect admin signatures, have the authority
+//!    commit its hash, then call [`validate_roster`] with `previous =
+//!    Some(active)` and that committed hash.
+//! 3. Use the validated roster: [`SignedRoster::allows`] for channel
+//!    admission, [`SignedRoster::node`] and [`SignedRoster::participant`] for
+//!    lookups, [`SignedRoster::accepts_generation`] for signer fencing, and
+//!    [`SignedRoster::namespace`] for the P2P namespace.
+//! 4. Optionally gate on independent verifiers with an [`AttestationQuorum`].
+//!
+//! Refusals: structural problems are `InvalidRequest`; wrong institution or
+//! environment is `ScopeMismatch`; bad admin signatures are
+//! `InvalidSignature`; too few admin signatures is `ApprovalRequired`; a hash
+//! the authority did not commit is `AuthorityUnavailable`.
+//!
+//! `tests/roster.rs` shows each rule, for example
+//! `quorum_requires_distinct_trusted_keys_and_authenticates_the_entire_body`,
+//! `linked_epochs_preserve_genesis_namespace_and_reject_skips_forks_and_replay`,
+//! `replacement_instances_need_new_generations_and_frames_need_exact_generation`,
+//! `placement_counts_shares_not_nodes_and_checks_every_tolerated_domain_set`, and
+//! `channel_admission_intersects_roles_peer_class_committees_and_fixed_channel_ceiling`.
+//! `tests/attestations/mod.rs` covers the attestation quorum.
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use oic_canonical_encoding::{canonical_bytes, domain_hash};
@@ -18,34 +46,59 @@ use std::net::SocketAddr;
 mod attestation;
 pub use attestation::*;
 
+/// Transport release every roster must name in `commonware_release`; any
+/// other value is refused. Copy it into new roster bodies.
 pub const COMMONWARE_RELEASE: &str = "2026.9.0";
+/// Wire version every roster must name in `wire_version`; any other value is
+/// refused.
 pub const WIRE_VERSION: u16 = 1;
 
+/// What a node does. [`validate_roster`] limits which roles may combine (for
+/// example an authority never holds shares) and [`SignedRoster::allows`]
+/// admits channels by role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// Accepts client requests and relays them to verifiers and the authority.
     Gateway,
+    /// Evaluates candidates independently; needs an attestation key.
     Verifier,
+    /// Holds key shares; needs participant keys, and also counts as a
+    /// verifier, so it needs an attestation key.
     Signer,
+    /// Orders authorization state (D1 or a D2 replica).
     Authority,
+    /// Receives audit messages (channel 30); must be secondary and isolated.
     Witness,
+    /// Takes part only in key ceremonies; must be isolated.
     Recovery,
+    /// Extension peer; must be isolated and never uses channel 0.
     Extension,
 }
 
+/// Whether a node takes part in active custody. Witnesses must be
+/// `Secondary`; active custody roles must be `Primary`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerClass {
+    /// Active custody participant.
     Primary,
+    /// Passive observer, such as a witness.
     Secondary,
 }
 
+/// One network identity in a roster. Every key in it must be a distinct,
+/// non-weak Ed25519 key not reused for any other purpose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    /// Unique node identity.
     pub node_id: NodeId,
+    /// Trust domain the node runs in; must be listed in `trust_domains`.
     pub domain_id: TrustDomainId,
+    /// Non-empty, duplicate-free roles.
     pub roles: Vec<Role>,
+    /// Transport authentication key.
     pub transport_key: PublicKey,
     /// Dedicated Simplex vote key, required exactly for D2 authority members.
     /// Omitted D1 fields retain their original canonical encoding and hash.
@@ -57,10 +110,15 @@ pub struct Node {
     /// flowinfo is unsupported because SocketAddr's text format omits it.
     #[serde(with = "socket_address")]
     pub address: SocketAddr,
+    /// Primary or secondary; see [`PeerClass`].
     pub peer_class: PeerClass,
     /// Public signer-core authentication keys, not chain keys or shares.
     pub participant_keys: BTreeMap<ParticipantId, PublicKey>,
+    /// Build hashes this node may run; required (non-empty, non-zero) for
+    /// signers and verifiers.
     pub approved_build_hashes: Vec<Hash32>,
+    /// Signer instance generation. It may never go down, and must go up
+    /// when a signer's domain, transport key, or participant keys change.
     pub signer_instance_generation: Epoch,
 }
 
@@ -91,10 +149,14 @@ mod socket_address {
     }
 }
 
+/// An independent failure domain. Placement checks count how much key and
+/// authority power each domain holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustDomain {
+    /// Unique domain identity.
     pub domain_id: TrustDomainId,
+    /// Administrative credentials that control this domain.
     pub administrators: Vec<CredentialId>,
     /// Root IAM, hardware/firmware, image signing, backups, KMS, operator and
     /// recovery control. These declarations still require human review.
@@ -102,88 +164,146 @@ pub struct TrustDomain {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What a [`Committee`] is for. A roster needs exactly one authority
+/// committee (`AuthorityD1` or `AuthorityD2`).
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommitteeKind {
+    /// Holders of one threshold key at one epoch. Its members must be exactly
+    /// the nodes owning `participants`, and the tolerated compromised domains
+    /// must hold fewer shares than the threshold.
     Key {
+        /// The threshold key.
         key_id: KeyId,
+        /// The key epoch this committee holds.
         key_epoch: Epoch,
+        /// Participant identities, each owned by a signer or recovery node.
         participants: Vec<ParticipantId>,
+        /// Signing backend; its topology is checked against the committee.
         backend: BackendDescriptor,
     },
+    /// Verifier nodes whose attestations an [`AttestationQuorum`] counts.
     Verification,
     /// Exactly one active authority. A standby is not an active member.
     AuthorityD1,
     /// Placement/count checks only; this does not implement consensus.
+    /// Requires `3*faults + 1` members and a `2*faults + 1` threshold.
     AuthorityD2 {
+        /// Byzantine faults `f` the replica set tolerates.
         faults: u16,
     },
+    /// Witness nodes.
     Witness,
 }
 
+/// A named set of roster nodes with a threshold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Committee {
+    /// Unique committee identity.
     pub committee_id: CommitteeId,
+    /// What the committee does and its kind-specific rules.
     pub kind: CommitteeKind,
+    /// Non-empty, duplicate-free roster node ids.
     pub members: Vec<NodeId>,
+    /// Positive threshold, checked against the kind's rules.
     pub threshold: u16,
 }
 
+/// One channel ACL entry. [`SignedRoster::allows`] admits a message only when
+/// the sender and receiver roles match and the channel's fixed rules hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSpec {
+    /// Channel number: one of the reserved channels 0-5, 10-12, 20-21, 30,
+    /// or an extension channel at 1024 or above.
     pub channel: u64,
+    /// Roles allowed to send on the channel.
     pub sender_roles: Vec<Role>,
+    /// Roles allowed to receive on the channel.
     pub receiver_roles: Vec<Role>,
+    /// Positive per-message size limit, at most the domain `MAX_BYTES_LEN`.
     pub max_message_size: u32,
     /// Positive messages-per-second allowance; transport enforces the quota.
     pub quota: u32,
 }
 
+/// When and by which ordered command a roster becomes active.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Activation {
+    /// The roster is refused before this time and may not move earlier than
+    /// the previous roster's.
     pub not_before: UnixSeconds,
     /// Opaque reference to the ordered activation command, not a certificate.
     /// Genesis is bootstrapped out of band and may omit this reference.
     pub authority_commit_reference: Option<Hash32>,
 }
 
+/// The signed content of a network roster: who is in the network, which
+/// committees exist, and which channels are allowed.
+///
+/// Build it, check it with [`validate_roster_proposal`] (after genesis), and
+/// have administrators sign [`roster_hash`] of it. `tests/roster.rs`
+/// (`body()`) shows a complete valid body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RosterBody {
+    /// Institution this roster belongs to.
     pub institution_id: InstitutionId,
+    /// Environment this roster belongs to.
     pub environment_id: EnvironmentId,
+    /// Zero at genesis, then exactly one more than the previous roster.
     pub roster_epoch: u64,
+    /// [`roster_hash`] of the previous body; zero at genesis.
     pub previous_roster_hash: Hash32,
     /// Zero in epoch zero to avoid a self-referential hash; subsequent bodies
     /// contain the hash of the epoch-zero body.
     pub genesis_hash: Hash32,
+    /// Must equal [`COMMONWARE_RELEASE`].
     pub commonware_release: String,
+    /// Must equal [`WIRE_VERSION`].
     pub wire_version: u16,
+    /// Non-empty, duplicate-free trust domains.
     pub trust_domains: Vec<TrustDomain>,
+    /// Non-empty, duplicate-free nodes.
     pub nodes: Vec<Node>,
+    /// Committees, including exactly one authority committee.
     pub committees: Vec<Committee>,
+    /// Channel admission rules, at most one per channel.
     pub channel_acl: Vec<ChannelSpec>,
     /// Must be positive. Default deployment recommendation is one.
     pub tolerated_domain_compromises: u16,
+    /// When the roster becomes active.
     pub activation: Activation,
 }
 
+/// A [`RosterBody`] with administrator signatures over its [`roster_hash`].
+///
+/// Use its lookup and ACL methods only after [`validate_roster`] accepted it.
+/// See `signed_canonical_roster_round_trips_and_rejects_unknown_fields`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedRoster {
+    /// The roster content.
     pub body: RosterBody,
+    /// Ed25519 signatures by distinct trusted administrative credentials.
     pub signatures: Vec<CredentialSignature>,
 }
 
+/// The caller's trusted administrator keys and quorum. Load it from your own
+/// configuration; never take it from a roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminTrust {
+    /// Distinct signatures required; positive and at most `credentials.len()`.
     pub threshold: u16,
+    /// Administrator credentials and their distinct Ed25519 keys.
     pub credentials: BTreeMap<CredentialId, PublicKey>,
 }
 
 /// `SHA256(OIC/NETWORK_ROSTER/v1 || CanonicalEncode(body))`.
+///
+/// The value administrators sign, the authority commits, and the next
+/// roster names as `previous_roster_hash`.
 pub fn roster_hash(body: &RosterBody) -> OicResult<Hash32> {
     domain_hash(domains::NETWORK_ROSTER, body)
 }
@@ -191,6 +311,8 @@ pub fn roster_hash(body: &RosterBody) -> OicResult<Hash32> {
 impl SignedRoster {
     /// `OIC/P2P/v1 || CanonicalEncode((institution, environment, anchor))`.
     /// The tuple prevents ambiguous concatenation of variable-length IDs.
+    /// The anchor is this roster's own hash at epoch zero and the genesis hash
+    /// after, so the namespace stays the same across roster changes.
     pub fn namespace(&self) -> OicResult<Vec<u8>> {
         let b = &self.body;
         let anchor = if b.roster_epoch == 0 { roster_hash(b)? } else { b.genesis_hash };
@@ -199,15 +321,18 @@ impl SignedRoster {
         Ok(namespace)
     }
 
+    /// The node with this id, or `None`.
     pub fn node(&self, node_id: &NodeId) -> Option<&Node> {
         self.body.nodes.iter().find(|node| &node.node_id == node_id)
     }
 
+    /// The node that owns this participant key, or `None`.
     pub fn participant(&self, participant_id: &ParticipantId) -> Option<&Node> {
         self.body.nodes.iter().find(|node| node.participant_keys.contains_key(participant_id))
     }
 
     /// Exact equality rejects both stale and uncommitted future instances.
+    /// Call it on every signer frame; `false` also for an unknown participant.
     pub fn accepts_generation(&self, participant_id: &ParticipantId, generation: Epoch) -> bool {
         self.participant(participant_id).is_some_and(|node| node.signer_instance_generation == generation)
     }
@@ -223,6 +348,11 @@ impl SignedRoster {
     /// Roster-level admission only. The wire layer must additionally enforce
     /// epoch/hash convergence, message size, explicit recipients, session
     /// participant sets, participant signatures, and signer generations.
+    ///
+    /// Returns `true` only when both nodes exist, the channel has an ACL entry
+    /// whose roles match, and the channel's fixed peer-class and committee
+    /// rules hold. Extension channels (1024 and above) need only the ACL
+    /// match. See `channel_admission_intersects_roles_peer_class_committees_and_fixed_channel_ceiling`.
     pub fn allows(&self, channel: u64, from: &NodeId, to: &NodeId) -> bool {
         let (Some(from), Some(to)) = (self.node(from), self.node(to)) else { return false };
         let Some(acl) = self.body.channel_acl.iter().find(|acl| acl.channel == channel) else { return false };
@@ -294,6 +424,12 @@ fn verifying_key(key: &PublicKey) -> OicResult<VerifyingKey> {
 /// authority (or the independently compared genesis ceremony hash).
 /// Fencing compares adjacent rosters. The caller must retain durable generation
 /// floors for removed identities before re-admitting them after an absence.
+///
+/// Errors: `ScopeMismatch` for another institution or environment;
+/// `InvalidRequest` for any structural, linkage, fencing, or placement rule;
+/// `InvalidSignature` for an untrusted or bad signature; `ApprovalRequired`
+/// below the admin threshold; `AuthorityUnavailable` when the hash is not
+/// `committed_roster_hash`. See the crate how-to and `tests/roster.rs`.
 pub fn validate_roster(
     signed: &SignedRoster,
     admins: &AdminTrust,
