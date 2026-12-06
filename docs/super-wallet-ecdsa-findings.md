@@ -207,7 +207,15 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
   FROST work's `CryptoProvider::start_user_signing_session` and `UserParty`)
   is not implemented for cggmp24. The ECDSA version also needs the per-user
   aux run of section 2, which FROST does not have.
-* **Identifiable abort.** cggmp24 does not implement it: a bad partial
-  signature fails aggregation without naming the sender.
+* **Identifiable abort (narrowed, gap 0001-15).** cggmp24 0.7.0 does not
+  implement it. The provider now signs every round message and partial
+  signature with the sender's Ed25519 identity key and names the sender of
+  a bad partial signature (checked alone against its signed round-3
+  values, `attribution::partial_signature_culprits`) and of a message whose
+  proof cggmp24 rejects. Still unattributed: a round-3 `delta_j` or `S_j`
+  inconsistent with the sender's secrets ("Delta != G * delta"), which
+  needs the CGGMP paper's extra proofs. A user-party ECDSA session would
+  get the same attribution once it exists. Not audited; never use with
+  real funds.
 * **Review** of the ad-hoc composition (section 1), validator prime reuse
   across groups (section 2), and the resharing design (section 4).
