@@ -22,6 +22,17 @@ fn threshold_case() -> (World, Setup, Vec<Node>, KeyDescriptor) {
     let providers: Vec<Arc<Cggmp24Secp256k1Provider>> =
         ids.iter().enumerate().map(|(i, p)| Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x70 + i as u8; 32]))).collect();
     let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().map(|p| p.as_ref()).collect();
+    // Every round message is signed with the signer's identity key; peers pin each other's.
+    for (i, p) in refs.iter().enumerate() {
+        p.set_identity_key([0x80 + i as u8; 32]);
+    }
+    for a in &refs {
+        for b in &refs {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
     let dkg = run_dkg(
         &refs,
         &KeygenCeremony {

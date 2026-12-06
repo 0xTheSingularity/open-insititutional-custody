@@ -60,10 +60,13 @@ fn a06_bogus_share_from_malicious_participant_yields_no_signature() {
     let z1 = expect_share(n1.signer.release(s, &rr, now()).unwrap());
     let z2 = expect_share(n2.signer.release(s, &rr, now()).unwrap());
     // Participant 2 substitutes a well-formed but wrong share.
-    assert_eq!(code(n1.signer.aggregate(s, &[(pid(1), z1.clone()), (pid(2), z1.clone())])), ErrorCode::InvalidSignature);
+    // Each is pinned on exactly participant 2 (identifiable abort).
     let mut flipped = z2.clone();
     flipped.0[0] ^= 1;
-    assert_eq!(code(n1.signer.aggregate(s, &[(pid(1), z1.clone()), (pid(2), flipped)])), ErrorCode::InvalidSignature);
+    for bad in [z1.clone(), flipped] {
+        let e = n1.signer.aggregate(s, &[(pid(1), z1.clone()), (pid(2), bad)]).unwrap_err();
+        assert_eq!((e.code, e.culprits), (ErrorCode::MisbehavingParticipant, vec![pid(2)]));
+    }
     // Missing share: no signature.
     assert!(n1.signer.aggregate(s, &[(pid(1), z1.clone())]).is_err());
     // The honest shares still aggregate.

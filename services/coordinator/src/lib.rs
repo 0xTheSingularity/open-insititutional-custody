@@ -49,6 +49,16 @@
 //!   (its exposure stays outstanding until chain evidence resolves it),
 //!   lifecycle `ISSUANCE_UNKNOWN`, and `IssuanceUncertain` is returned naming
 //!   the reservation and the signer session.
+//! * Identifiable abort: when a backend names misbehaving participants
+//!   (`ErrorCode::MisbehavingParticipant`, `OicError::culprits`), the
+//!   returned error and the lifecycle transition's recorded error carry the
+//!   culprits. Before release this is the abort path above. After release
+//!   (a bad signature share at aggregation) every participant's session is
+//!   aborted, the culprits are rechecked from the relayed transcript when
+//!   [`SigningCoordinator::with_participant_identities`] is set and the
+//!   backend supports it (cggmp24), and the candidate is recorded
+//!   `ISSUANCE_UNKNOWN` with the exposure retained. Sign again in a new job
+//!   with a participant set that excludes the culprits.
 //! * The coordinator process stops mid-job: on restart, construct the
 //!   coordinator over the same durable [`OperationStore`] and call
 //!   [`SigningCoordinator::recover`] before new jobs. It applies the two
@@ -87,6 +97,14 @@ use oic_service_builder::{envelope_body, signing_materials, BuiltCandidate, Eval
 use oic_signer::envelope_body_hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+
+/// What post-release identifiable abort needs from the pre-release phase.
+struct Attribution<'a> {
+    driver: &'a dyn BackendDriver,
+    payload: &'a NativeSigningPayload,
+    materials: &'a oic_signer::SigningMaterials,
+    transcript: &'a [oic_crypto_provider::PeerMessage],
+}
 
 /// Upper bound on messages the coordinator delivers before release in one
 /// session; a 16-signer cggmp24 session needs 1,200.
@@ -141,6 +159,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     clock: Arc<dyn Clock>,
     store: Arc<dyn OperationStore>,
     attestation: Option<Arc<dyn AttestationGate>>,
+    identities: BTreeMap<ParticipantId, [u8; 32]>,
 }
 
 /// Fields shared by every transition of one job.
@@ -189,6 +208,7 @@ fn uncertain(reservation_id: &ReservationId, session_id: &SigningSessionId, caus
         ErrorCode::IssuanceUncertain,
         format!("issuance uncertain for reservation {reservation_id}, signer session {session_id}: {:?}: {}", cause.code, cause.detail),
     )
+    .with_culprits(cause.culprits.iter().cloned())
 }
 
 fn with_note(mut e: OicError, note: Option<String>) -> OicError {
@@ -236,7 +256,22 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new() })
+    }
+
+    /// Give the coordinator every participant's Ed25519 identity public key
+    /// (the key that signs its protocol messages, for cggmp24 the one set
+    /// with `Cggmp24Secp256k1Provider::set_identity_key`).
+    ///
+    /// With them, when aggregation fails with `MisbehavingParticipant`, the
+    /// coordinator recomputes the culprits itself from the messages it
+    /// relayed ([`BackendDriver::attribute`]) instead of trusting the
+    /// aggregating signer, and records which it did. Without them, or for a
+    /// backend without coordinator-side attribution (FROST), it records the
+    /// aggregator's report, marked as such.
+    pub fn with_participant_identities(mut self, identities: BTreeMap<ParticipantId, [u8; 32]>) -> Self {
+        self.identities = identities;
+        self
     }
 
     /// Require `gate` to pass before every reservation; see [`AttestationGate`].
@@ -470,9 +505,10 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         // 4. Sessions, round 1, share-round delivery (buffered by signers).
         let materials = signing_materials(&built.package);
         let pre = self.pre_release(&envelope, &materials, &payload, driver.as_ref(), &endpoints, &mut opened);
-        if let Err(e) = pre.and_then(|_| self.record(&jr, LifecycleState::Authorized, None, None, None)) {
-            return Err(self.abort_before_issuance(&jr, &opened, e));
-        }
+        let transcript = match pre.and_then(|t| self.record(&jr, LifecycleState::Authorized, None, None, None).map(|_| t)) {
+            Ok(t) => t,
+            Err(e) => return Err(self.abort_before_issuance(&jr, &opened, e)),
+        };
 
         // 5. Release: the point of possible issuance.
         let released = self.authority.release(ReleaseRequest {
@@ -498,7 +534,10 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         // 6. Shares, aggregation, native assembly. Never abort from here on.
         let post = self
             .record(&jr, LifecycleState::IssuanceCommitted, Some(issuance_record.issuance_id.clone()), None, None)
-            .and_then(|_| self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints))
+            .and_then(|_| {
+                let ctx = Attribution { driver: driver.as_ref(), payload: &payload, materials: &materials, transcript: &transcript };
+                self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints, &ctx)
+            })
             .and_then(|signed| {
                 // Order the observation at the authority before reporting it
                 // locally. A failure here is IssuanceUnknown: the signature
@@ -527,6 +566,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
     /// Open every session, relay round 1, and deliver the share-round
     /// messages. Every endpoint whose session opened is pushed to `opened`.
+    /// Returns every message delivered (the public transcript that
+    /// [`BackendDriver::attribute`] reads; empty for networked endpoints).
     fn pre_release(
         &self,
         envelope: &AuthorizationEnvelope,
@@ -535,7 +576,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         driver: &dyn BackendDriver,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
         opened: &mut Vec<Arc<dyn SignerEndpoint>>,
-    ) -> OicResult<()> {
+    ) -> OicResult<Vec<oic_crypto_provider::PeerMessage>> {
         let session_id = &envelope.body.signer_session_id;
         let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
         let now = self.clock.now();
@@ -557,11 +598,12 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             for (_, ep) in endpoints {
                 ep.await_prepared(session_id)?;
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
         let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
         let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?).collect();
         let mut delivered = 0usize;
+        let mut transcript = Vec::new();
         while let Some(d) = queue.pop_front() {
             delivered += 1;
             if delivered > MAX_PRE_RELEASE_DELIVERIES {
@@ -573,8 +615,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(&ctx, &d.to, messages)?),
                 other => return Err(OicError::internal(format!("{} answered a pre-release message with {other:?}", d.to))),
             }
+            transcript.push(d.message);
         }
-        Ok(())
+        Ok(transcript)
     }
 
     /// Deliver the authority's release receipt, collect one output per
@@ -586,6 +629,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         built: &BuiltCandidate,
         adapter: &dyn ChainAdapter,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        attribution: &Attribution<'_>,
     ) -> OicResult<VerifiedSignedTransaction> {
         let session_id = &envelope.body.signer_session_id;
         let now = self.clock.now();
@@ -600,11 +644,86 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             };
             shares.push((p.clone(), share));
         }
-        let (_, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
-        let signature = aggregator.aggregate(session_id, &shares)?;
+        let (aggregator_id, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
+        let signature = match aggregator.aggregate(session_id, &shares) {
+            Ok(sig) => sig,
+            Err(e) if e.code == ErrorCode::MisbehavingParticipant => {
+                return Err(self.identifiable_abort(envelope, endpoints, aggregator_id, &shares, attribution, e));
+            }
+            Err(e) => return Err(e),
+        };
         let key = &built.package.key;
         let signed = adapter.assemble_signed_transaction(&built.candidate, key, &[signature])?;
         adapter.verify_signed_transaction(&signed, &built.candidate, key)
+    }
+
+    /// Post-release identifiable abort: the aggregator reported culprits.
+    ///
+    /// Every participant's session is aborted, so none of them takes part in
+    /// this session again. The reservation is NOT aborted: release already
+    /// happened, and a participant could still combine valid shares
+    /// elsewhere, so the exposure stays outstanding (§5.4) and the caller
+    /// records `ISSUANCE_UNKNOWN` with the returned error, whose `culprits`
+    /// the lifecycle log keeps. When identities are configured and the
+    /// driver can attribute, the culprits are the coordinator's own
+    /// recomputation from the signed transcript; if that finds no bad share
+    /// while the aggregator blamed someone, the aggregator itself is named.
+    fn identifiable_abort(
+        &self,
+        envelope: &AuthorizationEnvelope,
+        endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        aggregator: &ParticipantId,
+        shares: &[(ParticipantId, Bytes)],
+        a: &Attribution<'_>,
+        reported: OicError,
+    ) -> OicError {
+        let mut notes = Vec::new();
+        for (p, ep) in endpoints {
+            if let Err(e) = ep.abort(&envelope.body.signer_session_id) {
+                notes.push(format!("abort at {p} failed: {}", e.detail));
+            }
+        }
+        let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
+        let ctx = SessionContext {
+            session_id: &envelope.body.signer_session_id,
+            key: &a.materials.key,
+            payload: a.payload,
+            participants: &envelope.body.participant_set,
+            generations: &generations,
+        };
+        let checked = if self.identities.is_empty() {
+            Err(OicError::unsupported("no participant identities configured"))
+        } else {
+            a.driver.attribute(&ctx, a.transcript, shares, &self.identities)
+        };
+        let names = |c: &[ParticipantId]| c.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+        let (culprits, how) = match checked {
+            Ok(found) if !found.is_empty() => {
+                let how = format!("the coordinator confirmed {} from the signed transcript", names(&found));
+                (found, how)
+            }
+            Ok(_) => (
+                vec![aggregator.clone()],
+                format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
+            ),
+            // Only when attribution is unavailable is the aggregator's
+            // report kept, labelled unchecked. Any other failure means the
+            // evidence the aggregator relayed did not verify, so its
+            // accusation is not trusted and the aggregator is named.
+            Err(e) if e.code == ErrorCode::UnsupportedCapability => {
+                (reported.culprits.clone(), format!("reported by aggregator {aggregator}, not independently checked ({})", e.detail))
+            }
+            Err(e) => (
+                vec![aggregator.clone()],
+                format!("aggregator {aggregator} blamed {} but its evidence failed verification ({}); the aggregator is named instead", names(&reported.culprits), e.detail),
+            ),
+        };
+        if !notes.is_empty() {
+            notes.insert(0, how);
+        } else {
+            notes.push(how);
+        }
+        OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")))
     }
 
     /// Pre-issuance failure: abort opened sessions and the reservation.

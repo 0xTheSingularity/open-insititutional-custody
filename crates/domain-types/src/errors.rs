@@ -73,6 +73,13 @@ pub enum ErrorCode {
     NodeHalted,
     /// The replicated ordering layer cannot order the request now.
     OrderingUnavailable,
+    /// A threshold-signing participant sent protocol output that fails the
+    /// backend's public checks: a signature share that does not verify
+    /// against its verifying share and commitments, or a round message
+    /// whose proof fails. [`OicError::culprits`] names who sent it. Read it
+    /// as "this session is dead and these participants caused it"; retry
+    /// in a new session without them.
+    MisbehavingParticipant,
 }
 
 /// Error returned by every OIC crate: a stable [`ErrorCode`] plus a short
@@ -90,12 +97,40 @@ pub struct OicError {
     pub code: ErrorCode,
     /// Short operator-facing reason. Never carries secrets or transcripts.
     pub detail: String,
+    /// Participants a threshold-signing backend identified as the cause of
+    /// this failure (identifiable abort). Empty for every other error.
+    ///
+    /// Set it with [`OicError::misbehaving`] or [`OicError::with_culprits`];
+    /// read it to find whom to exclude from the next session and what to
+    /// record in the audit trail. Omitted from the serialized form when
+    /// empty, so errors without culprits encode exactly as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub culprits: Vec<crate::ParticipantId>,
 }
 
 impl OicError {
     /// Build an error with any `code`; prefer the named constructors below.
     pub fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
-        OicError { code, detail: detail.into() }
+        OicError { code, detail: detail.into(), culprits: Vec::new() }
+    }
+    /// A [`ErrorCode::MisbehavingParticipant`] error naming `culprits`.
+    ///
+    /// Use it in a threshold backend when a check of public protocol data
+    /// proves which participants sent bad output, for example
+    /// `OicError::misbehaving(vec![bob], "signature share from bob does not verify")`.
+    /// The list is sorted and deduplicated.
+    pub fn misbehaving(culprits: Vec<crate::ParticipantId>, detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MisbehavingParticipant, detail).with_culprits(culprits)
+    }
+    /// Return this error with `culprits` added to [`OicError::culprits`]
+    /// (sorted, deduplicated). Use it to carry a backend's attribution
+    /// through a wrapping error, such as the coordinator's
+    /// `IssuanceUncertain`.
+    pub fn with_culprits(mut self, culprits: impl IntoIterator<Item = crate::ParticipantId>) -> Self {
+        self.culprits.extend(culprits);
+        self.culprits.sort();
+        self.culprits.dedup();
+        self
     }
     /// Build an [`ErrorCode::UnsupportedCapability`] error with `detail`.
     pub fn unsupported(detail: impl Into<String>) -> Self {

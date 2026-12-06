@@ -180,6 +180,24 @@
             "services/reconciler/tests/bitcoin_xrpl.rs",
             "crates/signer/tests/xrpl.rs"
           ]
+        },
+        {
+          "id": "0001-15",
+          "section": "§6.1, §14 (signer participation evidence), §16 A05/A06",
+          "status": "partial",
+          "severity": "medium",
+          "summary": "A failed threshold signature did not name the misbehaving participant in a form callers or the audit trail could use: FROST put the culprit only in free-text detail and only the first one frost-core reported; cggmp24 0.7.0 has no identifiable abort, so a bad partial signature failed aggregation without a name; the coordinator recorded no culprit.",
+          "evidence": [
+            "crates/domain-types/src/errors.rs (ErrorCode::MisbehavingParticipant, OicError::culprits)",
+            "crates/crypto-provider-frost-ed25519/src/lib.rs (aggregate_attributed)",
+            "crates/crypto-provider-cggmp24-secp256k1/src/attribution.rs",
+            "crates/crypto-provider-cggmp24-secp256k1/src/wire.rs (seal_round, open_round)",
+            "crates/crypto-provider-cggmp24-secp256k1/src/worker.rs (Failure::blamed)",
+            "services/coordinator/src/lib.rs (identifiable_abort)",
+            "services/coordinator/src/driver.rs (BackendDriver::attribute)"
+          ],
+          "fixed_in": "Branch identifiable-abort (not audited; never use with real funds). OicError gains `culprits` (serialized only when non-empty) and ErrorCode::MisbehavingParticipant. FROST Ed25519, network and user-share (ad-hoc package) sessions: when aggregation fails, every share is checked alone with frost-core verify_signature_share against its verifying share and round-1 commitment, and every failing or undecodable sender is named. cggmp24: every signing-round message and partial signature is signed with the sender's Ed25519 identity key (OIC/CGGMP24_SIGNED_ROUND/v1; sessions refuse to start without identity keys); a bad partial is attributed by checking sigma_j alone against the sender's signed round-3 (Delta_j, S_j) and the signed Gamma and delta sums, with cggmp24's own per-party equation; failed proofs in rounds 1-3 name the party cggmp24's collect_blame names (read from the error's Debug text, held fixed by the =0.7.0 pin and a test); bytes without a valid identity signature are refused without blaming anyone. Coordinator: a MisbehavingParticipant error is carried into the returned error and the lifecycle transition's recorded error; after release every participant's session is aborted, the exposure is retained (ISSUANCE_UNKNOWN), and with with_participant_identities the cggmp24 driver recomputes the culprits from the signed transcript it relayed, naming the aggregator instead if it blamed an honest signer. Tests: malicious_share_is_attributed_to_exactly_its_sender, a_bad_share_in_a_user_session_names_exactly_its_sender (frost); a_bad_partial_signature_is_attributed_to_exactly_its_signer, a_bad_round_message_is_attributed_to_its_signed_sender, signing_refuses_without_identity_keys (cggmp24); frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure, evm_cggmp24_bad_partial_is_confirmed_by_the_coordinator_and_cannot_be_framed (coordinator).",
+          "note": "Still open: (1) cggmp24 round 3: a delta_j or S_j inconsistent with j's secrets aborts with 'Delta != G * delta' and names nobody; attributing it needs the extra proofs of the CGGMP paper, which cggmp24 0.7.0 does not implement. (2) Rounds 1-3 blame relies on parsing cggmp24's private error Debug text; a cggmp24 upgrade must recheck it. (3) The coordinator re-verifies FROST culprits only through the aggregator's report (it holds no public key package); it records that the report was not independently checked. (4) Networked endpoints (signer-core over signer-net) exchange MPC rounds directly, so the coordinator has no transcript to recheck, and signer-core's journal records the abort reason but not culprits as a field; signer-core does not yet set cggmp24 identity keys (it runs FROST only). (5) Retrying without the culprits is the caller's decision; nothing excludes them automatically. (6) A transport that drops or delays messages is not attributed (no robustness)."
         }
       ],
       "covered": "§3.2-§3.4, §5.1-§5.4, I1/I4/I5/I7 signer checks, §8 adapter contract, §10.1-10.2/10.4-10.5, §12.1-12.2, §13.2, §13.3 idempotency and error codes, §4.3 credential distinctness."
