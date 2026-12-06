@@ -1705,3 +1705,62 @@ pub fn sha256_hex(parts: &[&[u8]]) -> String {
 pub fn payload_hash(p: &NativeSigningPayload) -> Hash32 {
     sha256(p.message_or_digest.as_slice())
 }
+
+// ---------------------------------------------------------------------------
+// Super wallet derivations (not audited; never use with real funds)
+// ---------------------------------------------------------------------------
+
+/// `super-wallet.json`: root id, PRF salt, `a_u`, `tau_u` and the points
+/// they give, built with the real derivation functions. An EVM wallet with a
+/// passkey PRF secret, a Solana wallet whose deterministic Ed25519
+/// signature of its enrollment message is the secret, and a second EVM
+/// wallet with another PRF secret.
+pub fn build_super_wallet_vectors() -> BTreeMap<String, Vec<SuperWalletVector>> {
+    use curve25519_dalek::{EdwardsPoint, Scalar};
+    use oic_crypto_provider_frost_ed25519::user_share::{public_tweak_bytes, public_tweak_point, solana_root_id, UserShareKey};
+    let network = EdwardsPoint::mul_base(&Scalar::from(7u64));
+    let solana_wallet = SigningKey::from_bytes(&[21; 32]);
+    let solana_pk = solana_wallet.verifying_key().to_bytes();
+    let solana_root = solana_root_id(&solana_pk).unwrap();
+    let solana_address = oic_adapter_solana::address::to_base58(&solana_pk);
+    let message = enrollment_message("wallet.singularity.example", "https://wallet.singularity.example", "Solana", &solana_address, "solana:devnet").unwrap();
+    let signature = solana_wallet.sign(message.as_bytes()).to_bytes().to_vec();
+    let cases: Vec<(&str, String, &str, Vec<u8>)> = vec![
+        ("evm-passkey-prf", "0x1111111111111111111111111111111111111111".into(), "passkey-prf", vec![9; 32]),
+        ("solana-wallet-signature", solana_address.clone(), "wallet-signature", signature),
+        ("evm-passkey-prf-2", "0x52908400098527886e0f7030069857d2e4169ee7".into(), "passkey-prf", (0u8..32).collect()),
+    ];
+    let point = |b: [u8; 32]| curve25519_dalek::edwards::CompressedEdwardsY(b).decompress().unwrap();
+    let vectors = cases
+        .into_iter()
+        .map(|(name, address, source, secret)| {
+            let root = RootId::from_canonical_address(&address).unwrap();
+            if source == "wallet-signature" {
+                assert_eq!(root, solana_root);
+            }
+            let share = match source {
+                "passkey-prf" => ShareSecret::from_prf_output(secret.clone().try_into().unwrap()),
+                _ => ShareSecret::from_wallet_signatures(&secret, &secret).unwrap(),
+            };
+            let key = UserShareKey::derive(&root, &share).unwrap();
+            let user_point = key.user_point();
+            let tau_point = public_tweak_point(&root).unwrap();
+            let address_key = (point(user_point) + network + point(tau_point)).compress().to_bytes();
+            SuperWalletVector {
+                name: name.into(),
+                canonical_address: address,
+                share_source: source.into(),
+                share_secret_hex: hex::encode(&secret),
+                root_id_hex: root.to_hex(),
+                prf_salt_hex: hex::encode(prf_salt(&root)),
+                a_u_hex: hex::encode(*key.secret_bytes()),
+                user_point_hex: hex::encode(user_point),
+                tau_u_hex: hex::encode(public_tweak_bytes(&root).unwrap()),
+                tau_point_hex: hex::encode(tau_point),
+                network_key_hex: hex::encode(network.compress().to_bytes()),
+                address_key_hex: hex::encode(address_key),
+            }
+        })
+        .collect();
+    BTreeMap::from([("super-wallet.json".to_string(), vectors)])
+}

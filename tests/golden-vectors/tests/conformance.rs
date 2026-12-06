@@ -40,7 +40,7 @@ fn read_domain_files() -> BTreeMap<String, Vec<DomainVector>> {
     for e in fs::read_dir(vectors_dir()).expect("vectors/ exists; run the generator") {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_str().unwrap().to_string();
-        if !name.ends_with(".json") || name.starts_with("native-") {
+        if !name.ends_with(".json") || name.starts_with("native-") || name == "super-wallet.json" {
             continue;
         }
         let vs: Vec<DomainVector> = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -63,8 +63,10 @@ fn vector_files_are_exactly_what_the_generator_produces() {
     let regen = "vector files are stale; run `OIC_REGENERATE_VECTORS=1 cargo test -p oic-golden-vectors --test generate`";
     let domain = common::build_domain_vectors();
     let native = common::build_native_vectors();
+    let super_wallet = common::build_super_wallet_vectors();
     let mut expected_files: BTreeSet<String> = domain.keys().cloned().collect();
     expected_files.extend(native.keys().cloned());
+    expected_files.extend(super_wallet.keys().cloned());
     let on_disk: BTreeSet<String> =
         fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".json")).collect();
     assert_eq!(on_disk, expected_files, "{regen}");
@@ -73,6 +75,43 @@ fn vector_files_are_exactly_what_the_generator_produces() {
     }
     for (file, vs) in &native {
         assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), to_file_json(vs).unwrap(), "{file}: {regen}");
+    }
+    for (file, vs) in &super_wallet {
+        assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), to_file_json(vs).unwrap(), "{file}: {regen}");
+    }
+}
+
+/// `super-wallet.json` re-derived with SHA-256, SHA-512 and curve25519
+/// only, none of the super wallet code: root id, PRF salt, `a_u`, `tau_u`,
+/// `A_u`, `tau_u*G` and `X_u` (not audited; never use with real funds).
+#[test]
+fn super_wallet_vectors_match_an_independent_derivation() {
+    use curve25519_dalek::{edwards::CompressedEdwardsY, EdwardsPoint, Scalar};
+    use sha2::{Digest as _, Sha256, Sha512};
+    let vs: Vec<SuperWalletVector> = serde_json::from_str(&fs::read_to_string(vectors_dir().join("super-wallet.json")).unwrap()).unwrap();
+    assert_eq!(vs.len(), 3);
+    let lp = |fields: &[&[u8]]| -> Vec<u8> { fields.iter().flat_map(|f| (f.len() as u32).to_be_bytes().into_iter().chain(f.iter().copied())).collect() };
+    let h_c = |tag: &str, fields: &[&[u8]]| -> Scalar {
+        let mut all: Vec<&[u8]> = vec![tag.as_bytes(), b"ed25519"];
+        all.extend_from_slice(fields);
+        Scalar::from_bytes_mod_order_wide(&Sha512::digest(lp(&all)).into())
+    };
+    for v in &vs {
+        let root: [u8; 32] = Sha256::digest([b"SW/root/v1".as_slice(), v.canonical_address.as_bytes()].concat()).into();
+        assert_eq!(hex::encode(root), v.root_id_hex, "{}", v.name);
+        let salt: [u8; 32] = Sha256::digest([b"SW/prf/v1".as_slice(), &root].concat()).into();
+        assert_eq!(hex::encode(salt), v.prf_salt_hex, "{}", v.name);
+        let secret = unhex(&v.share_secret_hex);
+        let a = h_c("SW/share/v1", &[&root, &secret]);
+        let tau = h_c("SW/tweak/v1", &[&root]);
+        assert_eq!(hex::encode(a.to_bytes()), v.a_u_hex, "{}", v.name);
+        assert_eq!(hex::encode(tau.to_bytes()), v.tau_u_hex, "{}", v.name);
+        let user_point = EdwardsPoint::mul_base(&a);
+        let tau_point = EdwardsPoint::mul_base(&tau);
+        assert_eq!(hex::encode(user_point.compress().to_bytes()), v.user_point_hex, "{}", v.name);
+        assert_eq!(hex::encode(tau_point.compress().to_bytes()), v.tau_point_hex, "{}", v.name);
+        let network = CompressedEdwardsY(unhex(&v.network_key_hex).try_into().unwrap()).decompress().unwrap();
+        assert_eq!(hex::encode((user_point + network + tau_point).compress().to_bytes()), v.address_key_hex, "{}", v.name);
     }
 }
 
