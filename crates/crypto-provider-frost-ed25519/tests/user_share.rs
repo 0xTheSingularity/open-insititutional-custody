@@ -1163,3 +1163,187 @@ fn escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     let out = sign(&[&vs[2], &vs[3], &n1], Some(&new_user), "new-user", b"mine again", &slot(30), &mut ledgers).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"mine again", &out.signature));
 }
+
+/// The external high-water mark fencing `path` (kept next to it here; a
+/// deployment keeps it on separate storage).
+fn mark(path: &std::path::Path) -> std::sync::Arc<dyn oic_one_time_state_ledger::ExternalHighWater> {
+    let mut hwm = path.as_os_str().to_owned();
+    hwm.push(".hwm");
+    std::sync::Arc::new(oic_one_time_state_ledger::FileHighWater::new(hwm))
+}
+
+/// A validator whose per-user state is sealed at `dir/<name>.user-state`.
+fn stored_provider(name: &str, seed: u64, dir: &std::path::Path, key: [u8; 32]) -> FrostEd25519Provider {
+    let path = dir.join(format!("{name}.user-state"));
+    provider(name, seed).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(key), mark(&path)).unwrap()
+}
+
+#[test]
+fn ac20_per_user_state_survives_a_restart_sealed_at_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x33; 32];
+    let names = ["v1", "v2", "v3"];
+    let open_all = || -> Vec<FrostEd25519Provider> { names.iter().enumerate().map(|(i, n)| stored_provider(n, 100 + i as u64, dir.path(), at_rest)).collect() };
+    let vs = open_all();
+    let dkg = run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&names, 2, 1)).unwrap();
+    introduce(&vs.iter().collect::<Vec<_>>());
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+
+    // Every kind of per-user state: an escrow share, then a rotation (addend
+    // share and a retired point), an agent cap with one session used, and a
+    // pending escrow recovery.
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let escrow = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 2, &mut rng(8)).unwrap();
+    let enrolled: Vec<UserKeyView> = all.iter().map(|v| v.register_user_with_escrow(&net(), &reg, &escrow.public, &escrow.shares[v.participant()]).unwrap()).collect();
+    let rotation = prf_key(1).rotation_deal(&prf_key(2), &enrolled[0], &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &rotation.public, &rotation.shares[v.participant()]).unwrap();
+    }
+    let cap = AgentCapability { networks: vec![NetworkId::unchecked(DEVNET)], max_sessions: 2 };
+    let cap_sig = prf_key(2).sign_agent_capability(&root(), &cap, &mut rng(2)).unwrap();
+    for v in &all {
+        v.grant_agent_capability(&net(), &root(), &cap, &cap_sig).unwrap();
+    }
+    let view = vs[0].user_view(&net(), &root()).unwrap();
+    let mut ledgers = Ledgers::new();
+    sign(&all[..2], Some(&signer(prf_key(2), &view, 1)), "before-restart", b"one", &slot(0), &mut ledgers).unwrap();
+    let request = escrow_key().sign_escrow_request(&view, &mut rng(11)).unwrap();
+    for v in &all {
+        v.request_escrow_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    let before: Vec<UserKeyView> = all.iter().map(|v| v.user_view(&net(), &root()).unwrap()).collect();
+    drop(all);
+    drop(vs);
+
+    // The files are sealed: no root id, user point or escrow point in the clear.
+    for n in names {
+        let bytes = std::fs::read(dir.path().join(format!("{n}.user-state"))).unwrap();
+        assert!(oic_at_rest::is_sealed(&bytes));
+        for needle in [root().as_bytes().to_vec(), view.user_point.0.clone(), escrow_key().user_point().to_vec(), root().to_hex().into_bytes()] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_slice()), "{n} leaks state");
+        }
+    }
+
+    // Restart: new instances reload the network share (its own sealing) and the per-user state.
+    let vs = open_all();
+    for v in &vs {
+        let sealed = &dkg.sealed_shares.iter().find(|(p, _)| p == v.participant()).unwrap().1;
+        v.load_share(&dkg.descriptor, v.participant(), sealed).unwrap();
+    }
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    introduce(&all);
+    let after: Vec<UserKeyView> = all.iter().map(|v| v.user_view(&net(), &root()).unwrap()).collect();
+    assert_eq!(after, before, "the reloaded wallet record is the one sealed before the restart");
+    assert_eq!(after[0].escrow.as_ref().unwrap().pending, Some(PendingRecovery { attempt: 0, ready_at: T0 + 3 * DAY }));
+
+    // The addend share survived: the rotated share signs for X_u...
+    let user = signer(prf_key(2), &after[0], 2);
+    let out = sign(&all[1..], Some(&user), "after-restart", b"two", &slot(1), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"two", &out.signature));
+    // ...the agent budget kept its used session: this third session is over the cap of two...
+    assert_eq!(sign(&all[..2], Some(&user), "over-cap", b"three", &slot(2), &mut ledgers).err().unwrap().code, ErrorCode::BudgetExceeded);
+    // ...the retired point stayed retired: rotating back to the first share is refused...
+    let back = prf_key(2).rotation_deal(&prf_key(1), &after[0], &mut rng(9)).unwrap();
+    assert_eq!(vs[0].accept_user_deal(&net(), &back.public, &back.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::ResourceConflict);
+    // ...and the escrow share and its pending recovery survived: completion works after the delay.
+    assert_eq!(vs[0].complete_escrow_recovery(&net(), &root(), T0 + 3 * DAY - 1).unwrap_err().code, ErrorCode::PolicyDenied);
+    let recovered: Vec<UserKeyView> = all.iter().map(|v| v.complete_escrow_recovery(&net(), &root(), T0 + 3 * DAY).unwrap()).collect();
+    assert_eq!(recovered[0].user_point.as_slice(), escrow_key().user_point().as_slice());
+    assert_eq!(recovered[0].address_key, view.address_key);
+
+    // A file only opens with its own key and for its own participant, and any changed byte is refused.
+    let path = dir.path().join("v1.user-state");
+    let wrong_key = provider("v1", 100).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes([0x34; 32]), mark(&path));
+    assert_eq!(wrong_key.err().unwrap().code, ErrorCode::RecoveryRequired);
+    let other = provider("v2", 101).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(at_rest), mark(&path));
+    assert_eq!(other.err().unwrap().code, ErrorCode::ScopeMismatch);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let tampered = dir.path().join("tampered");
+    std::fs::write(&tampered, &bytes).unwrap();
+    assert_eq!(provider("v1", 100).with_user_state(&tampered, oic_at_rest::AtRestKey::from_bytes(at_rest), mark(&tampered)).err().unwrap().code, ErrorCode::RecoveryRequired);
+    // The refused opens changed nothing for the running instance.
+    assert_eq!(vs[0].user_view(&net(), &root()).unwrap(), recovered[0]);
+}
+
+#[test]
+fn ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x44; 32];
+    let names = ["v1", "v2", "v3"];
+    let vs: Vec<FrostEd25519Provider> = names.iter().enumerate().map(|(i, n)| stored_provider(n, 100 + i as u64, dir.path(), at_rest)).collect();
+    let dkg = run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&names, 2, 1)).unwrap();
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    introduce(&all);
+    let view = enroll(&all, &prf_key(1));
+    let rotation = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &rotation.public, &rotation.shares[v.participant()]).unwrap();
+    }
+    // v1 and v2 deal to {v2, v3, n1} (2-of-3); v1 leaves and erases.
+    let n1 = stored_provider("n1", 500, dir.path(), at_rest);
+    let old_pkp = vs[0].network_public_package(&net()).unwrap();
+    let dealers = [pid("v1"), pid("v2")];
+    let new_committee = [pid("v2"), pid("v3"), pid("n1")];
+    let deals: Vec<ReshareDeal> = vs[..2].iter().map(|v| v.reshare_deal(&net(), &dealers, &new_committee, 2).unwrap()).collect();
+    let new_ceremony = ceremony(&["v2", "v3", "n1"], 2, 2);
+    let (descriptor, n1_sealed) = n1.reshare_receive(&new_ceremony, &dkg.descriptor, &old_pkp, &deals).unwrap();
+    for v in &vs[1..] {
+        v.reshare_receive(&new_ceremony, &dkg.descriptor, &old_pkp, &deals).unwrap();
+    }
+    vs[0].erase_key(&net()).unwrap();
+    let reshared = n1.user_view(&net(), &root()).unwrap();
+    drop(n1);
+
+    // The departed validator's sealed file no longer holds the user.
+    let v1_again = stored_provider("v1", 100, dir.path(), at_rest);
+    assert_eq!(v1_again.user_view(&net(), &root()).unwrap_err().code, ErrorCode::NotFound);
+
+    // The new member restarts and still holds its reshared addend share.
+    let n1 = stored_provider("n1", 500, dir.path(), at_rest);
+    n1.load_share(&descriptor, n1.participant(), &n1_sealed).unwrap();
+    assert_eq!(n1.user_view(&net(), &root()).unwrap(), reshared);
+    let signers: Vec<&FrostEd25519Provider> = vec![&vs[2], &n1];
+    introduce(&signers);
+    let user = signer(prf_key(2), &reshared, 3);
+    let out = sign(&signers, Some(&user), "after-reshare-restart", b"m", &slot(0), &mut Ledgers::new()).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"m", &out.signature));
+}
+
+/// AC20 (validator side, per-user state): restoring an older sealed copy of
+/// the per-user state, or deleting it, is refused at the next open, so a
+/// retired user share and a spent agent session cannot come back.
+#[test]
+fn ac20_restored_older_user_state_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x55; 32];
+    let names = ["v1", "v2", "v3"];
+    let vs: Vec<FrostEd25519Provider> = names.iter().enumerate().map(|(i, n)| stored_provider(n, 100 + i as u64, dir.path(), at_rest)).collect();
+    run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&names, 2, 1)).unwrap();
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    introduce(&all);
+    let view = enroll(&all, &prf_key(1));
+    let path = dir.path().join("v1.user-state");
+    let snapshot = std::fs::read(&path).unwrap();
+    // The user rotates away from share 1: share 1's point is now retired.
+    let rotation = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &rotation.public, &rotation.shares[v.participant()]).unwrap();
+    }
+    drop(all);
+    drop(vs);
+
+    // Restoring the pre-rotation copy is refused: it would revive share 1.
+    std::fs::write(&path, &snapshot).unwrap();
+    let restored = provider("v1", 100).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(at_rest), mark(&path));
+    let err = restored.err().unwrap();
+    assert_eq!(err.code, ErrorCode::RecoveryRequired);
+    assert!(err.detail.contains("restored from an older copy"), "{}", err.detail);
+    // Deleting the file is refused too.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(provider("v1", 100).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(at_rest), mark(&path)).err().unwrap().code, ErrorCode::RecoveryRequired);
+    // The current copy still opens.
+    let v2 = stored_provider("v2", 101, dir.path(), at_rest);
+    assert_ne!(v2.user_view(&net(), &root()).unwrap().user_point, view.user_point);
+}

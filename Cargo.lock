@@ -4631,6 +4631,7 @@ dependencies = [
  "ed25519-dalek",
  "frost-core",
  "frost-ed25519",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4643,6 +4644,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
