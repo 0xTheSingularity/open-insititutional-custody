@@ -50,6 +50,7 @@
 pub mod address;
 pub mod descriptor;
 pub mod evidence;
+pub mod exit;
 pub mod psbt;
 pub mod script;
 pub mod tx;

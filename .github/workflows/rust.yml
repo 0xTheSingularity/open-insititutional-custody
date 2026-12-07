@@ -28,6 +28,21 @@ jobs:
         RUSTFLAGS: --cfg commonware_stability_BETA
       run: cargo check -p oic-service-signer-net --lib --locked
 
+  # The super wallet user share on threshold ECDSA (cggmp24): ETO acceptance
+  # criteria on a 5-of-7 committee reshared to 5-of-9. The tests are
+  # #[ignore]d in the build job because every per-user aux run proves
+  # Paillier parameters to 8 to 10 parties: about 40 minutes even though
+  # the bignum and cggmp24 crates are optimized in every profile.
+  ecdsa-user-share:
+    name: ECDSA user-share acceptance
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.95.0
+    - name: Acceptance tests (release build)
+      run: cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2
+
   topology:
     name: Topology qualification
     runs-on: ubuntu-latest

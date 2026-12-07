@@ -171,6 +171,8 @@ bech32 = { version = "=0.11.0" }
 sui-sdk-types = { version = "=0.5.0", features = ["serde", "hash"] }
 bcs = { version = "=0.1.6" }
 bitcoin = { version = "=0.32.102" }
+# libbitcoinconsensus (Bitcoin Core 26.0 script interpreter), dev-only for script verification tests.
+bitcoinconsensus = { version = "=0.106.0" }
 # JSON Schema validation of golden-vector inputs (tests/golden-vectors only)
 jsonschema = { version = "=0.58.6", default-features = false }
 
