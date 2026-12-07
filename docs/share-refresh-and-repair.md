@@ -41,8 +41,10 @@ commitment. A refreshed member:
   neither stored nor loaded (with `load_share` or `Signer::load_key`) does
   not bind its epoch: signer-core erases it when the DKG aborts, so the DKG
   can be run again at the same epoch. A DKG never starts while a key is
-  loaded (`ResourceConflict`; erase it first, or refresh it), so an aborted
-  DKG never retires the epoch the signer serves;
+  loaded (`ResourceConflict`; erase it first, or refresh it), and a DKG
+  output raises the retirement floor only once a signer loads it, so an
+  aborted DKG never retires the epoch the signer serves, also after
+  `erase_key`;
 - re-shares only the share set refresh round 1 checked: if another share
   set of that epoch loads before round 3 or before the install, the refresh
   is refused (`ResourceConflict`);

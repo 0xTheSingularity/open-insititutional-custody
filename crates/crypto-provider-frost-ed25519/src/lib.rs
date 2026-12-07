@@ -325,8 +325,11 @@ pub struct FrostEd25519Provider {
     identity: Mutex<Option<ed25519_dalek::SigningKey>>,
     peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
-    /// Highest key epoch ever installed per key: an older epoch (a share a
-    /// refresh retired) is never installed again, even after `erase_key`.
+    /// Highest key epoch ever loaded per key with `load_share` (or received
+    /// in a committee change): an older epoch (a share a refresh retired) is
+    /// never installed again, even after `erase_key`. A DKG output does not
+    /// raise it until a signer loads it, so an aborted DKG never retires
+    /// the confirmed epoch.
     key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
     /// Descriptor and public key package last installed at the floor epoch,
     /// kept after `erase_key` like the floor: a reload at that epoch must
@@ -532,8 +535,8 @@ impl FrostEd25519Provider {
         }
         {
             let mut floor = self.key_floor.lock();
-            let current = floor.entry(descriptor.key_id.clone()).or_default();
-            if descriptor.key_epoch < *current {
+            let current = floor.get(&descriptor.key_id).copied().unwrap_or_default();
+            if descriptor.key_epoch < current {
                 return Err(OicError::resource_conflict(format!(
                     "epoch {} of key {} was retired by epoch {current}; an older share is never loaded again",
                     descriptor.key_epoch, descriptor.key_id
@@ -542,17 +545,9 @@ impl FrostEd25519Provider {
             // `refresh_pending` stays held across the key swap, so a deal
             // that checks the freeze sees either the marker or the new key.
             let mut pending = self.refresh_pending.lock();
-            if let Some(p) = pending.get(&descriptor.key_id) {
-                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != *current) {
-                    return Err(OicError::resource_conflict(format!(
-                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {current} was loaded since; abort it and refresh again",
-                        p.epoch, p.source
-                    )));
-                }
-            }
             // The floor epoch keeps its share set even after `erase_key`.
             let mut material = self.floor_material.lock();
-            if descriptor.key_epoch == *current {
+            if descriptor.key_epoch == current {
                 if let Some((d, p)) = material.get(&descriptor.key_id).filter(|(d, _)| d.key_epoch == descriptor.key_epoch) {
                     if d != descriptor || *p != pkp_bytes {
                         return Err(OicError::resource_conflict(format!(
@@ -563,6 +558,17 @@ impl FrostEd25519Provider {
                 }
             }
             let mut keys = self.keys.lock();
+            // The epoch a refresh output would replace: the loaded one, or
+            // the floor once the key was erased.
+            let loaded = keys.get(&descriptor.key_id).map_or(current, |k| k.descriptor.key_epoch);
+            if let Some(p) = pending.get(&descriptor.key_id) {
+                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != loaded) {
+                    return Err(OicError::resource_conflict(format!(
+                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {loaded} is loaded now; abort it and refresh again",
+                        p.epoch, p.source
+                    )));
+                }
+            }
             // A DKG output never replaces a loaded share: an aborted DKG
             // must leave the confirmed epoch (and its floor) usable. Erase
             // the key first, or refresh it instead.
@@ -590,8 +596,8 @@ impl FrostEd25519Provider {
                     )));
                 }
             }
-            *current = descriptor.key_epoch;
             if bind {
+                floor.insert(descriptor.key_id.clone(), descriptor.key_epoch);
                 material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
             }
             keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });

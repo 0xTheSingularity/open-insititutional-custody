@@ -530,10 +530,13 @@ impl FrostEd25519Provider {
         kp.zeroize();
         if result.is_ok() {
             // Publish only if the source is still loaded, checked under
-            // `key_floor` as `install` holds it: an install that superseded
-            // the source since must not leave a marker it never clears.
-            let floor = self.key_floor.lock();
-            if floor.get(key_id) != Some(&source.epoch) {
+            // `key_floor`, which `install` holds across its key swap: an
+            // install that superseded the source since must not leave a
+            // marker it never clears. `keys` is released before
+            // `refresh_pending`, the order `install` takes them in.
+            let _floor = self.key_floor.lock();
+            let still = self.keys.lock().get(key_id).is_some_and(|k| k.descriptor.key_epoch == source.epoch && k.public_key_package == source.package);
+            if !still {
                 result = Err(OicError::resource_conflict("the loaded key changed during the refresh"));
             } else {
                 let marker = crate::PendingRefresh { epoch: ceremony.key_epoch, source: Some(source.epoch), source_package: Some(source.package.clone()), run: *run };

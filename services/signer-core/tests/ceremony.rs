@@ -709,3 +709,45 @@ fn a33_dkg_abort_keeps_a_staged_refresh_frozen() {
     assert_eq!(c.core.ceremony_status(&dkg.ceremony_id).unwrap(), CeremonyStatus::Aborted);
     assert!(members[0].provider.lift_refresh_freeze(&ahead.key_id, Epoch(2)), "the staged refresh's freeze survived the DKG abort");
 }
+
+/// How to: check that an aborted DKG never retires the confirmed epoch in
+/// the erase-first case. Every core loads epoch 1, its provider share is
+/// erased (the signer keeps its descriptor), a DKG at epoch 2 derives its
+/// shares but loses every result and aborts; epoch 1 then reloads.
+#[test]
+fn aborted_dkg_after_erase_key_leaves_the_confirmed_epoch_loadable() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let key_id = sol.chain.key.key_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "erase-dkg")).collect();
+    for m in &members {
+        m.provider.erase_key(&key_id).unwrap();
+    }
+    let dkg = open(&sol, "dkg-after-erase", 2, CeremonyProcedure::Dkg);
+    cores[0].core.open_ceremony(dkg.clone()).unwrap();
+    for _ in 0..20 {
+        for from in 0..3 {
+            let mut offset = 0;
+            while let Some(m) = cores[from].core.outbound_at(offset) {
+                offset += 1;
+                let round = SignedPeerMessage::decode_point_to_point(&m.frame, 0, FrameKind::MpcCeremony, MAX_BODY_LEN).unwrap().round();
+                let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+                if round != CEREMONY_RESULT {
+                    let _ = cores[to].core.deliver_ceremony(&node_id(from), &m.frame);
+                }
+            }
+        }
+    }
+    assert!(members.iter().all(|m| m.provider.key_descriptor(&key_id).is_ok_and(|d| d.key_epoch == Epoch(2))), "round 3 ran everywhere");
+    world.clock.advance(400);
+    for (i, (c, m)) in cores.iter().zip(&members).enumerate() {
+        assert_eq!(c.core.ceremony_status(&dkg.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+        m.signer.load_key(&sol.chain.key, share(i)).unwrap();
+        assert_eq!(m.provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
+    }
+}
