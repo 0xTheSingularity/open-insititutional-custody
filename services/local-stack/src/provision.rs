@@ -629,6 +629,12 @@ fn live_destination(chain: &str, spec: Option<&String>) -> OicResult<(Vec<u8>, S
 ///
 /// Verify: `cargo test -p oic-service-local-stack --lib set_aside`
 fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
+    set_aside_with(state, handoff, &|from, to| std::fs::rename(from, to))
+}
+
+/// [`set_aside_incomplete`] with the rename it uses passed in, so tests can
+/// fail a chosen move or report a cross-filesystem rename.
+fn set_aside_with(state: &Path, handoff: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> OicResult<()> {
     use crate::testnet::{ANCHORS_FILE, CEREMONY_FILE};
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io)?.as_secs();
     let aside = state.join(format!("incomplete-bootstrap-{now}"));
@@ -636,25 +642,39 @@ fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
     private_directory(&aside.join("handoff"))?;
     for entry in handoff.read_dir().map_err(io)? {
         let name = entry.map_err(io)?.file_name();
-        move_file(&handoff.join(&name), &aside.join("handoff").join(&name))?;
+        move_file(rename, &handoff.join(&name), &aside.join("handoff").join(&name))?;
     }
     for entry in state.read_dir().map_err(io)? {
         let name = entry.map_err(io)?.file_name();
-        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", "provisioned.json"].iter().any(|k| name == *k)
+        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", BOOTSTRAP_LOCK, "provisioned.json"].iter().any(|k| name == *k)
             || name.to_string_lossy().starts_with("incomplete-bootstrap-");
         if !keep {
-            std::fs::rename(state.join(&name), aside.join(&name)).map_err(io)?;
+            rename(&state.join(&name), &aside.join(&name)).map_err(io)?;
         }
     }
-    std::fs::rename(state.join("provisioned.json"), aside.join("provisioned.json")).map_err(io)?;
+    rename(&state.join("provisioned.json"), &aside.join("provisioned.json")).map_err(io)?;
     eprintln!("Moved an unfinished bootstrap aside to {}; the key ceremony and scan anchors stay in place.", aside.display());
     Ok(())
 }
 
+/// Take the exclusive `state/bootstrap.lock`; refuse when another
+/// bootstrap holds it. The lock is released when the file is dropped.
+fn bootstrap_lock(state: &Path) -> OicResult<std::fs::File> {
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(state.join(BOOTSTRAP_LOCK)).map_err(io)?;
+    file.try_lock_exclusive()
+        .map_err(|_| OicError::new(ErrorCode::AuthorityUnavailable, "another bootstrap of this state directory is running; wait for it to finish"))?;
+    Ok(file)
+}
+
+/// The file a live bootstrap locks for its whole run.
+pub(crate) const BOOTSTRAP_LOCK: &str = "bootstrap.lock";
+
 /// Rename one file; across filesystems, copy it (keeping its mode), sync
 /// the copy, then remove the source.
-fn move_file(from: &Path, to: &Path) -> OicResult<()> {
-    match std::fs::rename(from, to) {
+fn move_file(rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>, from: &Path, to: &Path) -> OicResult<()> {
+    match rename(from, to) {
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
             std::fs::copy(from, to).map_err(io)?;
             std::fs::File::open(to).and_then(|f| f.sync_all()).map_err(io)?;
@@ -677,6 +697,11 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     if handoff_real.starts_with(&state_real) || state_real.starts_with(&handoff_real) {
         return Err(OicError::invalid_request("handoff and server-state directories must be disjoint"));
     }
+    // Hold `bootstrap.lock` until this returns, so a second bootstrap of
+    // the same state refuses instead of mistaking this one's
+    // provisioned.json for an abandoned run and moving its stores aside.
+    // (`start` never locks an unfinished install: it checks ready.json first.)
+    let _bootstrap = bootstrap_lock(state)?;
     if state.join("ready.json").exists() {
         return Err(OicError::invalid_request("bootstrap never reruns on an existing installation"));
     }
@@ -809,12 +834,10 @@ pub(crate) fn adapters_for(kind: NetworkKind) -> Vec<Arc<dyn oic_adapter_api::Ch
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
-    /// CodeRabbit finding on PR #76: a move that fails partway must leave
-    /// the installation in a state the next bootstrap recovers from.
-    #[test]
-    fn set_aside_resumes_after_a_failed_move() {
+    /// A state directory with an unfinished bootstrap: provisioned.json,
+    /// one store, the key ceremony, and two handoff files.
+    fn unfinished() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let (state, handoff) = (dir.path().join("state"), dir.path().join("handoff"));
         private_directory(&state).unwrap();
@@ -822,18 +845,69 @@ mod tests {
         for f in ["provisioned.json", "authority.json", crate::testnet::CEREMONY_FILE] {
             std::fs::write(state.join(f), "{}").unwrap();
         }
-        std::fs::write(handoff.join("console.env"), "x").unwrap();
-        // A handoff directory whose files cannot be moved out.
-        std::fs::set_permissions(&handoff, std::fs::Permissions::from_mode(0o500)).unwrap();
-        if std::fs::write(handoff.join("probe"), "").is_ok() {
-            return; // running as root: permissions are not enforced
+        for f in ["approval.json", "console.env"] {
+            std::fs::write(handoff.join(f), f).unwrap();
         }
-        assert!(set_aside_incomplete(&state, &handoff).is_err());
-        assert!(state.join("provisioned.json").exists(), "the retry trigger stays in place");
-        std::fs::set_permissions(&handoff, std::fs::Permissions::from_mode(0o700)).unwrap();
-        set_aside_incomplete(&state, &handoff).unwrap();
-        assert_eq!(handoff.read_dir().unwrap().count(), 0, "the handoff directory is empty again");
+        (dir, state, handoff)
+    }
+
+    fn assert_set_aside(state: &Path, handoff: &Path) {
+        assert_eq!(handoff.read_dir().unwrap().count(), 0, "the handoff directory is empty");
         assert!(!state.join("provisioned.json").exists() && !state.join("authority.json").exists());
         assert!(state.join(crate::testnet::CEREMONY_FILE).exists(), "the key ceremony stays");
+        // Every handoff file ended up in some incomplete-bootstrap-*/handoff.
+        let mut moved: Vec<String> = Vec::new();
+        for aside in state.read_dir().unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()) {
+            moved.extend(aside.join("handoff").read_dir().unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()));
+        }
+        moved.sort();
+        assert_eq!(moved, ["approval.json", "console.env"]);
+    }
+
+    /// CodeRabbit follow-up on PR #76: the second move fails after the
+    /// first succeeded; provisioned.json stays and a retry finishes.
+    #[test]
+    fn set_aside_resumes_after_a_move_fails_partway() {
+        let (_dir, state, handoff) = unfinished();
+        let calls = std::cell::Cell::new(0);
+        let flaky = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { Err(std::io::Error::other("injected failure")) } else { std::fs::rename(from, to) }
+        };
+        assert!(set_aside_with(&state, &handoff, &flaky).is_err());
+        assert_eq!(handoff.read_dir().unwrap().count(), 1, "one handoff file moved before the failure");
+        assert!(state.join("provisioned.json").exists(), "the retry trigger stays in place");
+        set_aside_incomplete(&state, &handoff).unwrap();
+        assert_set_aside(&state, &handoff);
+    }
+
+    /// CodeRabbit follow-up on PR #76: a rename that crosses filesystems
+    /// falls back to copy, sync, remove, keeping each file's contents.
+    #[test]
+    fn set_aside_copies_handoff_files_across_filesystems() {
+        let (_dir, state, handoff) = unfinished();
+        let cross = |from: &Path, to: &Path| {
+            if from.starts_with(&handoff) { Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)) } else { std::fs::rename(from, to) }
+        };
+        set_aside_with(&state, &handoff, &cross).unwrap();
+        assert_set_aside(&state, &handoff);
+        let aside = state.read_dir().unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+        assert_eq!(std::fs::read_to_string(aside.join("handoff/console.env")).unwrap(), "console.env");
+    }
+
+    /// Codex finding on PR #83: while one live bootstrap runs, a second one
+    /// must refuse before touching its files.
+    #[test]
+    fn a_second_bootstrap_refuses_while_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, handoff) = (dir.path().join("state"), dir.path().join("handoff"));
+        private_directory(&state).unwrap();
+        std::fs::write(state.join("provisioned.json"), "{}").unwrap();
+        let running = bootstrap_lock(&state).unwrap();
+        let err = bootstrap_live(&state, &handoff, ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes(), NetworkKind::Testnet).unwrap_err();
+        assert!(err.detail.contains("another bootstrap"), "{}", err.detail);
+        assert!(state.join("provisioned.json").exists(), "nothing was moved aside");
+        drop(running);
+        assert!(bootstrap_lock(&state).is_ok(), "the lock is free once the first bootstrap ends");
     }
 }
