@@ -313,6 +313,35 @@ impl Reconciler {
         })
     }
 
+    /// Start a live chain profile's scan after the block at `height` with
+    /// `hash`, instead of at genesis.
+    ///
+    /// How to use it: record the chain's head when the wallet keys are
+    /// generated, before any funding, and anchor each profile once before its
+    /// first [`Self::sync`]. Every later scan, rescan and backfill stays above
+    /// the anchor, and the next block must name `hash` as its parent, so a
+    /// source on another chain fails closed with `StaleEvidence`. Movements
+    /// before the anchor are never observed: anchor only addresses that held
+    /// nothing at that block. Repeating the same anchor is a no-op; another
+    /// anchor, or one after scanning began, is `ResourceConflict`.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler --test reconciler anchored`.
+    pub fn anchor(&self, chain_profile_id: &ChainProfileId, height: u64, hash: Bytes) -> OicResult<()> {
+        self.store.transact(|s| {
+            match s.anchors.get(chain_profile_id) {
+                Some(existing) if *existing == (height, hash.clone()) => return Ok(()),
+                Some(_) => return Err(OicError::resource_conflict("chain profile already has another scan anchor")),
+                None => {}
+            }
+            if s.scanned_blocks.get(chain_profile_id).is_some_and(|b| !b.is_empty()) {
+                return Err(OicError::resource_conflict("chain profile was scanned before it was anchored"));
+            }
+            s.anchors.insert(chain_profile_id.clone(), (height, hash.clone()));
+            s.scanned_blocks.entry(chain_profile_id.clone()).or_default().insert(height, hash);
+            Ok(())
+        })
+    }
+
     /// Scan all missed heights in one atomic commit. Re-check the source's
     /// head before commit, so a moving fork cannot splice two histories.
     ///
@@ -392,20 +421,21 @@ impl Reconciler {
                 .values()
                 .filter(|e| e.address.chain_profile_id == profile.chain_profile_id)
                 .count() as u64;
+            let first = s.anchors.get(&profile.chain_profile_id).map(|(h, _)| h + 1).unwrap_or(0);
             let start = if s
                 .cursors
                 .get(&profile.chain_profile_id)
                 .is_some_and(|c| c.monitored_addresses != monitored)
             {
-                0
+                first
             } else {
                 s.scanned_blocks
                     .get(&profile.chain_profile_id)
                     .and_then(|b| b.last_key_value())
                     .map(|(h, _)| h + 1)
-                    .unwrap_or(0)
+                    .unwrap_or(first)
             };
-            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start);
+            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start).max(first);
             // A bounded backfill scans only its requested range; its durable
             // side effects must match the recorded job.
             let end = backfill

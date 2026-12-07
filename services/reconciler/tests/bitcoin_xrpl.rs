@@ -345,3 +345,41 @@ fn xrpl_source_refuses_unclosed_ledgers_and_bad_addresses() {
         ErrorCode::InvalidRequest
     );
 }
+
+/// A live profile anchored at a block never observes history at or below it,
+/// rescans stay above it, and an anchor from another chain fails closed.
+#[test]
+fn anchored_scan_skips_history_and_refuses_a_foreign_anchor() {
+    let sim = Arc::new(bitcoin::BitcoinSimulator::new(bitcoin::BitcoinSimConfig::with_seed([8; 32]), SimClock::default()).unwrap());
+    let source = BitcoinBlocks(sim.clone());
+    let script = bitcoin::script_of(&BtcKey::from_bytes(&[0x22; 32].into()).unwrap());
+    let before = sim.fund(&script, 50_000).unwrap();
+    sim.mine().unwrap();
+    let head = source.head();
+    let r = reconciler();
+    let profile = source.profile().chain_profile_id;
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    assert_eq!(r.anchor(&profile, head.height, Bytes(vec![9; 32])).unwrap_err().code, ErrorCode::ResourceConflict);
+    let (wallet, asset) = enroll(&r, &source, &script, "btc-anchored");
+    let after = sim.fund(&script, 30_000).unwrap();
+    for _ in 0..=bitcoin::DEFAULT_FINALITY_DEPTH {
+        sim.mine().unwrap();
+    }
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(movement(&r, &after, MovementDirection::Inbound).len(), 1);
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+    // Enrolling another address rescans, but only from the anchor.
+    enroll(&r, &source, &bitcoin::script_of(&BtcKey::from_bytes(&[0x23; 32].into()).unwrap()), "btc-second");
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+
+    let foreign = reconciler();
+    foreign.anchor(&profile, head.height, Bytes(vec![7; 32])).unwrap();
+    assert_eq!(foreign.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    let late = reconciler();
+    late.sync(&source).unwrap();
+    assert_eq!(late.anchor(&profile, head.height, head.hash).unwrap_err().code, ErrorCode::ResourceConflict);
+}
