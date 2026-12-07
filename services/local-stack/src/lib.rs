@@ -620,6 +620,18 @@ impl Stack {
         }
         Ok(())
     }
+    /// What `/local/v1/status` returns. A live stack answers from the
+    /// background scanner's last result (see `scanned_at`), so console polls
+    /// add no RPC load; it syncs here only before the first scan finished.
+    /// The simulator syncs on every call.
+    pub(crate) fn status(&self) -> OicResult<Value> {
+        if let Chains::Live(live) = &self.chains {
+            if let Some(v) = live.last.lock().map_err(|_| OicError::internal("live status lock"))?.clone() {
+                return Ok(v);
+            }
+        }
+        self.sync()
+    }
     fn sync(&self) -> OicResult<Value> {
         match &self.chains {
             Chains::Simulator(durable) => self.sync_simulator(durable),
@@ -748,7 +760,8 @@ impl Stack {
             }
         }
         self.publish_operations()?;
-        let value = json!({"balances":balances,"checkpoints":checkpoints});
+        let scanned_at = oic_authorization_state::SystemClock.now();
+        let value = json!({"balances":balances,"checkpoints":checkpoints,"scanned_at":scanned_at});
         *live.last.lock().map_err(|_| OicError::internal("live status lock"))? = Some(value.clone());
         Ok(value)
     }

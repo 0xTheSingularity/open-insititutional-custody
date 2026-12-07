@@ -97,7 +97,7 @@ async fn intents(
 }
 async fn status(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
-    let result = tokio::task::spawn_blocking(move || s.sync())
+    let result = tokio::task::spawn_blocking(move || s.status())
         .await
         .map_err(io)??;
     Ok(Json(result))
