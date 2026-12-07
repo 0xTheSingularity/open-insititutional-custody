@@ -303,9 +303,10 @@ pub struct FrostEd25519Provider {
     /// Highest key epoch ever installed per key: an older epoch (a share a
     /// refresh retired) is never installed again, even after `erase_key`.
     key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
-    /// Refreshes past round 3 whose new epoch is not loaded yet; per-user
-    /// deals stay frozen until it is (or the ceremony aborts).
-    refresh_pending: Mutex<BTreeMap<KeyId, Epoch>>,
+    /// Refreshes past round 3 whose new epoch is not loaded yet, with the
+    /// ceremony that produced it; per-user deals stay frozen until it loads
+    /// (or the ceremony aborts).
+    refresh_pending: Mutex<BTreeMap<KeyId, KeygenCeremony>>,
 }
 
 impl FrostEd25519Provider {
@@ -447,6 +448,12 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("own verifying share does not match the public key package"));
         }
         let pkp_bytes = Bytes(public_key_package.serialize().map_err(|e| frost_err("public key package", e))?);
+        // Publish the key with `sessions` held: round 2 of a signing session
+        // holds `sessions` from its epoch check through consuming its record
+        // and signing, so a new epoch never lands inside that window. Order:
+        // `sessions`, then `key_floor`, `refresh_pending`, `keys`; `users`
+        // only after `sessions` is released.
+        let mut sessions = self.sessions.lock();
         {
             let mut floor = self.key_floor.lock();
             let current = floor.entry(descriptor.key_id.clone()).or_default();
@@ -457,7 +464,7 @@ impl FrostEd25519Provider {
                 )));
             }
             *current = descriptor.key_epoch;
-            self.refresh_pending.lock().retain(|k, e| !(k == &descriptor.key_id && *e <= descriptor.key_epoch));
+            self.refresh_pending.lock().retain(|k, c| !(k == &descriptor.key_id && c.key_epoch <= descriptor.key_epoch));
             self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
         }
         // A newer epoch retires the old share: its open sessions abort, and
@@ -465,9 +472,10 @@ impl FrostEd25519Provider {
         // session start re-checks the epoch under the sessions lock, so none
         // lands after this sweep; `move_to_epoch` never moves a view back, so
         // a slower older install cannot overwrite a newer one's views.
-        for s in self.sessions.lock().values_mut().filter(|s| s.key_id == descriptor.key_id && s.key_epoch < descriptor.key_epoch) {
+        for s in sessions.values_mut().filter(|s| s.key_id == descriptor.key_id && s.key_epoch < descriptor.key_epoch) {
             s.abort(format!("key {} moved to epoch {}", descriptor.key_id, descriptor.key_epoch));
         }
+        drop(sessions);
         for ((k, _), rec) in self.users.lock().iter_mut() {
             if *k == descriptor.key_id {
                 rec.move_to_epoch(descriptor, &pkp_bytes);
@@ -597,9 +605,9 @@ impl FrostEd25519Provider {
 
     /// Refuse a session whose key epoch is no longer the loaded one
     /// (`ResourceConflict`; retry on the new epoch). Call it with the
-    /// `sessions` lock held: `install` swaps the key before it takes that
-    /// lock to abort older sessions, so a session that passes here is either
-    /// current or still visible to that sweep.
+    /// `sessions` lock held: `install` swaps the key only while it holds
+    /// that lock, so the epoch that passes here stays loaded until the
+    /// caller releases `sessions` (round 2 keeps it through consume and sign).
     fn check_current_epoch(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
         match self.keys.lock().get(key_id) {
             Some(k) if k.descriptor.key_epoch == key_epoch => Ok(()),

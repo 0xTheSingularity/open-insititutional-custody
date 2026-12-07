@@ -481,3 +481,117 @@ fn a33_refresh_round_1_and_reshare_deal_do_not_deadlock() {
         });
     });
 }
+
+/// How to: check that `abort_refresh` drops only the run it names. Another
+/// ceremony for the key (here a refresh of a smaller committee) keeps its
+/// round state, and another run's pending output keeps deals frozen.
+#[test]
+fn a33_abort_refresh_leaves_another_ceremony_running() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    let other = ceremony(&["v1", "v2"], 2, 2);
+    vs[0].refresh_part1(&other).unwrap();
+    assert!(!vs[0].abort_refresh(&c), "a run that is not ours is left alone");
+    assert_eq!(vs[0].refresh_source_epoch(&key), Some(Epoch(1)));
+    assert!(vs[0].abort_refresh(&other));
+    assert_eq!(vs[0].refresh_source_epoch(&key), None);
+    // The same for a pending output after round 3.
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &c);
+    vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap();
+    let next = ceremony(&["v1", "v2", "v3"], 2, 3);
+    assert!(!vs[0].abort_refresh(&other));
+    assert_eq!(vs[0].refresh_part1(&next).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert!(vs[0].abort_refresh(&c));
+    vs[0].refresh_part1(&next).unwrap();
+}
+
+/// How to: check that a failed `run_repair` drops the helper state it
+/// started (so the helper can repair again) and leaves another ceremony
+/// on a later helper running.
+#[test]
+fn a33_failed_run_repair_releases_the_helpers_it_started() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 1);
+    vs[2].refresh_part1(&ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap(); // another run on v3
+    let err = run_repair(&[&vs[0], &vs[2]], &instance("v2", 400), &c).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    assert_eq!(vs[2].refresh_source_epoch(&key), Some(Epoch(1)), "v3's own run is untouched");
+    vs[0].repair_part1(&c, &[pid("v1"), pid("v3")], &pid("v2")).unwrap();
+}
+
+/// A ledger that, inside `consume`, asks another thread to load a newer
+/// epoch and then watches for up to 500 ms whether the provider's loaded
+/// epoch moves while round 2 is between consuming and signing.
+struct InstallDuringConsume<'a> {
+    inner: InMemoryLedger,
+    provider: &'a FrostEd25519Provider,
+    go: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    moved: std::sync::atomic::AtomicBool,
+}
+
+impl OneTimeStateLedger for InstallDuringConsume<'_> {
+    fn allocate(&self, key_id: &KeyId, key_epoch: Epoch, generation: Epoch, session_id: &SigningSessionId) -> OicResult<OneTimeStateRecord> {
+        self.inner.allocate(key_id, key_epoch, generation, session_id)
+    }
+    fn consume(&self, record_id: &str, message_hash: Hash32) -> OicResult<()> {
+        let result = self.inner.consume(record_id, message_hash);
+        if let Some(go) = self.go.lock().unwrap().take() {
+            go.send(()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < until {
+                if self.provider.key_descriptor(&KeyId::unchecked("key-sol")).unwrap().key_epoch != Epoch(1) {
+                    self.moved.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        result
+    }
+    fn get(&self, record_id: &str) -> OicResult<Option<OneTimeStateRecord>> {
+        self.inner.get(record_id)
+    }
+    fn tombstone_generations_before(&self, key_id: &KeyId, generation: Epoch) -> OicResult<u64> {
+        self.inner.tombstone_generations_before(key_id, generation)
+    }
+}
+
+/// How to: check that a new epoch cannot be published while round 2 sits
+/// between its epoch check, consuming its one-time record and signing. The
+/// ledger starts an epoch-2 install from inside `consume`; the install must
+/// wait until round 2 has released its epoch-1 share, and then land.
+#[test]
+fn a33_install_waits_for_round_2_to_consume_and_sign() {
+    let (vs, dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let epoch2 = refreshed_elsewhere(&dkg);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ledger = InstallDuringConsume { inner: InMemoryLedger::new(), provider: &vs[0], go: std::sync::Mutex::new(Some(tx)), moved: Default::default() };
+    let other = InMemoryLedger::new();
+    let session = SigningSessionId::unchecked("consume-race");
+    let set = [pid("v1"), pid("v2")];
+    let mut commitments = Vec::new();
+    for (v, l) in [(&vs[0], &ledger as &dyn OneTimeStateLedger), (&vs[1], &other)] {
+        match v.start_signing_session(&session, &key, &payload(b"m"), &set, l, Epoch(1)).unwrap() {
+            ProtocolStep::Send(m) => commitments.push((m[0].from.clone(), m[0].payload.clone())),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let package = build_signing_package(&commitments, b"m").unwrap();
+    let step = std::thread::scope(|s| {
+        let installer = &vs[0];
+        s.spawn(move || {
+            if rx.recv().is_ok() {
+                installer.load_share(&epoch2.descriptor, &pid("v1"), sealed(&epoch2, "v1")).unwrap();
+            }
+        });
+        let step = vs[0].advance_protocol(&session, &round2(&session, &pid("v1"), Epoch(1), &package), &ledger);
+        drop(ledger.go.lock().unwrap().take());
+        step
+    });
+    assert!(!ledger.moved.load(std::sync::atomic::Ordering::SeqCst), "epoch 2 was published inside round 2");
+    assert!(matches!(step.unwrap(), ProtocolStep::Share(_)));
+    assert_eq!(vs[0].key_descriptor(&key).unwrap().key_epoch, Epoch(2));
+}
