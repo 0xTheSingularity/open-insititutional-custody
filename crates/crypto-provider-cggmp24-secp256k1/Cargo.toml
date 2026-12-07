@@ -19,6 +19,9 @@ cggmp24 = { workspace = true, features = ["insecure-assume-preimage-known"] }
 ed25519-dalek = { workspace = true }
 oic-at-rest = { workspace = true }
 k256 = { workspace = true }
+# Super wallet pieces shared with verifiers outside OIC, such as ETO. It
+# links k256 0.14; this crate passes it bytes only.
+oic-user-share = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }
 chacha20poly1305 = { workspace = true }

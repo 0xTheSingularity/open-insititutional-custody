@@ -15,7 +15,12 @@
 //!   ([`UserShareKey::derive`]); `A_u = a_u*G`.
 //! * `x_net`, shared t-of-n among the validators by the cggmp24 key
 //!   ceremony ([`crate::run_dkg`]); one network key per scheme.
-//! * `tau_u = H_c("SW/tweak/v1" || c || root_id)`, public.
+//! * `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, public
+//!   ([`oic_user_share::secp256k1::public_tweak`]), with the `A_u` of the
+//!   first registration ([`UserKeyView::first_user_point`]). A rotation does
+//!   not change it. The tweak hashes `A_u` so that a registrant cannot
+//!   choose `a_u + tau_u`; `docs/super-wallet-ecdsa-findings.md` section 5
+//!   says why that matters under ECDSA.
 //!
 //! `H_c` is SHA-512 over `lp(tag) || lp(c) || lp(field)...`
 //! ([`oic_crypto_provider::length_prefixed`]) reduced mod the group order,
@@ -182,17 +187,18 @@ fn scalar_from_bytes(bytes: &[u8]) -> OicResult<S> {
     S::from_be_bytes(bytes).map_err(|_| OicError::invalid_request("scalar is not canonical"))
 }
 
-fn public_tweak(scheme: SchemeId, root_id: &RootId) -> OicResult<S> {
-    let tau = hash_to_scalar(TWEAK_TAG, curve_id(scheme)?, &[root_id.as_bytes()]);
-    if tau.is_zero() {
-        return Err(OicError::invalid_request("public tweak is zero for this root id"));
-    }
-    Ok(tau)
+/// `tau_u` ([`oic_user_share::secp256k1::public_tweak`]) for the user whose
+/// first registered point is `first_point`.
+fn public_tweak(scheme: SchemeId, root_id: &RootId, first_point: &P) -> OicResult<S> {
+    curve_id(scheme)?;
+    scalar_from_bytes(&oic_user_share::secp256k1::public_tweak(root_id, point_bytes(first_point).as_slice())?)
 }
 
 /// `tau_u * G` for `root_id` under `scheme`, 33-byte compressed. Public.
-pub fn public_tweak_point(scheme: SchemeId, root_id: &RootId) -> OicResult<Bytes> {
-    Ok(point_bytes(&(P::generator() * public_tweak(scheme, root_id)?)))
+/// `first_user_point` is the `A_u` of the user's first registration
+/// ([`UserKeyView::first_user_point`]), 33-byte compressed.
+pub fn public_tweak_point(scheme: SchemeId, root_id: &RootId, first_user_point: &[u8]) -> OicResult<Bytes> {
+    Ok(point_bytes(&(P::generator() * public_tweak(scheme, root_id, &point_from_bytes(first_user_point)?)?)))
 }
 
 fn schnorr_challenge(r: &P, a: &P, statement: &[u8]) -> S {
@@ -505,7 +511,8 @@ pub struct UserKeyView {
     pub evaluation_points: Vec<Bytes>,
     /// Current `A_u`.
     pub user_point: Bytes,
-    /// `X_u = A_u(at registration) + X_net + tau_u*G`; it never changes.
+    /// `X_u = A_u(at registration) + X_net + tau_u*G`, with `tau_u` a hash of
+    /// the root id and of that first `A_u`; it never changes.
     pub address_key: Bytes,
     /// Feldman commitment of the validators' per-user addend (sum of
     /// rotation deltas); empty when there is none.
@@ -518,6 +525,28 @@ impl UserKeyView {
     /// Bitcoin: its P2WPKH script is `OP_0 <HASH160(address_key)>`.
     pub fn address_public_key(&self) -> PublicKey {
         PublicKey { scheme: self.scheme, bytes: self.address_key.clone() }
+    }
+
+    /// `A_u` of the first registration, 33-byte compressed: the current
+    /// point plus the constant term of the addend commitment, which is the
+    /// sum of every rotation's `A_old - A_new`. The public tweak `tau_u`
+    /// hashes this point, so it does not change with a rotation or a
+    /// reshare.
+    pub fn first_user_point(&self) -> OicResult<Bytes> {
+        Ok(point_bytes(&self.first_point()?))
+    }
+
+    fn first_point(&self) -> OicResult<P> {
+        let current = point_from_bytes(self.user_point.as_slice())?;
+        match self.addend_commitment.first() {
+            Some(d0) => Ok(current + P::from_bytes(d0.as_slice()).map_err(|_| OicError::invalid_request("commitment point does not decode"))?),
+            None => Ok(current),
+        }
+    }
+
+    /// `tau_u` of this user.
+    fn tweak(&self) -> OicResult<S> {
+        public_tweak(self.scheme, &self.root_id, &self.first_point()?)
     }
 
     /// The per-user key id (`required_key_id` of this user's payloads).
@@ -606,7 +635,7 @@ fn adhoc_share(view: &UserKeyView, set: &SigningSet, participants: &[Participant
     let result = (|| {
         let xs = view.points()?;
         let addend = if view.addend_commitment.is_empty() { None } else { Some(decode_commitment(&view.addend_commitment)?) };
-        let tau = public_tweak(view.scheme, &view.root_id)?;
+        let tau = view.tweak()?;
         let mut shares = Vec::new();
         for (m, l) in set.members.iter().zip(&set.lambdas) {
             let w = match (m, l) {
@@ -1069,7 +1098,7 @@ impl Cggmp24UserSigner {
         let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
         check_party(self.view.scheme, payload, &party)?;
         let set = signing_set(&self.view, participants)?;
-        let tau = public_tweak(self.view.scheme, &self.view.root_id)?;
+        let tau = self.view.tweak()?;
         let identities = self.session_identities(participants)?;
         let prepared = {
             let aux = self.aux.lock();
@@ -1308,7 +1337,7 @@ impl Cggmp24Secp256k1Provider {
         let public = self.network_public(key_id)?;
         let x_net = point_from_bytes(public.descriptor.public_key.bytes.as_slice())?;
         let a = point_from_bytes(registration.user_point.as_slice())?;
-        let address = a + x_net + P::generator() * public_tweak(self.scheme, &registration.root_id)?;
+        let address = a + x_net + P::generator() * public_tweak(self.scheme, &registration.root_id, &a)?;
         if address.is_zero() {
             return Err(OicError::invalid_request("address key would be the identity"));
         }
@@ -1695,9 +1724,10 @@ impl Cggmp24Secp256k1Provider {
                 )?;
                 (Some(e), c)
             };
-            let tau = public_tweak(self.scheme, &u.root_id)?;
             let d0 = addend_commitment.first().copied().unwrap_or_else(P::zero);
-            if point_from_bytes(u.user_point.as_slice())? + d0 + x_net + P::generator() * tau != point_from_bytes(u.address_key.as_slice())? {
+            let first = point_from_bytes(u.user_point.as_slice())? + d0;
+            let tau = public_tweak(self.scheme, &u.root_id, &first)?;
+            if first + x_net + P::generator() * tau != point_from_bytes(u.address_key.as_slice())? {
                 return Err(OicError::scope(format!("user {} does not add up to its address key after the reshare", u.root_id)));
             }
             let view = UserKeyView {

@@ -331,7 +331,7 @@ def check_account_keys(here):
         user_point = mul(h_c(b"SW/share/v1", [root_id, bytes.fromhex(v["share_secret"])]), G)
         if compress(user_point).hex() != v["user_point"]:
             fail(f"account '{v['name']}': user_point")
-        tau = h_c(b"SW/tweak/v1", [root_id])
+        tau = h_c(b"SW/tweak/v2", [root_id, compress(user_point)])
         if tau.to_bytes(32, "big").hex() != v["tweak"]:
             fail(f"account '{v['name']}': tweak")
         evm_key = add(add(user_point, networks["evm"]), mul(tau, G))

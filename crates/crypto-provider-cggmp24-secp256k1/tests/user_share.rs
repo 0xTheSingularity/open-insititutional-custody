@@ -104,6 +104,26 @@ fn validators_alone_cannot_sign_for_the_user() {
     assert!(!k256_verify(f.view.address_key.as_slice(), &d, &sig), "a network-only signature must not verify under X_u");
 }
 
+/// OPEN (docs/super-wallet-ecdsa-findings.md, section 5.2). This test states
+/// the rule and fails today: `validators_alone_cannot_sign_for_the_user`
+/// above shows that validators alone do sign a caller's digest under
+/// `X_net`. The user knows `X_u - X_net`, so that signature is also one
+/// under `X_u` on a digest that the user computes
+/// (`oic_user_share` test
+/// `a_signature_under_the_account_key_is_one_under_the_network_key_on_a_shifted_digest`).
+#[test]
+#[ignore = "open (findings section 5.2): validators still sign a caller's digest under X_net alone"]
+fn a_network_key_with_registered_users_refuses_a_validator_only_session() {
+    let f = fx();
+    let mut ledgers = Ledgers::default();
+    let set = [pid("v1"), pid("v2")];
+    let plain = NativeSigningPayload { required_key_id: net(), ..payload(EVM, digest("raw")) };
+    for v in f.net.by_name(&["v1", "v2"]) {
+        let step = v.start_signing_session(&SigningSessionId::unchecked("x-net-only"), &net(), &plain, &set, ledgers.of(v.participant()), Epoch(1));
+        assert_eq!(step.err().map(|e| e.code), Some(ErrorCode::ScopeMismatch), "a validator-only session on a user-share network key must be refused");
+    }
+}
+
 #[test]
 fn user_alone_cannot_sign() {
     let f = fx();
@@ -123,7 +143,7 @@ fn user_alone_cannot_sign() {
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     // The user's whole weight a_u + tau_u signs for A_u + tau_u*G, not for X_u.
     let a = h_c("SW/share/v1", curve_tag(EVM), &[root().as_bytes(), &[1; 32]]);
-    let tau = h_c("SW/tweak/v1", curve_tag(EVM), &[root().as_bytes()]);
+    let tau = tweak_v2(&a);
     let sk = k256::ecdsa::SigningKey::from_bytes(&(a + tau).to_bytes()).unwrap();
     let (s, recid): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) = sk.sign_prehash(&d).unwrap();
     let s = s.normalize_s().unwrap_or(s);
@@ -155,8 +175,10 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     honest.verify().unwrap();
     // Rogue key: A = Y - X_net - tau*G with y known to the attacker. The
     // attacker can only prove knowledge of y, so the proof for A fails.
+    // (tau hashes A itself, so the attacker cannot even make this A hit Y:
+    // it uses the tau of a guess.)
     let y = Scalar::from(4242u64);
-    let tau = h_c("SW/tweak/v1", curve_tag(EVM), &[root().as_bytes()]);
+    let tau = tweak_v2(&Scalar::from(7u64));
     let x_net = k256::PublicKey::from_sec1_bytes(f.net.dkg.descriptor.public_key.bytes.as_slice()).unwrap().to_projective();
     let rogue = (ProjectivePoint::GENERATOR * y - x_net - ProjectivePoint::GENERATOR * tau).to_affine().to_encoded_point(true).as_bytes().to_vec();
     let mut statement = Vec::new();

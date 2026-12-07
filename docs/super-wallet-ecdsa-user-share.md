@@ -26,7 +26,8 @@ X_u = A_u + X_net + tau_u*G
 - `a_u` is held only by the user.
 - `x_net` is shared t-of-n by the validators. Each scheme has its own
   network key.
-- `tau_u` is public.
+- `tau_u` is public: a hash of the root id and of the `A_u` of the first
+  registration (`SW/tweak/v2`, findings section 5).
 
 The user plus exactly `t` validators sign. The validators alone cannot
 sign, and neither can the user alone. The design follows

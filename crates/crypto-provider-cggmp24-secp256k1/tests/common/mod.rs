@@ -283,10 +283,17 @@ pub fn curve_tag(scheme: SchemeId) -> &'static str {
     }
 }
 
+/// Independent `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`
+/// for the user whose first registered share is `a`.
+pub fn tweak_v2(a: &Scalar) -> Scalar {
+    let point = (ProjectivePoint::GENERATOR * *a).to_affine().to_encoded_point(true);
+    h_c("SW/tweak/v2", "secp256k1", &[root().as_bytes(), point.as_bytes()])
+}
+
 /// `X_u = a_u*G + X_net + tau_u*G`, recomputed with `k256` from the share secret byte.
 pub fn expected_address(scheme: SchemeId, secret_byte: u8, x_net: &[u8]) -> Vec<u8> {
     let a = h_c("SW/share/v1", curve_tag(scheme), &[root().as_bytes(), &[secret_byte; 32]]);
-    let tau = h_c("SW/tweak/v1", curve_tag(scheme), &[root().as_bytes()]);
+    let tau = tweak_v2(&a);
     let x_net = k256::PublicKey::from_sec1_bytes(x_net).unwrap().to_projective();
     let x = ProjectivePoint::GENERATOR * a + x_net + ProjectivePoint::GENERATOR * tau;
     x.to_affine().to_encoded_point(true).as_bytes().to_vec()
