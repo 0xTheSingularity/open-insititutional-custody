@@ -331,7 +331,11 @@ fn others(round1: &BTreeMap<ParticipantId, Bytes>, me: &ParticipantId) -> BTreeM
 /// Refresh `dkg` to epoch 2 on a second set of instances (same sealing
 /// keys), so the result's sealed shares load into the first set.
 fn refreshed_elsewhere(dkg: &DistributedKeyResult) -> DistributedKeyResult {
-    let ws: Vec<FrostEd25519Provider> = ["v1", "v2", "v3"].iter().enumerate().map(|(i, n)| instance(n, 50 + i as u64)).collect();
+    refreshed_with_seed(dkg, 50)
+}
+
+fn refreshed_with_seed(dkg: &DistributedKeyResult, seed: u64) -> DistributedKeyResult {
+    let ws: Vec<FrostEd25519Provider> = ["v1", "v2", "v3"].iter().enumerate().map(|(i, n)| instance(n, seed + i as u64)).collect();
     for w in &ws {
         w.load_share(&dkg.descriptor, w.participant(), sealed(dkg, w.participant().as_str())).unwrap();
     }
@@ -613,4 +617,36 @@ fn a33_install_waits_for_round_2_to_consume_and_sign() {
     assert!(!ledger.moved.load(std::sync::atomic::Ordering::SeqCst), "epoch 2 was published inside round 2");
     assert!(matches!(step.unwrap(), ProtocolStep::Share(_)));
     assert_eq!(vs[0].key_descriptor(&key).unwrap().key_epoch, Epoch(2));
+}
+
+/// How to: check that an installed epoch is bound to one share set. Two
+/// independent refreshes to epoch 2 give different shares; after loading
+/// one, the other is refused, and an exact reload is still accepted.
+#[test]
+fn a33_installed_epoch_refuses_other_share_material() {
+    let (vs, dkg) = network();
+    let first = refreshed_elsewhere(&dkg);
+    let second = refreshed_with_seed(&dkg, 70);
+    assert_ne!(sealed(&first, "v1"), sealed(&second, "v1"));
+    vs[0].load_share(&first.descriptor, &pid("v1"), sealed(&first, "v1")).unwrap();
+    let err = vs[0].load_share(&second.descriptor, &pid("v1"), sealed(&second, "v1")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    vs[0].load_share(&first.descriptor, &pid("v1"), sealed(&first, "v1")).unwrap();
+}
+
+/// How to: check that a later round of an aborted run cannot touch the
+/// state of a new run of the same ceremony: the stale run's round 2 is
+/// refused and the new run's state stays.
+#[test]
+fn a33_stale_run_cannot_advance_a_new_run() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    let (_, a) = vs[0].refresh_part1_run(&c).unwrap();
+    assert!(vs[0].abort_refresh(&key, a));
+    let (_, b) = vs[0].refresh_part1_run(&c).unwrap();
+    let err = vs[0].refresh_part2_run(&key, a, &BTreeMap::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    assert_eq!(vs[0].refresh_source_epoch(&key), Some(Epoch(1)), "run B is untouched");
+    assert!(vs[0].abort_refresh(&key, b));
 }

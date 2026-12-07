@@ -14,7 +14,9 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_crypto_provider::*;
+use oic_crypto_provider_frost_ed25519::user_share::UserShareKey;
 use oic_crypto_provider_frost_ed25519::{build_signing_package, FrostEd25519Provider, PROTOCOL_VERSION};
+use rand::{rngs::StdRng, SeedableRng};
 use oic_domain_types::*;
 use oic_membership::Node;
 use oic_membership::*;
@@ -488,6 +490,16 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     assert!(!ceremony_key_paths(&members[0].keys, &key_id, Epoch(1)).0.exists());
     assert_eq!(members[1].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
     assert!(signs(&members[0].provider, &members[1].provider, &new, "stranded", b"before resume").is_err());
+    // node-1 staged its share before its abort, so per-user deals stay
+    // frozen there until it resumes (a deal now would not be re-dealt).
+    let root = RootId::from_canonical_address("staged-freeze").unwrap();
+    let mut rng = StdRng::seed_from_u64(5);
+    let user = UserShareKey::derive(&root, &ShareSecret::from_prf_output([3; 32])).unwrap();
+    let next = UserShareKey::derive(&root, &ShareSecret::from_prf_output([4; 32])).unwrap();
+    let view = members[1].provider.register_user(&key_id, &user.register(&root, &mut rng).unwrap()).unwrap();
+    let deal = user.rotation_deal(&next, &view, &mut rng).unwrap();
+    let frozen = members[1].provider.accept_user_deal(&key_id, &deal.public, &deal.shares[&pid(2)]).unwrap_err();
+    assert_eq!(frozen.code, ErrorCode::ResourceConflict);
     // A core with nothing staged has nothing to resume.
     assert_eq!(cores[0].core.resume_refresh(&key_id, Epoch(2)).unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(cores[1].core.resume_refresh(&key_id, Epoch(2)).unwrap(), new);

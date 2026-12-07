@@ -176,6 +176,20 @@ fn scalar(bytes: &[u8]) -> OicResult<Scalar> {
     Option::<Scalar>::from(Scalar::from_canonical_bytes(arr)).ok_or_else(|| OicError::invalid_request("repair value is not a canonical scalar"))
 }
 
+/// Refuse (`ResourceConflict`) when `expected` names a run and the stored
+/// state belongs to another run; nothing is taken or removed then.
+fn check_run(state: Option<&DkgState>, expected: Option<CeremonyRun>) -> OicResult<()> {
+    let stored = match state {
+        Some(DkgState::RefreshRound1(_, _, r) | DkgState::RefreshRound2(_, _, r)) => Some(*r),
+        Some(DkgState::Repair(h)) => Some(h.run),
+        _ => None,
+    };
+    match (expected, stored) {
+        (Some(e), Some(r)) if e != r => Err(OicError::resource_conflict("the ceremony state belongs to another run")),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `descriptor` is exactly the key `ceremony` describes (same id,
 /// epoch, committee, threshold and bindings).
 fn same_key(descriptor: &KeyDescriptor, ceremony: &KeygenCeremony) -> bool {
@@ -313,7 +327,7 @@ impl FrostEd25519Provider {
             states.remove(key_id);
         }
         let mut pending = self.refresh_pending.lock();
-        let marker = matches!(pending.get(key_id), Some((_, r)) if *r == run);
+        let marker = matches!(pending.get(key_id), Some(p) if p.run == run);
         if marker {
             pending.remove(key_id);
         }
@@ -333,6 +347,24 @@ impl FrostEd25519Provider {
         ours
     }
 
+    /// Freeze per-user deals for `key_id` because a refreshed share of
+    /// `epoch` waits outside the provider (signer-core's staged copy after a
+    /// restart). The freeze lifts when that epoch or a newer one loads, or
+    /// on [`Self::dkg_abort`]. A freeze already in place is kept.
+    pub fn hold_refresh_freeze(&self, key_id: &KeyId, epoch: Epoch) {
+        let _users = self.users.lock();
+        let run = self.new_run();
+        self.refresh_pending.lock().entry(key_id.clone()).or_insert(crate::PendingRefresh { epoch, source: None, run });
+    }
+
+    /// Refuse (`UnsupportedCapability`) installing a refreshed share of
+    /// `key_id` when validators now hold per-user secret shares for it,
+    /// which the refresh did not re-deal. Signer-core calls it before it
+    /// installs a staged share; the freeze keeps new deals out until then.
+    pub fn check_refresh_install(&self, key_id: &KeyId) -> OicResult<()> {
+        Self::refuse_per_user_secrets(&self.users.lock(), key_id)
+    }
+
     /// The key epoch a running refresh of `key_id` started from (the one
     /// [`Self::refresh_part1`] checked and round 3 re-shares), or `None` if
     /// no refresh is at round 1 or 2. Signer-core reads it right after
@@ -348,7 +380,19 @@ impl FrostEd25519Provider {
     /// the per-recipient serialized round-2 packages (secret: send each only
     /// to its recipient, encrypted). Any failure ends this refresh run.
     pub fn refresh_part2(&self, key_id: &KeyId, round1_packages: &BTreeMap<ParticipantId, Bytes>) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
+        self.refresh_part2_checked(key_id, None, round1_packages)
+    }
+
+    /// [`Self::refresh_part2`] for run `run` only: if the key's refresh
+    /// state belongs to another run (this one was aborted and a new one
+    /// started), refuses with `ResourceConflict` and leaves that state alone.
+    pub fn refresh_part2_run(&self, key_id: &KeyId, run: CeremonyRun, round1_packages: &BTreeMap<ParticipantId, Bytes>) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
+        self.refresh_part2_checked(key_id, Some(run), round1_packages)
+    }
+
+    fn refresh_part2_checked(&self, key_id: &KeyId, expected: Option<CeremonyRun>, round1_packages: &BTreeMap<ParticipantId, Bytes>) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
         let mut states = self.dkg.lock();
+        check_run(states.get(key_id), expected)?;
         let (ceremony, secret, source, run) = match states.get_mut(key_id) {
             Some(DkgState::RefreshRound1(r, source, run)) => {
                 (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, *source, *run)
@@ -393,11 +437,33 @@ impl FrostEd25519Provider {
         round1_packages: &BTreeMap<ParticipantId, Bytes>,
         round2_packages: &BTreeMap<ParticipantId, Bytes>,
     ) -> OicResult<NewShare> {
+        self.refresh_part3_checked(key_id, None, round1_packages, round2_packages)
+    }
+
+    /// [`Self::refresh_part3`] for run `run` only (see [`Self::refresh_part2_run`]).
+    pub fn refresh_part3_run(
+        &self,
+        key_id: &KeyId,
+        run: CeremonyRun,
+        round1_packages: &BTreeMap<ParticipantId, Bytes>,
+        round2_packages: &BTreeMap<ParticipantId, Bytes>,
+    ) -> OicResult<NewShare> {
+        self.refresh_part3_checked(key_id, Some(run), round1_packages, round2_packages)
+    }
+
+    fn refresh_part3_checked(
+        &self,
+        key_id: &KeyId,
+        expected: Option<CeremonyRun>,
+        round1_packages: &BTreeMap<ParticipantId, Bytes>,
+        round2_packages: &BTreeMap<ParticipantId, Bytes>,
+    ) -> OicResult<NewShare> {
         // Held to the end: user deals stay frozen from here until the new
         // epoch loads (`refresh_pending`).
         let users = self.users.lock();
         let state = {
             let mut states = self.dkg.lock();
+            check_run(states.get(key_id), expected)?;
             let st = states.remove(key_id).ok_or_else(|| not_found(format!("no refresh in progress for {key_id}")))?;
             if !matches!(st, DkgState::RefreshRound2(..)) {
                 states.insert(key_id.clone(), st);
@@ -427,7 +493,7 @@ impl FrostEd25519Provider {
         }
         let refreshed = frost::keys::refresh::refresh_dkg_shares(&state.secret, &r1, &r2, old_pkp, old_kp);
         let (mut kp, pkp) = refreshed.map_err(|e| frost_err("refresh shares", e))?;
-        let result = (|| {
+        let mut result = (|| {
             let descriptor = Self::descriptor_for(ceremony, &pkp)?;
             if descriptor.public_key != old_key {
                 return Err(OicError::scope("refreshed group key differs from the loaded key"));
@@ -442,7 +508,15 @@ impl FrostEd25519Provider {
         })();
         kp.zeroize();
         if result.is_ok() {
-            self.refresh_pending.lock().insert(key_id.clone(), (ceremony.key_epoch, *run));
+            // Publish only if the source is still loaded, checked under
+            // `key_floor` as `install` holds it: an install that superseded
+            // the source since must not leave a marker it never clears.
+            let floor = self.key_floor.lock();
+            if floor.get(key_id) != Some(source) {
+                result = Err(OicError::resource_conflict("the loaded key changed during the refresh"));
+            } else {
+                self.refresh_pending.lock().insert(key_id.clone(), crate::PendingRefresh { epoch: ceremony.key_epoch, source: Some(*source), run: *run });
+            }
         }
         drop(users);
         result
@@ -542,8 +616,18 @@ impl FrostEd25519Provider {
     /// participant. Refuses a missing, extra or malformed delta
     /// (`InvalidRequest`); any failure ends this repair run.
     pub fn repair_part2(&self, key_id: &KeyId, deltas: &BTreeMap<ParticipantId, Bytes>) -> OicResult<RepairContribution> {
+        self.repair_part2_checked(key_id, None, deltas)
+    }
+
+    /// [`Self::repair_part2`] for run `run` only (see [`Self::refresh_part2_run`]).
+    pub fn repair_part2_run(&self, key_id: &KeyId, run: CeremonyRun, deltas: &BTreeMap<ParticipantId, Bytes>) -> OicResult<RepairContribution> {
+        self.repair_part2_checked(key_id, Some(run), deltas)
+    }
+
+    fn repair_part2_checked(&self, key_id: &KeyId, expected: Option<CeremonyRun>, deltas: &BTreeMap<ParticipantId, Bytes>) -> OicResult<RepairContribution> {
         let state = {
             let mut states = self.dkg.lock();
+            check_run(states.get(key_id), expected)?;
             let st = states.remove(key_id).ok_or_else(|| not_found(format!("no repair in progress for {key_id}")))?;
             if !matches!(st, DkgState::Repair(_)) {
                 states.insert(key_id.clone(), st);
@@ -558,12 +642,13 @@ impl FrostEd25519Provider {
         if deltas.keys().collect::<BTreeSet<_>>() != others {
             return Err(OicError::invalid_request("a repair needs exactly one delta from every other helper"));
         }
-        let mut values = vec![scalar(state.own_delta.as_slice())?];
+        // Wiped on drop, so an error return below wipes them too.
+        let mut values = Zeroizing::new(vec![scalar(state.own_delta.as_slice())?]);
         for bytes in deltas.values() {
             values.push(scalar(bytes.as_slice())?);
         }
-        let mut sigma = frost::keys::repairable::repair_share_step_2(&values);
-        values.iter_mut().for_each(Zeroize::zeroize);
+        let sigma = Zeroizing::new(frost::keys::repairable::repair_share_step_2(&values));
+        drop(values);
         let (descriptor, public_key_package) = {
             let keys = self.keys.lock();
             let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
@@ -572,9 +657,7 @@ impl FrostEd25519Provider {
             }
             (k.descriptor.clone(), Bytes(k.public_key_package.serialize().map_err(|e| frost_err("public key package", e))?))
         };
-        let out = RepairContribution { descriptor, public_key_package, sigma: Zeroizing::new(sigma.to_bytes()) };
-        sigma.zeroize();
-        Ok(out)
+        Ok(RepairContribution { descriptor, public_key_package, sigma: Zeroizing::new(sigma.to_bytes()) })
     }
 
     /// Repair step 3, run by the lost participant (`target`, this instance)
@@ -622,12 +705,12 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("public key package does not list exactly the key's members"));
         }
         let expected = *pkp.verifying_shares().get(&self.identifier).ok_or_else(|| OicError::internal("own verifying share missing"))?;
-        let mut sigmas = Vec::with_capacity(helpers.len());
+        let mut sigmas = Zeroizing::new(Vec::with_capacity(helpers.len()));
         for c in contributions.values() {
             sigmas.push(scalar(c.sigma.as_slice())?);
         }
         let repaired = frost::keys::repairable::repair_share_step_3(&sigmas, self.identifier, &empty_commitment()?);
-        sigmas.iter_mut().for_each(Zeroize::zeroize);
+        drop(sigmas);
         let signing: SigningShare = *repaired.signing_share();
         drop(repaired);
         if VerifyingShare::from(signing) != expected {
@@ -683,15 +766,16 @@ fn refresh_rounds<'a>(
     }
     let others = |me: &ParticipantId| -> BTreeMap<ParticipantId, Bytes> { round1.iter().filter(|(k, _)| *k != me).map(|(k, v)| (k.clone(), v.clone())).collect() };
     let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
-    for p in providers {
-        for (to, pkg) in p.refresh_part2(&ceremony.key_id, &others(&p.participant))? {
+    let runs: Vec<CeremonyRun> = started.iter().map(|(_, r)| *r).collect();
+    for (p, run) in providers.iter().zip(&runs) {
+        for (to, pkg) in p.refresh_part2_run(&ceremony.key_id, *run, &others(&p.participant))? {
             inbox.entry(to).or_default().insert(p.participant.clone(), pkg);
         }
     }
     let mut shares = Vec::new();
-    for p in providers {
+    for (p, run) in providers.iter().zip(&runs) {
         let empty = BTreeMap::new();
-        shares.push((p, p.refresh_part3(&ceremony.key_id, &others(&p.participant), inbox.get(&p.participant).unwrap_or(&empty))?));
+        shares.push((p, p.refresh_part3_run(&ceremony.key_id, *run, &others(&p.participant), inbox.get(&p.participant).unwrap_or(&empty))?));
     }
     let (_, first) = shares.first().ok_or_else(|| OicError::invalid_request("no participants"))?;
     if shares.iter().any(|(_, s)| s.descriptor != first.descriptor || s.public_key_package != first.public_key_package) {
@@ -744,9 +828,10 @@ fn repair_rounds<'a>(
         }
     }
     let mut contributions = BTreeMap::new();
-    for h in helpers {
+    let runs: Vec<CeremonyRun> = started.iter().map(|(_, r)| *r).collect();
+    for (h, run) in helpers.iter().zip(&runs) {
         let empty = BTreeMap::new();
-        contributions.insert(h.participant.clone(), h.repair_part2(&ceremony.key_id, inbox.get(&h.participant).unwrap_or(&empty))?);
+        contributions.insert(h.participant.clone(), h.repair_part2_run(&ceremony.key_id, *run, inbox.get(&h.participant).unwrap_or(&empty))?);
     }
     let share = target.repair_part3(ceremony, ids, &contributions)?;
     target.load_share(&share.descriptor, &target.participant, &share.sealed_share)?;

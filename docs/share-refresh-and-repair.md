@@ -115,6 +115,8 @@ cargo test -p oic-service-signer-core --test ceremony
   `a33_failed_run_repair_releases_the_helpers_it_started`,
   `a33_install_waits_for_round_2_to_consume_and_sign` (refresh test);
   `a33_refresh_core_that_misses_the_last_result_resumes`,
+  `a33_installed_epoch_refuses_other_share_material`,
+  `a33_stale_run_cannot_advance_a_new_run`,
   `with_ceremonies_refuses_a_provider_other_than_the_signers_instance`
   (ceremony test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
   (`cargo test -p oic-service-signer-core --lib`).
@@ -153,16 +155,53 @@ cargo test -p oic-service-signer-core --test ceremony
   cores: a core erases its old epoch once it holds every result, while a
   peer that misses the last result aborts at the deadline (or crashes).
   Each core therefore stages its new share durably (`<epoch dir>.staged`,
-  mode 0700/0600) before it sends its result, and an abort keeps it. When
-  any member reports `Complete`, run `SignerCore::resume_refresh(key_id,
-  epoch)` on every member that did not: it publishes and loads the staged
-  share and erases the replaced epoch, so 2-of-2 keeps its quorum (test
-  `a33_refresh_core_that_misses_the_last_result_resumes`). Still manual:
-  nothing detects the split or calls `resume_refresh` automatically
-  (`oic-node` has no command for it), and a `.staged` directory left by a
-  refresh that no member completed must be removed by the operator before
-  that epoch can be refreshed again (`Conflict`). Not audited; never use
-  with real funds.
+  mode 0700/0600) before it sends its result. An abort keeps the staged
+  share and keeps per-user deals frozen on that core; a restarted core
+  re-freezes them when `with_ceremonies` finds a `.staged` directory.
+  To recover:
+  1. Find out where every member stands. A member has moved to the new
+     epoch if it reports `Complete`, or if it published that epoch under
+     its key store or loaded it (its completion journal can fail after
+     both, so `Aborted` alone does not mean it stayed behind).
+  2. On each member that has not moved, wait until its own ceremony is no
+     longer `Running` (it aborts at the deadline; `resume_refresh` returns
+     `Conflict` until then). After a restart, first load the old epoch with
+     `Signer::load_key` from its stored descriptor and share, as at any
+     start.
+  3. If any member moved, call `SignerCore::resume_refresh(key_id, epoch)`
+     there. It refuses (`UnsupportedCapability`) if per-user secret shares
+     exist, publishes and loads the staged share, erases the replaced epoch
+     and journals `signer.refresh_resumed`. If it fails after publishing,
+     calling it again finishes from the published copy. Test:
+     `a33_refresh_core_that_misses_the_last_result_resumes`.
+  4. Only when every member has stopped and none moved, call
+     `SignerCore::discard_staged_refresh(key_id, epoch)` on each member to
+     delete its staged share and lift its freeze. When the outcome is
+     unknown, keep the staged share.
+
+  Still manual: nothing detects the split or runs these steps (`oic-node`
+  has no command for them). Not audited; never use with real funds.
+- **Retirement after a failed resume.** If `resume_refresh` loads the new
+  epoch but then fails to erase the replaced epoch's stored copy or to
+  journal, a retry returns `NotFound` (the new epoch is loaded); remove the
+  old epoch directory and record the step by hand.
+- **Completion journal failure on a core that installed.** A core that
+  installed the new epoch and erased the old one, then failed to journal
+  `signer.refresh_completed`, reports `Aborted` and drops its queued
+  result. Its published epoch directory is the evidence for step 1 above;
+  a resumable completion state that resends the result is not built.
+- **Repaired share against the enrolled group key.** The repaired target
+  accepts the descriptor and public key package its helpers agree on and
+  checks its rebuilt share against that package, but `KeygenCeremony`
+  carries no group key, so nothing compares it with the enrolled key before
+  the share is stored. Only helpers that all hold the same diverged key can
+  cause it. Not built: refreshed epochs are not enrolled yet either, so
+  there is no enrolled record to compare a repaired epoch with.
+- **Refresh source after a restart.** The provider binds a pending refresh
+  output to the epoch it re-shared and refuses to install it over another
+  epoch. After a restart the freeze for a staged share does not know that
+  source; `resume_refresh` checks only that the staged epoch is higher and
+  keeps the group key.
 - **Repaired target after a journal error.** If the target stores and
   loads its repaired share but the completion journal write fails, the
   ceremony aborts and its result to the helpers is dropped; the helpers

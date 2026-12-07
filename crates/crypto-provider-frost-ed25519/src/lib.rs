@@ -290,6 +290,16 @@ impl Drop for DkgState {
     }
 }
 
+/// A refresh output waiting to load: its new epoch, the loaded epoch it
+/// re-shared (`None` when only signer-core's staged copy is known, after a
+/// restart), and the run that produced it.
+#[derive(Clone, Copy)]
+struct PendingRefresh {
+    epoch: Epoch,
+    source: Option<Epoch>,
+    run: CeremonyRun,
+}
+
 /// One participant's FROST(Ed25519) provider instance. See the crate docs.
 pub struct FrostEd25519Provider {
     participant: ParticipantId,
@@ -310,7 +320,7 @@ pub struct FrostEd25519Provider {
     /// Refreshes past round 3 whose new epoch is not loaded yet, with the
     /// new epoch and the run that produced it; per-user deals stay frozen
     /// until it loads (or the ceremony aborts).
-    refresh_pending: Mutex<BTreeMap<KeyId, (Epoch, CeremonyRun)>>,
+    refresh_pending: Mutex<BTreeMap<KeyId, PendingRefresh>>,
     /// Source of [`CeremonyRun`] tokens: one per refresh round 1 or repair step 1.
     next_run: std::sync::atomic::AtomicU64,
     /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
@@ -486,9 +496,32 @@ impl FrostEd25519Provider {
                     descriptor.key_epoch, descriptor.key_id
                 )));
             }
+            // `refresh_pending` stays held across the key swap, so a deal
+            // that checks the freeze sees either the marker or the new key.
+            let mut pending = self.refresh_pending.lock();
+            if let Some(p) = pending.get(&descriptor.key_id) {
+                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != *current) {
+                    return Err(OicError::resource_conflict(format!(
+                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {current} was loaded since; abort it and refresh again",
+                        p.epoch, p.source
+                    )));
+                }
+            }
+            let mut keys = self.keys.lock();
+            // One share set per installed epoch: an exact reload is fine,
+            // other material at the same epoch (a second refresh's output)
+            // would split this validator from its peers.
+            if let Some(k) = keys.get(&descriptor.key_id).filter(|k| k.descriptor.key_epoch == descriptor.key_epoch) {
+                if k.descriptor != *descriptor || k.public_key_package != public_key_package || k.key_package != key_package {
+                    return Err(OicError::resource_conflict(format!(
+                        "epoch {} of key {} is already loaded with other share material",
+                        descriptor.key_epoch, descriptor.key_id
+                    )));
+                }
+            }
             *current = descriptor.key_epoch;
-            self.refresh_pending.lock().retain(|k, (e, _)| !(k == &descriptor.key_id && *e <= descriptor.key_epoch));
-            self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+            keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+            pending.retain(|k, p| !(k == &descriptor.key_id && p.epoch <= descriptor.key_epoch));
         }
         // A newer epoch retires the old share: its open sessions abort, and
         // registered users' public views move to the new share set. A
