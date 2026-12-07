@@ -28,7 +28,9 @@
 //! print a skip notice and pass when their node binary is not installed; CI
 //! installs them and runs them for real. `tests/bitcoin_esplora.rs` runs its
 //! offline checks by default; its live signet and testnet4 tests are
-//! `#[ignore]`d because they need the public internet.
+//! `#[ignore]`d because they need the public internet, as are all of
+//! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
+//! mainnet refusals).
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
 //! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
