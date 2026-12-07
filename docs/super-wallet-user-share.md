@@ -184,7 +184,7 @@ The full flow runs in
 | # | Requirement | Where | Shown by test |
 |---|---|---|---|
 | 1 | Share secret: wallet signature asked twice, or passkey PRF with salt `H("SW/prf/v1" \|\| root_id)`; a hedged or threshold wallet is refused and offered PRF or delegation | `oic_crypto_provider::{ShareSecret, prf_salt, enrollment_message}`, `user_share::share_secret_from_ed25519_wallet` | `share_secret_sources_and_derivation`, `ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered`, `wallet_share_secret_refuses_differing_or_empty_signatures`, `enrollment_message_is_deterministic_eip4361_and_refuses_injection` |
-| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `ac1_same_share_secret_yields_an_identical_solana_address`, `root_id_and_prf_salt_match_an_independent_sha256` |
+| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `ac1_same_share_secret_yields_an_identical_solana_address` (also `_aptos_`, `_sui_` and `_xrpl_address`, each against the chain adapter's `derive_address`), `root_id_and_prf_salt_match_an_independent_sha256` |
 | 3 | Registration with a Schnorr proof of knowledge bound to `root_id`, the curve, and `SW/register/v1` | `UserShareKey::register`, `UserRegistration::verify` | `ac3_registration_without_a_proof_of_knowledge_is_rejected` (refuses a missing proof and the rogue point `Y - X_net - tau*G`) |
 | 4 | Ad-hoc FROST, with `s'_j = w_j * (lambda'_j)^-1`, run by user + any t validators; neither side signs alone | `user_share::build_adhoc`, `FrostEd25519UserSigner` | all ten 3-of-5 subsets in `user_plus_any_three_of_five_validators_sign_for_the_user_address`; `ac4_user_plus_5_of_7_committee_sign_and_verify_strict_accepts`; `validators_alone_cannot_sign_for_the_user`; `user_alone_cannot_sign` |
 | 5 | `CryptoProvider` accepts a user party and a per-user key id; nonce records keyed by `(chain, account, nonce)`, also on the user side. Owner decision: bind once at the operation level, so fee bumps are allowed | trait change below; `NativeNonceSlot`, `UserParty::operation`; `InMemoryLedger`/`FileLedger::claim_native_nonce` | `fee_bump_of_the_same_operation_at_the_same_nonce_is_accepted_on_both_sides`, `the_same_operation_at_a_second_nonce_is_refused_on_both_sides`, `a_different_operation_at_a_claimed_nonce_is_refused_on_both_sides`, `native_nonce_slot_binds_one_operation_and_survives_reopen` |
@@ -300,6 +300,7 @@ Verify: `cargo test -p oic-service-node-runner users`
 
 | AC | Test | Command |
 |---|---|---|
+| AC1 (Solana, Aptos, Sui, XRPL) | `ac1_same_share_secret_yields_an_identical_solana_address`, `ac1_same_share_secret_yields_an_identical_aptos_address`, `ac1_same_share_secret_yields_an_identical_sui_address`, `ac1_same_share_secret_yields_an_identical_xrpl_address` | `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share ac1_` |
 | AC4 (in process, 5-of-7) | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process` | `cargo test -p oic-service-coordinator --test user_share` |
 | AC4 (networked, user + 2-of-3 core processes) | `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
 | AC4 (networked, user + 5-of-7 core processes; about 70 s, CI job "Topology qualification") | `ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04_user_plus_five_of_seven -- --ignored` |
@@ -357,8 +358,9 @@ The tests are:
 - `crates/one-time-state-ledger/tests/ledger.rs`:
   `native_nonce_slot_binds_one_operation_and_survives_reopen`. It checks
   the in-memory ledger and the file ledger, including after a reopen.
-- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 36 end-to-end
-  tests. Names starting `acNN_` trace ETO acceptance criteria; AC4, AC6/AC26
+- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 41 end-to-end
+  tests. Names starting `acNN_` trace ETO acceptance criteria; AC1 covers
+  the Solana, Aptos, Sui and XRPL addresses of `X_u`; AC4, AC6/AC26
   and AC7 run at the real committee sizes 5-of-7 and 5-of-9. They include
   the sealed-state restart (also for backup, pending rotation and revoked
   agent state), rollback and committee-change tests.
