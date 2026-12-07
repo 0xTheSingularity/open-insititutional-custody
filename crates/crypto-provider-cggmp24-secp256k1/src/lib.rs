@@ -116,6 +116,7 @@
 //!   session's participant list (envelope order).
 
 pub mod attribution;
+pub mod refresh;
 mod seal;
 pub mod user_share;
 pub mod wire;
@@ -162,7 +163,8 @@ pub const AUDIT_LABEL: &str = "not audited; never use with real funds";
 /// status, and what the backend does not support.
 pub const SECURITY_NOTE: &str = "NOT AUDITED; NEVER USE WITH REAL FUNDS. Threshold secp256k1 ECDSA via cggmp24 0.7.0 \
 (LFDT-Lockness, num-bigint backend). cggmp24 has no published audit: Kudelski's 2023-09-21 report covered cggmp21 commit \
-d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer, share refresh, or recover/replace. \
+d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer. Share refresh and lost-share repair are a Feldman-checked reshare at a \
+higher epoch (this repository's construction, awaiting specialist review). \
 Identifiable abort is partial: bad partial signatures and failed round proofs are attributed through identity-signed \
 round messages, a bad round-3 delta is not. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
@@ -623,11 +625,15 @@ fn start_aux_ceremony(
     users: Vec<(RootId, user_share::UserRecord)>,
     snapshot: Vec<user_share::UserState>,
     primes: Primes,
+    stage: Option<Epoch>,
 ) -> OicResult<Vec<CeremonyMessage>> {
     let n = ceremony.participants.len() as u16;
     let mut ceremonies = provider.ceremonies.lock();
     if ceremonies.contains_key(&ceremony.key_id) {
         return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
+    }
+    if provider.staged.lock().contains_key(&ceremony.key_id) {
+        return Err(OicError::resource_conflict(format!("a refresh of {} is staged; install or abort it first", ceremony.key_id)));
     }
     // Checked under the ceremonies lock, which user changes also take, so
     // nothing changes between this check and the freeze below.
@@ -639,7 +645,7 @@ fn start_aux_ceremony(
         driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
     })?;
     let first = aux.start();
-    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users, reshare_snapshot: Some(snapshot) };
+    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users, reshare_snapshot: Some(snapshot), stage };
     let mut out = Vec::new();
     provider.absorb_aux(&mut c, first, &mut out)?;
     ceremonies.insert(ceremony.key_id.clone(), c);
@@ -659,6 +665,9 @@ struct Ceremony {
     /// set, user changes under this key are refused, and the records are
     /// installed only if this instance's state still equals it.
     reshare_snapshot: Option<Vec<user_share::UserState>>,
+    /// In a refresh, the key epoch it re-shares: the finished step stages
+    /// the output instead of installing it (see [`refresh`]).
+    stage: Option<Epoch>,
 }
 
 /// One participant's cggmp24 threshold-ECDSA provider instance. See the
@@ -678,6 +687,12 @@ pub struct Cggmp24Secp256k1Provider {
     peer_identities: Mutex<BTreeMap<ParticipantId, IdentityPublicKey>>,
     /// Super wallet users per network key (see [`user_share`]).
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Refresh outputs waiting for [`Self::install_refresh`] (see [`refresh`]).
+    staged: Mutex<BTreeMap<KeyId, refresh::Staged>>,
+    /// Per key, the newest epoch this instance installed and the hash of
+    /// its share material: older epochs are retired, and other material at
+    /// that epoch is refused.
+    floors: Mutex<BTreeMap<KeyId, (Epoch, Hash32)>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -729,6 +744,8 @@ impl Cggmp24Secp256k1Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            staged: Mutex::new(BTreeMap::new()),
+            floors: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -867,8 +884,9 @@ impl Cggmp24Secp256k1Provider {
         u16::try_from(i).map_err(|_| OicError::invalid_request("too many participants"))
     }
 
-    /// Validate a completed key share against a descriptor and install it.
-    fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+    /// Check a completed key share against a descriptor: this participant's
+    /// index, participant count, threshold, and public key.
+    pub(crate) fn check_share(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
         let expected_i = descriptor.participants.iter().position(|p| *p == self.participant).ok_or_else(|| OicError::scope("this participant is not in the key"))?;
         if usize::from(share.core.i) != expected_i {
             return Err(OicError::scope("key share index does not match this participant's position in the descriptor"));
@@ -876,10 +894,38 @@ impl Cggmp24Secp256k1Provider {
         if usize::from(share.n()) != descriptor.participants.len() || share.min_signers() != descriptor.threshold || share.core.vss_setup.is_none() {
             return Err(OicError::scope("key share participant count or threshold does not match the descriptor"));
         }
-        if public_key_of(self.scheme, &share) != descriptor.public_key {
+        if public_key_of(self.scheme, share) != descriptor.public_key {
             return Err(OicError::scope("key share does not match the descriptor public key"));
         }
-        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
+        Ok(())
+    }
+
+    /// Validate a completed key share against a descriptor and install it.
+    ///
+    /// Epoch binding: refuses (`ResourceConflict`) an epoch below the newest
+    /// one this instance installed for the key, and other share material at
+    /// that newest epoch (an exact reload is accepted). Installing a newer
+    /// epoch aborts the key's open sessions of older epochs.
+    fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = sha256(&wire::encode(&share)?.0);
+        let key_id = &descriptor.key_id;
+        let mut floors = self.floors.lock();
+        match floors.get(key_id) {
+            Some((floor, _)) if descriptor.key_epoch < *floor => {
+                return Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (it installed epoch {floor})", descriptor.key_epoch.0)));
+            }
+            Some((floor, bound)) if descriptor.key_epoch == *floor && *bound != material => {
+                return Err(OicError::resource_conflict(format!("key {key_id} epoch {floor} is bound to other share material on this instance")));
+            }
+            _ => {}
+        }
+        floors.insert(key_id.clone(), (descriptor.key_epoch, material));
+        // A newer epoch retires the older one: its open sessions end here.
+        for s in self.sessions.lock().values_mut().filter(|s| s.key_id == *key_id && s.key_epoch < descriptor.key_epoch) {
+            s.abort(format!("key {key_id} moved to epoch {}", descriptor.key_epoch.0));
+        }
+        self.keys.lock().insert(key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok(())
     }
 
@@ -918,7 +964,7 @@ impl Cggmp24Secp256k1Provider {
             let eid = ExecutionId::new(&aux_eid.0);
             driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
         })?;
-        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new(), reshare_snapshot: None };
+        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new(), reshare_snapshot: None, stage: None };
         let mut out = Vec::new();
         let first_keygen = keygen.start();
         let first_aux = aux.start();
@@ -1058,6 +1104,9 @@ impl Cggmp24Secp256k1Provider {
         if let Some(snapshot) = &c.reshare_snapshot {
             self.check_user_snapshot(&descriptor.key_id, snapshot)?;
         }
+        if let Some(source) = c.stage {
+            return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source);
+        }
         let sealed = self.seal_share(&descriptor, &share)?;
         self.install(&descriptor, share)?;
         self.install_users(&descriptor.key_id, std::mem::take(&mut c.users));
@@ -1107,7 +1156,15 @@ pub fn run_dkg(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremon
 
 /// Deliver ceremony messages among in-process instances until every one
 /// finishes; see [`run_dkg`].
-fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, mut queue: VecDeque<CeremonyMessage>) -> OicResult<DistributedKeyResult> {
+fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, queue: VecDeque<CeremonyMessage>) -> OicResult<DistributedKeyResult> {
+    let (descriptor, sealed_shares) = drive_ceremony_outputs(providers, ceremony, queue)?;
+    Ok(DistributedKeyResult { descriptor, sealed_shares })
+}
+
+/// Deliver ceremony messages until every participant finishes; return the
+/// descriptor they all agree on and each one's sealed output, in
+/// ceremony order.
+fn drive_ceremony_outputs(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, mut queue: VecDeque<CeremonyMessage>) -> OicResult<(KeyDescriptor, Vec<(ParticipantId, Bytes)>)> {
     let mut finished: BTreeMap<ParticipantId, (KeyDescriptor, Bytes)> = BTreeMap::new();
     while let Some(m) = queue.pop_front() {
         for p in providers.iter().filter(|p| p.participant != m.from && m.to.as_ref().is_none_or(|to| *to == p.participant)) {
@@ -1129,7 +1186,7 @@ fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCere
         sealed_shares.push((p.clone(), sealed));
     }
     let descriptor = descriptor.ok_or_else(|| OicError::invalid_request("no participants"))?;
-    Ok(DistributedKeyResult { descriptor, sealed_shares })
+    Ok((descriptor, sealed_shares))
 }
 
 /// Verify a 65-byte `r ‖ s ‖ recid` secp256k1 signature over a 32-byte
@@ -1189,8 +1246,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
             scheme: self.scheme,
             message_convention: MessageConvention::Prehashed32,
             topology: ThresholdTopology::Threshold { max_participants: MAX_PARTICIPANTS, min_threshold: MIN_THRESHOLD },
-            supports_refresh: false,
-            supports_recover_or_replace: false,
+            supports_refresh: true,
+            supports_recover_or_replace: true,
             native_verifier_compatible: true,
             has_one_time_state: true,
             share_producing_round: wire::ROUND_3,
