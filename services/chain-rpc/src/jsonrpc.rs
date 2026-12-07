@@ -83,7 +83,7 @@ fn rpc_error(redacted: &str, method: &str, detail: String) -> OicError {
 }
 
 /// Scheme and host(:port) only: no userinfo, path or query.
-fn redact(url: &str) -> String {
+pub(crate) fn redact(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);

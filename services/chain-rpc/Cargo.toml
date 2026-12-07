@@ -11,6 +11,7 @@ oic-canonical-encoding = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
 oic-chain-simulator = { workspace = true }
 oic-service-broadcaster = { workspace = true }
 oic-service-reconciler = { workspace = true }
