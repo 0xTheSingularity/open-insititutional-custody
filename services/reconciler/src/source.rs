@@ -7,6 +7,11 @@
 //! Cosmos, Sui and Aptos cover the native asset only: the fee or gas each
 //! committed transaction charged (also when it failed) and the amount a
 //! successful transfer moved.
+//!
+//! How to use it: wrap a shared simulator in its source (for example
+//! `EvmBlocks(sim.clone())`) and pass it to `Reconciler::sync`, `backfill`
+//! and `reconcile`. `oic-service-chain-rpc` implements [`BlockSource`] for
+//! live EVM and Solana nodes.
 use oic_adapter_api::ChainProfile;
 use oic_chain_simulator::aptos::AptosSimulator;
 use oic_chain_simulator::cosmos::CosmosSimulator;
@@ -15,31 +20,51 @@ use oic_chain_simulator::{bitcoin::BitcoinSimulator, evm::*, solana::*, xrpl::Xr
 use oic_domain_types::*;
 use std::sync::Arc;
 
+/// What one discovered leg represents in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectKind {
+    /// Value moved to or from the address.
     Transfer,
+    /// A network fee the address paid.
     Fee,
+    /// Rent or funding paid to create `account` (for example a Solana
+    /// associated token account).
     AccountFunding { account: Bytes },
 }
 
+/// One balance change of one monitored address in one transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainEffect {
+    /// The transaction that caused it.
     pub tx_id: ChainTxId,
     /// Unique per transaction *and leg*. Two monitored internal wallets do
     /// not collide on the deduplication identity.
     pub index: u32,
+    /// The address whose balance changed.
     pub address: Bytes,
+    /// The other side, when the chain names one.
     pub counterparty: Bytes,
+    /// Inbound or outbound for `address`.
     pub direction: MovementDirection,
+    /// The asset moved.
     pub asset: AssetKind,
+    /// Amount in base units.
     pub amount: Amount,
+    /// How it was discovered (value, log, balance delta, event).
     pub mechanism: DiscoveryMechanism,
+    /// Its journal meaning.
     pub kind: EffectKind,
 }
 
+/// One canonical block (or slot or ledger) as a [`BlockSource`] returns it.
 pub struct IndexedBlock {
+    /// Height and hash of the block.
     pub state: StateReference,
+    /// Parent hash; the reconciler checks contiguity against it to detect
+    /// reorgs.
     pub parent_hash: Bytes,
+    /// Effects in chain order; the reconciler keeps those on enrolled
+    /// addresses.
     pub effects: Vec<ChainEffect>,
     /// ERC-20 `Approval` logs of successful transactions, in block order
     /// (empty for non-EVM sources). The reconciler keeps the ones whose
@@ -48,6 +73,11 @@ pub struct IndexedBlock {
     pub approvals: Vec<oic_adapter_evm::evidence::ApprovalLog>,
 }
 
+/// A canonical-chain reader for one network: blocks with their effects,
+/// head and finalized checkpoints, and balances at a checkpoint.
+///
+/// Implemented by the simulator sources in this module and by
+/// `oic-service-chain-rpc`'s live clients.
 pub trait BlockSource: Send + Sync {
     /// Return the chain profile used to interpret blocks and finality.
     fn profile(&self) -> ChainProfile;
@@ -81,6 +111,12 @@ fn missing() -> OicError {
     OicError::stale_evidence("missing block; backfill required")
 }
 
+/// Block source over the development EVM simulator: native value and ERC-20
+/// `Transfer` logs (not internal calls), plus `Approval` logs.
+///
+/// Pass `EvmBlocks(sim.clone())` to `Reconciler::sync`, `backfill` and
+/// `reconcile`. Shown by
+/// `tests/money_loop.rs::evm_receive_authorize_send_restart_backfill_and_reconcile_actual_fees`.
 pub struct EvmBlocks(pub Arc<EvmSimulator>);
 
 impl BlockSource for EvmBlocks {
@@ -272,6 +308,10 @@ impl BlockSource for EvmBlocks {
     }
 }
 
+/// Block source over the development Solana simulator: lamport and
+/// classic-token deltas, including fees of failed transactions and token
+/// account rent. Use it like [`EvmBlocks`]. Shown by
+/// `tests/money_loop.rs::solana_spl_receive_send_including_ata_rent_and_frost_reconciles`.
 pub struct SolanaBlocks(pub Arc<SolanaSimulator>);
 
 impl BlockSource for SolanaBlocks {

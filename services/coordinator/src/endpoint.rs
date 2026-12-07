@@ -31,8 +31,25 @@ pub trait SignerEndpoint: Send + Sync {
         false
     }
 
+    /// For endpoints that exchange peer messages: block until this core has
+    /// buffered the share-producing round of `session_id`. The default
+    /// refuses with `UnsupportedCapability`.
     fn await_prepared(&self, _session_id: &SigningSessionId) -> OicResult<()> {
         Err(OicError::unsupported("endpoint does not exchange peer messages"))
+    }
+
+    /// Open a super wallet user session at a core that exchanges MPC rounds
+    /// with its peers itself ([`Self::exchanges_peer_messages`]): hand it the
+    /// user party's public round-1 message `user_round1`, and return the
+    /// core's own public round-1 message (its commitment and identity-key
+    /// attestation), which the coordinator relays to the user.
+    ///
+    /// Only the coordinator calls it, for user-key jobs whose validators are
+    /// networked; nonces never travel. The default refuses
+    /// (`UnsupportedCapability`); `oic_service_signer_core::remote::RemoteSigner`
+    /// implements it over `SessionControl::OpenUser`.
+    fn open_user_session(&self, _envelope: &AuthorizationEnvelope, _materials: &SigningMaterials, _now: UnixSeconds, _user_round1: &PeerMessage) -> OicResult<PeerMessage> {
+        Err(OicError::unsupported("endpoint cannot open a user session with a relayed user round-1 message"))
     }
 
     /// Deliver one peer or coordinator message.
@@ -101,6 +118,7 @@ impl SignerEndpoint for InProcessSigner {
 /// `oic_service_signer_net::attest::NetworkAttestationGate` asks the roster's
 /// verification committee over channels 10 and 11.
 pub trait AttestationGate: Send + Sync {
+    /// Pass (`Ok(())`) or refuse the job about to reserve `body`.
     fn require(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials) -> OicResult<()>;
 }
 

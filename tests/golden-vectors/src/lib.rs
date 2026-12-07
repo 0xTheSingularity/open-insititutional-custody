@@ -5,8 +5,10 @@
 //! RFC 0002 §3).
 //!
 //! * `vectors/*.json` hold the vectors. Each domain-object file is a JSON
-//!   list of [`DomainVector`]; `native-evm.json` and `native-solana.json` are
-//!   lists of [`NativeVector`].
+//!   list of [`DomainVector`]; the `native-*.json` files (EVM, Solana,
+//!   Bitcoin, XRPL, Cosmos, Sui, Aptos) are lists of [`NativeVector`].
+//! * `schemas/protocol-v1.json` is the public JSON Schema of the producer
+//!   inputs ([`schemas_dir`]).
 //! * [`compute`] re-derives a domain vector's canonical bytes, hash, and
 //!   derived identifier from its `input` JSON by calling the *real*
 //!   producer function of the workspace (for example
@@ -17,6 +19,24 @@
 //!
 //! The vector generator and the conformance tests live in `tests/`; the
 //! generator only writes files when `OIC_REGENERATE_VECTORS=1`.
+//!
+//! # How to use it
+//!
+//! To check the committed vectors: `cargo test -p oic-golden-vectors`. The
+//! tests fail when a file differs from what the generator produces today,
+//! when a domain tag has no vectors, or when a re-encoding, hash, decode,
+//! signature, or differential check disagrees.
+//!
+//! To regenerate after an intended protocol change:
+//! `OIC_REGENERATE_VECTORS=1 cargo test -p oic-golden-vectors --test generate`,
+//! then review the diff under `vectors/`.
+//!
+//! To check another implementation, read a vector file into
+//! `Vec<DomainVector>` and compare your encoder's bytes and
+//! `SHA-256(domain || bytes)` with `canonical_cbor_hex` and `hash_hex`. From
+//! Rust, [`compute`] and [`decode`] do the same with the workspace producers;
+//! both return `InvalidRequest` for an unknown domain, type, or malformed
+//! input.
 
 use oic_adapter_api::ChainProfile;
 use oic_authorization_state::{AuthorityEvent, AuthorityState, CheckpointBody, FreezeProposal, UnfreezeProposal};
@@ -27,12 +47,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Directory holding the vector files.
+/// Directory holding the vector files: `<crate>/vectors`, resolved at
+/// compile time, so tests can read it from any working directory.
 pub fn vectors_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
 }
 
-/// Directory holding the JSON Schema documents.
+/// Directory holding the JSON Schema documents (`protocol-v1.json`);
+/// `tests/schema_conformance.rs` validates committed vectors against it.
 pub fn schemas_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas")
 }
@@ -66,15 +88,27 @@ pub fn file_name_for_domain(domain: &str) -> String {
 
 /// An Ed25519 signature that the producing component makes over the
 /// vector's 32-byte `hash_hex` (never over the canonical bytes).
+///
+/// Verify it with `verify_strict` over the hash bytes, as
+/// `ed25519_signatures_cover_the_hash` in `tests/conformance.rs` does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ed25519OverHash {
+    /// Hex of the 32-byte Ed25519 public key.
     pub public_key_hex: String,
+    /// Hex of the 64-byte signature over the vector's hash.
     pub signature_hex: String,
 }
 
-/// One domain-separated commitment vector.
+/// One domain-separated commitment vector, as stored in a domain-object
+/// file.
+///
+/// To check an implementation, encode `input` (or its signed view named by
+/// `encoded_type`) canonically and compare with `canonical_cbor_hex`, then
+/// compare `SHA-256(domain || bytes)` with `hash_hex`. Build new vectors
+/// with [`make_vector`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainVector {
+    /// Unique, descriptive vector name within its file.
     pub name: String,
     /// The domain-separation tag; `hash = SHA256(domain || canonical_cbor)`.
     pub domain: String,
@@ -86,50 +120,115 @@ pub struct DomainVector {
     pub encoded_type: String,
     /// The workspace function whose output `hash_hex` is.
     pub producer: String,
+    /// The object, in the serde JSON form of `type`.
     pub input: Value,
+    /// Hex of the canonical CBOR encoding of the encoded type.
     pub canonical_cbor_hex: String,
+    /// Hex of `SHA-256(domain || canonical_cbor)`.
     pub hash_hex: String,
     /// Identifier derived from the hash, where the protocol derives one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_id: Option<String>,
+    /// A real signature over `hash_hex`, for objects the protocol signs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ed25519: Option<Ed25519OverHash>,
 }
 
-/// One native signing-payload vector.
+/// One native signing-payload vector, as stored in a `native-*.json` file.
+///
+/// To check an adapter, derive the signing payload from
+/// `native_unsigned_bytes_hex` under `chain_profile` and compare it with
+/// `signing_payload` and its canonical encoding. The conformance tests also
+/// compare against the reference library named in `differential`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeVector {
+    /// Unique, descriptive vector name within its file.
     pub name: String,
+    /// Adapter id from the adapter manifest, such as `evm`.
     pub adapter_id: String,
+    /// Adapter version from the manifest; a change fails conformance.
     pub adapter_version: String,
+    /// Hex of the adapter's verifier build hash.
     pub verifier_build_hash_hex: String,
     /// Chain profile the payload was produced under.
     pub chain_profile: Value,
     /// Structured description of the unsigned transaction / message.
     pub input: Value,
+    /// Hex of the unsigned transaction or message bytes.
     pub native_unsigned_bytes_hex: String,
     /// `NativeSigningPayload` JSON exactly as the adapter derived it.
     pub signing_payload: Value,
+    /// Hex of the canonical CBOR encoding of `signing_payload`.
     pub signing_payload_canonical_cbor_hex: String,
     /// Independent implementation the payload is cross-checked against.
     pub differential: String,
 }
 
-/// Re-derived content of a domain vector.
+/// One super wallet derivation vector (`vectors/super-wallet.json`; not
+/// audited; never use with real funds).
+///
+/// Use: an independent implementation of the super wallet user share
+/// derives, from `canonical_address` and `share_secret_hex`, every other
+/// field and compares hex strings. The conformance test
+/// `super_wallet_vectors_match_an_independent_derivation` does this with
+/// SHA-256, SHA-512 and curve25519 arithmetic only, and the generator
+/// builds the file with the real `oic-crypto-provider` and
+/// `oic-crypto-provider-frost-ed25519` functions. Scalars are 32-byte
+/// little-endian; points are compressed Edwards-Y; `H_c(tag, fields)` is
+/// `SHA-512(lp(tag) || lp("ed25519") || lp(field)...)` reduced mod the group
+/// order, with `lp` a 4-byte big-endian length prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperWalletVector {
+    /// Unique name of the case within the file.
+    pub name: String,
+    /// The enrollment wallet `W`'s canonical address (EVM lowercase `0x`
+    /// hex, Solana base58).
+    pub canonical_address: String,
+    /// `passkey-prf` (32-byte PRF output) or `wallet-signature` (the
+    /// deterministic signature of the enrollment message).
+    pub share_source: String,
+    /// The share secret `s` the source produced, hex.
+    pub share_secret_hex: String,
+    /// `SHA-256("SW/root/v1" || canonical_address)`.
+    pub root_id_hex: String,
+    /// `SHA-256("SW/prf/v1" || root_id)`.
+    pub prf_salt_hex: String,
+    /// `a_u = H_c("SW/share/v1", root_id, share_secret)`.
+    pub a_u_hex: String,
+    /// `A_u = a_u*G`.
+    pub user_point_hex: String,
+    /// `tau_u = H_c("SW/tweak/v1", root_id)`.
+    pub tau_u_hex: String,
+    /// `tau_u*G`.
+    pub tau_point_hex: String,
+    /// An example network key `X_net` (a fixed test point).
+    pub network_key_hex: String,
+    /// `X_u = A_u + X_net + tau_u*G`, the user's address key.
+    pub address_key_hex: String,
+}
+
+/// Re-derived content of a domain vector, returned by [`compute`]. Compare
+/// each field with the matching [`DomainVector`] field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Computed {
+    /// Canonical CBOR bytes of the encoded type.
     pub canonical: Vec<u8>,
+    /// The producer's hash of the input.
     pub hash: Hash32,
+    /// Identifier derived from the hash, where the protocol derives one.
     pub derived_id: Option<String>,
     /// JSON form of the encoded value; [`decode`] of `canonical` must equal it.
     pub encoded_json: Value,
     /// Name of the producing function.
     pub producer: &'static str,
+    /// Name of the canonically encoded type; pass it to [`decode`].
     pub encoded_type: &'static str,
 }
 
 /// Every field of [`PolicyBundle`] except `administrative_signatures`
-/// (owned mirror of `oic_policy_kernel::PolicyBundleUnsigned`).
+/// (owned mirror of `oic_policy_kernel::PolicyBundleUnsigned`). [`decode`]
+/// returns this form for `PolicyBundleUnsigned`; fields match the kernel's
+/// signed view one for one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyBundleUnsignedOwned {
     pub policy_id: PolicyId,
@@ -153,6 +252,7 @@ fn is_zero(v: &u64) -> bool {
 
 /// Every field of [`CounterpartyDestination`] except
 /// `administrative_signatures` (owned mirror of `oic_policy_kernel::DestinationUnsigned`).
+/// [`decode`] returns this form for `DestinationUnsigned`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationUnsignedOwned {
     pub destination_id: DestinationId,
@@ -166,7 +266,8 @@ pub struct DestinationUnsignedOwned {
     pub activation_epoch: Epoch,
 }
 
-/// Owned mirror of `oic_policy_kernel::PreviewCommitment`.
+/// Owned mirror of `oic_policy_kernel::PreviewCommitment`, the preimage of
+/// the preview hash. [`decode`] returns this form for `PreviewCommitment`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewCommitmentOwned {
     pub candidate_id: CandidateId,
@@ -176,7 +277,8 @@ pub struct PreviewCommitmentOwned {
 }
 
 /// Every field of [`AuditEventBody`] except `event_id` (owned mirror of the
-/// private `EventIdPreimage` in `oic-audit`).
+/// private `EventIdPreimage` in `oic-audit`). [`decode`] returns this form
+/// for `AuditEventIdPreimage`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEventIdPreimageOwned {
     pub sequence: u64,
@@ -191,7 +293,9 @@ pub struct AuditEventIdPreimageOwned {
 
 /// `(prefix, parts)` preimage of an authority-assigned identifier.
 pub type ReservationIdPreimage = (String, (OperationFamilyId, CandidateId, u32));
+/// `(prefix, intent_id)` preimage of an operation family id.
 pub type FamilyIdPreimage = (String, IntentId);
+/// `(prefix, reservation_id)` preimage of an issuance id.
 pub type IssuanceIdPreimage = (String, ReservationId);
 /// `("session-abort", session_id)` preimage of the signer abort sentinel.
 pub type SessionAbortPreimage = (String, SigningSessionId);
@@ -211,6 +315,7 @@ fn to_json<T: Serialize>(v: &T) -> OicResult<Value> {
 }
 
 /// `"<prefix>-" || hex(hash[..16])`, the authority and audit identifier form.
+/// Use it to check a vector's `derived_id` from its `hash_hex`.
 pub fn id_from_hash(prefix: &str, h: &Hash32) -> String {
     format!("{prefix}-{}", hex::encode(&h.0[..16]))
 }
@@ -291,6 +396,14 @@ fn event_id_view(b: &AuditEventBody) -> AuditEventIdPreimageOwned {
 /// `DestinationUnsigned`, `PreviewCommitment`) and its owned mirror encode
 /// identically, and that the producer hash equals the generic
 /// `SHA256(domain || canonical)`.
+///
+/// How to call it: pass a vector's `domain`, `type`, and `input`, then
+/// compare the result with `canonical_cbor_hex`, `hash_hex`, and
+/// `derived_id`. An unknown `(domain, type)` pair or input JSON that does not
+/// parse as `type` is `InvalidRequest`; a mirror that encodes differently
+/// from its borrowed view or a producer hash that differs from the generic
+/// hash is an error. `domain_vectors_reencode_to_the_recorded_bytes_and_hashes`
+/// in `tests/conformance.rs` runs it over every committed vector.
 pub fn compute(domain: &str, type_name: &str, input: &Value) -> OicResult<Computed> {
     use local_domains as l;
     use oic_domain_types::domains as d;
@@ -454,6 +567,10 @@ fn dec<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> OicResult<Value> {
 
 /// Strictly decode `canonical` as the vector's encoded type and return the
 /// JSON form of the decoded value.
+///
+/// Pass [`Computed::encoded_type`] (or a vector's `encoded_type`). Decoding
+/// is strict: non-canonical bytes are refused. An unknown type name is
+/// `InvalidRequest`. `domain_vectors_decode_back_to_the_input` shows it.
 pub fn decode(encoded_type: &str, canonical: &[u8]) -> OicResult<Value> {
     match encoded_type {
         "AuthorizationEnvelopeBody" => dec::<AuthorizationEnvelopeBody>(canonical),
@@ -496,6 +613,10 @@ pub fn decode(encoded_type: &str, canonical: &[u8]) -> OicResult<Value> {
 /// Build a complete [`DomainVector`] from an input value, checking that the
 /// hash the caller obtained directly from the typed object (`expected_hash`)
 /// equals what [`compute`] derives from the JSON form.
+///
+/// The generator calls it for every fixture; a mismatch is an `Internal`
+/// error naming the vector, which means the JSON form loses information.
+/// `ed25519` is left `None` for the caller to fill.
 pub fn make_vector<T: Serialize>(name: &str, domain: &str, type_name: &str, input: &T, expected_hash: Hash32) -> OicResult<DomainVector> {
     let input = to_json(input)?;
     let c = compute(domain, type_name, &input)?;
@@ -516,7 +637,9 @@ pub fn make_vector<T: Serialize>(name: &str, domain: &str, type_name: &str, inpu
     })
 }
 
-/// Pretty JSON with a trailing newline, the on-disk vector form.
+/// Pretty JSON with a trailing newline, the on-disk vector form. The
+/// generator writes files with it and the conformance test compares the
+/// committed files with it byte for byte.
 pub fn to_file_json<T: Serialize>(v: &T) -> OicResult<String> {
     let mut s = serde_json::to_string_pretty(v).map_err(json_err)?;
     s.push('\n');

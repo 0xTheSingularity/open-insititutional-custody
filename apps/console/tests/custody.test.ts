@@ -1,3 +1,6 @@
+// The custody bridge (`src/lib/custody-server.ts`) against a fake loopback
+// custody API: exact JSON, idempotency, refusals, and no blind retries.
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import {
   createServer,

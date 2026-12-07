@@ -31,3 +31,9 @@ oic-chain-simulator = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
 ed25519-dalek = { workspace = true }
 tempfile = { workspace = true }
+oic-webauthn = { workspace = true }
+oic-at-rest = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+base64 = "0.22"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }

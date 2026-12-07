@@ -24,9 +24,13 @@
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+/// Key of the 32-byte genesis checkpoint digest.
 pub const KEY_CHAIN_IDENTIFIER: &str = "chain_identifier";
+/// Key of the u64 current epoch.
 pub const KEY_EPOCH: &str = "epoch";
+/// Key of the u64 reference gas price, in MIST per unit.
 pub const KEY_REFERENCE_GAS_PRICE: &str = "reference_gas_price";
+/// Key of the u64 gas budget, in MIST, the builder offers.
 pub const KEY_GAS_BUDGET: &str = "gas_budget";
 
 /// Head view; never used to finalize.
@@ -56,17 +60,25 @@ pub fn signed_tx_key(candidate_id: &str, revision: u32) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectOwner {
+    /// Owned by an address; gas coins must be owned by the wallet address.
     Address(Bytes),
+    /// Owned by another object.
     Object(Bytes),
+    /// A shared object; never accepted as gas.
     Shared { initial_shared_version: u64 },
+    /// An immutable object.
     Immutable,
 }
 
 /// The live version of one object at the evidence checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectEvidence {
+    /// Live version; the transaction's object reference must use it, or it is
+    /// stale.
     pub version: u64,
+    /// Live object digest (32 bytes).
     pub digest: Bytes,
+    /// Current owner.
     pub owner: ObjectOwner,
     /// Full Move type, such as [`SUI_COIN_TYPE`].
     pub object_type: String,
@@ -78,14 +90,18 @@ pub struct ObjectEvidence {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxLookup {
+    /// No such transaction is known at the evidence checkpoint.
     NotFound,
+    /// The transaction executed (successfully or not).
     Executed(TxObservation),
 }
 
 /// An executed transaction's effects summary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Checkpoint the transaction was included in.
     pub checkpoint: u64,
+    /// Digest of that checkpoint.
     pub checkpoint_digest: Bytes,
     /// `true` when the effects status is success. A failed transaction still
     /// consumes its gas objects and charges gas but moves no funds.

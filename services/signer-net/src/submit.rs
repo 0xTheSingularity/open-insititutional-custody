@@ -234,7 +234,9 @@ impl ProposalClient {
 /// reached over channel 12.
 #[derive(Clone)]
 pub enum Submitter {
+    /// This node is a D2 replica: queue on its own proposer.
     Replica(Proposer),
+    /// This node is a gateway: send to a replica over channel 12.
     Gateway(ProposalClient),
 }
 

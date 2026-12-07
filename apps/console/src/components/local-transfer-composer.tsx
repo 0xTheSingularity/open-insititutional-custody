@@ -37,6 +37,13 @@ import {
   type PendingIntent,
 } from "@/lib/custody-draft";
 
+/**
+ * Create one local custody transfer intent. Builds it with `prepareIntent`,
+ * keeps it in `localStorage` as the pending record before sending, sends it
+ * with the intent id as idempotency key, and after an unknown outcome
+ * matches saved records with `sameIntent` instead of offering a new payment.
+ * `records` supplies existing references so duplicates are refused.
+ */
 export function LocalTransferComposer({
   catalog,
   status,

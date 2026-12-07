@@ -18,19 +18,27 @@ pub struct AuthorityState {
     pub commit_sequence: u64,
     /// Active administratively-signed policy bundle.
     pub policy: Option<PolicyBundle>,
+    /// Epoch of the active policy.
     pub policy_epoch: Epoch,
+    /// Hash of the active policy.
     pub policy_hash: Hash32,
+    /// Vault and global freezes.
     pub freeze: FreezeState,
+    /// Every reservation ever made, by id.
     pub reservations: BTreeMap<ReservationId, ReservationRecord>,
     /// Native resource -> family holding it. Replacement candidates in one family share a lock (§9.4).
     pub resource_locks: BTreeMap<NativeResource, OperationFamilyId>,
+    /// Operation families, by id.
     pub families: BTreeMap<OperationFamilyId, FamilyRecord>,
     /// Candidate -> family; a candidate can never move between families.
     pub candidates: BTreeMap<CandidateId, OperationFamilyId>,
+    /// Committed releases, by issuance id.
     pub issuance: BTreeMap<IssuanceId, IssuanceRecord>,
     /// Settled debits with settlement timestamps.
     pub ledger: Vec<LedgerEntry>,
+    /// Idempotency records for intent registration.
     pub idempotency: BTreeMap<IdempotencyKey, IdempotencyRecord>,
+    /// Registered intents, by id.
     pub intents: BTreeMap<IntentId, IntentRecord>,
     /// Enabled by the first admin-quorum credential enrollment. Absent legacy
     /// state retains its original encoding/hash and trusted-kernel contract.
@@ -58,32 +66,45 @@ pub struct AuthorityState {
 /// narrowing policy activated in the meantime discards it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledPolicy {
+    /// The signed widening bundle.
     pub bundle: PolicyBundle,
+    /// Its policy hash.
     pub policy_hash: Hash32,
+    /// When it was scheduled.
     pub scheduled_at: UnixSeconds,
+    /// Earliest time `Authority::activate_scheduled_policy` applies it.
     pub activates_at: UnixSeconds,
     /// Commit sequence of the scheduling transaction (its audit receipt).
     pub commit_sequence: u64,
 }
 
+/// What a freeze covers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreezeScope {
+    /// One vault, `vault_id`.
     Vault { vault_id: VaultId },
+    /// Every vault.
     Global,
 }
 
+/// One freeze in force: when, by whom, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeRecord {
     /// The freeze's ordered commit point. Releases committed before it stand.
     pub at_commit_sequence: u64,
+    /// The responder who froze.
     pub by: CredentialId,
+    /// The responder's stated reason.
     pub reason: String,
 }
 
+/// All freezes in force. A vault is blocked by the global freeze or its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeState {
+    /// Per-vault freezes.
     pub frozen_vaults: BTreeMap<VaultId, FreezeRecord>,
+    /// The global freeze, if any.
     pub global_freeze: Option<FreezeRecord>,
     /// Bumped on every freeze/unfreeze; carried in receipts.
     pub freeze_epoch: Epoch,
@@ -94,6 +115,7 @@ impl FreezeState {
     pub fn blocking(&self, vault_id: &VaultId) -> Option<&FreezeRecord> {
         self.global_freeze.as_ref().or_else(|| self.frozen_vaults.get(vault_id))
     }
+    /// The freeze recorded for exactly `scope`, or `None`.
     pub fn record(&self, scope: &FreezeScope) -> Option<&FreezeRecord> {
         match scope {
             FreezeScope::Global => self.global_freeze.as_ref(),
@@ -102,13 +124,18 @@ impl FreezeState {
     }
 }
 
+/// Why a reservation was aborted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AbortReason {
+    /// Aborted on request before any release.
     BeforeIssuance,
+    /// Its approval deadline passed before release.
     ApprovalExpired,
 }
 
+/// Where a reservation is in its life: reserved, released, then settled or
+/// invalidated, or aborted before release.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReservationState {
@@ -130,6 +157,8 @@ impl ReservationState {
     pub fn is_active(&self) -> bool {
         matches!(self, ReservationState::Reserved | ReservationState::Released { .. })
     }
+    /// Whether a signature may exist: released, settled, or invalidated after
+    /// release. Such a reservation cannot be aborted without chain evidence.
     pub fn possibly_issued(&self) -> bool {
         matches!(self, ReservationState::Released { .. } | ReservationState::Settled { .. } | ReservationState::Invalidated { issuance_id: Some(_) })
     }
@@ -146,14 +175,23 @@ pub enum ExposureClaimMode {
     MutuallyExclusiveWithFamily { resource: NativeResource },
 }
 
+/// Everything the authority keeps about one reservation. Read it with
+/// `Authority::reservation`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationRecord {
+    /// The reservation as returned to the caller.
     pub reservation: Reservation,
+    /// Its current state.
     pub state: ReservationState,
+    /// How its exposure combines with family siblings.
     pub claim_mode: ExposureClaimMode,
+    /// The intent it executes.
     pub intent_id: IntentId,
+    /// The policy rule that allowed it.
     pub rule_id: String,
+    /// The envelope body it binds; release must name the same.
     pub envelope_body_hash: Hash32,
+    /// The signing session it binds; release must name the same.
     pub signer_session_id: SigningSessionId,
     /// Latest chain-facing lifecycle for this candidate.
     pub candidate_lifecycle: LifecycleState,
@@ -175,42 +213,64 @@ fn is_initial_epoch(epoch: &Epoch) -> bool {
     *epoch == Epoch::default()
 }
 
+/// One candidate in an operation family.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyCandidate {
+    /// The candidate.
     pub candidate_id: CandidateId,
+    /// Its revision.
     pub candidate_revision: u32,
+    /// Its reservation.
     pub reservation_id: ReservationId,
+    /// Whether a signature for it may exist.
     pub possibly_issued: bool,
 }
 
+/// One operation family: every candidate built for an intent and the
+/// family's lifecycle. Read it with `Authority::family`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyRecord {
+    /// The intent.
     pub intent_id: IntentId,
+    /// The intent's vault.
     pub vault_id: VaultId,
+    /// Candidates in reservation order.
     pub candidates: Vec<FamilyCandidate>,
+    /// The family's lifecycle state.
     pub lifecycle: LifecycleState,
     /// Set by conflicting chain evidence; nothing is released while quarantined.
     pub quarantined: bool,
 }
 
+/// Which budget an exposure charges: an asset's outflow or a network's native
+/// fees.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetKey {
+    /// Outflow of one asset.
     Asset {
+        /// The asset.
         asset_id: AssetId,
     },
     /// Fees are reserved and settled separately, in native units (§5.3).
     NativeFee {
+        /// The fee network.
         network_id: NetworkId,
     },
 }
 
+/// One settled debit, counted in rolling windows by its settlement time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
+    /// The vault debited.
     pub vault_id: VaultId,
+    /// The budget charged.
     pub budget: BudgetKey,
+    /// The settled amount.
     pub amount: Amount,
+    /// Settlement time.
     pub at: UnixSeconds,
+    /// The reservation that settled.
     pub reservation_id: ReservationId,
 }
 
@@ -218,22 +278,33 @@ pub struct LedgerEntry {
 /// canonical request body hash is stored alongside and compared.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct IdempotencyKey {
+    /// The caller's institution.
     pub institution_id: InstitutionId,
+    /// The API route, such as the intent registration route.
     pub route: String,
+    /// The client-supplied idempotency key.
     pub key: String,
 }
 
+/// What an idempotency key was first used for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdempotencyRecord {
+    /// Hash of the first request body; a different body conflicts.
     pub request_hash: Hash32,
+    /// The intent it registered.
     pub intent_id: IntentId,
+    /// That intent's family.
     pub operation_family_id: OperationFamilyId,
 }
 
+/// A registered intent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentRecord {
+    /// Its intent hash.
     pub intent_hash: Hash32,
+    /// Its operation family.
     pub operation_family_id: OperationFamilyId,
+    /// Its vault.
     pub vault_id: VaultId,
 }
 
@@ -326,6 +397,7 @@ impl AuthorityState {
         self.resource_locks.retain(|res, fam| fam != family_id || active.contains(res));
     }
 
+    /// Whether any reservation in the family is reserved or released.
     pub fn has_active_reservations(&self, family_id: &OperationFamilyId) -> bool {
         self.reservations.values().any(|r| r.state.is_active() && &r.reservation.operation_family_id == family_id)
     }

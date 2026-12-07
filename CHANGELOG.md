@@ -32,6 +32,18 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Super wallet user share on threshold ECDSA (cggmp24; not audited; never
+  use with real funds): `Cggmp24Secp256k1Provider` implements
+  `start_user_signing_session` for EVM and Bitcoin P2WPKH, with user
+  registration, per-user aux generation, rotation and a committee reshare
+  that keeps every address; the user side is `Cggmp24UserSigner`, which
+  needs an identity key (`set_identity_key`) that validators pin like a
+  peer's, so a bad partial from the user is named too. It also implements
+  `user_address_key`. `oic_adapter_bitcoin::exit` builds the pre-signed 24 h
+  nLockTime exit sweep. The acceptance tests (about 40 minutes) are
+  `#[ignore]`d in the default run and run in the new CI job "ECDSA
+  user-share acceptance". See
+  `docs/super-wallet-ecdsa-user-share.md`.
 - Signer network: a local emergency halt is signed by an administrator of
   the signer's own trust domain, not a separate operator key; `operator.pub`
   is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one
@@ -61,7 +73,7 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   bridge relays channel 21. `Outbound` gained a `channel` field.
   `FrostEd25519Provider::dkg_abort` drops an in-progress DKG.
   The dealing encryption is this repository's own construction and needs
-  specialist cryptography review.
+  specialist cryptography review by Naman.
 - Signer network: `oic-node provision` no longer generates the chain key.
   Run `oic-node ceremony --base <topology>` once the topology converges: the
   running signers generate it over `mpc.ceremony` and the development admins

@@ -12,8 +12,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum WitnessMessage {
+    /// A signed authorization-state authority checkpoint.
     AuthorityCheckpoint(SignedCheckpoint),
+    /// A signed audit checkpoint and the bridging events since the witness's last
+    /// one (see `oic_audit::compare_checkpoints`); every bridge event's detail
+    /// must be empty.
     AuditCheckpoint { checkpoint: AuditCheckpoint, bridge: Vec<AuditEvent> },
+    /// A verifier's signed attestation.
     Attestation(Box<VerificationAttestation>),
 }
 

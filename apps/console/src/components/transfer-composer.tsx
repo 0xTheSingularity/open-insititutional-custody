@@ -28,6 +28,8 @@ import { SampleFreshness } from "@/components/treasury";
 import { parseDecimalUnits } from "@/lib/amount";
 import type { SampleTreasury } from "@/lib/sample-treasury";
 
+/** Hosted-sample transfer form: shows what a request would contain against
+ * the sample treasury; it never submits anything. */
 export function TransferComposer({ treasury }: { treasury: SampleTreasury }) {
   const search = useSearchParams();
   const backFilters = new URLSearchParams();

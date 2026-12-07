@@ -2,6 +2,8 @@ import { notFound } from "next/navigation";
 import Console from "../../console";
 import { sampleTreasury } from "@/lib/sample-treasury";
 
+/** `/transfers/<id>`: 404 for an id that is malformed, or not a sample
+ * transfer in demo mode; otherwise renders {@link Console}. */
 export default async function TransferPage({
   params,
 }: {

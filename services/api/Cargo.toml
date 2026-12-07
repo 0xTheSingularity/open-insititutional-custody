@@ -25,6 +25,7 @@ rusqlite = { version = "=0.38.0", features = ["bundled"] }
 reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
+rand.workspace = true
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
 ed25519-dalek.workspace = true

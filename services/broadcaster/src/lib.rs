@@ -30,6 +30,18 @@
 //!   `Authority` ([`Broadcaster`]) or a channel-12 RPC client on a gateway.
 //! * [`SubmissionStore`] has in-memory and append-only fsynced JSON-lines
 //!   file implementations.
+//!
+//! How to use it: build a [`Broadcaster`] (or [`ChainBroadcaster`]) over the
+//! authority, a [`SubmissionStore`] and a clock; call
+//! [`Broadcaster::register_network`] once per chain profile with its pinned
+//! adapter and a [`ChainClient`]; then `submit` each verified signed
+//! transaction and `poll` until the lifecycle is terminal. After a restart
+//! call `recover`, then `resolve_unknown` for each family it returns. The
+//! simulator clients in this crate exist for tests and the local stack.
+//! `tests/evm.rs::evm_submitted_included_finalized_settles_exposure` shows the
+//! happy path, `tests/evm.rs::crash_before_ack_reopens_as_submission_unknown_then_resolves`
+//! the crash path, and `tests/solana.rs`, `tests/bitcoin_xrpl.rs` and
+//! `tests/cosmos_move.rs` the same on the other chain families.
 
 mod broadcaster;
 mod client;

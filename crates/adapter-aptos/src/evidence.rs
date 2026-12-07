@@ -28,9 +28,13 @@
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+/// Key of the 1-byte chain id the node reports.
 pub const KEY_CHAIN_ID: &str = "chain_id";
+/// Key of the ledger timestamp, in seconds, that expiration is measured from.
 pub const KEY_LEDGER_TIMESTAMP: &str = "ledger_timestamp";
+/// Key of the u64 gas unit price, in octas, the builder offers.
 pub const KEY_GAS_UNIT_PRICE: &str = "gas_unit_price";
+/// Key of the u64 maximum gas units the builder allows.
 pub const KEY_MAX_GAS_AMOUNT: &str = "max_gas_amount";
 
 /// Head view; never used to finalize.
@@ -66,19 +70,25 @@ pub struct AccountEvidence {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxLookup {
+    /// No such transaction is committed at the evidence ledger version.
     NotFound,
+    /// The transaction is committed (successfully or not).
     Committed(TxObservation),
 }
 
 /// A committed transaction's outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Ledger version the transaction was committed at.
     pub version: u64,
+    /// Hash of the block that contains it.
     pub block_hash: Bytes,
     /// `vm_status == "Executed successfully"`. A failed transaction still
     /// consumes its sequence number and charges gas but moves no funds.
     pub success: bool,
+    /// Gas units used.
     pub gas_used: u64,
+    /// Octas charged per gas unit.
     pub gas_unit_price: u64,
 }
 

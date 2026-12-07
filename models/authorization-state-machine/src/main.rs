@@ -2,9 +2,16 @@
 //! missed reachability target panics with an explanation/counterexample.
 //! Stateright counts the initial state at depth 1 and does not evaluate the
 //! cutoff frontier: cutoff N checks paths of at most N-2 actions.
+//!
+//! Usage: `oic-model-authorization-state [--depth N] [--replication-depth N]`
+//! (defaults 10 and 11; `--depth=N` also works). Prints one line per passed
+//! check and the replication witnesses, then the model's assumptions. An
+//! unknown argument or `--help` prints a message and exits 2.
 
 use std::process::ExitCode;
 
+/// Parse `--depth` and `--replication-depth`; `Err` holds the message to
+/// print before exiting 2.
 fn parse_depths() -> Result<(usize, usize), String> {
     let mut depth = 10usize;
     let mut replication_depth = 11usize;

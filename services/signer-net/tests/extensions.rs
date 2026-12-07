@@ -85,6 +85,7 @@ fn roster(world: &World) -> (SignedRoster, AdminTrust) {
             address: listeners[n].local_addr().unwrap(),
             peer_class: if role == Role::Extension { PeerClass::Secondary } else { PeerClass::Primary },
             participant_keys: BTreeMap::new(),
+            required_attestation: None,
             approved_build_hashes: Vec::new(),
             signer_instance_generation: Epoch(0),
         })

@@ -1,3 +1,17 @@
+/**
+ * The console's same-origin request boundary, shared by `src/proxy.ts` and
+ * both API route handlers.
+ *
+ * Returns true only when the `Host` is `127.0.0.1` or `localhost` on the
+ * console port (`OIC_CONSOLE_ORIGIN`, default 4174), any `Origin` matches
+ * that host, the request is not `Sec-Fetch-Site: cross-site`, and every
+ * method other than GET/HEAD carries `X-OIC-Console: 1`. With `demo` (the
+ * hosted sample) any host is accepted, but `Origin` must still match it.
+ * This blocks DNS rebinding and CSRF from browsers; it is not
+ * authentication, and local processes can still reach the server.
+ * Test: "direct API calls reject cross-origin access, DNS rebinding, and
+ * CSRF without writing" in `tests/console.test.ts`.
+ */
 export function consoleRequestAllowed(request: Request, demo = false): boolean {
   const port =
     new URL(process.env.OIC_CONSOLE_ORIGIN ?? "http://127.0.0.1:4174").port ||

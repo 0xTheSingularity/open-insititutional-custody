@@ -9,6 +9,8 @@
  */
 import type { Capability, Principal } from "./auth";
 
+/** A refused or unacknowledged console request; `status` is undefined when
+ * no reply arrived, so the write's outcome is unknown. */
 export class ConsoleRequestError extends Error {
   constructor(
     message: string,
@@ -18,6 +20,8 @@ export class ConsoleRequestError extends Error {
   }
 }
 
+/** Call `/console-api/v1/<path>` and return the parsed JSON reply as `T`.
+ * The reply is not validated; callers trust only what the server checks. */
 export async function consoleApi<T>(
   path: string,
   method = "GET",

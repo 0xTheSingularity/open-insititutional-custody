@@ -1,4 +1,10 @@
 // Illustrative read models only. These are not custody API responses or signed evidence.
+/**
+ * Fixed sample data for the hosted public sample (`OIC_CONSOLE_DEMO=1`).
+ * `server.ts` returns {@link sampleTreasury} in the setup snapshot only in
+ * demo mode, and every page labels it as a sample. Never add private data,
+ * keys, or credentials here.
+ */
 export type SampleAsset = {
   symbol: string;
   decimals: number;
@@ -7,6 +13,7 @@ export type SampleAsset = {
   asset_identity: "native";
 };
 
+/** One illustrative transfer with its approvals, fees, and timeline. */
 export type SampleTransfer = {
   id: string;
   reference: string;
@@ -26,6 +33,7 @@ export type SampleTransfer = {
   timeline: { time: string; title: string; detail: string }[];
 };
 
+/** The whole sample: holdings, transfers, and a fixed as-of time. */
 export type SampleTreasury = {
   source: "illustrative_fixtures";
   as_of: string;
@@ -60,6 +68,7 @@ const evmDestination = "0xde709f2102306220921060314715629080e2fb77";
 const solSource = "11111111111111111111111111111111";
 const solDestination = "Vote111111111111111111111111111111111111111";
 
+/** The sample the hosted deployment serves; reloads never advance it. */
 export const sampleTreasury: SampleTreasury = {
   source: "illustrative_fixtures",
   as_of: "2026-10-20T14:12:00Z",

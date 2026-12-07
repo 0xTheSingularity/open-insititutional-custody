@@ -120,15 +120,26 @@ impl SuiNetworkBinding {
 /// into the envelope through the decoded-operation hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiNativeDetail {
+    /// Sui transaction digest of the candidate; it becomes the chain transaction
+    /// id.
     pub transaction_digest: Hash32,
+    /// Sender address (32 bytes); must be the wallet's.
     pub sender: Bytes,
+    /// Recipient address (32 bytes); must be the registered destination.
     pub recipient: Bytes,
+    /// Amount split off the gas coin and transferred, in MIST.
     pub amount_mist: u64,
     /// `(object_id, version)` of every gas coin, in transaction order.
     pub gas_coins: Vec<(Bytes, u64)>,
+    /// Gas owner; must equal the sender (sponsored gas is refused).
     pub gas_owner: Bytes,
+    /// Gas price in MIST per unit; at least the evidence reference gas price.
     pub gas_price: u64,
+    /// Gas budget in MIST; non-zero, and the gas coins must cover amount plus
+    /// budget.
     pub gas_budget: u64,
+    /// Last epoch the transaction is valid in; at least the evidence epoch and at
+    /// most `max_expiration_epochs` past it.
     pub expiration_epoch: u64,
 }
 

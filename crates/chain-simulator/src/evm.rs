@@ -71,15 +71,25 @@ use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// Chain id of [`EvmSimConfig::default`].
 pub const DEFAULT_CHAIN_ID: u64 = 31_337;
+/// `chain_profile_id` of [`EvmSimulator::profile`] and of every bundle.
 pub const CHAIN_PROFILE_ID: &str = "evm-devsim-v1";
 /// Honest evidence source id.
 pub const SOURCE_ID: &str = "devsim-evm";
+/// Blocks behind the head that count as finalized by default.
 pub const DEFAULT_FINALITY_DEPTH: u64 = 2;
+/// Commitment of bundles read at the finalized block; the profile's
+/// `finality_commitment`.
 pub const FINALITY_COMMITMENT: &str = "finalized";
+/// Commitment of bundles read at the head block.
 pub const LATEST_COMMITMENT: &str = "latest";
+/// Gas a native transfer to an account without code uses.
 pub const GAS_NATIVE_TRANSFER: u64 = 21_000;
+/// Gas a successful registered ERC-20 `transfer` uses; a lower gas limit runs
+/// out of gas.
 pub const GAS_ERC20_TRANSFER: u64 = 51_000;
+/// Gas a reverted call uses.
 pub const GAS_REVERTED_CALL: u64 = 21_000;
 /// Gas a successful ERC-20 `approve(address,uint256)` uses.
 pub const GAS_ERC20_APPROVE: u64 = 46_000;
@@ -124,13 +134,21 @@ pub fn parse_tx_id(id: &ChainTxId) -> OicResult<[u8; 32]> {
 // public data
 // ---------------------------------------------------------------------------
 
+/// Settings for [`EvmSimulator::new`]. Start from `EvmSimConfig::default()` or
+/// [`EvmSimConfig::with_seed`]; two simulators with the same config and the
+/// same script produce identical blocks (test
+/// `deterministic_for_same_seed_and_script`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmSimConfig {
     /// Seeds the faucet key and the genesis hash.
     pub seed: [u8; 32],
+    /// EIP-155 chain id; transactions for another id are refused.
     pub chain_id: u64,
+    /// Blocks behind the head that count as finalized; at least 1.
     pub finality_depth: u64,
+    /// Initial base fee per gas, in wei.
     pub base_fee: u128,
+    /// Initial priority fee per gas, in wei, reported as evidence.
     pub priority_fee: u128,
 }
 
@@ -147,42 +165,66 @@ impl Default for EvmSimConfig {
 }
 
 impl EvmSimConfig {
+    /// Default config with another seed (another faucet key and genesis hash).
     pub fn with_seed(seed: [u8; 32]) -> Self {
         EvmSimConfig { seed, ..Default::default() }
     }
 }
 
+/// One account at the head, as [`EvmSimulator::account`] returns it.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EvmAccount {
+    /// Native balance, in wei.
     pub balance: u128,
+    /// Next nonce.
     pub nonce: u64,
+    /// Code; empty for an EOA.
     pub code: Vec<u8>,
 }
 
+/// A registered ERC-20, as [`EvmSimulator::erc20_info`] returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Erc20Info {
+    /// Contract address.
     pub address: Address,
+    /// Symbol given at deployment.
     pub symbol: String,
+    /// Decimals given at deployment.
     pub decimals: u8,
+    /// Total supply, in base units.
     pub total_supply: u128,
 }
 
+/// One log a transaction emitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmLog {
+    /// Emitting contract.
     pub address: Address,
+    /// Topics; topic 0 is the event signature hash.
     pub topics: Vec<[u8; 32]>,
+    /// Non-indexed data.
     pub data: Vec<u8>,
 }
 
+/// Receipt of an included transaction; read it with
+/// [`EvmSimulator::receipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmReceipt {
+    /// Transaction hash.
     pub tx_hash: [u8; 32],
+    /// Inclusion height.
     pub block_height: u64,
+    /// Inclusion block hash.
     pub block_hash: [u8; 32],
+    /// Position in the block.
     pub tx_index: u32,
+    /// False for a revert; a reverted transaction still pays gas.
     pub success: bool,
+    /// Gas used.
     pub gas_used: u64,
+    /// `min(max_fee, base_fee + priority)`, or the legacy gas price.
     pub effective_gas_price: u128,
+    /// Logs, in emission order.
     pub logs: Vec<EvmLog>,
 }
 
@@ -193,38 +235,60 @@ impl EvmReceipt {
     }
 }
 
+/// A transaction as included in an [`EvmBlock`]; indexers scan these for
+/// deposits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmIncludedTx {
+    /// Transaction hash.
     pub hash: [u8; 32],
+    /// Recovered sender.
     pub from: Address,
+    /// Call target.
     pub to: Address,
+    /// Sender nonce.
     pub nonce: u64,
+    /// Wei sent.
     pub value: u128,
+    /// Calldata.
     pub data: Vec<u8>,
+    /// Signed bytes as submitted.
     pub signed_bytes: Vec<u8>,
+    /// Receipt.
     pub receipt: EvmReceipt,
 }
 
 /// Out-of-band setup operation recorded in a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvmSystemOp {
+    /// [`EvmSimulator::deploy_erc20`].
     DeployErc20 { address: Address, symbol: String, decimals: u8, holder: Address, supply: u128 },
+    /// [`EvmSimulator::install_code`].
     InstallCode { address: Address, code: Vec<u8> },
 }
 
+/// A mined block; read it with [`EvmSimulator::block`] or from
+/// [`EvmSimulator::mine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmBlock {
+    /// Block height.
     pub height: u64,
+    /// Block hash ([`crate::block_hash`]).
     pub hash: [u8; 32],
+    /// Parent block hash.
     pub parent_hash: [u8; 32],
     /// Reorg counter at the time the block was mined (0 before any reorg).
     pub fork: u64,
+    /// Base fee in force when it was mined.
     pub base_fee: u128,
+    /// Clock time when it was mined.
     pub timestamp: UnixSeconds,
+    /// Setup operations recorded in this block.
     pub system_ops: Vec<EvmSystemOp>,
+    /// Included transactions, in order.
     pub transactions: Vec<EvmIncludedTx>,
 }
 
+/// Which block an [`EvmEvidenceQuery`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EvmCommitment {
     /// Head block, `commitment = "latest"`.
@@ -237,17 +301,24 @@ pub enum EvmCommitment {
 /// Signed bytes of a possibly-issued candidate (`signed_tx:<cand>:<rev>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedTxItem {
+    /// Candidate id.
     pub candidate_id: String,
+    /// Candidate revision.
     pub revision: u32,
+    /// Signed transaction bytes.
     pub signed_bytes: Vec<u8>,
 }
 
 /// One call to estimate gas for (the `gas_estimate` evidence item).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmGasCall {
+    /// Caller.
     pub from: Address,
+    /// Call target.
     pub to: Address,
+    /// Wei sent.
     pub value: u128,
+    /// Calldata.
     pub data: Vec<u8>,
 }
 
@@ -260,6 +331,7 @@ pub struct EvmGasCall {
 /// then pass it to [`EvmSimulator::evidence`].
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EvmEvidenceQuery {
+    /// Read at the head (`latest`) or the finalized block.
     pub commitment: EvmCommitment,
     /// `nonce:<sender>`
     pub senders: Vec<Address>,
@@ -279,16 +351,22 @@ pub struct EvmEvidenceQuery {
 }
 
 impl EvmEvidenceQuery {
+    /// A query at the head block.
     pub fn latest() -> Self {
         Self::default()
     }
+    /// A query at the finalized block; use it for `observe` finality and
+    /// `prove_invalidation`.
     pub fn finalized() -> Self {
         EvmEvidenceQuery { commitment: EvmCommitment::Finalized, ..Default::default() }
     }
+    /// Add `nonce:<a>`.
     pub fn sender(mut self, a: Address) -> Self {
         self.senders.push(a);
         self
     }
+    /// Add `code:<a>` and `code_bytes:<a>`; include the sender (which must have no
+    /// code) and any ERC-20 contract.
     pub fn contract(mut self, a: Address) -> Self {
         self.contracts.push(a);
         self
@@ -312,13 +390,18 @@ impl EvmEvidenceQuery {
         self.gas_call = Some(call);
         self
     }
+    /// Add `tx:<hash>`.
     pub fn tx(mut self, hash: [u8; 32]) -> Self {
         self.tx_hashes.push(hash);
         self
     }
+    /// [`Self::tx`] from a `0x` hex id; `InvalidRequest` when it is not 32 bytes
+    /// of hex.
     pub fn tx_id(self, id: &ChainTxId) -> OicResult<Self> {
         Ok(self.tx(parse_tx_id(id)?))
     }
+    /// Add `signed_tx:<candidate_id>:<revision>`, which `prove_invalidation` needs
+    /// for every possibly issued candidate.
     pub fn signed(mut self, candidate_id: impl Into<String>, revision: u32, signed_bytes: Vec<u8>) -> Self {
         self.signed_txs.push(SignedTxItem { candidate_id: candidate_id.into(), revision, signed_bytes });
         self
@@ -890,6 +973,17 @@ pub fn address_of(sk: &SigningKey) -> OicResult<Address> {
 // ---------------------------------------------------------------------------
 
 /// Simulated EVM chain. `Send + Sync`; share it with `Arc`.
+///
+///
+/// How to use it: create one with [`EvmSimulator::new`], enrol
+/// [`EvmSimulator::profile`], credit accounts with [`EvmSimulator::fund`] and
+/// [`EvmSimulator::mine`], build evidence with [`EvmSimulator::evidence`] and
+/// an [`EvmEvidenceQuery`], [`EvmSimulator::submit`] signed bytes, mine, and
+/// query again at the finalized block to observe finality.
+/// `tests/evm.rs` (`native_transfer_end_to_end_included_then_finalized`,
+/// `erc20_transfer_end_to_end_with_transfer_log`) shows the loop with the
+/// real EVM adapter; the other tests there cover replacement, fee spikes,
+/// reorgs and lying sources.
 pub struct EvmSimulator {
     inner: Mutex<Inner>,
     clock: SimClock,
@@ -946,14 +1040,17 @@ impl EvmSimulator {
         Ok(EvmSimulator { inner: Mutex::new(inner), clock, faucet, faucet_address })
     }
 
+    /// The config this simulator was created with.
     pub fn config(&self) -> EvmSimConfig {
         lock(&self.inner).cfg.clone()
     }
 
+    /// The shared clock; advance it to age evidence.
     pub fn clock(&self) -> &SimClock {
         &self.clock
     }
 
+    /// The chain id.
     pub fn chain_id(&self) -> u64 {
         lock(&self.inner).cfg.chain_id
     }
@@ -975,6 +1072,7 @@ impl EvmSimulator {
         }
     }
 
+    /// Address of the simulator-held faucet EOA.
     pub fn faucet_address(&self) -> Address {
         self.faucet_address
     }
@@ -1114,22 +1212,26 @@ impl EvmSimulator {
         Ok(())
     }
 
+    /// Height, hash and `latest` commitment of the head block.
     pub fn head(&self) -> StateReference {
         let g = lock(&self.inner);
         let b = g.head();
         StateReference { height: b.height, hash: Bytes(b.hash.to_vec()), commitment: LATEST_COMMITMENT.to_string() }
     }
 
+    /// Height of the highest finalized block.
     pub fn finalized_height(&self) -> u64 {
         lock(&self.inner).finalized
     }
 
+    /// Height, hash and `finalized` commitment of the finalized block.
     pub fn finalized(&self) -> StateReference {
         let g = lock(&self.inner);
         let b = &g.blocks[g.finalized as usize];
         StateReference { height: b.height, hash: Bytes(b.hash.to_vec()), commitment: FINALITY_COMMITMENT.to_string() }
     }
 
+    /// The canonical block at `height`, if mined.
     pub fn block(&self, height: u64) -> Option<EvmBlock> {
         lock(&self.inner).blocks.get(usize::try_from(height).ok()?).cloned()
     }
@@ -1173,18 +1275,23 @@ impl EvmSimulator {
         v.into_iter().map(|p| tx_id(&p.hash)).collect()
     }
 
+    /// Account `a` at the head working state (default when absent).
     pub fn account(&self, a: &Address) -> EvmAccount {
         lock(&self.inner).state.account(a)
     }
 
+    /// Native balance of `a` at the head, in wei.
     pub fn balance(&self, a: &Address) -> u128 {
         lock(&self.inner).state.balance(a)
     }
 
+    /// Next nonce of `a` at the head.
     pub fn nonce(&self, a: &Address) -> u64 {
         lock(&self.inner).state.nonce(a)
     }
 
+    /// Token balance of `holder` at the head; `NotFound` when `token` is not a
+    /// registered ERC-20.
     pub fn erc20_balance(&self, token: &Address, holder: &Address) -> OicResult<u128> {
         let g = lock(&self.inner);
         let t = g
@@ -1195,6 +1302,7 @@ impl EvmSimulator {
         Ok(t.balances.get(holder).copied().unwrap_or(0))
     }
 
+    /// Details of a registered ERC-20, or `None`.
     pub fn erc20_info(&self, token: &Address) -> Option<Erc20Info> {
         let g = lock(&self.inner);
         g.state.tokens.get(token).map(|t| Erc20Info { address: *token, symbol: t.symbol.clone(), decimals: t.decimals, total_supply: t.total_supply })
@@ -1222,6 +1330,7 @@ impl EvmSimulator {
         Ok(())
     }
 
+    /// Make `source` honest again.
     pub fn clear_lies(&self, source: &EvidenceSourceId) {
         lock(&self.inner).lies.remove(source.as_str());
     }

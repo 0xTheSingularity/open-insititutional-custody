@@ -5,6 +5,9 @@
 //! hashes. [`IndependentVerifier::approve`] re-renders from the same inputs,
 //! requires the result to equal what the approver confirmed, and only then
 //! signs an [`ApprovalGrant`] binding exactly that object.
+//!
+//! See `tests/display.rs` for the full flow and `tests/common/mod.rs` for how
+//! the inputs are built.
 
 use crate::display::*;
 use crate::grants::sign_grant;
@@ -19,32 +22,55 @@ use std::sync::Arc;
 /// but none is trusted on its say-so: the policy is quorum-verified, the
 /// candidate bytes are decoded by the pinned adapter, the evidence is bound
 /// by hash, and every cross-reference between the objects is checked.
+///
+/// Pass the same inputs to [`IndependentVerifier::render`] and then to
+/// [`IndependentVerifier::approve`].
 #[derive(Clone, Copy, Debug)]
 pub struct DisplayInputs<'a> {
+    /// The intent being approved.
     pub intent: &'a Intent,
+    /// The built candidate whose native bytes are decoded.
     pub candidate: &'a Candidate,
+    /// The intent's chain wallet; its address must derive from `key`.
     pub wallet: &'a ChainWallet,
+    /// The wallet's key descriptor at the wallet's key epoch.
     pub key: &'a KeyDescriptor,
+    /// The intent's vault; it must name `policy`.
     pub vault: &'a Vault,
+    /// The registry asset the intent names.
     pub asset: &'a Asset,
+    /// The registry destination and version the intent names; it must carry
+    /// an administrative quorum.
     pub destination: &'a CounterpartyDestination,
+    /// The vault's policy; it must carry an administrative quorum.
     pub policy: &'a PolicyBundle,
+    /// The evidence bundle whose hash the candidate commits to.
     pub evidence: &'a EvidenceBundle,
 }
 
 /// The verifier an independently distributed approval client embeds: pinned
 /// adapters, enrolled chain profiles, and the administrative roster whose
 /// quorum activates policies.
+///
+/// Build it once with [`IndependentVerifier::new`], then call
+/// [`render`](Self::render) and [`approve`](Self::approve) per intent.
 #[derive(Clone)]
 pub struct IndependentVerifier {
+    /// Pinned adapters by id; a chain profile whose adapter is missing is
+    /// `UnsupportedCapability`.
     pub adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
+    /// Chain profiles this client accepts; any other is `ScopeMismatch`.
     pub chain_profiles: Vec<ChainProfile>,
+    /// Administrator credentials whose signatures activate policies and
+    /// register destinations.
     pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// How many distinct `admin_keys` must have signed a policy or destination.
     pub admin_quorum: u8,
 }
 
 /// Fields a bounded template lets the builder fill, per pinned adapter:
 /// EVM `[EvmNonce, EvmFeeFields, EvmGasLimit]`, Solana `[SolanaRecentBlockhash]`.
+/// Any other adapter fails with `UnsupportedCapability`.
 pub fn fillable_fields_for(adapter_id: &AdapterId) -> OicResult<Vec<FillableField>> {
     match adapter_id.as_str() {
         oic_adapter_evm::ADAPTER_ID => Ok(vec![FillableField::EvmNonce, FillableField::EvmFeeFields, FillableField::EvmGasLimit]),
@@ -68,6 +94,8 @@ fn scope_check(ok: bool, what: &str) -> OicResult<()> {
 }
 
 impl IndependentVerifier {
+    /// Bundle the pinned adapters, enrolled profiles, and admin roster.
+    /// Never fails; inputs are checked on each [`render`](Self::render).
     pub fn new(
         adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
         chain_profiles: Vec<ChainProfile>,
@@ -92,6 +120,10 @@ impl IndependentVerifier {
     /// warning, every other adapter check still runs (against a copy of the
     /// destination record whose address is the decoded one), and
     /// [`approve`](Self::approve) refuses to sign.
+    ///
+    /// Show every entry of the display's `warnings` to the approver. See
+    /// `evm_native_display_and_exact_grant`, `solana_spl_display`, and
+    /// `warnings_for_stale_evidence_and_nonstandard_assets` in `tests/display.rs`.
     pub fn render(&self, inputs: &DisplayInputs<'_>, now: UnixSeconds) -> OicResult<ApprovalDisplay> {
         Ok(self.analyse(inputs, now)?.display)
     }
@@ -290,6 +322,13 @@ impl IndependentVerifier {
     /// The grant scope is `ExactCandidate { candidate_id, candidate_revision,
     /// preview_hash }` in exact mode or `BoundedDirectTransfer { template }`
     /// in bounded mode (fillable fields per [`fillable_fields_for`]).
+    ///
+    /// `credential` is the approver's credential id, role, and Ed25519 key;
+    /// the grant expires at `now + ttl_seconds`. Errors from re-rendering are
+    /// the same as [`render`](Self::render); a zero or overflowing TTL is
+    /// `InvalidRequest`. See `edited_or_swapped_display_is_refused`,
+    /// `a34_c15_decoded_recipient_differs_from_registry`, and
+    /// `ttl_must_be_positive` in `tests/display.rs`.
     pub fn approve(
         &self,
         display: &ApprovalDisplay,

@@ -41,8 +41,9 @@
 //!    effects;
 //! 2. the **evidence source** that produces [`oic_domain_types::EvidenceBundle`]s
 //!    in exactly the item formats the pinned adapters (`oic-adapter-evm`,
-//!    `oic-adapter-solana`, `oic-adapter-cosmos`, `oic-adapter-sui`,
-//!    `oic-adapter-aptos`) consume; and
+//!    `oic-adapter-solana`, `oic-adapter-bitcoin`, `oic-adapter-xrpl`,
+//!    `oic-adapter-cosmos`, `oic-adapter-sui`, `oic-adapter-aptos`)
+//!    consume; and
 //! 3. a **block/effects feed** an indexer can scan for deposits, including
 //!    reorgs/forks that change canonicality.
 //!
@@ -53,6 +54,26 @@
 //! Block / slot hashes are `SHA256(parent_hash || height_be || tx_id_0 || ... ||
 //! tx_id_n [|| fork_be])`, where the fork counter is appended only once the
 //! chain has been reorganised at least once (see [`block_hash`]).
+//!
+//! ## How to use it
+//!
+//! 1. Share one [`SimClock`] and create a simulator from its config, such
+//!    as `EvmSimulator::new(EvmSimConfig::default(), clock.clone())`.
+//! 2. Enrol the simulator's profile (it lists only the
+//!    `DevelopmentSimulator` trust level) and fund wallets from the faucet;
+//!    mine or advance once so the funding is included.
+//! 3. Ask for evidence with the module's query type (`EvmEvidenceQuery`,
+//!    `SolanaEvidenceQuery`, ...), build and sign with the real adapter,
+//!    `submit` the signed bytes, and mine.
+//! 4. Read evidence at the finality view and call the adapter's `observe`.
+//!    `set_lie` makes a named source report a false observation (A30);
+//!    the EVM and Bitcoin simulators also `reorg`, and Solana `fork`s.
+//!
+//! Each chain's `tests/<chain>.rs` in this crate runs that loop end to end
+//! against the real adapter; `tests/evm.rs` and `tests/solana.rs` also check
+//! determinism for one seed, sharing across threads, and conflicting
+//! sources. `services/local-stack` wires the simulators into the
+//! development stack.
 
 pub mod bitcoin;
 pub mod aptos;

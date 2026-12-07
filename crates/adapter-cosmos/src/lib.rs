@@ -119,16 +119,28 @@ impl CosmosNetworkBinding {
 /// into the envelope through the decoded-operation hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CosmosNativeDetail {
+    /// SHA-256 of the `SignDoc` bytes: the digest the key signs.
     pub sign_doc_sha256: Hash32,
+    /// `SignDoc.chain_id`; equals the profile binding's `chain_id`.
     pub chain_id: String,
+    /// Sender's account number from `account:` evidence.
     pub account_number: u64,
+    /// Sender's sequence; must be the account's next sequence in evidence.
     pub sequence: u64,
+    /// Sender bech32 address; must be the wallet's.
     pub from_address: String,
+    /// Recipient bech32 address; must be the registered destination.
     pub to_address: String,
+    /// Sent denom; always the profile's native denom.
     pub denom: String,
+    /// Fee offered, in the native denom.
     pub fee_amount: Amount,
+    /// Gas limit written into `Fee`; non-zero.
     pub gas_limit: u64,
+    /// Height after which the transaction can no longer be included; above the
+    /// evidence height and at most `max_timeout_blocks` past it.
     pub timeout_height: u64,
+    /// `type_url` of every body message; only one `MsgSend` is accepted.
     pub message_type_urls: Vec<String>,
 }
 

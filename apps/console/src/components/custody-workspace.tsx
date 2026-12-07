@@ -134,6 +134,14 @@ function DownloadLink({
   );
 }
 
+/**
+ * Live operator sections against the local custody API (local mode only).
+ * Loads the catalog, status, intents, and operations through the custody
+ * bridge, validates each with `custody-model.ts`, reports whether the bridge
+ * answered through `onConnection`, and renders the section for `pathname`.
+ * Bump `refreshKey` to reload. Actions follow `principal`'s capabilities;
+ * the server enforces them again.
+ */
 export function CustodyWorkspace({
   principal,
   pathname,

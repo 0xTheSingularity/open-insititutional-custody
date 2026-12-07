@@ -9,6 +9,14 @@
 //! admin keys, and stages it in every node directory. The operator then
 //! restarts the fleet onto it.
 //!
+//! How to roll: stop the fleet (at least the witness and the authority),
+//! wait at least one second (the epoch activates at the current whole
+//! second and old-epoch observations must be strictly earlier), then run
+//! this. The staged epoch activates at once, so a witness
+//! still running on the old epoch would journal checkpoints observed after
+//! that activation, and on restart its replay refuses them as "observation
+//! used a superseded roster". `tests/topology.rs` stops every node first.
+//!
 //! Development honesty: the admin keys live in `admin-ceremony/` only
 //! because `provision` created this topology on one machine. Production
 //! admins are people with their own credentials, and
@@ -22,6 +30,12 @@ use oic_membership::{roster_hash, Activation, SignedRoster};
 use oic_domain_types::*;
 use std::path::Path;
 
+/// Stage the next roster epoch for the topology under `base` (the
+/// `provision --out` directory), dated `now`. Run by `oic-node readmit
+/// --base <dir>` while the signers are stopped; restart every node
+/// afterwards. Fails when a node directory, the admin keys under
+/// `admin-ceremony/` or a signer's durable store cannot be read. Shown by
+/// `tests/topology.rs::provisioned_topology_converges_across_real_processes`.
 pub fn readmit(base: &Path, now: UnixSeconds) -> OicResult<()> {
     let roster: SignedRoster = files::read_canonical(&base.join("node-0"), "roster.bin")?;
     let prior_hash = roster_hash(&roster.body)?;

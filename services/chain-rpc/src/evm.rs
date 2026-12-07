@@ -40,10 +40,14 @@ const OP_GAS_PRICE_ORACLE: Address = [
 ];
 
 /// Configuration for [`EvmRpcClient::connect`].
+///
+/// Start from [`EvmRpcConfig::development`] and override fields as needed.
 pub struct EvmRpcConfig {
+    /// JSON-RPC HTTP URL of the node. May embed an API key; errors redact it.
     pub url: String,
     /// Evidence source identity recorded in bundles and movements.
     pub source_id: EvidenceSourceId,
+    /// Human-readable name recorded in the profile.
     pub display_name: String,
     /// End-to-end timeout for each RPC call.
     pub timeout: Duration,
@@ -119,10 +123,15 @@ impl EvmRpcClient {
         self.genesis_hash
     }
 
+    /// The node's `eth_chainId`, as bound into [`Self::profile`].
     pub fn chain_id(&self) -> u64 {
         self.chain_id
     }
 
+    /// The chain profile to enroll for this node: profile id
+    /// [`CHAIN_PROFILE_ID`], the EVM adapter, type-2 transactions, the node's
+    /// `finalized` tag as finality commitment, and the network binding read
+    /// at [`Self::connect`].
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),

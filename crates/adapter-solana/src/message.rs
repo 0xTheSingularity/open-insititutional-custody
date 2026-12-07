@@ -24,11 +24,15 @@ pub const PACKET_DATA_SIZE: usize = 1232;
 pub const MAX_ACCOUNTS: usize = 64;
 /// High bit of the first message byte marks a versioned message.
 pub const MESSAGE_VERSION_PREFIX: u8 = 0x80;
+/// Length of an Ed25519 signature.
 pub const SIGNATURE_LEN: usize = 64;
 
+/// Wire version of a message: legacy (no prefix) or v0 (`0x80` prefix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MessageVersion {
+    /// A legacy message.
     Legacy,
+    /// A v0 message, which may load accounts from lookup tables.
     V0,
 }
 
@@ -50,35 +54,55 @@ impl MessageVersion {
     }
 }
 
+/// The three header counts that give each static key its signer and
+/// writable permissions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct MessageHeader {
+    /// Number of leading static keys that must sign.
     pub num_required_signatures: u8,
+    /// How many of those signers are read-only.
     pub num_readonly_signed_accounts: u8,
+    /// How many of the trailing non-signer static keys are read-only.
     pub num_readonly_unsigned_accounts: u8,
 }
 
+/// One instruction with accounts given as indexes into the message's
+/// resolved account list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct CompiledInstruction {
+    /// Index of the program to invoke.
     pub program_id_index: u8,
+    /// Indexes of the accounts it receives, in order.
     pub accounts: Vec<u8>,
+    /// Instruction data.
     pub data: Vec<u8>,
 }
 
+/// One v0 lookup: indexes into an on-chain address lookup table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct AddressTableLookup {
+    /// Lookup table address.
     pub account_key: Pubkey,
+    /// Table indexes loaded as writable.
     pub writable_indexes: Vec<u8>,
+    /// Table indexes loaded as read-only.
     pub readonly_indexes: Vec<u8>,
 }
 
 /// A decoded legacy or v0 message. `address_table_lookups` is always empty for legacy.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
+    /// Wire version.
     pub version: MessageVersion,
+    /// Header counts.
     pub header: MessageHeader,
+    /// Static account keys; the first is the fee payer.
     pub account_keys: Vec<Pubkey>,
+    /// Blockhash that bounds the message's lifetime.
     pub recent_blockhash: [u8; 32],
+    /// Instructions in execution order.
     pub instructions: Vec<CompiledInstruction>,
+    /// Lookup table loads (v0 only).
     pub address_table_lookups: Vec<AddressTableLookup>,
 }
 
@@ -140,10 +164,12 @@ impl Message {
         self.address_table_lookups.iter().map(|l| l.writable_indexes.len() + l.readonly_indexes.len()).sum()
     }
 
+    /// Static keys plus lookup-resolved accounts; at most [`MAX_ACCOUNTS`].
     pub fn num_total_accounts(&self) -> usize {
         self.account_keys.len() + self.num_lookup_accounts()
     }
 
+    /// Number of accounts loaded as writable from lookup tables.
     pub fn num_lookup_writable(&self) -> usize {
         self.address_table_lookups.iter().map(|l| l.writable_indexes.len()).sum()
     }
@@ -321,13 +347,17 @@ impl Message {
 /// A signed (or partially signed) transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
+    /// One signature per required signer, in static key order.
     pub signatures: Vec<[u8; SIGNATURE_LEN]>,
+    /// The decoded message.
     pub message: Message,
     /// Exact serialized message bytes (the signed payload).
     pub message_bytes: Vec<u8>,
 }
 
 impl Transaction {
+    /// Serialize `shortvec(n) || signatures || message_bytes`, the wire form
+    /// [`Transaction::decode`] reads back.
     pub fn encode(signatures: &[[u8; SIGNATURE_LEN]], message_bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + signatures.len() * SIGNATURE_LEN + message_bytes.len());
         push_len(&mut out, signatures.len());

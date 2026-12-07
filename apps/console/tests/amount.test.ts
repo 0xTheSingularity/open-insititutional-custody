@@ -1,3 +1,5 @@
+// Exact decimal parsing in `src/lib/amount.ts`.
+// Run with `npm test` from `apps/console`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseDecimalUnits } from "../src/lib/amount";

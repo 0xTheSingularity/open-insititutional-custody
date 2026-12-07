@@ -37,6 +37,7 @@ fn follower_config(
         genesis_state: ReplicatedState::default(),
         minimum_floor: floor,
         local_now: oic_domain_types::UnixSeconds(context.current().duration_since(UNIX_EPOCH).unwrap().as_secs()),
+        storage_key: None,
     }
 }
 

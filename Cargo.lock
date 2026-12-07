@@ -906,6 +906,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitcoinconsensus"
+version = "0.106.0+26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e12cba9cce5043cdda968e07b9df6d05ec6b0b38aa27a9a40bb575cf3e521ae9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2036,6 +2045,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptoki"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cryptoki-sys",
+ "libloading",
+ "log",
+ "secrecy",
+]
+
+[[package]]
+name = "cryptoki-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2269,6 +2300,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "der_derive",
+ "flagset",
+ "pem-rfc7468",
  "zeroize",
 ]
 
@@ -2280,6 +2314,17 @@ checksum = "a878c850e9e421b20262e9b41f9c860e4785fa07541c266b62ff9d1ef998a80a"
 dependencies = [
  "const-oid 0.10.2",
  "zeroize",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2515,6 +2560,7 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
+ "pem-rfc7468",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
@@ -2770,6 +2816,12 @@ name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flex-error"
@@ -3920,6 +3972,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4584,6 +4646,7 @@ dependencies = [
 name = "oic-crypto-provider"
 version = "0.1.0"
 dependencies = [
+ "bs58",
  "oic-domain-types",
  "serde",
  "sha2 0.10.9",
@@ -4595,10 +4658,18 @@ dependencies = [
 name = "oic-crypto-provider-cggmp24-secp256k1"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "bitcoin",
+ "bitcoinconsensus",
  "cggmp24",
  "chacha20poly1305 0.10.1",
+ "ed25519-dalek",
  "generic-ec-zkp",
  "k256 0.13.4",
+ "oic-adapter-api",
+ "oic-adapter-bitcoin",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4609,6 +4680,8 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
  "zeroize",
 ]
 
@@ -4620,6 +4693,7 @@ dependencies = [
  "ed25519-dalek",
  "k256 0.13.4",
  "oic-adapter-evm",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4641,7 +4715,9 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "curve25519-dalek 4.1.3",
  "ed25519-dalek",
+ "frost-core",
  "frost-ed25519",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4654,6 +4730,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4678,6 +4755,7 @@ dependencies = [
  "bincode",
  "bitcoin",
  "cosmos-sdk-proto",
+ "curve25519-dalek 4.1.3",
  "ed25519-dalek",
  "hex",
  "jsonschema",
@@ -4696,6 +4774,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-crypto-provider-dev",
+ "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
  "oic-one-time-state-ledger",
  "oic-policy-kernel",
@@ -4711,6 +4790,22 @@ dependencies = [
  "solana-signer",
  "solana-transaction",
  "sui-sdk-types",
+]
+
+[[package]]
+name = "oic-key-protection-pkcs11"
+version = "0.1.0"
+dependencies = [
+ "cryptoki",
+ "oic-at-rest",
+ "oic-authorization-state",
+ "oic-crypto-provider",
+ "oic-crypto-provider-frost-ed25519",
+ "oic-domain-types",
+ "parking_lot",
+ "rand 0.8.8",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -4835,6 +4930,7 @@ dependencies = [
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-crypto-provider",
@@ -4877,6 +4973,7 @@ dependencies = [
  "oic-service-reconciler",
  "oic-signer",
  "parking_lot",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -4983,11 +5080,13 @@ dependencies = [
 name = "oic-service-coordinator"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-chain-simulator",
@@ -5001,9 +5100,13 @@ dependencies = [
  "oic-service-authority-rpc",
  "oic-service-builder",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "parking_lot",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]
@@ -5063,6 +5166,7 @@ dependencies = [
  "oic-crypto-provider",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
+ "oic-key-protection-pkcs11",
  "oic-membership",
  "oic-node",
  "oic-one-time-state-ledger",
@@ -5073,6 +5177,7 @@ dependencies = [
  "oic-service-signer-net",
  "oic-service-witness",
  "oic-signer",
+ "oic-tee-attestation",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -5264,6 +5369,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-tee-attestation"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "ed25519-dalek",
+ "hex",
+ "oic-canonical-encoding",
+ "oic-crypto-provider",
+ "oic-domain-types",
+ "oic-membership",
+ "oic-tee-attestation",
+ "p384",
+ "serde",
+ "sha2 0.10.9",
+ "x509-cert",
+]
+
+[[package]]
 name = "oic-user-share"
 version = "0.1.0"
 dependencies = [
@@ -5424,6 +5547,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "p384"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
+dependencies = [
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5520,6 +5655,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83a0692ec44e4cf1ef28ca317f14f8f07da2d95ec3fa01f86e4467b725e60917"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
 ]
 
 [[package]]
@@ -6657,6 +6801,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "semver"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6852,6 +7005,17 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -7600,7 +7764,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -7746,6 +7910,27 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "tokio"
@@ -8613,6 +8798,20 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
+]
+
+[[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "sha1",
+ "signature 2.2.0",
+ "spki 0.7.3",
+ "tls_codec",
 ]
 
 [[package]]

@@ -72,7 +72,9 @@ user + {V0, V1}.
 
 What this does **not** show: that the composition keeps cggmp24's
 properties. It is new usage outside the analysis of the CGGMP24 paper and
-needs specialist review together with the exact cggmp24 release.
+needs specialist review by Naman together with the exact cggmp24 release.
+The provider now builds this set for every user signature
+([the ECDSA user share](super-wallet-ecdsa-user-share.md)).
 
 ## 2. Paillier and ring-Pedersen aux info per party
 
@@ -154,13 +156,21 @@ Prime generation time varies widely because it searches for safe primes at
 random. In WebAssembly the signature from the run was accepted by `k256`
 under `X_u`.
 
-## 4. Moving `x_net` to a new validator set without changing `X_net` (design for review, not shipped)
+## 4. Moving `x_net` to a new validator set without changing `X_net` (implemented for review, not declared)
 
 cggmp24 0.7.0 has no key refresh or resharing: its `key_refresh` module only
 regenerates aux info. RFC 0001 §6.1 and §7.4 allow refresh or resharing only
 through a reviewed backend protocol, so the construction below is **a design
-for review**. It is not in any crate and no provider declares
-`supports_refresh`.
+for review** by Naman. It is now implemented in
+`crates/crypto-provider-cggmp24-secp256k1/src/user_share.rs`
+(`reshare_deal`, `reshare_start`, `run_reshare`) so that the super wallet
+user share survives a committee change. The reshare also carries each
+user's rotation offset. Test
+`ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares`
+reshares a 5-of-7 key to 5-of-9. The cggmp24 provider does not declare
+`supports_refresh` (only FROST Ed25519 does, see
+`docs/share-refresh-and-repair.md`), and the validator-only signing path
+does not use the reshare.
 
 ### The prototype
 
@@ -197,19 +207,40 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
   unchanged: the probe composed a valid ad-hoc key from departed V1, V2 and
   the user. Resharing therefore requires departed validators to erase their
   shares; that cannot be enforced cryptographically.
-* The prototype has no complaint round, no protection against a dealer that
-  sends inconsistent shares to different members beyond each member's own
-  Feldman check, and no agreement step on the set of accepted dealers.
+* The prototype and the implementation have no complaint round, no
+  protection against a dealer that sends inconsistent shares to different
+  members beyond each member's own Feldman check, and no agreement step on
+  the set of accepted dealers.
 
 ## Still open
 
-* **ECDSA user share in the provider.** The user's share `a_u`, the point
-  `A_u` and its registration proof exist in `oic_user_share::secp256k1`,
-  which links no signing backend. A user-party signing session (the
-  FROST work's `CryptoProvider::start_user_signing_session` and `UserParty`)
-  is not implemented for cggmp24. The ECDSA version also needs the per-user
-  aux run of section 2, which FROST does not have.
-* **Identifiable abort.** cggmp24 does not implement it: a bad partial
-  signature fails aggregation without naming the sender.
-* **Review** of the ad-hoc composition (section 1), validator prime reuse
-  across groups (section 2), and the resharing design (section 4).
+* **ECDSA user share in the provider: implemented, not audited.**
+  `start_user_signing_session` now works for both secp256k1 schemes, with
+  the per-user aux run of section 2, rotation and resharing. See
+  [the ECDSA user share](super-wallet-ecdsa-user-share.md) for how to use
+  it, its tests, and what still differs from FROST.
+* **Two registration formats, to be made one.** `oic_user_share::secp256k1`
+  links no signing backend. It holds the share `a_u`, the point `A_u` and
+  the proof of knowledge in the format that ETO's consensus checks pin: the
+  curve id `secp256k1` for both ECDSA schemes, and a 64-byte proof
+  `c || s` under the tag `SW/pok/secp256k1/v1`. The provider's registration
+  (`Cggmp24Secp256k1Provider::register_user`) uses one curve id for each
+  scheme and a 65-byte proof `R || s` under the tag
+  `SW/schnorr/secp256k1/v1`. Each verifier refuses a registration made for
+  the other, so a wallet registered at ETO cannot yet be registered with
+  the provider.
+* **Identifiable abort (narrowed, gap 0001-15).** cggmp24 0.7.0 does not
+  implement it. The provider now signs every round message and partial
+  signature with the sender's Ed25519 identity key and names the sender of
+  a bad partial signature (checked alone against its signed round-3
+  values, `attribution::partial_signature_culprits`) and of a message whose
+  proof cggmp24 rejects. User-party sessions get the same attribution: the
+  user signs with its own identity key, and a bad partial from the user or
+  a validator is named (test
+  `a_bad_partial_signature_in_a_user_session_names_exactly_its_sender`).
+  Still unattributed: a round-3 `delta_j` or `S_j` inconsistent with the
+  sender's secrets ("Delta != G * delta"), which needs the CGGMP paper's
+  extra proofs. Not audited; never use with real funds.
+* **Review by Naman** of the ad-hoc composition (section 1), validator prime
+  reuse across groups (section 2), and the resharing design and code
+  (section 4).

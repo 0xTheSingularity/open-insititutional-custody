@@ -18,6 +18,9 @@ import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import type { Snapshot } from "@/lib/contracts";
 
+/** First-run setup checklist: name the workspace with `onCreate`, then
+ * follow the step links, such as the address inventory. `disabled` blocks
+ * saving. */
 export function SetupView({
   snapshot,
   disabled,

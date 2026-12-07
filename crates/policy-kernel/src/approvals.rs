@@ -12,20 +12,30 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproverCredential {
+    /// The credential named in grants.
     pub credential_id: CredentialId,
+    /// The person behind the credential; distinct-person rules use it.
     pub person_id: CredentialId,
+    /// The approval-only key that signs grants.
     pub verifying_key: ApproverKey,
+    /// The approval role this credential may use.
     pub role: ApprovalRole,
 }
 
+/// How an approver signs grants: an Ed25519 key, or an enrolled WebAuthn ES256
+/// credential checked with `oic_webauthn`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum ApproverKey {
+    /// Pure Ed25519 over the grant signing hash.
     Ed25519(VerifyingKey),
+    /// A WebAuthn ES256 passkey whose challenge is the grant signing hash.
     WebAuthn {
         /// Compressed SEC1 only, so equivalent encodings cannot alias a key.
         public_key_sec1: Bytes,
+        /// Relying party id the authenticator data must hash to.
         rp_id: String,
+        /// Exact origins the client data may name.
         allowed_origins: Vec<String>,
         /// Authenticated BE must equal the value established at enrollment.
         /// Enrollment/attestation policy is outside assertion verification.
@@ -49,6 +59,9 @@ impl From<VerifyingKey> for ApproverKey {
 }
 
 impl ApproverCredential {
+    /// Check an enrollment before storing it: valid identifiers, a non-weak
+    /// Ed25519 key, or a valid WebAuthn key, RP, origins, and 16-byte AAGUID.
+    /// Failures are `InvalidRequest`.
     pub fn validate(&self) -> OicResult<()> {
         if CredentialId::new(self.credential_id.as_str()).is_none() || CredentialId::new(self.person_id.as_str()).is_none() {
             return Err(OicError::invalid_request("invalid approval credential or person identity"));

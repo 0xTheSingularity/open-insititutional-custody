@@ -1,6 +1,30 @@
+//! # oic-service-signer-core
+//!
 //! Signer-core owns participant authentication keys and chain shares. The net
 //! process gets only named-recipient MPC frames and release-gated public results.
 //! Gateway requests cannot supply the core clock or sign arbitrary messages.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it: fill a [`CoreConfig`] from the node's provisioned files and
+//! call [`SignerCore::open`] with the `oic_signer::Signer`, the participant
+//! key and a clock (add [`SignerCore::with_finalized_log`] for D2). Serve it
+//! to the co-located net process with [`ipc::Server::bind`] and
+//! [`ipc::Server::serve`]; the net process talks to it through
+//! [`ipc::Client`]. Gateway session controls arrive at
+//! [`SignerCore::control`], peer MPC frames at [`SignerCore::deliver`], and the
+//! net process drains frames to send with [`SignerCore::outbound_at`]. A
+//! coordinator drives a networked core through [`remote::RemoteSigner`].
+//! `oic-node run` (signer role) spawns the core as its own process.
+//!
+//! What it refuses: `open` refuses a node that is not an admitted signer with
+//! this participant key and generation (`PeerNotAdmitted` / `StaleGeneration`),
+//! an unlisted verifier build (`UnsupportedCapability`), an audit key reused
+//! for another purpose (`InvalidRequest`), and a halt file below
+//! `minimum_halt_sequence` (`RecoveryRequired`). Tests: `tests/network.rs`
+//! (`frost_private_ipc_to_native_solana_with_reordered_rounds`,
+//! `tampered_open_and_gateway_mpc_forgery_produce_no_output`, the
+//! `local_halt_*` cases, `core_refuses_to_start_on_an_unlisted_build`) and
+//! `tests/finalized.rs` for the D2 path.
 
 pub mod ceremony;
 pub mod ipc;
@@ -12,7 +36,8 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use oic_audit::{AuditLog, FileAuditLog};
 use oic_authorization_state::Clock;
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
-use oic_crypto_provider::{PeerMessage, ProtocolStep};
+use oic_crypto_provider::{is_user_participant, user_key_network, user_participant_id, PeerMessage, ProtocolStep, UserKeyId};
+use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, USER_PROTOCOL_VERSION};
 use oic_domain_types::*;
 use oic_membership::{roster_hash, validate_roster, AdminTrust, CommitteeKind, Role, SignedRoster};
 use oic_peer_wire::{ExpectedPeerMessage, FrameKind, MessageScope, SessionControl, SessionReply, SessionResult, SignedPeerMessage, MAX_BODY_LEN};
@@ -32,11 +57,20 @@ const HALT_DOMAIN: &str = "OIC/NODE_HALT/v1";
 /// administrators of this node's own trust domain, with public keys from
 /// `admins`; there is no separate operator key (RFC 0003 §10.1).
 pub struct CoreConfig {
+    /// This node's roster id; it must be an admitted signer.
     pub node_id: NodeId,
+    /// The active signed roster.
     pub roster: SignedRoster,
+    /// The roster it replaced, for the linked-epoch and fencing checks;
+    /// `None` at genesis.
     pub previous_roster: Option<SignedRoster>,
+    /// Administrator trust the roster is validated against; also the keys
+    /// that verify halt commands.
     pub admins: AdminTrust,
+    /// The roster hash the trusted authority committed (or the genesis
+    /// ceremony hash); `open` validates the roster against it.
     pub committed_roster_hash: Hash32,
+    /// File holding the latest applied halt command (created on first halt).
     pub halt_state_path: PathBuf,
     /// The highest halt sequence the halt issuer delivered to this node, read
     /// from a floor the issuer retains outside this node's storage (for
@@ -53,8 +87,11 @@ pub struct CoreConfig {
 /// (20 for `mpc.sign`, [`CEREMONY_CHANNEL`] for `mpc.ceremony`).
 /// These bytes have exactly one permitted recipient. No general serde/debug.
 pub struct Outbound {
+    /// The only node allowed to receive `frame`.
     pub to: NodeId,
+    /// Transport channel to send it on.
     pub channel: u64,
+    /// The signed peer-wire frame.
     pub frame: Vec<u8>,
 }
 
@@ -65,6 +102,8 @@ struct NetworkSession {
     key_id: KeyId,
     key_epoch: Epoch,
     backend: String,
+    /// `frost-ed25519/2`, or `frost-ed25519-user/1` for a user-key session.
+    protocol: &'static str,
     participants: Vec<ParticipantId>,
     payload: NativeSigningPayload,
     deadline: UnixSeconds,
@@ -107,14 +146,20 @@ struct State {
 /// `GET /v1/node/health` returns the whole value. Contains no Class C or S data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreStatus {
+    /// This signer instance's generation, bumped on every open.
     pub generation: Epoch,
     /// First of [`SignerCore::measured_builds`]; every measured build is in
     /// this node's roster `approved_build_hashes` or the core would not have opened.
     pub build_hash: Hash32,
+    /// Whether a local emergency halt is in force.
     pub halted: bool,
+    /// Sequence of the last applied halt or unhalt (0 if none).
     pub halt_sequence: u64,
+    /// Sessions this core currently holds.
     pub open_sessions: u64,
+    /// Sessions aborted since start (halt, abort, deadline, equivocation).
     pub sessions_aborted: u64,
+    /// Session opens refused since start.
     pub opens_rejected: u64,
 }
 
@@ -122,10 +167,15 @@ pub struct CoreStatus {
 /// `GET /v1/node/sessions/{signer_session_id}`. Carries hashes and states only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    /// Hash of the envelope the session signs.
     pub envelope_hash: Hash32,
+    /// Policy epoch the envelope commits to.
     pub policy_epoch: Epoch,
+    /// The key being used.
     pub key_id: KeyId,
+    /// The key's epoch.
     pub key_epoch: Epoch,
+    /// Issuance deadline; the session is swept after it.
     pub deadline: UnixSeconds,
     /// `waiting`, `prepared`, `share_released`, `complete`, or `aborted`.
     pub state: String,
@@ -139,13 +189,21 @@ pub struct SessionSummary {
 /// node's trust domain. See [`SignedHalt`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HaltBody {
+    /// The node's institution.
     pub institution_id: InstitutionId,
+    /// The node's environment.
     pub environment_id: EnvironmentId,
+    /// The node to halt or unhalt.
     pub node_id: NodeId,
+    /// The active roster epoch.
     pub roster_epoch: u64,
+    /// Current halt sequence plus one.
     pub sequence: u64,
+    /// `true` to halt, `false` to resume.
     pub halted: bool,
+    /// Issue time; the core refuses a command not yet valid.
     pub issued_at: UnixSeconds,
+    /// Expiry, at most 120 seconds after `issued_at`.
     pub expires_at: UnixSeconds,
 }
 
@@ -159,7 +217,9 @@ pub struct HaltBody {
 /// sequence and every refusal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedHalt {
+    /// The signed content.
     pub body: HaltBody,
+    /// Ed25519 signature over [`halt_hash`] of `body`.
     pub signature: CredentialSignature,
 }
 
@@ -223,6 +283,9 @@ fn verify_halt_signature(command: &SignedHalt, admins: &AdminTrust, domain_admin
     key.verify_strict(halt_hash(&command.body)?.as_ref(), &signature).map_err(|_| rejected(ErrorCode::InvalidSignature))
 }
 
+/// One signer's share-holding core: verifies session opens, runs the MPC
+/// backend, and releases shares only against a valid release (see the crate
+/// docs for how to open and drive it).
 pub struct SignerCore {
     signer: Arc<Signer>,
     config: CoreConfig,
@@ -252,6 +315,9 @@ fn rejected(code: ErrorCode) -> OicError {
 }
 
 impl SignerCore {
+    /// Validate `config` against `signer` and `participant_key` and open the
+    /// core. Refusals are listed in the crate docs; every refusal carries a
+    /// stable code and no detail.
     pub fn open(config: CoreConfig, signer: Arc<Signer>, participant_key: SigningKey, clock: Arc<dyn Clock>) -> OicResult<Self> {
         let identity = signer.identity();
         validate_roster(
@@ -379,6 +445,7 @@ impl SignerCore {
         Ok(log)
     }
 
+    /// This core's roster node id.
     pub fn node_id(&self) -> &NodeId {
         &self.config.node_id
     }
@@ -413,7 +480,7 @@ impl SignerCore {
             Some(SessionResult::Share(_)) => "share_released",
             Some(SessionResult::Complete(_)) => "complete",
             Some(SessionResult::Aborted) => "aborted",
-            Some(SessionResult::Accepted | SessionResult::Waiting) => "prepared",
+            Some(SessionResult::Accepted | SessionResult::Waiting | SessionResult::Round1(_)) => "prepared",
         };
         Some(SessionSummary {
             envelope_hash: s.envelope_hash,
@@ -533,7 +600,8 @@ impl SignerCore {
             | SessionControl::ReleaseFinalized { request_id, .. }
             | SessionControl::Aggregate { request_id, .. }
             | SessionControl::Abort { request_id, .. }
-            | SessionControl::Status { request_id, .. } => *request_id,
+            | SessionControl::Status { request_id, .. }
+            | SessionControl::OpenUser { request_id, .. } => *request_id,
         };
         let result = (|| {
             if !self.config.roster.allows(10, from, &self.config.node_id)
@@ -547,7 +615,9 @@ impl SignerCore {
                 return Err(rejected(ErrorCode::NodeHalted));
             }
             match control {
-                SessionControl::Open { .. } | SessionControl::Release { .. } if self.signer.finalized_anchor().is_some() => {
+                SessionControl::Open { .. } | SessionControl::OpenUser { .. } | SessionControl::Release { .. }
+                    if self.signer.finalized_anchor().is_some() =>
+                {
                     return Err(rejected(ErrorCode::SessionRejected));
                 }
                 SessionControl::OpenFinalized { .. } | SessionControl::ReleaseFinalized { .. } if self.signer.finalized_anchor().is_none() => {
@@ -556,7 +626,7 @@ impl SignerCore {
                 _ => {}
             }
             let requested_session = match control {
-                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } => None,
+                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } => None,
                 SessionControl::Status { session_id, .. }
                 | SessionControl::Release { session_id, .. }
                 | SessionControl::ReleaseFinalized { session_id, .. }
@@ -567,14 +637,28 @@ impl SignerCore {
                 return Err(rejected(ErrorCode::PeerNotAdmitted));
             }
             match control {
-                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } => {
-                    let (body, refs, legacy) = match control {
-                        SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope)),
-                        SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None),
+                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } => {
+                    let (body, refs, legacy, user_commitment) = match control {
+                        SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope), None),
+                        SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None, None),
+                        SessionControl::OpenUser { envelope, materials, user_commitment, .. } => {
+                            (&envelope.body, materials, Some(envelope), Some(user_commitment))
+                        }
                         _ => unreachable!(),
                     };
                     let materials = materials.ok_or_else(|| rejected(ErrorCode::ScopeMismatch))?;
                     refs.check(materials).map_err(|_| rejected(ErrorCode::ScopeMismatch))?;
+                    // A super wallet user key opens only with the user's
+                    // round-1 commitment (OpenUser), never through Open or
+                    // OpenFinalized; its committee is its network key's.
+                    let network = user_key_network(&materials.key);
+                    let user = match (&network, user_commitment) {
+                        (Some(_), Some(_)) => Some(user_participant_id(&UserKeyId::parse(&materials.key.key_id)?.root_id)),
+                        (None, None) => None,
+                        (Some(_), None) => return Err(rejected(ErrorCode::ScopeMismatch)),
+                        (None, Some(_)) => return Err(rejected(ErrorCode::InvalidRequest)),
+                    };
+                    let committee_key = network.clone().unwrap_or_else(|| materials.key.key_id.clone());
                     let id = &body.signer_session_id;
                     if state.sessions.contains_key(id) {
                         return Err(rejected(ErrorCode::SessionRejected));
@@ -598,7 +682,7 @@ impl SignerCore {
                         .iter()
                         .find(|c| {
                             matches!(&c.kind,
-                        CommitteeKind::Key { key_id, key_epoch, .. } if key_id == &materials.key.key_id && *key_epoch == materials.key.key_epoch)
+                        CommitteeKind::Key { key_id, key_epoch, .. } if *key_id == committee_key && *key_epoch == materials.key.key_epoch)
                         })
                         .ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
                     let CommitteeKind::Key { participants, backend, .. } = &committee.kind else { unreachable!() };
@@ -613,7 +697,7 @@ impl SignerCore {
                     {
                         return Err(rejected(ErrorCode::UnsupportedCapability));
                     }
-                    for participant in &body.participant_set {
+                    for participant in body.participant_set.iter().filter(|p| Some(*p) != user.as_ref()) {
                         let peer = self.config.roster.participant(participant).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
                         self.signer.set_peer_generation(participant, peer.signer_instance_generation)?;
                     }
@@ -631,9 +715,10 @@ impl SignerCore {
                         owner: from.clone(),
                         envelope_hash: verified.envelope_body_hash,
                         policy_epoch: body.policy_epoch,
-                        key_id: materials.key.key_id.clone(),
+                        key_id: committee_key.clone(),
                         key_epoch: materials.key.key_epoch,
                         backend: materials.key.backend_id.clone(),
+                        protocol: if user.is_some() { USER_PROTOCOL_VERSION } else { oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION },
                         participants: body.participant_set.clone(),
                         payload: verified.payload,
                         deadline: body.issuance_deadline,
@@ -644,6 +729,7 @@ impl SignerCore {
                         outcome: None,
                         outbound: vec![],
                     };
+                    let mut own_round1 = None;
                     let started = (|| {
                         match step {
                             ProtocolStep::Send(messages) => {
@@ -651,7 +737,8 @@ impl SignerCore {
                                     if message.from != *me || message.round != 1 || message.sequence != 1 {
                                         return Err(rejected(ErrorCode::SessionRejected));
                                     }
-                                    session.commitments.insert(me.clone(), message.payload.clone());
+                                    session.commitments.insert(me.clone(), Self::commitment(session.protocol, &message)?);
+                                    own_round1 = Some(message.payload.clone());
                                     self.fanout(&mut session, message)?;
                                 }
                             }
@@ -665,13 +752,38 @@ impl SignerCore {
                         )?;
                         Ok(())
                     })();
-                    if let Err(error) = started {
-                        self.signer.abort(id)?;
-                        return Err(error);
-                    }
-                    let ready = session.backend == oic_crypto_provider_dev::BACKEND_ID;
+                    // The user's public round-1 message goes to this core's
+                    // own signer, which checks it like any peer message.
+                    let started = started.and_then(|()| match (&user, user_commitment) {
+                        (Some(party), Some(payload)) => {
+                            let message = PeerMessage {
+                                session_id: id.clone(),
+                                key_id: session.key_id.clone(),
+                                key_epoch: session.key_epoch,
+                                from: party.clone(),
+                                from_generation: Epoch(0),
+                                to: None,
+                                round: 1,
+                                sequence: 1,
+                                protocol_version: USER_PROTOCOL_VERSION.into(),
+                                payload: payload.clone(),
+                            };
+                            Self::outcome(&mut session, self.signer.receive(id, &message)?)?;
+                            session.commitments.insert(party.clone(), Self::commitment(session.protocol, &message)?);
+                            session.received.insert((party.clone(), 1), sha256(payload.as_slice()));
+                            own_round1.clone().map(SessionResult::Round1).ok_or_else(|| rejected(ErrorCode::SessionRejected))
+                        }
+                        _ => Ok(if session.backend == oic_crypto_provider_dev::BACKEND_ID { SessionResult::Accepted } else { SessionResult::Waiting }),
+                    });
+                    let reply = match started {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            self.signer.abort(id)?;
+                            return Err(error);
+                        }
+                    };
                     state.sessions.insert(id.clone(), session);
-                    Ok(if ready { SessionResult::Accepted } else { SessionResult::Waiting })
+                    Ok(reply)
                 }
                 SessionControl::Status { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
@@ -753,7 +865,7 @@ impl SignerCore {
         let result = match result {
             Err(e) => {
                 let session = match control {
-                    SessionControl::Open { envelope, .. } => Some(&envelope.body.signer_session_id),
+                    SessionControl::Open { envelope, .. } | SessionControl::OpenUser { envelope, .. } => Some(&envelope.body.signer_session_id),
                     SessionControl::OpenFinalized { body, .. } => Some(&body.signer_session_id),
                     _ => None,
                 };
@@ -806,7 +918,9 @@ impl SignerCore {
     }
 
     fn fanout(&self, session: &mut NetworkSession, message: PeerMessage) -> OicResult<()> {
-        for to in session.participants.iter().filter(|p| **p != message.from) {
+        // The user party is not a roster node; it gets this core's round-1
+        // message through the coordinator (`SessionResult::Round1`).
+        for to in session.participants.iter().filter(|p| **p != message.from && !is_user_participant(p)) {
             let node = self.config.roster.participant(to).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
             if !self.config.roster.allows(20, &self.config.node_id, &node.node_id) {
                 return Err(rejected(ErrorCode::PeerNotAdmitted));
@@ -819,6 +933,15 @@ impl SignerCore {
             session.outbound.push(Outbound { to: node.node_id.clone(), channel: 20, frame });
         }
         Ok(())
+    }
+
+    /// The FROST commitments inside a round-1 message of `protocol`.
+    fn commitment(protocol: &str, message: &PeerMessage) -> OicResult<Bytes> {
+        if protocol == USER_PROTOCOL_VERSION {
+            user_round1_commitments(message).map_err(|_| rejected(ErrorCode::InvalidRequest))
+        } else {
+            Ok(message.payload.clone())
+        }
     }
 
     fn outcome(session: &mut NetworkSession, step: ProtocolStep) -> OicResult<()> {
@@ -864,7 +987,7 @@ impl SignerCore {
             to: self.signer.identity().participant_id.clone(),
             round: signed.round(),
             sequence: signed.round() as u64,
-            protocol_version: oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION.into(),
+            protocol_version: session.protocol.into(),
         };
         let message = signed.verify(&expected, &key).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
         let identity = (message.from.clone(), message.round);
@@ -889,7 +1012,7 @@ impl SignerCore {
             }
         } else {
             Self::outcome(session, self.signer.receive(&message.session_id, message)?)?;
-            session.commitments.insert(message.from.clone(), message.payload.clone());
+            session.commitments.insert(message.from.clone(), Self::commitment(session.protocol, message)?);
         }
         session.received.insert(identity, hash);
         if session.package.is_none() && session.commitments.len() == session.participants.len() {
@@ -904,7 +1027,7 @@ impl SignerCore {
                 to: None,
                 round: 2,
                 sequence: 2,
-                protocol_version: oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION.into(),
+                protocol_version: session.protocol.into(),
                 payload: package.clone(),
             };
             self.fanout(session, outgoing)?;

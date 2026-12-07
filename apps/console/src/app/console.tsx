@@ -133,6 +133,15 @@ const navigation = [
   },
 ];
 
+/**
+ * The console shell every page renders. It loads the session
+ * (`GET /console-api/v1/session`) and shows {@link SignIn} until someone is
+ * signed in (the hosted sample has no sign-in), then loads the setup
+ * snapshot and renders the screen for the current path: the live custody
+ * workspace for operator sections in local mode, the labelled sample views
+ * in demo mode, or administration, setup, inventory, and readiness. Writes
+ * go through one in-flight action at a time.
+ */
 export default function Console() {
   const pathname = usePathname();
   const current =

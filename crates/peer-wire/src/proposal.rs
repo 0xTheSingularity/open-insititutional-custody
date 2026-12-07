@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProposalRequest {
+    /// Propose `commands` as one atomic batch; `request_id` is echoed in the reply.
     Submit { request_id: u64, commands: Vec<Command> },
 }
 
@@ -58,7 +59,9 @@ impl ProposalRequest {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalReply {
+    /// The request's correlation id; drop replies that do not match.
     pub request_id: u64,
+    /// Queued, or a stable error code without detail.
     pub result: OicResult<ProposalQueued>,
 }
 
@@ -66,6 +69,7 @@ pub struct ProposalReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalQueued {
+    /// How many commands were queued.
     pub commands: u32,
 }
 

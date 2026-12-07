@@ -1,4 +1,29 @@
+//! # oic-service-local-stack
+//!
 //! Development-only D1 custody composition. Not a production deployment profile.
+//! Not audited; never use it with real funds.
+//!
+//! One process runs the API, one D1 authority, the coordinator with
+//! co-resident signers (EVM 1-of-1 development key, Solana FROST 2-of-3), the
+//! broadcaster, the reconciler and durable EVM and Solana simulators, all on
+//! local files under one state directory.
+//!
+//! How to use it (the `oic-local-stack` binary wraps these calls):
+//!
+//! 1. [`bootstrap`] once with a state directory, a handoff directory outside
+//!    it, and the independent approver's Ed25519 public key.
+//! 2. [`Stack::open`] the state directory (it takes an exclusive lock and
+//!    recovers in-flight work), then serve [`Stack::router`]: the
+//!    `oic-service-api` routes plus `/local/v1/*` (catalog, intents, status,
+//!    simulator controls, vault creation, configuration approval,
+//!    freeze/unfreeze and halt).
+//! 3. Drive the simulators with a [`Control`] posted to
+//!    `/local/v1/controls` using the separate operator bearer from the
+//!    handoff.
+//!
+//! `tests/money_loop.rs` runs the whole loop, including process death,
+//! lost submission acknowledgements, ambiguous releases, journal tampering
+//! and governance flows.
 
 mod chain;
 mod dev_admin;
@@ -37,6 +62,8 @@ use std::{
 };
 use storage::*;
 
+/// Profile label reported by the catalog and the binary; every surface
+/// states it.
 pub const PROFILE: &str = "DEVELOPMENT-ONLY local simulators / single D1 authority";
 
 /// Owns the exclusive process lock for all local stores. Keep the returned
@@ -55,6 +82,13 @@ pub struct Stack {
 }
 
 impl Stack {
+    /// Open the bootstrapped state at `state` and recover it. Refuses with
+    /// `InvalidRequest` when `fail_after_release` is set without
+    /// `enable_faults` (the release fault exists only for tests), and fails
+    /// when another process holds the lock or a store is torn or rolled back
+    /// (`RecoveryRequired`; see
+    /// `tests/money_loop.rs::simulator_reopen_recovers_torn_tail_but_rejects_changed_outcome_or_local_rollback`).
+    /// `enable_faults` allows the `lose_next_submission_ack` control.
     pub fn open(
         state: &Path,
         enable_faults: bool,
@@ -395,6 +429,9 @@ impl Stack {
             _lock: lock,
         }))
     }
+    /// The HTTP router: the `oic-service-api` routes merged with the
+    /// `/local/v1/*` extensions. Every request first advances the
+    /// simulators to the current time. Keep this `Arc` alive while serving.
     pub fn router(self: &Arc<Self>) -> axum::Router {
         http::router(self.clone())
     }

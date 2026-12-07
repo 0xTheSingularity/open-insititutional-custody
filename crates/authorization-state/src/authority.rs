@@ -10,7 +10,12 @@ use oic_domain_types::*;
 use oic_policy_kernel::{ExposureView, NativeFeeWindowExposure, WindowExposure};
 use std::sync::Arc;
 
+/// Receives every [`AuthorityEvent`] after its change commits. Attach one with
+/// [`Authority::with_audit`]; `oic_audit::AuthorityAuditSink` writes them to a
+/// signed audit log and [`MemoryAuditSink`] keeps them in memory. The change is
+/// already committed, so a sink cannot refuse it.
 pub trait AuditSink: Send + Sync {
+    /// Record one committed event. Must not panic; report failures out of band.
     fn record(&self, event: &AuthorityEvent);
 }
 
@@ -19,6 +24,7 @@ pub trait AuditSink: Send + Sync {
 pub struct MemoryAuditSink(parking_lot::Mutex<Vec<AuthorityEvent>>);
 
 impl MemoryAuditSink {
+    /// Every event recorded so far, in commit order.
     pub fn events(&self) -> Vec<AuthorityEvent> {
         self.0.lock().clone()
     }
@@ -63,23 +69,31 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(a)
     }
 
+    /// Deliver every later event to `sink`. Events before this call, such as
+    /// `Opened`, are not replayed.
     pub fn with_audit(mut self, sink: Arc<dyn AuditSink>) -> Self {
         self.audit = Some(sink);
         self
     }
 
+    /// The writer fence this instance holds; pass it to the next
+    /// [`Authority::open`] on failover.
     pub fn fence_token(&self) -> u64 {
         self.fence_token
     }
 
+    /// The receipt and checkpoint public key; give it to signers and witnesses for
+    /// [`verify_receipt`] and [`verify_checkpoint`].
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
 
+    /// The configuration this authority was opened with.
     pub fn config(&self) -> &AuthorityConfig {
         &self.config
     }
 
+    /// The underlying store.
     pub fn store(&self) -> &Arc<S> {
         &self.store
     }
@@ -177,6 +191,8 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.policy.clone()))
     }
 
+    /// The active policy epoch and hash. Fails with `AuthorityUnavailable` once
+    /// this instance is fenced.
     pub fn current_policy(&self) -> OicResult<(Epoch, Hash32)> {
         self.view(|state| Ok((state.policy_epoch, state.policy_hash)))
     }
@@ -211,6 +227,14 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.ordered_approvals.as_ref().and_then(|a| a.grants.get(intent_id)).into_iter().flat_map(|g| g.values().cloned()).collect()))
     }
 
+    /// Reserve exposure and native resource locks for one candidate and return
+    /// the reservation with a signed reserve receipt. Refuses with the transition's
+    /// error, such as `StalePolicy` for a stale epoch, `Frozen`, `BudgetExceeded`
+    /// when limits would be exceeded, `Conflict` or a resource conflict for a held
+    /// lock, and `ApprovalRequired` when the decision is not `Allow` or too few
+    /// distinct approvers are recorded. See
+    /// `reserve_release_receipts_verify`, `a08_concurrent_reserves_cannot_overspend`,
+    /// and `reserve_validation_fails_closed` in `tests/authority.rs`.
     pub fn reserve(&self, request: ReserveRequest) -> OicResult<(Reservation, AuthorityReceipt)> {
         let AuthorityOutput::Reserved { reservation, receipt } = self.execute(AuthorityCommand::Reserve { request })? else { unreachable!() };
         Ok((reservation, sign_receipt(&self.signing_key, &self.config.authority_key_id, receipt)?))
@@ -273,6 +297,8 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(view)
     }
 
+    /// Settled plus outstanding exposure for one vault and budget over one window,
+    /// at the authority clock's now. Overflow is `BudgetExceeded`.
     pub fn exposure(&self, vault_id: &VaultId, budget: &BudgetKey, window_seconds: u64) -> OicResult<Amount> {
         let now = self.clock.now();
         self.view(|state| state.exposure(vault_id, budget, window_seconds, now).ok_or_else(|| OicError::budget("exposure arithmetic overflow")))
@@ -285,6 +311,8 @@ impl<S: AuthorityStore> Authority<S> {
         Ok((sign_receipt(&self.signing_key, &self.config.authority_key_id, receipt)?, issuance))
     }
 
+    /// Issuance records committed strictly before `commit_sequence`, in order;
+    /// use a freeze's commit sequence to list the releases that still stand.
     pub fn releases_before(&self, commit_sequence: u64) -> OicResult<Vec<IssuanceRecord>> {
         self.view(|state| Ok(state.releases_before(commit_sequence)))
     }
@@ -305,6 +333,7 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(sequence)
     }
 
+    /// The freeze in force for `scope`, or `None`.
     pub fn freeze_record(&self, scope: &FreezeScope) -> OicResult<Option<FreezeRecord>> {
         self.view(|state| Ok(state.freeze.record(scope).cloned()))
     }
@@ -317,6 +346,9 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(sequence)
     }
 
+    /// Abort one never-released reservation whose approval deadline passed and
+    /// return the commit sequence. A released reservation keeps its exposure. See
+    /// `a17_approval_expiry_after_issuance_keeps_exposure`.
     pub fn approval_expired(&self, reservation_id: &ReservationId) -> OicResult<u64> {
         let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::ApprovalExpired { reservation_id: reservation_id.clone() })? else {
             unreachable!()
@@ -324,6 +356,8 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(sequence)
     }
 
+    /// Abort every never-released reservation past its deadline and return their
+    /// ids. Always commits; use [`Self::expire_due_approvals`] for a periodic sweep.
     pub fn expire_approvals(&self) -> OicResult<Vec<ReservationId>> {
         let AuthorityOutput::Expired(ids) = self.execute(AuthorityCommand::ExpireApprovals)? else { unreachable!() };
         Ok(ids)
@@ -365,6 +399,10 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.ledger_marks.get(ledger_id).copied().unwrap_or(0)))
     }
 
+    /// Order chain evidence for a candidate (submitted, included, finalized,
+    /// reorged, invalidated, or conflicting sources) and return the candidate's new lifecycle state. Finality
+    /// settles exposure into the ledger. See `reorg_and_invalidation` and
+    /// `finalized_failure_settles_fee_only`.
     pub fn record_observation(&self, family_id: &OperationFamilyId, candidate_id: &CandidateId, observation: ChainObservation) -> OicResult<LifecycleState> {
         let command = AuthorityCommand::RecordObservation { family_id: family_id.clone(), candidate_id: candidate_id.clone(), observation };
         let AuthorityOutput::Observed(lifecycle) = self.execute(command)? else { unreachable!() };
@@ -385,14 +423,19 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(lifecycle)
     }
 
+    /// One reservation record, or `NotFound`.
     pub fn reservation(&self, id: &ReservationId) -> OicResult<ReservationRecord> {
         self.view(|state| state.reservations.get(id).cloned().ok_or_else(|| OicError::new(ErrorCode::NotFound, "reservation not found")))
     }
 
+    /// One operation family record, or `NotFound`.
     pub fn family(&self, id: &OperationFamilyId) -> OicResult<FamilyRecord> {
         self.view(|state| state.families.get(id).cloned().ok_or_else(|| OicError::new(ErrorCode::NotFound, "family not found")))
     }
 
+    /// Sign a checkpoint over the current state hash and commit sequence. Hand it
+    /// to independent witnesses; a store reopened with it refuses older snapshots.
+    /// See `checkpoints_sign_state`.
     pub fn checkpoint(&self) -> OicResult<SignedCheckpoint> {
         let body = self.view(|state| {
             Ok(CheckpointBody {

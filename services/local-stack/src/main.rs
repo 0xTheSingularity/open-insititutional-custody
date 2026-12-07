@@ -1,3 +1,21 @@
+//! `oic-local-stack`: DEVELOPMENT ONLY command line for the local D1 stack.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it:
+//!
+//! 1. `oic-local-stack bootstrap --state <dir> --handoff <dir outside state>
+//!    --approver-public-key <hex>` provisions once and writes scoped
+//!    credentials to the handoff directory.
+//! 2. `oic-local-stack start --state <dir> [--listen 127.0.0.1:8787]
+//!    [--ready-file <path>] [--enable-faults]` serves the HTTP API.
+//! 3. `oic-local-stack intent --catalog <catalog.json> --chain evm|solana
+//!    --id <id> --amount <n> --max-fee <n> --out <file>` writes an unsigned
+//!    transfer intent for the approver to sign.
+//!
+//! `--fail-after-release` (with `--enable-faults`) makes the first signer
+//! release after start fail once, after the authority release, for testing
+//! `ISSUANCE_UNKNOWN`. See the library
+//! docs of `oic_service_local_stack` and `tests/money_loop.rs`.
 use clap::{Parser, Subcommand};
 use oic_authorization_state::{Clock, SystemClock};
 use oic_domain_types::*;

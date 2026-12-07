@@ -25,6 +25,8 @@ import { consoleApi } from "@/lib/console-client";
 
 type Mode = "bootstrap" | "login" | "enroll";
 
+/** Sign-in card. Shows bootstrap when `bootstrapRequired`, otherwise login
+ * and invitation enrollment; calls `onSignedIn` once a session exists. */
 export function SignIn({
   bootstrapRequired,
   onSignedIn,

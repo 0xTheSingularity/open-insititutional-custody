@@ -55,6 +55,7 @@ function TransferStatus({ transfer }: { transfer: SampleTransfer }) {
   );
 }
 
+/** Sample transfer list with filters, linking to `/transfers/<id>`. */
 export function TransferListView({ treasury }: { treasury: SampleTreasury }) {
   const search = useSearchParams();
   const query = search.get("q") ?? "";
@@ -262,6 +263,8 @@ export function TransferListView({ treasury }: { treasury: SampleTreasury }) {
   );
 }
 
+/** One sample transfer: amounts, approvals, fees, reconciliation, and
+ * timeline. */
 export function TransferDetailView({
   transfer,
   treasury,

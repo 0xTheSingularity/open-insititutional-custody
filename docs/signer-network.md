@@ -198,14 +198,83 @@ each accepted floor outside the signer's rollback domain.
 
 The current runtime pins one committee and execution registry. It refuses raw D1
 reservation and observation commands; a proposer's claimed Allow or settlement is
-not chain evidence. Ordered roster activation, committee handoff, verified chain
-observations, and production qualification remain unfinished. Class C data is
-encrypted at rest (`oic-at-rest`, XChaCha20-Poly1305 under a per-node 0600
-`storage.key`) in the D1 authority snapshot (`FileAuthorityStore::open_sealed`)
-and the gateway content store (`oic_service_signer_net::content`). The D2
-Commonware journals still contain confidential candidates and grants in
-plaintext, and the coordinator's `FileOperationStore` holds only identifiers
-and hashes.
+not chain evidence. Ordered roster activation, committee handoff, and production
+qualification remain unfinished. Class C data is encrypted at rest (`oic-at-rest`,
+XChaCha20-Poly1305 under a per-node 0600 `storage.key`) in the D1 authority
+snapshot (`FileAuthorityStore::open_sealed`), the gateway content store
+(`oic_service_signer_net::content`), and the D2 follower's finalized journal
+(`FollowerConfig::storage_key`; a sealed journal refuses a wrong key or a
+plaintext record). The other D2 Commonware partitions (marshal block and
+certificate archives, the consensus vote journal and the equivocation journal)
+still hold confidential candidates and grants in plaintext and need an encrypted
+volume, and the coordinator's `FileOperationStore` holds only identifiers and
+hashes.
+
+## Settle D2 reservations from chain observations
+
+Not audited; never use with real funds. D2 replicas cannot read a chain, so they
+settle a reservation only on signed observations from chain observers pinned in
+the execution registry:
+
+1. Pin the observers in `Registry::settlement` as a `SettlementTrust`: each
+   observer's node id and Ed25519 key, and the number of distinct observers that
+   must agree. Choose observers with different chain providers and set the
+   threshold above the number you assume may lie. The registry is in the genesis
+   state hash, so changing observers is a new deployment.
+2. Run one `oic_service_signer_net::settle::ChainObserver` per observer, each
+   with its own `ChainClient`. It signs a `Finalized` or `DefinitivelyInvalidated`
+   observation only when every one of its sources shows exactly that observation
+   (`observe` at the profile's finality commitment, or `prove_invalidation` over
+   the family's possibly issued signed bytes).
+3. On the gateway, build a `settle::D2Lifecycle` from the D2 `Submitter`, the
+   gateway follower's `progress`, the observers, the pinned trust and the
+   broadcaster's `SubmissionStore`, and pass it to
+   `oic_service_broadcaster::ChainBroadcaster::new`. Call the broadcaster from a
+   blocking thread. Its `submit`, `poll` and `resolve_unknown` work as in D1;
+   each observation becomes a `Command::RecordObservation` with the family's
+   next sequence number, resubmitted until finalized. Finalized state keeps the
+   identity of the observation applied at each sequence
+   (`ObservationLog::entries`), so when another gateway took the sequence first,
+   `D2Lifecycle` resubmits at the next one instead of reporting success.
+
+Every replica checks the sequence number (a resubmitted copy never applies
+twice), that a transaction-naming observation names the transaction
+`RecordSignature` ordered, and, for settling observations, the observer quorum
+and the profile's finality commitment. Observers agree on a `Finalized`
+settlement when its transaction, inclusion block, result and fee agree
+(`same_settlement`); the read-time `effects_hash` may differ, because the EVM
+adapter hashes a receipt that includes its growing confirmation count. A
+`DefinitivelyInvalidated` observation needs every attestation to list the
+target's ordered signed-transaction hash in `proven_transactions`, so a proof
+over an expired sibling cannot release a live replacement; before
+`RecordSignature` is ordered no invalidation applies. It then runs the same
+`record_observation` transition as D1, so ledger entries, fee attribution and
+sibling invalidation match D1. `Submitted`, `Included`, `Reorged` and `Conflict`
+only move the lifecycle or quarantine the family and need no attestations.
+
+An observer that signs two contradicting settlements for one candidate is
+reported with `Command::ReportObserverEquivocation`; `D2Lifecycle` does this
+when an observer's new attestation contradicts one it signed earlier. Replicas
+verify the pair (`ObserverEquivocation::verify` works offline), keep it once in
+`ReplicatedState::observer_equivocations`, and quarantine the family.
+
+```sh
+cargo test -p oic-replicated-authority --test contracts d2_settles_only_on_an_observer_quorum_like_d1 --locked
+cargo test -p oic-replicated-authority --test contracts observer_equivocation_is_ordered_attributable_evidence --locked
+cargo test -p oic-replicated-authority --test contracts finalized_observations_read_at_different_heights_are_one_settlement --locked
+cargo test -p oic-replicated-authority --test contracts invalidation_settles_only_when_the_target_signature_was_proven --locked
+cargo test -p oic-service-signer-net --test settle --locked
+cargo test -p oic-service-signer-net --test finalized gateway_drives_the_d2_lifecycle_through_replica_submission --locked
+```
+
+Still open: observers run in-process with the gateway's broadcaster; there is no
+peer-wire request for remote observer attestations. Settlement trusts the pinned
+observers' chain providers, not a light client. Replicated state keeps observer
+equivocations, but the witness export does not list them separately. Two
+observers must name the same invalidation reason and state, so invalidation
+proofs read at different heights do not form a quorum. A candidate whose
+signature was never ordered cannot be invalidated in D2, so its exposure stays
+reserved (fail closed).
 
 ## Witnesses and equivocation evidence
 
@@ -242,7 +311,7 @@ dealings are also encrypted to the recipient's roster participant key:
 ephemeral X25519 to the Ed25519 key's Montgomery form, a SHA-256 key derivation
 and ChaCha20-Poly1305, bound to the roster, ceremony, key and both
 participants. This is this repository's answer to RFC 0003 §19.5 and a
-choice, not a reviewed standard: **it needs specialist cryptography review**
+choice, not a reviewed standard: **it needs specialist cryptography review by Naman**
 (Ed25519 participant keys reused for X25519, the SHA-256 key derivation, a
 fixed nonce under per-message keys) before it protects real key material. A core
 stores the key under `ceremony_key_paths(key_store, ..)` and loads it only
@@ -256,6 +325,19 @@ key, every signer core runs with ceremonies enabled and a private
 topology converges, generates the key among the running signers and has the
 development admins enroll it at material-enrollment epoch 2. Cores load the
 key from their store at every later start.
+
+## Share refresh and lost-share repair
+
+The same channel runs a share refresh (`CeremonyProcedure::Refresh`: new
+shares, same group key, members may be dropped) and the repair of one lost
+member's share (`CeremonyProcedure::Repair { helpers, target }`) for FROST
+Ed25519 (A33). Secret payloads (refresh round-2 packages, repair deltas and
+contributions) use the same encryption as DKG dealings. A refresh needs a
+roster key committee for the new epoch; on completion each core stores and
+loads the new share, erases the stored old-epoch share, and journals
+`signer.refresh_completed`. A repair target's core must not hold the key;
+user participants (`sw-user:*`) are refused. Not audited; never use with
+real funds. Details, tests and open items: `docs/share-refresh-and-repair.md`.
 
 ## Public extensions are bounded host capabilities
 
@@ -426,7 +508,7 @@ dependency requires a newer compiler. Use 1.95 or newer for this composition.
 | N0/N1: pinning, admission, wire, transport | Implemented libraries, seeded Commonware simulation, and real-socket admission tests. |
 | N2: D1 signing | Separate-process FROST/Solana simulator E2E plus core tamper/replay/forgery/halt checks. Not the complete A01–A12 matrix over a live chain. No production node launcher, automatic roster activation, or ordered generation-fence integration. |
 | N3: attestations and audit | Signed attestations/quorums, fsynced signer evidence, Commonware witness journal, authenticated TCP checkpoint following, and offline export reconstruction. D1 checkpoint comparisons detect attributable conflicts, not consensus safety. |
-| N4: D2 authority | Pure native re-execution, Simplex/marshal simulation and authenticated TCP, independent keyless followers, synced capabilities, IPC/FROST signing, and bounded Stateright composition. Fixed committee only; committee handoff and independently verified chain observations remain unfinished. |
+| N4: D2 authority | Pure native re-execution, Simplex/marshal simulation and authenticated TCP, independent keyless followers, synced capabilities, IPC/FROST signing, and bounded Stateright composition. Fixed committee only; committee handoff remains unfinished. Chain observations settle through a pinned observer quorum (in-process observers; no remote observer protocol yet). |
 | N5: hardening/extensions | Bounded public extension API, reference receipt consumer, real TCP flood/RPC tests, and opt-in fixed-bucket content/MPC padding. No TEE profile, traffic-analysis safety result, generic confidential extension grants, or upgrade/rollback qualification. |
 | N6: browser approver | Provisioned Rust/WASM client, ordered enrollment, native candidate verification, authenticated D2 history/approval HTTP adapter, and live TCP Simplex-to-Chromium virtual-WebAuthn EVM/Solana journeys with actual journal replay. Signed installation, session/TLS provisioning and physical-device qualification remain outside these libraries. |
 

@@ -126,15 +126,26 @@ impl AptosNetworkBinding {
 /// into the envelope through the decoded-operation hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AptosNativeDetail {
+    /// SHA3-256 of the BCS `RawTransaction`.
     pub raw_transaction_sha3: Hash32,
+    /// Chain id in the transaction; equals the profile binding and the evidence.
     pub chain_id: u8,
+    /// Sender address (32 bytes); must be the wallet's.
     pub sender: Bytes,
+    /// Sender sequence number; must be the account's next one in evidence.
     pub sequence_number: u64,
+    /// Recipient address (32 bytes); must be the registered destination.
     pub recipient: Bytes,
+    /// Amount transferred, in octas.
     pub amount_octas: u64,
+    /// Gas units the sender allows; non-zero.
     pub max_gas_amount: u64,
+    /// Octas per gas unit; non-zero. The worst-case fee is
+    /// `max_gas_amount * gas_unit_price`.
     pub gas_unit_price: u64,
+    /// Unix time after which the transaction can no longer be committed.
     pub expiration_timestamp_secs: u64,
+    /// The called entry function, `0x1::aptos_account::transfer`.
     pub entry_function: String,
 }
 
