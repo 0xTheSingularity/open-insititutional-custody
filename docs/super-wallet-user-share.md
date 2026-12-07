@@ -2,7 +2,7 @@
 
 > **Not audited; never use with real funds.** The ad-hoc FROST key packages
 > used here are new usage of FROST, outside the RFC 9591 analysis. A
-> specialist cryptography review of this code, and of the exact
+> specialist cryptography review by Naman of this code, and of the exact
 > `frost-ed25519` release, comes before any funded use.
 
 ## What it is for
@@ -20,8 +20,10 @@ X_u = A_u + X_net + tau_u*G
 
 The validators cannot sign for `X_u` without the user, and the user cannot
 sign without `t` validators. This document covers FROST Ed25519 (Solana).
-Threshold ECDSA is being added in another thread and reuses the same user
-party and per-user key id. BIP340 is out of scope.
+Threshold ECDSA (EVM and Bitcoin P2WPKH on cggmp24) reuses the same user
+party and per-user key id; see
+[the ECDSA user share](super-wallet-ecdsa-user-share.md). BIP340 is out of
+scope.
 
 The design input is ETO's draft RFC, section "1. Super wallet keys". That
 draft is not approved, and it is not part of this repository.
@@ -263,7 +265,7 @@ Seven mutations of the code were each caught by a test:
 
 ## What is still open
 
-- **Specialist cryptography review**, before any funded use. It must cover
+- **Specialist cryptography review by Naman**, before any funded use. It must cover
   the ad-hoc packages, resharing of per-user addends, and `frost-ed25519`
   2.2.0.
 - **FROST version.** This uses `frost-ed25519` 2.2.0, which OIC pins. ETO's

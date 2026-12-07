@@ -1,13 +1,13 @@
 //! # Super wallet user share: scheme-independent pieces
 //!
 //! **Not audited; never use with real funds.** A specialist cryptography
-//! review comes before any funded use.
+//! review by Naman comes before any funded use.
 //!
 //! A super wallet key per signature scheme is `X_u = A_u + X_net + tau_u*G`:
 //! the user holds `a_u` (`A_u = a_u*G`), the validators share `x_net` t-of-n,
 //! and `tau_u` is a public tweak. Validators alone cannot sign for `X_u`, and
 //! neither can the user alone. This module holds what every backend
-//! (FROST Ed25519 today, threshold ECDSA later) shares:
+//! (FROST Ed25519 and cggmp24 threshold ECDSA) shares:
 //!
 //! * [`RootId`]: `SHA-256("SW/root/v1" || canonical_address(W))`, the
 //!   identity of a super wallet. It never changes, even when the user rotates

@@ -2,8 +2,8 @@
 //!
 //! **Not audited; never use with real funds.** The ad-hoc key packages below
 //! are new usage of FROST, outside the RFC 9591 analysis; a specialist
-//! cryptography review of this module and the exact `frost-ed25519` release
-//! comes before any funded use.
+//! cryptography review by Naman of this module and the exact `frost-ed25519`
+//! release comes before any funded use.
 //!
 //! A user's Solana key is `X_u = A_u + X_net + tau_u*G`:
 //!
