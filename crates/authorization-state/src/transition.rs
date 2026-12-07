@@ -9,7 +9,7 @@ use oic_domain_types::*;
 use oic_policy_kernel::{count_quorum_signatures, intent_hash, policy_hash, verify_policy_admin_signatures, Decision};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Static configuration of one authority deployment.
 #[derive(Clone, Debug)]
@@ -673,8 +673,16 @@ impl Transition<'_> {
                     approvers.push(&b.approver_credential_id);
                 }
             }
-            // Larger outflows may need a higher tier's quorum (`PolicyRule::approval_tiers`).
-            let largest_outflow = req.claims.asset_outflows.iter().map(|o| o.amount_base_units).max().unwrap_or(Amount::ZERO);
+            // Larger outflows may need a higher tier's quorum
+            // (`PolicyRule::approval_tiers`). Sum the entries per asset, as
+            // the kernel's `operation_outflow` does, so splitting one transfer
+            // into several claimed outflows cannot stay under a tier.
+            let mut per_asset: BTreeMap<&AssetId, Amount> = BTreeMap::new();
+            for o in &req.claims.asset_outflows {
+                let total = per_asset.entry(&o.asset_id).or_insert(Amount::ZERO);
+                *total = total.checked_add(o.amount_base_units).ok_or_else(|| OicError::invalid_request("claimed outflows overflow"))?;
+            }
+            let largest_outflow = per_asset.into_values().max().unwrap_or(Amount::ZERO);
             if approvers.len() < usize::from(rule.required_approvals_for(largest_outflow)) {
                 return Err(err(ErrorCode::ApprovalRequired, "fewer distinct approvers than the rule requires"));
             }

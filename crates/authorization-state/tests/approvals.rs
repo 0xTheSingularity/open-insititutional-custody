@@ -1128,6 +1128,17 @@ fn token_transfer_over_limit_needs_extra_approvers() {
         scenario.reject(ErrorCode::ApprovalRequired, || {
             scenario.authority.reserve(request(vec![alice_grant.clone()]))
         });
+        // Splitting the 137 units into claims of 60 and 77, each under the
+        // 100-unit tier, still needs the second approver.
+        scenario.reject(ErrorCode::ApprovalRequired, || {
+            let mut split = request(vec![alice_grant.clone()]);
+            let whole = split.claims.asset_outflows[0].clone();
+            split.claims.asset_outflows = vec![
+                AssetOutflow { asset_id: whole.asset_id.clone(), amount_base_units: Amount(60) },
+                AssetOutflow { asset_id: whole.asset_id, amount_base_units: Amount(77) },
+            ];
+            scenario.authority.reserve(split)
+        });
         let bob_grant = bob.grant(scenario.body(&bob));
         scenario
             .authority
