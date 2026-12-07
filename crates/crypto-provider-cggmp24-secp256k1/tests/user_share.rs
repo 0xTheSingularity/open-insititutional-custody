@@ -523,3 +523,90 @@ fn a_rotation_during_a_reshare_is_refused_and_the_retired_share_stays_retired() 
     let sig = sign(&n.key_id, &vs, Some(&new_user), "reshare-new", &payload(EVM, d), &evm_party(1, "op-new"), &mut Ledgers::default()).unwrap();
     assert!(k256_verify(view.address_key.as_slice(), &d, &sig), "the new share signs under the unchanged X_u");
 }
+
+/// Deals from v1 and v2 for a same-members 2-of-3 reshare of `n` to
+/// `epoch`, and every member's `reshare_start`; returns the first messages.
+fn start_reshare(n: &Net, epoch: u64) -> std::collections::VecDeque<oic_crypto_provider_cggmp24_secp256k1::CeremonyMessage> {
+    let dealers = n.by_name(&["v1", "v2"]);
+    let ids: Vec<ParticipantId> = dealers.iter().map(|d| d.participant().clone()).collect();
+    let c = ceremony(n.key_id.as_str(), &names("v", 3), 2, epoch);
+    let old = n.vs[0].network_public(&n.key_id).unwrap();
+    let deals: Vec<ReshareDeal> = dealers.iter().map(|d| d.reshare_deal(&n.key_id, &ids, &c.participants, 2).unwrap()).collect();
+    let mut queue = std::collections::VecDeque::new();
+    for (v, p) in n.refs().into_iter().zip(validator_primes()) {
+        queue.extend(v.reshare_start(&c, &old, &deals, p).unwrap());
+    }
+    queue
+}
+
+/// A stalled reshare is aborted on every member with `ceremony_abort`:
+/// its messages are no longer accepted, the freeze on rotations ends, a
+/// rotation is accepted, and a new reshare at a higher key epoch runs to
+/// completion on the same instances, carrying the rotated user point.
+#[test]
+fn ceremony_abort_ends_a_stalled_reshare_and_lifts_the_user_freeze() {
+    let n = Net::new(EVM, "net-evm-reshare-abort", &names("v", 3), 2, validator_primes(), 600);
+    let view = enroll(&n.refs(), &n.key_id, &share_key(EVM, 1));
+    // Epoch 2 starts on every member and stalls: nothing is delivered.
+    let stale = start_reshare(&n, 2);
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(601)).unwrap();
+    assert_eq!(n.vs[0].accept_user_deal(&n.key_id, &deal.public, &deal.shares[&pid("v1")]).unwrap_err().code, ErrorCode::ResourceConflict);
+    for v in n.refs() {
+        v.ceremony_abort(&n.key_id).unwrap();
+        assert_eq!(v.ceremony_abort(&n.key_id).unwrap_err().code, ErrorCode::NotFound);
+    }
+    let m = stale.iter().find(|m| m.from != pid("v1") && m.to.as_ref().is_none_or(|t| *t == pid("v1"))).unwrap();
+    assert_eq!(n.vs[0].dkg_receive(&n.key_id, m).err().unwrap().code, ErrorCode::NotFound, "the aborted ceremony is gone");
+    // The freeze is lifted; the old key is untouched.
+    let rotated: Vec<UserKeyView> = n.refs().iter().map(|v| v.accept_user_deal(&n.key_id, &deal.public, &deal.shares[v.participant()]).unwrap()).collect();
+    assert_eq!(n.vs[0].network_public(&n.key_id).unwrap().descriptor.key_epoch, Epoch(1));
+    // A new reshare at epoch 3 completes on the same instances.
+    let mut queue = start_reshare(&n, 3);
+    let mut finished = 0;
+    while let Some(m) = queue.pop_front() {
+        for v in n.refs().into_iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|to| to == v.participant())) {
+            let step = v.dkg_receive(&n.key_id, &m).unwrap();
+            queue.extend(step.outgoing);
+            finished += usize::from(step.finished.is_some());
+        }
+    }
+    assert_eq!(finished, 3, "every member finished the new reshare");
+    for v in n.refs() {
+        let w = v.user_view(&n.key_id, &root()).unwrap();
+        assert_eq!((w.key_epoch, &w.user_point, &w.address_key), (Epoch(3), &rotated[0].user_point, &view.address_key));
+    }
+}
+
+/// `erase_key` during a reshare drops the pending ceremony: the rest of the
+/// aux messages are refused at the erased member, and its key and user
+/// records do not come back.
+#[test]
+fn erase_key_during_a_reshare_does_not_let_the_ceremony_restore_the_key() {
+    let n = Net::new(EVM, "net-evm-reshare-erase", &names("v", 3), 2, validator_primes(), 700);
+    enroll(&n.refs(), &n.key_id, &share_key(EVM, 1));
+    let mut queue = start_reshare(&n, 2);
+    let v1 = &n.vs[0];
+    let mut erased = false;
+    let mut refused = 0;
+    while let Some(m) = queue.pop_front() {
+        for v in n.refs().into_iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|to| to == v.participant())) {
+            if erased && v.participant() == v1.participant() {
+                assert_eq!(v.dkg_receive(&n.key_id, &m).err().unwrap().code, ErrorCode::NotFound);
+                refused += 1;
+                continue;
+            }
+            let step = v.dkg_receive(&n.key_id, &m).unwrap();
+            assert!(step.finished.is_none() || v.participant() != v1.participant(), "v1 finished before the erase");
+            queue.extend(step.outgoing);
+            if !erased && v.participant() == v1.participant() {
+                // v1 has taken part in the aux generation; erase it now.
+                v1.erase_key(&n.key_id).unwrap();
+                erased = true;
+            }
+        }
+    }
+    assert!(erased && refused > 0, "messages for v1 arrived after the erase");
+    assert_eq!(v1.network_public(&n.key_id).unwrap_err().code, ErrorCode::NotFound, "the erased key came back");
+    assert_eq!(v1.user_view(&n.key_id, &root()).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(v1.erase_key(&n.key_id).unwrap_err().code, ErrorCode::NotFound);
+}

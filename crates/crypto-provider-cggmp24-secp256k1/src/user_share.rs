@@ -1155,7 +1155,8 @@ pub fn run_user_aux(validators: &[&Cggmp24Secp256k1Provider], user: &Cggmp24User
 // ---------------------------------------------------------------------------
 
 /// Refuse (`ResourceConflict`) a user change under `key_id` while a reshare
-/// of it runs here; it ends when the ceremony finishes or fails.
+/// of it runs here; it ends when the ceremony finishes, fails or is
+/// aborted ([`Cggmp24Secp256k1Provider::ceremony_abort`]).
 fn refuse_during_reshare(ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
     if ceremonies.get(key_id).is_some_and(|c| c.reshare_snapshot.is_some()) {
         return Err(OicError::resource_conflict(format!("a reshare of {key_id} is running; retry after it finishes")));
@@ -1601,7 +1602,8 @@ impl Cggmp24Secp256k1Provider {
     ///
     /// If this instance holds user records for the key, they must equal the
     /// state the deals report (`ResourceConflict` otherwise: deal again).
-    /// From here until the ceremony finishes or fails, rotations and
+    /// From here until the ceremony finishes, fails or is aborted
+    /// ([`Self::ceremony_abort`]), rotations and
     /// registrations under the key are refused (`ResourceConflict`), and the
     /// finished step installs nothing if the records changed anyway.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
@@ -1747,12 +1749,18 @@ impl Cggmp24Secp256k1Provider {
     }
 
     /// Erase a network key's share and every per-user record for it from
-    /// this instance and abort its open sessions. A departing validator calls
-    /// this after a committee change; sealed copies held elsewhere must be
-    /// destroyed by the operator. `NotFound` if the key is not loaded.
+    /// this instance, drop any key ceremony (key generation or reshare)
+    /// running for it, so it cannot install the key again, and abort its
+    /// open sessions. A departing validator calls this after a committee
+    /// change; sealed copies held elsewhere must be destroyed by the
+    /// operator. `NotFound` if neither a share nor a ceremony exists for the
+    /// key.
     pub fn erase_key(&self, key_id: &KeyId) -> OicResult<()> {
+        // Lock order: ceremonies, sessions, users.
+        let mut ceremonies = self.ceremonies.lock();
         let mut sessions = self.sessions.lock();
-        if self.keys.lock().remove(key_id).is_none() {
+        let had_ceremony = ceremonies.remove(key_id).is_some();
+        if self.keys.lock().remove(key_id).is_none() && !had_ceremony {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
         self.users.lock().retain(|(k, _), _| k != key_id);

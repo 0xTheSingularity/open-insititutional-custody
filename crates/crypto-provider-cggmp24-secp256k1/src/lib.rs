@@ -836,6 +836,20 @@ impl Cggmp24Secp256k1Provider {
         Ok(())
     }
 
+    /// Abort the key ceremony (key generation or reshare) running for
+    /// `key_id` on this instance, for example after a member restarted or
+    /// disappeared. The ceremony is dropped: its workers' inboxes close, so
+    /// their threads exit, and its partial share, aux state and reshared
+    /// user records are dropped. A reshare's freeze on rotations and
+    /// registrations for the key ends, and the key and user records that
+    /// were loaded before stay as they were. Start again with
+    /// [`Self::dkg_start`] or [`Self::reshare_start`] (the execution ids
+    /// depend on the key epoch, so use a new one). `NotFound` if no ceremony
+    /// runs for `key_id`.
+    pub fn ceremony_abort(&self, key_id: &KeyId) -> OicResult<()> {
+        self.ceremonies.lock().remove(key_id).map(drop).ok_or_else(|| not_found(format!("no ceremony running for {key_id}")))
+    }
+
     fn seal_ctx<'a>(&'a self, key_id: &'a KeyId, key_epoch: Epoch, participant: &'a ParticipantId) -> SealContext<'a> {
         SealContext { backend_id: BACKEND_ID, key_id, key_epoch, participant }
     }
