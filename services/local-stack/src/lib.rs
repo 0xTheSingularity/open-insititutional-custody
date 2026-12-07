@@ -453,9 +453,10 @@ impl Stack {
                         live::Paced::new(Arc::new(live::SolanaWatchedBlocks::new(
                             c.solana.clone(),
                             solana_rpc()?,
-                            live::solana_watch_list(p.wallets[1].address.as_slice(), &p.assets)?,
+                            p.wallets[1].address.as_slice(),
+                            &p.assets,
                             solana_anchor,
-                        )))
+                        )?))
                         .with_step(5_000)
                         .resume_from(resume(1)),
                     ),

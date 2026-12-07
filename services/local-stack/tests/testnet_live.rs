@@ -31,12 +31,14 @@ fn live_testnets_connect_and_anchored_scans_advance() {
         Arc::new(Paced::new(Arc::new(SolanaWatchedBlocks::new(
             chains.solana.clone(),
             oic_service_chain_rpc::jsonrpc::Endpoint::new(chains.config.solana_devnet_rpc.clone(), std::time::Duration::from_secs(20)).unwrap(),
-            vec![solana_pubkey("6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62").unwrap()],
+            &solana_pubkey("6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62").unwrap(),
+            &[],
             {
                 let f = chains.solana.finalized();
                 (f.height, f.hash)
             },
-        )))),
+        )
+        .unwrap()))),
     ] {
         let paced = Paced::new(source.clone());
         paced.refresh(None).unwrap();

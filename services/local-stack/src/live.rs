@@ -394,12 +394,19 @@ impl BlockSource for Paced {
 ///
 /// It reads only `finalized` history: signatures are listed at finalized
 /// commitment and the head is the finalized slot, so no cached block can be
-/// orphaned later. Deposits show up about 13 s after they confirm. Watch the
-/// wallet and every associated token account of a registered mint; an
-/// account not watched is not seen.
+/// orphaned later. Deposits show up about 13 s after they confirm.
+///
+/// It watches the wallet, its associated token account for each registered
+/// mint, and every other token account the wallet owns for those mints
+/// (`getTokenAccountsByOwner`, read again at each refresh). Token balances
+/// sum the same owner-wide set, which is how blocks credit token moves (to
+/// the owner), so moving tokens between the wallet's own accounts nets to
+/// zero on both sides.
 pub struct SolanaWatchedBlocks {
     client: Arc<SolanaRpcClient>,
     rpc: Endpoint,
+    wallet: Pubkey,
+    mints: Vec<Pubkey>,
     watched: Vec<Pubkey>,
     anchor: (u64, Bytes),
     state: Mutex<WatchState>,
@@ -407,6 +414,8 @@ pub struct SolanaWatchedBlocks {
 
 #[derive(Default)]
 struct WatchState {
+    /// Token accounts of a watched mint the wallet owns, found by refreshes.
+    discovered: BTreeSet<Pubkey>,
     newest: BTreeMap<Pubkey, String>,
     slots: BTreeSet<u64>,
     blocks: BTreeMap<u64, IndexedBlock>,
@@ -427,22 +436,49 @@ struct WatchState {
 const REFRESH_REUSE: Duration = Duration::from_secs(5);
 
 impl SolanaWatchedBlocks {
-    pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, watched: Vec<Pubkey>, anchor: (u64, Bytes)) -> Self {
-        SolanaWatchedBlocks { client, rpc, watched, anchor, state: Mutex::new(WatchState::default()) }
-    }
-
-    fn account_exists(&self, account: &Pubkey) -> OicResult<bool> {
-        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "finalized" }]))?;
-        Ok(!v["value"].is_null())
+    /// Watch `wallet` and its token accounts for the SPL mints in `assets`.
+    pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, wallet: &[u8], assets: &[Asset], anchor: (u64, Bytes)) -> OicResult<Self> {
+        let mints = assets
+            .iter()
+            .filter_map(|a| match &a.asset {
+                AssetKind::SplToken { mint, .. } => Some(to_pubkey(mint.as_slice(), "mint")),
+                _ => None,
+            })
+            .collect::<OicResult<Vec<_>>>()?;
+        Ok(SolanaWatchedBlocks {
+            client,
+            rpc,
+            wallet: to_pubkey(wallet, "wallet address")?,
+            mints,
+            watched: solana_watch_list(wallet, assets)?,
+            anchor,
+            state: Mutex::new(WatchState::default()),
+        })
     }
 
     fn lock(&self) -> OicResult<std::sync::MutexGuard<'_, WatchState>> {
         self.state.lock().map_err(|_| OicError::internal("solana watch lock"))
     }
 
-    /// List new signatures of every watched account and record their slots.
-    fn refresh_slots(&self, s: &mut WatchState) -> OicResult<()> {
-        for account in &self.watched {
+    /// The wallet's token accounts of `mint` at a finalized slot at or
+    /// above `min_slot`, as the raw reply; `encoding` adds options.
+    fn token_accounts(&self, mint: &Pubkey, min_slot: u64, encoding: serde_json::Value) -> OicResult<serde_json::Value> {
+        let mut opts = json!({ "commitment": "finalized", "minContextSlot": min_slot });
+        opts.as_object_mut().expect("object").extend(encoding.as_object().cloned().unwrap_or_default());
+        self.rpc.call_value("getTokenAccountsByOwner", json!([to_base58(&self.wallet), { "mint": to_base58(mint) }, opts]))
+    }
+
+    /// Find the wallet's token accounts at or above `min_slot`, then list new
+    /// signatures of every watched account and record their slots.
+    fn refresh_slots(&self, s: &mut WatchState, min_slot: u64) -> OicResult<()> {
+        for mint in &self.mints {
+            let v = self.token_accounts(mint, min_slot, json!({ "encoding": "base64", "dataSlice": { "offset": 0, "length": 0 } }))?;
+            for entry in v["value"].as_array().ok_or_else(|| OicError::stale_evidence("getTokenAccountsByOwner did not return a list"))? {
+                s.discovered.insert(from_base58(entry["pubkey"].as_str().unwrap_or_default())?);
+            }
+        }
+        let accounts: BTreeSet<Pubkey> = self.watched.iter().chain(&s.discovered).copied().collect();
+        for account in &accounts {
             let mut before: Option<String> = None;
             let until = s.newest.get(account).cloned();
             let mut newest = None;
@@ -489,7 +525,7 @@ impl SolanaWatchedBlocks {
         if f.hash.0.is_empty() {
             return Err(OicError::stale_evidence("Solana endpoint reported no finalized slot"));
         }
-        self.refresh_slots(s)?;
+        self.refresh_slots(s, f.height)?;
         s.covered = s.covered.max(f.height);
         s.refreshed = Some((std::time::Instant::now(), f.clone()));
         Ok(f)
@@ -524,7 +560,7 @@ impl SolanaWatchedBlocks {
         // The index lists every watched signature up to `covered`; list
         // again only when the reply is newer than that.
         if answered > s.covered {
-            self.refresh_slots(&mut s)?;
+            self.refresh_slots(&mut s, answered)?;
             s.covered = s.covered.max(answered);
         }
         let changed = answered > at && s.slots.range(at + 1..=answered).next().is_some();
@@ -624,27 +660,29 @@ impl BlockSource for SolanaWatchedBlocks {
                 answered(&v)?;
                 Ok(Amount(u128::from(v["value"].as_u64().ok_or_else(|| OicError::stale_evidence("getBalance without value"))?)))
             }
-            AssetKind::SplToken { mint, token_program } => {
-                let ata = associated_token_address(&owner, &to_pubkey(mint.as_slice(), "mint")?, &to_pubkey(token_program.as_slice(), "token program")?)?;
-                match self.rpc.call_value("getTokenAccountBalance", json!([to_base58(&ata), opts])) {
-                    Ok(v) => {
-                        answered(&v)?;
-                        v["value"]["amount"]
-                            .as_str()
-                            .and_then(|a| a.parse::<u128>().ok())
-                            .map(Amount)
-                            .ok_or_else(|| OicError::stale_evidence("getTokenAccountBalance without amount"))
-                    }
-                    // No token account at finalized means nothing was
-                    // received; the ATA is watched, so its creation after
-                    // `state` would also be refused here.
-                    Err(_) if !self.account_exists(&ata)? => {
-                        let slot = self.rpc.call_value("getSlot", json!([{ "commitment": "finalized" }]))?.as_u64().unwrap_or(0);
-                        self.unchanged_since(state.height, slot)?;
-                        Ok(Amount::ZERO)
-                    }
-                    Err(e) => Err(e),
+            // Sum every token account of the mint the wallet owns, the same
+            // set blocks credit to the owner. An account the index has not
+            // listed is refused; the next refresh discovers it.
+            AssetKind::SplToken { mint, .. } => {
+                if owner != self.wallet {
+                    return Err(OicError::scope("this Solana source watches one wallet; the address is not it"));
                 }
+                let v = self.token_accounts(&to_pubkey(mint.as_slice(), "mint")?, state.height, json!({ "encoding": "jsonParsed" }))?;
+                answered(&v)?;
+                let s = self.lock()?;
+                let mut total = 0u128;
+                for entry in v["value"].as_array().ok_or_else(|| OicError::stale_evidence("getTokenAccountsByOwner did not return a list"))? {
+                    let account = from_base58(entry["pubkey"].as_str().unwrap_or_default())?;
+                    if !self.watched.contains(&account) && !s.discovered.contains(&account) {
+                        return Err(OicError::stale_evidence("a token account appeared that the signature index has not listed; retry at the next sync"));
+                    }
+                    let amount = entry["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"]
+                        .as_str()
+                        .and_then(|a| a.parse::<u128>().ok())
+                        .ok_or_else(|| OicError::stale_evidence("token account without a parsed amount"))?;
+                    total = total.checked_add(amount).ok_or_else(|| OicError::unverifiable("token balance overflows u128"))?;
+                }
+                Ok(Amount(total))
             }
             other => Err(OicError::unsupported(format!("asset kind {other:?} is not a Solana asset"))),
         }
@@ -667,4 +705,81 @@ pub fn solana_watch_list(wallet: &[u8], assets: &[Asset]) -> OicResult<Vec<Pubke
 /// Parse a base58 Solana address into its 32 bytes.
 pub fn solana_pubkey(s: &str) -> OicResult<Pubkey> {
     from_base58(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oic_adapter_solana::address::TOKEN_PROGRAM_ID;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// Serve canned JSON-RPC results by method on 127.0.0.1 until the test ends.
+    fn mock_rpc(answer: fn(&str, &serde_json::Value) -> serde_json::Value) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let result = answer(request["method"].as_str().unwrap(), &request["params"]);
+                let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    const WALLET: Pubkey = [7; 32];
+    const MINT: Pubkey = [9; 32];
+    const OTHER: Pubkey = [11; 32];
+
+    /// Codex finding on PR #76: tokens moved from the wallet's associated
+    /// token account to another account the wallet owns are still the
+    /// wallet's. Blocks credit both deltas to the owner (net zero), so the
+    /// balance must count both accounts too.
+    #[test]
+    fn spl_balance_counts_every_token_account_the_wallet_owns() {
+        let ata = associated_token_address(&WALLET, &MINT, &TOKEN_PROGRAM_ID).unwrap();
+        let url = mock_rpc(|method, params| {
+            let ata = to_base58(&associated_token_address(&WALLET, &MINT, &TOKEN_PROGRAM_ID).unwrap());
+            let account = |pubkey: String, amount: &str| json!({ "pubkey": pubkey, "account": { "data": { "parsed": { "info": { "tokenAmount": { "amount": amount } } } } } });
+            match method {
+                "getGenesisHash" => json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
+                "getTokenAccountsByOwner" => json!({ "context": { "slot": 110 }, "value": [account(ata, "40"), account(to_base58(&OTHER), "60")] }),
+                // Only the second account has history after the anchor.
+                "getSignaturesForAddress" if params[0] == json!(to_base58(&OTHER)) => json!([{ "slot": 105, "signature": "moved" }]),
+                "getSignaturesForAddress" => json!([]),
+                other => panic!("unexpected RPC call {other}"),
+            }
+        });
+        let client = Arc::new(SolanaRpcClient::connect(SolanaRpcConfig::development(url.clone())).unwrap());
+        let mint = Asset {
+            asset_id: AssetId::unchecked("test-spl"),
+            network_id: NetworkId::unchecked("solana-test"),
+            asset: AssetKind::SplToken { mint: Bytes(MINT.to_vec()), token_program: Bytes(TOKEN_PROGRAM_ID.to_vec()) },
+            decimals: 6,
+            symbol: "TST".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        };
+        let source = SolanaWatchedBlocks::new(client, Endpoint::new(url, Duration::from_secs(5)).unwrap(), &WALLET, std::slice::from_ref(&mint), (100, Bytes(vec![1; 32]))).unwrap();
+        let at = oic_domain_types::StateReference { height: 110, hash: Bytes(vec![2; 32]), commitment: "finalized".into() };
+        assert_eq!(source.balance(&at, &Bytes(WALLET.to_vec()), &mint.asset).unwrap(), Amount(100));
+        let s = source.lock().unwrap();
+        assert!(s.discovered.contains(&OTHER) && s.discovered.contains(&ata), "both token accounts are watched");
+        assert!(s.slots.contains(&105), "the second account's history is indexed, so its block is scanned");
+    }
 }
