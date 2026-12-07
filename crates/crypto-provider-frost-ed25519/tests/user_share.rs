@@ -1910,3 +1910,36 @@ fn agent_capability_is_lowered_or_revoked_only_with_the_backup_factor() {
     let err = vs[0].change_agent_capability(&net(), &root2, &AgentCapabilityChange::Revoke, &sig2).unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyDenied);
 }
+
+#[test]
+fn ac35_escrow_recovery_drops_a_rotation_the_retired_share_queued() {
+    // Escrow plus a backup (so W's rotations wait the primary delay): a
+    // rotation W queues just before escrow completes must not block the
+    // holder's handoff rotation.
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let committee: Vec<ParticipantId> = vs.iter().map(|v| v.participant().clone()).collect();
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let escrow = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee, 2, &mut rng(8)).unwrap();
+    let backup = prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &ExitAuthority::default(), &root(), &committee, 2, &mut rng(30)).unwrap();
+    let view = agreed(
+        all.iter()
+            .map(|v| v.register_user_with_recovery(&net(), &reg, Some((&escrow.public, &escrow.shares[v.participant()])), Some((&backup.public, &backup.shares[v.participant()]))).unwrap())
+            .collect(),
+    );
+    let request = escrow_key().sign_escrow_request(&view, &mut rng(11)).unwrap();
+    for v in &all {
+        v.request_escrow_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    let ready = T0 + 3 * DAY;
+    let stale = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(12)).unwrap();
+    for v in &all {
+        assert!(v.accept_user_deal_at(&net(), &stale.public, &stale.shares[v.participant()], ready - 1).unwrap().pending_rotation.is_some());
+    }
+    let recovered = agreed(all.iter().map(|v| v.complete_escrow_recovery(&net(), &root(), ready).unwrap()).collect());
+    assert_eq!(recovered.pending_rotation, None, "the retired share's rotation is dropped");
+    let handoff = escrow_key().rotation_deal(&prf_key(3), &recovered, &mut rng(13)).unwrap();
+    for v in &all {
+        assert!(v.accept_user_deal_at(&net(), &handoff.public, &handoff.shares[v.participant()], ready).unwrap().pending_rotation.is_some());
+    }
+}

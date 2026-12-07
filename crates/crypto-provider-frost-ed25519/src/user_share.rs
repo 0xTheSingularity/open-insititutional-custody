@@ -2235,6 +2235,8 @@ impl FrostEd25519Provider {
         rec.addend = Some(e.share.clone());
         rec.view.addend_commitment = e.commitment.clone();
         rec.view.user_point = e.point.clone();
+        // A rotation queued by the retired share must not delay the handoff.
+        rec.pending_rotation = None;
         Ok(rec.public_view())
     }
 
