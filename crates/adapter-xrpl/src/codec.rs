@@ -114,15 +114,25 @@ impl Field {
 pub struct Payment {
     /// Present only on networks whose id is above 1024 (rippled rule).
     pub network_id: Option<u32>,
+    /// Transaction flags; the adapter requires 0.
     pub flags: u32,
+    /// Sender sequence number.
     pub sequence: u32,
+    /// Destination tag, if any.
     pub destination_tag: Option<u32>,
+    /// Last ledger the payment can be included in; required.
     pub last_ledger_sequence: u32,
+    /// Native XRP amount, in drops.
     pub amount_drops: u64,
+    /// Transaction cost, in drops.
     pub fee_drops: u64,
+    /// `0xED || 32-byte Ed25519 key`.
     pub signing_pub_key: Vec<u8>,
+    /// 64-byte Ed25519 signature; `None` in candidate bytes.
     pub txn_signature: Option<Vec<u8>>,
+    /// Sender AccountID.
     pub account: [u8; 20],
+    /// Recipient AccountID.
     pub destination: [u8; 20],
 }
 

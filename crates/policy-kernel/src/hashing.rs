@@ -10,15 +10,25 @@ use serde::Serialize;
 /// `administrative_signatures`, which sign this view.
 #[derive(Clone, Debug, Serialize)]
 pub struct PolicyBundleUnsigned<'a> {
+    /// See [`PolicyBundle`].
     pub policy_id: &'a PolicyId,
+    /// See [`PolicyBundle`].
     pub policy_epoch: Epoch,
+    /// See [`PolicyBundle`].
     pub institution_id: &'a InstitutionId,
+    /// See [`PolicyBundle`].
     pub environment_id: &'a EnvironmentId,
+    /// See [`PolicyBundle`].
     pub rules: &'a [PolicyRule],
+    /// See [`PolicyBundle`].
     pub denied_destinations: &'a [DestinationId],
+    /// See [`PolicyBundle`].
     pub denied_assets: &'a [AssetId],
+    /// See [`PolicyBundle`].
     pub max_evidence_age_seconds: u64,
+    /// See [`PolicyBundle`].
     pub allowlist_version: u32,
+    /// See [`PolicyBundle`].
     pub activation_epoch: Epoch,
     /// Signed with the rest of the bundle; zero is omitted so bundles from
     /// before this field existed keep their hash.
@@ -57,14 +67,23 @@ pub fn policy_hash(bundle: &PolicyBundle) -> OicResult<Hash32> {
 /// `administrative_signatures`, which sign this view.
 #[derive(Clone, Debug, Serialize)]
 pub struct DestinationUnsigned<'a> {
+    /// See [`CounterpartyDestination`].
     pub destination_id: &'a DestinationId,
+    /// See [`CounterpartyDestination`].
     pub version: u32,
+    /// See [`CounterpartyDestination`].
     pub network_id: &'a NetworkId,
+    /// See [`CounterpartyDestination`].
     pub address: &'a Bytes,
+    /// See [`CounterpartyDestination`].
     pub address_display: &'a str,
+    /// See [`CounterpartyDestination`].
     pub display_name: &'a str,
+    /// See [`CounterpartyDestination`].
     pub allowed_assets: &'a [AssetId],
+    /// See [`CounterpartyDestination`].
     pub verification_evidence: &'a str,
+    /// See [`CounterpartyDestination`].
     pub activation_epoch: Epoch,
 }
 
@@ -135,9 +154,13 @@ pub fn intent_hash(intent: &Intent) -> OicResult<Hash32> {
 /// The object an exact-candidate approval's preview hash commits to.
 #[derive(Clone, Debug, Serialize)]
 pub struct PreviewCommitment<'a> {
+    /// The candidate shown to the approver.
     pub candidate_id: &'a CandidateId,
+    /// Its revision.
     pub candidate_revision: u32,
+    /// Hash of the operation decoded from its bytes.
     pub decoded_operation_hash: Hash32,
+    /// Hash of the evidence it was built against.
     pub evidence_bundle_hash: Hash32,
 }
 
@@ -194,13 +217,21 @@ pub fn verify_policy_admin_signatures(bundle: &PolicyBundle, admin_keys: &[(Cred
 /// `administrative_signatures`, which sign this view.
 #[derive(Clone, Debug, Serialize)]
 pub struct MaterialEnrollmentUnsigned<'a> {
+    /// See [`MaterialEnrollment`].
     pub institution_id: &'a InstitutionId,
+    /// See [`MaterialEnrollment`].
     pub environment_id: &'a EnvironmentId,
+    /// See [`MaterialEnrollment`].
     pub enrollment_epoch: Epoch,
+    /// See [`MaterialEnrollment`].
     pub assets: &'a std::collections::BTreeSet<Hash32>,
+    /// See [`MaterialEnrollment`].
     pub wallets: &'a std::collections::BTreeSet<Hash32>,
+    /// See [`MaterialEnrollment`].
     pub vaults: &'a std::collections::BTreeSet<Hash32>,
+    /// See [`MaterialEnrollment`].
     pub keys: &'a std::collections::BTreeSet<Hash32>,
+    /// See [`MaterialEnrollment`].
     pub destinations: &'a std::collections::BTreeSet<Hash32>,
 }
 

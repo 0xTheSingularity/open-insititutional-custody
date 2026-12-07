@@ -21,6 +21,8 @@ import {
 import { Amount } from "@/components/amount";
 import type { SampleTreasury } from "@/lib/sample-treasury";
 
+/** Shown in place of a custody screen when no custody service is connected;
+ * links to readiness. */
 export function CustodyUnavailable() {
   return (
     <Card>
@@ -48,6 +50,8 @@ export function CustodyUnavailable() {
   );
 }
 
+/** Banner saying the sample is a fixed historical snapshot, not live
+ * balances or verified evidence. */
 export function SampleFreshness({ treasury }: { treasury: SampleTreasury }) {
   return (
     <Alert>
@@ -66,6 +70,8 @@ export function SampleFreshness({ treasury }: { treasury: SampleTreasury }) {
   );
 }
 
+/** Sample overview: transfers that need attention, the read-only
+ * workspace summary, and holdings by vault. */
 export function TreasuryView({ treasury }: { treasury: SampleTreasury }) {
   const tasks = treasury.transfers.filter(
     (transfer) =>

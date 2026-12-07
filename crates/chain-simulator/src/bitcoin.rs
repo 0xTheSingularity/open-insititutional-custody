@@ -80,8 +80,11 @@ pub fn parse_tx_id(id: &ChainTxId) -> OicResult<[u8; 32]> {
 /// Simulator parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcoinSimConfig {
+    /// Seeds the faucet key and the genesis hash.
     pub seed: [u8; 32],
+    /// Confirmations the finality view requires.
     pub finality_depth: u64,
+    /// Fee rate published as `fee_rate` evidence, in sat/vB.
     pub fee_rate: u64,
 }
 
@@ -101,25 +104,37 @@ impl BitcoinSimConfig {
 /// A transaction in a block, with the outputs it spent (empty for the genesis coinbase).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcoinIncludedTx {
+    /// Transaction id, internal byte order.
     pub txid: [u8; 32],
+    /// The transaction.
     pub tx: Transaction,
+    /// Fee paid, in satoshis.
     pub fee: u64,
+    /// Outputs it spent, with their values and scripts.
     pub spent: Vec<(OutPoint, TxOut)>,
 }
 
+/// A mined block; indexers scan its transactions for deposits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcoinBlock {
+    /// Block height.
     pub height: u64,
+    /// Block hash ([`crate::block_hash`]).
     pub hash: [u8; 32],
+    /// Parent block hash.
     pub parent_hash: [u8; 32],
+    /// Reorg counter when it was mined (0 before any reorg).
     pub fork: u64,
+    /// Clock time when it was mined.
     pub timestamp: UnixSeconds,
+    /// Included transactions, in order.
     pub transactions: Vec<BitcoinIncludedTx>,
 }
 
 /// Which block an evidence bundle is anchored at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BitcoinCommitment {
+    /// The head block.
     #[default]
     Latest,
     /// [`finality_view_anchor`]`(head, finality_depth)`.
@@ -129,6 +144,7 @@ pub enum BitcoinCommitment {
 /// What a bundle contains beyond `genesis_hash` and `fee_rate`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BitcoinEvidenceQuery {
+    /// Block to anchor at.
     pub commitment: BitcoinCommitment,
     /// Every unspent output paying one of these scripts (`utxo:<txid>:<vout>`).
     pub scripts: Vec<Vec<u8>>,

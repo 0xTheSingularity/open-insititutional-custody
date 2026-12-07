@@ -12,10 +12,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One deposit address as `Reconciler::enroll` recorded it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enrollment {
+    /// The address and its scope.
     pub address: DepositAddress,
+    /// Its activation state and evidence.
     pub activation: AddressActivation,
+    /// Inbound amounts strictly below this (base units) are quarantined.
     pub dust_threshold: Amount,
 }
 
@@ -46,20 +50,36 @@ impl From<EffectKind> for StoredEffectKind {
 
 /// Export contains only business records, never chain keys or MPC material.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Read it with `Reconciler::export`; check it with
+/// [`OperationsExport::verify`] against the reconciler's event key.
 pub struct OperationsExport {
+    /// Snapshot revision; increases with every committed change.
     pub revision: u64,
+    /// Bound on first open by the reconciler.
     pub institution_id: Option<InstitutionId>,
+    /// Bound on first open by the reconciler.
     pub environment_id: Option<EnvironmentId>,
+    /// Enrolled deposit addresses.
     pub enrollments: BTreeMap<DepositAddressId, Enrollment>,
+    /// Assets known to the journal.
     pub assets: BTreeMap<AssetId, Asset>,
+    /// Indexing progress per chain profile.
     pub cursors: BTreeMap<ChainProfileId, IndexCursor>,
+    /// Hash of every indexed block per profile and height, for reorg checks.
     pub scanned_blocks: BTreeMap<ChainProfileId, BTreeMap<u64, Bytes>>,
     pub(crate) movements: BTreeMap<MovementId, MovementRecord>,
+    /// The append-only, hash-chained journal.
     pub journal: Vec<JournalEntry>,
+    /// Quarantine and difference cases.
     pub cases: BTreeMap<CaseId, DepositCase>,
+    /// Signed reconciliation checkpoints.
     pub checkpoints: Vec<ReconciliationCheckpoint>,
+    /// Signed lifecycle events, in sequence order.
     pub events: Vec<LifecycleEvent>,
+    /// Backfill jobs and their results.
     pub backfills: Vec<BackfillJob>,
+    /// Gas-funding and sweep workflows.
     pub workflows: BTreeMap<WorkflowId, WorkflowRecord>,
     pub(crate) workflow_contexts: BTreeMap<WorkflowId, crate::workflow::WorkflowContext>,
     pub(crate) operations: BTreeMap<ChainTxId, OperationFamilyId>,

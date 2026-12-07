@@ -37,8 +37,11 @@ pub type AuthorityActivity = Activity<Scheme, Digest>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EquivocationKind {
+    /// Two notarize votes for different proposals in one view.
     ConflictingNotarize,
+    /// Two finalize votes for different proposals in one view.
     ConflictingFinalize,
+    /// A nullify and a finalize vote in one view.
     NullifyFinalize,
 }
 
@@ -62,8 +65,11 @@ pub enum EquivocationKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EquivocationEvidence {
+    /// Which fault this is.
     pub kind: EquivocationKind,
+    /// Consensus epoch of the fault.
     pub epoch: u64,
+    /// Consensus view of the fault.
     pub view: u64,
     /// The roster node whose consensus key signed both votes.
     pub replica: NodeId,

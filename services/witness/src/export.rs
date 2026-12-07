@@ -23,15 +23,22 @@ use std::fmt;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeJournal {
+    /// The node whose journal this is.
     pub node_id: NodeId,
+    /// Its signed audit checkpoint.
     pub checkpoint: AuditCheckpoint,
+    /// Every event from sequence 1 through the checkpoint.
     pub events: Vec<AuditEvent>,
 }
 
+/// An activated policy bundle with the authority event and audit entry that
+/// prove it was activated.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyActivation {
+    /// The activated bundle (with its administrative signatures).
     pub policy: PolicyBundle,
+    /// The authority event that activated it.
     pub event: AuthorityEvent,
     /// Must be present in the authority node's verified full audit journal.
     pub audit_event: AuditEvent,
@@ -43,29 +50,46 @@ pub struct PolicyActivation {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedSignature {
+    /// The issuance it belongs to.
     pub issuance_id: IssuanceId,
+    /// The released signature.
     pub signature: SignatureBytes,
+    /// Chain observations recorded for it.
     pub observations: Vec<ChainObservation>,
 }
 
+/// The build a node ran at a roster epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildMetadata {
+    /// The node.
     pub node_id: NodeId,
+    /// The roster epoch it ran under.
     pub roster_epoch: u64,
+    /// Commonware release it was built with; must match this build's.
     pub commonware_release: String,
+    /// Its measured build hash; must be approved in that roster.
     pub build_hash: Hash32,
 }
 
+/// The business artifacts an offline export carries besides the witness
+/// journal. Fill each list from its owning service.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportArtifacts {
+    /// The reconciler's operations export.
     pub operations: OperationsExport,
+    /// Every policy activation.
     pub policy_activations: Vec<PolicyActivation>,
+    /// Authority receipts.
     pub receipts: Vec<AuthorityReceipt>,
+    /// Authority issuance records.
     pub issuance: Vec<IssuanceRecord>,
+    /// Every node's full audit journal.
     pub journals: Vec<NodeJournal>,
+    /// Released signatures with their observations.
     pub signatures: Vec<ReleasedSignature>,
+    /// Builds each node ran.
     pub builds: Vec<BuildMetadata>,
     /// D2 only: every equivocation the replicas kept (RFC 0003 §9 "exportable
     /// equivocation evidence"). Fill it from each replica's
@@ -76,12 +100,20 @@ pub struct ExportArtifacts {
     pub equivocations: Vec<EquivocationEvidence>,
 }
 
+/// A confidential offline export: the roster chain, the witness journal and
+/// the business artifacts. Build it with `Witness::export`, hash it with
+/// [`export_hash`] and check it with [`verify_export`]. Its `Debug` output
+/// hides the contents.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportBundle {
+    /// Format version; only 1 is accepted.
     pub version: u16,
+    /// The roster chain from genesis.
     pub rosters: Vec<SignedRoster>,
+    /// The witness journal.
     pub witness_records: Vec<WitnessRecord>,
+    /// The business artifacts.
     pub artifacts: ExportArtifacts,
 }
 
@@ -106,12 +138,19 @@ pub fn export_hash(bundle: &ExportBundle) -> OicResult<Hash32> {
 /// evidence vector means quarantine, not a "valid therefore safe" endorsement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reconstruction {
+    /// Floor of the replayed witness journal.
     pub floor: JournalFloor,
+    /// Newest authority checkpoint in the journal.
     pub authority_checkpoint: Option<SignedCheckpoint>,
+    /// Newest audit checkpoint per audit key.
     pub audit_checkpoints: BTreeMap<KeyId, AuditCheckpoint>,
+    /// Divergence evidence found during replay.
     pub evidence: Vec<crate::DivergenceEvidence>,
+    /// Revision of the exported operations store.
     pub operations_revision: u64,
+    /// Length and head hash of the operations journal.
     pub journal_head: (u64, Hash32),
+    /// Last lifecycle event sequence.
     pub lifecycle_sequence: u64,
     /// D2 replicas proven to have equivocated by verified evidence in the
     /// bundle. Nonempty means at least one replica is Byzantine: remove it
@@ -125,6 +164,13 @@ pub struct Reconstruction {
 /// are checked at their recorded observation/issuance times, not at export time.
 /// This reconstructs supplied history; it cannot discover omitted real-world
 /// events beyond the independently retained commitments/floors.
+///
+/// Refuses with `RecoveryRequired` when the version or hash differs from
+/// `expected_hash`, the journal is below `minimum_floor`, or any signature,
+/// chain or commitment fails; `InvalidRequest` when `trust.operations` is
+/// unset. Tests: `offline_reconstruction_needs_no_live_store_and_rejects_tampering`
+/// and `offline_export_verifies_and_attributes_d2_equivocation_evidence` in
+/// `tests/contracts.rs`.
 pub fn verify_export(
     bundle: &ExportBundle,
     trust: &WitnessTrust,

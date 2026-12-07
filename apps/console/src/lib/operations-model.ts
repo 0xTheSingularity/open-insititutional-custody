@@ -97,6 +97,7 @@ export type BackendCase = {
   state: { tag: string; value: Record<string, unknown> };
   opened_at: number;
 };
+/** One step of a {@link Workflow}; `depends_on` lists earlier step indexes. */
 export type WorkflowStep = {
   step_index: number;
   purpose: string;
@@ -112,6 +113,8 @@ export type WorkflowStep = {
   attempts: number;
   last_error: string | null;
 };
+/** An automated operational workflow (such as gas funding) and its spend
+ * allowance. */
 export type Workflow = {
   workflow_id: string;
   kind: string;
@@ -127,6 +130,7 @@ export type Workflow = {
   created_at: number;
   updated_at: number;
 };
+/** Chain index progress for one chain profile. */
 export type Cursor = {
   chain_profile_id: string;
   network_id: string;
@@ -144,6 +148,7 @@ export type LifecycleEvent = {
   fields: Record<string, unknown>;
   signing_key_id: string;
 };
+/** The operational export as the bridge returns it. */
 export type OperationsExport = {
   revision: number;
   deposits: DepositAddress[];

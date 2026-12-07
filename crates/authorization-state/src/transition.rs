@@ -14,11 +14,16 @@ use std::collections::BTreeSet;
 /// Static configuration of one authority deployment.
 #[derive(Clone, Debug)]
 pub struct AuthorityConfig {
+    /// Institution every request must belong to.
     pub institution_id: InstitutionId,
+    /// Environment every request must belong to.
     pub environment_id: EnvironmentId,
+    /// Name of the receipt and checkpoint signing key.
     pub authority_key_id: KeyId,
     /// Administrative credentials (policy activation, unfreeze).
     pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// Distinct `admin_keys` signatures a policy, credential change, or unfreeze
+    /// needs; at least 1.
     pub admin_quorum: u8,
     /// Designated emergency responders; any one may freeze (§4.2).
     pub freeze_responders: Vec<(CredentialId, VerifyingKey)>,
@@ -32,25 +37,38 @@ pub struct AuthorityConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityEvent {
+    /// A writer opened the store with `fence_token` at `authority_epoch`.
     Opened { fence_token: u64, authority_epoch: Epoch, commit_sequence: u64 },
+    /// The policy `policy_hash` at `policy_epoch` became active.
     PolicyActivated { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
     /// A widening policy was signed and is held until `activates_at`.
     PolicyScheduled { policy_epoch: Epoch, policy_hash: Hash32, activates_at: UnixSeconds, commit_sequence: u64 },
     /// A scheduled policy was dropped because a newer policy activated first.
     PolicyScheduleDiscarded { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
+    /// An approver credential was enrolled (`active`) or retired.
     CredentialChanged { credential_id: CredentialId, active: bool, commit_sequence: u64 },
+    /// A verified grant from `credential_id` was recorded for `intent_id`.
     ApprovalRecorded { intent_id: IntentId, credential_id: CredentialId, grant_id: GrantId, commit_sequence: u64 },
+    /// A reservation was made.
     Reserved { reservation_id: ReservationId, commit_sequence: u64 },
+    /// A reservation was released as `issuance_id`.
     Released { reservation_id: ReservationId, issuance_id: IssuanceId, commit_sequence: u64 },
+    /// Responder `by` froze `scope`.
     Frozen { scope: FreezeScope, by: CredentialId, commit_sequence: u64 },
+    /// The administrative quorum lifted the freeze on `scope`.
     Unfrozen { scope: FreezeScope, commit_sequence: u64 },
+    /// A reservation was aborted for `reason`.
     Aborted { reservation_id: ReservationId, reason: AbortReason, commit_sequence: u64 },
+    /// Chain evidence moved `candidate_id` in `family_id` to `lifecycle`.
     Observed { family_id: OperationFamilyId, candidate_id: CandidateId, lifecycle: LifecycleState, commit_sequence: u64 },
 }
 
+/// Result of registering an intent: its id and operation family.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisteredIntent {
+    /// The registered intent.
     pub intent_id: IntentId,
+    /// Its operation family, from [`family_id_for`].
     pub operation_family_id: OperationFamilyId,
     /// False when an idempotent repeat returned the existing operation.
     pub created: bool,
@@ -74,25 +92,45 @@ pub struct RegisteredIntent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignatureObservation {
+    /// The envelope body the release was committed under.
     pub envelope_body_hash: Hash32,
+    /// The signing session the release was committed under.
     pub signer_session_id: SigningSessionId,
+    /// The chain transaction id of the signed transaction.
     pub signed_tx_id: ChainTxId,
+    /// `sha256` of the signed native transaction bytes.
     pub signed_transaction_hash: Hash32,
 }
 
+/// Everything a coordinator supplies to reserve one candidate. Compute
+/// `reservation_id_for` and the envelope body first, evaluate the kernel, then
+/// pass this to `Authority::reserve`. Every field is rechecked against the
+/// authority's state and active policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReserveRequest {
+    /// The intent's operation family ([`family_id_for`]).
     pub family_id: OperationFamilyId,
+    /// The candidate to reserve.
     pub candidate_id: CandidateId,
+    /// Its revision.
     pub candidate_revision: u32,
+    /// The intent's vault.
     pub vault_id: VaultId,
+    /// The registered intent.
     pub intent_id: IntentId,
+    /// The policy epoch the kernel evaluated under; must be current.
     pub policy_epoch: Epoch,
+    /// The policy hash the kernel evaluated; must be current.
     pub policy_hash: Hash32,
+    /// Asset outflows, fees, and native resources the candidate claims.
     pub claims: ResourceClaims,
+    /// Approval grants the decision counted.
     pub grants: Vec<ApprovalGrant>,
+    /// Hash of the envelope body that names this reservation.
     pub envelope_body_hash: Hash32,
+    /// The signing session that will sign it.
     pub signer_session_id: SigningSessionId,
+    /// Release must happen before this; afterwards the reservation can expire.
     pub issuance_deadline: UnixSeconds,
     /// The kernel's decision; must be `Allow`.
     pub policy_decision: Decision,
@@ -101,28 +139,44 @@ pub struct ReserveRequest {
     pub exposure_limits: Vec<(AssetId, ExposureLimit)>,
 }
 
+/// A request to release a reservation for signing. The authority commits the
+/// issuance before signing a release receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseRequest {
+    /// The reservation to release.
     pub reservation_id: ReservationId,
+    /// The reservation version the caller holds.
     pub reservation_version: u32,
+    /// Must equal the reservation's envelope body hash.
     pub envelope_body_hash: Hash32,
+    /// Must equal the reservation's signing session.
     pub signer_session_id: SigningSessionId,
+    /// The policy epoch the caller expects to be current.
     pub expected_policy_epoch: Epoch,
+    /// The caller's clock; must be within `max_clock_skew_seconds` of the
+    /// authority's.
     pub freshness: FreshnessContext,
 }
 
 /// Signed by one designated responder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeProposal {
+    /// Always `"freeze"`.
     pub action: String,
+    /// The authority's institution.
     pub institution_id: InstitutionId,
+    /// The authority's environment.
     pub environment_id: EnvironmentId,
+    /// What to freeze.
     pub scope: FreezeScope,
+    /// The responder signing the freeze.
     pub by: CredentialId,
+    /// Why.
     pub reason: String,
 }
 
 impl FreezeProposal {
+    /// Build a freeze proposal; the responder signs [`FreezeProposal::hash`].
     pub fn new(institution_id: InstitutionId, environment_id: EnvironmentId, scope: FreezeScope, by: CredentialId, reason: impl Into<String>) -> Self {
         FreezeProposal { action: "freeze".into(), institution_id, environment_id, scope, by, reason: reason.into() }
     }
@@ -136,17 +190,25 @@ impl FreezeProposal {
 /// lifted, so an old unfreeze approval cannot lift a later freeze.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnfreezeProposal {
+    /// Always `"unfreeze"`.
     pub action: String,
+    /// The authority's institution.
     pub institution_id: InstitutionId,
+    /// The authority's environment.
     pub environment_id: EnvironmentId,
+    /// The scope to unfreeze.
     pub scope: FreezeScope,
+    /// Commit sequence of the freeze being lifted.
     pub freeze_commit_sequence: u64,
 }
 
 impl UnfreezeProposal {
+    /// Build an unfreeze proposal; the administrative quorum signs
+    /// [`UnfreezeProposal::hash`].
     pub fn new(institution_id: InstitutionId, environment_id: EnvironmentId, scope: FreezeScope, freeze_commit_sequence: u64) -> Self {
         UnfreezeProposal { action: "unfreeze".into(), institution_id, environment_id, scope, freeze_commit_sequence }
     }
+    /// `SHA256("OIC/CONFIG_PROPOSAL/v1" || CanonicalEncode(self))`.
     pub fn hash(&self) -> OicResult<Hash32> {
         domain_hash(domains::CONFIG_PROPOSAL, self)
     }
@@ -202,19 +264,33 @@ fn limit_sort_key(l: &(AssetId, ExposureLimit)) -> (AssetId, u64, Amount) {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityCommand {
+    /// `Authority::register_intent`.
     RegisterIntent { intent: Intent, intent_hash: Hash32, key: IdempotencyKey },
+    /// `Authority::set_policy`.
     SetPolicy { bundle: PolicyBundle },
+    /// `Authority::propose_policy`.
     ProposePolicy { bundle: PolicyBundle },
+    /// `Authority::activate_scheduled_policy`.
     ActivateScheduledPolicy,
+    /// `Authority::change_credential`.
     ChangeCredential { proposal: crate::CredentialChange, signatures: Vec<CredentialSignature> },
+    /// `Authority::approve`.
     Approve { intent: Box<Intent>, grant: ApprovalGrant },
+    /// `Authority::reserve`; trusts `policy_decision` (D1 contract).
     Reserve { request: ReserveRequest },
+    /// `Authority::release`.
     Release { request: ReleaseRequest },
+    /// `Authority::freeze`.
     Freeze { scope: FreezeScope, by: CredentialId, reason: String, signature: SignatureBytes },
+    /// `Authority::unfreeze`.
     Unfreeze { scope: FreezeScope, signatures: Vec<CredentialSignature> },
+    /// `Authority::abort_before_issuance`.
     AbortBeforeIssuance { reservation_id: ReservationId },
+    /// `Authority::approval_expired`.
     ApprovalExpired { reservation_id: ReservationId },
+    /// `Authority::expire_approvals`.
     ExpireApprovals,
+    /// `Authority::record_observation`.
     RecordObservation { family_id: OperationFamilyId, candidate_id: CandidateId, observation: ChainObservation },
     /// Raise one signer ledger's external high-water mark (RFC 0001 §6.3).
     AdvanceLedgerMark { ledger_id: String, sequence: u64 },
@@ -234,12 +310,20 @@ impl std::fmt::Debug for AuthorityCommand {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityOutput {
+    /// From `RegisterIntent`.
     Registered(RegisteredIntent),
+    /// The commit sequence of a policy, credential, approval, freeze, abort,
+    /// or ledger-mark command.
     Committed(u64),
+    /// From `Reserve`: the reservation and its unsigned receipt body.
     Reserved { reservation: Reservation, receipt: AuthorityReceiptBody },
+    /// From `Release`: the unsigned receipt body and the issuance record.
     Released { receipt: AuthorityReceiptBody, issuance: IssuanceRecord },
+    /// From `ExpireApprovals`: the reservations aborted.
     Expired(Vec<ReservationId>),
+    /// From `RecordObservation` or `RecordSignature`: the new lifecycle state.
     Observed(LifecycleState),
+    /// From `ProposePolicy`.
     PolicyChange(PolicyChangeOutcome),
 }
 

@@ -11,13 +11,20 @@ use serde::{Deserialize, Serialize};
 
 /// Leaves room within the shared canonical decoder's aggregate item budget.
 pub const MAX_PAYLOAD_LEN: usize = 32 * 1024;
+/// Longest protocol version string a peer message may carry.
 pub const MAX_PROTOCOL_VERSION_LEN: usize = 128;
 
+/// The network scope a participant signature binds: a message signed for one
+/// institution, environment, or roster never verifies in another.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageScope {
+    /// Institution of the network.
     pub institution_id: InstitutionId,
+    /// Environment of the network.
     pub environment_id: EnvironmentId,
+    /// Active roster epoch.
     pub roster_epoch: u64,
+    /// Active roster hash.
     pub roster_hash: Hash32,
 }
 
@@ -27,15 +34,25 @@ pub struct MessageScope {
 /// verifying twice with unchanged expectations is intentionally stateless.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpectedPeerMessage {
+    /// The scope the caller runs in.
     pub scope: MessageScope,
+    /// The signing session or ceremony id.
     pub session_id: SigningSessionId,
+    /// The key the session signs with.
     pub key_id: KeyId,
+    /// That key's epoch.
     pub key_epoch: Epoch,
+    /// The expected sender; `key` passed to `verify` must be its roster key.
     pub from: ParticipantId,
+    /// The sender's roster signer generation.
     pub from_generation: Epoch,
+    /// This participant.
     pub to: ParticipantId,
+    /// The protocol round the caller is in.
     pub round: u16,
+    /// The next sequence number the caller expects from this sender.
     pub sequence: u64,
+    /// The protocol version the session runs.
     pub protocol_version: String,
 }
 
@@ -94,6 +111,13 @@ impl SignedPeerMessage {
         })
     }
 
+    /// Authenticate a decoded message against caller-owned expectations and the
+    /// sender's roster participant key, and return the message to hand to the
+    /// backend. Checks run scope, sender, recipient, generation, session, key,
+    /// protocol, round, sequence, then the signature; the first mismatch is
+    /// returned as the matching [`WireError`]. See
+    /// `scope_generation_recipient_and_replay_expectations_are_exact` and
+    /// `signature_binds_every_message_field_and_network_scope_even_if_hints_are_rewritten`.
     pub fn verify(
         &self,
         expected: &ExpectedPeerMessage,

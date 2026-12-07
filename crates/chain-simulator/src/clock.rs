@@ -13,10 +13,12 @@ pub struct SimClock {
 }
 
 impl SimClock {
+    /// A clock starting at `start`.
     pub fn new(start: UnixSeconds) -> Self {
         SimClock { now: Arc::new(Mutex::new(start)) }
     }
 
+    /// Current simulated time.
     pub fn now(&self) -> UnixSeconds {
         *crate::lock(&self.now)
     }

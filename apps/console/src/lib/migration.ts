@@ -14,6 +14,7 @@
  */
 import type { Movement, ReceiveTarget } from "./operations-model";
 
+/** Manifest row states, in the order a row normally moves through them. */
 export const rowStates = [
   "planned",
   "instructed",
@@ -21,8 +22,11 @@ export const rowStates = [
   "received",
   "excluded",
 ] as const;
+/** One of {@link rowStates}. */
 export type RowState = (typeof rowStates)[number];
 
+/** Display label of each row state; a source acknowledgement is not a chain
+ * receipt. */
 export const rowStateLabels: Record<RowState, string> = {
   planned: "Planned",
   instructed: "Instructed in source system",
@@ -31,6 +35,7 @@ export const rowStateLabels: Record<RowState, string> = {
   excluded: "Excluded",
 };
 
+/** One source address to move; exactly one row per manifest is the canary. */
 export type ManifestRow = {
   row_id: string;
   canary: boolean;
@@ -48,6 +53,7 @@ export type ManifestRow = {
   updated_at: number;
 };
 
+/** A migration manifest into one target deposit address. */
 export type Manifest = {
   manifest_id: string;
   name: string;
@@ -66,6 +72,7 @@ export type Manifest = {
   rows: ManifestRow[];
 };
 
+/** One semantic gap from {@link gapReport}; `blocking` stops the row. */
 export type Gap = {
   severity: "blocking" | "warning" | "info";
   message: string;

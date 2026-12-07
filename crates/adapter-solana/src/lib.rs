@@ -14,6 +14,28 @@
 //! The adapter is pure: no I/O, no clock, no Solana SDK code in production.
 //! All chain state arrives through `EvidenceBundle` items described in
 //! [`evidence`].
+//!
+//! ## How to use it
+//!
+//! 1. Enrol a `ChainProfile` with `adapter_id = "solana"`,
+//!    `network_binding` = the 32-byte genesis hash, `accepted_versions =
+//!    ["legacy"]` (add `"v0"` to verify v0 messages), and a Solana
+//!    commitment as `finality_commitment`.
+//! 2. Fill evidence as the [`evidence`] table describes: genesis hash,
+//!    recent blockhash and its last valid height, fee per signature, and for
+//!    SPL the mint, source and destination token accounts.
+//!    `crates/chain-simulator/src/solana.rs` produces such bundles.
+//! 3. Call [`SolanaAdapter`] through `oic_adapter_api::ChainAdapter`:
+//!    `build_candidate`, then on each signer `verify_candidate` and
+//!    `signing_payloads` (the payload is the message bytes), then
+//!    `assemble_signed_transaction` with one 64-byte Ed25519 signature.
+//! 4. A message expires with its blockhash. Before releasing a rebuild with a
+//!    fresh blockhash, get [`oic_adapter_api::InvalidationEvidence::Definitive`]
+//!    from `prove_invalidation` for the earlier candidates.
+//!
+//! `tests/adapter.rs` covers each step and each refusal by name;
+//! `tests/differential.rs` checks the codec, instruction encoders, PDA
+//! derivation and Ed25519 handling against the Solana SDK crates.
 
 pub mod address;
 pub mod evidence;
@@ -30,19 +52,36 @@ use oic_adapter_api::*;
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 
+/// `ChainProfile.adapter_id` and `Candidate.adapter_id` of this adapter; a
+/// profile with any other id is refused with `ScopeMismatch`.
 pub const ADAPTER_ID: &str = "solana";
+/// Crate version, reported in the manifest and in every candidate.
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
     concat!("oic-adapter-solana/", env!("CARGO_PKG_VERSION"), "/verifier/strict-legacy-v0-sol-transfer-spl-transferchecked-ata-mint-evidence-v2");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
+///
+///
+/// Enable it to build, verify and assemble legacy messages; building
+/// requires it.
 pub const VERSION_LEGACY: &str = "legacy";
+/// Enable it to verify and assemble v0 messages whose lookup tables the
+/// evidence resolves; the builder never produces v0. Test:
+/// `a21_lookup_tables_fully_resolved`.
 pub const VERSION_V0: &str = "v0";
 
+/// `NativeSigningPayload` context for the bytes of a legacy message.
 pub const SIGNING_CONTEXT_LEGACY: &str = "solana-message-legacy";
+/// `NativeSigningPayload` context for the bytes of a v0 message.
 pub const SIGNING_CONTEXT_V0: &str = "solana-message-v0";
 
+/// Replacement rule reported in the manifest and in `validity_constraints`.
+/// A rebuild with a fresh blockhash can land in addition to the original, so
+/// the authority releases it only after `prove_invalidation` shows every
+/// earlier blockhash expired at finality. Test:
+/// `a23_fresh_blockhash_retry_needs_invalidation_evidence`.
 pub const REPLACEMENT_RULE: &str = "Solana messages expire when their recent blockhash passes its last valid block height; a fresh-blockhash \
      rebuild is a new candidate and NOT mutually exclusive with the original; exposure retained until every family blockhash is \
      past last_valid_height + finality_depth at finality commitment and no family signature succeeded";
@@ -55,40 +94,77 @@ pub fn verifier_build_hash() -> Hash32 {
 /// One resolved address lookup table, bound into `native_detail`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupTableBinding {
+    /// Lookup table address (32 bytes).
     pub table: Bytes,
+    /// Indexes the message loads as writable.
     pub writable_indexes: Bytes,
+    /// Indexes the message loads as read-only.
     pub readonly_indexes: Bytes,
+    /// Addresses those writable indexes resolved to at the evidence state.
     pub resolved_writable: Vec<Bytes>,
+    /// Addresses those read-only indexes resolved to.
     pub resolved_readonly: Vec<Bytes>,
+    /// The table's `last_extended_slot` from evidence.
     pub last_extended_slot: u64,
 }
 
 /// Canonically-encoded `native_detail` of a decoded Solana operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolanaNativeDetail {
+    /// [`VERSION_LEGACY`] or [`VERSION_V0`].
     pub message_version: String,
+    /// SHA-256 of the exact message bytes the key signs.
     pub message_sha256: Hash32,
+    /// Fee payer, the first static key; must be the wallet's address.
     pub fee_payer: Bytes,
+    /// Blockhash that bounds the message's lifetime.
     pub recent_blockhash: Bytes,
     /// Static keys, then lookup-resolved writable, then lookup-resolved readonly.
     pub resolved_account_keys: Vec<Bytes>,
+    /// Every lookup table the message uses, as resolved from evidence.
     pub lookup_tables: Vec<LookupTableBinding>,
+    /// `SolanaInstruction::label` of each instruction, in order.
     pub instructions: Vec<String>,
+    /// Compute-unit limit in effect (explicit or default).
     pub compute_unit_limit: u32,
+    /// Compute-unit price in micro-lamports (0 when not set).
     pub compute_unit_price_micro_lamports: u64,
+    /// Base fee per signature, from evidence.
     pub lamports_per_signature: u64,
+    /// `ceil(limit * price / 1e6)` lamports of priority fee.
     pub priority_fee_lamports: u64,
+    /// Rent the message spends creating a token account (0 if none).
     pub rent_lamports: u64,
+    /// Source token account of an SPL transfer.
     pub source_token_account: Option<Bytes>,
+    /// Destination token account of an SPL transfer.
     pub destination_token_account: Option<Bytes>,
+    /// Associated token account the message creates, if any.
     pub created_associated_token_account: Option<Bytes>,
 }
 
 /// The Solana adapter. Stateless.
+///
+///
+/// How to use it: call it through [`oic_adapter_api::ChainAdapter`]. Enrol
+/// a profile with `adapter_id = "solana"`, `network_binding` set to the
+/// 32-byte genesis hash, `accepted_versions` containing [`VERSION_LEGACY`],
+/// and a Solana commitment (`processed`, `confirmed` or `finalized`) as
+/// `finality_commitment`; fill evidence as [`evidence`] describes. Keys must
+/// be Ed25519.
+///
+/// It builds one SOL transfer or one SPL Token `TransferChecked` (with an
+/// optional associated token account creation) and refuses durable nonces,
+/// Token-2022, extra signers, delegates and any other instruction with
+/// `UnsupportedCapability` or `UnverifiableTransaction`. Tests:
+/// `sol_build_verify_sign_round_trip` and `spl_build_with_ata_creation` in
+/// `tests/adapter.rs`; `tests/differential.rs` checks the wire format
+/// against the Solana SDK crates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SolanaAdapter;
 
 impl SolanaAdapter {
+    /// Same as `SolanaAdapter` or `SolanaAdapter::default()`.
     pub fn new() -> Self {
         SolanaAdapter
     }
@@ -99,6 +175,10 @@ impl SolanaAdapter {
 // ---------------------------------------------------------------------------
 
 /// Genesis hash from `profile.network_binding` (32 bytes).
+///
+///
+/// `ScopeMismatch` when the binding is not exactly 32 bytes. Evidence must
+/// carry the same hash under `genesis_hash`.
 pub fn genesis_hash_from_profile(profile: &ChainProfile) -> OicResult<[u8; 32]> {
     profile
         .network_binding
@@ -603,9 +683,11 @@ fn verify_ed25519(pubkey: &Pubkey, message: &[u8], sig: &[u8; 64]) -> OicResult<
 
 /// Instruction description used by the legacy compiler.
 pub struct InstructionSpec {
+    /// Program to invoke.
     pub program_id: Pubkey,
     /// (account, is_signer, is_writable)
     pub accounts: Vec<(Pubkey, bool, bool)>,
+    /// Instruction data, for example from [`instruction::system_transfer_data`].
     pub data: Vec<u8>,
 }
 

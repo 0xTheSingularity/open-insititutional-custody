@@ -21,6 +21,11 @@
 //! output state. Observation records only the last boundary, not an unbounded
 //! trace or a power set of prior reachability flags. The checker still reports
 //! a bounded search honestly; finite does not mean the chosen depth exhausts it.
+//!
+//! How to run it: call [`check_replication`] with a depth cutoff, or run the
+//! `oic-model-authorization-state` binary with `--replication-depth N`.
+//! `replicated_model_reaches_each_boundary` (below) runs depth 11 and replays
+//! every reported witness path through the model.
 
 use super::*;
 use oic_canonical_encoding::from_canonical_bytes;
@@ -211,16 +216,28 @@ struct Replica {
 }
 
 /// Inputs are deliveries/requests, not fabricated finalization certificates.
+///
+/// Witness paths in [`ReplicationReport::witnesses`] are sequences of these.
+/// `node` is 0 or 1; `epoch` is roster epoch 0 or 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplicationAction {
+    /// Finalize the next entry of the history.
     FinalizeNext,
+    /// Deliver the finalized prefix up to `height` to `node`.
     Deliver { node: usize, height: u8 },
+    /// Operator halts the node.
     Halt(usize),
+    /// Operator lifts the halt.
     Unhalt(usize),
+    /// The node crashes after progress, dropping its volatile session.
     Crash(usize),
+    /// The crashed node restarts from its durable state.
     Restart(usize),
+    /// The node opens a signing session in roster `epoch`.
     Open { node: usize, epoch: u8 },
+    /// The node emits output from its session in roster `epoch`.
     Output { node: usize, epoch: u8 },
+    /// Ask the real authority for a release while the source is frozen.
     TryReleaseWhileFrozen,
 }
 
@@ -242,6 +259,10 @@ enum Observation {
     FrozenReleaseRejected,
 }
 
+/// One model state: the chosen history, the finalized height, the
+/// finalized source prefix, both replicas, violation bits, and the last
+/// observed boundary. Fields are private; inspect it through the model's
+/// properties.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ReplicationState {
     history: usize,
@@ -316,6 +337,8 @@ impl ReplicationState {
     }
 }
 
+/// The RFC003 composition model; use it through Stateright's `Model` trait
+/// or [`check_replication`].
 #[derive(Clone, Debug, Default)]
 pub struct ReplicationModel;
 
@@ -585,13 +608,18 @@ const WITNESSES: &[(&str, Observation)] = &[
     ("reach: real authority refuses frozen release", Observation::FrozenReleaseRejected),
 ];
 
+/// Outcome of [`check_replication`].
 #[derive(Clone, Debug)]
 pub struct ReplicationReport {
+    /// Search statistics.
     pub search: CheckReport,
     /// Single-thread BFS witness paths, sorted in the declared contract order.
     pub witnesses: Vec<(&'static str, Vec<ReplicationAction>)>,
 }
 
+/// Single-threaded breadth-first exploration to `depth` (same depth
+/// convention as [`crate::check`]). Panics with a counterexample if a
+/// property is violated, and if any named reachability target has no witness.
 pub fn check_replication(depth: usize) -> ReplicationReport {
     use stateright::Checker;
     let checker = ReplicationModel.checker().threads(1).target_max_depth(depth).spawn_bfs().join();

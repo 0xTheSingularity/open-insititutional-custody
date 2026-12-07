@@ -3,6 +3,8 @@ use oic_canonical_encoding::{canonical_bytes, is_canonical};
 use oic_domain_types::{ApprovalGrant, AuthorityReceipt, AuthorizationEnvelope, Candidate, Epoch, EvidenceBundle, Hash32, Intent, IssuanceRecord, KeyDescriptor};
 use serde::{Deserialize, Serialize};
 
+/// Version written in every frame header; any other version is
+/// [`WireError::UnsupportedVersion`].
 pub const WIRE_VERSION: u16 = 1;
 /// Fixed big-endian header: version:u16, roster_epoch:u64, kind:u16, body_len:u32.
 pub const HEADER_LEN: usize = 16;
@@ -19,8 +21,10 @@ const PADDING_HEADER_LEN: usize = 12;
 /// Enable consistently at both endpoints; no fallback or wire negotiation exists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaddingProfile {
+    /// Frames travel unpadded (the default).
     #[default]
     Disabled,
+    /// Frames are padded to the smallest of [`PADDING_BUCKETS_V1`] that fits.
     FixedBucketsV1,
 }
 
@@ -133,17 +137,29 @@ fn padding_bucket(frame_len: usize, limit: usize) -> Result<usize, WireError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum FrameKind {
+    /// Channel 0: control messages such as [`Hello`].
     Control = 0,
+    /// Channel 1: D2 consensus votes (native codec, [`ConsensusFrame`](crate::ConsensusFrame)).
     ConsensusVote = 1,
+    /// Channel 2: D2 consensus certificates (native codec).
     ConsensusCertificate = 2,
+    /// Channel 3: D2 consensus resolver records (native codec).
     ConsensusResolver = 3,
+    /// Channel 4: confidential D2 blocks (native codec).
     MarshalBlock = 4,
+    /// Channel 5: confidential D2 block backfill (native codec).
     MarshalBackfill = 5,
+    /// Channel 10: Class C content, session controls, verification requests.
     Content = 10,
+    /// Channel 11: public verification replies.
     Attestation = 11,
+    /// Channel 12: Class C authority RPC and D2 proposals.
     AuthorityRpc = 12,
+    /// Channel 20: participant-signed MPC signing messages.
     MpcSign = 20,
+    /// Channel 21: participant-signed key ceremony messages.
     MpcCeremony = 21,
+    /// Channel 30: public witness messages.
     Audit = 30,
 }
 
@@ -200,7 +216,9 @@ macro_rules! confidential_body {
 /// Roster convergence hint; admission still requires admin-signed roster validation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterState {
+    /// The roster epoch the node runs.
     pub roster_epoch: u64,
+    /// That roster's hash.
     pub roster_hash: Hash32,
 }
 
@@ -228,9 +246,13 @@ pub struct RosterState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
+    /// The roster epoch the sender runs.
     pub roster_epoch: u64,
+    /// That roster's hash.
     pub roster_hash: Hash32,
+    /// The sender's signer instance generation.
     pub generation: Epoch,
+    /// The sender's measured verifier build, or zero without a verifier role.
     pub build_hash: Hash32,
 }
 
@@ -271,8 +293,11 @@ impl PublicBody for VerificationReply {}
 /// parsing; body bytes are borrowed, never copied according to a declared length.
 /// Debug is redacted because a decoded frame may contain confidential records.
 pub struct PeerFrameV1<'a> {
+    /// Always [`WIRE_VERSION`].
     pub wire_version: u16,
+    /// The roster epoch the frame was checked against.
     pub roster_epoch: u64,
+    /// The frame kind the frame was checked against.
     pub kind: FrameKind,
     body: &'a [u8],
 }
@@ -284,6 +309,7 @@ impl std::fmt::Debug for PeerFrameV1<'_> {
 }
 
 impl<'a> PeerFrameV1<'a> {
+    /// The canonical body bytes; decode them with `from_canonical_bytes`.
     pub fn body(&self) -> &'a [u8] {
         self.body
     }
@@ -301,6 +327,10 @@ impl<'a> PeerFrameV1<'a> {
         Ok(Self { wire_version: WIRE_VERSION, roster_epoch: expected_epoch, kind: expected_kind, body })
     }
 
+    /// Encode a reviewed Class P body on a public frame kind. A confidential, MPC,
+    /// or consensus kind, or a kind the body type is not allowed on, is
+    /// [`WireError::WrongCarrier`]; an oversized body is [`WireError::TooLarge`].
+    /// See `public_frame_roundtrip_and_strict_version_epoch_kind_length_and_cbor`.
     pub fn encode_public<T: PublicBody>(body: &T, roster_epoch: u64, kind: FrameKind, max_body_len: usize) -> Result<Vec<u8>, WireError> {
         if kind.is_mpc() || kind.is_consensus() || kind.is_confidential() || !T::allows_frame(kind) {
             return Err(WireError::WrongCarrier);
@@ -309,6 +339,9 @@ impl<'a> PeerFrameV1<'a> {
         encode_security_body(body, roster_epoch, kind, max_body_len)
     }
 
+    /// Encode a reviewed Class C body on `Content` or `AuthorityRpc`. Any other
+    /// kind is [`WireError::WrongCarrier`]. See
+    /// `confidential_session_controls_and_replies_roundtrip_without_protocol_frames`.
     pub fn encode_confidential<T: ConfidentialBody>(body: &T, roster_epoch: u64, kind: FrameKind, max_body_len: usize) -> Result<Vec<u8>, WireError> {
         if kind.is_consensus() || !kind.is_confidential() || !T::allows_frame(kind) {
             return Err(WireError::WrongCarrier);

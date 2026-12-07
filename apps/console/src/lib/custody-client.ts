@@ -1,3 +1,17 @@
+/**
+ * Browser client for the custody bridge, `/custody-api/v1/*`
+ * (`custody-server.ts`).
+ *
+ * Use `custodyRequest(path, { method, body, idempotencyKey })` and pass the
+ * result through a `read*` validator in `custody-model.ts` before showing
+ * it. Pass the intent id as `idempotencyKey` when creating an intent so a
+ * repeated request cannot create a second payment. Never retry a POST that
+ * threw with `outcomeUnknown`: reload intents and operations first.
+ * Tests: `tests/custody.test.ts`.
+ */
+
+/** A refused or unreadable custody reply. `status` is null when no reply
+ * arrived; `outcomeUnknown` is true for any POST that did not complete. */
 export class CustodyRequestError extends Error {
   constructor(
     message: string,
@@ -8,6 +22,9 @@ export class CustodyRequestError extends Error {
   }
 }
 
+/** Send one request through the custody bridge with the console CSRF
+ * header; returns the parsed JSON, or throws {@link CustodyRequestError}
+ * for a non-2xx, unparsable, or missing reply (35 s timeout). */
 export async function custodyRequest(
   path: string,
   options: {

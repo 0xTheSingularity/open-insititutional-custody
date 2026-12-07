@@ -13,6 +13,12 @@ pub use oic_policy_kernel::{grant_signing_hash, verify_grant, verify_grants, App
 /// Sign a grant body with an approver's credential key. The caller is the
 /// approval client; the body must already describe exactly what the approver
 /// saw on the trusted display.
+///
+/// The signature is Ed25519 over [`grant_signing_hash`] of `body`. Prefer
+/// [`IndependentVerifier::approve`](crate::IndependentVerifier::approve), which
+/// builds the body from a verified display. Fails only if the body cannot be
+/// canonically encoded. See `sign_and_verify_round_trip` and
+/// `wrong_key_unknown_credential_wrong_role_and_expiry_fail` in this file.
 pub fn sign_grant(key: &SigningKey, body: ApprovalGrantBody) -> OicResult<ApprovalGrant> {
     let h = grant_signing_hash(&body)?;
     let signature = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(key.sign(&h.0).to_bytes().to_vec()) };

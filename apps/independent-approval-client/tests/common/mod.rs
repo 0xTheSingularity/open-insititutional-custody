@@ -3,6 +3,13 @@
 //! admin-quorum-signed policies and destinations (modelled on
 //! `crates/signer/tests/common` and `crates/approval-verifier/tests/common`),
 //! plus envelope construction modelled on the signer's `Setup::body_for`.
+//!
+//! How to use it: start a test with [`Files::new`] (a temp dir holding the
+//! trust file), build a package with [`evm_package`] or [`sol_package`] and
+//! write it with [`Files::write_json`], then call a command with `now:
+//! Some(NOW)`. Pass `paid_to` to model a substituted recipient and
+//! [`policy`] or [`signed_destination`] with one signer to model a missing
+//! administrative quorum.
 #![allow(dead_code)]
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -19,31 +26,41 @@ use oic_policy_kernel::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Unix seconds at which every fixture's chain evidence was observed.
 pub const OBSERVED_AT: u64 = 1_700_000_000;
 /// "Now": 20 s after the evidence was observed (fresh).
 pub const NOW: u64 = OBSERVED_AT + 20;
+/// Passphrase the fixture approver key is sealed under; long enough for
+/// `MIN_PASSPHRASE_LEN`.
 pub const PASSPHRASE: &[u8] = b"correct horse battery staple";
 
 // ---------------------------------------------------------------------------
 // Administrators, approver, trust roots
 // ---------------------------------------------------------------------------
 
+/// Administrator `n`: credential `admin-<n>` and a deterministic Ed25519
+/// key. The trust roots enroll admins 1..=3 with quorum 2.
 pub fn admin(n: u8) -> (CredentialId, SigningKey) {
     (CredentialId::unchecked(format!("admin-{n}")), SigningKey::from_bytes(&[n; 32]))
 }
 
+/// The fixture approver's deterministic Ed25519 signing key.
 pub fn approver_key() -> SigningKey {
     SigningKey::from_bytes(&[0x51; 32])
 }
 
+/// The fixture approver's credential id, `approver-treasury-1`.
 pub fn approver_id() -> CredentialId {
     CredentialId::unchecked("approver-treasury-1")
 }
 
+/// The `--approver <id>=<hex>=treasury_approver` value for the fixture
+/// approver, as `verify-grant` takes it.
 pub fn approver_arg() -> String {
     format!("{}={}=treasury_approver", approver_id(), hex::encode(approver_key().verifying_key().to_bytes()))
 }
 
+/// The approver roster containing only the fixture treasury approver.
 pub fn roster() -> Vec<oic_approval_verifier::ApproverCredential> {
     vec![oic_approval_verifier::ApproverCredential {
         credential_id: approver_id(),
@@ -53,6 +70,8 @@ pub fn roster() -> Vec<oic_approval_verifier::ApproverCredential> {
     }]
 }
 
+/// Signatures over `h` by the administrators numbered in `signers`; pass
+/// one signer to build an object below the quorum.
 pub fn admin_signatures(h: Hash32, signers: &[u8]) -> Vec<CredentialSignature> {
     signers
         .iter()
@@ -63,6 +82,8 @@ pub fn admin_signatures(h: Hash32, signers: &[u8]) -> Vec<CredentialSignature> {
         .collect()
 }
 
+/// Trust roots for admins 1..=3 with quorum 2 and the EVM and Solana test
+/// profiles, pinning this build. [`Files::new`] saves it as `trust.json`.
 pub fn trust_roots() -> TrustRoots {
     TrustRoots::new((1..=3).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(), 2, vec![evm_profile(), sol_profile()]).unwrap()
 }
@@ -71,6 +92,8 @@ pub fn trust_roots() -> TrustRoots {
 // Registry objects
 // ---------------------------------------------------------------------------
 
+/// The operating vault `vault-1` in institution `inst`, environment `dev`,
+/// governed by policy `pol-1`.
 pub fn vault() -> Vault {
     Vault {
         vault_id: VaultId::unchecked("vault-1"),
@@ -215,16 +238,21 @@ fn wallet(profile: &ChainProfile, key: &KeyDescriptor, address: Vec<u8>, display
 // EVM: ERC-20 USDC (6 decimals) on Sepolia
 // ---------------------------------------------------------------------------
 
+/// Sepolia's chain id, bound by [`evm_profile`].
 pub const EVM_CHAIN_ID: u64 = 11_155_111;
 /// Genesis hash the EVM test profile binds (with the chain id).
 pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
 
+/// Address of the fixture ERC-20 (USDC, 6 decimals) contract.
 pub fn token_contract() -> [u8; 20] {
     [0xc0; 20]
 }
+/// The registry destination's EVM address.
 pub fn evm_dest_address() -> [u8; 20] {
     [0xde; 20]
 }
+/// An address that is not in the registry; pass it as `paid_to` to model
+/// a substituted recipient.
 pub fn evm_attacker_address() -> [u8; 20] {
     [0xee; 20]
 }
@@ -235,6 +263,8 @@ fn evm_signing_key() -> K256Key {
     K256Key::from_bytes(&b.into()).unwrap()
 }
 
+/// The `evm-sepolia-v1` chain profile, accepting development-simulator
+/// evidence up to 120 s old.
 pub fn evm_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
@@ -250,6 +280,7 @@ pub fn evm_profile() -> ChainProfile {
     }
 }
 
+/// The `sepolia-usdc` ERC-20 asset.
 pub fn evm_asset() -> Asset {
     Asset {
         asset_id: AssetId::unchecked("sepolia-usdc"),
@@ -261,6 +292,7 @@ pub fn evm_asset() -> Asset {
     }
 }
 
+/// Registry destination `dest-1` v3 at `address`, signed by admins 1 and 2.
 pub fn evm_destination(address: [u8; 20]) -> CounterpartyDestination {
     signed_destination(
         CounterpartyDestination {
@@ -347,6 +379,7 @@ pub fn evm_package(amount: u128, mode: ApprovalMode, paid_to: Option<[u8; 20]>) 
 // Solana: native SOL (9 decimals) on devnet
 // ---------------------------------------------------------------------------
 
+/// Genesis hash the Solana test profile binds.
 pub const SOL_GENESIS: [u8; 32] = [0x6e; 32];
 
 fn ed_key(seed: u8) -> SigningKey {
@@ -355,13 +388,17 @@ fn ed_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&b)
 }
 
+/// The registry destination's Solana owner key.
 pub fn sol_dest_owner() -> [u8; 32] {
     ed_key(77).verifying_key().to_bytes()
 }
+/// An owner key that is not in the registry; pass it as `paid_to`.
 pub fn sol_attacker_owner() -> [u8; 32] {
     ed_key(99).verifying_key().to_bytes()
 }
 
+/// The `solana-devnet-v1` chain profile, accepting development-simulator
+/// evidence up to 120 s old.
 pub fn sol_profile() -> ChainProfile {
     ChainProfile {
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
@@ -377,6 +414,7 @@ pub fn sol_profile() -> ChainProfile {
     }
 }
 
+/// Native SOL (9 decimals) on devnet.
 pub fn sol_asset() -> Asset {
     Asset {
         asset_id: AssetId::unchecked("devnet-sol"),
@@ -388,6 +426,8 @@ pub fn sol_asset() -> Asset {
     }
 }
 
+/// Registry destination `dest-sol` v2 owned by `owner`, signed by admins 1
+/// and 2.
 pub fn sol_destination(owner: [u8; 32]) -> CounterpartyDestination {
     signed_destination(
         CounterpartyDestination {
@@ -455,6 +495,7 @@ pub fn sol_package(amount: u128, mode: ApprovalMode, paid_to: Option<[u8; 32]>) 
 // Envelopes (modelled on crates/signer/tests/common/mod.rs::Setup::body_for)
 // ---------------------------------------------------------------------------
 
+/// The test profile and adapter (EVM or Solana) matching `p`'s candidate.
 pub fn adapter_for(p: &ApprovalPackage) -> (ChainProfile, std::sync::Arc<dyn ChainAdapter>) {
     let profile = if p.candidate.adapter_id.as_str() == "evm" { evm_profile() } else { sol_profile() };
     let adapter: std::sync::Arc<dyn ChainAdapter> =
@@ -462,6 +503,8 @@ pub fn adapter_for(p: &ApprovalPackage) -> (ChainProfile, std::sync::Arc<dyn Cha
     (profile, adapter)
 }
 
+/// The test authorization-state authority key that signs envelope
+/// receipts in [`envelope_for`].
 pub fn authority_key() -> SigningKey {
     SigningKey::from_bytes(&[42; 32])
 }
@@ -551,24 +594,29 @@ pub fn envelope_for(p: &ApprovalPackage, grants: Vec<ApprovalGrant>) -> Authoriz
 
 /// Temp directory holding `trust.json` and the approver key file.
 pub struct Files {
+    /// The temp directory; deleted when the value drops.
     pub dir: tempfile::TempDir,
 }
 
 impl Files {
+    /// A fresh temp directory with [`trust_roots`] saved as `trust.json`.
     pub fn new() -> Files {
         let f = Files { dir: tempfile::tempdir().unwrap() };
         trust_roots().save(&f.path("trust.json")).unwrap();
         f
     }
 
+    /// `name` inside the temp directory.
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
+    /// Path of the saved `trust.json`.
     pub fn trust(&self) -> PathBuf {
         self.path("trust.json")
     }
 
+    /// Write `v` as pretty JSON to `name` and return its path.
     pub fn write_json<T: serde::Serialize>(&self, name: &str, v: &T) -> PathBuf {
         let p = self.path(name);
         std::fs::write(&p, serde_json::to_vec_pretty(v).unwrap()).unwrap();
@@ -590,6 +638,8 @@ impl Files {
     }
 }
 
+/// Whether `p` exists; tests use it to assert that a refused command wrote
+/// no file.
 pub fn exists(p: &Path) -> bool {
     p.exists()
 }

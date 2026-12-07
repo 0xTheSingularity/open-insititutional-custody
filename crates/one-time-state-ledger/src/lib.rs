@@ -55,6 +55,28 @@
 //! * A torn final frame (crash during append, before `fsync` returned) is
 //!   truncated on open: that mutation was never acknowledged to any caller.
 //!   Any other malformed frame is treated as corruption and refuses to open.
+//!
+//! ## How to use it
+//!
+//! 1. In production, open a [`FileLedger`] with [`FileLedger::open_fenced`]
+//!    and a [`FileHighWater`] (or another [`ExternalHighWater`]) kept on
+//!    storage that is not restored with the log. Tests and single-process
+//!    development can use [`InMemoryLedger::new`].
+//! 2. Call the [`OneTimeStateLedger`] trait methods: `allocate` a record for a
+//!    signing session, `consume` it once for one message hash, and
+//!    `tombstone_generations_before` when a signer generation is retired.
+//! 3. Treat [`ErrorCode::ResourceConflict`] as a refusal to reuse one-time
+//!    state, [`ErrorCode::RecoveryRequired`] as a rollback or corruption that
+//!    needs an operator, and [`ErrorCode::AuthorityUnavailable`] (fenced
+//!    ledgers) as "do not release output yet".
+//!
+//! The examples on [`FileHighWater`] and [`FileLedger::open_fenced`] run as
+//! doctests. `tests/ledger.rs` shows the shared contract (`in_memory_contract`,
+//! `file_contract_and_tombstones`), crash and rollback handling
+//! (`crash_restore_state_identical`, `rollback_detected_by_expected_min_and_sidecar`,
+//! `torn_tail_is_truncated_and_corruption_refused`), native nonce slots
+//! (`native_nonce_slot_binds_one_operation_and_survives_reopen`), and the
+//! property tests `never_two_successful_consumes_*`.
 
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
 use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
@@ -73,8 +95,12 @@ use std::sync::Arc;
 /// error aborts the mutation with no state change.
 pub type FaultHook = Box<dyn Fn(&str, &OneTimeStateRecord) -> OicResult<()> + Send + Sync>;
 
+/// Operation name a [`FaultHook`] receives before an allocation commits.
 pub const OP_ALLOCATE: &str = "allocate";
+/// Operation name a [`FaultHook`] receives before a consume commits.
 pub const OP_CONSUME: &str = "consume";
+/// Operation name a [`FaultHook`] receives once per record a tombstone
+/// retires. See `fault_hook_sees_tombstones` in `tests/ledger.rs`.
 pub const OP_TOMBSTONE: &str = "tombstone";
 
 /// Log format identifier, carried in every log entry.
@@ -85,6 +111,9 @@ pub const LOG_FORMAT: &str = "oic-one-time-state-log/v1";
 /// u32be(len(session_id)) ‖ session_id ‖ u64be(counter))`.
 /// Variable-length fields are length-prefixed so distinct inputs never collide
 /// by concatenation.
+///
+/// Use it to predict or recheck the id that `allocate` returns; replay uses it
+/// to refuse a log whose allocations do not recompute.
 pub fn record_id_for(key_id: &KeyId, key_epoch: Epoch, generation: Epoch, session_id: &SigningSessionId, counter: u64) -> String {
     let mut buf = Vec::with_capacity(64 + key_id.as_str().len() + session_id.as_str().len());
     push_lp(&mut buf, key_id.as_str().as_bytes());
@@ -340,6 +369,11 @@ fn output_count(p: PlanOutput) -> u64 {
 /// In-memory ledger for tests and single-process development. Not durable
 /// across process restarts. Optionally runs a [`FaultHook`] immediately
 /// before each mutation commits.
+///
+/// Create one with [`InMemoryLedger::new`] and use it through the
+/// [`OneTimeStateLedger`] trait. See `in_memory_contract`,
+/// `in_memory_tombstones`, and `fault_hook_aborts_before_commit` in
+/// `tests/ledger.rs`.
 #[derive(Default)]
 pub struct InMemoryLedger {
     state: Mutex<LedgerState>,
@@ -347,6 +381,7 @@ pub struct InMemoryLedger {
 }
 
 impl InMemoryLedger {
+    /// An empty ledger with no fault hook. Never fails.
     pub fn new() -> Self {
         Self::default()
     }
@@ -456,6 +491,11 @@ struct FileInner {
 /// `{format: "oic-one-time-state-log/v1", sequence, mutation}` and sequences
 /// are contiguous from 1. Every mutation is appended and `fsync`ed before the
 /// call returns; then the `<path>.hwm` sidecar is atomically advanced.
+///
+/// Open it with [`FileLedger::open_fenced`] in production, or
+/// [`FileLedger::open`] in tests, and use it through the
+/// [`OneTimeStateLedger`] trait. It is `Send + Sync`; see
+/// `file_ledger_is_shareable_across_threads` in `tests/ledger.rs`.
 pub struct FileLedger {
     path: PathBuf,
     inner: Mutex<FileInner>,
@@ -607,6 +647,7 @@ impl FileLedger {
         Ok(FileLedger { path, inner: Mutex::new(FileInner { state, file, len: good_len, poisoned: false }), witness })
     }
 
+    /// The log file path this ledger was opened with.
     pub fn path(&self) -> &Path {
         &self.path
     }

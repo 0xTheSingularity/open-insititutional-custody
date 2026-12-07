@@ -1,7 +1,9 @@
 //! Runtime-owned composition of BETA Simplex, full-block marshal and the local
 //! re-executing follower. Supply roster-admitted networks whose peer identities
 //! map to committee vote keys. Transport credentials remain distinct. All storage
-//! partitions contain Class C data and require an encrypted storage deployment.
+//! partitions contain Class C data. The follower journal is sealed when
+//! `FollowerConfig::storage_key` is set; the marshal archives, vote journal and
+//! equivocation journal are not, and require an encrypted storage deployment.
 
 use crate::{
     AuthorityActivity, AuthorityBlock, EquivocationEvidence, FinalityTrust, FinalizedFloor,
@@ -55,20 +57,33 @@ use tokio::sync::{mpsc as queries, oneshot as response, watch};
 /// All five channels must be isolated, bounded, authenticated and ACL-checked
 /// by the host. Signer/witness followers receive no vote key and run no engine.
 pub struct Networks<S, R> {
+    /// Channel 1: consensus votes.
     pub vote: (S, R),
+    /// Channel 2: consensus certificates.
     pub certificate: (S, R),
+    /// Channel 3: consensus resolver.
     pub consensus_resolver: (S, R),
+    /// Channel 4: confidential blocks.
     pub blocks: (S, R),
+    /// Channel 5: confidential block backfill.
     pub backfill: (S, R),
 }
 
+/// What [`start`] needs: the follower configuration, this node's identity, an
+/// optional vote key (replicas only), the peer provider, and the blocker.
 pub struct RuntimeConfig<P, B> {
+    /// Follower configuration; `local_now` is overwritten from the runtime clock.
     pub follower: FollowerConfig,
+    /// This node's roster id.
     pub node_id: NodeId,
     /// Consensus-facing identity, mapped by the host to a transport identity.
     pub public_key: PublicKey,
+    /// The replica's enrolled vote key, or `None` for a keyless follower. Its public
+    /// key must equal `public_key`.
     pub vote_key: Option<PrivateKey>,
+    /// Peer set provider for the committee.
     pub peers: P,
+    /// Blocks peers that send invalid messages.
     pub blocker: B,
 }
 
@@ -78,7 +93,9 @@ pub struct RuntimeConfig<P, B> {
 /// itself outside the process that verified its history.
 #[derive(Clone)]
 pub struct FinalizedSnapshot {
+    /// Floor of the snapshot.
     pub floor: FinalizedFloor,
+    /// State at that floor.
     pub state: Arc<ReplicatedState>,
 }
 
@@ -93,6 +110,8 @@ struct ReadRequest {
 pub struct FinalizedReader(queries::Sender<ReadRequest>);
 
 impl FinalizedReader {
+    /// Read the next page of finalized entries after `after`. Fails with
+    /// `AuthorityUnavailable` when the reader queue is full or stopped.
     pub async fn read_page(&self, after: FinalizedFloor) -> OicResult<FinalizedPage> {
         let (reply, receive) = response::channel();
         self.0
@@ -104,12 +123,16 @@ impl FinalizedReader {
     }
 }
 
+/// Handles to a started runtime, returned by [`start`].
 pub struct Running {
+    /// Command submission; `None` for a keyless follower.
     pub proposer: Option<Proposer>,
+    /// Finalized, re-executed progress.
     pub progress: watch::Receiver<FinalizedSnapshot>,
     /// Process-local authorization capability, minted only by the synced
     /// re-executing follower. Genesis has no finalized log and publishes None.
     pub verified_log: watch::Receiver<Option<VerifiedLog>>,
+    /// Read-only access to finalized history.
     pub history: FinalizedReader,
     /// Every equivocation this replica's consensus engine observed and
     /// verified (RFC 0003 §6.3, N15), in arrival order, each kept once.
@@ -262,6 +285,12 @@ impl Epocher for SingleEpoch {
     }
 }
 
+/// Open the follower, then, with a vote key, run the Simplex engine and
+/// marshal as a replica; without one, follow only. Refuses with
+/// `ScopeMismatch` when the vote key does not match `public_key`, and fails
+/// like [`Follower::open`](crate::Follower::open). See
+/// `four_real_engines_halt_below_quorum_then_finalize_release_and_recover` in
+/// `tests/runtime.rs`.
 pub async fn start<E, P, B, S, R>(
     context: E,
     mut config: RuntimeConfig<P, B>,

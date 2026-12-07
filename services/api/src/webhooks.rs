@@ -37,6 +37,8 @@ pub struct WebhookRequest {
 /// Sends one webhook request; implemented by [`HttpWebhookTransport`] and by
 /// test doubles. Returns the HTTP status, or an error when no response arrived.
 pub trait WebhookTransport {
+    /// POST `body` with `headers` to `url`; only a 2xx status advances the
+    /// cursor.
     fn post(&self, url: &str, headers: &[(&str, String)], body: &[u8]) -> OicResult<u16>;
 }
 
@@ -75,8 +77,11 @@ impl WebhookTransport for HttpWebhookTransport {
 /// Outcome of one delivery pass for one subscription.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookDelivery {
+    /// The subscription delivered to.
     pub subscription_id: WebhookSubscriptionId,
+    /// Events acknowledged in this pass.
     pub delivered: u64,
+    /// The subscription's cursor after this pass.
     pub acknowledged_sequence: u64,
     /// Why delivery stopped before the end of the log, if it did.
     pub stopped: Option<String>,

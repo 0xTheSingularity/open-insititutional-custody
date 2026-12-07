@@ -24,8 +24,14 @@ pub const MAX_COMMITMENTS: usize = 64;
 pub const REDACTION_MARKERS: [&str; 3] = ["begin private key", "seed:", "share:"];
 
 /// An append-only, hash-chained, service-signed audit log.
+///
+/// Implemented by [`MemoryAuditLog`](crate::MemoryAuditLog) and
+/// [`FileAuditLog`](crate::FileAuditLog). Writers call `append`; readers call
+/// `events_since` and check the result with [`verify_chain`]; witnesses
+/// collect `checkpoint`s.
 pub trait AuditLog: Send + Sync {
     /// Seal and durably append one event. Returns the signed event.
+    /// Refuses input that fails [`validate_append`] with `InvalidRequest`.
     fn append(
         &self,
         actor: &str,
@@ -45,18 +51,27 @@ pub trait AuditLog: Send + Sync {
 }
 
 /// Identity, key, and time source of an audit service instance.
+///
+/// Build it with [`AuditLogConfig::new`] and pass it to
+/// [`MemoryAuditLog::new`](crate::MemoryAuditLog::new) or
+/// [`FileAuditLog::open`](crate::FileAuditLog::open).
 #[derive(Clone)]
 pub struct AuditLogConfig {
+    /// Name stamped on every event as `service_key_id`.
     pub service_key_id: KeyId,
+    /// Ed25519 key that signs events and checkpoints.
     pub signing_key: SigningKey,
+    /// Source of event and checkpoint timestamps.
     pub clock: Arc<dyn Clock>,
 }
 
 impl AuditLogConfig {
+    /// Bundle the service key id, signing key, and clock. Never fails.
     pub fn new(service_key_id: KeyId, signing_key: SigningKey, clock: Arc<dyn Clock>) -> Self {
         AuditLogConfig { service_key_id, signing_key, clock }
     }
 
+    /// The public key readers and witnesses verify events against.
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
@@ -65,6 +80,10 @@ impl AuditLogConfig {
 /// Reject inputs that may not be appended: empty or oversized actor/action,
 /// empty or oversized commitment keys, too many commitments, oversized
 /// detail, and details containing any [`REDACTION_MARKERS`].
+///
+/// Every `append` runs it, so callers only need it to pre-check input.
+/// Failures are `InvalidRequest`. See `append_validation_and_redaction_guard`
+/// in `tests/audit.rs`.
 pub fn validate_append(actor: &str, action: &str, object_commitments: &BTreeMap<String, Hash32>, detail: &str) -> OicResult<()> {
     if actor.is_empty() || actor.len() > MAX_LABEL_BYTES {
         return Err(OicError::invalid_request(format!("audit actor must be 1..={MAX_LABEL_BYTES} bytes")));
@@ -94,6 +113,9 @@ pub fn validate_append(actor: &str, action: &str, object_commitments: &BTreeMap<
 }
 
 /// `SHA256("OIC/AUDIT/v1" || CanonicalEncode(body))`.
+///
+/// The value the service signs and the next event links to through
+/// `previous_event_hash`.
 pub fn event_hash(body: &AuditEventBody) -> OicResult<Hash32> {
     domain_hash(domains::AUDIT, body)
 }
@@ -118,6 +140,7 @@ struct EventIdPreimage<'a> {
 /// event hash covers the body, which contains the identifier; it is therefore
 /// derived from the content hash of every other body field. It is still a
 /// pure function of the event content, and verification recomputes it.
+/// Logs call it while sealing; readers rarely need it directly.
 pub fn derive_event_id(body: &AuditEventBody) -> OicResult<AuditEventId> {
     let pre = EventIdPreimage {
         sequence: body.sequence,
@@ -177,6 +200,10 @@ pub(crate) fn seal_event(config: &AuditLogConfig, input: SealInput<'_>) -> OicRe
 
 /// Verify one event in isolation: append validity of its content, its
 /// derived `event_id`, and its signature. Returns its event hash.
+///
+/// It does not check linkage to any previous event; use [`verify_chain`] for
+/// a run of events. Errors: `UnverifiableTransaction` for bad content, sequence
+/// 0, or a mismatched `event_id`; `InvalidSignature` for a bad signature.
 pub fn verify_event(event: &AuditEvent, pubkey: &VerifyingKey) -> OicResult<Hash32> {
     let b = &event.body;
     validate_append(&b.actor, &b.action, &b.object_commitments, &b.detail)
@@ -201,6 +228,10 @@ pub fn verify_event(event: &AuditEvent, pubkey: &VerifyingKey) -> OicResult<Hash
 ///
 /// Linkage and sequencing failures are `UnverifiableTransaction`; signature
 /// failures are `InvalidSignature`.
+///
+/// Pass the last head you verified as `from` to verify incrementally. See
+/// `appends_chain_and_verify` and `chain_verification_detects_tampering` in
+/// `tests/audit.rs`.
 pub fn verify_chain(events: &[AuditEvent], pubkey: &VerifyingKey, from: Option<(u64, Hash32)>) -> OicResult<(u64, Hash32)> {
     let mut head = from.unwrap_or((0, Hash32::ZERO));
     for e in events {

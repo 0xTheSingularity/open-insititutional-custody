@@ -1,3 +1,6 @@
+// The setup API (`src/lib/server.ts`): inventory import, refused commands,
+// address validation, the origin boundary, corrupt storage, and demo mode.
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

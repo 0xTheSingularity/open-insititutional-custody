@@ -47,7 +47,9 @@ fn unknown(what: &str, n: u32) -> OicError {
 /// `google.protobuf.Any`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Any {
+    /// Protobuf type URL, such as [`MSG_SEND_TYPE_URL`].
     pub type_url: String,
+    /// Encoded message bytes.
     pub value: Vec<u8>,
 }
 
@@ -77,7 +79,9 @@ impl Any {
 /// `cosmos.base.v1beta1.Coin`. `amount` is the decimal string the chain uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coin {
+    /// Denom, such as `uatom`.
     pub denom: String,
+    /// Amount as a decimal string without leading zeros.
     pub amount: String,
 }
 
@@ -118,8 +122,11 @@ impl Coin {
 /// `cosmos.bank.v1beta1.MsgSend`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MsgSend {
+    /// Sender bech32 address.
     pub from_address: String,
+    /// Recipient bech32 address.
     pub to_address: String,
+    /// Coins sent; the adapter accepts exactly one coin of the native denom.
     pub amount: Vec<Coin>,
 }
 
@@ -153,8 +160,11 @@ impl MsgSend {
 /// `cosmos.tx.v1beta1.TxBody` restricted to the fields this release supports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxBody {
+    /// Body messages; one `MsgSend` or the candidate is refused.
     pub messages: Vec<Any>,
+    /// Memo; must be empty.
     pub memo: String,
+    /// Height after which the transaction is invalid; required.
     pub timeout_height: u64,
 }
 
@@ -193,9 +203,11 @@ impl TxBody {
 /// `cosmos.tx.v1beta1.SignerInfo` with single-signer mode info.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignerInfo {
+    /// Signer's `cosmos.crypto.secp256k1.PubKey`.
     pub public_key: Any,
     /// `ModeInfo.single.mode`.
     pub mode: u64,
+    /// Signer's account sequence.
     pub sequence: u64,
 }
 
@@ -257,9 +269,13 @@ fn decode_mode_info(bytes: &[u8]) -> OicResult<u64> {
 /// `cosmos.tx.v1beta1.Fee`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fee {
+    /// Fee coins, in the native denom.
     pub amount: Vec<Coin>,
+    /// Gas limit.
     pub gas_limit: u64,
+    /// Fee payer; empty or the sender.
     pub payer: String,
+    /// Fee granter; must be empty (fee grants are refused).
     pub granter: String,
 }
 
@@ -295,7 +311,9 @@ impl Fee {
 /// `cosmos.tx.v1beta1.AuthInfo` without the deprecated `tip`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthInfo {
+    /// Exactly one signer, the wallet key.
     pub signer_infos: Vec<SignerInfo>,
+    /// Fee and gas limit.
     pub fee: Fee,
 }
 
@@ -332,9 +350,13 @@ impl AuthInfo {
 /// secp256k1 over `SHA256(encode())`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignDoc {
+    /// Encoded [`TxBody`].
     pub body_bytes: Vec<u8>,
+    /// Encoded [`AuthInfo`].
     pub auth_info_bytes: Vec<u8>,
+    /// Chain id the signature commits to.
     pub chain_id: String,
+    /// Sender's account number.
     pub account_number: u64,
 }
 
@@ -369,8 +391,11 @@ impl SignDoc {
 /// transaction hash is `SHA256(encode())`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxRaw {
+    /// The same encoded [`TxBody`] that was signed.
     pub body_bytes: Vec<u8>,
+    /// The same encoded [`AuthInfo`] that was signed.
     pub auth_info_bytes: Vec<u8>,
+    /// One 64-byte compact `r || s` signature.
     pub signatures: Vec<Vec<u8>>,
 }
 

@@ -21,6 +21,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+/// The marshal mailbox the D2 application reads full blocks through; built by
+/// [`runtime::start`](crate::runtime::start).
 pub type AuthorityMailbox = Mailbox<Scheme, Standard<AuthorityBlock>>;
 const MAX_ANCESTRY: usize = 256;
 
@@ -31,6 +33,10 @@ const MAX_ANCESTRY: usize = 256;
 pub struct Proposer(mpsc::Sender<Vec<Command>>);
 
 impl Proposer {
+    /// Queue one atomic batch for this replica's next proposals. Refuses an empty
+    /// batch, more than [`MAX_COMMANDS`], or more than [`MAX_COMMAND_BYTES`](crate::MAX_COMMAND_BYTES) with
+    /// `InvalidRequest`, and a full or stopped queue with `AuthorityUnavailable`.
+    /// `Ok` is not a commit: read the finalized log for the outcome.
     pub fn submit(&self, commands: Vec<Command>) -> OicResult<()> {
         if commands.is_empty()
             || commands.len() > MAX_COMMANDS

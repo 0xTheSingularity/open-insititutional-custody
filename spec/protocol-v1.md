@@ -55,9 +55,13 @@ exchanges them in-process; it is not a production ceremony. The trusted-dealer
 profile is explicitly development-only. Shares are sealed with ChaCha20-Poly1305;
 session nonces remain in memory. A crashed session is abandoned, never resumed.
 The one-time-state ledger consumes its record, bound to the payload hash, before
-share production. Neither share refresh nor lost-share recovery is implemented;
-supported surviving subsets can sign, otherwise key replacement and asset
-migration are required. Commonware consensus signatures are not custody shares.
+share production. FROST share refresh (zero-constant re-sharing, same group
+key, higher key epoch) and lost-share repair (repairable threshold scheme) run
+the upstream `frost-core` 2.2.0 code as signer-core ceremonies
+(`CeremonyProcedure::Refresh`/`Repair`, `docs/share-refresh-and-repair.md`);
+not audited, never use with real funds. A user participant (`sw-user:*`) is
+never repaired. Refresh does not undo a theft of `t` or more old shares: key
+replacement and asset migration are then required. Commonware consensus signatures are not custody shares.
 
 ## 3. Canonical bytes
 

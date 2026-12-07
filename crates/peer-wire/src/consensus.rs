@@ -8,6 +8,12 @@ use crate::{
     frame::{decode_frame, encode_frame},
 };
 
+/// A borrowed native consensus payload for D2 channels 1-5. Encode with
+/// [`ConsensusFrame::encode`]; decode with [`ConsensusFrame::decode`], then hand
+/// [`ConsensusFrame::payload`] to the matching native codec. A channel outside
+/// 1-5 is [`WireError::WrongCarrier`]. See
+/// `native_consensus_frames_bind_channel_epoch_and_exact_bounded_length` in
+/// `tests/wire.rs`. `Debug` is redacted.
 pub struct ConsensusFrame<'a> {
     payload: &'a [u8],
 }
@@ -51,6 +57,7 @@ impl<'a> ConsensusFrame<'a> {
         })
     }
 
+    /// The native payload; still unauthenticated until the native codec checks it.
     pub fn payload(&self) -> &'a [u8] {
         self.payload
     }

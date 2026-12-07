@@ -66,6 +66,7 @@ fn num(v: &Value) -> u64 {
 // Cosmos
 // ---------------------------------------------------------------------------
 
+/// Chain id the Cosmos profile binds.
 pub const COSMOS_CHAIN_ID: &str = "theta-testnet-001";
 
 /// The secp256k1 key the Cosmos vector is built for.
@@ -73,11 +74,13 @@ pub fn cosmos_signing_key() -> k256::ecdsa::SigningKey {
     k256::ecdsa::SigningKey::from_bytes((&[0x21u8; 32]).into()).unwrap()
 }
 
+/// Key descriptor `key-cosmos` for [`cosmos_signing_key`].
 pub fn cosmos_key() -> KeyDescriptor {
     let pk = cosmos_signing_key().verifying_key().to_encoded_point(true).as_bytes().to_vec();
     key("key-cosmos", SchemeId::EcdsaSecp256k1Sha256Prehashed, pk, "cosmos-theta")
 }
 
+/// The Cosmos chain profile for [`COSMOS_CHAIN_ID`].
 pub fn cosmos_profile() -> ChainProfile {
     let b = oic_adapter_cosmos::CosmosNetworkBinding { chain_id: COSMOS_CHAIN_ID.into(), bech32_prefix: "cosmos".into(), native_denom: "uatom".into(), max_timeout_blocks: 100 };
     profile("cosmos-theta-v1", "cosmos", "cosmos-theta", b.to_profile_bytes().unwrap(), oic_adapter_cosmos::VERSION_SIGN_MODE_DIRECT, "Cosmos Hub testnet")
@@ -157,14 +160,17 @@ pub fn cosmos_sign_doc() -> Vec<u8> {
 // Sui
 // ---------------------------------------------------------------------------
 
+/// The Ed25519 key the Sui vector is built for.
 pub fn sui_signing_key() -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[0x31; 32])
 }
 
+/// Key descriptor for [`sui_signing_key`].
 pub fn sui_key() -> KeyDescriptor {
     key("key-sui", SchemeId::Ed25519Pure, sui_signing_key().verifying_key().to_bytes().to_vec(), "sui-testnet")
 }
 
+/// The Sui chain profile of the vector.
 pub fn sui_profile() -> ChainProfile {
     let b = oic_adapter_sui::SuiNetworkBinding { chain_identifier: Bytes(vec![0x4c; 32]), max_expiration_epochs: 2 };
     profile("sui-testnet-v1", "sui", "sui-testnet", b.to_profile_bytes().unwrap(), oic_adapter_sui::VERSION_TRANSACTION_DATA_V1, "Sui testnet")
@@ -280,14 +286,17 @@ pub fn sui_transaction() -> Vec<u8> {
 // Aptos
 // ---------------------------------------------------------------------------
 
+/// The Ed25519 key the Aptos vector is built for.
 pub fn aptos_signing_key() -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
 }
 
+/// Key descriptor for [`aptos_signing_key`].
 pub fn aptos_key() -> KeyDescriptor {
     key("key-aptos", SchemeId::Ed25519Pure, aptos_signing_key().verifying_key().to_bytes().to_vec(), "aptos-testnet")
 }
 
+/// The Aptos testnet chain profile of the vector.
 pub fn aptos_profile() -> ChainProfile {
     let b = oic_adapter_aptos::AptosNetworkBinding { chain_id: 2, max_expiration_secs: 600 };
     profile("aptos-testnet-v1", "aptos", "aptos-testnet", b.to_profile_bytes().unwrap(), oic_adapter_aptos::VERSION_RAW_TRANSACTION, "Aptos testnet")

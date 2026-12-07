@@ -1,5 +1,23 @@
+//! # oic-service-reconciler
+//!
 //! RFC 0002 operational records. This service observes and proposes; it has
 //! no chain keys and no signing entry point. Availability is not policy allowance.
+//!
+//! How to use it: open an [`OperationsStore`] (`open(path)` for a file,
+//! `memory()` in tests) and a [`Reconciler`] over it with the service's
+//! event-signing key. [`Reconciler::enroll`] and [`Reconciler::activate`]
+//! each deposit address, then call [`Reconciler::sync`] with a
+//! [`BlockSource`] (a simulator source from this crate or an
+//! `oic-service-chain-rpc` client) to index movements into the journal.
+//! [`Reconciler::link_operation`] ties a broadcast transaction to its
+//! operation family. [`Reconciler::reconcile`] compares the journal with
+//! on-chain balances at a finalized checkpoint; a difference opens a case
+//! that only [`Reconciler::resolve_difference`] with an administrative
+//! quorum closes. A detected gap is repaired with [`Reconciler::backfill`].
+//!
+//! Tests: `tests/money_loop.rs` (EVM, Solana SPL, gas funding and sweeps,
+//! reorgs, missed effects, quarantine, store fencing), `tests/bitcoin_xrpl.rs`
+//! and `tests/cosmos_move.rs`.
 mod source;
 mod store;
 mod workflow;
@@ -14,16 +32,33 @@ use oic_domain_types::*;
 use std::{collections::BTreeMap, sync::Arc};
 use store::{MovementRecord, StoredEffectKind};
 
+/// An administrator-authorized journal entry that closes one reconciliation
+/// difference case.
+///
+/// Build it to match the case's checkpoint difference exactly, have the
+/// administrative quorum sign [`JournalCorrection::hash`], and pass both to
+/// [`Reconciler::resolve_difference`] (over HTTP:
+/// `POST /v1/reconciliation/corrections`). Shown by
+/// `tests/money_loop.rs::unknown_token_is_quarantined_and_differences_need_unique_admin_quorum`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JournalCorrection {
+    /// Must be the reconciler's institution.
     pub institution_id: InstitutionId,
+    /// Must be the reconciler's environment.
     pub environment_id: EnvironmentId,
+    /// The open difference case it resolves.
     pub case_id: CaseId,
+    /// The checkpoint whose difference it posts.
     pub checkpoint_id: CheckpointId,
+    /// The wallet whose holdings it adjusts.
     pub chain_wallet_id: ChainWalletId,
+    /// The asset it adjusts.
     pub asset_id: AssetId,
+    /// Credit or debit.
     pub side: EntrySide,
+    /// Exactly the checkpoint difference, in base units.
     pub amount: Amount,
+    /// Why, recorded with the entry.
     pub reason: String,
 }
 
@@ -35,6 +70,9 @@ impl JournalCorrection {
     }
 }
 
+/// The reconciler service: indexes chain movements into a signed journal,
+/// publishes lifecycle events and checkpoints, and opens cases for
+/// differences. Open it with [`Reconciler::open`]; see the crate docs.
 pub struct Reconciler {
     pub(crate) store: Arc<OperationsStore>,
     pub(crate) institution: InstitutionId,

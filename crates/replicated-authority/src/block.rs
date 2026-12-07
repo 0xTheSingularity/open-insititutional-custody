@@ -6,8 +6,11 @@ use commonware_cryptography::{Digestible, Hasher, Sha256, ed25519::PublicKey, sh
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_domain_types::{Hash32, OicError, OicResult, UnixSeconds};
 
+/// Most commands one block or proposal batch may carry.
 pub const MAX_COMMANDS: usize = 64;
+/// Largest canonical encoding of one command batch.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+/// Simplex context (round, leader, parent) every block commits to.
 pub type ConsensusContext = Context<Digest, PublicKey>;
 
 /// A bounded confidential command batch inside Commonware's codec. The digest
@@ -29,6 +32,10 @@ impl std::fmt::Debug for AuthorityBlock {
 }
 
 impl AuthorityBlock {
+    /// Build a block. Replicas normally use `Executor::propose_block`, which
+    /// executes the batch first and supplies the post-state hash. Refuses more than
+    /// [`MAX_COMMANDS`] commands or a batch over [`MAX_COMMAND_BYTES`] with
+    /// `InvalidRequest`.
     pub fn new(context: ConsensusContext, height: Height, timestamp: UnixSeconds, state_hash: Hash32, commands: &[Command]) -> OicResult<Self> {
         if commands.len() > MAX_COMMANDS {
             return Err(OicError::invalid_request("too many authority commands"));
@@ -40,14 +47,19 @@ impl AuthorityBlock {
         Ok(Self { context, height, timestamp, state_hash, body })
     }
 
+    /// Decode the confidential command batch; fails with `InvalidRequest` if the
+    /// body is not a canonical command list.
     pub fn commands(&self) -> OicResult<Vec<Command>> {
         from_canonical_bytes(&self.body)
     }
 
+    /// The proposer's block time, checked against the parent and local clock during
+    /// re-execution.
     pub fn timestamp(&self) -> UnixSeconds {
         self.timestamp
     }
 
+    /// `Executor::state_hash` of the state after executing this block.
     pub fn state_hash(&self) -> Hash32 {
         self.state_hash
     }

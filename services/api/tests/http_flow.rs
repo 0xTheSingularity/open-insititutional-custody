@@ -884,3 +884,77 @@ async fn approval_http_recovers_a_committed_authority_result_without_replaying_i
     );
     assert_eq!(api.store.get(&intent.intent_id).unwrap(), recovered);
 }
+
+/// A Solana wallet at a super wallet user key `X_u` over the fixture's FROST
+/// 2-of-3 network key, with every validator's `Signer` holding the network
+/// share and the user key (not audited; never use with real funds).
+fn user_sol_chain(world: &World) -> SolChain {
+    use oic_crypto_provider::{user_key_descriptor, RootId, ShareSecret, UserKeyId};
+    use oic_crypto_provider_frost_ed25519::{user_share::UserShareKey, FrostEd25519Provider};
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(world, false);
+    let network = sol.chain.key.clone();
+    let root = RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+    let share = UserShareKey::derive(&root, &ShareSecret::from_prf_output([9; 32])).unwrap();
+    let registration = share.register(&root, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7)).unwrap();
+    let mut nodes = Vec::new();
+    let mut key = None;
+    for (i, (p, sealed)) in sealed.iter().enumerate() {
+        let provider = Arc::new(FrostEd25519Provider::with_os_rng(p.clone(), [0x50 + i as u8; 32]).unwrap());
+        let node = open_node(p, world.trust_roots(vec![sol.chain.profile.clone()]), sol.chain.adapter.clone(), provider.clone());
+        node.signer.load_key(&network, sealed).unwrap();
+        let view = provider.register_user(&network.key_id, &registration).unwrap();
+        let user = UserKeyId::new(root, SchemeId::Ed25519Pure);
+        assert_eq!(node.signer.load_user_key(&network.key_id, &user).unwrap(), user_key_descriptor(&network, &user, view.address_public_key()).unwrap());
+        key = Some(node.signer.load_user_key(&network.key_id, &user).unwrap());
+        nodes.push(node);
+    }
+    let key = key.unwrap();
+    sol.chain.wallet = wallet_for(sol.chain.adapter.as_ref(), &sol.chain.profile, &key, "wallet-sol-user");
+    let address: [u8; 32] = sol.chain.wallet.address.as_slice().try_into().unwrap();
+    sol.sim.airdrop(&address, 10 * SOL).unwrap();
+    sol.sim.advance_slot().unwrap();
+    sol.chain.key = key;
+    sol.chain.nodes = nodes;
+    sol
+}
+
+/// AC5 (services/api route): `POST /v1/intents/{id}/submit` is the only API
+/// route that reaches signing. For a super wallet user key it is refused
+/// whichever participants the API is configured with: without the user
+/// party the coordinator's user driver refuses (`SCOPE_MISMATCH`), and with
+/// it the API process has no user endpoint and so no passkey approval
+/// (`NOT_FOUND`). Neither attempt reserves exposure or opens a validator
+/// session; the approvals route only records the grant.
+#[tokio::test]
+async fn ac05_api_submit_never_signs_a_user_key_without_the_user_side() {
+    use oic_crypto_provider::{user_participant_id, UserKeyId};
+    let root = oic_crypto_provider::RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+    let user = user_participant_id(&root);
+    let configurations = [(vec![pid(1), pid(2)], "SCOPE_MISMATCH"), (vec![pid(1), pid(2), user], "NOT_FOUND")];
+    for (n, (participants, code)) in configurations.into_iter().enumerate() {
+        let world = World::new();
+        enroll_approvers(&world);
+        let sol = user_sol_chain(&world);
+        let c = &sol.chain;
+        assert_eq!(UserKeyId::parse(&c.key.key_id).unwrap().root_id, root);
+        world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 100 * SOL as u128)]))).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = api(&world, c, Arc::new(SolanaSimulatorClient::new(sol.sim.clone())), &dir.path().join("api.sqlite"));
+        Arc::get_mut(&mut api).unwrap().catalog.participants.insert(c.key.key_id.clone(), participants);
+        let app = router(api.clone());
+        let id = format!("user-key-{n}");
+        let intent = c.intent(&id, (SOL / 10).into(), 10_000, ApprovalMode::ExactCandidate);
+        let (status, created) = call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(&intent).unwrap())).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let record: IntentRecord = serde_json::from_value(created).unwrap();
+        let grant = serde_json::to_value(world.exact_grant(&record.built, 0)).unwrap();
+        let (status, approved) = call(&app, "POST", &format!("/v1/intents/{id}/approvals"), "approver", Some(grant)).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        let (status, error) = call(&app, "POST", &format!("/v1/intents/{id}/submit"), "proposer", None).await;
+        assert_ne!(status, StatusCode::OK, "{error}");
+        assert_eq!(error["code"], code, "{error}");
+        assert!(api.store.get(&intent.intent_id).unwrap().issuance.is_none());
+        assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+        assert!(c.nodes.iter().all(|n| n.events().iter().all(|e| !matches!(e, oic_signer::SignerEvent::SessionOpened { .. }))));
+    }
+}

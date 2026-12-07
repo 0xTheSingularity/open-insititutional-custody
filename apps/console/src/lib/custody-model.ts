@@ -1,5 +1,16 @@
 // Display validation only. Independent approval still recomputes signed objects
 // against separately pinned trust; this browser model is not that verifier.
+/**
+ * Types and validators for the local custody API's JSON, as the browser
+ * receives it through `custody-client.ts`.
+ *
+ * Pass every reply through the matching `read*` function before rendering:
+ * each throws "does not match the supported development contract. Actions
+ * are paused." for an unexpected shape, a number outside the safe integer
+ * range, or an unknown lifecycle, so the UI stops instead of guessing.
+ * Amounts stay decimal base-unit strings. Tests:
+ * `tests/custody-model.test.ts`.
+ */
 export type LocalAsset = {
   asset_id: string;
   network_id: string;
@@ -8,6 +19,7 @@ export type LocalAsset = {
   symbol: string;
   behavior: "standard";
 };
+/** An enrolled chain wallet from the catalog. */
 export type LocalWallet = {
   chain_wallet_id: string;
   vault_id: string;
@@ -17,6 +29,7 @@ export type LocalWallet = {
   active: boolean;
   key_id: string;
 };
+/** A registry destination from the catalog; `version` is part of its identity. */
 export type LocalDestination = {
   destination_id: string;
   version: number;
@@ -39,6 +52,8 @@ type Policy = {
     exclude_proposer: boolean;
   }[];
 };
+/** `GET catalog`: the installation's institution, wallets, assets,
+ * destinations, profiles, and active policy. */
 export type LocalCatalog = {
   schema_version: 1;
   profile: string;
@@ -60,6 +75,7 @@ export type LocalCatalog = {
   policy: Policy;
   backend_limits: Record<string, string>;
 };
+/** A transfer intent as the custody API accepts and returns it. */
 export type CustodyIntent = {
   schema_version: 1;
   intent_id: string;
@@ -141,6 +157,7 @@ export function needsApproval(
 
 /** Checkpoints older than this are reported as stale, not as a current match. */
 export const CHECKPOINT_STALE_SECONDS = 120;
+/** How {@link checkpointView} labels one reconciliation checkpoint. */
 export type CheckpointView = {
   tone: "success" | "attention" | "danger";
   label: string;
@@ -190,6 +207,8 @@ export function matchesQuery(record: CustodyIntentRecord, query: string): boolea
   return fields.some((f) => f.toLowerCase().includes(q));
 }
 
+/** `GET intents/<id>`: the intent, its built candidate and package,
+ * recorded approvals, dispatch state, issuance, and last error. */
 export type CustodyIntentRecord = {
   intent: CustodyIntent;
   built: {
@@ -216,6 +235,8 @@ export type CustodyIntentRecord = {
   issuance: null | { signed: { signed: { chain_tx_id: string } } };
   last_error: null | { code: string; detail: string };
 };
+/** Every operation lifecycle state the console recognizes; anything else is
+ * refused by {@link readOperation}. */
 export const lifecycles = [
   "DRAFT",
   "BUILT",
@@ -272,6 +293,7 @@ export const lifecycleDisplay: Record<
   DEFINITIVELY_INVALIDATED: { label: "Proven unable to execute", action: "Inspect the evidence.", tone: "danger" },
 };
 
+/** `GET operations/<family>`: the lifecycle of one operation family. */
 export type CustodyOperation = {
   operation_family_id: string;
   lifecycle: (typeof lifecycles)[number];
@@ -279,6 +301,8 @@ export type CustodyOperation = {
   submission: unknown;
 };
 type State = { height: number; hash: string; commitment: string };
+/** `GET status`: balances per wallet and asset, and reconciliation
+ * checkpoints. */
 export type LocalStatus = {
   balances: {
     chain: "evm" | "solana";
@@ -435,6 +459,7 @@ function intent(value: unknown) {
   );
 }
 
+/** Validate a catalog reply. */
 export function readCatalog(value: unknown): LocalCatalog {
   safeNumbers(value);
   const v = fields(value, [
@@ -492,6 +517,7 @@ export function readCatalog(value: unknown): LocalCatalog {
   );
   return catalog;
 }
+/** Validate a status reply. */
 export function readStatus(value: unknown): LocalStatus {
   safeNumbers(value);
   const v = object(value);
@@ -527,6 +553,8 @@ export function readStatus(value: unknown): LocalStatus {
   });
   return value as LocalStatus;
 }
+/** Validate one intent record, including that its candidate belongs to the
+ * intent. */
 export function readIntentRecord(value: unknown): CustodyIntentRecord {
   safeNumbers(value);
   const v = object(value);
@@ -575,6 +603,8 @@ export function readIntentRecord(value: unknown): CustodyIntentRecord {
   );
   return record;
 }
+/** Validate an operation; its lifecycle (and any issuance lifecycle) must be
+ * one of {@link lifecycles}. */
 export function readOperation(value: unknown): CustodyOperation {
   safeNumbers(value);
   const v = fields(value, ["operation_family_id"]);
@@ -589,12 +619,14 @@ export function readOperation(value: unknown): CustodyOperation {
   }
   return value as CustodyOperation;
 }
+/** Validate `GET intents`: a list of distinct intent id strings. */
 export function readIntentIds(value: unknown): string[] {
   strings(value);
   require(new Set(value as string[]).size === (value as string[]).length);
   return value as string[];
 }
 
+/** Validate one intent. */
 export function readIntent(value: unknown): CustodyIntent {
   safeNumbers(value);
   intent(value);

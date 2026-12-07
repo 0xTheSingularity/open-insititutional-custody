@@ -33,6 +33,42 @@
 //! [assertion]: https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion
 //! [auth-data]: https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data
 //! [der]: https://www.w3.org/TR/webauthn-3/#sctn-signature-attestation-types
+//!
+//! ## How to use it
+//!
+//! 1. At enrollment, after an admin approves the key, check it with
+//!    [`validate_credential`] and store the SEC1 key, RP ID, and origins.
+//! 2. Compute the grant hash yourself from the grant being approved, and
+//!    use it as the browser challenge.
+//! 3. When the approver's assertion arrives, call [`verify_assertion`] with
+//!    the raw fields, or [`verify_canonical_assertion`] with the canonical
+//!    CBOR carrier (the `WebAuthnEs256` signature bytes, built with
+//!    [`encode_assertion`]). An `Ok` [`VerifiedAssertion`] means only that this
+//!    enrolled key signed this grant hash under this profile; the caller still
+//!    applies expiry, quorum, replay, and backup-flag policy.
+//!
+//! Callers in this repository: `oic-policy-kernel` (grant approvals) and the
+//! user-share path in `oic-crypto-provider-frost-ed25519`.
+//!
+//! ```
+//! use oic_webauthn::*;
+//! // Configuration is checked before any key or assertion is parsed.
+//! let no_origins = EnrolledCredential { public_key_sec1: &[0; 33], rp_id: "custody.example", allowed_origins: &[] };
+//! assert_eq!(validate_credential(&no_origins), Err(Error::InvalidConfiguration));
+//! // A 33-byte buffer that is not a curve point is refused.
+//! let bad_key = EnrolledCredential { allowed_origins: &["https://custody.example"], ..no_origins };
+//! assert_eq!(validate_credential(&bad_key), Err(Error::InvalidPublicKey));
+//! ```
+//!
+//! `tests/assertions.rs` shows real assertions verifying
+//! (`genuine_assertion_roundtrips_canonical_with_both_sec1_key_encodings`,
+//! `unchanged_independent_w3c_es256_assertion_with_high_s_verifies`,
+//! `unchanged_chromium_assertion_with_optional_grease_verifies`) and every
+//! refusal (`correctly_signed_wrong_type_challenge_origin_and_rp_are_rejected`,
+//! `presence_verification_and_backup_flags_have_explicit_semantics`,
+//! `cross_origin_and_any_top_origin_are_rejected_with_valid_signatures`,
+//! `field_and_carrier_size_boundaries_and_truncation_fail_closed`,
+//! `der_not_raw_rs_and_canonical_cbor_are_required`).
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
@@ -40,32 +76,59 @@ use p256::ecdsa::{signature::Verifier as _, Signature, VerifyingKey};
 use serde::{de::IgnoredAny, Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 
+/// Exact authenticator data length this profile accepts: RP ID hash (32),
+/// flags (1), and sign count (4). Longer input is [`Error::TooLarge`]; shorter
+/// is [`Error::InvalidAuthenticatorData`].
 pub const AUTHENTICATOR_DATA_LEN: usize = 37;
+/// Longest `clientDataJSON` accepted; longer is [`Error::TooLarge`].
 pub const MAX_CLIENT_DATA_JSON_LEN: usize = 4096;
+/// Longest DER signature accepted; longer is [`Error::TooLarge`].
 pub const MAX_SIGNATURE_LEN: usize = 72;
+/// Longest canonical carrier [`verify_canonical_assertion`] accepts.
 /// Checked before canonical CBOR decoding allocates any assertion fields.
 pub const MAX_ASSERTION_LEN: usize = 8192;
+/// Longest RP ID an [`EnrolledCredential`] may name; longer is
+/// [`Error::InvalidConfiguration`].
 pub const MAX_RP_ID_LEN: usize = 253;
+/// Longest allowed origin; longer is [`Error::InvalidConfiguration`].
 pub const MAX_ORIGIN_LEN: usize = 2048;
+/// Most allowed origins per credential; more is
+/// [`Error::InvalidConfiguration`].
 pub const MAX_ALLOWED_ORIGINS: usize = 16;
 
 /// Already trusted enrollment configuration, never copied from assertion fields.
 /// Origins are exact serialized strings: no wildcards, suffix matching, URL
 /// normalization, or discovery. Enrollment must validate the RP/origin relation
 /// and the security of each distribution channel.
+///
+/// Build it from your enrollment record for every call to
+/// [`validate_credential`], [`verify_assertion`], or
+/// [`verify_canonical_assertion`].
 #[derive(Clone, Copy, Debug)]
 pub struct EnrolledCredential<'a> {
+    /// P-256 public key, SEC1 compressed (33 bytes) or uncompressed (65).
     pub public_key_sec1: &'a [u8],
+    /// RP ID whose SHA-256 must match the authenticator data; non-empty
+    /// printable ASCII up to [`MAX_RP_ID_LEN`] bytes.
     pub rp_id: &'a str,
+    /// Exact origins `clientDataJSON.origin` may equal: 1 to
+    /// [`MAX_ALLOWED_ORIGINS`] printable ASCII strings, never `"null"`.
     pub allowed_origins: &'a [&'a str],
 }
 
 /// Original assertion bytes. `signature` is an ASN.1 DER Ecdsa-Sig-Value, not
 /// IEEE-P1363 `r || s`. Both high- and low-S valid ES256 signatures are accepted.
+///
+/// Fill it with the bytes the browser returned, unmodified, and pass it to
+/// [`verify_assertion`] or [`encode_assertion`]. `Debug` is redacted.
 #[derive(Clone, Copy)]
 pub struct Assertion<'a> {
+    /// `authenticatorData`, exactly [`AUTHENTICATOR_DATA_LEN`] bytes.
     pub authenticator_data: &'a [u8],
+    /// The original `clientDataJSON` bytes, at most
+    /// [`MAX_CLIENT_DATA_JSON_LEN`]; never re-serialize it.
     pub client_data_json: &'a [u8],
+    /// DER ECDSA signature, at most [`MAX_SIGNATURE_LEN`] bytes.
     pub signature: &'a [u8],
 }
 
@@ -75,30 +138,60 @@ impl std::fmt::Debug for Assertion<'_> {
     }
 }
 
+/// What a successful verification returns: authenticated observations from
+/// the authenticator data, not policy decisions. Compare `backup_eligible`
+/// with the enrollment record and apply your own counter and device policy.
+/// See `presence_verification_and_backup_flags_have_explicit_semantics`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedAssertion {
+    /// The authenticator's signature counter; zero is valid.
     pub sign_count: u32,
+    /// The BE flag: the credential may be backed up or synced.
     pub backup_eligible: bool,
+    /// The BS flag: the credential is currently backed up. Never true when
+    /// `backup_eligible` is false.
     pub backup_state: bool,
 }
 
 /// Stable rejection categories without attacker-controlled error strings.
+///
+/// Match on the variant to log or count refusals; every variant means the
+/// approval must not be recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The RP ID or origin list breaks the [`EnrolledCredential`] limits.
     InvalidConfiguration,
+    /// The key is not 33 or 65 bytes or is not a P-256 point.
     InvalidPublicKey,
+    /// A field or the canonical carrier is over its size limit.
     TooLarge,
+    /// The canonical carrier is not exactly the expected canonical CBOR map,
+    /// or could not be encoded.
     InvalidCbor,
+    /// `clientDataJSON` is not one JSON object, is malformed, or has an
+    /// unknown or duplicate member.
     InvalidClientData,
+    /// Authenticator data is not exactly 37 bytes, or sets the AT, ED, or a
+    /// reserved flag bit.
     InvalidAuthenticatorData,
+    /// `clientDataJSON.type` is not `webauthn.get`.
     WrongType,
+    /// The challenge is not the 43-character base64url of the expected grant
+    /// hash.
     WrongChallenge,
+    /// The origin is not one of the enrolled origins.
     WrongOrigin,
+    /// `crossOrigin` is true or `topOrigin` is present.
     CrossOrigin,
+    /// The authenticator data's RP ID hash is not SHA-256 of the enrolled RP ID.
     WrongRpId,
+    /// The UP (user present) flag is clear.
     UserPresenceRequired,
+    /// The UV (user verified) flag is clear.
     UserVerificationRequired,
+    /// BS (backed up) is set without BE (backup eligible).
     InvalidBackupFlags,
+    /// The signature is not DER or does not verify under the enrolled key.
     InvalidSignature,
 }
 
@@ -115,12 +208,23 @@ impl std::error::Error for Error {}
 /// of key possession. Both SEC1 encodings are accepted; consumers requiring one
 /// representation must additionally require 33-byte compressed SEC1 at enrollment.
 /// RP/origin relationship, channel security, purpose, and BE policy remain external.
+///
+/// Call it when enrolling a credential so a bad key or configuration is
+/// refused then rather than at the first approval. Returns
+/// [`Error::InvalidConfiguration`] or [`Error::InvalidPublicKey`]. See
+/// `enrollment_validation_checks_key_points_and_configuration_without_an_assertion`.
 pub fn validate_credential(enrolled: &EnrolledCredential<'_>) -> Result<(), Error> {
     credential_key(enrolled).map(|_| ())
 }
 
 /// Verify one raw assertion against independent enrollment and grant state.
 /// This function has no clock, storage, network, entropy, or mutable state.
+///
+/// Checks run in this order: size limits and the 37-byte authenticator data
+/// length, enrollment configuration and key,
+/// client data (type, challenge, origin, cross-origin), authenticator data
+/// (RP ID hash, flags, UP, UV, backup flags), then the signature. The first
+/// failure is returned as an [`Error`]. See `tests/assertions.rs`.
 pub fn verify_assertion(
     enrolled: &EnrolledCredential<'_>,
     expected_grant_hash: &[u8; 32],
@@ -202,6 +306,10 @@ pub fn verify_assertion(
 /// map `{authenticator_data: bstr, client_data_json: bstr, signature: bstr}`.
 /// Duplicate/unknown keys, nonminimal/indefinite encodings, arrays instead of
 /// byte strings, and trailing bytes are rejected by the shared canonical codec.
+///
+/// Use it on stored or transmitted `SignatureBytes`; carrier problems return
+/// [`Error::TooLarge`] or [`Error::InvalidCbor`], and the decoded fields then
+/// go through [`verify_assertion`]. See `der_not_raw_rs_and_canonical_cbor_are_required`.
 pub fn verify_canonical_assertion(
     enrolled: &EnrolledCredential<'_>,
     expected_grant_hash: &[u8; 32],
@@ -224,6 +332,10 @@ pub fn verify_canonical_assertion(
 
 /// Encode the bounded raw fields into the canonical carrier. Encoding is not
 /// verification: callers must still verify before recording an approval.
+///
+/// Refuses fields over their limits ([`Error::TooLarge`]) or authenticator
+/// data that is not 37 bytes ([`Error::InvalidAuthenticatorData`]). The output
+/// is what [`verify_canonical_assertion`] reads.
 pub fn encode_assertion(assertion: Assertion<'_>) -> Result<Vec<u8>, Error> {
     check_limits(assertion)?;
     canonical_bytes(&BorrowedAssertion {

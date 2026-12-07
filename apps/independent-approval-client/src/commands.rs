@@ -5,6 +5,23 @@
 //! function prints anything taken from the package without first passing it
 //! through [`sanitize_display_text`]; the approval card itself is rendered by
 //! [`ApprovalDisplay`]'s `Display`, which sanitizes every value.
+//!
+//! How to call them: fill the subcommand's `*Args` struct with paths (and
+//! `now: Some(unix_seconds)` for reproducible checks, or `None` for the
+//! system clock), pass any writer as `out` (a `Vec<u8>` in tests, stdout in
+//! the binary), and match the [`ClientResult`]. Commands that write a file
+//! refuse to overwrite an existing one.
+//!
+//! | Subcommand | Function | Writes | Refuses with |
+//! |---|---|---|---|
+//! | `init-trust` | [`init_trust`] | trust file | exit 2 for bad keys, quorum, or profiles |
+//! | `keygen` | [`keygen`] | encrypted key file | exit 2 for a bad id, role, or passphrase |
+//! | `show` | [`show`] | nothing | exit 4 destination mismatch, exit 3 stale evidence or bad signatures |
+//! | `approve` | [`approve`] | signed grant | as `show`, plus exit 3 for a wrong passphrase or no confirmation |
+//! | `verify-grant` | [`verify_grant`] | nothing | exit 3 when the grant's signature, role, validity, or binding fails |
+//! | `inspect-envelope` | [`inspect_envelope`] | nothing | exit 3 for any mismatched field, exit 4 destination mismatch |
+//!
+//! `tests/approval_client.rs` covers each row.
 
 use crate::keyfile::{parse_role, role_name, ApproverKeyFile, MIN_PBKDF2_ITERATIONS};
 use crate::trust::{parse_admin_key_arg, parse_credential_id, parse_verifying_key, TrustRoots};
@@ -25,7 +42,9 @@ use std::sync::Arc;
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// `now` from `--now` or the system clock.
+/// `now` from `--now` or the system clock. Pass `Some` in tests and replays
+/// so freshness checks are reproducible. A system clock before the Unix
+/// epoch is a [`ClientError::Usage`] asking for `--now`.
 pub fn resolve_now(now: Option<u64>) -> ClientResult<UnixSeconds> {
     match now {
         Some(n) => Ok(UnixSeconds(n)),
@@ -36,7 +55,11 @@ pub fn resolve_now(now: Option<u64>) -> ClientResult<UnixSeconds> {
     }
 }
 
-/// Load an approval package and check its schema version.
+/// Load an approval package and check its schema version. An unreadable or
+/// malformed file is [`ClientError::Io`] (exit 5); a schema version other
+/// than `ApprovalPackage::SCHEMA_VERSION` is a refusal (exit 3). Nothing
+/// else is checked here: the verifier checks signatures and bytes when it
+/// renders.
 pub fn load_package(path: &Path) -> ClientResult<ApprovalPackage> {
     let p: ApprovalPackage = read_json(path)?;
     if p.schema_version != ApprovalPackage::SCHEMA_VERSION {
@@ -49,7 +72,8 @@ pub fn load_package(path: &Path) -> ClientResult<ApprovalPackage> {
     Ok(p)
 }
 
-/// Borrow a package as verifier inputs.
+/// Borrow a package as verifier inputs, for
+/// `IndependentVerifier::render` and `approve`.
 pub fn package_inputs(p: &ApprovalPackage) -> DisplayInputs<'_> {
     DisplayInputs {
         intent: &p.intent,
@@ -68,6 +92,11 @@ pub fn package_inputs(p: &ApprovalPackage) -> DisplayInputs<'_> {
 /// policy, and chain-profile windows, or timestamped in the future (RFC 0001
 /// §4.1: stale evidence fails closed). The verifier only warns; this client
 /// refuses to present such a display as approvable.
+///
+/// Both failures are `StaleEvidence` (exit 3). The fix is a new intent, as
+/// the error message says: evidence on a candidate cannot be refreshed.
+/// `stale_evidence_shows_card_but_refuses` in `tests/approval_client.rs`
+/// shows that the card is still printed first.
 pub fn check_freshness(trust: &TrustRoots, p: &ApprovalPackage, now: UnixSeconds) -> OicResult<()> {
     let profile = trust.profile(&p.intent.chain_profile_id)?;
     let ev = &p.evidence;
@@ -124,6 +153,11 @@ fn approvable(trust: &TrustRoots, p: &ApprovalPackage, display: &ApprovalDisplay
 /// The bounded template [`oic_approval_verifier::IndependentVerifier`]
 /// grants for this package in `BoundedDirectTransfer` mode, recomputed from
 /// the enrolled profile, registry objects, and the decoded amount.
+///
+/// [`verify_grant`] and [`inspect_envelope`] compare a bounded grant's
+/// template with this value. An unenrolled profile is a scope error; an
+/// adapter without fillable fields is refused by `fillable_fields_for`.
+/// `bounded_mode_grant_binds_the_template_and_verifies` shows it.
 pub fn expected_template(trust: &TrustRoots, p: &ApprovalPackage, display: &ApprovalDisplay) -> OicResult<BoundedTransferTemplate> {
     let profile = trust.profile(&p.intent.chain_profile_id)?;
     let amount: u128 = display.amount_base_units.parse().map_err(|_| OicError::internal("display amount is not an integer"))?;
@@ -159,16 +193,26 @@ fn s(v: impl std::fmt::Display) -> String {
 // init-trust
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve init-trust`; see [`init_trust`].
 pub struct InitTrustArgs {
+    /// Path of the trust file to create; it must not exist.
     pub out: PathBuf,
     /// `<credential_id>=<ed25519 pubkey hex>` per administrator.
     pub admin_keys: Vec<String>,
+    /// How many administrators must sign; 1 to the number of `admin_keys`.
     pub admin_quorum: u8,
     /// Paths of `ChainProfile` JSON files.
     pub profiles: Vec<PathBuf>,
 }
 
 /// Write a trust file pinning this binary's adapter builds.
+///
+/// Prints the roster, quorum, each profile's hash, and each pinned verifier
+/// build so the operator can compare them out of band. Malformed admin keys,
+/// an unsatisfiable quorum, duplicate or unpinned profiles are
+/// [`ClientError::Usage`] (exit 2); an unreadable profile file or an existing
+/// `out` is [`ClientError::Io`] (exit 5).
+/// `init_trust_pins_this_build_and_foreign_builds_are_refused` shows it.
 pub fn init_trust(args: &InitTrustArgs, out: &mut dyn Write) -> ClientResult<TrustRoots> {
     let admins = args.admin_keys.iter().map(|a| parse_admin_key_arg(a)).collect::<ClientResult<Vec<_>>>()?;
     let profiles = args.profiles.iter().map(|p| read_json::<ChainProfile>(p)).collect::<ClientResult<Vec<_>>>()?;
@@ -194,22 +238,39 @@ pub fn init_trust(args: &InitTrustArgs, out: &mut dyn Write) -> ClientResult<Tru
 // keygen
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve keygen`; see [`keygen`]. The passphrase is a
+/// separate parameter so it never sits in an args struct.
 pub struct KeygenArgs {
+    /// Path of the key file to create; it must not exist.
     pub out: PathBuf,
+    /// The credential id to enroll, checked by `CredentialId::new`.
     pub credential_id: String,
+    /// A role name accepted by [`parse_role`].
     pub role: String,
 }
 
 /// What an administrator enrolls for a new approver credential.
+///
+/// `keygen` also prints it as `--approver <id>=<hex>=<role>`, the value
+/// [`verify_grant`] takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeygenOutcome {
+    /// The enrolled credential id.
     pub credential_id: CredentialId,
+    /// The role grants from this key carry.
     pub role: ApprovalRole,
+    /// Lowercase hex of the new Ed25519 public key.
     pub public_key_hex: String,
 }
 
 /// Generate an Ed25519 approver credential and write it encrypted under
 /// `passphrase` with mode 0600.
+///
+/// A bad credential id, an unknown role, or a passphrase shorter than
+/// `MIN_PASSPHRASE_LEN` is [`ClientError::Usage`] (exit 2) and writes
+/// nothing; an existing `out` is [`ClientError::Io`] (exit 5).
+/// `keygen_writes_encrypted_0600_key_that_only_the_passphrase_opens` shows
+/// it.
 pub fn keygen(args: &KeygenArgs, passphrase: &[u8], out: &mut dyn Write) -> ClientResult<KeygenOutcome> {
     let credential_id = parse_credential_id(&args.credential_id)?;
     let role = parse_role(&args.role)?;
@@ -229,15 +290,24 @@ pub fn keygen(args: &KeygenArgs, passphrase: &[u8], out: &mut dyn Write) -> Clie
 // show
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve show`; see [`show`].
 pub struct ShowArgs {
+    /// Path of the trust file.
     pub trust: PathBuf,
+    /// Path of the approval package JSON.
     pub package: PathBuf,
+    /// Unix seconds to evaluate at; `None` uses the system clock.
     pub now: Option<u64>,
 }
 
 /// Render and print the approval card. Errors after the card is printed
 /// when the decoded recipient is not the registry destination (exit 4) or
 /// the evidence is stale (exit 3).
+///
+/// Signature, policy-quorum, and scope failures are refused before any card
+/// is printed (exit 3). On success the last line says every value was
+/// recomputed by the pinned adapters. `show_evm_card_has_destination_amount_fee_and_policy_epoch`
+/// and `a34_c15_edited_address_text_is_never_shown` show it.
 pub fn show(args: &ShowArgs, out: &mut dyn Write) -> ClientResult<ApprovalDisplay> {
     let trust = TrustRoots::load(&args.trust)?;
     let package = load_package(&args.package)?;
@@ -252,13 +322,22 @@ pub fn show(args: &ShowArgs, out: &mut dyn Write) -> ClientResult<ApprovalDispla
 // approve
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve approve`; see [`approve`]. The passphrase is a
+/// separate parameter so it never sits in an args struct.
 pub struct ApproveArgs {
+    /// Path of the trust file.
     pub trust: PathBuf,
+    /// Path of the approval package JSON.
     pub package: PathBuf,
+    /// Path of the encrypted approver key file.
     pub key: PathBuf,
+    /// Id of the grant to sign, checked by `GrantId::new`.
     pub grant_id: String,
+    /// Grant lifetime in seconds from `now`; must be positive.
     pub ttl_seconds: u64,
+    /// Path of the grant to create; it must not exist.
     pub out: PathBuf,
+    /// Unix seconds to evaluate at; `None` uses the system clock.
     pub now: Option<u64>,
     /// Skip the interactive confirmation.
     pub yes: bool,
@@ -266,6 +345,16 @@ pub struct ApproveArgs {
 
 /// Render, print, confirm, sign, and write an approval grant. Nothing is
 /// written unless every check passes and the approver confirmed.
+///
+/// How to call it: pass the passphrase bytes and a reader for the `y`/`yes`
+/// answer (stdin in the binary; ignored when `args.yes`). Order of
+/// refusals: a bad grant id or zero TTL (exit 2), an existing `out` (exit
+/// 5), a wrong passphrase (exit 3, `InvalidSignature`, before any card is
+/// printed), then everything [`show`] refuses, then no confirmation (exit 3,
+/// `ApprovalRequired`). The signed grant is verified against the approver's
+/// own key before it is written. `approve_exact_evm_and_solana_grants_verify_and_bind_the_preview`,
+/// `approve_requires_interactive_confirmation_without_yes`, and
+/// `wrong_passphrase_opens_nothing_and_writes_no_grant` show it.
 pub fn approve(args: &ApproveArgs, passphrase: &[u8], confirm: &mut dyn BufRead, out: &mut dyn Write) -> ClientResult<ApprovalGrant> {
     let trust = TrustRoots::load(&args.trust)?;
     let package = load_package(&args.package)?;
@@ -342,23 +431,33 @@ fn write_scope(out: &mut dyn Write, scope: &GrantScope) -> ClientResult<()> {
 // verify-grant
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve verify-grant`; see [`verify_grant`].
 pub struct VerifyGrantArgs {
+    /// Path of the trust file.
     pub trust: PathBuf,
+    /// Path of the approval package the grant should bind.
     pub package: PathBuf,
+    /// Path of the grant JSON.
     pub grant: PathBuf,
     /// `<credential_id>=<ed25519 pubkey hex>=<role>`.
     pub approver: String,
+    /// Unix seconds to evaluate at; `None` uses the system clock.
     pub now: Option<u64>,
 }
 
-/// A verified grant together with the display it binds.
+/// A verified grant together with the display it binds, returned by
+/// [`verify_grant`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantBinding {
+    /// The grant as read from the file.
     pub grant: ApprovalGrant,
+    /// The display recomputed from the package, which the grant binds.
     pub display: ApprovalDisplay,
 }
 
-/// Parse `<credential_id>=<ed25519 pubkey hex>=<role>`.
+/// Parse `<credential_id>=<ed25519 pubkey hex>=<role>`, the format
+/// [`keygen`] prints. The credential id doubles as the person id. Any
+/// malformed part is [`ClientError::Usage`] (exit 2).
 pub fn parse_approver_arg(arg: &str) -> ClientResult<ApproverCredential> {
     let parts: Vec<&str> = arg.splitn(3, '=').collect();
     let [id, key, role] = parts.as_slice() else {
@@ -405,6 +504,13 @@ fn check_grant_binding(trust: &TrustRoots, p: &ApprovalPackage, display: &Approv
 
 /// Verify a grant's signature, role, and validity at `now` against the
 /// given approver credential, and that it binds exactly this package.
+///
+/// Binding means the same institution, environment, vault, intent and
+/// intent hash, policy id and epoch, and a scope matching the intent's
+/// approval mode: the exact candidate and preview hash, or the
+/// [`expected_template`] with the candidate inside it. Any failure is exit 3;
+/// a decoded recipient that is not the registry destination is exit 4.
+/// `approve_exact_evm_and_solana_grants_verify_and_bind_the_preview` shows it.
 pub fn verify_grant(args: &VerifyGrantArgs, out: &mut dyn Write) -> ClientResult<GrantBinding> {
     let trust = TrustRoots::load(&args.trust)?;
     let package = load_package(&args.package)?;
@@ -434,31 +540,46 @@ pub fn verify_grant(args: &VerifyGrantArgs, out: &mut dyn Write) -> ClientResult
 // inspect-envelope
 // ---------------------------------------------------------------------------
 
+/// Arguments of `oic-approve inspect-envelope`; see [`inspect_envelope`].
 pub struct InspectEnvelopeArgs {
+    /// Path of the trust file.
     pub trust: PathBuf,
+    /// Path of the approval package the approvers saw.
     pub package: PathBuf,
+    /// Path of the authorization envelope JSON to audit.
     pub envelope: PathBuf,
+    /// Unix seconds to evaluate at; `None` uses the system clock.
     pub now: Option<u64>,
 }
 
-/// One compared envelope field.
+/// One compared envelope field, printed as a `MATCH` or `MISMATCH` line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldCheck {
+    /// Envelope field name, such as `policy_hash` or
+    /// `approval_grants[0].scope`.
     pub field: String,
+    /// The sanitized value found in the envelope.
     pub envelope: String,
+    /// The sanitized value recomputed from the package.
     pub expected: String,
+    /// Whether the two agree (equal, or within the bound for maximum
+    /// outflows and fees).
     pub ok: bool,
 }
 
-/// Field-by-field comparison of an envelope against the package.
+/// Field-by-field comparison of an envelope against the package, returned
+/// by [`inspect_envelope`] when every field matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeReport {
     /// `oic_signer::envelope_body_hash` recomputed over the envelope body.
     pub envelope_body_hash: Hash32,
+    /// Every compared field, in print order.
     pub checks: Vec<FieldCheck>,
 }
 
 impl EnvelopeReport {
+    /// Names of the fields whose check failed; empty when the envelope
+    /// matches the package.
     pub fn mismatches(&self) -> Vec<&str> {
         self.checks.iter().filter(|c| !c.ok).map(|c| c.field.as_str()).collect()
     }
@@ -502,6 +623,12 @@ fn scope_summary(scope: &GrantScope) -> OicResult<String> {
 /// value recomputed from the package by the pinned adapter, and print a
 /// field-by-field report. Any mismatch is a refusal (exit 3), or exit 4
 /// when the candidate's decoded recipient is not the registry destination.
+///
+/// The authority receipt's signature is not checked here, because the
+/// authority key is not an approval trust root; the report says so and
+/// every signer checks it. `inspect_envelope_matches_and_names_altered_fields`
+/// and `inspect_envelope_flags_grants_for_another_candidate_and_mismatched_destination`
+/// show it.
 pub fn inspect_envelope(args: &InspectEnvelopeArgs, out: &mut dyn Write) -> ClientResult<EnvelopeReport> {
     let trust = TrustRoots::load(&args.trust)?;
     let p = load_package(&args.package)?;

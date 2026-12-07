@@ -55,8 +55,11 @@ pub const VERIFICATION_REFUSED: &str = "verification refused";
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationRequest {
+    /// Correlation id the reply echoes.
     pub request_id: u64,
+    /// The unsigned envelope body the coordinator intends to reserve.
     pub body: AuthorizationEnvelopeBody,
+    /// The objects `body` commits to.
     pub materials: SigningMaterials,
 }
 
@@ -70,7 +73,9 @@ pub struct VerificationRequest {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationReply {
+    /// The request's correlation id; drop replies that do not match.
     pub request_id: u64,
+    /// The signed attestation, or a refusal with only [`VERIFICATION_REFUSED`].
     pub result: OicResult<VerificationAttestation>,
 }
 

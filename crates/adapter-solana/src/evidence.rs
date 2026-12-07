@@ -22,28 +22,53 @@ use crate::address::{to_base58, Pubkey};
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{Deserialize, Serialize};
 
+/// Key of the 32-byte genesis hash; must equal the profile's
+/// `network_binding`.
 pub const KEY_GENESIS_HASH: &str = "genesis_hash";
+/// Key of the 32-byte blockhash the builder uses.
 pub const KEY_RECENT_BLOCKHASH: &str = "recent_blockhash";
+/// Key of the 8-byte LE last valid block height of `recent_blockhash`;
+/// verification refuses a candidate once the evidence height is above it.
 pub const KEY_BLOCKHASH_LAST_VALID_HEIGHT: &str = "blockhash_last_valid_height";
+/// Key of the 8-byte LE base fee per signature.
 pub const KEY_LAMPORTS_PER_SIGNATURE: &str = "lamports_per_signature";
+/// Key of the 8-byte LE rent-exempt minimum of a token account; required
+/// when the message creates one.
 pub const KEY_RENT_TOKEN_ACCOUNT: &str = "rent_exempt_minimum:token_account";
+/// Optional key of a 4-byte LE compute-unit limit; when present the builder
+/// adds `SetComputeUnitLimit`.
 pub const KEY_CU_LIMIT: &str = "cu_limit";
+/// Optional key of an 8-byte LE compute-unit price in micro-lamports; when
+/// present the builder adds `SetComputeUnitPrice`.
 pub const KEY_CU_PRICE: &str = "cu_price";
 
 /// SPL token account states.
+///
+///
+/// Uninitialized: refused as a source or destination.
 pub const TOKEN_ACCOUNT_UNINITIALIZED: u8 = 0;
+/// Initialized: the only state the adapter accepts.
 pub const TOKEN_ACCOUNT_INITIALIZED: u8 = 1;
+/// Frozen by the mint's freeze authority: refused.
 pub const TOKEN_ACCOUNT_FROZEN: u8 = 2;
 
 /// Commitment levels in increasing strength.
+///
+///
+/// Processed: seen by one node; `observe` reports at most `Included`.
 pub const COMMITMENT_PROCESSED: &str = "processed";
+/// Confirmed: voted on by a supermajority.
 pub const COMMITMENT_CONFIRMED: &str = "confirmed";
+/// Finalized: rooted; the usual `finality_commitment` of a profile.
 pub const COMMITMENT_FINALIZED: &str = "finalized";
 
+/// Key `alt:<table base58>` of an [`AddressLookupTableEvidence`]; a v0
+/// message needs one per table it uses.
 pub fn alt_key(table: &Pubkey) -> String {
     format!("alt:{}", to_base58(table))
 }
 
+/// Key `token_account:<account base58>` of a [`TokenAccountEvidence`].
 pub fn token_account_key(account: &Pubkey) -> String {
     format!("token_account:{}", to_base58(account))
 }
@@ -62,14 +87,21 @@ pub fn mint_key(mint: &Pubkey) -> String {
     format!("mint:{}", to_base58(mint))
 }
 
+/// Key `tx:<signature base58>` of a [`TxObservation`]; the first signature
+/// is the transaction id.
 pub fn tx_key(signature: &[u8; 64]) -> String {
     format!("tx:{}", to_base58(signature))
 }
 
+/// Key `signed_tx:<candidate_id>:<revision>` of the signed bytes of a
+/// possibly issued candidate; `prove_invalidation` needs one per candidate.
 pub fn signed_tx_key(candidate_id: &str, revision: u32) -> String {
     format!("signed_tx:{candidate_id}:{revision}")
 }
 
+/// Key `blockhash_last_valid_height:<blockhash base58>` of the last valid
+/// height of an earlier candidate's blockhash; `prove_invalidation` needs it
+/// for every family blockhash.
 pub fn last_valid_height_key(blockhash: &[u8; 32]) -> String {
     format!("{KEY_BLOCKHASH_LAST_VALID_HEIGHT}:{}", to_base58(blockhash))
 }
@@ -81,16 +113,22 @@ pub struct AddressLookupTableEvidence {
     pub addresses: Vec<Bytes>,
     /// `u64::MAX` while the table is active.
     pub deactivation_slot: u64,
+    /// Slot the table was last extended in; bound into the decoded detail.
     pub last_extended_slot: u64,
 }
 
 /// Decoded SPL token account at the evidence state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenAccountEvidence {
+    /// Mint of the account; must be the registered mint.
     pub mint: Bytes,
+    /// Owner of the account; for the source, the wallet address.
     pub owner: Bytes,
+    /// Token balance in base units.
     pub amount: u64,
+    /// Delegate allowed to move the balance; any delegate is refused.
     pub delegate: Option<Bytes>,
+    /// Close authority; refused on the source unless it is the owner.
     pub close_authority: Option<Bytes>,
     /// 0 = uninitialized, 1 = initialized, 2 = frozen.
     pub state: u8,
@@ -115,19 +153,32 @@ pub struct MintEvidence {
     pub owner_program: Bytes,
     /// Length of the account data in bytes (82 for an original SPL Token mint).
     pub data_len: u64,
+    /// Mint decimals; must equal the registered asset's decimals.
     pub decimals: u8,
+    /// Whether the mint is initialized; must be true.
     pub is_initialized: bool,
+    /// Mint authority, if any.
     pub mint_authority: Option<Bytes>,
+    /// Freeze authority, if any.
     pub freeze_authority: Option<Bytes>,
 }
 
 /// Signature-status observation of one transaction.
+///
+///
+/// Insert it under [`tx_key`]. `observe` reports `Finalized` when
+/// `commitment` is at least the profile's finality commitment and
+/// `Included` otherwise, with `fee + account_funding` as the fee paid. Test:
+/// `observe_maps_lifecycle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Slot the transaction landed in.
     pub slot: u64,
+    /// Hash of that block.
     pub block_hash: Bytes,
     /// `processed`, `confirmed`, or `finalized`.
     pub commitment: String,
+    /// Whether execution succeeded; a failed transaction still pays its fee.
     pub success: bool,
     /// Fee charged in lamports.
     pub fee: u64,
@@ -135,9 +186,11 @@ pub struct TxObservation {
     /// separately from the network fee; zero on failed execution. Together
     /// these settle the adapter's native-fee claim, which includes rent.
     pub account_funding: u64,
+    /// Runtime error text when `success` is false.
     pub err: Option<String>,
 }
 
+/// Raw bytes of evidence item `key`; `StaleEvidence` when it is missing.
 pub fn get_item<'a>(ev: &'a EvidenceBundle, key: &str) -> OicResult<&'a [u8]> {
     ev.items
         .get(key)
@@ -151,14 +204,19 @@ fn fixed<const N: usize>(ev: &EvidenceBundle, key: &str) -> OicResult<[u8; N]> {
         .map_err(|_| OicError::stale_evidence(format!("evidence item `{key}` must be {N} bytes")))
 }
 
+/// Item `key` as a 4-byte LE `u32`; `StaleEvidence` when missing or not 4
+/// bytes.
 pub fn get_u32(ev: &EvidenceBundle, key: &str) -> OicResult<u32> {
     Ok(u32::from_le_bytes(fixed::<4>(ev, key)?))
 }
 
+/// Item `key` as an 8-byte LE `u64`; `StaleEvidence` when missing or not 8
+/// bytes.
 pub fn get_u64(ev: &EvidenceBundle, key: &str) -> OicResult<u64> {
     Ok(u64::from_le_bytes(fixed::<8>(ev, key)?))
 }
 
+/// Item `key` as 32 bytes; `StaleEvidence` when missing or not 32 bytes.
 pub fn get_hash(ev: &EvidenceBundle, key: &str) -> OicResult<[u8; 32]> {
     fixed::<32>(ev, key)
 }

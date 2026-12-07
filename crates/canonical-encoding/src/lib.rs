@@ -10,6 +10,38 @@
 //! REST JSON and other transports may carry these objects, but their
 //! serializer output never becomes the security encoding; callers always
 //! re-derive bytes with [`canonical_bytes`] before hashing or signing.
+//!
+//! ## How to use it
+//!
+//! * To hash or sign a security object, call [`domain_hash`] with the
+//!   object's domain tag (the `domains` constants in `oic-domain-types`), or
+//!   [`canonical_bytes`] then [`domain_hash_bytes`] when you also need the
+//!   bytes.
+//! * To read stored or received canonical bytes, call
+//!   [`from_canonical_bytes`]; it refuses non-canonical input, unknown struct
+//!   fields, floats, tags, and oversized input with `InvalidRequest`.
+//! * Use [`sha256`] only for raw byte commitments that are not structured
+//!   objects. Use [`is_canonical`] to check bytes without a target type.
+//! * The [`value`] module holds the byte-level codec and its limits; [`ser`]
+//!   and [`de`] are the serde adapters. Most callers never use them directly.
+//!
+//! ```
+//! use oic_canonical_encoding::*;
+//! let bytes = canonical_bytes(&(1u8, "x".to_string())).unwrap();
+//! assert!(is_canonical(&bytes));
+//! let back: (u8, String) = from_canonical_bytes(&bytes).unwrap();
+//! assert_eq!(back, (1, "x".to_string()));
+//! // The same object under two domains hashes differently.
+//! assert_ne!(domain_hash("OIC/A/v1", &back).unwrap(), domain_hash("OIC/B/v1", &back).unwrap());
+//! // Non-canonical bytes (5 encoded with a 1-byte argument) are refused.
+//! assert!(from_canonical_bytes::<u8>(&[0x18, 0x05]).is_err());
+//! ```
+//!
+//! The unit tests in this file show the rest: `golden_vector_matches_spec_layout`
+//! (exact bytes), `rejects_non_canonical_ints_and_unsorted_maps`,
+//! `rejects_unknown_fields`, `collection_items_and_total_size_stay_bounded`,
+//! `domain_separation_changes_hash`, and the property tests
+//! `decode_encode_is_identity_on_canonical` and `arbitrary_bytes_never_panic`.
 
 pub mod de;
 pub mod ser;
@@ -22,6 +54,11 @@ use sha2::{Digest, Sha256};
 pub use value::{CodecError, Value};
 
 /// Canonical bytes for any serializable security object.
+///
+/// Fails with `InvalidRequest` when the type uses something outside the
+/// profile, such as a float or a `u128`/`i128` (domain amounts encode as
+/// decimal text instead). See `round_trips_and_sorts_keys` and
+/// `golden_vector_matches_spec_layout`.
 pub fn canonical_bytes<T: Serialize + ?Sized>(v: &T) -> OicResult<Vec<u8>> {
     let value = ser::to_value(v).map_err(|e| OicError::invalid_request(format!("canonical encode: {e}")))?;
     Ok(value::encode(&value))
@@ -29,12 +66,19 @@ pub fn canonical_bytes<T: Serialize + ?Sized>(v: &T) -> OicResult<Vec<u8>> {
 
 /// Strictly decode canonical bytes into a typed object. Non-canonical input,
 /// unknown fields, floats, tags, and oversized collections are rejected.
+///
+/// Every rejection is `InvalidRequest`. Use it on any bytes read from disk or
+/// the network before trusting them. See `rejects_unknown_fields` and
+/// `rejects_non_canonical_ints_and_unsorted_maps`.
 pub fn from_canonical_bytes<T: DeserializeOwned>(bytes: &[u8]) -> OicResult<T> {
     let value = value::decode(bytes).map_err(|e| OicError::invalid_request(format!("canonical decode: {e}")))?;
     de::from_value(value).map_err(|e| OicError::invalid_request(format!("canonical decode: {e}")))
 }
 
 /// Domain-separated SHA-256 over already-canonical bytes.
+///
+/// Use it when you already hold the output of [`canonical_bytes`]; it does
+/// not check that `canonical` is canonical. Never fails.
 pub fn domain_hash_bytes(domain: &str, canonical: &[u8]) -> Hash32 {
     let mut h = Sha256::new();
     h.update(domain.as_bytes());
@@ -43,16 +87,22 @@ pub fn domain_hash_bytes(domain: &str, canonical: &[u8]) -> Hash32 {
 }
 
 /// `SHA256(domain || CanonicalEncode(v))`.
+///
+/// The usual way to hash a security object. Fails like [`canonical_bytes`].
+/// See `domain_separation_changes_hash`.
 pub fn domain_hash<T: Serialize + ?Sized>(domain: &str, v: &T) -> OicResult<Hash32> {
     Ok(domain_hash_bytes(domain, &canonical_bytes(v)?))
 }
 
 /// Plain SHA-256 for raw byte commitments (public keys, native bytes).
+/// It has no domain tag, so do not use it for structured security objects;
+/// use [`domain_hash`] for those.
 pub fn sha256(bytes: &[u8]) -> Hash32 {
     Hash32(Sha256::digest(bytes).into())
 }
 
 /// Returns true iff `bytes` is exactly the canonical encoding of some value.
+/// It checks the byte profile only, not that the bytes fit any type.
 pub fn is_canonical(bytes: &[u8]) -> bool {
     value::decode(bytes).is_ok()
 }

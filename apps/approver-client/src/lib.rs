@@ -1,6 +1,52 @@
 //! A fixed-committee, provisioned D2 light client. Only finalizations plus
 //! contiguous native reexecution change its private state. No snapshot import,
 //! voter, chain-signing key, receipt key, or VerifiedLog constructor exists.
+//!
+//! Development software: test fixtures and the localhost development
+//! profile are never for real funds. See `apps/approver-client/README.md` for
+//! the supported profile, its limits, and the HTTP contract the browser page
+//! follows.
+//!
+//! # How to use it
+//!
+//! A [`Client`] approves one exact-candidate intent at a time:
+//!
+//! 1. [`Client::new`] with an independently obtained [`Provision`], a fresh
+//!    CSPRNG seed, the page origin, and `now`. It starts from the installed
+//!    empty genesis.
+//! 2. [`Client::apply`] each [`FinalizedEntry`] fetched from the witnesses,
+//!    in order, until the verified view reaches the provisioned
+//!    [`Provision::minimum_floor`] and contains the intent.
+//! 3. [`Client::prepare`] the [`ApprovalPackage`] for an enrolled WebAuthn
+//!    credential. Show [`PreparedApproval::display`] and pass
+//!    [`PreparedApproval::challenge`] to `navigator.credentials.get`.
+//! 4. [`Client::assertion`] with the returned assertion. It verifies the
+//!    signature and the ordered `Approve` transition locally and returns the
+//!    [`Command`] to POST to the approval gateway.
+//! 5. Keep applying witness entries; [`Client::confirmed`] turns `true` only
+//!    when the exact submitted grant is in certificate-verified state.
+//!
+//! In WASM the `BrowserClient` binding (compiled only for `wasm32`) wraps
+//! the same steps, takes JSON strings, and reads the provision embedded at
+//! build time from `OIC_APPROVER_PROVISION` (`build.rs`, `build-web.sh`).
+//!
+//! # What it refuses
+//!
+//! Every method returns an [`OicError`]: a scope error for a provision or
+//! package that differs from the installed trust or finalized state,
+//! `InvalidSignature` or `UnverifiableTransaction` for bad certificates or
+//! blocks, `StaleEvidence` for a stale view, stale evidence, or a regressed
+//! clock, `RecoveryRequired` for history that differs at the retained floor,
+//! and `PolicyDenied` for mismatched destinations, self-approval, or repeated
+//! approval.
+//!
+//! # Tests that show it
+//!
+//! `tests/client.rs` (`cargo test -p oic-approver-client --test client`):
+//! `native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_both_chains`
+//! is the whole flow on EVM and Solana; the other tests cover each refusal.
+//! `tests/browser.mjs` drives the WASM build in Chromium with a virtual
+//! authenticator.
 
 use commonware_codec::{Decode, DecodeExt, Encode};
 use commonware_consensus::{CertifiableBlock, Epochable, Heightable};
@@ -22,14 +68,21 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Retained independently of artifact storage. Reinstallation must provision
 /// the retained floor; deleting browser storage must never reset this to zero.
+///
+/// A floor is a verified block height and digest. [`Client::apply`] and
+/// [`Client::floor`] return the current one; [`Provision::minimum_floor`] is
+/// the one the client must reach before it will prepare an approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Floor {
+    /// Block height.
     pub height: u64,
+    /// SHA-256 digest of the block at `height`.
     pub digest: Hash32,
 }
 
 impl Floor {
+    /// The floor of `block`: its height and digest.
     pub fn at(block: &AuthorityBlock) -> Self {
         Self {
             height: block.height().get(),
@@ -39,38 +92,79 @@ impl Floor {
 }
 
 /// Installation input, NOT a network response or browser-storage format.
+///
+/// This struct is the authoritative JSON schema of `provision.json`; unknown
+/// fields are refused. It holds public trust material only. Obtain its
+/// SHA-256 digest through an independent channel and pass both to
+/// `build-web.sh`, which embeds it in the WASM build. Native callers pass it
+/// to [`Client::new`], which checks it against the genesis block. The test
+/// fixture `Scenario::new` in `tests/common/mod.rs` builds one.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provision {
+    /// Institution every package and block must belong to.
     pub institution_id: InstitutionId,
+    /// Environment every package and block must belong to.
     pub environment_id: EnvironmentId,
+    /// Key id of the replicated authority.
     pub authority_key_id: KeyId,
+    /// Administrative roster that signs policies, registry objects, and the
+    /// committee roster.
     pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// Distinct administrators required; must be at least 1.
     pub admin_quorum: u8,
+    /// Credentials allowed to freeze vaults.
     pub freeze_responders: Vec<(CredentialId, VerifyingKey)>,
+    /// Authority setting replayed by the native executor.
     pub release_receipt_ttl_seconds: u64,
+    /// Authority setting replayed by the native executor.
     pub max_clock_skew_seconds: u64,
+    /// Installed vaults, wallets, keys, assets, destinations, and chain
+    /// profiles; a package must use objects from it.
     pub registry: Registry,
+    /// Approved verifier build hash per adapter. Only the EVM and Solana
+    /// adapters compiled into this crate can be named, and each must match.
     pub adapter_builds: BTreeMap<AdapterId, Hash32>,
+    /// Admin-signed fixed consensus committee.
     pub roster: SignedRoster,
+    /// Hash the roster genesis must have.
     pub roster_genesis: Hash32,
+    /// Encoded empty genesis block (height 0, no commands).
     pub genesis: Bytes,
+    /// Digest the genesis block must have.
     pub genesis_hash: Hash32,
+    /// Independently retained floor the replay must pass through exactly;
+    /// with height 0 it must equal the genesis floor.
     pub minimum_floor: Floor,
+    /// Exact page origin; [`Client::new`] refuses any other.
     pub origin: String,
+    /// WebAuthn relying-party id the approval credential is enrolled for.
     pub rp_id: String,
+    /// Maximum age of the verified tip, in seconds, for preparing or
+    /// confirming an approval; must be positive.
     pub max_view_age_seconds: u64,
+    /// Lifetime of a prepared grant, in seconds; 1 to 300.
     pub grant_ttl_seconds: u64,
+    /// Development profile: allows a non-HTTPS origin, the `localhost` RP,
+    /// and development-simulator evidence. Never for real funds.
     pub development: bool,
     /// Raw WebAuthn credential IDs (hex in JSON), mapped to ordered identities.
     /// The public key/role/person still come ONLY from ordered enrollment.
     pub credential_ids: BTreeMap<CredentialId, Bytes>,
 }
 
+/// One checkpoint from a witness: a certified tip block, its finalization
+/// certificate, and optional uncertified ancestors linked by parent hashes.
+///
+/// Pass entries to [`Client::apply`] in order. Size limits: at most 255
+/// ancestors, 128 KiB per block, 64 KiB per certificate, and 4 MiB in total.
+/// The README's "HTTP integration contract" gives the witness JSON.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizedEntry {
+    /// Commonware-encoded [`AuthorityBlock`] of the certified tip.
     pub block: Bytes,
+    /// Commonware-encoded [`AuthorityFinalization`] of `block`.
     pub finalization: Bytes,
     /// Contiguous ancestors authenticated through the certified tip's parent
     /// hashes. Ancestors need not have finalizations of their own.
@@ -79,6 +173,8 @@ pub struct FinalizedEntry {
 }
 
 impl FinalizedEntry {
+    /// Encode a single certified block with no ancestors. Tests and the
+    /// browser fixture use it to build witness entries.
     pub fn new(block: &AuthorityBlock, finalization: &AuthorityFinalization) -> Self {
         Self {
             block: block.encode().to_vec().into(),
@@ -88,17 +184,34 @@ impl FinalizedEntry {
     }
 }
 
+/// What [`Client::prepare`] returns: the card to show and the WebAuthn
+/// request to make.
+///
+/// Show `display` in full, then call `navigator.credentials.get` with
+/// `challenge`, `raw_credential_id`, `rp_id`, and `userVerification:
+/// 'required'`, and pass the result to [`Client::assertion`].
 #[derive(Serialize)]
 pub struct PreparedApproval {
+    /// The approval card recomputed from the candidate bytes by the
+    /// installed adapters.
     pub display: ApprovalDisplay,
+    /// The verified floor the card was rendered against.
     pub floor: Floor,
+    /// Seconds since the verified tip's timestamp.
     pub view_age_seconds: u64,
+    /// Approvals already recorded for this intent in verified state.
     pub recorded_approvals: usize,
+    /// Grant signing hash, used as the WebAuthn challenge.
     pub challenge: Hash32,
+    /// The installed raw WebAuthn credential id to request.
     pub raw_credential_id: Bytes,
+    /// The installed relying-party id.
     pub rp_id: String,
+    /// When the prepared grant expires.
     pub expires_at: UnixSeconds,
+    /// When the verified view becomes too old to approve against.
     pub view_expires_at: UnixSeconds,
+    /// Whether this is the development profile.
     pub development: bool,
 }
 
@@ -109,6 +222,8 @@ struct Pending {
     submitted: Option<ApprovalGrant>,
 }
 
+/// The light client: installed trust, the verified tip and replayed state,
+/// and at most one pending approval. See the crate docs for the call order.
 pub struct Client {
     provision: Provision,
     executor: Executor,
@@ -124,6 +239,13 @@ impl Client {
     /// Native callers supply installation data and an unpredictable CSPRNG
     /// seed, never an artifact hash. WASM obtains browser entropy itself and
     /// accepts no configuration: it uses only the build-time provision.
+    ///
+    /// Refuses with a scope error when `origin` differs from the provision,
+    /// a lifetime or the quorum is zero, the grant TTL exceeds 300 s, a
+    /// non-development provision uses a non-HTTPS origin or the `localhost`
+    /// RP, an installed adapter build differs, or the genesis block does not
+    /// bind the installed execution, registry, and administrators. Names an
+    /// adapter this crate does not compile: `UnsupportedCapability`.
     pub fn new(
         provision: Provision,
         seed: [u8; 32],
@@ -242,6 +364,7 @@ impl Client {
         Ok(())
     }
 
+    /// The floor of the current verified tip.
     pub fn floor(&self) -> Floor {
         Floor::at(&self.tip)
     }
@@ -249,6 +372,16 @@ impl Client {
     /// Authenticate the actual certified tip, then reexecute its full linked
     /// checkpoint atomically. An ancestor never needs its own certificate.
     /// Only a single-block repeat of the current tip is idempotent.
+    ///
+    /// Returns the new floor. Nothing changes unless the whole entry passes.
+    /// Refuses an over-size entry (`InvalidRequest`), undecodable blocks
+    /// (`UnverifiableTransaction`), a bad certificate (`InvalidSignature`),
+    /// any block that does not extend the tip under native reexecution, a
+    /// block at the minimum floor height with another digest
+    /// (`RecoveryRequired`), and a `now` earlier than the last call
+    /// (`StaleEvidence`). `rejects_wrong_committee_epoch_body_state_and_rollback_without_snapshot_import`
+    /// and `descendant_certificate_authenticates_ancestors_only_after_atomic_native_replay`
+    /// show it.
     pub fn apply(&mut self, entry: &FinalizedEntry, now: UnixSeconds) -> OicResult<Floor> {
         self.clock(now)?;
         const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
@@ -383,6 +516,19 @@ impl Client {
     }
 
     /// Exact-candidate intents/grants only in this initial browser profile.
+    ///
+    /// Renders `package` against the verified view and builds the unsigned
+    /// grant for `credential_id`, using `nonce` (random in the browser) for
+    /// the grant id. Replaces any earlier pending approval. Refuses a bounded
+    /// intent (`UnsupportedCapability`); a stale view, view below the
+    /// minimum floor, or stale evidence (`StaleEvidence`); a package that
+    /// differs from finalized state or the installed registry, or a
+    /// credential not enrolled for exactly this origin and RP (scope); a
+    /// frozen vault (`Frozen`); a registry mismatch, inactive wallet,
+    /// development evidence outside development, self-approval, or a repeated
+    /// approval (`PolicyDenied`).
+    /// `stale_frozen_removed_self_approved_and_changed_policy_cannot_prepare`
+    /// shows them.
     pub fn prepare(
         &mut self,
         package: ApprovalPackage,
@@ -499,6 +645,15 @@ impl Client {
 
     /// Construct the canonical assertion carrier and verify it locally. The
     /// gateway receives only this independently constructed Approve command.
+    ///
+    /// Call it after [`Client::prepare`] with the raw credential id and the
+    /// assertion the authenticator returned. It re-renders the package and
+    /// refuses if the card or credential changed (scope), checks the WebAuthn
+    /// signature, user verification, origin, RP, and challenge
+    /// (`InvalidSignature`), and runs the `Approve` transition on a copy of
+    /// state. Submitting the returned command is not confirmation; poll
+    /// [`Client::confirmed`]. `assertions_fail_for_uv_login_origin_rp_challenge_and_returned_credential`
+    /// shows the refusals.
     pub fn assertion(
         &mut self,
         raw_id: &[u8],
@@ -558,6 +713,10 @@ impl Client {
 
     /// A gateway acknowledgement is never confirmation. The exact grant must
     /// exist under current enrollment after certificate-verified reexecution.
+    ///
+    /// Returns `false` before [`Client::assertion`] and until a later
+    /// [`Client::apply`] contains the grant. Fails with `InvalidRequest` when
+    /// nothing was prepared and `StaleEvidence` when the view is stale.
     pub fn confirmed(&mut self, now: UnixSeconds) -> OicResult<bool> {
         self.clock(now)?;
         self.fresh(now)?;

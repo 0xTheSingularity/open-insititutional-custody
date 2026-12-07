@@ -136,6 +136,7 @@ fn only_exact_fresh_finalized_release_enables_once_only_native_signing() {
                     genesis_state: ReplicatedState::default(),
                     minimum_floor: floor,
                     local_now: now(),
+                    storage_key: None,
                 },
                 &mut TestRng::new(14),
             )
@@ -303,6 +304,7 @@ fn removal_from_latest_ordered_enrollment_blocks_buffered_output() {
                 genesis_state: ReplicatedState::default(),
                 minimum_floor: floor,
                 local_now: now(),
+                storage_key: None,
             },
             &mut TestRng::new(19),
         )

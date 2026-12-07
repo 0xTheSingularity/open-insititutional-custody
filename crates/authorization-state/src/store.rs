@@ -40,9 +40,12 @@ impl Default for InMemoryAuthorityStore {
 }
 
 impl InMemoryAuthorityStore {
+    /// An empty store with no persist hook.
     pub fn new() -> Self {
         Self::from_state(AuthorityState::default())
     }
+    /// A store that starts from `state`, such as a test fixture or a replayed
+    /// snapshot.
     pub fn from_state(state: AuthorityState) -> Self {
         InMemoryAuthorityStore { state: Mutex::new(state), persist: None }
     }
@@ -189,10 +192,12 @@ impl FileAuthorityStore {
         Ok(store)
     }
 
+    /// The snapshot file path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Clone of the committed state.
     pub fn snapshot(&self) -> AuthorityState {
         self.state.lock().clone()
     }

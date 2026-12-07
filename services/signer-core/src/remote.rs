@@ -1,4 +1,11 @@
 //! Coordinator adapter for cores that exchange MPC rounds themselves.
+//!
+//! How to use it: wrap each signer as a [`RemoteSigner`] over a
+//! [`ControlClient`] ([`LocalClient`] for a co-located core, or signer-net's
+//! gateway client for a remote one) and pass it to the coordinator as a
+//! `SignerEndpoint`. A reply bound to another request id is
+//! `SessionRejected`. Shown by `tests/network.rs` and, over the network, by
+//! signer-net's `tests/network.rs`.
 
 use oic_crypto_provider::{PeerMessage, ProtocolStep};
 use oic_domain_types::*;
@@ -24,12 +31,16 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// the gateway's sealed content store for the signer to fetch by hash; a
 /// [`LocalClient`] hands them to the core over local IPC.
 pub trait ControlClient: Send + Sync {
+    /// Send `control` (with `materials` for an open) to the core and return
+    /// its reply.
     fn request(&self, control: SessionControl, materials: Option<&SigningMaterials>) -> OicResult<SessionReply>;
 }
 
 /// A gateway co-located with the core: materials go over the private IPC.
 pub struct LocalClient {
+    /// IPC client for the core's socket.
     pub ipc: crate::ipc::Client,
+    /// The gateway node id the core admits controls from.
     pub gateway: NodeId,
 }
 
@@ -39,6 +50,8 @@ impl ControlClient for LocalClient {
     }
 }
 
+/// A [`SignerEndpoint`] for a core that runs its MPC rounds over the network
+/// itself: the coordinator only opens, waits for preparation, and releases.
 pub struct RemoteSigner {
     participant: ParticipantId,
     generation: Epoch,
@@ -47,6 +60,9 @@ pub struct RemoteSigner {
 }
 
 impl RemoteSigner {
+    /// A signer endpoint for `participant` at `generation` (the roster's
+    /// pinned generation), reached through `client`. `prepare_timeout` bounds
+    /// how long `await_prepared` waits for the core's MPC rounds.
     pub fn new(participant: ParticipantId, generation: Epoch, client: Arc<dyn ControlClient>, prepare_timeout: Duration) -> Self {
         Self { participant, generation, client, prepare_timeout }
     }
@@ -71,6 +87,9 @@ impl RemoteSigner {
         self.call(|request_id| SessionControl::Status { request_id, session_id: session_id.clone() })
     }
 
+    /// Ask the core to release its share for a D2 session; the core checks
+    /// its own finalized log, not anything the gateway sends. Anything but
+    /// one share or signature is `IssuanceUncertain`.
     pub fn release_finalized(&self, session_id: &SigningSessionId) -> OicResult<Vec<ProtocolStep>> {
         match self.call(|request_id| SessionControl::ReleaseFinalized { request_id, session_id: session_id.clone() })? {
             SessionResult::Share(bytes) => Ok(vec![ProtocolStep::Share(bytes)]),
@@ -109,6 +128,31 @@ impl SignerEndpoint for RemoteSigner {
         match self.call_with(Some(materials), |request_id| SessionControl::Open { request_id, envelope: envelope.clone(), materials: refs })? {
             SessionResult::Accepted | SessionResult::Waiting => Ok(ProtocolStep::Waiting),
             _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer open result")),
+        }
+    }
+
+    /// Send `SessionControl::OpenUser` with the user's round-1 payload and
+    /// return this core's own round-1 message (from `SessionResult::Round1`),
+    /// rebuilt with the network key id the user expects. The core refuses a
+    /// user key through any other open control.
+    fn open_user_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, _now: UnixSeconds, user_round1: &PeerMessage) -> OicResult<PeerMessage> {
+        let network = oic_crypto_provider::user_key_network(&materials.key).ok_or_else(|| OicError::invalid_request("not a super wallet user key"))?;
+        let refs = MaterialRefs::of(materials)?;
+        let user_commitment = user_round1.payload.clone();
+        match self.call_with(Some(materials), |request_id| SessionControl::OpenUser { request_id, envelope: envelope.clone(), materials: refs, user_commitment })? {
+            SessionResult::Round1(payload) => Ok(PeerMessage {
+                session_id: envelope.body.signer_session_id.clone(),
+                key_id: network,
+                key_epoch: materials.key.key_epoch,
+                from: self.participant.clone(),
+                from_generation: self.generation,
+                to: None,
+                round: 1,
+                sequence: 1,
+                protocol_version: oic_crypto_provider_frost_ed25519::user_share::USER_PROTOCOL_VERSION.into(),
+                payload,
+            }),
+            _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer user-session open result")),
         }
     }
 

@@ -19,21 +19,28 @@ pub const MAX_RLP_INPUT: usize = 128 * 1024;
 /// Maximum list nesting depth. The outermost list is depth 1.
 pub const MAX_RLP_DEPTH: usize = 8;
 
+/// A decoded RLP value: a byte string or a list of values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RlpItem {
+    /// A byte string (also how integers are carried).
     Bytes(Vec<u8>),
+    /// A list of items.
     List(Vec<RlpItem>),
 }
 
 impl RlpItem {
+    /// A byte-string item.
     pub fn bytes(b: impl Into<Vec<u8>>) -> Self {
         RlpItem::Bytes(b.into())
     }
 
+    /// An integer item in minimal big-endian form (zero is the empty string), as
+    /// [`decode_uint`] requires.
     pub fn uint(v: u128) -> Self {
         RlpItem::Bytes(uint_to_minimal_be(v))
     }
 
+    /// The byte string, or [`RlpError::ExpectedBytes`] for a list.
     pub fn as_bytes(&self) -> Result<&[u8], RlpError> {
         match self {
             RlpItem::Bytes(b) => Ok(b),
@@ -41,6 +48,7 @@ impl RlpItem {
         }
     }
 
+    /// The list items, or [`RlpError::ExpectedList`] for a byte string.
     pub fn as_list(&self) -> Result<&[RlpItem], RlpError> {
         match self {
             RlpItem::List(l) => Ok(l),
@@ -49,20 +57,35 @@ impl RlpItem {
     }
 }
 
+/// Why [`decode`] or [`decode_uint`] refused an input; the transaction
+/// decoders map every variant to `UnverifiableTransaction`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RlpError {
+    /// The input is empty.
     Empty,
+    /// The input exceeds [`MAX_RLP_INPUT`].
     TooLarge,
+    /// Lists nest deeper than [`MAX_RLP_DEPTH`].
     TooDeep,
+    /// A declared length runs past the end of the input.
     Truncated,
+    /// A byte below `0x80` was wrapped as `0x81 b` instead of encoded as itself.
     NonCanonicalSingleByte,
+    /// The long length form was used for a payload of 55 bytes or less.
     NonCanonicalLongForm,
+    /// A long-form length starts with a zero byte.
     LeadingZeroInLength,
+    /// A length does not fit in `usize`.
     LengthOverflow,
+    /// Bytes remain after the single top-level item.
     TrailingBytes,
+    /// A byte string was expected and a list found.
     ExpectedBytes,
+    /// A list was expected and a byte string found.
     ExpectedList,
+    /// An integer has a leading zero byte.
     LeadingZeroInInteger,
+    /// An integer is wider than the field allows.
     IntegerTooLarge,
 }
 
@@ -110,6 +133,7 @@ fn encode_length(out: &mut Vec<u8>, len: usize, short_base: u8, long_base: u8) {
     }
 }
 
+/// Append the canonical encoding of byte string `b` to `out`.
 pub fn encode_bytes_into(out: &mut Vec<u8>, b: &[u8]) {
     if b.len() == 1 && b[0] < 0x80 {
         out.push(b[0]);
@@ -119,6 +143,7 @@ pub fn encode_bytes_into(out: &mut Vec<u8>, b: &[u8]) {
     }
 }
 
+/// Append the canonical encoding of `item` to `out`.
 pub fn encode_into(out: &mut Vec<u8>, item: &RlpItem) {
     match item {
         RlpItem::Bytes(b) => encode_bytes_into(out, b),
@@ -133,6 +158,7 @@ pub fn encode_into(out: &mut Vec<u8>, item: &RlpItem) {
     }
 }
 
+/// Canonical encoding of `item`; [`decode`] of the result returns `item`.
 pub fn encode(item: &RlpItem) -> Vec<u8> {
     let mut out = Vec::new();
     encode_into(&mut out, item);

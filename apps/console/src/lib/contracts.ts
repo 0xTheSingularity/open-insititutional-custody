@@ -1,5 +1,13 @@
+/**
+ * JSON shapes of the console's own API (`server.ts`):
+ * `GET /console-api/v1/setup` returns a {@link Snapshot}, `POST
+ * inventory/preview` returns a {@link Preview}, and `PUT workspace` and `PUT
+ * inventory` save a {@link Setup}. These are console metadata, never custody
+ * authority. Tests: `tests/console.test.ts`.
+ */
 import type { SampleTreasury } from "./sample-treasury";
 
+/** One watch-only public address in the saved inventory. */
 export type Address = {
   network: string;
   address: string;
@@ -7,6 +15,7 @@ export type Address = {
   imported_at: number;
 };
 
+/** Saved workspace metadata; `revision` must be echoed on every write. */
 export type Setup = {
   revision: number;
   workspace_name: string | null;
@@ -14,6 +23,8 @@ export type Setup = {
   updated_at: number;
 };
 
+/** Everything the setup and readiness screens show. `production_ready` is
+ * always false and `blockers` say why. */
 export type Snapshot = {
   schema_version: 1;
   environment: "test";
@@ -35,6 +46,8 @@ export type Snapshot = {
   blockers: { title: string; reason: string }[];
 };
 
+/** Result of checking a CSV of public addresses before importing it; only
+ * `valid` rows are importable. */
 export type Preview = {
   importable: number;
   excluded: number;

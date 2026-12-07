@@ -4,7 +4,9 @@
 use crate::address::Address;
 use oic_domain_types::{OicError, OicResult};
 
+/// `keccak256("transfer(address,uint256)")[..4]`, the only selector accepted.
 pub const SELECTOR_TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+/// Exact length of `transfer` calldata: selector plus two 32-byte words.
 pub const TRANSFER_CALLDATA_LEN: usize = 4 + 32 + 32;
 
 /// Known selectors that are explicitly denied by RFC 0001 §9.3, with reasons.
@@ -32,15 +34,24 @@ const DENIED_SELECTORS: &[([u8; 4], &str)] = &[
 /// Decoded ERC-20 transfer arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Erc20Transfer {
+    /// Token recipient (the first argument).
     pub recipient: Address,
+    /// Token amount in base units (the second argument, at most `u128::MAX`).
     pub amount: u128,
 }
 
+/// First four bytes of `data`, or `None` when it is shorter.
 pub fn selector(data: &[u8]) -> Option<[u8; 4]> {
     data.get(..4).map(|s| s.try_into().expect("4 bytes"))
 }
 
 /// Reject any calldata whose selector is not `transfer`.
+///
+///
+/// Refuses with `UnsupportedCapability` and a specific reason for approvals,
+/// permits, multicalls and account-execution calls (RFC 0001 §9.3), and with
+/// a generic reason for any other selector. Test:
+/// `a20_approve_permit_and_7702_denied`.
 pub fn require_transfer_selector(data: &[u8]) -> OicResult<()> {
     let sel = selector(data).ok_or_else(|| OicError::unsupported(format!("calldata of {} bytes has no 4-byte selector", data.len())))?;
     if sel == SELECTOR_TRANSFER {
@@ -53,6 +64,12 @@ pub fn require_transfer_selector(data: &[u8]) -> OicResult<()> {
 }
 
 /// Decode `transfer(address,uint256)` calldata strictly.
+///
+///
+/// Refuses other selectors as [`require_transfer_selector`] does, and with
+/// `UnverifiableTransaction` calldata that is not exactly
+/// [`TRANSFER_CALLDATA_LEN`] bytes, a recipient word with non-zero high bytes,
+/// or an amount above `u128`. Test: `erc20_semantic_checks`.
 pub fn decode_transfer(data: &[u8]) -> OicResult<Erc20Transfer> {
     require_transfer_selector(data)?;
     if data.len() != TRANSFER_CALLDATA_LEN {
@@ -71,6 +88,8 @@ pub fn decode_transfer(data: &[u8]) -> OicResult<Erc20Transfer> {
     Ok(Erc20Transfer { recipient, amount })
 }
 
+/// Encode `transfer(recipient, amount)` calldata; [`decode_transfer`] reverses
+/// it exactly.
 pub fn encode_transfer(recipient: &Address, amount: u128) -> Vec<u8> {
     let mut out = Vec::with_capacity(TRANSFER_CALLDATA_LEN);
     out.extend_from_slice(&SELECTOR_TRANSFER);

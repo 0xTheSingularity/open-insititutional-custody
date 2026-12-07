@@ -75,6 +75,61 @@ fn nonce_slots_differ_by_chain_account_and_nonce() {
 }
 
 #[test]
+fn nonce_slot_from_resources_keeps_solana_blockhash_and_nonce_value_apart() {
+    let net = NetworkId::unchecked("solana-devnet");
+    let payer = Bytes(vec![1; 32]);
+    let hash = |b: u8| Bytes(vec![b; 32]);
+    let blockhash = |h: Bytes| NativeResource::SolanaBlockhash { network_id: net.clone(), fee_payer: payer.clone(), blockhash: h };
+    let a = NativeNonceSlot::from_resources(&[blockhash(hash(2))]).unwrap();
+    // Blockhash slots join the base58 fee payer and blockhash with '@'.
+    let b58 = |b: &Bytes| bs58::encode(b.as_slice()).into_string();
+    assert_eq!(a.account, format!("{}@{}", b58(&payer), b58(&hash(2))));
+    assert_eq!((a.network.clone(), a.nonce), (net.clone(), 0));
+    // A new blockhash is a new slot; a durable nonce with the same bytes is another slot.
+    assert_ne!(a.slot_id(), NativeNonceSlot::from_resources(&[blockhash(hash(3))]).unwrap().slot_id());
+    let durable = NativeResource::SolanaDurableNonce { network_id: net.clone(), nonce_account: payer.clone(), nonce_value: hash(2) };
+    let d = NativeNonceSlot::from_resources(&[durable]).unwrap();
+    assert_eq!(d.account, format!("{}/{}", b58(&payer), b58(&hash(2))));
+    assert_ne!(d.slot_id(), a.slot_id());
+    let xrpl = NativeResource::XrplSequence { network_id: NetworkId::unchecked("xrpl"), account: Bytes(vec![0xab; 20]), sequence: 7 };
+    let x = NativeNonceSlot::from_resources(&[xrpl]).unwrap();
+    assert_eq!((x.account.as_str(), x.nonce), ("abababababababababababababababababababab", 7));
+    // Zero or several resources: a user session cannot name one slot.
+    assert_eq!(NativeNonceSlot::from_resources(&[]).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(NativeNonceSlot::from_resources(&[blockhash(hash(2)), blockhash(hash(3))]).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn user_key_descriptor_names_the_network_key_and_keeps_its_committee() {
+    let network = KeyDescriptor {
+        key_id: KeyId::unchecked("key-sol"),
+        key_epoch: Epoch(3),
+        scheme: SchemeId::Ed25519Pure,
+        public_key: PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(vec![1; 32]) },
+        backend_id: "frost-ed25519".into(),
+        backend_commit: "pin".into(),
+        participants: vec![ParticipantId::unchecked("p1"), ParticipantId::unchecked("p2")],
+        threshold: 2,
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("dev"),
+        networks: vec![NetworkId::unchecked("solana-devnet")],
+        recovery_profile: "dkg".into(),
+    };
+    let user = UserKeyId::new(root(), SchemeId::Ed25519Pure);
+    let x_u = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(vec![9; 32]) };
+    let d = user_key_descriptor(&network, &user, x_u.clone()).unwrap();
+    assert_eq!(d.key_id, user.key_id());
+    assert_eq!(d.public_key, x_u);
+    assert_eq!((d.key_epoch, &d.participants, d.threshold), (Epoch(3), &network.participants, 2));
+    assert_eq!(d.recovery_profile, "sw-user-share/v1;network-key=key-sol");
+    assert_eq!(user_key_network(&d), Some(network.key_id.clone()));
+    // The network key itself is not a user key; a foreign scheme is refused.
+    assert_eq!(user_key_network(&network), None);
+    let ecdsa = UserKeyId::new(root(), SchemeId::EcdsaSecp256k1Keccak256Prehashed);
+    assert_eq!(user_key_descriptor(&network, &ecdsa, x_u).unwrap_err().code, ErrorCode::ScopeMismatch);
+}
+
+#[test]
 fn user_party_participant_is_marked_and_bound_to_the_root() {
     let slot = NativeNonceSlot { network: NetworkId::unchecked("solana-devnet"), account: "a".into(), nonce: 0 };
     let party = UserParty::new(UserKeyId::new(root(), SchemeId::Ed25519Pure), slot, OperationFamilyId::unchecked("op-1"));
@@ -175,4 +230,75 @@ fn default_trait_methods_refuse_user_parties() {
     }
     let slot = NativeNonceSlot { network: NetworkId::unchecked("n"), account: "a".into(), nonce: 0 };
     assert_eq!(NoNonces.claim_native_nonce(&slot, &OperationFamilyId::unchecked("op")).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}
+
+fn lp(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for f in fields {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+#[test]
+fn ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup() {
+    // Owner-delegated defaults: W after 24 h, the backup after 7 days.
+    assert_eq!(ExitAuthority::default(), ExitAuthority { primary_delay_seconds: 86_400, backup_delay_seconds: 604_800 });
+    ExitAuthority::default().check().unwrap();
+    ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: 1 }.check().unwrap();
+    for (p, b) in [(0, 0), (86_400, 86_400), (86_401, 86_400), (u64::MAX, u64::MAX)] {
+        let exit = ExitAuthority { primary_delay_seconds: p, backup_delay_seconds: b };
+        assert_eq!(exit.check().unwrap_err().code, ErrorCode::InvalidRequest, "{p} / {b}");
+    }
+    // Only user-held factors are backups; the name each statement binds is stable.
+    assert_eq!(RecoveryFactor::SecondWallet.as_str(), "second_wallet");
+    assert_eq!(RecoveryFactor::PasskeyPrf.as_str(), "passkey_prf");
+    assert_eq!(RECOVER_CONTEXT, "SW/recover/v1");
+}
+
+/// No ETO acceptance criterion was assigned to agent capability lowering;
+/// this test is named by behavior.
+#[test]
+fn agent_capability_can_only_be_lowered_and_each_change_binds_the_current_cap() {
+    let n = |s: &str| NetworkId::unchecked(s);
+    let cap = AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 5 };
+    for ok in [
+        AgentCapability { networks: vec![n("dev")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 4 },
+        AgentCapability { networks: vec![n("main"), n("dev")], max_sessions: 0 },
+        AgentCapability { networks: vec![], max_sessions: 5 },
+    ] {
+        cap.check_lowering(&ok).unwrap();
+    }
+    for wider in [
+        AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 6 },
+        AgentCapability { networks: vec![n("dev"), n("other")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("other")], max_sessions: 1 },
+    ] {
+        assert_eq!(cap.check_lowering(&wider).unwrap_err().code, ErrorCode::PolicyDenied, "{wider:?}");
+    }
+    for same in [
+        AgentCapability { networks: vec![n("main"), n("dev")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("dev"), n("main"), n("dev")], max_sessions: 5 },
+    ] {
+        assert_eq!(cap.check_lowering(&same).unwrap_err().code, ErrorCode::InvalidRequest, "{same:?}");
+    }
+
+    // Statement: independent encoding, and every field changes it.
+    let lower = AgentCapability { networks: vec![n("dev")], max_sessions: 1 };
+    let revoke = AgentCapabilityChange::Revoke.statement(&root(), &[1; 32], &cap);
+    assert_eq!(revoke, lp(&[b"SW/agent-capability-change/v1", root().as_bytes(), &[1; 32], &cap.statement(&root()), b"revoke", b""]));
+    let base = AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[1; 32], &cap);
+    assert_eq!(base, lp(&[b"SW/agent-capability-change/v1", root().as_bytes(), &[1; 32], &cap.statement(&root()), b"lower", &lower.statement(&root())]));
+    let other_root = RootId::from_canonical_address("other-wallet").unwrap();
+    for other in [
+        revoke,
+        AgentCapabilityChange::Lower(AgentCapability { max_sessions: 2, ..lower.clone() }).statement(&root(), &[1; 32], &cap),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[2; 32], &cap),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[1; 32], &AgentCapability { max_sessions: 4, ..cap.clone() }),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&other_root, &[1; 32], &cap),
+    ] {
+        assert_ne!(base, other);
+    }
 }

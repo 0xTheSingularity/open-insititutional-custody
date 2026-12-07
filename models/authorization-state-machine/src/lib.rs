@@ -29,6 +29,23 @@
 //!
 //! The separate [`replication`] model extends RFC003 with finalized-prefix
 //! delivery, local halt/restart, and roster epochs under explicit assumptions.
+//!
+//! # How to run it
+//!
+//! ```text
+//! cargo run --release -p oic-model-authorization-state -- --depth 10 --replication-depth 11
+//! cargo test -p oic-model-authorization-state
+//! ```
+//!
+//! The binary runs [`check`] and [`replication::check_replication`] with the
+//! given Stateright depth cutoffs (defaults 10 and 11) and prints the state
+//! counts and the replication witness paths. A property violation or a
+//! missed reachability target panics with a counterexample path; a bad
+//! argument exits 2. From Rust, call [`check`] with a depth; the unit test
+//! `model_check_bounded` uses depth 8.
+//!
+//! A passing run covers only the bounded universe above, to the depth given;
+//! it is evidence about that search, not a proof for every state.
 
 pub mod replication;
 
@@ -41,22 +58,32 @@ use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
+/// Model clock start, in Unix seconds.
 pub const T0: u64 = 1_700_000_000;
+/// Asset budget limit within one [`WINDOW`] (property P1).
 pub const LIMIT: u128 = 100;
+/// Budget window in seconds.
 pub const WINDOW: u64 = 1_000;
+/// Seconds one [`Action::Tick`] advances the model clock.
 pub const TICK: u64 = 500;
+/// Most ticks the model takes after [`T0`].
 pub const MAX_TICKS: u64 = 2;
+/// Issuance deadline of every reservation, in seconds after its reserve.
 pub const DEADLINE: u64 = 600;
 
 /// Candidates in the universe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cand {
+    /// Family 1 candidate `f1-a`, amount 60.
     F1a,
+    /// Family 1 same-nonce replacement `f1-b`, amount 70.
     F1b,
+    /// Family 2 candidate `f2-a`, amount 40, competing for the same nonce.
     F2a,
 }
 
 impl Cand {
+    /// Every candidate, in the order the model enumerates actions.
     pub const ALL: [Cand; 3] = [Cand::F1a, Cand::F1b, Cand::F2a];
     fn family(self) -> u32 {
         match self {
@@ -80,16 +107,31 @@ impl Cand {
     }
 }
 
+/// One model step: a call on the real `Authority`, or a clock tick.
+///
+/// A call the authority refuses produces no transition, so refusals that
+/// must happen (abort after release, release while frozen) are checked by
+/// their absence from reachable states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// `reserve` the candidate under the current policy.
     Reserve(Cand),
+    /// `release` the candidate's reservation for signing.
     Release(Cand),
+    /// `abort_before_issuance` on the candidate's reservation.
     Abort(Cand),
+    /// Global freeze signed by the freeze responder.
     Freeze,
+    /// Lift the global freeze with two administrator signatures.
     Unfreeze,
+    /// Record a finalized chain observation; `true` means execution
+    /// succeeded.
     Finalize(Cand, bool),
+    /// Record that the candidate was definitively invalidated on chain.
     Invalidate(Cand),
+    /// `expire_approvals`; refused when nothing expires.
     ExpireApprovals,
+    /// Advance the model clock by [`TICK`] without calling the authority.
     Tick,
 }
 
@@ -101,9 +143,13 @@ pub enum Action {
 /// split otherwise-equal states when the implementation is correct.
 #[derive(Clone)]
 pub struct ModelState {
+    /// Canonical encoding of the authority state; the state's identity.
     pub snapshot: Vec<u8>,
+    /// Model clock in Unix seconds.
     pub now: u64,
+    /// Bit set of violated properties; must stay zero.
     pub violations: u8,
+    /// Bit set of reachability targets met in this state.
     pub reached: u8,
     /// Decoded form of `snapshot` (a cache; excluded from equality and hashing).
     decoded: Arc<AuthorityState>,
@@ -200,6 +246,9 @@ fn reached(st: &AuthorityState) -> u8 {
 
 
 /// The model. Stateless apart from fixed key material.
+///
+/// Use it through Stateright's `Model` trait, or through [`check`], which
+/// runs a parallel breadth-first search and asserts every property.
 #[derive(Clone, Debug, Default)]
 pub struct AuthorityModel;
 
@@ -319,7 +368,8 @@ fn family(n: u32) -> OperationFamilyId {
     family_id_for(&IntentId::unchecked(format!("intent-{n}"))).expect("family id")
 }
 
-/// The single shared native resource.
+/// The single shared native resource (EVM sender/nonce 0) that every
+/// candidate claims.
 pub fn the_resource() -> NativeResource {
     NativeResource::EvmNonce { network_id: net(), sender: Bytes(vec![0xcc; 20]), nonce: 0 }
 }
@@ -593,13 +643,20 @@ impl Model for AuthorityModel {
 /// Outcome of one bounded exploration.
 #[derive(Clone, Debug)]
 pub struct CheckReport {
+    /// Deepest frontier the search reached.
     pub max_depth: usize,
+    /// States generated, counting duplicates.
     pub state_count: usize,
+    /// Distinct states.
     pub unique_state_count: usize,
 }
 
 /// Breadth-first exploration to `depth`, panicking (with a counterexample
 /// path) if any property is violated or any reachability target is missed.
+///
+/// Stateright counts the initial state at depth 1, so `depth` N checks paths
+/// of at most N-2 actions. Uses every available core. Cost grows quickly
+/// with depth; run depths above the tests' in release mode.
 pub fn check(depth: usize) -> CheckReport {
     use stateright::Checker;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);

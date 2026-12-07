@@ -13,11 +13,13 @@ done_step() {
 	echo "    done in ${SECONDS}s"
 }
 
-# Native crates need a C compiler, archiver, and linker. Avoid refreshing apt on
-# warm snapshots when all prerequisites are already installed.
+# Native crates need a C compiler, archiver, and linker. SoftHSM2 is the
+# PKCS#11 token the key-protection tests (oic-key-protection-pkcs11, node-runner
+# hardware profiles) run against. Avoid refreshing apt on warm snapshots when
+# all prerequisites are already installed.
 step "System build prerequisites"
 missing_packages=()
-for package in build-essential ca-certificates curl; do
+for package in build-essential ca-certificates curl softhsm2; do
 	if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
 		missing_packages+=("$package")
 	fi

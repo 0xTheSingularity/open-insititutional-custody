@@ -57,8 +57,10 @@ workspace dependency paths for `oic-service-api` and `oic-service-reconciler`.
 - Threshold backends: FROST ed25519 2-of-3 for Solana. EVM has `oic-crypto-provider-cggmp24-secp256k1`
   (cggmp24 0.7.0, t-of-n threshold ECDSA, exactly t signers; **not audited; never use with real
   funds**) with the coordinator's `Cggmp24Secp256k1Driver`; the local stack, node runner and
-  signer network still provision EVM with the dev single-key backend. No backend refreshes or
-  recovers shares (gap 0001-04 stays partial; RFC 0001 G0 open item; surface to the owner).
+  signer network still provision EVM with the dev single-key backend. FROST Ed25519 refreshes
+  shares and repairs a lost validator share as signer-core ceremonies (A33;
+  `docs/share-refresh-and-repair.md`; not audited, never use with real funds); cggmp24 does
+  neither, so gap 0001-04 stays partial.
 - Canonical encoding: deterministic CBOR; serde enums externally tagged; `Bytes`/`Hash32` hex in
   JSON, raw in CBOR; `Amount(u128)` decimal string.
 - Coordinator failure semantics: any error before `authority.release` → `abort_before_issuance`

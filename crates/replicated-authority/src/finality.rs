@@ -18,6 +18,7 @@ use oic_domain_types::*;
 use oic_membership::{AdminTrust, CommitteeKind, SignedRoster, validate_roster};
 use rand_core_commonware::CryptoRng;
 
+/// A Simplex finalization certificate over one [`AuthorityBlock`].
 pub type AuthorityFinalization = Finalization<Scheme, Digest>;
 
 /// Independently authenticated initial D2 committee. This initial profile does
@@ -31,6 +32,11 @@ pub struct FinalityTrust {
 }
 
 impl FinalityTrust {
+    /// Build trust from the genesis roster. Validates the roster with
+    /// `oic_membership::validate_roster` against `admins` and `expected_genesis`,
+    /// then takes the vote keys of its single D2 committee. Fails like
+    /// `validate_roster`, or with `InvalidRequest` when there is not exactly one D2
+    /// committee or a vote key is missing, invalid, or duplicated.
     pub fn from_genesis(
         roster: SignedRoster,
         admins: &AdminTrust,
@@ -63,10 +69,12 @@ impl FinalityTrust {
         Ok(Self { roster, namespace, scheme })
     }
 
+    /// The consensus epoch, equal to the roster epoch.
     pub fn epoch(&self) -> Epoch {
         Epoch::new(self.roster.body.roster_epoch)
     }
 
+    /// Hash of the trusted roster; pin it in a `LogAnchor`.
     pub fn roster_hash(&self) -> OicResult<Hash32> {
         oic_membership::roster_hash(&self.roster.body)
     }
@@ -96,6 +104,9 @@ impl FinalityTrust {
             .ok_or_else(|| OicError::new(ErrorCode::PeerNotAdmitted, "key is not an enrolled replica vote key"))
     }
 
+    /// The voting scheme for a replica. Refuses a node that is not an enrolled
+    /// replica (`PeerNotAdmitted`) and a key that is not that node's enrolled vote
+    /// key (`ScopeMismatch`).
     pub fn signer(&self, node_id: &NodeId, key: PrivateKey) -> OicResult<Scheme> {
         let enrolled = self
             .roster
@@ -108,6 +119,11 @@ impl FinalityTrust {
         Scheme::signer(&self.namespace, self.scheme.participants().clone(), key).ok_or_else(|| OicError::scope("vote key is outside committee"))
     }
 
+    /// Check that `finalization` is a quorum certificate for exactly `block` in
+    /// this epoch; otherwise `InvalidSignature`. This proves ordering only, not
+    /// correct execution: re-execute the block too. See
+    /// `finalization_authenticates_body_context_epoch_and_enrolled_vote_keys` and
+    /// `authentic_three_of_four_finalization_is_not_proof_of_correct_execution`.
     pub fn verify<R: CryptoRng>(&self, rng: &mut R, block: &AuthorityBlock, finalization: &AuthorityFinalization) -> OicResult<()> {
         let context = block.context();
         if finalization.epoch() != self.epoch()

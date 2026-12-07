@@ -1,3 +1,5 @@
+// Route handler for `/console-api/v1/*`: every method goes to `handle` in
+// `src/lib/server.ts`, which documents the routes, checks, and refusals.
 import { handle } from "../../../../lib/server";
 
 export const runtime = "nodejs";

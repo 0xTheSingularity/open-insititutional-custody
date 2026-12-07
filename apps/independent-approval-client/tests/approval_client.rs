@@ -1,5 +1,10 @@
 //! End-to-end tests of every `oic-approve` command over real EVM and Solana
 //! approval packages (RFC 0001 §4.3, §3.4, A34; RFC 0002 §8, C15).
+//!
+//! Run them with `cargo test -p oic-approval-client --test approval_client`.
+//! The library-level tests call `oic_approval_client::commands` directly;
+//! the `binary_*` tests run the built `oic-approve` and check exit codes.
+//! Fixtures live in `common/mod.rs`.
 
 mod common;
 
