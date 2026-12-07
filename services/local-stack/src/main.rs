@@ -38,6 +38,12 @@ enum Command {
         #[arg(long)]
         approver_public_key: String,
     },
+    /// Run (once) the testnet 2-of-3 key ceremonies and print the funding
+    /// addresses as JSON. Later runs print the same addresses.
+    Keys {
+        #[arg(long)]
+        state: PathBuf,
+    },
     /// Write an unsigned native transfer intent from the enrolled public catalog.
     Intent {
         #[arg(long)]
@@ -88,6 +94,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "approver public key must be 32 bytes")?;
             bootstrap(&state, &handoff, key)?;
             println!("{PROFILE}\nProvisioned; credentials written to separate private handoff files. Approval private key was not received.");
+        }
+        Command::Keys { state } => {
+            let record = oic_service_local_stack::testnet::key_ceremony(&state)?;
+            let addresses = oic_service_local_stack::testnet::addresses(&record)?;
+            println!("{}", serde_json::to_string_pretty(&addresses)?);
         }
         Command::Intent {
             catalog,

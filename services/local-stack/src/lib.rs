@@ -30,6 +30,7 @@ mod dev_admin;
 mod http;
 mod provision;
 mod storage;
+pub mod testnet;
 pub use chain::{Action, Chain, Control, Outcome};
 pub use provision::bootstrap;
 

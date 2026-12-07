@@ -198,6 +198,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# Safe-prime generation for cggmp24 key ceremonies tests primality here.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

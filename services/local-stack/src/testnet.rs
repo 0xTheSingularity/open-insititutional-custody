@@ -1,0 +1,238 @@
+//! Threshold key ceremony for the live public testnet profile.
+//!
+//! **Not audited; never use with real funds.** Testnet coins only.
+//!
+//! How to use it: call [`key_ceremony`] with the state directory. The first
+//! call runs three in-process distributed key generations and writes
+//! `key-ceremony.json` (mode 0600) before anything else is provisioned:
+//!
+//! * EVM: cggmp24 2-of-3 threshold ECDSA (Keccak-256 digests), one key for
+//!   Ethereum Sepolia and Base Sepolia, so both share one address.
+//! * Solana devnet: FROST Ed25519 2-of-3.
+//! * Bitcoin signet: cggmp24 2-of-3 threshold ECDSA (SHA-256d digests), a
+//!   P2WPKH (segwit v0) wallet.
+//!
+//! Later calls load the same file and never generate a key again, so the
+//! funding addresses printed by `oic-local-stack keys` stay the addresses
+//! bootstrap enrolls. All shares sit under one OS account on one machine:
+//! this is a threshold protocol run co-resident, not independent custody.
+//! [`TestnetAddresses`] lists the addresses to fund.
+//!
+//! Verify: `cargo test -p oic-service-local-stack --test testnet_keys`.
+use crate::storage::*;
+use oic_adapter_api::ChainAdapter;
+use oic_crypto_provider::KeygenCeremony;
+use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes};
+use oic_crypto_provider_frost_ed25519::{run_dkg as frost_dkg, FrostEd25519Provider};
+use oic_domain_types::*;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Environment id of every testnet key, policy and intent. The policy kernel
+/// accepts single-provider evidence here and refuses it on `mainnet`.
+pub const ENVIRONMENT: &str = "testnet";
+/// File in the state directory that holds the ceremony output.
+pub const CEREMONY_FILE: &str = "key-ceremony.json";
+/// Network id of Ethereum Sepolia (`evm-<chain id>`, as `oic-service-chain-rpc` names it).
+pub const SEPOLIA: &str = "evm-11155111";
+/// Network id of Base Sepolia.
+pub const BASE_SEPOLIA: &str = "evm-84532";
+/// Solana devnet genesis hash (base58); the RPC client checks it on connect.
+pub const SOLANA_DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+/// Network id of Solana devnet: `solana-` and the first 8 genesis characters.
+pub const SOLANA_DEVNET: &str = "solana-EtWTRABZ";
+/// Network id of Bitcoin signet.
+pub const BITCOIN_SIGNET: &str = "bitcoin-signet";
+
+/// One participant's share of one key, sealed under its own sealing key.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CeremonyShare {
+    pub participant_id: ParticipantId,
+    pub sealing_key: [u8; 32],
+    /// Ed25519 seed that signs this participant's cggmp24 round messages;
+    /// `None` for FROST.
+    pub identity_seed: Option<[u8; 32]>,
+    pub sealed_share: Bytes,
+}
+
+/// One generated key: `chain` is `evm`, `solana` or `bitcoin`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CeremonyKey {
+    pub chain: String,
+    pub descriptor: KeyDescriptor,
+    pub shares: Vec<CeremonyShare>,
+}
+
+/// Contents of `key-ceremony.json`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeyCeremonyRecord {
+    pub schema_version: u16,
+    pub environment_id: EnvironmentId,
+    pub keys: Vec<CeremonyKey>,
+}
+
+impl KeyCeremonyRecord {
+    /// The key generated for `chain`.
+    pub fn key(&self, chain: &str) -> OicResult<&CeremonyKey> {
+        self.keys
+            .iter()
+            .find(|k| k.chain == chain)
+            .ok_or_else(|| io(format!("key ceremony has no {chain} key")))
+    }
+}
+
+/// Public funding addresses derived from the ceremony's keys.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestnetAddresses {
+    /// EIP-55 address, the same on Sepolia and Base Sepolia.
+    pub evm: String,
+    /// Base58 address on Solana devnet.
+    pub solana: String,
+    /// `tb1q…` P2WPKH address on Bitcoin signet.
+    pub bitcoin: String,
+}
+
+fn participants(prefix: &str) -> Vec<ParticipantId> {
+    (1..=3)
+        .map(|i| ParticipantId::unchecked(format!("{prefix}-{i}")))
+        .collect()
+}
+
+fn ceremony(key: &str, participants: Vec<ParticipantId>, networks: &[&str]) -> KeygenCeremony {
+    KeygenCeremony {
+        key_id: KeyId::unchecked(key),
+        key_epoch: Epoch(1),
+        institution_id: crate::provision::inst(),
+        environment_id: EnvironmentId::unchecked(ENVIRONMENT),
+        participants,
+        threshold: 2,
+        networks: networks.iter().map(|n| NetworkId::unchecked(*n)).collect(),
+        recovery_profile:
+            "TESTNET co-resident 2-of-3 shares under one OS account; not audited, never real funds"
+                .into(),
+    }
+}
+
+/// cggmp24 2-of-3 for `scheme`. Safe primes are generated on parallel
+/// threads (about a minute each with the optimized big-integer crates).
+fn cggmp(scheme: SchemeId, key: &str, prefix: &str, networks: &[&str]) -> OicResult<CeremonyKey> {
+    let ids = participants(prefix);
+    let primes: Vec<Primes> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..ids.len())
+            .map(|_| s.spawn(|| Primes::generate(&mut rand::rngs::OsRng)))
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("prime generation thread")).collect()
+    });
+    let mut shares = Vec::new();
+    let mut providers = Vec::new();
+    for id in &ids {
+        let (sealing_key, identity_seed) = (crate::provision::seed(), crate::provision::seed());
+        let p = Cggmp24Secp256k1Provider::for_scheme(
+            scheme,
+            id.clone(),
+            sealing_key,
+            Box::new(rand::rngs::OsRng),
+        )?;
+        p.set_identity_key(identity_seed);
+        shares.push((sealing_key, identity_seed));
+        providers.push(p);
+    }
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key()?)?;
+            }
+        }
+    }
+    let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+    let result = oic_crypto_provider_cggmp24_secp256k1::run_dkg(&refs, &ceremony(key, ids, networks), primes)?;
+    Ok(CeremonyKey {
+        chain: String::new(),
+        descriptor: result.descriptor,
+        shares: result
+            .sealed_shares
+            .into_iter()
+            .zip(shares)
+            .map(|((participant_id, sealed_share), (sealing_key, identity_seed))| CeremonyShare {
+                participant_id,
+                sealing_key,
+                identity_seed: Some(identity_seed),
+                sealed_share,
+            })
+            .collect(),
+    })
+}
+
+fn frost(key: &str, prefix: &str, networks: &[&str]) -> OicResult<CeremonyKey> {
+    let ids = participants(prefix);
+    let sealing: Vec<[u8; 32]> = ids.iter().map(|_| crate::provision::seed()).collect();
+    let providers = ids
+        .iter()
+        .zip(&sealing)
+        .map(|(id, s)| FrostEd25519Provider::with_os_rng(id.clone(), *s))
+        .collect::<OicResult<Vec<_>>>()?;
+    let result = frost_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony(key, ids, networks))?;
+    Ok(CeremonyKey {
+        chain: String::new(),
+        descriptor: result.descriptor,
+        shares: result
+            .sealed_shares
+            .into_iter()
+            .zip(sealing)
+            .map(|((participant_id, sealed_share), sealing_key)| CeremonyShare {
+                participant_id,
+                sealing_key,
+                identity_seed: None,
+                sealed_share,
+            })
+            .collect(),
+    })
+}
+
+/// Load `state/key-ceremony.json`, or run the three ceremonies and write it.
+/// Refuses (`RecoveryRequired`) when the state directory is not a private
+/// 0700 directory or the existing file does not parse.
+pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
+    private_directory(state)?;
+    let path = state.join(CEREMONY_FILE);
+    if path.exists() {
+        return read(&path);
+    }
+    let with_chain = |chain: &str, mut k: CeremonyKey| {
+        k.chain = chain.into();
+        k
+    };
+    let record = KeyCeremonyRecord {
+        schema_version: 1,
+        environment_id: EnvironmentId::unchecked(ENVIRONMENT),
+        keys: vec![
+            with_chain(
+                "evm",
+                cggmp(SchemeId::EcdsaSecp256k1Keccak256Prehashed, "testnet-evm", "evm", &[SEPOLIA, BASE_SEPOLIA])?,
+            ),
+            with_chain("solana", frost("testnet-solana", "sol", &[SOLANA_DEVNET])?),
+            with_chain(
+                "bitcoin",
+                cggmp(SchemeId::EcdsaSecp256k1Sha256dPrehashed, "testnet-bitcoin", "btc", &[BITCOIN_SIGNET])?,
+            ),
+        ],
+    };
+    write_new(&path, &record)?;
+    Ok(record)
+}
+
+/// Funding addresses of the ceremony's keys, derived by the pinned adapters.
+pub fn addresses(record: &KeyCeremonyRecord) -> OicResult<TestnetAddresses> {
+    let evm = oic_adapter_evm::EvmAdapter.derive_address(&record.key("evm")?.descriptor.public_key)?.1;
+    let solana = oic_adapter_solana::SolanaAdapter
+        .derive_address(&record.key("solana")?.descriptor.public_key)?
+        .1;
+    let script = oic_adapter_bitcoin::BitcoinAdapter
+        .derive_address(&record.key("bitcoin")?.descriptor.public_key)?
+        .0;
+    let bitcoin = oic_adapter_bitcoin::address::script_to_address(
+        script.as_slice(),
+        oic_adapter_bitcoin::address::AddressNetwork::Testnet,
+    )?;
+    Ok(TestnetAddresses { evm, solana, bitcoin })
+}
