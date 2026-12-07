@@ -334,7 +334,10 @@ fn signer_core_process() {
         }
         flag.store(true, Ordering::Release);
     });
-    private_write(&dir.join("ready"), &std::process::id().to_be_bytes());
+    // The parent reads `ready` as soon as it exists, so it must appear with
+    // its content: write a temporary file, then rename it into place.
+    private_write(&dir.join("ready.tmp"), &std::process::id().to_be_bytes());
+    fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
     server.serve(&stop).unwrap();
     watcher.join().unwrap();
     private_write(
