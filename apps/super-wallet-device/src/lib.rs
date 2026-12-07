@@ -234,6 +234,28 @@ impl UserSecret {
         self.key_for(view)?.sign_agent_change(view, change, rng)
     }
 
+    /// Cancel the primary rotation `view` shows as pending (`self` is the
+    /// current share, the one the rotation would retire;
+    /// `UserShareKey::sign_rotation_cancel`). Send it to
+    /// `POST /v1/users/{root}/rotations/cancel`. Refuses a view with no
+    /// pending rotation (`NotFound`). Not audited; never use with real funds.
+    ///
+    /// Verify: `cargo test -p oic-super-wallet-device --test device held_rotation_is_cancelled_and_the_holder_requests_escrow`
+    pub fn sign_rotation_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        self.key_for(view)?.sign_rotation_cancel(view, rng)
+    }
+
+    /// The company escrow holder's recovery request for the next attempt
+    /// (`self` is the escrow secret, with the user's root id;
+    /// `UserShareKey::sign_escrow_request`). Send it to
+    /// `POST /v1/users/{root}/escrow/requests`; the user can cancel during
+    /// the delay. Not audited; never use with real funds.
+    ///
+    /// Verify: `cargo test -p oic-super-wallet-device --test device held_rotation_is_cancelled_and_the_holder_requests_escrow`
+    pub fn sign_escrow_request<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        self.key_for(view)?.sign_escrow_request(view, rng)
+    }
+
     /// Backup recovery step 1 (`self` is the backup secret;
     /// `UserShareKey::sign_backup_request`).
     ///

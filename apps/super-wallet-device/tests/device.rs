@@ -568,10 +568,10 @@ fn body_of_step(step: &api::PendingUserStep) -> AuthorizationEnvelopeBody {
 
 /// Enroll the primary with a sealed backup (second passkey) and a sealed
 /// company escrow, as the device deals them before `POST /v1/users`.
-fn enroll_with_recovery(n: &Network, primary: &UserSecret, backup: &UserSecret, escrow: &UserSecret) -> UserKeyView {
+fn enroll_with_recovery(n: &Network, primary: &UserSecret, backup: &UserSecret, escrow: &UserSecret, primary_delay_seconds: u64) -> UserKeyView {
     let network: wire::UserNetwork = through_json(&n.api_network());
     let ids = identity_keys(&network.validator_identities).unwrap();
-    let exit = ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: 7 * DAY };
+    let exit = ExitAuthority { primary_delay_seconds, backup_delay_seconds: 7 * DAY };
     let consent = EscrowConsent { holder: "Singularity escrow".into(), delay_seconds: 3 * DAY };
     let sealed_backup = primary.backup_deal(backup, RecoveryFactor::PasskeyPrf, &exit, &network.committee, network.threshold, &ids, &mut rng(30)).unwrap();
     let sealed_escrow = primary.escrow_deal(escrow, &consent, &network.committee, network.threshold, &ids, &mut rng(31)).unwrap();
@@ -590,7 +590,7 @@ fn enroll_with_recovery(n: &Network, primary: &UserSecret, backup: &UserSecret, 
 fn lifecycle_signatures_reach_the_validators() {
     let n = Network::new(3, 2);
     let (primary, backup, escrow) = (prf(1), prf(2), prf(3));
-    let view = enroll_with_recovery(&n, &primary, &backup, &escrow);
+    let view = enroll_with_recovery(&n, &primary, &backup, &escrow, 0);
     assert!(view.backup.is_some() && view.escrow.is_some());
     let sig = |b: Bytes| -> Bytes { through_json(&b) };
 
@@ -660,4 +660,32 @@ fn sealed_deals_open_at_the_validators() {
     let deal: SealedUserDeal = through_json(&new.network_delegation(&rotated, &ids, &mut rng(52)).unwrap());
     let delegated = n.agreed(|v| v.accept_sealed_user_deal_at(&net(), &deal, T0));
     assert!(delegated.network_delegated);
+}
+
+/// A rotation held by the 24 h primary delay (a backup is enrolled) is
+/// cancelled with the current share's signature, the new share cannot cancel
+/// it, and the escrow holder's request from a `UserSecret` starts a pending
+/// escrow recovery. Not audited; never use with real funds.
+///
+/// Verify: `cargo test -p oic-super-wallet-device --test device held_rotation_is_cancelled_and_the_holder_requests_escrow`
+#[test]
+fn held_rotation_is_cancelled_and_the_holder_requests_escrow() {
+    let n = Network::new(3, 2);
+    let (primary, backup, escrow, new) = (prf(1), prf(2), prf(3), prf(4));
+    let view = enroll_with_recovery(&n, &primary, &backup, &escrow, DAY);
+    let ids = n.identities();
+    let deal: SealedUserDeal = through_json(&primary.rotation(&new, &view, &ids, &mut rng(60)).unwrap());
+    let held = n.agreed(|v| v.accept_sealed_user_deal_at(&net(), &deal, T0));
+    assert!(held.pending_rotation.is_some(), "a backup makes the rotation wait");
+    assert_eq!(held.user_point, view.user_point, "the old share is still current");
+    let forged: Bytes = through_json(&new.sign_rotation_cancel(&held, &mut rng(61)).unwrap());
+    assert_eq!(n.vs[0].cancel_user_rotation(&net(), &root(), &forged).unwrap_err().code, ErrorCode::InvalidSignature, "only the current share cancels");
+    let cancel: Bytes = through_json(&primary.sign_rotation_cancel(&held, &mut rng(62)).unwrap());
+    let cancelled = n.agreed(|v| v.cancel_user_rotation(&net(), &root(), &cancel));
+    assert!(cancelled.pending_rotation.is_none());
+    assert_eq!(primary.sign_rotation_cancel(&cancelled, &mut rng(63)).unwrap_err().code, ErrorCode::NotFound);
+
+    let request: Bytes = through_json(&escrow.sign_escrow_request(&cancelled, &mut rng(64)).unwrap());
+    let pending = n.agreed(|v| v.request_escrow_recovery(&net(), &root(), &request, T0));
+    assert!(pending.escrow.as_ref().and_then(|e| e.pending).is_some(), "the holder's request starts the delay");
 }

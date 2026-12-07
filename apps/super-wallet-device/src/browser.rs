@@ -193,6 +193,20 @@ impl BrowserSecret {
         Ok(hex0x(self.0.sign_agent_change(&json(view_json)?, &json(change_json)?, &mut OsRng).map_err(js)?.as_slice()))
     }
 
+    /// `0x` signature cancelling the pending primary rotation (current share).
+    ///
+    /// Verify: `cargo test -p oic-super-wallet-device --test device held_rotation_is_cancelled_and_the_holder_requests_escrow`
+    pub fn sign_rotation_cancel(&self, view_json: &str) -> Result<String, JsValue> {
+        Ok(hex0x(self.0.sign_rotation_cancel(&json(view_json)?, &mut OsRng).map_err(js)?.as_slice()))
+    }
+
+    /// `0x` escrow recovery request (escrow holder's secret).
+    ///
+    /// Verify: `cargo test -p oic-super-wallet-device --test device held_rotation_is_cancelled_and_the_holder_requests_escrow`
+    pub fn sign_escrow_request(&self, view_json: &str) -> Result<String, JsValue> {
+        Ok(hex0x(self.0.sign_escrow_request(&json(view_json)?, &mut OsRng).map_err(js)?.as_slice()))
+    }
+
     /// `0x` proof requesting a backup recovery (backup secret).
     ///
     /// Verify: `cargo test -p oic-super-wallet-device --test device lifecycle_signatures_reach_the_validators`
