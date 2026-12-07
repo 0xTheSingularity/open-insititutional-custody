@@ -315,7 +315,12 @@ impl LifecycleEndpoint for D2Lifecycle {
                 observation: observation.clone(),
                 attestations: attestations.clone(),
             };
-            self.submit_until(vec![command], move |state| applied(state, &family) >= sequence)?;
+            // Each retry gets only what is left of `finality_timeout`.
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OicError::new(ErrorCode::OrderingUnavailable, "other observations kept taking this family's next sequence"));
+            }
+            self.runtime.block_on(self.submitter.submit_until(vec![command], &self.progress, move |state| applied(state, &family) >= sequence, remaining))?;
             let state = self.state();
             let ordered = state.observations.get(family_id).is_some_and(|log| log.entries.iter().skip(first as usize).any(|entry| *entry == identity));
             if ordered {
