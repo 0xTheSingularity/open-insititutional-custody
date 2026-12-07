@@ -851,6 +851,30 @@ fn rbf_to_a_different_input_set_is_refused_and_the_same_set_is_one_exposure() {
     assert!(e.store.snapshot().resource_locks.is_empty());
 }
 
+/// Review finding on #80: a Bitcoin reservation persisted before
+/// `MutuallyExclusiveInputSet` existed carries `Additive`. After the
+/// upgrade its fee bump over the same inputs is still released and charged
+/// once, because the authority derives the mode from the claims.
+#[test]
+fn rbf_of_a_bitcoin_reservation_stored_before_the_upgrade_is_released() {
+    let e = setup();
+    let f = e.register(1);
+    let orig = e.request(&f, "btc-legacy", 1, btc_claims(&[(0xa1, 0)], 600, 10));
+    e.auth.reserve(orig.clone()).unwrap();
+    e.auth.release(e.release_req(&orig)).unwrap();
+    let rid_orig = reservation_id_for(&f.operation_family_id, &orig.candidate_id, 1).unwrap();
+    // The state as the previous release persisted it.
+    let mut state = e.store.snapshot();
+    state.reservations.get_mut(&rid_orig).unwrap().claim_mode = ExposureClaimMode::Additive;
+    let store = Arc::new(InMemoryAuthorityStore::from_state(state));
+    let auth = Authority::open(store, e.auth.fence_token(), config(), authority_key(), e.clock.clone()).unwrap();
+    let e = Env { clock: e.clock.clone(), store: Arc::new(InMemoryAuthorityStore::new()), auth };
+    let bump = e.request(&f, "btc-legacy-bump", 1, btc_claims(&[(0xa1, 0)], 600, 30));
+    e.auth.reserve(bump.clone()).unwrap();
+    e.auth.release(e.release_req(&bump)).unwrap();
+    assert_eq!(e.exposure(), Amount(600), "max(600, 600), not 1200");
+}
+
 #[test]
 fn evm_nonce_replacements_reserve_max_not_sum() {
     let e = setup();

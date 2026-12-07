@@ -478,6 +478,24 @@ fn bump_ctx(fx: &Fx, fee_rate: u64) -> BuildContext {
     ctx
 }
 
+/// The vsize of `c` signed with the shortest possible witnesses (an 8-byte
+/// strict-DER signature plus sighash byte, and a 33-byte key per input),
+/// measured on the serialized bytes.
+fn shortest_signed_vsize(c: &Candidate) -> u64 {
+    let mut tx = psbt_of(c).tx;
+    for i in &mut tx.inputs {
+        i.witness = vec![vec![0x30; 9], vec![0x02; 33]];
+    }
+    let (base, total) = (tx.encode_without_witness().len() as u64, tx.encode().len() as u64);
+    (base * 3 + total).div_ceil(4)
+}
+
+/// BIP-125 rule 6 for any signature lengths: the replacement's fee over its
+/// largest size beats the original's fee over its smallest size.
+fn rate_rises_for_any_signatures(old_fee: u64, old: &Candidate, new_fee: u64, new_vsize: u64) -> bool {
+    u128::from(new_fee) * u128::from(shortest_signed_vsize(old)) > u128::from(old_fee) * u128::from(new_vsize)
+}
+
 fn fee_and_vsize(fx: &Fx, c: &Candidate) -> (u64, u64) {
     let v = fx.verify(c).unwrap();
     let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
@@ -502,7 +520,8 @@ fn fee_bump_spends_the_same_inputs_to_the_same_destination_at_a_higher_fee_and_r
     let same_rate = BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, FEE_RATE), &original).unwrap();
     let (fee, new_vsize) = fee_and_vsize(&fx, &same_rate);
     assert_eq!(new_vsize, vsize);
-    assert_eq!(fee, old_fee + INCREMENTAL_RELAY_FEE_RATE * vsize);
+    assert!(fee >= old_fee + INCREMENTAL_RELAY_FEE_RATE * vsize, "fee {fee} vs {old_fee} + {vsize}");
+    assert!(rate_rises_for_any_signatures(old_fee, &original, fee, vsize));
     // A higher market rate: the bump pays it.
     let market = BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, 3 * FEE_RATE), &original).unwrap();
     assert_eq!(fee_and_vsize(&fx, &market).0, 3 * FEE_RATE * vsize);
@@ -523,7 +542,41 @@ fn fee_bump_spends_the_same_inputs_to_the_same_destination_at_a_higher_fee_and_r
     third.candidate_id = CandidateId::unchecked("btc-cand-1-r3");
     third.candidate_revision = 3;
     let third = BitcoinAdapter.build_fee_replacement(&third, &market).unwrap();
-    assert_eq!(fee_and_vsize(&fx, &third).0, 3 * FEE_RATE * vsize + vsize);
+    let third_fee = fee_and_vsize(&fx, &third).0;
+    assert!(third_fee >= 3 * FEE_RATE * vsize + vsize);
+    assert!(rate_rises_for_any_signatures(3 * FEE_RATE * vsize, &market, third_fee, vsize));
+}
+
+/// Review finding on #80: at a high fee rate, adding `max_vsize` satoshis is
+/// not enough when the original's signatures came out shorter than the
+/// replacement's. The bump must raise the rate against the shortest signed
+/// form of the original.
+#[test]
+fn fee_bump_raises_the_fee_rate_whatever_the_signature_lengths() {
+    let mut fx = fixture();
+    fx.intent.operation = IntentOperation::AssetTransfer {
+        asset_id: fx.asset.asset_id.clone(),
+        amount_base_units: Amount(10_000),
+        destination_id: fx.destination.destination_id.clone(),
+        destination_version: fx.destination.version,
+    };
+    fx.intent.constraints.max_network_fee_base_units = Amount(u128::MAX);
+    // A high fee rate (1,000 sat/vB), with change.
+    fx.evidence.items.insert(KEY_FEE_RATE.to_string(), Bytes(1_000u64.to_be_bytes().to_vec()));
+    fx.evidence.items.insert(utxo_key(&outpoint_a()), utxo_item(1_500_000, &fx.desc.script_pubkey(), 10));
+    let wide = fx.build_ctx();
+    let original = BitcoinAdapter.build_candidate(&wide).unwrap();
+    let (old_fee, vsize) = fee_and_vsize(&fx, &original);
+    // The replacement at the same market rate.
+    let mut bump = wide.clone();
+    bump.candidate_id = CandidateId::unchecked("btc-cand-1-r2");
+    bump.candidate_revision = 2;
+    let replacement = BitcoinAdapter.build_fee_replacement(&bump, &original).unwrap();
+    let (fee, new_vsize) = fee_and_vsize(&fx, &replacement);
+    assert!(shortest_signed_vsize(&original) < vsize, "the original can be signed shorter than max_vsize");
+    assert!(rate_rises_for_any_signatures(old_fee, &original, fee, new_vsize), "fee {old_fee} -> {fee}");
+    // Adding only max_vsize satoshis, as before the fix, would not have been enough.
+    assert!(!rate_rises_for_any_signatures(old_fee, &original, old_fee + vsize, new_vsize));
 }
 
 #[test]

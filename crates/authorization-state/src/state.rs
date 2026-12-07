@@ -183,10 +183,40 @@ pub enum ExposureClaimMode {
 }
 
 impl ExposureClaimMode {
+    /// The mode of a reservation claiming `resources`: exactly one EVM
+    /// nonce is [`Self::MutuallyExclusiveWithFamily`], a non-empty set of
+    /// only Bitcoin UTXOs is [`Self::MutuallyExclusiveInputSet`] (sorted,
+    /// without duplicates), anything else is [`Self::Additive`].
+    ///
+    /// The authority derives the mode from a reservation's claims each time
+    /// it compares siblings, so reservations persisted before a mode
+    /// existed (Bitcoin claims stored as `Additive`) group the same way as
+    /// new ones.
+    pub fn for_resources(resources: &[NativeResource]) -> ExposureClaimMode {
+        let set: BTreeSet<&NativeResource> = resources.iter().collect();
+        let evm: Vec<&NativeResource> = set.iter().copied().filter(|r| matches!(r, NativeResource::EvmNonce { .. })).collect();
+        match evm.as_slice() {
+            [only] => ExposureClaimMode::MutuallyExclusiveWithFamily { resource: (*only).clone() },
+            [] if !set.is_empty() && set.iter().all(|r| matches!(r, NativeResource::BitcoinUtxo { .. })) => {
+                ExposureClaimMode::MutuallyExclusiveInputSet { inputs: set.into_iter().cloned().collect() }
+            }
+            _ => ExposureClaimMode::Additive,
+        }
+    }
+
     /// Whether two reservations of one operation family can never both
     /// execute on chain: the same exclusive claim on both sides.
     pub fn excludes(&self, other: &ExposureClaimMode) -> bool {
         *self != ExposureClaimMode::Additive && self == other
+    }
+}
+
+impl ReservationRecord {
+    /// The claim mode derived from this reservation's claims (see
+    /// [`ExposureClaimMode::for_resources`]); use it instead of the stored
+    /// `claim_mode`, which records the mode at reserve time.
+    pub fn effective_claim_mode(&self) -> ExposureClaimMode {
+        ExposureClaimMode::for_resources(&self.reservation.claims.resources)
     }
 }
 
@@ -361,7 +391,7 @@ pub fn claim_charge(claims: &ResourceClaims, budget: &BudgetKey) -> Option<Amoun
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupKey<'a> {
-    Exclusive(&'a OperationFamilyId, &'a ExposureClaimMode),
+    Exclusive(&'a OperationFamilyId, ExposureClaimMode),
     Single(&'a ReservationId),
 }
 
@@ -378,7 +408,7 @@ impl AuthorityState {
                 continue;
             }
             let charge = claim_charge(&rec.reservation.claims, budget)?;
-            let key = match &rec.claim_mode {
+            let key = match rec.effective_claim_mode() {
                 ExposureClaimMode::Additive => GroupKey::Single(id),
                 exclusive => GroupKey::Exclusive(&rec.reservation.operation_family_id, exclusive),
             };
