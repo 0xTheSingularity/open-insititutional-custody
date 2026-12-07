@@ -798,9 +798,34 @@ fn decode_symbol(out: &[u8]) -> Option<String> {
         let w = out.get(i * 32..i * 32 + 32)?;
         w[..24].iter().all(|b| *b == 0).then(|| u64::from_be_bytes(w[24..].try_into().expect("8 bytes")) as usize)
     };
+    // Offsets come from the contract: every sum is checked, so malformed
+    // output is `None`, never a panic.
     let offset = word(0)?;
-    let len = u64::from_be_bytes(out.get(offset + 24..offset + 32)?.try_into().ok()?) as usize;
-    crate::tokens::clean_symbol(out.get(offset + 32..offset.checked_add(32)?.checked_add(len)?)?)
+    let start = offset.checked_add(32)?;
+    let len = usize::try_from(u64::from_be_bytes(out.get(offset.checked_add(24)?..start)?.try_into().ok()?)).ok()?;
+    crate::tokens::clean_symbol(out.get(start..start.checked_add(len)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_symbol;
+
+    fn word(n: u64) -> Vec<u8> {
+        let mut w = vec![0u8; 24];
+        w.extend_from_slice(&n.to_be_bytes());
+        w
+    }
+
+    #[test]
+    fn symbol_decodes_strings_and_bytes32_and_refuses_malformed_offsets() {
+        let abi = [word(32), word(4), b"MEME".iter().copied().chain([0u8; 28]).collect()].concat();
+        assert_eq!(decode_symbol(&abi).as_deref(), Some("MEME"));
+        let bytes32: Vec<u8> = b"MKR".iter().copied().chain([0u8; 29]).collect();
+        assert_eq!(decode_symbol(&bytes32).as_deref(), Some("MKR"));
+        // An offset or length near u64::MAX is malformed output, not a panic.
+        assert_eq!(decode_symbol(&[word(u64::MAX), word(4)].concat()), None);
+        assert_eq!(decode_symbol(&[word(32), word(u64::MAX)].concat()), None);
+    }
 }
 
 impl crate::tokens::TokenDirectory for EvmRpcClient {
