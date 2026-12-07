@@ -66,6 +66,7 @@ import {
   rejectAdminChange,
 } from "./admin-changes";
 import { custodyConfig, readCustody } from "./custody-server";
+import { passkeyCounts } from "./passkeys";
 import { readCatalog, type LocalCatalog } from "./custody-model";
 import {
   defaultFreshness,
@@ -103,7 +104,7 @@ const ROUTES: [string, RegExp][] = [
   ["GET", /^session$/],
   ["POST", /^session\/(bootstrap|login|enroll|logout)$/],
   ["POST", /^session\/passkey\/(options|login|enroll-options|enroll)$/],
-  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings)$/],
+  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys)$/],
   ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options)$/],
   ["POST", /^admin-changes\/chg-[0-9a-f]{12}\/(challenge|approve|reject)$/],
   ["PUT", /^people\/[A-Za-z0-9-]{1,64}$/],
@@ -329,6 +330,8 @@ async function route(
     return { status: 200, body: null, download: exported };
   }
   if (path === "passkeys/options") return { status: 200, body: write(db, () => addPasskeyOptions(db, principal, env)) };
+  if (path === "passkeys" && method === "GET")
+    return { status: 200, body: { count: passkeyCounts(db).get(principal.user_id) ?? 0 } };
   if (path === "passkeys") return { status: 201, body: write(db, () => addPasskey(db, principal, body, env)) };
   if (path === "settings") {
     requireCapability(principal, "funds.read");

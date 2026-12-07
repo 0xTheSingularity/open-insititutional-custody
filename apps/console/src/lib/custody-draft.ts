@@ -18,7 +18,9 @@ import {
   type LocalStatus,
 } from "./custody-model";
 
-/** `localStorage` key of the one pending, possibly unacknowledged intent. */
+/** Prefix of the `localStorage` key (and Web Lock name) of each member's one
+ * pending, possibly unacknowledged intent; the composer appends
+ * `:<user_id>`, so members sharing a browser never block each other. */
 export const pendingStorageKey = "oic-local-custody-pending-v1";
 /** An intent the browser sent or will send, bound to the installation's
  * event verifying key and its idempotency key (the intent id). */

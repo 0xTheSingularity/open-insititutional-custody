@@ -394,7 +394,9 @@ export type SimulatedOutcome =
  * Evaluate one intent against one policy the way the kernel orders it:
  * hard denials, then the first rule whose vault/asset/destination/purpose
  * scope matches, then that rule's amount, fee and operating window (judged
- * at the intent's creation time). Rolling limits are listed as unchecked.
+ * at the intent's creation time). The approvals it requires include the
+ * rule's `approval_tiers` for the intent's amount. Rolling limits are listed
+ * as unchecked.
  */
 export function evaluateIntent(
   policy: PolicyContent,
@@ -434,7 +436,7 @@ export function evaluateIntent(
   return {
     decision: "requires_approvals",
     rule_id: rule.rule_id,
-    required_approvals: rule.required_approvals,
+    required_approvals: approvalsFor(rule, BigInt(intent.amount_base_units)),
     unchecked: rule.rolling_limits.map((l) => `rolling limit ${l.window_seconds}s`),
   };
 }

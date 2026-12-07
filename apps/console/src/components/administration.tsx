@@ -15,9 +15,11 @@
  * sends the record's `base_revision` and shows the server's refusal text
  * (403 missing capability or scope, 409 a newer revision or a blocked step,
  * 422 invalid input, 503 no custody connection) instead of a local guess.
- * Controls that need a custody capability the API does not offer yet
- * (administrative proposals, freeze, halt, signer roster, recovery drills,
- * API credentials, webhooks) are named as unsupported and send nothing.
+ * Cards made with {@link ApiCoverage} list, for one area, the custody API
+ * routes that are served (policy and destination proposals, configuration
+ * approvals, freeze, halt, webhooks; administrators sign them with their own
+ * keys outside this console) and what is still missing (signer roster,
+ * recovery drills, API-credential governance). They send nothing.
  * Route behavior is tested in `tests/console-routes.test.ts`; the pure
  * models behind diff, simulation, gaps and freshness in `tests/models.test.ts`.
  */
@@ -39,6 +41,16 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
   Table,
   TableBody,
@@ -218,17 +230,32 @@ function Notice({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-/** A capability the custody API does not expose: says so and names the endpoint it needs. */
-function Unsupported({ what, needs }: { what: string; needs: string[] }) {
+/**
+ * What the custody API serves for one area and what it still lacks. `served`
+ * routes need a signature this console does not hold (an administrator's or
+ * a designated responder's key), so the console shows them and sends
+ * nothing; `needs` are capabilities with no API route yet.
+ */
+function ApiCoverage({ what, served = [], needs }: { what: string; served?: string[]; needs: string[] }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base">{what}: not supported by the custody API yet</CardTitle>
+        <CardTitle className="text-base">{what}</CardTitle>
         <CardDescription>
-          No control is offered and nothing is sent. The console needs:
+          {served.length
+            ? "The custody API serves these routes. Each needs a signature from an administrator's or responder's own key, so this console shows them and sends nothing."
+            : "The custody API has no route for this yet. Nothing is sent."}
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-3">
+        {served.length > 0 && (
+          <ul className="list-disc space-y-1 pl-5 text-sm">
+            {served.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        )}
+        {served.length > 0 && needs.length > 0 && <p className="text-sm font-medium">Not served yet</p>}
         <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
           {needs.map((item) => (
             <li key={item}>{item}</li>
@@ -333,7 +360,7 @@ export function AdministrationView({
           administrator; the server refuses these requests regardless.
         </Notice>
       )}
-      {current?.id === "people" && <PeopleSection principal={principal} />}
+      {current?.id === "people" && <TeamView principal={principal} pending={false} />}
       {current?.id === "policies" && <PoliciesSection principal={principal} />}
       {current?.id === "signers" && <SignersSection principal={principal} />}
       {current?.id === "recovery" && <RecoverySection principal={principal} />}
@@ -463,7 +490,9 @@ function AdminChanges({
     });
   const reject = (change: AdminChange) =>
     void action.run(async () => {
-      const reason = window.prompt(`Why reject "${change.summary}"? (optional)`) ?? "";
+      const reason = window.prompt(`Why reject "${change.summary}"? (optional)`);
+      // Cancel or Escape returns null: keep the change pending.
+      if (reason === null) return "Rejection cancelled; the change is still pending.";
       await consoleApi(`admin-changes/${change.change_id}/reject`, "POST", { reason });
       changes.reload();
       return `Rejected: ${change.summary}.`;
@@ -574,7 +603,10 @@ function AdminChanges({
 }
 
 /** The signed-in person's sign-in passkeys, with Add a passkey. */
-function YourPasskeys({ count, onAdded }: { count: number; onAdded: () => void }) {
+function YourPasskeys() {
+  const mine = useConsole<{ count: number }>("passkeys");
+  const count = mine.data?.count ?? 0;
+  const onAdded = mine.reload;
   const action = useAction();
   const [password, setPassword] = useState("");
   return (
@@ -635,299 +667,410 @@ function YourPasskeys({ count, onAdded }: { count: number; onAdded: () => void }
   );
 }
 
-function PeopleSection({ principal }: { principal: Principal }) {
-  const people = useConsole<PersonView[]>("people");
-  const changes = useConsole<AdminChange[]>("admin-changes");
-  const manage = can(principal, "people.manage");
+/**
+ * Per-vault access picker: "All vaults" or any subset of the custody
+ * catalog's vaults. Falls back to a comma-separated field when the catalog
+ * cannot be read, so an admin is never stuck.
+ */
+function VaultPicker({ value, onChange, idPrefix }: { value: string[]; onChange: (next: string[]) => void; idPrefix: string }) {
+  const custody = useCustody(null, {});
+  const all = value.includes("*");
+  if (!custody.catalog)
+    return (
+      <div className="grid max-w-md gap-2">
+        <Label htmlFor={`${idPrefix}-text`}>Vault access (* for all, or comma-separated vault IDs)</Label>
+        <Input id={`${idPrefix}-text`} value={value.join(", ")} onChange={(e) => onChange(vaultList(e.target.value))} />
+      </div>
+    );
+  return (
+    <fieldset className="space-y-2">
+      <legend className="text-sm font-medium">Vault access</legend>
+      <div className="flex flex-wrap gap-x-4 gap-y-2">
+        <label htmlFor={`${idPrefix}-all`} className="flex items-center gap-2 text-sm">
+          <input id={`${idPrefix}-all`} type="checkbox" checked={all} onChange={(e) => onChange(e.target.checked ? ["*"] : [])} />
+          All vaults
+        </label>
+        {custody.catalog.vaults.map((v) => (
+          <label key={v.vault_id} htmlFor={`${idPrefix}-${v.vault_id}`} className="flex items-center gap-2 text-sm">
+            <input
+              id={`${idPrefix}-${v.vault_id}`}
+              type="checkbox"
+              disabled={all}
+              checked={all || value.includes(v.vault_id)}
+              onChange={(e) =>
+                onChange(e.target.checked ? [...value, v.vault_id] : value.filter((id) => id !== v.vault_id))
+              }
+            />
+            {v.display_name || v.vault_id}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+const statusLabel = (p: PersonView) =>
+  p.status === "invited"
+    ? p.invite_expires_at && p.invite_expires_at < nowSeconds()
+      ? "Invitation expired"
+      : "Invited"
+    : p.status === "active"
+      ? p.locked_until > nowSeconds()
+        ? "Locked"
+        : "Active"
+      : "Offboarded";
+
+/**
+ * Offboard one person: end sessions and revoke console passkeys (disable),
+ * then propose retiring their custody approval key, which applies only when
+ * the administrative quorum signs it. Typing the username confirms.
+ */
+function OffboardDialog({ person, open, onOpenChange, onDone }: { person: PersonView; open: boolean; onOpenChange: (open: boolean) => void; onDone: () => void }) {
+  const action = useAction();
+  const [typed, setTyped] = useState("");
+  return (
+    <AlertDialog open={open} onOpenChange={(o) => (setTyped(""), onOpenChange(o))}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Offboard {person.display_name}?</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-2 text-sm">
+              <p>{person.roles.map((r) => roleLabels[r]).join(" + ")}, {person.vaults.includes("*") ? "all vaults" : person.vaults.join(", ")}. This will:</p>
+              <ul className="list-disc space-y-1 pl-5">
+                <li>End {person.active_sessions} console session{person.active_sessions === 1 ? "" : "s"} and revoke {person.passkeys} sign-in passkey{person.passkeys === 1 ? "" : "s"}.</li>
+                <li>Propose retiring their custody approval key. It keeps working until 2 admins sign the retirement.</li>
+                <li>Keep their audit history.</li>
+              </ul>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <div className="grid gap-2">
+          <Label htmlFor="offboard-confirm">Type {person.username} to confirm</Label>
+          <Input id="offboard-confirm" autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
+        </div>
+        {action.status}
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <Button
+            variant="destructive"
+            disabled={typed !== person.username || action.busy}
+            onClick={() =>
+              void action.run(async () => {
+                const r = await consoleApi<{ sessions_revoked: number; passkeys_revoked: number }>(`people/${person.user_id}/disable`, "POST");
+                onDone();
+                const done = `Offboarded: ${r.sessions_revoked} sessions ended, ${r.passkeys_revoked} passkeys revoked.`;
+                try {
+                  const proposals = (await custodyRequest("approval-credentials/retirements", {
+                    method: "POST",
+                    body: { person_id: person.user_id, reason: `offboarded ${person.username}` },
+                  })) as { proposal_id: string }[];
+                  return `${done} Approval key retirement proposed (${proposals.map((p) => p.proposal_id).join(", ")}); it applies when 2 admins sign.`;
+                } catch (e) {
+                  return `${done} Approval key not retired: ${message(e)}`;
+                }
+              })
+            }
+          >
+            Offboard {person.display_name}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** Invite one person with roles and a per-vault access picker. */
+function InviteSheet({ open, onOpenChange, onInvited }: { open: boolean; onOpenChange: (open: boolean) => void; onInvited: () => void }) {
   const action = useAction();
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [inviteRoles, setInviteRoles] = useState<Role[]>(["viewer"]);
-  const [inviteVaults, setInviteVaults] = useState("*");
+  const [vaults, setVaults] = useState<string[]>(["*"]);
   const [code, setCode] = useState<{ username: string; code: string; expires: number } | null>(null);
-  const [selected, setSelected] = useState("");
-  const person = people.data?.find((p) => p.user_id === selected) ?? null;
+  return (
+    <Sheet open={open} onOpenChange={(o) => (o || setCode(null), onOpenChange(o))}>
+      <SheetContent className="overflow-y-auto sm:max-w-lg">
+        <SheetHeader>
+          <SheetTitle>Invite a person</SheetTitle>
+          <SheetDescription>
+            They create their own passkey when they accept. The code is shown once and expires in 24 hours. Admin is never
+            granted by invitation: invite them, then propose Admin for the quorum.
+          </SheetDescription>
+        </SheetHeader>
+        <form
+          className="space-y-4 px-4 pb-6"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void action.run(async () => {
+              const r = await consoleApi<{ invite_code: string; expires_at: number }>("people", "POST", {
+                username,
+                display_name: displayName,
+                roles: inviteRoles,
+                vaults,
+              });
+              setCode({ username, code: r.invite_code, expires: r.expires_at });
+              setUsername("");
+              setDisplayName("");
+              onInvited();
+              return `Invited ${username}.`;
+            });
+          }}
+        >
+          <div className="grid gap-2">
+            <Label htmlFor="invite-username">Username</Label>
+            <Input id="invite-username" required value={username} onChange={(e) => setUsername(e.target.value)} />
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="invite-name">Display name</Label>
+            <Input id="invite-name" required value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+          </div>
+          <RoleChoices value={inviteRoles} onChange={setInviteRoles} idPrefix="invite-role" />
+          <VaultPicker value={vaults} onChange={setVaults} idPrefix="invite-vault" />
+          <Button type="submit" disabled={action.busy || !vaults.length || !inviteRoles.length}>
+            Create invitation
+          </Button>
+          {action.status}
+          {code && (
+            <Alert>
+              <AlertTitle>One-time invitation code for {code.username}</AlertTitle>
+              <AlertDescription className="space-y-2">
+                <code className="block break-all rounded bg-muted p-2 font-mono text-sm">{code.code}</code>
+                <span>Expires {time(code.expires)}. It will not be shown again.</span>
+                <Button type="button" size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(code.code)}>
+                  <Copy aria-hidden="true" /> Copy code
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+        </form>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/** Edit one person's roles and vault access; granting or removing Admin becomes a quorum proposal. */
+function EditSheet({ person, principal, onOpenChange, onSaved }: { person: PersonView | null; principal: Principal; onOpenChange: (open: boolean) => void; onSaved: () => void }) {
+  const action = useAction();
   const [editRoles, setEditRoles] = useState<Role[]>([]);
-  const [editVaults, setEditVaults] = useState("");
+  const [vaults, setVaults] = useState<string[]>([]);
   useEffect(() => {
     if (person) {
       setEditRoles(person.roles);
-      setEditVaults(person.vaults.join(", "));
+      setVaults(person.vaults);
     }
   }, [person]);
-
-  if (people.error) return <Problem title="People unavailable">{people.error}</Problem>;
-  if (!people.data) return <p className="text-sm text-muted-foreground">Loading people…</p>;
-  const names = new Map(people.data.map((p) => [p.user_id, p.display_name]));
+  const adminChange = person ? person.roles.includes("security_admin") !== editRoles.includes("security_admin") : false;
   return (
-    <div className="space-y-6">
-      <AdminChanges principal={principal} changes={changes} names={names} onApplied={people.reload} />
-      <YourPasskeys count={people.data.find((p) => p.user_id === principal.user_id)?.passkeys ?? 0} onAdded={people.reload} />
-      <Card>
-        <CardHeader>
-          <CardTitle>Team & access</CardTitle>
-          <CardDescription>
-            Roles decide what each person can do in the console: Admin,
-            Proposer, Approver, Viewer or Auditor. Approving a transfer on
-            chain still needs that approver&apos;s own approval passkey. Hiding
-            a control is not enforcement; the server checks every request.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Table>
-            <TableCaption>{people.data.length} console accounts</TableCaption>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Person</TableHead>
-                <TableHead>Roles</TableHead>
-                <TableHead>Vault scope</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Passkeys</TableHead>
-                <TableHead>Sessions</TableHead>
-                <TableHead><span className="sr-only">Open</span></TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {people.data.map((p) => (
-                <TableRow key={p.user_id} aria-selected={p.user_id === selected}>
-                  <TableCell className="whitespace-normal">
-                    <div className="font-medium">{p.display_name}</div>
-                    <div className="text-xs text-muted-foreground">{p.username}</div>
-                  </TableCell>
-                  <TableCell className="whitespace-normal">{p.roles.map((r) => roleLabels[r]).join(" + ")}</TableCell>
-                  <TableCell className="whitespace-normal">{p.vaults.includes("*") ? "All vaults" : p.vaults.join(", ")}</TableCell>
-                  <TableCell className="whitespace-normal">
-                    <Badge
+    <Sheet open={person !== null} onOpenChange={onOpenChange}>
+      <SheetContent className="overflow-y-auto sm:max-w-lg">
+        {person && (
+          <>
+            <SheetHeader>
+              <SheetTitle>{person.display_name}</SheetTitle>
+              <SheetDescription>
+                Every authority this person holds, reviewed separately. Disabling sign-in cannot revoke signatures already issued.
+              </SheetDescription>
+            </SheetHeader>
+            <div className="space-y-6 px-4 pb-6">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Authority</TableHead>
+                    <TableHead>State</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {authorities(person).map((a) => (
+                    <TableRow key={a.row}>
+                      <TableCell className="whitespace-normal font-medium" title={a.detail}>{a.row}</TableCell>
+                      <TableCell className="whitespace-normal">
+                        <Badge variant="outline" className={a.tone ? tone[a.tone] : ""}>{a.state}</Badge>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+              {person.user_id === principal.user_id ? (
+                <p className="text-sm text-muted-foreground">Another admin must change your own roles or offboard you.</p>
+              ) : person.status !== "disabled" && can(principal, "people.manage") ? (
+                <form
+                  className="space-y-4"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void action.run(async () => {
+                      if (adminChange) {
+                        const change = await consoleApi<AdminChange>("admin-changes", "POST", { kind: "role", user_id: person.user_id, roles: editRoles, vaults });
+                        onSaved();
+                        return change.status === "applied"
+                          ? `${change.summary}: applied; you were the whole quorum.`
+                          : `${change.summary}: proposed. It applies after ${change.required} admins approve (yours counts as one).`;
+                      }
+                      await consoleApi(`people/${person.user_id}`, "PUT", { roles: editRoles, vaults });
+                      onSaved();
+                      return `Saved roles and vault access for ${person.display_name}.`;
+                    });
+                  }}
+                >
+                  <RoleChoices value={editRoles} onChange={setEditRoles} idPrefix="edit-role" />
+                  <VaultPicker value={vaults} onChange={setVaults} idPrefix="edit-vault" />
+                  {adminChange && (
+                    <Alert>
+                      <AlertTitle>Admin needs a quorum</AlertTitle>
+                      <AlertDescription>This becomes a pending change. A second admin approves it with a passkey.</AlertDescription>
+                    </Alert>
+                  )}
+                  <div className="flex flex-wrap gap-3">
+                    <Button type="submit" disabled={action.busy || !vaults.length}>{adminChange ? "Propose admin change" : "Save"}</Button>
+                    <Button
+                      type="button"
                       variant="outline"
-                      className={
-                        p.status === "active"
-                          ? tone.success
-                          : p.status === "invited"
-                            ? tone.attention
-                            : tone.danger
+                      disabled={action.busy}
+                      onClick={() =>
+                        void action.run(async () => {
+                          const r = await consoleApi<{ sessions_revoked: number }>(`people/${person.user_id}/revoke-sessions`, "POST");
+                          onSaved();
+                          return `Revoked ${r.sessions_revoked} console sessions. Other authorities are unchanged.`;
+                        })
                       }
                     >
-                      {p.status === "invited"
-                        ? p.invite_expires_at && p.invite_expires_at < nowSeconds()
-                          ? "Invitation expired"
-                          : "Invited"
-                        : p.status === "active"
-                          ? p.locked_until > nowSeconds()
-                            ? "Locked"
-                            : "Active"
-                          : "Offboarded"}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="whitespace-normal">{p.passkeys}</TableCell>
-                  <TableCell className="whitespace-normal">{p.active_sessions}</TableCell>
-                  <TableCell className="whitespace-normal">
-                    <Button size="sm" variant="outline" aria-label={`Review access for ${p.display_name}`} onClick={() => setSelected(p.user_id)}>
-                      Review access
+                      Revoke sessions
                     </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </CardContent>
-      </Card>
+                  </div>
+                  {action.status}
+                </form>
+              ) : null}
+            </div>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
 
-      {action.status}
-
-      {person && (
+/**
+ * Team & access (`/team`, `/team/pending`). Every signed-in member sees
+ * their own passkeys; people with `admin.read` also see the team, and those
+ * with `people.manage` invite, edit and offboard. `/team/pending` lists the
+ * admin changes waiting for a quorum. The server enforces each rule.
+ */
+export function TeamView({ principal, pending }: { principal: Principal; pending: boolean }) {
+  const readTeam = can(principal, "admin.read");
+  const manage = can(principal, "people.manage");
+  const people = useConsole<PersonView[]>("people", readTeam);
+  const changes = useConsole<AdminChange[]>("admin-changes", readTeam);
+  const [inviting, setInviting] = useState(false);
+  const [editing, setEditing] = useState("");
+  const [offboarding, setOffboarding] = useState("");
+  const waiting = changes.data?.filter((c) => c.status === "pending") ?? [];
+  const names = new Map((people.data ?? []).map((p) => [p.user_id, p.display_name]));
+  const reload = () => (people.reload(), changes.reload());
+  const header = (
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="space-y-1">
+        {pending && <h2 className="font-heading text-2xl">Pending admin changes</h2>}
+        <p className="max-w-2xl text-muted-foreground">
+          {pending
+            ? "Changes take effect after 2 admins approve, each with a passkey. The person being changed cannot approve."
+            : `${people.data ? `${people.data.length} people. ` : ""}Console roles decide what each person can do here; approving on chain still needs the approver's own key.`}
+        </p>
+      </div>
+      {readTeam && (
+        <div className="flex flex-wrap gap-2">
+          {pending ? (
+            <Button asChild variant="outline"><Link href="/team">Back to team</Link></Button>
+          ) : (
+            <Button asChild variant="outline"><Link href="/team/pending">Pending changes ({waiting.length})</Link></Button>
+          )}
+          {manage && !pending && <Button onClick={() => setInviting(true)}>Invite person</Button>}
+        </div>
+      )}
+    </div>
+  );
+  if (pending)
+    return (
+      <div className="space-y-6">
+        {header}
+        {readTeam ? <AdminChanges principal={principal} changes={changes} names={names} onApplied={people.reload} /> : <Notice title="Read-only">Pending admin changes are visible to admins and auditors.</Notice>}
+      </div>
+    );
+  const editPerson = people.data?.find((p) => p.user_id === editing) ?? null;
+  const offPerson = people.data?.find((p) => p.user_id === offboarding) ?? null;
+  return (
+    <div className="space-y-6">
+      {header}
+      {waiting.length > 0 && (
+        <Alert>
+          <AlertTitle>{waiting.length} admin change{waiting.length === 1 ? " is" : "s are"} waiting</AlertTitle>
+          <AlertDescription>
+            {waiting.map((c) => `${c.summary} (${c.approvals.length} of ${c.required})`).join(". ")}.{" "}
+            <Link className="underline underline-offset-4" href="/team/pending">Review</Link>
+          </AlertDescription>
+        </Alert>
+      )}
+      {readTeam && people.error && <Problem title="People unavailable">{people.error}</Problem>}
+      {readTeam && people.data && (
         <Card>
-          <CardHeader>
-            <CardTitle className="text-base">
-              {person.display_name}: every authority, reviewed separately
-            </CardTitle>
-            <CardDescription>
-              Logging out or disabling sign-in cannot revoke signatures already
-              issued. This page never reports all access removed while another
-              authority may remain.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-6">
+          <CardContent>
             <Table>
+              <TableCaption>{people.data.length} console accounts</TableCaption>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Authority</TableHead>
-                  <TableHead>State</TableHead>
-                  <TableHead>What to do</TableHead>
+                  <TableHead>Person</TableHead>
+                  <TableHead>Role</TableHead>
+                  <TableHead>Vaults</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Passkeys</TableHead>
+                  <TableHead><span className="sr-only">Actions</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {authorities(person).map((a) => (
-                  <TableRow key={a.row}>
-                    <TableCell className="whitespace-normal font-medium">{a.row}</TableCell>
+                {people.data.map((p) => (
+                  <TableRow key={p.user_id}>
                     <TableCell className="whitespace-normal">
-                      <Badge variant="outline" className={a.tone ? tone[a.tone] : ""}>
-                        {a.state}
+                      <div className="font-medium">{p.display_name}</div>
+                      <div className="text-xs text-muted-foreground">{p.username}</div>
+                    </TableCell>
+                    <TableCell className="whitespace-normal">{p.roles.map((r) => roleLabels[r]).join(" + ")}</TableCell>
+                    <TableCell className="whitespace-normal">{p.vaults.includes("*") ? "All vaults" : p.vaults.join(", ")}</TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className={p.status === "active" ? tone.success : p.status === "invited" ? tone.attention : ""}>
+                        {statusLabel(p)}
                       </Badge>
                     </TableCell>
-                    <TableCell className="whitespace-normal text-sm text-muted-foreground">{a.detail}</TableCell>
+                    <TableCell>{p.passkeys}</TableCell>
+                    <TableCell className="text-right">
+                      {p.status === "disabled" ? (
+                        <span className="text-sm text-muted-foreground">Record kept</span>
+                      ) : (
+                        <div className="flex justify-end gap-2">
+                          <Button size="sm" variant="ghost" aria-label={`Edit ${p.display_name}`} onClick={() => setEditing(p.user_id)}>Edit</Button>
+                          {manage && p.user_id !== principal.user_id && (
+                            <Button size="sm" variant="ghost" aria-label={`${p.status === "invited" ? "Revoke" : "Offboard"} ${p.display_name}`} onClick={() => setOffboarding(p.user_id)}>
+                              {p.status === "invited" ? "Revoke" : "Offboard"}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
-            {manage && person.user_id !== principal.user_id && person.status !== "disabled" && (
-              <form
-                className="space-y-4"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void action.run(async () => {
-                    if (person.roles.includes("security_admin") !== editRoles.includes("security_admin")) {
-                      const change = await consoleApi<AdminChange>("admin-changes", "POST", {
-                        kind: "role",
-                        user_id: person.user_id,
-                        roles: editRoles,
-                        vaults: vaultList(editVaults),
-                      });
-                      people.reload();
-                      changes.reload();
-                      return change.status === "applied"
-                        ? `${change.summary}: applied; you were the whole quorum.`
-                        : `${change.summary}: proposed. It applies after ${change.required} of the admins approve (your proposal counts as one).`;
-                    }
-                    await consoleApi(`people/${person.user_id}`, "PUT", {
-                      roles: editRoles,
-                      vaults: vaultList(editVaults),
-                    });
-                    people.reload();
-                    return `Saved roles and scope for ${person.display_name}; they apply on that person's next request.`;
-                  });
-                }}
-              >
-                <RoleChoices value={editRoles} onChange={setEditRoles} idPrefix="edit-role" />
-                <div className="max-w-md space-y-2">
-                  <Label htmlFor="edit-vaults">Vault scope (* for all, or comma-separated vault IDs)</Label>
-                  <Input id="edit-vaults" value={editVaults} onChange={(e) => setEditVaults(e.target.value)} />
-                </div>
-                <div className="flex flex-wrap gap-3">
-                  <Button type="submit" disabled={action.busy}>
-                    {person.roles.includes("security_admin") !== editRoles.includes("security_admin")
-                      ? "Propose admin change"
-                      : "Save roles and scope"}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={action.busy}
-                    onClick={() =>
-                      void action.run(async () => {
-                        const r = await consoleApi<{ sessions_revoked: number }>(
-                          `people/${person.user_id}/revoke-sessions`,
-                          "POST",
-                        );
-                        people.reload();
-                        return `Revoked ${r.sessions_revoked} console sessions. Other authorities are unchanged.`;
-                      })
-                    }
-                  >
-                    Revoke console sessions
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    disabled={action.busy}
-                    onClick={() => {
-                      if (
-                        !window.confirm(
-                          `Offboard ${person.display_name}? This ends their sessions, blocks sign-in and revokes their console passkeys. Their custody approval passkey stays enrolled until the admin quorum retires it.`,
-                        )
-                      )
-                        return;
-                      void action.run(async () => {
-                        const r = await consoleApi<{ sessions_revoked: number; passkeys_revoked: number }>(
-                          `people/${person.user_id}/disable`,
-                          "POST",
-                        );
-                        people.reload();
-                        return `Offboarded ${person.display_name}: ${r.sessions_revoked} sessions ended, ${r.passkeys_revoked} passkeys revoked. Retire their custody approval passkey next.`;
-                      });
-                    }}
-                  >
-                    Offboard
-                  </Button>
-                </div>
-              </form>
-            )}
-            {person.user_id === principal.user_id && (
-              <p className="text-sm text-muted-foreground">
-                Another security administrator must change your own roles or disable your account.
-              </p>
-            )}
           </CardContent>
         </Card>
       )}
-
-      {manage ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Invite a person</CardTitle>
-            <CardDescription>
-              The invitation code is shown once and expires in 24 hours.
-              Deliver it out of band. Enrolling a login grants no approval or
-              administrative credential.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              className="space-y-4"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void action.run(async () => {
-                  const r = await consoleApi<{ invite_code: string; expires_at: number }>("people", "POST", {
-                    username,
-                    display_name: displayName,
-                    roles: inviteRoles,
-                    vaults: vaultList(inviteVaults),
-                  });
-                  setCode({ username, code: r.invite_code, expires: r.expires_at });
-                  setUsername("");
-                  setDisplayName("");
-                  people.reload();
-                  return `Invited ${username}.`;
-                });
-              }}
-            >
-              <div className="grid gap-4 md:grid-cols-3">
-                <div className="space-y-2">
-                  <Label htmlFor="invite-username">Username</Label>
-                  <Input id="invite-username" required value={username} onChange={(e) => setUsername(e.target.value)} />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="invite-name">Display name</Label>
-                  <Input id="invite-name" required value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="invite-vaults">Vault scope</Label>
-                  <Input id="invite-vaults" value={inviteVaults} onChange={(e) => setInviteVaults(e.target.value)} />
-                </div>
-              </div>
-              <RoleChoices value={inviteRoles} onChange={setInviteRoles} idPrefix="invite-role" />
-              <Button type="submit" disabled={action.busy}>Create invitation</Button>
-            </form>
-            {code && (
-              <Alert className="mt-4">
-                <AlertTitle>One-time invitation code for {code.username}</AlertTitle>
-                <AlertDescription className="space-y-2">
-                  <code className="block break-all rounded bg-muted p-2 font-mono text-sm">{code.code}</code>
-                  <span>
-                    Expires {time(code.expires)}. It is not stored in readable
-                    form and will not be shown again.
-                  </span>
-                  <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(code.code)}>
-                    <Copy aria-hidden="true" /> Copy code
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            )}
-          </CardContent>
-        </Card>
-      ) : (
-        <Notice title="Read-only">
-          Inviting and changing people needs the security administrator role.
+      {readTeam && !people.data && !people.error && <p className="text-sm text-muted-foreground">Loading people…</p>}
+      <YourPasskeys />
+      {!readTeam && (
+        <Notice title="Your access">
+          You are {principal.roles.map((r) => roleLabels[r]).join(" + ")} on{" "}
+          {principal.vaults.includes("*") ? "all vaults" : principal.vaults.join(", ")}. Admins and auditors see the team.
         </Notice>
+      )}
+      {manage && <InviteSheet open={inviting} onOpenChange={setInviting} onInvited={people.reload} />}
+      <EditSheet person={editPerson} principal={principal} onOpenChange={(o) => o || setEditing("")} onSaved={reload} />
+      {offPerson && (
+        <OffboardDialog person={offPerson} open onOpenChange={(o) => o || setOffboarding("")} onDone={people.reload} />
       )}
     </div>
   );
@@ -1279,9 +1422,11 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                   Propose to administrative quorum
                 </Button>
                 <p id="propose-reason" className="w-full text-xs text-muted-foreground">
-                  Unsupported: the custody API has no administrative proposal
-                  endpoint, so a draft cannot be submitted for quorum,
-                  verified or activated from here.
+                  The custody API accepts this as POST /v1/policies/proposals;
+                  administrators then sign its signed_hash with their own keys
+                  at /v1/configuration-proposals/{"{id}"}/approvals. This console
+                  does not forward policy proposals yet, so submit the bundle
+                  with an administer credential.
                 </p>
               </div>
             )}
@@ -1378,13 +1523,16 @@ function SignersSection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
-      <Unsupported
-        what="Signer roster, emergency freeze and domain halt"
+      <ApiCoverage
+        what="Signer roster, emergency freeze and halt"
+        served={[
+          "POST /v1/vaults/{id}/freeze: freeze one vault with a designated responder's signature; returns the commit sequence",
+          "POST /v1/halt: halt new issuance in every vault, same signature",
+          "POST /v1/vaults/{id}/unfreeze and /v1/halt/lift: lift with the administrative quorum's signatures",
+        ]}
         needs={[
           "GET signer status per domain: generation, approved build, connectivity and halt state",
-          "POST freeze for a vault or global scope with reason, returning the ordered commit point",
-          "POST domain halt request and status (the halt itself stays domain-local)",
-          "Unfreeze through the administrative quorum with an activation receipt",
+          "Signer-domain halt request and status (the halt itself stays domain-local)",
         ]}
       />
     </div>
@@ -1448,8 +1596,11 @@ function RecoverySection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
-      <Unsupported
+      <ApiCoverage
         what="Recovery drills and supported recovery"
+        served={[
+          "POST /v1/recovery-ceremonies/proposals: authorize a recovery, share replacement or rotation ceremony through the administrative quorum",
+        ]}
         needs={[
           "GET recovery profile per domain: supported loss classes and backend capabilities",
           "Drill records with fenced-environment checkpoint and generation comparison",
@@ -1504,12 +1655,15 @@ function IntegrationsSection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
-      <Unsupported
+      <ApiCoverage
         what="API credentials and webhooks"
+        served={[
+          "POST /v1/webhooks and GET /v1/webhooks/{id}: signed lifecycle events in sequence order, with the last acknowledged sequence (audit credential)",
+        ]}
         needs={[
           "Governed creation of scoped, expiring API credentials with request/observe/approve/admin capabilities",
           "Credential inventory with expiry and revocation",
-          "Webhook endpoints: event kinds, signing-key version, delivery attempts, last acknowledged sequence, replay range",
+          "Webhook delivery attempts and replay range in the console",
         ]}
       />
     </div>
@@ -1970,7 +2124,7 @@ type AuditView = {
  * Custody proposals, approvals and signing are in the custody event log
  * (Activity); console-side proposals and approvals are recorded here too.
  */
-function AuditSection() {
+export function AuditSection() {
   const [actor, setActor] = useState("");
   const [kind, setKind] = useState("");
   const query = new URLSearchParams({ ...(actor ? { actor } : {}), ...(kind ? { action: kind } : {}) }).toString();
@@ -1983,7 +2137,7 @@ function AuditSection() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Audit log</CardTitle>
+        <CardTitle>Records</CardTitle>
         <CardDescription>
           Every member, role, passkey, admin change, policy draft, custody
           request, case and migration action in this console, newest first.

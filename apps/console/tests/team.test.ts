@@ -346,3 +346,29 @@ test("admin change needs quorum: an offboarded admin's earlier vote no longer co
   assert.equal(approved.body.status, "pending", "Naman's vote no longer counts, so one more admin must approve");
   assert.ok(!(await people(call, priya)).find((p) => p.user_id === viewerId)!.roles.includes("security_admin"));
 });
+
+test("offboarded member's passkey refused: retiring their custody approval key needs an admin and an offboarded person", async (t) => {
+  const directory = state(t);
+  const admin = signIn(directory, ["security_admin"]);
+  const viewer = signIn(directory, ["viewer"]);
+  const approver = signIn(directory, ["business_approver"]);
+  const call = consoleCall(directory);
+  const approverId = ((await call("session", "GET", undefined, approver)).body.principal as { user_id: string }).user_id;
+  const env = { OIC_CONSOLE_CUSTODY_ORIGIN: "http://127.0.0.1:1", OIC_CONSOLE_CUSTODY_TOKEN: "t", OIC_CONSOLE_STATE_DIR: directory };
+  const retire = (cookie: string) =>
+    handleCustody(
+      new Request("http://localhost:4174/custody-api/v1/approval-credentials/retirements", {
+        method: "POST",
+        headers: { host: "localhost:4174", "x-oic-console": "1", "content-type": "application/json", cookie },
+        body: JSON.stringify({ person_id: approverId, reason: "offboarded" }),
+      }),
+      env,
+    );
+  assert.equal((await retire(viewer)).status, 403, "only people.manage may propose a retirement");
+  assert.equal((await retire(admin)).status, 409, "the person must be offboarded in the console first");
+  assert.equal((await call(`people/${approverId}/disable`, "POST", {}, admin)).status, 200);
+  // Offboarded: the console's checks pass and the request goes upstream
+  // (unreachable here, so the outcome is reported unknown).
+  const forwarded = await retire(admin);
+  assert.ok(![403, 409, 400].includes(forwarded.status), String(forwarded.status));
+});
