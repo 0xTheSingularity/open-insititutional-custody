@@ -204,25 +204,28 @@ test-money trial, not production or complete RFC004 acceptance.
 - Filter saved inventory and export public metadata, provenance and blockers as
   unsigned JSON.
 - Inspect explicit production blockers with no override.
-- Choose Light, Dark or System from the header's Appearance menu. System is the
+- Choose Dark, Light or System from the header's Appearance menu. Dark is the
   default; explicit choices persist in this browser, independently of workspace
   state. System follows changes to the operating system's color preference.
 
 ## Appearance
 
-Components remain shadcn/ui. The visual reference is the live
-[Singularity product UI](https://the-singularity-ui-kappa.vercel.app/): an open
-canvas, quiet dividers, rounded panels, 8px button corners and neutral actions.
-Light mode uses white surfaces; dark mode uses warm charcoal with off-white
-text. Separate success/warning text, surface and border tokens retain status
-meaning. Selected navigation uses a filled background and `aria-current`;
-status labels and icons do not rely on color alone.
+Components are shadcn/ui generated from preset `b6nq9FmNO4` (style
+`radix-rhea`, base color `olive`, Hugeicons). Re-apply it with
+`npx shadcn@4.24.1 init --preset b6nq9FmNO4 --force`. Dark mode is the default.
+Tokens live in `src/app/globals.css`: olive neutrals, an emerald `--primary`,
+`--radius: 0.625rem`, and separate success/warning text, surface and border
+tokens that keep status meaning. Keep screens quiet: prefer spacing over
+borders, one accent color, and the Tailwind type scale (`text-sm` body,
+`text-base`/`text-lg`/`text-2xl` headings in `font-heading`). Selected
+navigation uses a filled background and `aria-current`; status labels and
+icons do not rely on color alone.
 
-Clash Grotesk headings and the star mark are self-hosted under `public/`, from
-the Singularity design repository (`brand/dist/brand/fonts/clash-grotesk-var.woff2`
-and `brand/dist/brand/logo/mark.svg`). Body text uses system sans-serif;
-identifiers and exact quantities use system monospace. No Atlaskit components,
-external font requests or additional UI library are used.
+Headings use Montserrat and body text IBM Plex Sans; `next/font/google`
+downloads both at build time and serves them from this origin, so the browser
+makes no external font request (the build needs network access once).
+Identifiers and exact quantities use system monospace. The star mark is
+self-hosted under `public/brand/`.
 
 `next-themes` sets the class before hydration using the request's CSP nonce.
 Theme choice is stored under `oic-color-theme` in browser local storage. It never
