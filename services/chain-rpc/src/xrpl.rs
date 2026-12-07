@@ -540,7 +540,9 @@ impl BlockSource for XrplRpcClient {
 ///
 /// Per transaction, whatever its type or result:
 ///
-/// * index 0: the fee charged to `Account` (`Fee`, `XrplAccountRootDelta`);
+/// * index 0: the fee charged to `Account` (`Fee`, `XrplAccountRootDelta`):
+///   the declared `Fee`, except for a `tec` result, where it is the
+///   sender's XRP loss capped at `Fee` (`tecINSUFF_FEE` charges what is left);
 /// * index 1: `Account`'s XRP change excluding the fee, outbound or inbound
 ///   by its sign, counterparty `Destination` when there is one;
 /// * index 2: `Destination`'s XRP change, counterparty `Account`
@@ -568,7 +570,16 @@ pub fn ledger_effects(txs: &[Value]) -> OicResult<Vec<ChainEffect>> {
         let is_payment = tx["TransactionType"].as_str() == Some("Payment");
         let mut deltas = xrp_deltas(&t["meta"])?;
         let mut take = |a: &[u8; 20]| deltas.iter().position(|(x, _)| x == a).map(|i| deltas.remove(i).1).unwrap_or(0);
-        let account_delta = take(&account).checked_add(i128::from(fee)).ok_or_else(|| OicError::unverifiable("XRP arithmetic overflow"))?;
+        let raw = take(&account);
+        // A `tec` result applies nothing but the fee, and `tecINSUFF_FEE`
+        // destroys whatever balance is left, which can be less than `Fee`:
+        // the charged fee is the sender's XRP loss, capped at `Fee`.
+        let fee = if str_field(&t["meta"], "TransactionResult")?.starts_with("tec") {
+            u64::try_from(raw.clamp(-i128::from(fee), 0).unsigned_abs()).expect("bounded by the declared fee")
+        } else {
+            fee
+        };
+        let account_delta = raw.checked_add(i128::from(fee)).ok_or_else(|| OicError::unverifiable("XRP arithmetic overflow"))?;
         let dest_delta = match &destination {
             Some(d) if *d != account => take(d),
             _ => 0,
@@ -614,14 +625,17 @@ fn xrp_deltas(meta: &Value) -> OicResult<Vec<([u8; 20], i128)>> {
         if body["LedgerEntryType"].as_str() != Some("AccountRoot") {
             continue;
         }
-        let (fields, previous) = match kind.as_str() {
-            "CreatedNode" => (&body["NewFields"], Some(0)),
-            "ModifiedNode" | "DeletedNode" => (&body["FinalFields"], native_drops(&body["PreviousFields"]["Balance"])?),
+        // rippled omits default-valued fields from `NewFields`, so a created
+        // AccountRoot holding no XRP (an AMM of two issued currencies) has
+        // no `Balance`: that is zero, not malformed metadata.
+        let (fields, previous, now) = match kind.as_str() {
+            "CreatedNode" => (&body["NewFields"], Some(0), native_drops(&body["NewFields"]["Balance"])?.unwrap_or(0)),
+            "ModifiedNode" | "DeletedNode" => (&body["FinalFields"], native_drops(&body["PreviousFields"]["Balance"])?, drops_field(&body["FinalFields"], "Balance")?),
             other => return Err(OicError::stale_evidence(format!("unknown affected node kind `{other}`"))),
         };
         let Some(previous) = previous else { continue };
         let account = decode_classic(str_field(fields, "Account")?)?;
-        let delta = i128::from(drops_field(fields, "Balance")?) - i128::from(previous);
+        let delta = i128::from(now) - i128::from(previous);
         if delta != 0 {
             out.push((account, delta));
         }

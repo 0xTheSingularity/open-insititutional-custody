@@ -151,6 +151,30 @@ fn xrpl_ledger_effects_match_the_simulator_source() {
         ],
         "no fictitious XRP debit against the sender"
     );
+    // tecINSUFF_FEE: 50 drops left, Fee 100. The charge is the 50 destroyed,
+    // with no fictitious receipt of the difference.
+    let insuff = json!({
+        "hash": "12".repeat(32),
+        "tx_json": { "TransactionType": "Payment", "Account": encode_classic(&me), "Destination": encode_classic(&other), "Fee": "100", "DeliverMax": "1" },
+        "meta": { "TransactionResult": "tecINSUFF_FEE", "AffectedNodes": [account_root(&me, 50, 0)] },
+    });
+    // A token/token AMM's AccountRoot is created with no `Balance` field.
+    let amm = sim::account_of(&SigningKey::from_bytes(&[0x44; 32]));
+    let amm_create = json!({
+        "hash": "34".repeat(32),
+        "tx_json": { "TransactionType": "AMMCreate", "Account": encode_classic(&maker), "Fee": "10" },
+        "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [
+            { "CreatedNode": { "LedgerEntryType": "AccountRoot", "NewFields": { "Account": encode_classic(&amm), "Sequence": 1 } } },
+            account_root(&maker, 43_000_000, 42_999_990),
+        ] },
+    });
+    let more = ledger_effects(&[insuff, amm_create]).unwrap();
+    assert_eq!(
+        more.iter().map(|e| (e.index, e.address.as_slice().to_vec(), e.kind.clone(), e.amount.0)).collect::<Vec<_>>(),
+        vec![(0, me.to_vec(), EffectKind::Fee, 50), (0, maker.to_vec(), EffectKind::Fee, 10)],
+        "the charged fee only; the empty AMM account adds nothing and does not stall the ledger"
+    );
+
     // Every account's legs sum to its AccountRoot change.
     let net = |a: &[u8; 20]| effects.iter().filter(|e| e.address.as_slice() == a).map(|e| if e.direction == MovementDirection::Inbound { e.amount.0 as i128 } else { -(e.amount.0 as i128) }).sum::<i128>();
     assert_eq!((net(&me), net(&other), net(&maker)), (-10, 7_000_000, -7_000_000));
