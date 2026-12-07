@@ -75,6 +75,13 @@ enum Command {
         enable_faults: bool,
         #[arg(long)]
         fail_after_release: bool,
+        /// Also serve the browser approver on this loopback address, a
+        /// separate origin from the console (for example 127.0.0.1:8788).
+        #[arg(long, requires = "approver_web")]
+        approver_listen: Option<SocketAddr>,
+        /// The bundle built by scripts/local-stack/build-approval-web.sh.
+        #[arg(long)]
+        approver_web: Option<PathBuf>,
     },
 }
 #[tokio::main]
@@ -202,10 +209,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ready_file,
             enable_faults,
             fail_after_release,
+            approver_listen,
+            approver_web,
         } => {
-            if !listen.ip().is_loopback() {
+            if !listen.ip().is_loopback() || approver_listen.is_some_and(|a| !a.ip().is_loopback()) {
                 return Err("development server binds loopback only".into());
             }
+            let install = std::fs::canonicalize(&state)?.parent().ok_or("state directory has no parent")?.to_path_buf();
             let stack = tokio::task::spawn_blocking(move || Stack::open(&state, enable_faults, fail_after_release)).await??;
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let addr = listener.local_addr()?;
@@ -218,6 +228,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
             println!("Listening at http://{addr}; all routes require scoped credentials. {}", oic_service_local_stack::AUDIT_NOTICE);
+            if let (Some(a), Some(web)) = (approver_listen, approver_web) {
+                let listener = tokio::net::TcpListener::bind(a).await?;
+                let a = listener.local_addr()?;
+                let router = oic_service_local_stack::approver::router(oic_service_local_stack::approver::ApproverOrigin {
+                    web,
+                    install,
+                    stack: format!("http://{addr}"),
+                    origin: format!("http://{a}"),
+                })
+                .map_err(|e| e.to_string())?;
+                println!("Browser approver at http://{a}/ (separate origin from the console).");
+                tokio::spawn(async move { axum::serve(listener, router).await });
+            }
             axum::serve(listener, stack.router())
                 .with_graceful_shutdown(async {
                     let mut term =

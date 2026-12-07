@@ -12,6 +12,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "oic-approve"
 path = "src/main.rs"
+required-features = ["envelope"]
+
+[features]
+# `inspect-envelope` needs oic-signer, which pulls in the native consensus
+# runtime. Build with --no-default-features for wasm32 (the browser approver).
+default = ["envelope"]
+envelope = ["dep:oic-signer"]
 
 [dependencies]
 oic-domain-types = { workspace = true }
@@ -19,9 +26,10 @@ oic-policy-kernel = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
 oic-approval-verifier = { workspace = true }
 oic-authorization-state = { workspace = true }
-oic-signer = { workspace = true }
+oic-signer = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -37,3 +45,7 @@ rand = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 k256 = { workspace = true }
 tempfile = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser approver: rand_core 0.6 needs a real browser CSPRNG.
+getrandom = { version = "=0.2.17", features = ["js"] }

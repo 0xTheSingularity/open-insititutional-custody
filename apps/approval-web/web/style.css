@@ -1,0 +1,53 @@
+/* Preset b6nq9FmNO4 dark tokens (apps/console globals.css). No web fonts:
+   the approver origin's CSP loads nothing from other origins. */
+:root {
+  color-scheme: dark;
+  --background: oklch(0.153 0.006 107.1);
+  --foreground: oklch(0.988 0.003 106.5);
+  --card: oklch(0.228 0.013 107.4);
+  --primary: oklch(0.432 0.095 166.913);
+  --primary-foreground: oklch(0.979 0.021 166.113);
+  --muted-foreground: oklch(0.737 0.021 106.9);
+  --destructive: oklch(0.704 0.191 22.216);
+  --success: #8bcead;
+  --warning: #edbb87;
+  --warning-surface: #29241d;
+  --warning-border: #796249;
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.58 0.031 107.3);
+  font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--foreground); line-height: 1.5; }
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 56px; padding: 6px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
+.notice { margin: 0; padding: 8px 24px; background: var(--warning-surface); border-bottom: 1px solid var(--warning-border); color: var(--warning); font-size: 14px; }
+main { max-width: 720px; margin: 0 auto; padding: 32px 24px 64px; }
+h1 { font-family: Montserrat, ui-sans-serif, system-ui, sans-serif; font-weight: 500; font-size: 32px; margin: 0 0 8px; }
+h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.lead, .hint { color: var(--muted-foreground); }
+.hint { font-size: 13px; margin: 8px 0 0; }
+.card { background: var(--card); border-radius: 20px; padding: 20px; margin-top: 24px; box-shadow: 0 0 0 1px var(--border); }
+.row { display: flex; gap: 8px; align-items: center; }
+.spread { justify-content: space-between; flex-wrap: wrap; }
+label { display: block; font-size: 14px; font-weight: 500; margin: 12px 0 6px; }
+label.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; }
+input:not([type=checkbox]) { flex: 1; width: 100%; height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--input); background: transparent; color: inherit; font: inherit; }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+button { height: 40px; padding: 0 18px; border: 0; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font: inherit; font-weight: 500; cursor: pointer; }
+form button { margin-top: 16px; width: 100%; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+dl { display: grid; grid-template-columns: minmax(8rem, 12rem) 1fr; gap: 8px 16px; margin: 16px 0 0; }
+dt { color: var(--muted-foreground); font-size: 14px; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.mono { font-family: ui-monospace, monospace; font-size: 13px; }
+.badge { display: inline-flex; align-items: center; height: 28px; padding: 0 12px; border-radius: 999px; box-shadow: 0 0 0 1px var(--border); font-size: 13px; }
+.badge.warn { color: var(--warning); }
+.badge.bad, #status.bad { color: var(--destructive); }
+#status.ok { color: var(--success); }
+#status { margin: 16px 0 0; min-height: 1.5em; }
+@media (max-width: 560px) {
+  dl { grid-template-columns: 1fr; gap: 2px; }
+  dd { margin-bottom: 8px; }
+  .bar, .notice { padding-left: 16px; padding-right: 16px; }
+}

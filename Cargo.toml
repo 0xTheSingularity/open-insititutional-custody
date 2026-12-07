@@ -46,6 +46,7 @@ members = [
     "services/node-runner",
     "apps/independent-approval-client",
     "apps/approver-client",
+    "apps/approval-web",
     "cli/oic",
 ]
 

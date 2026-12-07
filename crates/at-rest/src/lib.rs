@@ -44,6 +44,9 @@ use chacha20poly1305::{
 use oic_domain_types::{ErrorCode, OicError, OicResult};
 use rand::RngCore as _;
 use std::io::Write as _;
+// File keys need Unix modes; wasm32 builds (the browser approver) use
+// only the sealing types and never create or load a key file.
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -124,13 +127,17 @@ impl AtRestKey {
     /// Refuses (`Conflict`) if the file already exists, so a running node's
     /// key is never overwritten. Write or `fsync` failures return
     /// `Internal`. See `key_files_are_private_never_overwritten_and_round_trip`.
+    #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
     pub fn create(path: impl AsRef<Path>) -> OicResult<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        #[cfg(not(unix))]
+        return Err(OicError::unsupported("at-rest key files need a Unix file mode"));
+        let mut file = options
             .open(path)
             .map_err(|e| OicError::new(ErrorCode::Conflict, format!("at-rest key not created: {}", e.kind())))?;
         file.write_all(bytes.as_ref())
@@ -143,9 +150,13 @@ impl AtRestKey {
     /// not exactly 32 bytes or that group/other may access (`InvalidRequest`);
     /// a missing or unreadable file returns `RecoveryRequired`. See
     /// `key_files_are_private_never_overwritten_and_round_trip`.
+    #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
     pub fn load(path: impl AsRef<Path>) -> OicResult<Self> {
         let path = path.as_ref();
         let metadata = std::fs::metadata(path).map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("at-rest key unreadable: {}", e.kind())))?;
+        #[cfg(not(unix))]
+        return Err(OicError::unsupported("at-rest key files need a Unix file mode"));
+        #[cfg(unix)]
         if metadata.permissions().mode() & 0o077 != 0 {
             return Err(OicError::invalid_request("at-rest key file must not be readable by group or other"));
         }
