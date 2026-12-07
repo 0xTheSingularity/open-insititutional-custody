@@ -3,21 +3,30 @@
 //! Bitcoin chain adapter for Open Institutional Custody (RFC 0001 §8, §11.1).
 //! It turns an approved native-BTC transfer intent into a BIP-174 PSBT,
 //! verifies that PSBT inside the signer against chain evidence, derives one
-//! BIP-143 `SIGHASH_ALL` digest per input, and assembles and checks the
-//! signed SegWit transaction.
+//! signing digest per input (BIP-143 `SIGHASH_ALL` for a P2WPKH wallet,
+//! BIP-341 key-path `SIGHASH_DEFAULT` for a P2TR wallet), and assembles and
+//! checks the signed SegWit transaction.
+//!
+//! Not audited; never use with real funds. Mainnet profiles are refused
+//! unless the operator's `mainnet_enabled` switch is on ([`network`]).
 //!
 //! ## Scope (deliberately narrow, RFC 0001 §11.1)
 //!
-//! * Wallet: exactly `wpkh(<compressed key>)` ([`descriptor::WalletDescriptor`]);
-//!   key scheme [`SchemeId::EcdsaSecp256k1Sha256dPrehashed`]. Taproot, multisig,
-//!   P2SH-wrapped and legacy wallets are not supported.
+//! * Wallet: exactly `wpkh(<compressed key>)` ([`descriptor::WalletDescriptor`],
+//!   key scheme [`SchemeId::EcdsaSecp256k1Sha256dPrehashed`], profile version
+//!   [`VERSION_PSBT_P2WPKH`]) or exactly `rawtr(<x-only output key>)`
+//!   ([`descriptor::TaprootDescriptor`], key scheme [`SchemeId::SchnorrBip340`],
+//!   profile version [`VERSION_PSBT_P2TR`]), spent by key path only. Script
+//!   paths, multisig, P2SH-wrapped and legacy wallets are not supported.
 //! * Transaction: version 2, lock time 0, every input opted into RBF
 //!   (`0xfffffffd`), inputs only from the wallet's own script, exactly one
 //!   output to the registered destination script and at most one change
 //!   output to the wallet's own script. Nothing else.
-//! * Sighash: `SIGHASH_ALL` only. A PSBT asking for any other type
-//!   (`NONE`, `SINGLE`, `ANYONECANPAY`) fails with `UnsupportedCapability`
-//!   (A26), and the assembled witness always carries `0x01`.
+//! * Sighash: `SIGHASH_ALL` for P2WPKH, `SIGHASH_DEFAULT` for P2TR. A PSBT
+//!   asking for any other type (`NONE`, `SINGLE`, `ANYONECANPAY`, or `ALL`
+//!   on a P2TR input) fails with `UnsupportedCapability` (A26). A P2WPKH
+//!   witness always carries `0x01`; a P2TR witness is the bare 64-byte
+//!   BIP-340 signature.
 //! * Input values and scripts come from evidence (`utxo:<txid>:<vout>`); a
 //!   PSBT that claims another value fails (A26 "misleading input value").
 //! * Change is recognised only by script equality with the wallet
@@ -27,44 +36,55 @@
 //!
 //! ## How to use it
 //!
-//! 1. Enrol a [`ChainProfile`] with `adapter_id = "bitcoin"`,
-//!    `accepted_versions = ["psbt-v0-p2wpkh"]` and
+//! 1. Enrol a [`ChainProfile`] with [`network::chain_profile`] (signet,
+//!    testnet4, regtest; mainnet only with `mainnet_enabled`), or by hand with
+//!    `adapter_id = "bitcoin"`, `accepted_versions` from
+//!    [`VERSION_PSBT_P2WPKH`] and [`VERSION_PSBT_P2TR`] and
 //!    `network_binding = `[`network_binding_for_genesis`]`(genesis)`.
 //! 2. Create the wallet with [`ChainAdapter::derive_address`]: the address
-//!    bytes are the P2WPKH scriptPubKey, the display is the descriptor.
+//!    bytes are the P2WPKH or P2TR scriptPubKey, the display is the
+//!    descriptor. The key's scheme picks the kind; the profile must accept
+//!    that kind's version.
 //!    Destinations also store a scriptPubKey (see [`address::address_to_script`]).
 //! 3. Fetch evidence with the items in [`evidence`], then call
 //!    [`ChainAdapter::build_candidate`]; the builder re-verifies its own
 //!    output with [`ChainAdapter::verify_candidate`].
 //! 4. Signers verify, sign each payload's 32-byte digest, and return 64-byte
-//!    compact `r||s` low-s signatures in payload order;
-//!    [`ChainAdapter::assemble_signed_transaction`] builds the witnesses.
+//!    signatures in payload order (compact `r||s` low-s ECDSA for P2WPKH,
+//!    BIP-340 for P2TR); [`ChainAdapter::assemble_signed_transaction`] builds
+//!    the witnesses.
 //! 5. Track the transaction with [`ChainAdapter::observe`]: finality is
 //!    `profile.finality_depth` confirmations.
 //! 6. If it is stuck, bump its fee with [`ChainAdapter::build_fee_replacement`]
-//!    (BIP-125): fresh evidence that still lists the replaced inputs, a new
-//!    candidate id and a higher revision in the same operation family. The
-//!    replacement spends exactly the same inputs and pays more out of change;
-//!    the authority releases it beside the original because both spend the
-//!    same input set, and refuses the same operation over any other set.
-//!    Child-pays-for-parent is not built: it would spend an unconfirmed
-//!    change output to the wallet itself, and this adapter refuses both.
+//!    (BIP-125, P2WPKH and P2TR): fresh evidence that still lists the
+//!    replaced inputs, a new candidate id and a higher revision in the same
+//!    operation family. The replacement spends exactly the same inputs and
+//!    pays more out of change; the authority releases it beside the original
+//!    because both spend the same input set, and refuses the same operation
+//!    over any other set. Child-pays-for-parent is not built: it would spend
+//!    an unconfirmed change output to the wallet itself, and this adapter
+//!    refuses both.
 //!
 //! `tests/adapter.rs` shows the whole sequence and the A25/A26 rejections;
-//! `tests/differential.rs` checks the bytes against the `bitcoin` crate.
+//! `tests/differential.rs` checks the bytes against the `bitcoin` crate;
+//! `tests/taproot.rs` does both for P2TR and runs every P2TR spend through
+//! libbitcoinconsensus with the taproot flag.
 //!
 //! The adapter is pure: no I/O and no clock.
+//!
+//! Verify: `cargo test --locked -p oic-adapter-bitcoin`
 
 pub mod address;
 pub mod descriptor;
 pub mod evidence;
 pub mod exit;
+pub mod network;
 pub mod psbt;
 pub mod script;
 pub mod tx;
 pub mod wire;
 
-use descriptor::WalletDescriptor;
+use descriptor::{Descriptor, WalletDescriptor};
 use evidence::*;
 use k256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use oic_adapter_api::*;
@@ -72,18 +92,25 @@ use oic_domain_types::*;
 use psbt::{KeySource, Psbt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use tx::{OutPoint, Transaction, TxIn, TxOut, SEQUENCE_RBF, SIGHASH_ALL};
+use tx::{OutPoint, Transaction, TxIn, TxOut, SEQUENCE_RBF, SIGHASH_ALL, SIGHASH_DEFAULT};
 
 /// `ChainProfile.adapter_id` and `Candidate.adapter_id` of this adapter.
 pub const ADAPTER_ID: &str = "bitcoin";
 /// Version a candidate must carry to be verified by this build.
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
-pub const VERIFIER_BUILD_ID: &str = concat!("oic-adapter-bitcoin/", env!("CARGO_PKG_VERSION"), "/verifier/psbt-v0-wpkh-bip143-sighash-all-v1");
-/// The only `ChainProfile.accepted_versions` entry this adapter understands.
+pub const VERIFIER_BUILD_ID: &str =
+    concat!("oic-adapter-bitcoin/", env!("CARGO_PKG_VERSION"), "/verifier/psbt-v0-wpkh-bip143-sighash-all-tr-bip341-key-path-sighash-default-v1");
+/// `ChainProfile.accepted_versions` entry for P2WPKH (`wpkh()`) wallets.
 pub const VERSION_PSBT_P2WPKH: &str = "psbt-v0-p2wpkh";
-/// `NativeSigningPayload.native_signing_context` of every payload.
+/// `ChainProfile.accepted_versions` entry for P2TR key-path (`rawtr()`) wallets.
+pub const VERSION_PSBT_P2TR: &str = "psbt-v0-p2tr";
+/// `NativeSigningPayload.native_signing_context` of every P2WPKH payload.
 pub const SIGNING_CONTEXT: &str = "bitcoin-p2wpkh-bip143-sighash-all";
+/// `NativeSigningPayload.native_signing_context` of every P2TR payload: the
+/// message is the 32-byte BIP-341 key-path `SIGHASH_DEFAULT` digest, signed
+/// with BIP-340 under the wallet's output key.
+pub const SIGNING_CONTEXT_P2TR: &str = "bitcoin-p2tr-bip341-key-path-sighash-default";
 /// Transaction version the builder emits and the verifier requires.
 pub const TX_VERSION: i32 = 2;
 /// Replacement and expiry rule committed into the envelope.
@@ -97,8 +124,10 @@ pub const REPLACEMENT_RULE: &str = "Bitcoin transactions do not expire and lock 
 /// `incrementalrelayfee`.
 pub const INCREMENTAL_RELAY_FEE_RATE: u64 = 1;
 
-/// The signing scheme of every payload and key.
+/// The signing scheme of P2WPKH payloads and keys.
 pub const SCHEME: SchemeId = SchemeId::EcdsaSecp256k1Sha256dPrehashed;
+/// The signing scheme of P2TR payloads and keys (BIP-340 Schnorr).
+pub const SCHEME_TAPROOT: SchemeId = SchemeId::SchnorrBip340;
 
 /// Height a source anchors its finality view at: `finality_depth - 1`
 /// blocks behind `head`, so a transaction in that block has exactly
@@ -168,7 +197,7 @@ pub struct BitcoinNativeDetail {
     pub version: i32,
     /// Lock time; always 0.
     pub lock_time: u32,
-    /// `wpkh(<key>)#<checksum>` of the spending wallet.
+    /// `wpkh(<key>)#<checksum>` or `rawtr(<key>)#<checksum>` of the spending wallet.
     pub descriptor: String,
     /// Spent inputs in transaction order.
     pub inputs: Vec<BitcoinInputDetail>,
@@ -179,7 +208,7 @@ pub struct BitcoinNativeDetail {
     pub fee_sats: u64,
     /// Upper bound on the signed transaction's virtual size.
     pub max_vsize: u64,
-    /// Always `"SIGHASH_ALL"`.
+    /// `"SIGHASH_ALL"` (P2WPKH) or `"SIGHASH_DEFAULT"` (P2TR).
     pub sighash_type: String,
 }
 
@@ -197,7 +226,7 @@ impl BitcoinAdapter {
     /// The PSBT candidate spending `inputs` (outpoint and evidence value, in
     /// order) into `outputs` (destination first, then optional change),
     /// self-verified against `ctx` like every built candidate.
-    fn candidate_from(&self, ctx: &BuildContext, desc: &WalletDescriptor, inputs: &[(OutPoint, u64)], outputs: Vec<TxOut>) -> OicResult<Candidate> {
+    fn candidate_from(&self, ctx: &BuildContext, desc: &Descriptor, inputs: &[(OutPoint, u64)], outputs: Vec<TxOut>) -> OicResult<Candidate> {
         let with_change = outputs.len() == 2;
         let tx = Transaction {
             version: TX_VERSION,
@@ -208,11 +237,13 @@ impl BitcoinAdapter {
         let mut psbt = Psbt::new(tx)?;
         for (pin, (_, value)) in psbt.inputs.iter_mut().zip(inputs) {
             pin.witness_utxo = Some(TxOut { value: *value, script_pubkey: desc.script_pubkey() });
-            pin.sighash_type = Some(SIGHASH_ALL);
-            pin.bip32_derivation = vec![(desc.public_key, wallet_key_origin(desc))];
+            pin.sighash_type = Some(sighash_of(desc));
+            if let Descriptor::Wpkh(d) = desc {
+                pin.bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+            }
         }
-        if with_change {
-            psbt.outputs[1].bip32_derivation = vec![(desc.public_key, wallet_key_origin(desc))];
+        if let (true, Descriptor::Wpkh(d)) = (with_change, desc) {
+            psbt.outputs[1].bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
         }
         let values: Vec<u64> = inputs.iter().map(|(_, v)| *v).collect();
         let candidate = Candidate {
@@ -236,7 +267,7 @@ impl BitcoinAdapter {
 
 /// Checks every build shares (profile, evidence age, wallet, intent, asset,
 /// destination, amount) and returns the wallet descriptor and the amount.
-fn check_build(ctx: &BuildContext) -> OicResult<(WalletDescriptor, u64)> {
+fn check_build(ctx: &BuildContext) -> OicResult<(Descriptor, u64)> {
     let profile = &ctx.profile;
     check_profile(profile)?;
     check_evidence_scope(profile, &ctx.evidence, Some(ctx.built_at))?;
@@ -276,7 +307,7 @@ fn check_profile(profile: &ChainProfile) -> OicResult<[u8; 32]> {
     if profile.accepted_versions.is_empty() {
         return Err(OicError::unsupported("profile enables no Bitcoin transaction versions"));
     }
-    if let Some(v) = profile.accepted_versions.iter().find(|v| *v != VERSION_PSBT_P2WPKH) {
+    if let Some(v) = profile.accepted_versions.iter().find(|v| *v != VERSION_PSBT_P2WPKH && *v != VERSION_PSBT_P2TR) {
         return Err(OicError::unsupported(format!("profile accepted version `{v}` is not supported by this adapter")));
     }
     profile
@@ -286,17 +317,28 @@ fn check_profile(profile: &ChainProfile) -> OicResult<[u8; 32]> {
         .map_err(|_| OicError::scope("Bitcoin profile network_binding must be the 32-byte genesis block hash"))
 }
 
-fn check_key(key: &KeyDescriptor) -> OicResult<WalletDescriptor> {
-    if key.scheme != SCHEME || key.public_key.scheme != SCHEME {
+fn check_key(key: &KeyDescriptor) -> OicResult<Descriptor> {
+    if (key.scheme != SCHEME && key.scheme != SCHEME_TAPROOT) || key.public_key.scheme != key.scheme {
         return Err(OicError::unsupported(format!("Bitcoin adapter does not support key scheme {:?}", key.scheme)));
     }
-    WalletDescriptor::from_public_key(key.public_key.bytes.as_slice()).map_err(|e| OicError::scope(e.detail))
+    Descriptor::for_key(key.scheme, key.public_key.bytes.as_slice()).map_err(|e| OicError::scope(e.detail))
 }
 
-fn check_wallet_scope(profile: &ChainProfile, wallet: &ChainWallet, key: &KeyDescriptor) -> OicResult<WalletDescriptor> {
+/// The profile version a wallet of this kind needs.
+fn version_of(desc: &Descriptor) -> &'static str {
+    match desc {
+        Descriptor::Wpkh(_) => VERSION_PSBT_P2WPKH,
+        Descriptor::Tr(_) => VERSION_PSBT_P2TR,
+    }
+}
+
+fn check_wallet_scope(profile: &ChainProfile, wallet: &ChainWallet, key: &KeyDescriptor) -> OicResult<Descriptor> {
     let desc = check_key(key)?;
+    if !profile.accepted_versions.iter().any(|v| v == version_of(&desc)) {
+        return Err(OicError::unsupported(format!("profile does not accept `{}` wallets", version_of(&desc))));
+    }
     if wallet.address.as_slice() != desc.script_pubkey() {
-        return Err(OicError::scope("wallet address is not the wpkh() scriptPubKey of the key's public key"));
+        return Err(OicError::scope("wallet address is not the descriptor scriptPubKey of the key's public key"));
     }
     if wallet.chain_profile_id != profile.chain_profile_id || wallet.network_id != profile.network_id {
         return Err(OicError::scope("wallet chain profile/network does not match profile"));
@@ -333,8 +375,29 @@ pub fn wallet_key_origin(desc: &WalletDescriptor) -> KeySource {
     KeySource { fingerprint: desc.key_hash()[..4].try_into().expect("4"), path: vec![] }
 }
 
-fn is_wallet_label(labels: &[([u8; 33], KeySource)], desc: &WalletDescriptor) -> bool {
-    labels.is_empty() || (labels.len() == 1 && labels[0].0 == desc.public_key && labels[0].1 == wallet_key_origin(desc))
+/// Whether `labels` are the builder's own BIP-32 labels for the wallet key:
+/// none, or for `wpkh()` the one canonical [`wallet_key_origin`]. A `rawtr()`
+/// key is x-only and has no `0x06`/`0x02` derivation, so it accepts none.
+fn is_wallet_label(labels: &[([u8; 33], KeySource)], desc: &Descriptor) -> bool {
+    match desc {
+        Descriptor::Wpkh(d) => labels.is_empty() || (labels.len() == 1 && labels[0].0 == d.public_key && labels[0].1 == wallet_key_origin(d)),
+        Descriptor::Tr(_) => labels.is_empty(),
+    }
+}
+
+/// The only sighash type a wallet of this kind signs.
+fn sighash_of(desc: &Descriptor) -> u32 {
+    match desc {
+        Descriptor::Wpkh(_) => SIGHASH_ALL,
+        Descriptor::Tr(_) => SIGHASH_DEFAULT,
+    }
+}
+
+fn sighash_name(desc: &Descriptor) -> &'static str {
+    match desc {
+        Descriptor::Wpkh(_) => "SIGHASH_ALL",
+        Descriptor::Tr(_) => "SIGHASH_DEFAULT",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -344,10 +407,27 @@ fn is_wallet_label(labels: &[([u8; 33], KeySource)], desc: &WalletDescriptor) ->
 /// Upper bound on the virtual size of `tx` once every input carries a
 /// P2WPKH witness (72-byte low-s DER signature with sighash byte, 33-byte key).
 pub fn max_vsize(n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    vsize_with_witness(n_inputs, output_scripts, 108)
+}
+
+/// Exact virtual size of `tx` once every input carries a P2TR key-path
+/// witness: one item, the 64-byte `SIGHASH_DEFAULT` BIP-340 signature
+/// (`1 + 1 + 64` witness bytes per input).
+///
+/// ```
+/// // 1 input, P2TR destination + P2TR change: 154 vbytes, as Bitcoin Core reports.
+/// let p2tr = [0x51u8, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// assert_eq!(oic_adapter_bitcoin::max_vsize_taproot(1, &[&p2tr, &p2tr]), 154);
+/// ```
+pub fn max_vsize_taproot(n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    vsize_with_witness(n_inputs, output_scripts, 66)
+}
+
+fn vsize_with_witness(n_inputs: usize, output_scripts: &[&[u8]], witness_per_input: u64) -> u64 {
     let n = n_inputs as u64;
     let outs: u64 = output_scripts.iter().map(|s| 8 + wire::compact_size_len(s.len() as u64) + s.len() as u64).sum();
     let base = 4 + wire::compact_size_len(n) + 41 * n + wire::compact_size_len(output_scripts.len() as u64) + outs + 4;
-    let witness = 2 + 108 * n;
+    let witness = 2 + witness_per_input * n;
     (4 * base + witness).div_ceil(4)
 }
 
@@ -357,11 +437,24 @@ pub fn max_vsize(n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
 /// is never smaller, so a fee rate computed over this size is never below
 /// the transaction's real one.
 pub fn min_vsize(n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
-    let n = n_inputs as u64;
-    let outs: u64 = output_scripts.iter().map(|s| 8 + wire::compact_size_len(s.len() as u64) + s.len() as u64).sum();
-    let base = 4 + wire::compact_size_len(n) + 41 * n + wire::compact_size_len(output_scripts.len() as u64) + outs + 4;
-    let witness = 2 + 45 * n;
-    (4 * base + witness).div_ceil(4)
+    vsize_with_witness(n_inputs, output_scripts, 45)
+}
+
+/// The smallest size a signed transaction of `desc` can have: [`min_vsize`]
+/// for P2WPKH; for P2TR the key-path witness has a fixed length, so it is
+/// [`max_vsize_taproot`].
+fn min_vsize_for(desc: &Descriptor, n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    match desc {
+        Descriptor::Wpkh(_) => min_vsize(n_inputs, output_scripts),
+        Descriptor::Tr(_) => max_vsize_taproot(n_inputs, output_scripts),
+    }
+}
+
+fn vsize_for(desc: &Descriptor, n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    match desc {
+        Descriptor::Wpkh(_) => max_vsize(n_inputs, output_scripts),
+        Descriptor::Tr(_) => max_vsize_taproot(n_inputs, output_scripts),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +470,7 @@ struct Analysis {
     detail: BitcoinNativeDetail,
 }
 
-fn analyze(psbt: &Psbt, desc: &WalletDescriptor, dest_script: &[u8], evidence: &EvidenceBundle) -> OicResult<Analysis> {
+fn analyze(psbt: &Psbt, desc: &Descriptor, dest_script: &[u8], evidence: &EvidenceBundle) -> OicResult<Analysis> {
     let tx = &psbt.tx;
     let wallet_script = desc.script_pubkey();
     if dest_script == wallet_script.as_slice() {
@@ -402,15 +495,16 @@ fn analyze(psbt: &Psbt, desc: &WalletDescriptor, dest_script: &[u8], evidence: &
             return Err(OicError::unsupported(format!("input {i} sequence 0x{:08x} is not the RBF sequence 0xfffffffd", txin.sequence)));
         }
         match pin.sighash_type {
-            None | Some(SIGHASH_ALL) => {}
-            Some(t) => return Err(OicError::unsupported(format!("input {i} requests sighash type 0x{t:02x}; only SIGHASH_ALL is authorized"))),
+            None => {}
+            Some(t) if t == sighash_of(desc) => {}
+            Some(t) => return Err(OicError::unsupported(format!("input {i} requests sighash type 0x{t:02x}; only {} is authorized", sighash_name(desc)))),
         }
         if !is_wallet_label(&pin.bip32_derivation, desc) {
             return Err(OicError::scope(format!("input {i} carries a BIP-32 derivation for a key other than the wallet key")));
         }
         let ev = get_utxo(evidence, &txin.prevout)?;
         if ev.script_pubkey.as_slice() != wallet_script.as_slice() {
-            return Err(OicError::scope(format!("input {i} spends an output that is not the wallet's wpkh() script")));
+            return Err(OicError::scope(format!("input {i} spends an output that is not the wallet's descriptor script")));
         }
         if ev.confirmations == 0 {
             return Err(OicError::resource_conflict(format!("input {i} spends an unconfirmed output")));
@@ -477,28 +571,55 @@ fn analyze(psbt: &Psbt, desc: &WalletDescriptor, dest_script: &[u8], evidence: &
         inputs,
         outputs,
         fee_sats: fee,
-        max_vsize: max_vsize(tx.inputs.len(), &scripts),
-        sighash_type: "SIGHASH_ALL".into(),
+        max_vsize: vsize_for(desc, tx.inputs.len(), &scripts),
+        sighash_type: sighash_name(desc).into(),
     };
     Ok(Analysis { tx: tx.clone(), input_values, destination_value, fee, detail })
 }
 
-fn payloads_for(tx: &Transaction, desc: &WalletDescriptor, values: &[u64], key: &KeyDescriptor) -> OicResult<Vec<NativeSigningPayload>> {
-    let kh = desc.key_hash();
-    (0..tx.inputs.len())
-        .map(|i| {
+/// One payload per input. Every input spends the wallet's own script with
+/// the value in `values` (from evidence once the verifier checked them).
+fn payloads_for(tx: &Transaction, desc: &Descriptor, values: &[u64], key: &KeyDescriptor) -> OicResult<Vec<NativeSigningPayload>> {
+    let digests = input_digests(tx, desc, values)?;
+    let (scheme, context) = match desc {
+        Descriptor::Wpkh(_) => (SCHEME, SIGNING_CONTEXT),
+        Descriptor::Tr(_) => (SCHEME_TAPROOT, SIGNING_CONTEXT_P2TR),
+    };
+    digests
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| {
             Ok(NativeSigningPayload {
                 payload_index: u16::try_from(i).map_err(|_| OicError::unverifiable("too many inputs"))?,
-                scheme_id: SCHEME,
-                message_or_digest: Bytes(tx.p2wpkh_sighash_all(i, &kh, values[i])?.to_vec()),
+                scheme_id: scheme,
+                message_or_digest: Bytes(d.to_vec()),
                 required_key_id: key.key_id.clone(),
-                native_signing_context: SIGNING_CONTEXT.to_string(),
+                native_signing_context: context.to_string(),
             })
         })
         .collect()
 }
 
-fn decoded_from(a: &Analysis, profile: &ChainProfile, desc: &WalletDescriptor, dest_script: &[u8]) -> OicResult<DecodedOperation> {
+/// The signing digest of every input: BIP-143 `SIGHASH_ALL` for `wpkh()`,
+/// BIP-341 key-path `SIGHASH_DEFAULT` for `rawtr()` (which signs every
+/// spent value and script, all the wallet's own).
+fn input_digests(tx: &Transaction, desc: &Descriptor, values: &[u64]) -> OicResult<Vec<[u8; 32]>> {
+    if values.len() != tx.inputs.len() {
+        return Err(OicError::unverifiable("one spent value per input is required"));
+    }
+    match desc {
+        Descriptor::Wpkh(d) => {
+            let kh = d.key_hash();
+            (0..tx.inputs.len()).map(|i| tx.p2wpkh_sighash_all(i, &kh, values[i])).collect()
+        }
+        Descriptor::Tr(d) => {
+            let spent: Vec<TxOut> = values.iter().map(|v| TxOut { value: *v, script_pubkey: d.script_pubkey() }).collect();
+            (0..tx.inputs.len()).map(|i| tx.taproot_key_path_sighash_default(i, &spent)).collect()
+        }
+    }
+}
+
+fn decoded_from(a: &Analysis, profile: &ChainProfile, desc: &Descriptor, dest_script: &[u8]) -> OicResult<DecodedOperation> {
     Ok(DecodedOperation::DirectTransfer {
         network_id: profile.network_id.clone(),
         asset: AssetKind::Native,
@@ -524,6 +645,26 @@ fn check_native_asset(asset: &Asset, profile: &ChainProfile) -> OicResult<()> {
 // ---------------------------------------------------------------------------
 // signatures
 // ---------------------------------------------------------------------------
+
+/// A P2TR key-path signature: exactly 64 bytes of scheme `SchnorrBip340`
+/// (`SIGHASH_DEFAULT`, so no sighash byte) that verifies under the wallet's
+/// output key over `digest`. Anything else fails with `InvalidSignature`.
+fn taproot_signature(sig: &SignatureBytes, desc: &descriptor::TaprootDescriptor, digest: &[u8; 32], i: usize) -> OicResult<Vec<u8>> {
+    if sig.scheme != SCHEME_TAPROOT {
+        return Err(OicError::invalid_signature(format!("input {i} signature scheme {:?} is not BIP-340", sig.scheme)));
+    }
+    check_taproot_witness_signature(sig.bytes.as_slice(), desc, digest, i)?;
+    Ok(sig.bytes.0.clone())
+}
+
+fn check_taproot_witness_signature(bytes: &[u8], desc: &descriptor::TaprootDescriptor, digest: &[u8; 32], i: usize) -> OicResult<()> {
+    if bytes.len() == 65 {
+        return Err(OicError::unsupported(format!("input {i} signature carries an explicit sighash byte; only SIGHASH_DEFAULT (64 bytes) is authorized")));
+    }
+    let s = k256::schnorr::Signature::try_from(bytes).map_err(|_| OicError::invalid_signature(format!("input {i} signature must be a 64-byte BIP-340 signature")))?;
+    let vk = k256::schnorr::VerifyingKey::from_bytes(&desc.output_key).map_err(|_| OicError::scope("wallet output key is not a valid x-only key"))?;
+    vk.verify_raw(digest, &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))
+}
 
 fn compact_signature(sig: &SignatureBytes) -> OicResult<Signature> {
     if sig.scheme != SCHEME {
@@ -576,12 +717,14 @@ impl ChainAdapter for BitcoinAdapter {
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             adapter_version: ADAPTER_VERSION.to_string(),
             verifier_build_hash: verifier_build_hash(),
-            signing_schemes: vec![SCHEME],
-            accepted_transaction_versions: vec![VERSION_PSBT_P2WPKH.to_string()],
-            supported_operations: vec!["native_transfer (wpkh descriptor wallet, one destination output, optional descriptor change)".to_string()],
+            signing_schemes: vec![SCHEME, SCHEME_TAPROOT],
+            accepted_transaction_versions: vec![VERSION_PSBT_P2WPKH.to_string(), VERSION_PSBT_P2TR.to_string()],
+            supported_operations: vec![
+                "native_transfer (wpkh or rawtr key-path descriptor wallet, one destination output, optional descriptor change)".to_string(),
+            ],
             supported_asset_standards: vec!["native".to_string()],
-            replay_protection: "each signature commits (BIP-143 SIGHASH_ALL) to every input outpoint, the spent value, and all outputs; \
-                a UTXO can be spent once; genesis hash bound through profile network_binding"
+            replay_protection: "each signature commits (BIP-143 SIGHASH_ALL, or BIP-341 SIGHASH_DEFAULT) to every input outpoint, the spent \
+                value(s), and all outputs; a UTXO can be spent once; genesis hash bound through profile network_binding"
                 .to_string(),
             expiry_behavior: "none: lock time is 0 and is not an expiry mechanism; signed transactions stay valid until an input is spent".to_string(),
             resource_lock_rules: "reserve every spent (network_id, txid, vout); inputs must be confirmed wallet UTXOs present in evidence".to_string(),
@@ -591,8 +734,8 @@ impl ChainAdapter for BitcoinAdapter {
             replacement_rules: REPLACEMENT_RULE.to_string(),
             known_external_authorities: vec![],
             conformance_vector_set: format!(
-                "oic-adapter-bitcoin/{ADAPTER_VERSION}: BIP-143 native P2WPKH vector, BIP-173/350/380 vectors, bitcoin crate 0.32 differential \
-                 (PSBT, txid, sighash, signed transaction, addresses)"
+                "oic-adapter-bitcoin/{ADAPTER_VERSION}: BIP-143 native P2WPKH vector, BIP-341 key-path sighash, BIP-173/350/380/386 vectors, \
+                 bitcoin crate 0.32 differential (PSBT, txid, BIP-143 and BIP-341 sighash, signed transaction, addresses)"
             ),
         }
     }
@@ -625,7 +768,7 @@ impl ChainAdapter for BitcoinAdapter {
         utxos.sort_by(|a, b| b.1.value.cmp(&a.1.value).then(a.0.cmp(&b.0)));
         let fee_for = |n: usize, change: bool| -> OicResult<u64> {
             let scripts: Vec<&[u8]> = if change { vec![dest, &wallet_script] } else { vec![dest] };
-            max_vsize(n, &scripts).checked_mul(fee_rate).ok_or_else(|| OicError::budget("fee overflows"))
+            vsize_for(&desc, n, &scripts).checked_mul(fee_rate).ok_or_else(|| OicError::budget("fee overflows"))
         };
         let mut selected: Vec<(OutPoint, evidence::UtxoEvidence)> = Vec::new();
         let mut total: u64 = 0;
@@ -657,17 +800,19 @@ impl ChainAdapter for BitcoinAdapter {
     }
 
     /// BIP-125 replacement over exactly the inputs of `replaced` (RFC 0001
-    /// §9.4); see the trait docs for how to use it.
+    /// §9.4), for P2WPKH and P2TR wallets; see the trait docs for how to
+    /// use it.
     ///
     /// The replacement keeps the replaced transaction's inputs, their order,
     /// and the destination output, and takes the higher fee out of the
     /// change. Its fee is the largest of the fresh evidence fee rate times
-    /// [`max_vsize`], the replaced fee plus [`INCREMENTAL_RELAY_FEE_RATE`]
-    /// per virtual byte, and one satoshi above the replaced fee rate taken
-    /// over the replaced transaction's [`min_vsize`] (BIP-125 rules 3, 4
+    /// the wallet's maximum signed size, the replaced fee plus
+    /// [`INCREMENTAL_RELAY_FEE_RATE`] per virtual byte, and one satoshi
+    /// above the replaced fee rate taken over the replaced transaction's
+    /// smallest signed size ([`min_vsize`] for P2WPKH) (BIP-125 rules 3, 4
     /// and 6: higher absolute fee and a higher fee rate whatever length the
-    /// signatures of either transaction turn out to be). Change that would fall
-    /// below dust goes to the fee. Because the inputs are the same set,
+    /// signatures of either transaction turn out to be). Change that would
+    /// fall below dust goes to the fee. Because the inputs are the same set,
     /// both transactions spend every one of them, the chain confirms at
     /// most one, and the authority treats them as mutually exclusive in one
     /// operation family (`ExposureClaimMode::MutuallyExclusiveInputSet`).
@@ -687,7 +832,8 @@ impl ChainAdapter for BitcoinAdapter {
     ///   operation; let the replaced transaction confirm or be invalidated,
     ///   then build a new one.
     ///
-    /// Tests: `fee_bump_*` in `tests/adapter.rs`.
+    /// Tests: `fee_bump_*` in `tests/adapter.rs` and
+    /// `p2tr_fee_bump_*` in `tests/taproot.rs`.
     fn build_fee_replacement(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
         let (desc, amount) = check_build(ctx)?;
         check_candidate_scope(replaced, &ctx.profile)?;
@@ -713,9 +859,9 @@ impl ChainAdapter for BitcoinAdapter {
         // largest size with the original at its smallest, so the real fee
         // rate rises whatever the signatures' lengths (BIP-125 rule 6).
         let old_scripts: Vec<&[u8]> = old.tx.outputs.iter().map(|o| o.script_pubkey.as_slice()).collect();
-        let old_min = u128::from(min_vsize(inputs.len(), &old_scripts));
+        let old_min = u128::from(min_vsize_for(&desc, inputs.len(), &old_scripts));
         let required = |scripts: &[&[u8]]| -> OicResult<u64> {
-            let vsize = max_vsize(inputs.len(), scripts);
+            let vsize = vsize_for(&desc, inputs.len(), scripts);
             let overflow = || OicError::budget("fee overflows");
             let fresh = vsize.checked_mul(fee_rate).ok_or_else(overflow)?;
             let bumped = vsize.checked_mul(INCREMENTAL_RELAY_FEE_RATE).and_then(|f| f.checked_add(a.fee)).ok_or_else(overflow)?;
@@ -839,8 +985,8 @@ impl ChainAdapter for BitcoinAdapter {
     fn signing_payloads(&self, native_unsigned_bytes: &Bytes, key: &KeyDescriptor) -> OicResult<Vec<NativeSigningPayload>> {
         let desc = check_key(key)?;
         let psbt = Psbt::decode_canonical(native_unsigned_bytes.as_slice())?;
-        if let Some(t) = psbt.inputs.iter().filter_map(|i| i.sighash_type).find(|t| *t != SIGHASH_ALL) {
-            return Err(OicError::unsupported(format!("PSBT requests sighash type 0x{t:02x}; only SIGHASH_ALL is authorized")));
+        if let Some(t) = psbt.inputs.iter().filter_map(|i| i.sighash_type).find(|t| *t != sighash_of(&desc)) {
+            return Err(OicError::unsupported(format!("PSBT requests sighash type 0x{t:02x}; only {} is authorized", sighash_name(&desc))));
         }
         payloads_for(&psbt.tx, &desc, &witness_values(&psbt)?, key)
     }
@@ -852,11 +998,21 @@ impl ChainAdapter for BitcoinAdapter {
             return Err(OicError::invalid_signature(format!("need {} signatures (one per input), got {}", psbt.tx.inputs.len(), signatures.len())));
         }
         let mut tx = psbt.tx.clone();
-        for (input, sig) in tx.inputs.iter_mut().zip(signatures) {
-            let s = compact_signature(sig)?;
-            let mut der = s.to_der().as_bytes().to_vec();
-            der.push(SIGHASH_ALL as u8);
-            input.witness = vec![der, desc.public_key.to_vec()];
+        match &desc {
+            Descriptor::Wpkh(d) => {
+                for (input, sig) in tx.inputs.iter_mut().zip(signatures) {
+                    let s = compact_signature(sig)?;
+                    let mut der = s.to_der().as_bytes().to_vec();
+                    der.push(SIGHASH_ALL as u8);
+                    input.witness = vec![der, d.public_key.to_vec()];
+                }
+            }
+            Descriptor::Tr(d) => {
+                let digests = input_digests(&psbt.tx, &desc, &witness_values(&psbt)?)?;
+                for (i, (input, sig)) in tx.inputs.iter_mut().zip(signatures).enumerate() {
+                    input.witness = vec![taproot_signature(sig, d, &digests[i], i)?];
+                }
+            }
         }
         let signed_bytes = tx.encode();
         let signed = SignedTransaction {
@@ -886,20 +1042,33 @@ impl ChainAdapter for BitcoinAdapter {
             return Err(OicError::unverifiable("chain_tx_id is not the txid of the signed bytes"));
         }
         let values = witness_values(&psbt)?;
-        let vk = VerifyingKey::from_sec1_bytes(&desc.public_key).map_err(|_| OicError::scope("key is not a valid secp256k1 point"))?;
-        let kh = desc.key_hash();
-        for (i, input) in tx.inputs.iter().enumerate() {
-            let [sig, pk] = input.witness.as_slice() else {
-                return Err(OicError::invalid_signature(format!("input {i} witness must be exactly [signature, public key]")));
-            };
-            if pk.as_slice() != desc.public_key {
-                return Err(OicError::invalid_signature(format!("input {i} witness key is not the registered key")));
+        let digests = input_digests(&psbt.tx, &desc, &values)?;
+        let signer = match &desc {
+            Descriptor::Wpkh(d) => {
+                let vk = VerifyingKey::from_sec1_bytes(&d.public_key).map_err(|_| OicError::scope("key is not a valid secp256k1 point"))?;
+                for (i, input) in tx.inputs.iter().enumerate() {
+                    let [sig, pk] = input.witness.as_slice() else {
+                        return Err(OicError::invalid_signature(format!("input {i} witness must be exactly [signature, public key]")));
+                    };
+                    if pk.as_slice() != d.public_key {
+                        return Err(OicError::invalid_signature(format!("input {i} witness key is not the registered key")));
+                    }
+                    let s = parse_witness_signature(sig)?;
+                    vk.verify_prehash(&digests[i], &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))?;
+                }
+                d.public_key.to_vec()
             }
-            let s = parse_witness_signature(sig)?;
-            let digest = tx.p2wpkh_sighash_all(i, &kh, values[i])?;
-            vk.verify_prehash(&digest, &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))?;
-        }
-        Ok(VerifiedSignedTransaction { signed: signed.clone(), verified_signers: vec![Bytes(desc.public_key.to_vec())] })
+            Descriptor::Tr(d) => {
+                for (i, input) in tx.inputs.iter().enumerate() {
+                    let [sig] = input.witness.as_slice() else {
+                        return Err(OicError::invalid_signature(format!("input {i} witness must be exactly [signature] (key path, no annex)")));
+                    };
+                    check_taproot_witness_signature(sig, d, &digests[i], i)?;
+                }
+                d.output_key.to_vec()
+            }
+        };
+        Ok(VerifiedSignedTransaction { signed: signed.clone(), verified_signers: vec![Bytes(signer)] })
     }
 
     /// `Submitted` while not included; `Finalized` once the transaction has
@@ -999,13 +1168,13 @@ impl ChainAdapter for BitcoinAdapter {
         Ok(ChainValidityConstraints { expires_at_height: None, replacement_rule: REPLACEMENT_RULE.to_string() })
     }
 
-    /// Returns `(P2WPKH scriptPubKey, "wpkh(<key>)#<checksum>")`. Use
-    /// [`address::script_to_address`] for a network-specific bech32 form.
+    /// Returns `(P2WPKH scriptPubKey, "wpkh(<key>)#<checksum>")` for an
+    /// ECDSA key, or `(P2TR scriptPubKey, "rawtr(<key>)#<checksum>")` for a
+    /// 32-byte x-only BIP-340 output key. Use [`address::script_to_address`]
+    /// for a network-specific bech32 (`tb1q`/`bc1q`) or bech32m
+    /// (`tb1p`/`bc1p`) form.
     fn derive_address(&self, key: &PublicKey) -> OicResult<(Bytes, String)> {
-        if key.scheme != SCHEME {
-            return Err(OicError::unsupported(format!("Bitcoin adapter does not support key scheme {:?}", key.scheme)));
-        }
-        let d = WalletDescriptor::from_public_key(key.bytes.as_slice())?;
+        let d = Descriptor::for_key(key.scheme, key.bytes.as_slice())?;
         Ok((Bytes(d.script_pubkey()), d.to_string_with_checksum()))
     }
 }

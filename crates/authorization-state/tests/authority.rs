@@ -74,7 +74,7 @@ fn rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
     }
 }
 
@@ -1625,6 +1625,21 @@ fn policy_diff_classifies_widening_and_narrowing() {
     pinned.rules[0].allowed_authenticator_aaguids = vec![Bytes(vec![7; 16])];
     assert_eq!(policy_diff(Some(&pinned), &base).direction, Widening, "clearing the AAGUID allowlist admits every authenticator");
     assert_eq!(policy_diff(Some(&base), &pinned).direction, Narrowing);
+    // Approval tiers: adding a tier or lowering its threshold asks for more
+    // approvals (narrowing); raising the threshold or the tier's count
+    // falling lets some amount pass with fewer approvers (widening).
+    let tier = |above: u128, required: u8| ApprovalTier { above_base_units: Amount(above), required_approvals: required };
+    let mut tiered = base.clone();
+    tiered.rules[0].approval_tiers = vec![tier(500, 3)];
+    assert_eq!(policy_diff(Some(&base), &tiered).direction, Narrowing, "a new tier only adds approvals");
+    assert_eq!(policy_diff(Some(&tiered), &base).direction, Widening, "removing a tier lowers large amounts' quorum");
+    let mut later = tiered.clone();
+    later.rules[0].approval_tiers = vec![tier(501, 3)];
+    assert_eq!(policy_diff(Some(&tiered), &later).direction, Widening, "501 base units now needs fewer approvals");
+    assert_eq!(policy_diff(Some(&later), &tiered).direction, Narrowing);
+    let mut fewer = tiered.clone();
+    fewer.rules[0].approval_tiers = vec![tier(500, 2)];
+    assert_eq!(policy_diff(Some(&tiered), &fewer).direction, Widening);
 
     let dest = CounterpartyDestination {
         destination_id: DestinationId::unchecked("dest-1"),

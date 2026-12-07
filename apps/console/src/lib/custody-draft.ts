@@ -18,7 +18,9 @@ import {
   type LocalStatus,
 } from "./custody-model";
 
-/** `localStorage` key of the one pending, possibly unacknowledged intent. */
+/** Prefix of the `localStorage` key (and Web Lock name) of each member's one
+ * pending, possibly unacknowledged intent; the composer appends
+ * `:<user_id>`, so members sharing a browser never block each other. */
 export const pendingStorageKey = "oic-local-custody-pending-v1";
 /** An intent the browser sent or will send, bound to the installation's
  * event verifying key and its idempotency key (the intent id). */
@@ -49,8 +51,9 @@ export function sameIntent(
 
 /** Parse a stored pending record and refuse one from another installation,
  * with a malformed idempotency key, or scoped to another institution,
- * environment, or proposer. */
-export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
+ * environment, or proposer. `proposer` is the signed-in member's user ID,
+ * so one member's pending request never resumes under another member. */
+export function readPending(raw: string, catalog: LocalCatalog, proposer: string): PendingIntent {
   const value = JSON.parse(raw) as PendingIntent;
   if (
     !value ||
@@ -66,7 +69,7 @@ export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
   if (
     value.intent.institution_id !== catalog.institution_id ||
     value.intent.environment_id !== catalog.environment_id ||
-    value.intent.proposer_credential_id !== catalog.proposer_credential_id
+    value.intent.proposer_credential_id !== proposer
   )
     throw new Error(
       "Pending request scope differs from the connected installation. Actions are paused.",
@@ -95,6 +98,7 @@ export function prepareIntent(
   existingReferences: string[],
   id: string,
   now: number,
+  proposer: string,
 ): PendingIntent {
   const wallet = catalog.wallets.find(
     (w) => w.chain_wallet_id === input.walletId && w.active,
@@ -181,7 +185,7 @@ export function prepareIntent(
     },
     purpose: "settlement",
     external_reference: reference,
-    proposer_credential_id: catalog.proposer_credential_id,
+    proposer_credential_id: proposer,
     created_at: now,
   };
   readIntent(intent);

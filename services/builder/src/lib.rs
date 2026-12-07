@@ -352,13 +352,20 @@ pub fn evaluate(
 /// The approval requirement of the rule the kernel would consult for
 /// `built`: `(rule_id, required_approvals, approval_roles)`. `None` when no
 /// rule matches (the kernel denies) or the matched rule is the automated
-/// zero-approval path. This explains a requirement; it never decides.
+/// zero-approval path. The count is the rule's
+/// [`PolicyRule::required_approvals_for`] the intent's amount, so an amount
+/// above an approval tier's threshold reports that tier's quorum. This
+/// explains a requirement; it never decides.
+///
+/// Verify: `cargo test -p oic-service-builder --test builder`.
 pub fn required_approvals(policy: &PolicyBundle, built: &BuiltCandidate) -> Option<(String, u8, Vec<ApprovalRole>)> {
     let rule = match_rule(policy, &built.package.vault, &built.package.intent).ok()?;
-    if rule.required_approvals == 0 {
+    let IntentOperation::AssetTransfer { amount_base_units, .. } = &built.package.intent.operation;
+    let required = rule.required_approvals_for(*amount_base_units);
+    if required == 0 {
         return None;
     }
-    Some((rule.rule_id.clone(), rule.required_approvals, rule.approval_roles.clone()))
+    Some((rule.rule_id.clone(), required, rule.approval_roles.clone()))
 }
 
 /// The authorization envelope body (RFC 0001 §3.3) for `built`, bound to

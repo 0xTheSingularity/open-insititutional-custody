@@ -7,7 +7,7 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 ## Unreleased
 
 **Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
-replaces a stuck P2WPKH payment with a higher-fee version over exactly the
+replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
 same inputs. The authority releases it beside the original
 (`ExposureClaimMode::MutuallyExclusiveInputSet`, charged once) and refuses
 the same operation over a different input set while a sibling may be
@@ -41,6 +41,18 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Bitcoin Taproot (not audited; never use with real funds): a threshold
+  BIP340 backend, `oic-crypto-provider-frost-secp256k1-tr`
+  (`FrostTaprootProvider`, over `frost-secp256k1-tr` 2.2.0) on its own
+  network key, with the super wallet user share (`X_u` with even-Y handling
+  and the BIP341 key-path tweak); `oic-adapter-bitcoin` adds `rawtr()` P2TR
+  wallets (bech32m `tb1p`/`bc1p`, BIP341 `SIGHASH_DEFAULT`, 64-byte
+  witnesses, `max_vsize_taproot`, RBF) beside P2WPKH, and
+  `network::chain_profile` for signet, testnet4, regtest and mainnet, which
+  is refused unless `mainnet_enabled` is on. The FROST Ed25519 provider's
+  source moved to `crates/crypto-provider-frost/src`, shared by both
+  backends; its public API is unchanged. Bitcoin's verifier build id
+  changed, so the `native-bitcoin` golden vector was regenerated.
 - Super wallet user share on threshold ECDSA (cggmp24; not audited; never
   use with real funds): `Cggmp24Secp256k1Provider` implements
   `start_user_signing_session` for EVM and Bitcoin P2WPKH, with user

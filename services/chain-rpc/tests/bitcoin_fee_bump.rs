@@ -280,6 +280,7 @@ fn rule() -> PolicyRule {
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
         allowed_authenticator_aaguids: vec![],
+        approval_tiers: vec![],
     }
 }
 
