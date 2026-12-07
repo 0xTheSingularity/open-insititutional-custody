@@ -35,7 +35,7 @@ use oic_crypto_provider::*;
 use oic_crypto_provider_cggmp24_secp256k1::user_share::*;
 use oic_crypto_provider_cggmp24_secp256k1::*;
 use oic_domain_types::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
@@ -105,28 +105,20 @@ fn p2wpkh_spend(net: &KeyId, vs: &[&Cggmp24Secp256k1Provider], user: &Cggmp24Use
     bytes
 }
 
-/// Plain (validator-only) cggmp24 signature of `d` with the network key.
-fn network_only_signature(net: &KeyId, vs: &[&Cggmp24Secp256k1Provider], d: [u8; 32], scheme: SchemeId, ledgers: &mut Ledgers) -> SignatureBytes {
+/// Ask each of `vs` alone, without the user party, to start a plain
+/// cggmp24 session on the network key `net` for `d`, and return the
+/// refusals. A network key with a registered user never signs alone
+/// (findings section 5.2).
+fn network_only_refusals(net: &KeyId, vs: &[&Cggmp24Secp256k1Provider], d: [u8; 32], scheme: SchemeId, ledgers: &mut Ledgers) -> Vec<OicError> {
     let set: Vec<ParticipantId> = vs.iter().map(|v| v.participant().clone()).collect();
     let plain = NativeSigningPayload { required_key_id: net.clone(), ..payload(scheme, d) };
     let session = SigningSessionId::unchecked("validators-only");
-    let mut queue = VecDeque::new();
-    let mut shares = Vec::new();
-    for v in vs {
-        if let ProtocolStep::Send(m) = v.start_signing_session(&session, net, &plain, &set, ledgers.of(v.participant()), Epoch(1)).unwrap() {
-            queue.extend(m);
-        }
-    }
-    while let Some(m) = queue.pop_front() {
-        for v in vs.iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|t| t == v.participant())) {
-            match v.advance_protocol(&session, &m, ledgers.of(v.participant())).unwrap() {
-                ProtocolStep::Send(out) => queue.extend(out),
-                ProtocolStep::Share(s) => shares.push((v.participant().clone(), s)),
-                _ => {}
-            }
-        }
-    }
-    vs[0].aggregate(&session, &shares).unwrap()
+    vs.iter()
+        .map(|v| match v.start_signing_session(&session, net, &plain, &set, ledgers.of(v.participant()), Epoch(1)) {
+            Ok(_) => panic!("{} started a validator-only session on a network key with a registered user", v.participant()),
+            Err(e) => e,
+        })
+        .collect()
 }
 
 fn run_life() -> Life {
@@ -208,26 +200,11 @@ fn run_life() -> Life {
         let d: [u8; 32] = candidate.signing_payloads[0].message_or_digest.as_slice().try_into().unwrap();
         let quorum = btc.by_name(&["v1", "v2", "v3", "v4", "v5"]);
         let mut l = Ledgers::default();
-        let alone = network_only_signature(&btc_net, &quorum, d, BTC, &mut l);
-        let n = candidate.signing_payloads.len();
-        let err = BitcoinAdapter.assemble_signed_transaction(&candidate, &fx.key, &vec![compact(&alone); n]).unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidSignature);
-        // Put the validator-only signature into the witness by hand, with
-        // either public key: the script interpreter refuses both.
-        let mut tx = Psbt::decode_canonical(candidate.native_unsigned_bytes.as_slice()).unwrap().tx;
-        let der = {
-            let s = k256::ecdsa::Signature::from_slice(&alone.bytes.as_slice()[..64]).unwrap();
-            let mut der = s.to_der().as_bytes().to_vec();
-            der.push(0x01);
-            der
-        };
-        let script = p2wpkh_script(btc_view.address_key.as_slice());
-        for key in [btc_view.address_key.clone(), btc.dkg.descriptor.public_key.bytes.clone()] {
-            for input in tx.inputs.iter_mut() {
-                input.witness = vec![der.clone(), key.as_slice().to_vec()];
-            }
-            let bytes = tx.encode();
-            assert!(consensus_verify(&bytes, 0, &script, fx.input_value(&tx, 0)).is_err(), "a validator-only witness must fail script verification");
+        // A quorum without the user party is refused before any round, so
+        // no partial signature and no witness exists.
+        for err in network_only_refusals(&btc_net, &quorum, d, BTC, &mut l) {
+            assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+            assert!(err.detail.contains("network key of a registered user"), "{}", err.detail);
         }
     });
 

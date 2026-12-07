@@ -156,8 +156,19 @@ impl Signer {
             scope("envelope is for another institution or environment"),
         )?;
         ensure(b.key_id == m.key.key_id && b.key_epoch == m.key.key_epoch, scope("envelope key id/epoch does not match the key descriptor"))?;
-        let loaded = self.keys.lock().get(&b.key_id).cloned();
+        let (loaded, has_users) = {
+            let keys = self.keys.lock();
+            (keys.get(&b.key_id).cloned(), keys.values().any(|d| user_key_network(d).as_ref() == Some(&b.key_id)))
+        };
         let loaded = loaded.ok_or_else(|| OicError::scope(format!("key {} is not loaded in this signer", b.key_id)))?;
+        // A network key whose user key is loaded here signs only for that
+        // user key, with the user party: a signature under X_net on z' is one
+        // under X_u on a digest the user computes (ECDSA findings, section
+        // 5.2). Network-owned funds use a separate key.
+        ensure(
+            !has_users,
+            code(ErrorCode::ScopeMismatch, "the key is the network key of a loaded user key; validators alone never sign under it"),
+        )?;
         ensure(loaded == m.key, scope("key descriptor differs from the descriptor loaded in this signer"))?;
         ensure(b.participant_set.contains(&id.participant_id), scope("this signer is not in the envelope participant set"))?;
         let distinct: BTreeSet<&ParticipantId> = b.participant_set.iter().collect();

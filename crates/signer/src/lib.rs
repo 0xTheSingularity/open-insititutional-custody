@@ -114,6 +114,12 @@
 //! messages of a user session carry the network key id, and its one-time
 //! record is allocated under the network key.
 //!
+//! Once a user key is loaded, step 1 refuses (`ScopeMismatch`) any envelope
+//! for its network key: validators alone never sign under the network key
+//! of a user, because under ECDSA a signature under `X_net` is one under
+//! `X_u` on a digest the user computes (`docs/super-wallet-ecdsa-findings.md`,
+//! section 5.2). Network-owned funds use a separate key.
+//!
 //! ## Destination authentication
 //!
 //! The [`CounterpartyDestination`] is an administrative-quorum-signed object
