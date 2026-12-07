@@ -6,6 +6,7 @@ use oic_webauthn::{
     MAX_CLIENT_DATA_JSON_LEN, MAX_ORIGIN_LEN, MAX_RP_ID_LEN, MAX_SIGNATURE_LEN,
 };
 use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
+use p256::elliptic_curve::scalar::IsHigh as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -27,7 +28,7 @@ impl Fixture {
         let key = SigningKey::from_slice(&[7; 32]).unwrap();
         let public = key
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let mut auth = Sha256::digest(RP.as_bytes()).to_vec();
@@ -107,7 +108,7 @@ fn genuine_assertion_roundtrips_canonical_with_both_sec1_key_encodings() {
         verify_canonical_assertion(&fixture.enrolled(), &GRANT, &encoded),
         Ok(expected)
     );
-    let compressed = fixture.key.verifying_key().to_encoded_point(true);
+    let compressed = fixture.key.verifying_key().to_sec1_point(true);
     let enrollment = EnrolledCredential {
         public_key_sec1: compressed.as_bytes(),
         ..fixture.enrolled()
@@ -135,7 +136,7 @@ fn genuine_assertion_roundtrips_canonical_with_both_sec1_key_encodings() {
 fn enrollment_validation_checks_key_points_and_configuration_without_an_assertion() {
     let fixture = Fixture::new();
     assert_eq!(validate_credential(&fixture.enrolled()), Ok(()));
-    let compressed = fixture.key.verifying_key().to_encoded_point(true);
+    let compressed = fixture.key.verifying_key().to_sec1_point(true);
     assert_eq!(
         validate_credential(&EnrolledCredential {
             public_key_sec1: compressed.as_bytes(),
@@ -213,10 +214,7 @@ fn unchanged_independent_w3c_es256_assertion_with_high_s_verifies() {
     let client = hex::decode("7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22377833727057334f53505a307045664d396a75566d53574d36485a4935634f573875384d6f647047446a73222c226f726967696e223a2268747470733a2f2f6578616d706c652e6f7267222c2263726f73734f726967696e223a66616c73657d").unwrap();
     let signature = hex::decode("304502203ecef83fb12a0cae7841055f9f87103a99fd14b424194bbf06c4623d3ee6e3fd022100d2ace346db262b1374a6b70faa51f518a42ddca13a4125ce6f5052a75bac9fb6").unwrap();
     assert!(
-        Signature::from_der(&signature)
-            .unwrap()
-            .normalize_s()
-            .is_some(),
+        bool::from(Signature::from_der(&signature).unwrap().s().is_high()),
         "fixture specifically covers high-S"
     );
     let enrolled = EnrolledCredential {
@@ -242,7 +240,6 @@ fn unchanged_independent_w3c_es256_assertion_with_high_s_verifies() {
     let low_s = Signature::from_der(&signature)
         .unwrap()
         .normalize_s()
-        .unwrap()
         .to_der();
     assert_eq!(
         verify_assertion(
@@ -421,7 +418,7 @@ fn raw_json_authenticator_data_key_and_signature_tampering_fail() {
     let other = SigningKey::from_slice(&[8; 32]).unwrap();
     fixture.public = other
         .verifying_key()
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     assert_eq!(fixture.verify(), Err(Error::InvalidSignature));

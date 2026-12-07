@@ -102,6 +102,19 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (`openapi.json`). New scopes: `broadcast`, `administer`, `audit`,
   `reconcile`, `recover`. `POST /v1/operations/{id}/refresh` now needs
   `broadcast`; `submit` credentials still qualify.
+- Dependencies: the lockfile moves `curve25519-dalek` 5.0.0 to 5.1.0
+  (RUSTSEC-2026-0620) and `crypto-bigint` 0.7.5 to 0.7.11 with
+  `elliptic-curve` 0.14.3 (RUSTSEC-2026-0387). `oic-webauthn` moves to
+  `p256` 0.14, so it no longer links `crypto-bigint` 0.5.5. No advisory is
+  ignored. Still affected: `curve25519-dalek` 4.1.3, which every
+  `frost-ed25519` release (3.0.0 included) pins and `ed25519-dalek` 2.2 uses,
+  and `crypto-bigint` 0.5.5 under `k256`/`p256` 0.13, which cggmp24 0.7.0
+  needs through `generic-ec-curves` 0.3. In 4.1.3 the AVX-512 IFMA backend
+  that RUSTSEC-2026-0620 concerns compiles only with a nightly compiler, and
+  OIC builds with stable 1.95.0. No crate in the set that ETO links
+  (`oic-domain-types`, `oic-canonical-encoding`, `oic-crypto-provider`,
+  `oic-crypto-provider-frost-ed25519`, `oic-one-time-state-ledger`,
+  `oic-webauthn`) reaches `crypto-bigint` 0.5.5 now.
 
 ## v0.1.3 — 2026-10-22
 

@@ -24,7 +24,7 @@ oic-webauthn = { workspace = true }
 [dev-dependencies]
 oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 rand = { workspace = true }
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 base64 = "0.22"
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -809,7 +809,7 @@ fn passkey_assertion_approves_the_user_side_session() {
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
     let view = enroll(&all, &prf_key(1));
     let passkey = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    let sec1 = passkey.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let sec1 = passkey.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     assert!(PasskeyApprover::new(vec![1, 2, 3], RP, vec![ORIGIN.into()]).is_err());
     let approver = PasskeyApprover::new(sec1, RP, vec![ORIGIN.into()]).unwrap();
     let user = signer(prf_key(1), &view, 1).with_passkey(approver);
