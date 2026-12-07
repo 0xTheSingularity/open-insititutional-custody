@@ -460,6 +460,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
             } else {
                 BTreeMap::new()
             },
+            required_attestation: None,
             approved_build_hashes: if i < 3 {
                 vec![chain.adapter.manifest().verifier_build_hash]
             } else {

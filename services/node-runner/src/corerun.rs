@@ -11,6 +11,15 @@
 //! `oic-node ceremony` generates it among the running signers (RFC 0003
 //! §8.3). At every later start the core loads the generated key from that
 //! store.
+//!
+//! Opt-in hardware profiles (`provision --pkcs11-*`, `--tee-measurement`):
+//! when the roster requires attestation of this signer, the core checks its
+//! attestation document (`files::check_attestation`) before it opens its
+//! sealing key or loads any share, and exits without serving on failure.
+//! With `key_protection` in `node.json`, shares are sealed and opened inside
+//! the PKCS#11 token and no `sealing.key` exists. This check runs inside the
+//! attested process, so it stops a misdeployed image, not a compromised host
+//! that skips it; `oic-node ceremony` repeats the check from outside.
 
 use crate::files::{self, Role};
 use ed25519_dalek::SigningKey;
@@ -46,13 +55,19 @@ pub fn run(dir: &Path, halt_floor: &Path) -> OicResult<()> {
     let roster: SignedRoster = files::read_canonical(dir, "roster.bin")?;
     let (threshold, credentials): (u16, BTreeMap<CredentialId, PublicKey>) = files::read_canonical(dir, "admins.bin")?;
     let roots: files::ProvisionedRoots = files::read_canonical(dir, "roots.bin")?;
-    let sealing = files::read_key32(dir, "sealing.key")?;
+    // RFC 0001 §7.1 / A38: an unapproved or debug image never opens the sealing key.
+    // The roster decides whether attestation is required; node.json pins the root.
+    let verifier = files::nitro_verifier(config.tee_attestation.as_ref().and_then(|t| t.root_certificate.as_deref()))?;
+    files::check_attestation(dir, &config, &roster, &files::node_id(index), &verifier, crate::wall_clock())?;
     let peer_key = SigningKey::from_bytes(&files::read_key32(dir, "peer.key")?);
     let audit_key = SigningKey::from_bytes(&files::read_key32(dir, "audit.key")?);
     let minimum_halt_sequence = crate::halt::read_floor(halt_floor)?;
 
     let clock = Arc::new(SystemClock);
-    let provider = Arc::new(FrostEd25519Provider::with_os_rng(files::participant(index), sealing)?);
+    let provider = Arc::new(match &config.key_protection {
+        Some(settings) => FrostEd25519Provider::with_key_protection(files::participant(index), Arc::new(settings.open()?), Box::new(rand::rngs::OsRng))?,
+        None => FrostEd25519Provider::with_os_rng(files::participant(index), files::read_key32(dir, "sealing.key")?)?,
+    });
     let witness = config.ledger_witness.clone().ok_or_else(|| {
         OicError::invalid_request("node.json names no ledger_witness: re-provision this signer (RFC 0001 §6.3 external ledger fence)")
     })?;

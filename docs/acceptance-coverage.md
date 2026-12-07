@@ -51,7 +51,7 @@ uncited test may still cover a scenario.
 | A35 | Incoming/outgoing effect differs from expected contract behavior | `services/reconciler/tests/money_loop.rs` |
 | A36 | Signed transaction held across daily budget reset | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs` |
 | A37 | Unexpected parser encoding/oversized transaction | `crates/adapter-bitcoin/tests/adapter.rs`<br>`crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/adapter-xrpl/tests/adapter.rs`<br>`crates/domain-types/src/primitives.rs` |
-| A38 | Unauthorized plugin/update or debug image attempts key unseal | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs`<br>`crates/signer/tests/evm.rs` |
+| A38 | Unauthorized plugin/update or debug image attempts key unseal | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs`<br>`crates/signer/tests/evm.rs`<br>`crates/tee-attestation/tests/nitro.rs`<br>`services/node-runner/src/ceremony.rs`<br>`services/node-runner/src/corerun.rs`<br>`services/node-runner/tests/hardware.rs` |
 
 37 of 38 ids are referenced.
 

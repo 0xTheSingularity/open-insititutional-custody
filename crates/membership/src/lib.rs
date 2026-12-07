@@ -120,6 +120,23 @@ pub struct Node {
     /// Signer instance generation. It may never go down, and must go up
     /// when a signer's domain, transport key, or participant keys change.
     pub signer_instance_generation: Epoch,
+    /// When set, this node must present a hardware attestation of that
+    /// platform whose measurement is one of `approved_build_hashes` (RFC 0001
+    /// §7.1, RFC 0003 §12 D3). `oic_tee_attestation::require_attested_build`
+    /// checks it; relying parties read the requirement from the signed
+    /// roster, never from the node. Omitted from the canonical encoding when
+    /// `None`, so rosters without it keep their hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_attestation: Option<AttestationPlatform>,
+}
+
+/// A hardware attestation platform a roster may require of a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttestationPlatform {
+    /// AWS Nitro Enclaves: a COSE_Sign1 attestation document signed under
+    /// the AWS Nitro attestation PKI; the measurement is over PCR0–PCR2.
+    AwsNitroEnclaves,
 }
 
 impl Node {
@@ -554,6 +571,10 @@ fn validate(
     let mut participants = BTreeSet::new();
     for node in &b.nodes {
         require(b.trust_domains.iter().any(|d| d.domain_id == node.domain_id), "node has unknown trust domain")?;
+        require(
+            node.required_attestation.is_none() || !node.approved_build_hashes.is_empty(),
+            "a node that must present attestation needs at least one approved build hash",
+        )?;
         require(!node.roles.is_empty() && unique(&node.roles), "empty or duplicate node roles")?;
         require(
             node.address.port() != 0 && !node.address.ip().is_unspecified() && !node.address.ip().is_multicast(),

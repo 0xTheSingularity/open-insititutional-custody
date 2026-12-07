@@ -294,11 +294,24 @@ impl FrostEd25519Provider {
     /// Create the instance for `participant` with a 32-byte share-sealing key
     /// and an injectable CSPRNG (nonces, DKG polynomials, sealing nonces).
     pub fn new(participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(participant, SealingKey::new(sealing_key), rng)
+    }
+
+    /// Create the instance for `participant` with shares sealed by a
+    /// key-protection backend, such as `oic_key_protection_pkcs11`'s token
+    /// key, so the sealing key never enters this process. Shares it seals
+    /// start with `OICSEAL2` and open only through the same backend; shares
+    /// sealed by [`Self::new`] do not load here, and the reverse.
+    pub fn with_key_protection(participant: ParticipantId, sealing: std::sync::Arc<dyn oic_at_rest::KeyProtection>, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(participant, SealingKey::protected(sealing), rng)
+    }
+
+    fn build(participant: ParticipantId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
         let identifier = participant_identifier(&participant)?;
         Ok(FrostEd25519Provider {
             participant,
             identifier,
-            sealing: SealingKey::new(sealing_key),
+            sealing,
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),

@@ -52,8 +52,13 @@ lives. Citations marked **[branch]** point at open pull requests, not `main`.
   (**[branch feat/node-runner]** `services/node-runner/src/provision.rs:79`,
   the failure-domain note at `provision.rs:117`). There is no key ceremony;
   each share is not created on its own machine. Development only.
-* **Software sealing.** Shares are sealed in software; there is no HSM or
-  TEE anywhere (`crates/crypto-provider-frost-ed25519/src/lib.rs:32`).
+* **Sealing and attestation are software-tested only.** By default shares
+  are sealed in software (`crates/crypto-provider-frost-ed25519/src/seal.rs`).
+  The opt-in PKCS#11 backend (`crates/key-protection-pkcs11`) and the AWS
+  Nitro attestation verifier (`crates/tee-attestation`) are tested against
+  SoftHSM2 and test-CA documents only; no hardware HSM or enclave has run
+  them, and the signer core's attestation check runs inside the process it
+  attests. See `docs/hsm-and-tee.md`, "What stays open".
 * **Checkpoint keys live with the operator.** THREAT_MODEL.md T6 states it
   plainly: the development stack keeps the checkpoint-signing key and the
   checkpoints in the operator's own state directory, so signed checkpoints

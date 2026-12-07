@@ -30,6 +30,48 @@ pub const WITNESS: usize = 5;
 /// Total nodes in the reference topology.
 pub const NODES: usize = 6;
 
+/// Opt-in hardware profiles for [`provision`]; `Default` is the plain
+/// software profile (key files on disk, no attestation).
+#[derive(Clone, Debug, Default)]
+pub struct ProvisionOptions {
+    /// Keep every sealing key in this PKCS#11 token instead of key files.
+    pub pkcs11: Option<Pkcs11Provision>,
+    /// Require AWS Nitro attestation of every signer.
+    pub tee: Option<TeeProvision>,
+}
+
+/// The token [`provision`] generates keys in: one AES-256 key per signer
+/// (`oic-dev-node-N-share-sealing`) and per authority and gateway
+/// (`oic-dev-node-N-at-rest`). The token must already be initialized with a
+/// user PIN, which `pin_file` (mode 0600) holds.
+#[derive(Clone, Debug)]
+pub struct Pkcs11Provision {
+    /// The token's PKCS#11 module.
+    pub module: std::path::PathBuf,
+    /// The initialized token's label.
+    pub token_label: String,
+    /// A mode-0600 file holding the token's user PIN.
+    pub pin_file: std::path::PathBuf,
+}
+
+/// The attestation every signer must present: its roster entry gets
+/// `required_attestation: AwsNitroEnclaves` and `measurement` (from
+/// `oic-node tee-measurement`) among its approved builds, and its
+/// `node.json` points at `tee/attestation.cbor` in its directory.
+#[derive(Clone, Debug)]
+pub struct TeeProvision {
+    /// The approved enclave measurement (`oic-node tee-measurement`).
+    pub measurement: Hash32,
+    /// The root the signer cores pin (DER or PEM); `None` pins the AWS
+    /// Nitro Enclaves Root-G1 certificate.
+    pub root_certificate: Option<std::path::PathBuf>,
+    /// The oldest document a signer core accepts, in seconds.
+    pub max_age_seconds: u64,
+}
+
+/// Where a signer's attestation document goes, relative to its directory.
+pub const ATTESTATION_DOCUMENT: &str = "tee/attestation.cbor";
+
 fn random_key() -> SigningKey {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -62,7 +104,15 @@ fn public(key: &SigningKey) -> PublicKey {
 /// journal floor and the authority's commit-0 checkpoint) for
 /// `oic-node run --retained` on the witness and `--witness-checkpoint` on the
 /// authority (RFC 0003 §6.2, §12).
-pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicResult<()> {
+///
+/// `options` opts in to the hardware profiles: with `pkcs11`, every sealing
+/// key is generated inside the token and no `sealing.key` or `storage.key`
+/// file is written; with `tee`, every signer must present an approved
+/// attestation before its core opens its sealing key and before
+/// `oic-node ceremony` deals it a share. Place each signer's document at
+/// `<node dir>/tee/attestation.cbor`; producing a real one needs Nitro
+/// hardware.
+pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options: &ProvisionOptions) -> OicResult<()> {
     if addresses.len() != NODES {
         return Err(OicError::invalid_request(format!("the reference topology has {NODES} nodes; got {} addresses", addresses.len())));
     }
@@ -104,7 +154,12 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             } else {
                 BTreeMap::new()
             },
-            approved_build_hashes: if i < SIGNERS { vec![build_hash] } else { vec![] },
+            required_attestation: (i < SIGNERS && options.tee.is_some()).then_some(oic_membership::AttestationPlatform::AwsNitroEnclaves),
+            approved_build_hashes: match (i < SIGNERS, &options.tee) {
+                (true, Some(tee)) => vec![build_hash, tee.measurement],
+                (true, None) => vec![build_hash],
+                (false, _) => vec![],
+            },
             signer_instance_generation: Epoch(1),
         })
         .collect();
@@ -197,14 +252,46 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
     let witness_dir = out.join("ledger-witness");
     files::private_dir(&witness_dir)?;
     let witness_dir = witness_dir.canonicalize().map_err(|e| OicError::invalid_request(format!("ledger-witness directory: {e}")))?;
+    let pin_file = match &options.pkcs11 {
+        Some(p) => Some(p.pin_file.canonicalize().map_err(|e| OicError::invalid_request(format!("PKCS#11 PIN file: {e}")))?),
+        None => None,
+    };
     for index in 0..NODES {
         let dir = out.join(format!("node-{index}"));
         files::private_dir(&dir)?;
         let role = files::role_of(index);
         let ledger_witness = (role == Role::Signer).then(|| witness_dir.join(format!("node-{index}.hwm")));
+        // Opt-in: this node's sealing key, generated inside the token.
+        let key_protection = match (&options.pkcs11, role) {
+            (Some(p), Role::Signer | Role::Authority | Role::Gateway) => {
+                let purpose = if role == Role::Signer { "share-sealing" } else { "at-rest" };
+                let settings = files::Pkcs11Settings {
+                    module: p.module.clone(),
+                    token_label: p.token_label.clone(),
+                    key_label: format!("oic-dev-node-{index}-{purpose}"),
+                    pin_file: pin_file.clone().ok_or_else(|| OicError::internal("PIN file not resolved"))?,
+                };
+                let config = oic_key_protection_pkcs11::Pkcs11Config::with_pin_file(&settings.module, &settings.token_label, &settings.key_label, &settings.pin_file)?;
+                oic_key_protection_pkcs11::Pkcs11KeyProtection::generate(&config)?;
+                Some(settings)
+            }
+            _ => None,
+        };
+        let tee_attestation = match (&options.tee, role) {
+            (Some(tee), Role::Signer) => {
+                files::private_dir(&dir.join("tee"))?;
+                let root_certificate = match &tee.root_certificate {
+                    Some(root) => Some(root.canonicalize().map_err(|e| OicError::invalid_request(format!("attestation root certificate: {e}")))?),
+                    None => None,
+                };
+                Some(files::TeeSettings { document: ATTESTATION_DOCUMENT.into(), root_certificate, max_age_seconds: tee.max_age_seconds })
+            }
+            _ => None,
+        };
+        let software_keys = key_protection.is_none();
         files::write_json(
             &dir.join("node.json"),
-            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness },
+            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness, key_protection, tee_attestation },
         )?;
         files::write_canonical(&dir.join("roster.bin"), &roster)?;
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;
@@ -214,7 +301,9 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         files::write_secret(&dir.join("operator.token"), hex::encode(random_secret()).as_bytes())?;
         match files::role_of(index) {
             Role::Signer => {
-                files::write_secret(&dir.join("sealing.key"), &sealing[index])?;
+                if software_keys {
+                    files::write_secret(&dir.join("sealing.key"), &sealing[index])?;
+                }
                 files::write_secret(&dir.join("peer.key"), &peer_keys[index].to_bytes())?;
                 files::write_secret(&dir.join("audit.key"), &audit_keys[index].to_bytes())?;
                 files::private_dir(&dir.join("keys"))?;
@@ -223,11 +312,15 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
             Role::Authority => {
                 files::write_secret(&dir.join("authority.key"), &authority_key.to_bytes())?;
                 // Seals the authority snapshot (Class C) at rest.
-                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+                if software_keys {
+                    oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+                }
             }
             Role::Gateway => {
                 // Seals the gateway content store (Class C) at rest.
-                oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+                if software_keys {
+                    oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+                }
             }
             Role::Witness => {
                 files::write_secret(&dir.join("authority.pub"), &authority_key.verifying_key().to_bytes())?;
@@ -265,7 +358,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds) -> OicR
         None,
         &admins,
         authority_key.clone(),
-        oic_at_rest::AtRestKey::load(authority_dir.join("storage.key"))?,
+        files::at_rest_key(&authority_dir, &files::read_config(&authority_dir)?)?,
     )?;
     files::write_canonical(&retained.join("authority-checkpoint"), &authority.checkpoint()?)?;
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
@@ -282,7 +375,7 @@ mod tests {
     fn provisioned() -> tempfile::TempDir {
         let out = tempfile::tempdir().unwrap();
         let addresses: Vec<_> = (0..NODES).map(|i| SocketAddr::from(([127, 0, 0, 1], 20000 + i as u16))).collect();
-        provision(out.path(), &addresses, UnixSeconds(1_000)).unwrap();
+        provision(out.path(), &addresses, UnixSeconds(1_000), &ProvisionOptions::default()).unwrap();
         out
     }
 

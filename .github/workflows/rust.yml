@@ -17,6 +17,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@1.95.0
+    - name: SoftHSM2 (PKCS#11 token for the key-protection tests)
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2
     - name: Build
       run: cargo build --workspace --locked
     - name: Run tests
@@ -48,6 +50,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@1.95.0
+    - name: SoftHSM2 (PKCS#11 token for the hardware-profile topology)
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2
     - name: Real OS processes sharing one address
       run: cargo test -p oic-service-node-runner --test topology --locked -- --ignored --nocapture
     - name: One container and one address per node

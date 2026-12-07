@@ -65,6 +65,113 @@ pub struct NodeConfig {
     /// at storage on another volume or host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_witness: Option<std::path::PathBuf>,
+    /// Opt-in (`provision --pkcs11-*`): keep this node's sealing key in a
+    /// PKCS#11 token instead of a key file. A signer's core seals its
+    /// shares with it (no `sealing.key`); the authority and the gateway seal
+    /// their Class C stores with it (no `storage.key`). See [`Pkcs11Settings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_protection: Option<Pkcs11Settings>,
+    /// Opt-in, signers only (`provision --tee-measurement`): where this
+    /// node's AWS Nitro attestation document is and how to check it. The
+    /// signed roster decides whether attestation is required; this only says
+    /// where to find the document. See [`check_attestation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tee_attestation: Option<TeeSettings>,
+}
+
+/// A PKCS#11 token key, as `node.json` names it. The PIN stays in its own
+/// mode-0600 file and never enters `node.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pkcs11Settings {
+    /// The token's PKCS#11 module, such as `/usr/lib/softhsm/libsofthsm2.so`.
+    pub module: std::path::PathBuf,
+    /// The token's label.
+    pub token_label: String,
+    /// The AES key's label inside the token.
+    pub key_label: String,
+    /// Absolute path of the user-PIN file (mode 0600).
+    pub pin_file: std::path::PathBuf,
+}
+
+impl Pkcs11Settings {
+    /// Open this node's token key; refuses a key that could ever leave the
+    /// token (`Pkcs11KeyProtection::open`).
+    pub fn open(&self) -> OicResult<oic_key_protection_pkcs11::Pkcs11KeyProtection> {
+        let config = oic_key_protection_pkcs11::Pkcs11Config::with_pin_file(&self.module, &self.token_label, &self.key_label, &self.pin_file)?;
+        oic_key_protection_pkcs11::Pkcs11KeyProtection::open(&config)
+    }
+}
+
+/// Where a signer's attestation document is and how its core checks it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeeSettings {
+    /// The document, relative to the node directory unless absolute. On Nitro
+    /// hardware the enclave launcher writes it from the Nitro Secure Module,
+    /// with `user_data` from `oic-node attestation-binding`.
+    pub document: std::path::PathBuf,
+    /// The pinned root certificate (DER or PEM). `None` pins the AWS Nitro
+    /// Enclaves Root-G1 certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_certificate: Option<std::path::PathBuf>,
+    /// The oldest document accepted, in seconds.
+    pub max_age_seconds: u64,
+}
+
+/// The at-rest key of an authority or gateway directory: the node's token
+/// key when `node.json` has `key_protection`, else `<dir>/storage.key`.
+pub fn at_rest_key(dir: &Path, config: &NodeConfig) -> OicResult<oic_at_rest::AtRestKey> {
+    match &config.key_protection {
+        Some(settings) => Ok(oic_at_rest::AtRestKey::protected(std::sync::Arc::new(settings.open()?))),
+        None => oic_at_rest::AtRestKey::load(dir.join("storage.key")),
+    }
+}
+
+/// A Nitro verifier pinned to `root` (DER or PEM), or to the AWS Nitro
+/// Enclaves Root-G1 certificate when `root` is `None`.
+pub fn nitro_verifier(root: Option<&Path>) -> OicResult<oic_tee_attestation::nitro::NitroVerifier> {
+    use oic_tee_attestation::nitro::NitroVerifier;
+    let Some(path) = root else { return Ok(NitroVerifier::aws_root_g1()) };
+    let bytes = fs::read(path).map_err(io("reading the attestation root certificate"))?;
+    if bytes.starts_with(b"-----BEGIN") {
+        NitroVerifier::with_root_pem(&bytes)
+    } else {
+        NitroVerifier::with_root_der(&bytes)
+    }
+}
+
+/// Check node `node_id`'s attestation as the signed roster requires.
+///
+/// The roster decides: a node whose roster entry has no
+/// `required_attestation` passes with `None`, unless `node.json` configures
+/// `tee_attestation` anyway (`InvalidRequest`, a misconfiguration). A node
+/// the roster requires attestation of must have `tee_attestation` in
+/// `node.json` (`InvalidRequest` otherwise), and its document must pass
+/// `oic_tee_attestation::require_attested_build` with `verifier` at `now`:
+/// an approved measurement, not debug, bound to this node and generation,
+/// and at most `max_age_seconds` old.
+///
+/// The signer core runs it with the root `node.json` pins, before it opens
+/// its sealing key; `oic-node ceremony` runs it for every signer with the
+/// root its operator pins, before any share is generated.
+pub fn check_attestation(
+    dir: &Path,
+    config: &NodeConfig,
+    roster: &oic_membership::SignedRoster,
+    node_id: &NodeId,
+    verifier: &dyn oic_tee_attestation::AttestationVerifier,
+    now: UnixSeconds,
+) -> OicResult<Option<oic_tee_attestation::AttestedBuild>> {
+    let node = roster.node(node_id).ok_or_else(|| OicError::new(ErrorCode::PeerNotAdmitted, "node is not in its roster"))?;
+    match (node.required_attestation, &config.tee_attestation) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(OicError::invalid_request("node.json configures tee_attestation, but the roster does not require attestation of this node")),
+        (Some(_), None) => Err(OicError::invalid_request("the roster requires attestation of this node, but node.json has no tee_attestation")),
+        (Some(_), Some(tee)) => {
+            let path = dir.join(&tee.document);
+            let document = fs::read(&path).map_err(|e| OicError::new(ErrorCode::PeerNotAdmitted, format!("attestation document {} unreadable: {}", path.display(), e.kind())))?;
+            oic_tee_attestation::require_attested_build(roster, node_id, &document, verifier, now, tee.max_age_seconds, None).map(Some)
+        }
+    }
 }
 
 /// Trust roots as provisioned bytes; Ed25519 credentials only.
