@@ -38,7 +38,12 @@
 //!   least the threshold). Each of its participants runs the backend's
 //!   zero-constant re-sharing; when all results agree (same descriptor and
 //!   same public key package hash) it stores and loads the new share, then
-//!   erases the stored share of the epoch it held. The provider then refuses
+//!   erases the stored share of the epoch it held. Each core stages its new
+//!   share durably (`<epoch dir>.staged`) before it sends its result, and an
+//!   abort keeps it: if a peer completed (and erased its old epoch) but this
+//!   core missed a result or restarted, install the staged share with
+//!   [`SignerCore::resume_refresh`] so the cores end on one epoch. A new
+//!   refresh to an epoch with a staged share is refused (`Conflict`). The provider then refuses
 //!   the old epoch, and its open sessions on it are aborted. A member the
 //!   new committee leaves out keeps only a retired share that no longer
 //!   combines with new ones; it does not stop `t` stolen old shares (RFC
@@ -61,8 +66,9 @@
 //! generated, refreshed or repaired → `Conflict`; a halted node →
 //! `NodeHalted`. A party that sends two different messages for one round,
 //! an undecryptable payload, a deadline that passes, or disagreeing results
-//! abort the ceremony on this core ([`CeremonyStatus::Aborted`]); nothing
-//! is written and the round secrets are wiped. Tests:
+//! abort the ceremony on this core ([`CeremonyStatus::Aborted`]); the round
+//! secrets are wiped and nothing is published. A refreshing core that
+//! already announced its result keeps its staged share (see Refresh). Tests:
 //! `networked_dkg_over_real_sockets_yields_one_key_that_signs` in
 //! `services/signer-net/tests/network.rs` (DKG over real sockets) and
 //! `a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares` in
@@ -190,8 +196,34 @@ fn round_allowed(open: &CeremonyOpen, me: &ParticipantId, sender: &ParticipantId
 /// removed). The rename refuses a directory that already holds files, so an
 /// already published key is never overwritten.
 fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
-    let (descriptor_path, share_path) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
+    let (descriptor_path, _) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
+    write_key_dir(key_store, dir, descriptor, sealed)
+}
+
+/// Where a refreshing core stages its new share before it announces its
+/// result: the epoch directory of [`ceremony_key_paths`] with `.staged`
+/// appended. Its files are named like the published ones.
+fn staged_key_dir(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> PathBuf {
+    let (descriptor_path, _) = ceremony_key_paths(key_store, key_id, key_epoch);
+    let mut dir = descriptor_path.parent().map(|d| d.as_os_str().to_owned()).unwrap_or_default();
+    dir.push(".staged");
+    PathBuf::from(dir)
+}
+
+/// Publish a staged refresh share: rename its directory to the epoch
+/// directory and sync the key store. Refuses if the epoch is already published.
+fn publish_staged(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
+    let (descriptor_path, _) = ceremony_key_paths(key_store, key_id, key_epoch);
+    let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
+    std::fs::rename(staged_key_dir(key_store, key_id, key_epoch), dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+    sync_dir(key_store)
+}
+
+/// Write `descriptor` and `sealed` into `dir` under `key_store` through a
+/// private staging directory renamed into place only when both are written.
+fn write_key_dir(key_store: &Path, dir: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
+    let (descriptor_path, share_path) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     // Private like the key store itself: only this core may read the share.
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
@@ -360,6 +392,66 @@ impl SignerCore {
             return Err(rejected(ErrorCode::NodeHalted));
         }
         self.start_ceremony(&mut state, open, None)
+    }
+
+    /// Install the refreshed share this core staged for `key_epoch` of
+    /// `key_id` when its refresh ceremony did not complete here (it aborted
+    /// at the deadline because a peer's result never arrived, or the core
+    /// restarted after announcing its result).
+    ///
+    /// Call it only after another member of the refreshed committee reports
+    /// the ceremony `Complete` (its `signer.refresh_completed` journal
+    /// entry): that member saw every result agree, including this core's,
+    /// and has erased its old epoch, so this core must move too. The staged
+    /// share is published under [`ceremony_key_paths`], loaded into the
+    /// signer, the stored copy of the epoch it replaces is erased, and
+    /// `signer.refresh_resumed` is journaled. Returns the new descriptor.
+    ///
+    /// Refusals: no ceremony support → `UnsupportedCapability`; a halted
+    /// node → `NodeHalted`; a refresh of the key still running → `Conflict`;
+    /// nothing staged for that epoch → `NotFound`; a staged descriptor that
+    /// is not a higher epoch of the loaded key with the same group key, or
+    /// that does not match a roster key committee → `ScopeMismatch`. If no
+    /// member completed, do not resume: remove the `.staged` directory and
+    /// run a new refresh. Verify: `cargo test -p oic-service-signer-core --test ceremony a33_refresh_core_that_misses_the_last_result_resumes`.
+    pub fn resume_refresh(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<KeyDescriptor> {
+        let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::UnsupportedCapability))?;
+        let state = self.state.lock();
+        if state.halt.halted {
+            return Err(rejected(ErrorCode::NodeHalted));
+        }
+        if state.ceremonies.values().any(|c| c.open.ceremony.key_id == *key_id && c.status == CeremonyStatus::Running) {
+            return Err(rejected(ErrorCode::Conflict));
+        }
+        let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
+        let (descriptor_path, share_path) = ceremony_key_paths(&keys.key_store, key_id, key_epoch);
+        let name = |p: &Path| staged.join(p.file_name().unwrap_or_default());
+        let (Ok(descriptor_bytes), Ok(sealed)) = (std::fs::read(name(&descriptor_path)), std::fs::read(name(&share_path))) else {
+            return Err(rejected(ErrorCode::NotFound));
+        };
+        let descriptor: KeyDescriptor = from_canonical_bytes(&descriptor_bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        let current = keys.provider.key_descriptor(key_id)?;
+        let listed = self.config.roster.body.committees.iter().any(|committee| {
+            committee.threshold == descriptor.threshold
+                && matches!(&committee.kind, CommitteeKind::Key { key_id: k, key_epoch: e, participants, backend }
+                    if k == key_id && *e == key_epoch && *participants == descriptor.participants && backend == self.signer.backend())
+        });
+        if descriptor.key_id != *key_id || descriptor.key_epoch != key_epoch || descriptor.public_key != current.public_key || current.key_epoch >= key_epoch || !listed {
+            return Err(rejected(ErrorCode::ScopeMismatch));
+        }
+        let sealed = Bytes(sealed);
+        publish_staged(&keys.key_store, key_id, key_epoch)?;
+        self.signer.load_key(&descriptor, &sealed)?;
+        erase_stored_key(&keys.key_store, key_id, current.key_epoch)?;
+        self.journal(
+            "signer.refresh_resumed",
+            BTreeMap::from([
+                ("public_key".into(), oic_signer::public_key_hash(&descriptor.public_key)?),
+                ("public_key_package".into(), sha256(keys.provider.network_public_package(key_id)?.as_slice())),
+            ]),
+            key_epoch,
+        )?;
+        Ok(descriptor)
     }
 
     /// Report a ceremony this core knows: running, complete with its key
@@ -539,6 +631,7 @@ impl SignerCore {
         if state.ceremonies.contains_key(&open.ceremony_id)
             || state.ceremonies.values().any(|other| other.open.ceremony.key_id == c.key_id && other.status == CeremonyStatus::Running)
             || (!helper && ceremony_key_paths(&keys.key_store, &c.key_id, c.key_epoch).0.exists())
+            || staged_key_dir(&keys.key_store, &c.key_id, c.key_epoch).exists()
         {
             return Err(rejected(ErrorCode::Conflict));
         }
@@ -638,6 +731,12 @@ impl SignerCore {
                     let round2 = ceremony.secret.iter().map(|(p, b)| (p.clone(), Bytes(b.to_vec()))).collect();
                     let (descriptor, sealed, package) = if refresh {
                         let share = keys.provider.refresh_part3(&key_id, &ceremony.round1, &round2)?;
+                        // Durable before any peer can see our result: a peer
+                        // that completes erases its old epoch, so this core
+                        // must be able to install the new one even if it
+                        // aborts or crashes now (`resume_refresh`).
+                        let staged = staged_key_dir(&keys.key_store, &share.descriptor.key_id, share.descriptor.key_epoch);
+                        write_key_dir(&keys.key_store, &staged, &share.descriptor, &share.sealed_share)?;
                         (share.descriptor, share.sealed_share, share.public_key_package)
                     } else {
                         let (descriptor, sealed) = keys.provider.dkg_part3(&key_id, &ceremony.round1, &round2)?;
@@ -726,7 +825,11 @@ impl SignerCore {
         };
         let descriptor = &result.descriptor;
         if let Some(sealed) = &sealed {
-            store_key(&keys.key_store, descriptor, sealed)?;
+            if ceremony.open.procedure == CeremonyProcedure::Refresh {
+                publish_staged(&keys.key_store, &descriptor.key_id, descriptor.key_epoch)?;
+            } else {
+                store_key(&keys.key_store, descriptor, sealed)?;
+            }
             // `with_ceremonies` requires the signer's own provider instance,
             // so this installs the new epoch where the ceremony ran.
             self.signer.load_key(descriptor, sealed)?;

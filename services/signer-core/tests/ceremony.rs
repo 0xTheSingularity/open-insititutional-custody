@@ -19,7 +19,7 @@ use oic_domain_types::*;
 use oic_membership::Node;
 use oic_membership::*;
 use oic_one_time_state_ledger::InMemoryLedger;
-use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
+use oic_peer_wire::{CeremonyOpen, CeremonyProcedure, FrameKind, SignedPeerMessage, CEREMONY_RESULT, MAX_BODY_LEN};
 use oic_service_signer_core::{ceremony_key_paths, CeremonyStatus, CoreConfig, SignerCore};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,11 @@ fn member(dir: &Path, sol: &SolChain, world: &World, i: usize, share: Option<&By
 /// Roster: three signer nodes, a key committee for epochs 1 and 2 of the
 /// chain key (2 is the refreshed share set), and the `mpc.ceremony` channel.
 fn roster(world: &World, sol: &SolChain, members: &[Member]) -> (SignedRoster, AdminTrust) {
+    roster_with(world, sol, members, &sol.chain.key.participants)
+}
+
+/// [`roster`] with `epoch2` as the participants of the epoch-2 committee.
+fn roster_with(world: &World, sol: &SolChain, members: &[Member], epoch2: &[ParticipantId]) -> (SignedRoster, AdminTrust) {
     let backend = members[0].signer.backend().clone();
     let mut nodes: Vec<Node> = members
         .iter()
@@ -100,10 +105,15 @@ fn roster(world: &World, sol: &SolChain, members: &[Member]) -> (SignedRoster, A
         kind: CommitteeKind::Key {
             key_id: sol.chain.key.key_id.clone(),
             key_epoch: Epoch(epoch),
-            participants: sol.chain.key.participants.clone(),
+            participants: if epoch == 2 { epoch2.to_vec() } else { sol.chain.key.participants.clone() },
             backend: backend.clone(),
         },
-        members: (0..3).map(node_id).collect(),
+        // Node i holds participant i + 1.
+        members: if epoch == 2 {
+            epoch2.iter().map(|p| node_id((1..=3).find(|n| pid(*n as u8) == *p).unwrap() - 1)).collect()
+        } else {
+            (0..3).map(node_id).collect()
+        },
         threshold: 2,
     };
     let body = RosterBody {
@@ -427,4 +437,63 @@ fn with_ceremonies_refuses_a_provider_other_than_the_signers_instance() {
     };
     assert_eq!(open_with(second, "second").err().unwrap().code, ErrorCode::UnsupportedCapability);
     assert!(open_with(members[0].provider.clone(), "own").is_ok());
+}
+
+/// How to: check that a refresh where one core never gets the last result
+/// does not strand the key. A 2-of-2 refresh (v1, v2; v3 removed) where
+/// node-0's result never reaches node-1: node-0 completes and erases epoch
+/// 1, node-1 aborts at the deadline. node-1 kept the share it staged before
+/// sending its result, so `resume_refresh` moves it to epoch 2 and the pair
+/// signs again; before, node-1 discarded that share and the key could never
+/// sign with this pair.
+#[test]
+fn a33_refresh_core_that_misses_the_last_result_resumes() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let key_id = sol.chain.key.key_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let pair = [pid(1), pid(2)];
+    let (roster, admins) = roster_with(&world, &sol, &members, &pair);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "strand")).collect();
+    let mut refresh = open(&sol, "refresh-2of2", 2, CeremonyProcedure::Refresh);
+    refresh.ceremony.participants = pair.to_vec();
+    cores[0].core.open_ceremony(refresh.clone()).unwrap();
+    // Relay everything except node-0's result to node-1.
+    for _ in 0..20 {
+        for (from, to) in [(0usize, 1usize), (1, 0)] {
+            let mut offset = 0;
+            while let Some(m) = cores[from].core.outbound_at(offset) {
+                offset += 1;
+                let round = SignedPeerMessage::decode_point_to_point(&m.frame, 0, FrameKind::MpcCeremony, MAX_BODY_LEN).unwrap().round();
+                if m.to == node_id(to) && !(from == 0 && round == CEREMONY_RESULT) {
+                    let _ = cores[to].core.deliver_ceremony(&node_id(from), &m.frame);
+                }
+            }
+        }
+    }
+    let new = match cores[0].core.ceremony_status(&refresh.ceremony_id).unwrap() {
+        CeremonyStatus::Complete(d) => *d,
+        other => panic!("node-0 did not complete: {other:?}"),
+    };
+    assert_eq!(cores[1].core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Running);
+    world.clock.advance(400);
+    assert_eq!(cores[1].core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+    // node-0 moved on and erased epoch 1; node-1 is still on epoch 1, so the
+    // only remaining pair cannot sign.
+    assert!(!ceremony_key_paths(&members[0].keys, &key_id, Epoch(1)).0.exists());
+    assert_eq!(members[1].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
+    assert!(signs(&members[0].provider, &members[1].provider, &new, "stranded", b"before resume").is_err());
+    // A core with nothing staged has nothing to resume.
+    assert_eq!(cores[0].core.resume_refresh(&key_id, Epoch(2)).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(cores[1].core.resume_refresh(&key_id, Epoch(2)).unwrap(), new);
+    assert_eq!(members[1].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
+    let (new_descriptor, _) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
+    assert!(new_descriptor.exists());
+    assert!(!ceremony_key_paths(&members[1].keys, &key_id, Epoch(1)).0.exists(), "the replaced epoch is erased");
+    assert_eq!(std::fs::read_dir(&members[1].keys).unwrap().count(), 1, "the staged directory was published");
+    assert!(actions(&cores[1].audit).iter().any(|a| a == "signer.refresh_resumed"));
+    signs(&members[0].provider, &members[1].provider, &new, "resumed", b"after resume").unwrap();
 }

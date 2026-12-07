@@ -114,6 +114,7 @@ cargo test -p oic-service-signer-core --test ceremony
   `a33_abort_repair_removes_only_its_own_run`,
   `a33_failed_run_repair_releases_the_helpers_it_started`,
   `a33_install_waits_for_round_2_to_consume_and_sign` (refresh test);
+  `a33_refresh_core_that_misses_the_last_result_resumes`,
   `with_ceremonies_refuses_a_provider_other_than_the_signers_instance`
   (ceremony test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
   (`cargo test -p oic-service-signer-core --lib`).
@@ -149,16 +150,19 @@ cargo test -p oic-service-signer-core --test ceremony
   shares refuse refresh; use the committee change.
 - **cggmp24 (EVM)** has neither refresh nor repair.
 - **Partial completion across cores.** A refresh is not atomic across
-  cores. Each core erases its old epoch as soon as it holds every result,
-  so if another core never gets the last result (it aborts at the
-  deadline) or fails to store its new share, the cores end on different
-  epochs. With 2-of-2 the key can then no longer sign: re-running the
-  refresh is refused (the new epoch's descriptor exists) and a repair needs
-  `t` helpers besides the target. Closing this needs a confirmation round
-  before any core erases its old epoch, and new shares stored durably before
-  a core announces its result so a failed core can resume the same epoch.
-  Until then, keep backups of the old epoch until every core reports
-  `Complete`, and prefer `t < n`.
+  cores: a core erases its old epoch once it holds every result, while a
+  peer that misses the last result aborts at the deadline (or crashes).
+  Each core therefore stages its new share durably (`<epoch dir>.staged`,
+  mode 0700/0600) before it sends its result, and an abort keeps it. When
+  any member reports `Complete`, run `SignerCore::resume_refresh(key_id,
+  epoch)` on every member that did not: it publishes and loads the staged
+  share and erases the replaced epoch, so 2-of-2 keeps its quorum (test
+  `a33_refresh_core_that_misses_the_last_result_resumes`). Still manual:
+  nothing detects the split or calls `resume_refresh` automatically
+  (`oic-node` has no command for it), and a `.staged` directory left by a
+  refresh that no member completed must be removed by the operator before
+  that epoch can be refreshed again (`Conflict`). Not audited; never use
+  with real funds.
 - **Repaired target after a journal error.** If the target stores and
   loads its repaired share but the completion journal write fails, the
   ceremony aborts and its result to the helpers is dropped; the helpers
