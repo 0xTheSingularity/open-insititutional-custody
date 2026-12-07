@@ -182,6 +182,11 @@ impl UserStateFile {
         };
         let plain = Zeroizing::new(canonical_bytes(&stored)?);
         drop(stored);
+        // Never replace the only snapshot with one the reader's decode
+        // limits would refuse on restart.
+        if from_canonical_bytes::<StoredUsers>(&plain).is_err() {
+            return Err(OicError::new(ErrorCode::ResourceConflict, "user state would exceed the canonical decoder's limits; not written"));
+        }
         let sealed = oic_at_rest::seal(&self.key, USER_STATE_PURPOSE, &plain)?;
         write_atomically(&self.path, &sealed).map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("sealed user state not written: {}", e.kind())))?;
         // A crash between the rename and this advance leaves the file one

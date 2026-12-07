@@ -2156,13 +2156,16 @@ impl FrostEd25519Provider {
     /// is not loaded.
     pub fn erase_key(&self, key_id: &KeyId) -> OicResult<()> {
         let mut sessions = self.sessions.lock();
-        if self.keys.lock().remove(key_id).is_none() {
+        if !self.keys.lock().contains_key(key_id) {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
+        // Persist the user records' removal first: if that write fails, the
+        // key stays loaded and erase_key can be retried.
         self.update_users(|users| {
             users.retain(|(k, _), _| k != key_id);
             Ok(())
         })?;
+        self.keys.lock().remove(key_id);
         for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
             s.abort("key erased".into());
         }
