@@ -78,6 +78,21 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn 
         }
     }
     let roster: SignedRoster = files::read_canonical(&signers[0], "roster.bin")?;
+    // Check the administrators' signatures before trusting the roster's
+    // attestation requirements, exactly as `corerun` does before opening a
+    // core: an edited roster.bin cannot switch the attestation gate off.
+    let previous: Option<SignedRoster> =
+        signers[0].join("roster-previous.bin").exists().then(|| files::read_canonical(&signers[0], "roster-previous.bin")).transpose()?;
+    let (threshold, credentials): (u16, std::collections::BTreeMap<CredentialId, PublicKey>) = files::read_canonical(&signers[0], "admins.bin")?;
+    oic_membership::validate_roster(
+        &roster,
+        &oic_membership::AdminTrust { threshold, credentials },
+        &files::institution(),
+        &files::environment(),
+        previous.as_ref(),
+        now,
+        oic_membership::roster_hash(&roster.body)?,
+    )?;
     for (index, dir) in signers.iter().enumerate() {
         if let Some(attested) = files::check_attestation(dir, &files::read_config(dir)?, &roster, &files::node_id(index), verifier, now)? {
             println!("node-{index} attests approved build {}", attested.build_hash.to_hex());
