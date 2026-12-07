@@ -17,8 +17,10 @@
 //! Every reply carries a strict Content-Security-Policy (own scripts and
 //! wasm only, no frames, no third-party connections) and
 //! `Cross-Origin-Resource-Policy: same-origin`, so a console page cannot
-//! read the key file, the trust roots or a package. A POST must carry this
-//! listener's own `Origin`.
+//! read the key file, the trust roots or a package. Every request must name
+//! this listener in `Host` (`127.0.0.1:PORT`, `localhost:PORT`, or the
+//! `--approver-public-origin` host), which refuses DNS rebinding, and a
+//! POST must carry one of those origins in `Origin`.
 //!
 //! Limit: in this development setup the stack's own installation serves the
 //! trust roots. A production approver pins them out of band.
@@ -48,10 +50,15 @@ pub struct ApproverOrigin {
     pub stack: String,
     /// This listener's own origin, such as `http://127.0.0.1:8788`.
     pub origin: String,
+    /// Another origin that reaches this listener through a forwarding
+    /// proxy, such as an Amp portal or a Codespaces forwarded port.
+    pub public_origin: Option<String>,
 }
 
 struct Shared {
     o: ApproverOrigin,
+    /// Origins whose host may appear in `Host` and that may POST.
+    origins: Vec<String>,
     bearer: String,
     http: reqwest::Client,
 }
@@ -70,7 +77,10 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
     let approval: serde_json::Value =
         serde_json::from_slice(&std::fs::read(o.install.join("handoff/approval.json"))?)?;
     let bearer = approval["token"].as_str().ok_or("approval.json has no token")?.to_string();
-    let shared = Arc::new(Shared { o, bearer, http: reqwest::Client::new() });
+    let port = o.origin.rsplit(':').next().unwrap_or_default().to_string();
+    let mut origins = vec![o.origin.clone(), format!("http://localhost:{port}"), format!("http://127.0.0.1:{port}")];
+    origins.extend(o.public_origin.iter().map(|p| p.trim_end_matches('/').to_string()));
+    let shared = Arc::new(Shared { o, origins, bearer, http: reqwest::Client::new() });
     let mut r = Router::new();
     for (route, file, mime) in FILES {
         let (file, mime) = (*file, *mime);
@@ -81,8 +91,20 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
         .route("/api/intents/{id}/preview", get(preview))
         .route("/api/intents/{id}/approvals", post(approve))
         .fallback(|| async { plain(StatusCode::NOT_FOUND, "Not found") })
+        .layer(axum::middleware::from_fn_with_state(shared.clone(), known_host))
         .layer(axum::middleware::map_response(harden))
         .with_state(shared))
+}
+
+/// Refuse a request whose `Host` is not one of this listener's origins: a
+/// page on another name that rebinds to 127.0.0.1 gets nothing.
+async fn known_host(State(s): State<Arc<Shared>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if s.origins.iter().any(|o| o.split_once("://").map(|(_, h)| h) == Some(host)) {
+        next.run(req).await
+    } else {
+        plain(StatusCode::MISDIRECTED_REQUEST, "Unknown Host: open the approver at http://127.0.0.1:8788/ or its configured public origin")
+    }
 }
 
 async fn harden(mut r: Response) -> Response {
@@ -142,7 +164,7 @@ async fn approve(State(s): State<Arc<Shared>>, Path(id): Path<String>, h: Header
     if let Some(r) = bad_intent_id(&id) {
         return r;
     }
-    if h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(s.o.origin.as_str()) {
+    if !h.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_some_and(|o| s.origins.iter().any(|a| a == o)) {
         return plain(StatusCode::FORBIDDEN, "Approvals are accepted only from the approver page itself");
     }
     if body.len() > 64 * 1024 {

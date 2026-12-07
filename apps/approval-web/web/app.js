@@ -168,5 +168,17 @@ function fromHash() {
     status("Open this page from a transfer in the console, or enter an intent ID.");
   }
 }
+// Until an intent is open, the badge names the installation's networks.
+async function installNetworks() {
+  try {
+    trust ??= await bytes("/install/trust.json");
+    const names = JSON.parse(new TextDecoder().decode(trust)).chain_profiles.map((p) => NETWORKS[p.network_id] ?? p.network_id);
+    $("network").textContent = names.join(" · ");
+    $("network").className = names.some((n) => /mainnet/i.test(n)) ? "badge bad" : "badge";
+  } catch {
+    // Reviewing an intent reports a missing trust file with its reason.
+  }
+}
+await installNetworks();
 addEventListener("hashchange", fromHash);
 fromHash();

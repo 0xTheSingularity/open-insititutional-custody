@@ -82,6 +82,10 @@ enum Command {
         /// The bundle built by scripts/local-stack/build-approval-web.sh.
         #[arg(long)]
         approver_web: Option<PathBuf>,
+        /// Also accept the approver at this origin, when a forwarding proxy
+        /// (an Amp portal, a Codespaces port) serves it, e.g. https://x.example.
+        #[arg(long, requires = "approver_listen")]
+        approver_public_origin: Option<String>,
     },
 }
 #[tokio::main]
@@ -211,6 +215,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             fail_after_release,
             approver_listen,
             approver_web,
+            approver_public_origin,
         } => {
             if !listen.ip().is_loopback() || approver_listen.is_some_and(|a| !a.ip().is_loopback()) {
                 return Err("development server binds loopback only".into());
@@ -236,6 +241,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     install,
                     stack: format!("http://{addr}"),
                     origin: format!("http://{a}"),
+                    public_origin: approver_public_origin,
                 })
                 .map_err(|e| e.to_string())?;
                 println!("Browser approver at http://{a}/ (separate origin from the console).");
