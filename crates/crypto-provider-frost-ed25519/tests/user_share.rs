@@ -1347,7 +1347,7 @@ fn ac7_after_rotation_the_old_user_share_and_the_quorum_cannot_sign() {
     for (n, range) in [0..5usize, 2..7].into_iter().enumerate() {
         let old = signer(prf_key(1), &view, 10 + n as u64);
         let err = sign(&all[range], Some(&old), &format!("old{n}"), b"old", &slot(1 + n as u64), &mut ledgers).err().unwrap();
-        assert_eq!(err.code, ErrorCode::InvalidSignature);
+        assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
         assert!(err.detail.contains(old.participant().as_str()), "{}", err.detail);
     }
     // The old share cannot be paired with the new view.
@@ -1553,7 +1553,7 @@ fn ac31_backup_recovery_waits_for_the_longer_delay_and_keeps_the_address() {
     // The lost share is refused at aggregation and cannot pair with the new view.
     let lost = signer(prf_key(1), &resharded[0], 21);
     let err = sign(&[&vs[1], &vs[2], &n1], Some(&lost), "lost", b"lost", &slot(20), &mut ledgers).err().unwrap();
-    assert_eq!(err.code, ErrorCode::InvalidSignature);
+    assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
     assert!(err.detail.contains(lost.participant().as_str()), "{}", err.detail);
     assert_eq!(FrostEd25519UserSigner::new(prf_key(1), recovered.clone(), Box::new(rng(22))).err().unwrap().code, ErrorCode::ScopeMismatch);
     // The lost point is retired: rotating back to it is refused.
@@ -1743,7 +1743,7 @@ fn ac31_backup_recovery_is_refused_without_the_backup_factors_proof() {
     // Both earlier shares are now retired.
     for (n, old) in [prf_key(1), prf_key(2)].into_iter().enumerate() {
         let old = signer(old, if n == 0 { &view } else { &rotated }, 19 + n as u64);
-        assert_eq!(sign(&all[1..], Some(&old), &format!("old{n}"), b"o", &slot(1 + n as u64), &mut ledgers).err().unwrap().code, ErrorCode::InvalidSignature);
+        assert_eq!(sign(&all[1..], Some(&old), &format!("old{n}"), b"o", &slot(1 + n as u64), &mut ledgers).err().unwrap().code, ErrorCode::MisbehavingParticipant);
     }
 }
 
