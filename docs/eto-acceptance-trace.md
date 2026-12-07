@@ -43,7 +43,7 @@ Verify: run each command below; every listed test reports `ok`.
 
 Bitcoin exit (owner ruling): `exit_sweep_is_valid_only_after_the_24h_lock_time` (ECDSA) checks the pre-signed nLockTime sweep keeps P2WPKH.
 
-Bitcoin Taproot (P2TR key path) runs on its own BIP340 network key; see [super-wallet-user-share.md, BIP340](super-wallet-user-share.md#bip340-bitcoin-taproot). Mainnet profiles are refused unless the operator turns `mainnet_enabled` on (test `network_profiles_bind_rust_bitcoins_genesis_hashes_and_mainnet_needs_mainnet_enabled`, TAPROOT-adapter). Live signet run: `cargo test --locked -p oic-crypto-provider-frost-secp256k1-tr --test taproot live_signet -- --ignored --nocapture`, then again with `OIC_SIGNET_UTXO=<txid>:<vout>:<sats>`.
+Bitcoin Taproot (P2TR key path) runs on its own BIP340 network key; see [super-wallet-user-share.md, BIP340](super-wallet-user-share.md#bip340-bitcoin-taproot). Mainnet profiles are refused unless the operator turns `mainnet_enabled` on (test `network_profiles_bind_rust_bitcoins_genesis_hashes_and_mainnet_needs_mainnet_enabled`, TAPROOT-adapter). Live run (signet or testnet4): `cargo test --locked -p oic-crypto-provider-frost-secp256k1-tr --test taproot live_signet -- --ignored --nocapture`, then again with `OIC_SIGNET_UTXO=<txid>:<vout>:<sats>`. First live spend, user + 5-of-7 on testnet4 (2026-12-07): txid [`813aca3def8ca2431a653c1ad037814846c917e253a5ad097358427ac23a9c86`](https://mempool.space/testnet4/tx/813aca3def8ca2431a653c1ad037814846c917e253a5ad097358427ac23a9c86), a 64-byte key-path witness.
 
 ## Open items (not covered by a passing test)
 
@@ -53,7 +53,6 @@ Bitcoin Taproot (P2TR key path) runs on its own BIP340 network key; see [super-w
 - No real HSM or Nitro hardware has been tested (SoftHSM only).
 - A33 manual-recovery items: see `docs/share-refresh-and-repair.md`, "What is still open".
 - Taproot user keys are not wired into the coordinator, signer-core or signer-net; the TAPROOT tests run at the provider boundary.
-- The live signet P2TR spend waits for faucet funds at `tb1pyzp75z5rpafxcj2zgkl4zpf5u6gzjwf30cpj40fmczkny99xmguqnyxqx2` (test seeds; signet only).
 - Specialist review (Naman) pending.
 
 ## Owner decisions (2026-12-07)

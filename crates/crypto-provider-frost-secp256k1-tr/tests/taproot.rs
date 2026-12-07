@@ -738,19 +738,23 @@ fn a_bip340_share_never_loads_into_another_backend_or_scheme() {
     assert_eq!(vs[0].load_share(&ecdsa, vs[0].participant(), &dkg.sealed_shares[0].1).unwrap_err().code, ErrorCode::UnsupportedCapability);
 }
 
-/// Live signet run, by hand: user + 5-of-7 spend a real P2TR output.
+/// Live signet or testnet4 run, by hand: user + 5-of-7 spend a real P2TR
+/// output. The `tb1p` address and the BIP341 sighash are the same on both
+/// networks; only the broadcast endpoint differs.
 ///
 /// The keys come from fixed test seeds, so anyone can rebuild them; fund
-/// the address with signet coins only. Not audited; never use with real
-/// funds.
+/// the address with signet or testnet4 coins only. Not audited; never use
+/// with real funds.
 ///
 /// 1. `cargo test --locked -p oic-crypto-provider-frost-secp256k1-tr --test taproot live_signet -- --ignored --nocapture`
-///    prints the `tb1p` funding address. Send signet coins to it.
+///    prints the `tb1p` funding address. Send signet or testnet4 coins to it.
 /// 2. Run it again with `OIC_SIGNET_UTXO=<display txid>:<vout>:<sats>`. It
 ///    signs a spend of that output back to the same address (fee 300 sats),
 ///    checks it with libbitcoinconsensus, and prints the raw transaction.
 /// 3. Broadcast the hex, for example
-///    `curl -sd @tx.hex https://mempool.space/signet/api/tx`.
+///    `curl -sd @tx.hex https://mempool.space/signet/api/tx` (or
+///    `.../testnet4/api/tx`). First run, 2026-12-07, testnet4: txid
+///    `813aca3def8ca2431a653c1ad037814846c917e253a5ad097358427ac23a9c86`.
 ///
 /// Verify: the explorer shows the printed txid confirmed with a 64-byte
 /// key-path witness.

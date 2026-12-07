@@ -251,7 +251,7 @@ How to run it, in order (each step is a test in
 | even Y | `even_y_handling_signs_for_x_u_with_odd_and_even_y` | user keys with odd and even `Y` both spend |
 | separation | `a_bip340_share_never_loads_into_another_backend_or_scheme` | the share refuses the Ed25519 backend id and the ECDSA scheme |
 | network key | `network_key_alone_signs_a_p2tr_spend_for_the_dkg_output_key` | the 3-of-5 network key spends its own (DKG-tweaked) output |
-| live | `live_signet_p2tr_spend_by_user_plus_5_of_7` (ignored) | prints the signet funding address; with `OIC_SIGNET_UTXO` signs and prints a spend to broadcast |
+| live | `live_signet_p2tr_spend_by_user_plus_5_of_7` (ignored) | prints the `tb1p` funding address; with `OIC_SIGNET_UTXO` signs and prints a spend to broadcast. First run on testnet4: txid `813aca3def8ca2431a653c1ad037814846c917e253a5ad097358427ac23a9c86` |
 
 Three mutations were each caught by 8 of the 12 tests (script kept outside
 the repository): no BIP341 tweak of the ad-hoc packages, an untweaked
