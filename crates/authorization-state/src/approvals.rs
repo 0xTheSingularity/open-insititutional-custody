@@ -11,16 +11,20 @@ use oic_policy_kernel::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Most approval credential identities (active or retired) one authority will
+/// enroll; enrolling another is refused.
 pub const MAX_APPROVER_CREDENTIALS: usize = 1024;
 
 /// An immutable credential identity; `None` permanently retires it. Replacement
 /// uses a new credential ID, so old assertions cannot revive after re-enrollment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrolledApprover {
+    /// The enrolled credential; `None` once retired.
     pub credential: Option<ApproverCredential>,
     /// Retained after removal so retiring a proposer credential cannot erase
     /// the person's identity and enable self-approval under another key.
     pub person_id: CredentialId,
+    /// Commit sequence of the last change to this identity.
     pub commit_sequence: u64,
     /// Highest WebAuthn signature counter recorded for this credential.
     /// Zero (never counted) is not encoded, so existing state keeps its hash.
@@ -32,16 +36,26 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// The ordered-approvals profile: enrolled approver identities and the grants
+/// recorded per intent. Present in [`AuthorityState`] once the first
+/// [`CredentialChange`] commits. See `tests/approvals.rs`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderedApprovals {
+    /// Every enrolled or retired approver identity.
     pub credentials: BTreeMap<CredentialId, EnrolledApprover>,
+    /// Recorded grants per intent, one per credential.
     pub grants: BTreeMap<IntentId, BTreeMap<CredentialId, RecordedApproval>>,
 }
 
+/// One grant the authority verified and ordered with `Authority::approve`;
+/// rechecked at release.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedApproval {
+    /// The verified grant.
     pub grant: ApprovalGrant,
+    /// The credential's enrollment change the grant was checked against.
     pub credential_commit_sequence: u64,
+    /// Commit sequence at which the grant was recorded.
     pub commit_sequence: u64,
 }
 
@@ -50,14 +64,21 @@ pub struct RecordedApproval {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialChange {
+    /// Must equal the authority's institution.
     pub institution_id: InstitutionId,
+    /// Must equal the authority's environment.
     pub environment_id: EnvironmentId,
+    /// The credential identity to enroll or retire.
     pub credential_id: CredentialId,
+    /// Zero to enroll a new identity; the identity's last change sequence to
+    /// retire it.
     pub previous_change: u64,
+    /// The credential to enroll, or `None` to retire the identity permanently.
     pub credential: Option<ApproverCredential>,
 }
 
 impl CredentialChange {
+    /// The hash the administrative quorum signs.
     pub fn hash(&self) -> OicResult<Hash32> {
         domain_hash("OIC/APPROVAL_CREDENTIAL_CHANGE/v1", self)
     }

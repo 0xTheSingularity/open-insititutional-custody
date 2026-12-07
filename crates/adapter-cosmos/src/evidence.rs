@@ -37,8 +37,11 @@
 use oic_domain_types::{Amount, Bytes, EvidenceBundle, OicError, OicResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+/// Key of the UTF-8 chain id the node reports.
 pub const KEY_CHAIN_ID: &str = "chain_id";
+/// Key of the u64 BE gas limit the builder writes into `Fee`.
 pub const KEY_GAS_LIMIT: &str = "gas_limit";
+/// Key of the u128 BE fee, in the native denom, the builder offers.
 pub const KEY_FEE_AMOUNT: &str = "fee_amount";
 
 /// Head view of the chain; never used to finalize.
@@ -64,6 +67,7 @@ pub fn signed_tx_key(candidate_id: &str, revision: u32) -> String {
 /// `x/auth` account state at the evidence height.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountEvidence {
+    /// `x/auth` account number; signed into the `SignDoc`.
     pub account_number: u64,
     /// Next sequence the chain will accept from this account.
     pub sequence: u64,
@@ -84,11 +88,14 @@ pub enum TxLookup {
 /// A committed transaction's result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Block height the transaction was committed in.
     pub height: u64,
+    /// Hash of that block.
     pub block_hash: Bytes,
     /// ABCI result code; 0 is success. A non-zero code still consumes the
     /// sequence and the fee, but moves no funds.
     pub code: u32,
+    /// Gas the transaction used.
     pub gas_used: u64,
     /// Fee charged, in the native denom.
     pub fee_paid: Amount,

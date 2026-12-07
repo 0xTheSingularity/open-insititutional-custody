@@ -2,8 +2,9 @@
 //!
 //! **Not audited; never use with real funds.** The ad-hoc key packages below
 //! are new usage of FROST, outside the RFC 9591 analysis; a specialist
-//! cryptography review of this module and the exact `frost-ed25519` release
-//! comes before any funded use.
+//! cryptography review by Naman (the named reviewer) of this module and the
+//! exact `frost-ed25519` release comes before any funded use. That includes
+//! the sealed backup deal, which is a new construction.
 //!
 //! A user's Solana key is `X_u = A_u + X_net + tau_u*G`:
 //!
@@ -60,11 +61,31 @@
 //! Rotation ([`UserShareKey::rotation_deal`]), opt-in network delegation
 //! ([`UserShareKey::network_delegation_deal`]), opt-in company escrow
 //! recovery with a delay the user can cancel ([`UserShareKey::escrow_deal`],
-//! [`crate::FrostEd25519Provider::register_user_with_escrow`]), agent capabilities
-//! ([`crate::FrostEd25519Provider::grant_agent_capability`]) and committee
+//! [`crate::FrostEd25519Provider::register_user_with_escrow`],
+//! [`crate::FrostEd25519Provider::withdraw_escrow_consent`]), agent
+//! capabilities ([`crate::FrostEd25519Provider::grant_agent_capability`],
+//! [`crate::FrostEd25519Provider::change_agent_capability`]) and committee
 //! changes ([`crate::FrostEd25519Provider::reshare_deal`] /
 //! [`crate::FrostEd25519Provider::reshare_receive`]) are below. The test file
 //! `tests/user_share.rs` runs each of them end to end.
+//!
+//! ## Recovery after losing the user's factor, without escrow
+//!
+//! At enrollment the user may enroll a backup factor (a second wallet or a
+//! passkey PRF, [`UserShareKey::backup_deal`],
+//! [`crate::FrostEd25519Provider::register_user_with_recovery`]) under an
+//! [`ExitAuthority`]: `W` (the current share) is primary and rotates at once
+//! or after its delay ([`crate::FrostEd25519Provider::accept_user_deal_at`]);
+//! the backup acts only after a strictly longer delay, and `W` can cancel it
+//! meanwhile. The client pre-deals `a_u - a_backup + m_b`: the mask `m_b`
+//! comes from `a_backup`, so any `t` validators pooling their shares learn
+//! only the masked value. The backup requests with a fresh proof of
+//! knowledge over [`recover_statement`]
+//! ([`crate::FrostEd25519Provider::request_backup_recovery`]); after the
+//! delay it reveals `m_b`, and
+//! [`crate::FrostEd25519Provider::complete_backup_recovery`] unseals the
+//! shares, retires the old point and makes `A_backup` the user point. The
+//! address does not change.
 
 use crate::{frost_err, not_found, participant_identifier, FrostEd25519Provider, SessionState};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -72,7 +93,6 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use frost::keys::{KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::round1::{SigningCommitments, SigningNonces};
-use frost::round2::SignatureShare;
 use frost::{Identifier, SigningKey, SigningPackage, VerifyingKey};
 use frost_ed25519 as frost;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
@@ -102,6 +122,10 @@ pub const ESCROW_CONTEXT: &str = "SW/escrow/v1";
 pub const ESCROW_REQUEST_CONTEXT: &str = "SW/escrow-request/v1";
 /// Context of a user's cancellation of a pending escrow recovery.
 pub const ESCROW_CANCEL_CONTEXT: &str = "SW/escrow-cancel/v1";
+/// Context of a user's withdrawal of its company escrow consent.
+pub const ESCROW_WITHDRAW_CONTEXT: &str = "SW/escrow-withdraw/v1";
+/// Context of the primary's (`W`'s) cancellation of a pending backup recovery.
+pub const BACKUP_CANCEL_CONTEXT: &str = "SW/backup-cancel/v1";
 
 // ---------------------------------------------------------------------------
 // Scalar and point helpers (public data travels as 32-byte encodings)
@@ -170,6 +194,16 @@ fn public_tweak(root_id: &RootId) -> OicResult<Scalar> {
         return Err(OicError::invalid_request("public tweak is zero for this root id"));
     }
     Ok(tau)
+}
+
+/// The public tweak `tau_u = H_c("SW/tweak/v1" || "ed25519" || root_id)` as
+/// its 32-byte little-endian scalar encoding.
+///
+/// Use: golden vectors and independent re-implementations check their
+/// derivation against it (`tests/golden-vectors/vectors/super-wallet.json`).
+/// Refuses the (negligible) zero tweak with `InvalidRequest`.
+pub fn public_tweak_bytes(root_id: &RootId) -> OicResult<[u8; 32]> {
+    Ok(public_tweak(root_id)?.to_bytes())
 }
 
 /// `tau_u * G` for `root_id` (public), as 32 bytes.
@@ -303,6 +337,17 @@ impl UserShareKey {
         Ok(UserShareKey { a })
     }
 
+    /// The user's own `a_u` as its 32-byte little-endian scalar encoding,
+    /// wiped on drop.
+    ///
+    /// Use: only on the user's side, for a golden vector of the derivation
+    /// or for the user's own backup. It is the user half of the wallet key:
+    /// never send it to a validator (delegation goes through
+    /// [`UserShareKey::network_delegation_deal`]).
+    pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.a.to_bytes())
+    }
+
     /// `A_u = a_u*G`, 32 bytes.
     pub fn user_point(&self) -> [u8; 32] {
         point_bytes(&EdwardsPoint::mul_base(&self.a))
@@ -404,6 +449,148 @@ impl UserShareKey {
         self.sign(&escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, &view.root_id, &e.escrow_point, pending.attempt), rng)
     }
 
+    /// The user's withdrawal of its company escrow consent (signed with the
+    /// current share), for
+    /// [`crate::FrostEd25519Provider::withdraw_escrow_consent`]. The
+    /// statement binds the escrow point and the current user point. Refuses
+    /// a view without escrow.
+    pub fn sign_escrow_withdrawal<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let e = view.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+        self.sign(&escrow_withdraw_statement(&view.root_id, &e.escrow_point, &view.user_point), rng)
+    }
+
+    /// The mask `m_b = H_c("SW/backup-mask/v1" || "ed25519" || root_id || a_backup)`
+    /// that seals a backup deal; `self` is the backup share.
+    fn backup_mask(&self, root_id: &RootId) -> OicResult<Scalar> {
+        let mut a = self.a.to_bytes();
+        let m = hash_to_scalar(BACKUP_MASK_TAG, &[root_id.as_bytes(), &a]);
+        a.zeroize();
+        if m == Scalar::ZERO {
+            return Err(OicError::invalid_request("backup mask is zero"));
+        }
+        Ok(m)
+    }
+
+    /// Backup factor enrollment (no company escrow needed), at enrollment
+    /// only. `self` is the user's new share `a_u`; `backup` is `a_backup`,
+    /// derived with [`UserShareKey::derive`] under the same root id from the
+    /// backup factor's [`ShareSecret`] (a second wallet's signatures of its
+    /// own `M(W2)`, or a second passkey's PRF output for [`prf_salt`]);
+    /// `factor` names which, and must pass [`check_recovery_factor`] without
+    /// escrow (so only [`RecoveryFactor::SecondWallet`] or
+    /// [`RecoveryFactor::PasskeyPrf`]). `exit` sets the exit authority order:
+    /// `W` (the current share) is primary, the backup acts only after the
+    /// strictly longer backup delay, and `W` can cancel it meanwhile
+    /// ([`ExitAuthority::check`]).
+    ///
+    /// Deals the sealed rotation `a_u - a_backup + m_b` t-of-n to the
+    /// network `committee` with FROST `split`, where the mask `m_b` comes
+    /// from `a_backup` and only `M_b = m_b*G` is published. Any `t`
+    /// validators together learn only the masked value, never
+    /// `a_u - a_backup`, so the quorum (or the company plus the quorum)
+    /// cannot rebuild the backup share or activate it. Also signs the
+    /// backup's proof of knowledge of `a_backup` (context
+    /// [`BACKUP_CONTEXT`]) and the user's authorization of the factor, the
+    /// exit authority and the commitment with `a_u`.
+    ///
+    /// Send [`BackupDeal::public`] plus each validator's own share, with the
+    /// user's [`UserRegistration`], to
+    /// [`crate::FrostEd25519Provider::register_user_with_recovery`]. Then
+    /// forget `backup`: the backup factor rebuilds it at recovery time with
+    /// [`UserShareKey::sign_backup_request`] and
+    /// [`UserShareKey::backup_unseal_mask`]. Refuses another factor kind
+    /// (`PolicyDenied`), a backup delay that is not strictly longer than the
+    /// primary delay and `backup == self` (`InvalidRequest`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn backup_deal<R: CryptoRngCore + ?Sized>(
+        &self,
+        backup: &UserShareKey,
+        factor: RecoveryFactor,
+        exit: &ExitAuthority,
+        root_id: &RootId,
+        committee: &[ParticipantId],
+        threshold: u16,
+        rng: &mut R,
+    ) -> OicResult<BackupDeal> {
+        check_recovery_factor(factor, None)?;
+        exit.check()?;
+        if self.a == backup.a {
+            return Err(OicError::invalid_request("the backup share equals the user share; use a different backup factor"));
+        }
+        let mut m = backup.backup_mask(root_id)?;
+        let mask_point = Bytes(point_bytes(&EdwardsPoint::mul_base(&m)).to_vec());
+        let mut sealed = self.a - backup.a + m;
+        m.zeroize();
+        let dealt = deal(&sealed, committee, threshold, rng);
+        sealed.zeroize();
+        let (commitment, shares) = dealt?;
+        let backup_point = Bytes(backup.user_point().to_vec());
+        let backup_proof = backup.sign(&backup_factor_statement(root_id, factor, &backup_point, &mask_point), rng)?;
+        let authorization = self.sign(&backup_user_statement(root_id, factor, exit, &backup_point, &mask_point, &commitment), rng)?;
+        Ok(BackupDeal {
+            public: BackupEnrollment { root_id: *root_id, factor, exit: *exit, backup_point, mask_point, backup_proof, commitment, authorization },
+            shares,
+        })
+    }
+
+    /// Recovery after losing the user's factor, step 1: `self` is
+    /// `a_backup`, rebuilt from the backup factor. Signs the fresh proof of
+    /// knowledge [`recover_statement`] (context [`RECOVER_CONTEXT`], bound to
+    /// the root id, the network key, the backup point, the current user
+    /// point, the sealed deal's commitment and the view's `next_attempt`),
+    /// for [`crate::FrostEd25519Provider::request_backup_recovery`], which
+    /// starts the backup delay. Refuses a view with no enrolled backup
+    /// (`PolicyDenied`) and a key that is not the enrolled backup
+    /// (`ScopeMismatch`).
+    pub fn sign_backup_request<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let b = self.enrolled_backup(view)?;
+        self.sign(&recover_statement(&view.root_id, &view.network_key_id, &b.backup_point, &view.user_point, &b.commitment, b.next_attempt), rng)
+    }
+
+    /// Recovery step 2, after the backup delay: the mask `m_b` that unseals
+    /// the pre-dealt shares (`self` is `a_backup`), for
+    /// [`crate::FrostEd25519Provider::complete_backup_recovery`]. It is
+    /// revealed only at completion, so a cancelled request leaves the seal
+    /// closed. Send it to every validator over an encrypted channel. Same
+    /// refusals as [`UserShareKey::sign_backup_request`].
+    pub fn backup_unseal_mask(&self, view: &UserKeyView) -> OicResult<Zeroizing<[u8; 32]>> {
+        self.enrolled_backup(view)?;
+        let mut m = self.backup_mask(&view.root_id)?;
+        let out = Zeroizing::new(m.to_bytes());
+        m.zeroize();
+        Ok(out)
+    }
+
+    fn enrolled_backup<'v>(&self, view: &'v UserKeyView) -> OicResult<&'v BackupView> {
+        let b = view.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
+        if self.user_point().as_slice() != b.backup_point.as_slice() {
+            return Err(OicError::scope("this share is not the enrolled backup factor"));
+        }
+        Ok(b)
+    }
+
+    /// The primary's cancellation of the pending backup recovery in `view`
+    /// (`self` is the current user share, `W`'s key), for
+    /// [`crate::FrostEd25519Provider::cancel_backup_recovery`]. Refuses a
+    /// view with no backup (`PolicyDenied`) or nothing pending (`NotFound`).
+    pub fn sign_backup_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let b = view.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
+        let pending = b.pending.ok_or_else(|| not_found("no backup recovery is pending"))?;
+        self.sign(&backup_cancel_statement(&view.root_id, &b.backup_point, pending.attempt), rng)
+    }
+
+    /// Lower or revoke the agent capability in `view` with the backup
+    /// factor (`self` is `a_backup`, which the agent does not hold), for
+    /// [`crate::FrostEd25519Provider::change_agent_capability`]. Signs
+    /// [`AgentCapabilityChange::statement`] over the current capability, so
+    /// the signature is good for this one change. Refuses a view with no
+    /// enrolled backup (`PolicyDenied`) or no agent capability (`NotFound`).
+    pub fn sign_agent_change<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, change: &AgentCapabilityChange, rng: &mut R) -> OicResult<Bytes> {
+        let b = view.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
+        let agent = view.agent.as_ref().ok_or_else(|| not_found("no agent capability is in force"))?;
+        self.sign(&change.statement(&view.root_id, b.backup_point.as_slice(), &agent.capability), rng)
+    }
+
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
     /// address: deals `d = a_old - a_new` t-of-n to `view.committee` with
     /// FROST `split`, registers `new` with a fresh proof, and authorizes both
@@ -412,9 +599,11 @@ impl UserShareKey {
     /// [`UserDeal::shares`], over an encrypted channel; each calls
     /// [`crate::FrostEd25519Provider::accept_user_deal`]. Then build a new
     /// [`FrostEd25519UserSigner`] from `new` and the returned view. Refuses
-    /// `new == self` and users in network delegation. Recovery is this same
-    /// call with `new` derived from a backup factor that passed
-    /// [`check_recovery_factor`].
+    /// `new == self` and users in network delegation. This call needs the
+    /// current share; to recover after losing it, use the backup dealt at
+    /// enrollment ([`UserShareKey::backup_deal`],
+    /// [`UserShareKey::backup_activation`]). Validators refuse a rotation to
+    /// the enrolled backup point, so the backup stays a separate factor.
     pub fn rotation_deal<R: CryptoRngCore + ?Sized>(&self, new: &UserShareKey, view: &UserKeyView, rng: &mut R) -> OicResult<UserDeal> {
         if view.network_delegated {
             return Err(OicError::unsupported("rotation of a network-delegated user is not supported"));
@@ -455,6 +644,7 @@ fn registration_statement(root_id: &RootId, point: &[u8]) -> Vec<u8> {
 /// A user's registration of `A_u`: see [`UserShareKey::register`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRegistration {
+    /// Super wallet root id the point is registered for.
     pub root_id: RootId,
     /// `A_u`, 32 bytes.
     pub user_point: Bytes,
@@ -520,10 +710,152 @@ fn escrow_attempt_statement(context: &str, root_id: &RootId, escrow_point: &Byte
     length_prefixed(&[context.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), escrow_point.as_slice(), &attempt])
 }
 
+fn escrow_withdraw_statement(root_id: &RootId, escrow_point: &Bytes, user_point: &Bytes) -> Vec<u8> {
+    length_prefixed(&[ESCROW_WITHDRAW_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), escrow_point.as_slice(), user_point.as_slice()])
+}
+
+fn backup_factor_statement(root_id: &RootId, factor: RecoveryFactor, backup_point: &Bytes, mask_point: &Bytes) -> Vec<u8> {
+    length_prefixed(&[
+        BACKUP_CONTEXT.as_bytes(),
+        b"backup",
+        CURVE_ID.as_bytes(),
+        root_id.as_bytes(),
+        factor.as_str().as_bytes(),
+        backup_point.as_slice(),
+        mask_point.as_slice(),
+    ])
+}
+
+fn backup_user_statement(root_id: &RootId, factor: RecoveryFactor, exit: &ExitAuthority, backup_point: &Bytes, mask_point: &Bytes, commitment: &Bytes) -> Vec<u8> {
+    let primary = exit.primary_delay_seconds.to_be_bytes();
+    let backup = exit.backup_delay_seconds.to_be_bytes();
+    length_prefixed(&[
+        BACKUP_CONTEXT.as_bytes(),
+        b"user",
+        CURVE_ID.as_bytes(),
+        root_id.as_bytes(),
+        factor.as_str().as_bytes(),
+        &primary,
+        &backup,
+        backup_point.as_slice(),
+        mask_point.as_slice(),
+        commitment.as_slice(),
+    ])
+}
+
+fn backup_cancel_statement(root_id: &RootId, backup_point: &Bytes, attempt: u64) -> Vec<u8> {
+    let attempt = attempt.to_be_bytes();
+    length_prefixed(&[BACKUP_CANCEL_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), backup_point.as_slice(), &attempt])
+}
+
+/// Bytes the backup factor signs to request a backup recovery:
+/// `lp("SW/recover/v1") || lp("ed25519") || lp(root_id) || lp(network key id) ||
+/// lp(A_backup) || lp(current A_u) || lp(sealed deal commitment) || lp(u64be(attempt))`.
+///
+/// Use: [`UserShareKey::sign_backup_request`] signs it; validators rebuild
+/// it in [`crate::FrostEd25519Provider::request_backup_recovery`]. It binds
+/// the current user point, which every rotation or recovery retires for
+/// good, and the attempt number, which every request uses up, so a proof is
+/// fresh: it cannot be made before the state it changes, and a cancelled
+/// request cannot be replayed.
+pub fn recover_statement(
+    root_id: &RootId,
+    network_key_id: &KeyId,
+    backup_point: &Bytes,
+    current_user_point: &Bytes,
+    commitment: &Bytes,
+    attempt: u64,
+) -> Vec<u8> {
+    let attempt = attempt.to_be_bytes();
+    length_prefixed(&[
+        RECOVER_CONTEXT.as_bytes(),
+        CURVE_ID.as_bytes(),
+        root_id.as_bytes(),
+        network_key_id.as_str().as_bytes(),
+        backup_point.as_slice(),
+        current_user_point.as_slice(),
+        commitment.as_slice(),
+        &attempt,
+    ])
+}
+
+/// Public part of a backup factor enrollment: see [`UserShareKey::backup_deal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupEnrollment {
+    pub root_id: RootId,
+    /// Which user-held factor the backup comes from.
+    pub factor: RecoveryFactor,
+    /// The exit authority order: primary delay, strictly longer backup delay.
+    pub exit: ExitAuthority,
+    /// `A_backup = a_backup*G`.
+    pub backup_point: Bytes,
+    /// `M_b = m_b*G`, the public image of the seal mask.
+    pub mask_point: Bytes,
+    /// Signature by `a_backup` over the backup statement (proof of knowledge).
+    pub backup_proof: Bytes,
+    /// FROST VSS commitment of the dealt `a_u - a_backup + m_b`; its constant
+    /// term is `A_u - A_backup + M_b`.
+    pub commitment: Bytes,
+    /// Signature by `a_u` over the factor, the exit authority, both points
+    /// and the commitment.
+    pub authorization: Bytes,
+}
+
+/// A backup factor enrollment: public part plus one sealed share per
+/// committee member. `Debug` is redacted; there is deliberately no
+/// `Serialize`.
+pub struct BackupDeal {
+    pub public: BackupEnrollment,
+    pub shares: DealtShares,
+}
+
+impl fmt::Debug for BackupDeal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackupDeal([REDACTED])")
+    }
+}
+
+/// The backup part of the wallet record (public), while a backup factor is
+/// enrolled and unused. [`UserShareKey::sign_backup_request`] signs over
+/// `backup_point`, `commitment` and `next_attempt`. A wallet polls
+/// `pending` to tell the primary (`W`) that a backup recovery can still be
+/// cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupView {
+    pub factor: RecoveryFactor,
+    pub exit: ExitAuthority,
+    pub backup_point: Bytes,
+    /// Commitment of the sealed deal (under the current committee).
+    pub commitment: Bytes,
+    /// Attempt number the next backup request must sign.
+    pub next_attempt: u64,
+    pub pending: Option<PendingRecovery>,
+}
+
+/// A primary rotation waiting for the primary delay of the user's
+/// [`ExitAuthority`]: the point it moves to and the earliest completion time
+/// (Unix seconds, by the validator's clock).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRotationView {
+    pub new_user_point: Bytes,
+    pub ready_at: u64,
+}
+
+/// The agent part of the wallet record (public): the capability in force
+/// and whether the backup factor revoked it. The per-validator session
+/// count is not shown, because it differs between validators.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentView {
+    pub capability: AgentCapability,
+    pub revoked: bool,
+}
+
 /// Public part of a company escrow opt-in: see [`UserShareKey::escrow_deal`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowEnrollment {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// The user's consent: escrow holder and delay.
     pub consent: EscrowConsent,
     /// `A_esc = a_esc*G`, the escrow holder's point.
     pub escrow_point: Bytes,
@@ -538,7 +870,10 @@ pub struct EscrowEnrollment {
 /// An escrow opt-in: public part plus one secret share per committee
 /// member. `Debug` is redacted; there is deliberately no `Serialize`.
 pub struct EscrowDeal {
+    /// Public part; every validator receives the same one.
     pub public: EscrowEnrollment,
+    /// One secret share per committee member; deliver each only to its member,
+    /// encrypted.
     pub shares: DealtShares,
 }
 
@@ -552,7 +887,9 @@ impl fmt::Debug for EscrowDeal {
 /// seconds, by the validator's clock) it can complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRecovery {
+    /// Recovery attempt number the request signed.
     pub attempt: u64,
+    /// Unix seconds at which the recovery can complete, unless the user cancels.
     pub ready_at: u64,
 }
 
@@ -560,18 +897,25 @@ pub struct PendingRecovery {
 /// notify the user of a pending recovery while it can still be cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowView {
+    /// Escrow holder's name.
     pub holder: String,
+    /// Delay before a recovery completes.
     pub delay_seconds: u64,
+    /// `A_esc`, the escrow holder's point.
     pub escrow_point: Bytes,
     /// Attempt number the next recovery request must sign.
     pub next_attempt: u64,
+    /// The recovery in progress, if any; the user can cancel it before
+    /// `ready_at`.
     pub pending: Option<PendingRecovery>,
 }
 
 /// Public part of a user deal: every validator must receive the same one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDealPublic {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Rotation or network delegation.
     pub kind: UserDealKind,
     /// FROST VSS commitment of the dealt polynomial (`serialize_whole`).
     pub commitment: Bytes,
@@ -582,7 +926,10 @@ pub struct UserDealPublic {
 /// A user deal: the public part and one secret share per committee member.
 /// `Debug` is redacted; there is deliberately no `Serialize`.
 pub struct UserDeal {
+    /// Public part; every validator receives the same one.
     pub public: UserDealPublic,
+    /// One secret share per committee member; deliver each only to its member,
+    /// encrypted.
     pub shares: BTreeMap<ParticipantId, Zeroizing<[u8; 32]>>,
 }
 
@@ -603,10 +950,15 @@ impl fmt::Debug for UserDeal {
 /// compare before trusting it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserKeyView {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Network key the user key is built on.
     pub network_key_id: KeyId,
+    /// Epoch of the network key.
     pub key_epoch: Epoch,
+    /// Validators holding shares of the network key.
     pub committee: Vec<ParticipantId>,
+    /// Validators needed to co-sign, `t`.
     pub threshold: u16,
     /// Serialized FROST `PublicKeyPackage` of the network key.
     pub network_public_package: Bytes,
@@ -617,12 +969,22 @@ pub struct UserKeyView {
     /// VSS commitment of the validators' per-user addend (sum of rotation
     /// deltas and any delegated share); empty when there is none.
     pub addend_commitment: Bytes,
+    /// Whether the user opted in to network delegation (validators can sign
+    /// without the user).
     pub network_delegated: bool,
-    /// Company escrow, when the user opted in at enrollment; `None` otherwise.
+    /// Company escrow, when the user opted in at enrollment and has not
+    /// withdrawn; `None` otherwise.
     pub escrow: Option<EscrowView>,
+    /// The backup factor enrolled at enrollment, until it is used; `None`
+    /// otherwise.
+    pub backup: Option<BackupView>,
+    /// The agent capability in force, if any.
+    pub agent: Option<AgentView>,
+    /// A primary rotation waiting for the primary delay, if any.
+    pub pending_rotation: Option<PendingRotationView>,
     /// The wallet record of who holds which [`KeyPower`] over this key: the
-    /// user, the validator quorum, an agent under a capability, and an
-    /// escrow holder. Filled by the validators' view calls.
+    /// user, the validator quorum, an agent under a capability, an escrow
+    /// holder and a backup factor. Filled by the validators' view calls.
     pub key_holders: Vec<KeyHolder>,
 }
 
@@ -831,8 +1193,11 @@ fn verify_identity(identity: &ed25519_dalek::VerifyingKey, statement: &[u8], att
 /// One validator's attested round-1 commitment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoSignEntry {
+    /// Validator that committed.
     pub participant: ParticipantId,
+    /// Its serialized FROST round-1 commitments.
     pub commitments: Bytes,
+    /// Its identity-key signature over [`co_sign_statement`] (64 bytes).
     pub attestation: Bytes,
 }
 
@@ -847,12 +1212,19 @@ pub struct CoSignEntry {
 /// `co_sign_record_names_each_validator_and_refuses_forgery`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoSignRecord {
+    /// Signing session.
     pub session_id: SigningSessionId,
+    /// Network key used.
     pub network_key_id: KeyId,
+    /// User key signed for.
     pub user_key: UserKeyId,
+    /// Native replay slot the payload spends.
     pub nonce_slot: NativeNonceSlot,
+    /// Operation the payload carries out.
     pub operation: OperationFamilyId,
+    /// SHA-256 of the signed message.
     pub message_hash: Hash32,
+    /// One entry per validator that co-signed.
     pub entries: Vec<CoSignEntry>,
 }
 
@@ -965,6 +1337,28 @@ impl PasskeyApprover {
         oic_webauthn::verify_assertion(&self.credential(&origins), &statement.0, assertion)
             .map_err(|e| OicError::invalid_signature(format!("passkey approval refused: {e}")))
     }
+
+    /// [`Self::verify`] for an assertion in the canonical carrier
+    /// (`oic_webauthn::encode_assertion`), the form an approval travels in
+    /// between the user's device and the user signer. Refuses a malformed or
+    /// oversized carrier the same way (`InvalidSignature`).
+    pub fn verify_encoded(&self, statement: &Hash32, encoded: &[u8]) -> OicResult<oic_webauthn::VerifiedAssertion> {
+        let origins: Vec<&str> = self.allowed_origins.iter().map(String::as_str).collect();
+        oic_webauthn::verify_canonical_assertion(&self.credential(&origins), &statement.0, encoded)
+            .map_err(|e| OicError::invalid_signature(format!("passkey approval refused: {e}")))
+    }
+}
+
+/// A passkey approval handed to [`FrostEd25519UserSigner`]: the raw
+/// assertion fields, or the canonical carrier `oic_webauthn::encode_assertion`
+/// produces.
+#[derive(Clone, Copy, Debug)]
+pub enum UserApproval<'a> {
+    /// Raw assertion fields from the browser's WebAuthn `get` response.
+    Assertion(oic_webauthn::Assertion<'a>),
+    /// The canonical carrier from `oic_webauthn::encode_assertion`, as it
+    /// arrives over a channel (for example a `PasskeyPrompt` reply).
+    Encoded(&'a [u8]),
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1458,22 @@ impl FrostEd25519UserSigner {
         operation: &OperationFamilyId,
         approval: Option<oic_webauthn::Assertion<'_>>,
     ) -> OicResult<PeerMessage> {
+        self.start_approved_session(session_id, payload, validators, slot, operation, approval.map(UserApproval::Assertion))
+    }
+
+    /// [`Self::start_session`] taking the approval in either form of
+    /// [`UserApproval`]; a user endpoint that receives the passkey assertion
+    /// over a channel uses [`UserApproval::Encoded`]. Same checks and
+    /// refusals.
+    pub fn start_approved_session(
+        &self,
+        session_id: &SigningSessionId,
+        payload: &NativeSigningPayload,
+        validators: &[ParticipantId],
+        slot: &NativeNonceSlot,
+        operation: &OperationFamilyId,
+        approval: Option<UserApproval<'_>>,
+    ) -> OicResult<PeerMessage> {
         let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
         if payload.scheme_id != SchemeId::Ed25519Pure || payload.required_key_id != party.key.key_id() {
             return Err(OicError::scope("payload is not an Ed25519Pure payload for this user key"));
@@ -1071,7 +1481,10 @@ impl FrostEd25519UserSigner {
         match (&self.passkey, approval) {
             (Some(p), Some(a)) => {
                 let statement = user_session_approval_hash(session_id, &self.view.network_key_id, &party, payload.message_or_digest.as_slice(), validators);
-                p.verify(&statement, a)?;
+                match a {
+                    UserApproval::Assertion(a) => p.verify(&statement, a)?,
+                    UserApproval::Encoded(bytes) => p.verify_encoded(&statement, bytes)?,
+                };
             }
             (Some(_), None) => return Err(OicError::invalid_signature("a passkey approval is required for this session")),
             (None, Some(_)) => return Err(OicError::invalid_request("no passkey is enrolled to check this approval")),
@@ -1201,6 +1614,20 @@ impl FrostEd25519UserSigner {
         }
     }
 
+    /// Abort a session: its nonces are wiped and it never produces a share.
+    /// Idempotent; an unknown session is `NotFound`.
+    ///
+    /// Use: a user endpoint calls it when the coordinator aborts before
+    /// release (for example a validator refused the envelope).
+    pub fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        if matches!(s.state, SessionState::AwaitingPackage) {
+            s.abort("aborted by caller".into());
+        }
+        Ok(())
+    }
+
     /// Aggregate every party's share (after this signer released its own)
     /// into an Ed25519 signature under the address key, checked with
     /// `verify_strict`. A wrong share is named and no signature is produced.
@@ -1220,25 +1647,7 @@ pub(crate) fn aggregate_adhoc(
     message: &[u8],
     shares: &[(ParticipantId, Bytes)],
 ) -> OicResult<SignatureBytes> {
-    let by_id: BTreeMap<Identifier, &ParticipantId> = ids.iter().map(|(p, i)| (*i, p)).collect();
-    let mut map = BTreeMap::new();
-    for (p, bytes) in shares {
-        let id = ids.get(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
-        let share = SignatureShare::deserialize(bytes.as_slice()).map_err(|e| OicError::invalid_signature(format!("share from {p}: {e}")))?;
-        if map.insert(*id, share).is_some() {
-            return Err(OicError::invalid_request(format!("duplicate share from {p}")));
-        }
-    }
-    if map.len() != ids.len() {
-        return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", ids.len(), map.len())));
-    }
-    let sig = frost::aggregate(pkg, &map, public).map_err(|e| match e.culprit() {
-        Some(c) => OicError::invalid_signature(format!(
-            "invalid signature share from {}; no signature produced",
-            by_id.get(&c).map(|p| p.as_str()).unwrap_or("unknown")
-        )),
-        None => OicError::invalid_signature(format!("aggregation failed: {e}")),
-    })?;
+    let sig = crate::aggregate_attributed(pkg, ids, public, shares)?;
     let out = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?) };
     crate::ed25519_verify(address_key, message, &out)?;
     Ok(out)
@@ -1249,30 +1658,182 @@ pub(crate) fn aggregate_adhoc(
 // ---------------------------------------------------------------------------
 
 /// One user's state at one validator, per network key.
+#[derive(Clone)]
 pub(crate) struct UserRecord {
-    view: UserKeyView,
+    pub(crate) view: UserKeyView,
     /// This validator's share `e_i` of the per-user addend.
-    addend: Option<Zeroizing<[u8; 32]>>,
-    retired: BTreeSet<[u8; 32]>,
-    agent: Option<(AgentCapability, u32)>,
-    escrow: Option<EscrowState>,
+    pub(crate) addend: Option<Zeroizing<[u8; 32]>>,
+    pub(crate) retired: BTreeSet<[u8; 32]>,
+    pub(crate) agent: Option<AgentState>,
+    pub(crate) escrow: Option<EscrowState>,
+    pub(crate) backup: Option<BackupState>,
+    pub(crate) pending_rotation: Option<PendingRotation>,
+}
+
+/// A primary rotation this validator checked and holds until the primary
+/// delay has passed. `share` is its share of the deal.
+#[derive(Clone)]
+pub(crate) struct PendingRotation {
+    pub(crate) deal: UserDealPublic,
+    pub(crate) share: Zeroizing<[u8; 32]>,
+    pub(crate) ready_at: u64,
+}
+
+const REVOKED_AGENT_CANNOT_VETO: &str =
+    "the backup factor revoked the agent that holds the current share; that share cannot veto a recovery";
+
+/// A validator's agent capability state for one user: the cap, how many
+/// sessions this validator co-signed under it, and whether the backup
+/// factor revoked it.
+#[derive(Clone)]
+pub(crate) struct AgentState {
+    pub(crate) capability: AgentCapability,
+    pub(crate) used: u32,
+    pub(crate) revoked: bool,
+}
+
+impl AgentState {
+    /// Refuse a session on `network` under this capability, or one more
+    /// session when the budget is spent.
+    fn check(&self, network: &NetworkId) -> OicResult<()> {
+        if self.revoked {
+            return Err(OicError::policy_denied("the agent capability was revoked with the backup factor; recover with the backup factor to sign again"));
+        }
+        if !self.capability.allows(network) {
+            return Err(OicError::policy_denied("the agent capability does not cover this network"));
+        }
+        if self.used >= self.capability.max_sessions {
+            return Err(OicError::budget("the agent capability's session budget is spent"));
+        }
+        Ok(())
+    }
+}
+
+/// A validator's backup factor state for one user. `share` is this
+/// validator's share of the sealed `a_u(enrollment) - a_backup + m_b`; it
+/// is never part of a signing key until a backup recovery unseals it.
+#[derive(Clone)]
+pub(crate) struct BackupState {
+    pub(crate) factor: RecoveryFactor,
+    pub(crate) exit: ExitAuthority,
+    pub(crate) next_attempt: u64,
+    pub(crate) pending: Option<PendingRecovery>,
+    pub(crate) point: Bytes,
+    pub(crate) mask_point: Bytes,
+    pub(crate) commitment: Bytes,
+    pub(crate) share: Zeroizing<[u8; 32]>,
 }
 
 /// A validator's company escrow state for one user. `share` is this
 /// validator's share of `a_u(enrollment) - a_esc`; it is never part of a
 /// signing key until a recovery completes.
-struct EscrowState {
-    consent: EscrowConsent,
-    point: Bytes,
-    commitment: Bytes,
-    share: Zeroizing<[u8; 32]>,
-    next_attempt: u64,
-    pending: Option<PendingRecovery>,
+#[derive(Clone)]
+pub(crate) struct EscrowState {
+    pub(crate) consent: EscrowConsent,
+    pub(crate) point: Bytes,
+    pub(crate) commitment: Bytes,
+    pub(crate) share: Zeroizing<[u8; 32]>,
+    pub(crate) next_attempt: u64,
+    pub(crate) pending: Option<PendingRecovery>,
 }
 
 impl UserRecord {
-    fn new(view: UserKeyView, escrow: Option<EscrowState>) -> Self {
-        UserRecord { view, addend: None, retired: BTreeSet::new(), agent: None, escrow }
+    /// Every check of [`FrostEd25519Provider::accept_user_deal`]; returns
+    /// this validator's share of the dealt secret. Changes nothing.
+    fn check_deal(&self, me: Identifier, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<Scalar> {
+        verify_user_signature(self.view.user_point.as_slice(), &deal_statement(&deal.root_id, &deal.kind, &deal.commitment), deal.authorization.as_slice())?;
+        let current = point_from_bytes(self.view.user_point.as_slice())?;
+        let (commitment, coeffs) = vss_coefficients(deal.commitment.as_slice())?;
+        if coeffs.len() != self.view.threshold as usize {
+            return Err(OicError::invalid_request("deal commitment degree does not match the network threshold"));
+        }
+        let expected = match &deal.kind {
+            UserDealKind::Rotation { new_registration } => {
+                if self.view.network_delegated {
+                    return Err(OicError::unsupported("rotation of a network-delegated user is not supported"));
+                }
+                new_registration.verify()?;
+                if new_registration.root_id != deal.root_id {
+                    return Err(OicError::scope("new registration is for another root id"));
+                }
+                let new = point_from_bytes(new_registration.user_point.as_slice())?;
+                if new == current || self.retired.contains(&point_bytes(&new)) {
+                    return Err(OicError::resource_conflict("the new user point is current or retired"));
+                }
+                if self.backup.as_ref().is_some_and(|b| b.point == new_registration.user_point) {
+                    return Err(OicError::resource_conflict("the new user point is the enrolled backup factor; keep the backup a separate factor"));
+                }
+                current - new
+            }
+            UserDealKind::NetworkDelegation => {
+                // A revoked agent holds the current share; delegating would
+                // block backup recovery for good.
+                if self.agent.as_ref().is_some_and(|a| a.revoked) {
+                    return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
+                }
+                if self.view.network_delegated {
+                    return Err(OicError::resource_conflict("network delegation is already active"));
+                }
+                current
+            }
+        };
+        if coeffs[0].as_slice() != point_bytes(&expected).as_slice() {
+            return Err(OicError::scope("deal commitment does not commit to the expected secret"));
+        }
+        check_dealt_share(me, share, &commitment)
+    }
+
+    /// Apply a deal that passed [`UserRecord::check_deal`]; `d` is this
+    /// validator's share of it (zeroized here).
+    fn apply_deal(&mut self, deal: &UserDealPublic, mut d: Scalar) -> OicResult<()> {
+        let current = point_from_bytes(self.view.user_point.as_slice())?;
+        let new_commitment = if self.view.addend_commitment.as_slice().is_empty() {
+            deal.commitment.clone()
+        } else {
+            add_commitments(self.view.addend_commitment.as_slice(), deal.commitment.as_slice())?
+        };
+        let mut e = match &self.addend {
+            Some(prev) => scalar_from_bytes(prev.as_slice())? + d,
+            None => d,
+        };
+        d.zeroize();
+        self.addend = Some(Zeroizing::new(e.to_bytes()));
+        e.zeroize();
+        self.view.addend_commitment = new_commitment;
+        match &deal.kind {
+            UserDealKind::Rotation { new_registration } => {
+                self.retired.insert(point_bytes(&current));
+                self.view.user_point = new_registration.user_point.clone();
+            }
+            UserDealKind::NetworkDelegation => self.view.network_delegated = true,
+        }
+        Ok(())
+    }
+
+    fn new(view: UserKeyView, escrow: Option<EscrowState>, backup: Option<BackupState>) -> Self {
+        UserRecord { view, addend: None, retired: BTreeSet::new(), agent: None, escrow, backup, pending_rotation: None }
+    }
+
+    /// Whether this validator holds a secret share for this user (a
+    /// rotation addend, a company-escrow share, a backup share or a held
+    /// primary rotation's share). A share refresh does not
+    /// re-deal these, so `crate::refresh` refuses to refresh such a key.
+    pub(crate) fn holds_secret_share(&self) -> bool {
+        self.addend.is_some() || self.escrow.is_some() || self.backup.is_some() || self.pending_rotation.is_some()
+    }
+
+    /// Point the public view at a newly installed share set of the network
+    /// key (a refresh keeps `X_net`, so the address key is unchanged). An
+    /// older epoch than the view's is ignored: two installs that race keep
+    /// the newer one's view.
+    pub(crate) fn move_to_epoch(&mut self, descriptor: &KeyDescriptor, network_public_package: &Bytes) {
+        if descriptor.key_epoch < self.view.key_epoch {
+            return;
+        }
+        self.view.key_epoch = descriptor.key_epoch;
+        self.view.committee = descriptor.participants.clone();
+        self.view.threshold = descriptor.threshold;
+        self.view.network_public_package = network_public_package.clone();
     }
 
     /// The view handed out: the stored view plus the escrow section and the
@@ -1286,13 +1847,30 @@ impl UserRecord {
             next_attempt: e.next_attempt,
             pending: e.pending,
         });
+        v.backup = self.backup.as_ref().map(|b| BackupView {
+            factor: b.factor,
+            exit: b.exit,
+            backup_point: b.point.clone(),
+            commitment: b.commitment.clone(),
+            next_attempt: b.next_attempt,
+            pending: b.pending,
+        });
+        v.pending_rotation = self.pending_rotation.as_ref().and_then(|p| match &p.deal.kind {
+            UserDealKind::Rotation { new_registration } => Some(PendingRotationView { new_user_point: new_registration.user_point.clone(), ready_at: p.ready_at }),
+            UserDealKind::NetworkDelegation => None,
+        });
+        v.agent = self.agent.as_ref().map(|a| AgentView { capability: a.capability.clone(), revoked: a.revoked });
         let mut holders = Vec::new();
         let mut user = Vec::new();
         if !v.network_delegated {
             user.extend([KeyPower::CoSign, KeyPower::Rotate, KeyPower::Delegate]);
         }
-        if self.escrow.is_some() {
+        let agent_revoked = self.agent.as_ref().is_some_and(|a| a.revoked);
+        if (self.escrow.is_some() || self.backup.is_some()) && !agent_revoked {
             user.push(KeyPower::CancelRecovery);
+        }
+        if self.escrow.is_some() && self.agent.is_none() {
+            user.push(KeyPower::WithdrawEscrow);
         }
         if !user.is_empty() {
             holders.push(KeyHolder { holder: user_participant_id(&v.root_id).to_string(), powers: user });
@@ -1300,13 +1878,17 @@ impl UserRecord {
         let quorum = format!("validators {}-of-{} on {}", v.threshold, v.committee.len(), v.network_key_id);
         let power = if v.network_delegated { KeyPower::SignAlone } else { KeyPower::CoSign };
         holders.push(KeyHolder { holder: quorum, powers: vec![power] });
-        if let Some((cap, _)) = &self.agent {
-            let networks: Vec<&str> = cap.networks.iter().map(|n| n.as_str()).collect();
-            let holder = format!("agent capped at {} sessions on {}", cap.max_sessions, networks.join(","));
+        if let Some(a) = self.agent.as_ref().filter(|a| !a.revoked) {
+            let networks: Vec<&str> = a.capability.networks.iter().map(|n| n.as_str()).collect();
+            let holder = format!("agent capped at {} sessions on {}", a.capability.max_sessions, networks.join(","));
             holders.push(KeyHolder { holder, powers: vec![KeyPower::CoSign] });
         }
         if let Some(e) = &self.escrow {
             holders.push(KeyHolder { holder: e.consent.holder.clone(), powers: vec![KeyPower::Recover] });
+        }
+        if let Some(b) = &self.backup {
+            let holder = format!("backup factor ({}) of {}", b.factor.as_str(), user_participant_id(&v.root_id));
+            holders.push(KeyHolder { holder, powers: vec![KeyPower::Recover, KeyPower::RestrictAgent] });
         }
         v.key_holders = holders;
         v
@@ -1349,26 +1931,58 @@ pub(crate) fn open_round1(ctx: &UserSessionCtx, session_id: &SigningSessionId, n
 /// [`FrostEd25519Provider::reshare_deal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReshareUser {
+    /// Super wallet root id.
     pub root_id: RootId,
+    /// Current `A_u`.
     pub user_point: Bytes,
+    /// `X_u`, the fixed address key.
     pub address_key: Bytes,
+    /// Whether network delegation is on.
     pub network_delegated: bool,
+    /// User points retired by rotation or escrow recovery; rotating back to one
+    /// is refused.
     pub retired: Vec<Bytes>,
+    /// The agent capability in force, if any.
     pub agent: Option<AgentCapability>,
+    /// Sessions already signed under that capability.
     pub agent_used: u32,
+    /// Whether the backup factor revoked the agent capability.
+    pub agent_revoked: bool,
     /// The user's addend commitment under the old committee (empty if none).
     pub old_addend_commitment: Bytes,
     /// This dealer's commitment to `lambda_i * e_i` (empty if no addend).
     pub dealt_commitment: Bytes,
     /// Company escrow state, when the user opted in.
     pub escrow: Option<ReshareEscrow>,
+    /// Backup factor state, while a backup is enrolled and unused.
+    pub backup: Option<ReshareBackup>,
+}
+
+/// The backup part of a [`ReshareUser`]. The sealed deal is reshared like
+/// any other dealing; its constant term, and so the seal, does not change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReshareBackup {
+    pub factor: RecoveryFactor,
+    pub exit: ExitAuthority,
+    pub next_attempt: u64,
+    /// Validators' clocks differ, so receivers keep the latest `ready_at`.
+    pub pending: Option<PendingRecovery>,
+    pub backup_point: Bytes,
+    pub mask_point: Bytes,
+    /// The sealed deal's commitment under the old committee.
+    pub old_commitment: Bytes,
+    /// This dealer's commitment to `lambda_i * (its sealed share)`.
+    pub dealt_commitment: Bytes,
 }
 
 /// The escrow part of a [`ReshareUser`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReshareEscrow {
+    /// The user's escrow consent.
     pub consent: EscrowConsent,
+    /// `A_esc`.
     pub escrow_point: Bytes,
+    /// Attempt number the next recovery request must sign.
     pub next_attempt: u64,
     /// Validators' clocks differ, so receivers keep the latest `ready_at`.
     pub pending: Option<PendingRecovery>,
@@ -1383,45 +1997,52 @@ impl ReshareUser {
         let escrow = |e: &Option<ReshareEscrow>| {
             e.as_ref().map(|e| (e.consent.clone(), e.escrow_point.clone(), e.next_attempt, e.pending.map(|p| p.attempt), e.old_commitment.clone()))
         };
-        (&self.root_id, &self.user_point, &self.address_key, self.network_delegated, &self.retired, &self.agent, &self.old_addend_commitment, escrow(&self.escrow))
-            == (
-                &other.root_id,
-                &other.user_point,
-                &other.address_key,
-                other.network_delegated,
-                &other.retired,
-                &other.agent,
-                &other.old_addend_commitment,
-                escrow(&other.escrow),
-            )
+        let backup = |b: &Option<ReshareBackup>| {
+            b.as_ref().map(|b| (b.factor, b.exit, b.next_attempt, b.pending.map(|p| p.attempt), b.backup_point.clone(), b.mask_point.clone(), b.old_commitment.clone()))
+        };
+        (&self.root_id, &self.user_point, &self.address_key, self.network_delegated, &self.retired, &self.agent, self.agent_revoked)
+            == (&other.root_id, &other.user_point, &other.address_key, other.network_delegated, &other.retired, &other.agent, other.agent_revoked)
+            && (&self.old_addend_commitment, escrow(&self.escrow), backup(&self.backup))
+                == (&other.old_addend_commitment, escrow(&other.escrow), backup(&other.backup))
     }
 }
 
 /// Public part of a reshare deal; every new member receives every dealer's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResharePublic {
+    /// Old committee member that produced this deal.
     pub dealer: ParticipantId,
+    /// Every old member dealing in this reshare (at least the old threshold).
     pub dealers: Vec<ParticipantId>,
+    /// Members of the new committee.
     pub new_committee: Vec<ParticipantId>,
+    /// Threshold of the new committee.
     pub new_threshold: u16,
     /// This dealer's commitment to `lambda_i * x_i`.
     pub network_commitment: Bytes,
+    /// Per-user state carried over to the new committee.
     pub users: Vec<ReshareUser>,
 }
 
 /// Secret sub-shares for one new member. `Debug` is redacted.
 pub struct ReshareShare {
+    /// Sub-share of the network key.
     pub network: Zeroizing<[u8; 32]>,
+    /// Sub-shares of each user's addend.
     pub users: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
     /// Sub-shares of each opted-in user's escrow dealing.
     pub escrow: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
+    /// Sub-shares of each enrolled backup's sealed dealing.
+    pub backup: BTreeMap<RootId, Zeroizing<[u8; 32]>>,
 }
 
 /// One dealer's reshare output: the public part plus one [`ReshareShare`]
 /// per new member (deliver each only to its member, encrypted). `Debug` is
 /// redacted; there is deliberately no `Serialize`.
 pub struct ReshareDeal {
+    /// Public part; every new member receives every dealer's.
     pub public: ResharePublic,
+    /// One [`ReshareShare`] per new member.
     pub shares: BTreeMap<ParticipantId, ReshareShare>,
 }
 
@@ -1489,9 +2110,9 @@ impl FrostEd25519Provider {
     /// (`ResourceConflict`; use a rotation). A user registered here has no
     /// company escrow and can never get one: escrow is opt-in at enrollment
     /// only ([`Self::register_user_with_escrow`]). Test:
-    /// `registration_refuses_rogue_points_and_foreign_proofs`.
+    /// `ac3_registration_without_a_proof_of_knowledge_is_rejected`.
     pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
-        self.register(key_id, registration, None)
+        self.register(key_id, registration, None, None)
     }
 
     /// [`Self::register_user`] for a user who opts in to company escrow
@@ -1505,12 +2126,47 @@ impl FrostEd25519Provider {
     /// a key holder with [`KeyPower::Recover`]. Recovery runs through
     /// [`Self::request_escrow_recovery`], [`Self::cancel_escrow_recovery`]
     /// and [`Self::complete_escrow_recovery`]. Test:
-    /// `escrow_recovery_waits_for_the_delay_and_the_user_can_cancel`.
+    /// `ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel`.
     pub fn register_user_with_escrow(&self, key_id: &KeyId, registration: &UserRegistration, escrow: &EscrowEnrollment, share: &[u8; 32]) -> OicResult<UserKeyView> {
-        self.register(key_id, registration, Some((escrow, share)))
+        self.register_user_with_recovery(key_id, registration, Some((escrow, share)), None)
     }
 
-    fn register(&self, key_id: &KeyId, registration: &UserRegistration, escrow: Option<(&EscrowEnrollment, &[u8; 32])>) -> OicResult<UserKeyView> {
+    /// [`Self::register_user`] with any of the recovery opt-ins, which exist
+    /// at enrollment only: company escrow (as in
+    /// [`Self::register_user_with_escrow`]) and/or a user-held backup factor.
+    /// `backup` comes from [`UserShareKey::backup_deal`] and its `&[u8; 32]`
+    /// is this validator's entry of [`BackupDeal::shares`].
+    ///
+    /// Backup checks, before storing anything: the factor passes
+    /// [`check_recovery_factor`] without escrow; the [`ExitAuthority`]'s
+    /// backup delay is strictly longer than its primary delay; the backup's
+    /// proof of knowledge verifies under `A_backup`; the user's
+    /// authorization verifies under `A_u`; `A_backup` differs from `A_u`
+    /// and from any escrow point; the commitment has the network threshold's
+    /// degree and commits to `A_u - A_backup + M_b`; `share` matches it. The
+    /// sealed share is kept apart from the signing key. The view then shows
+    /// the backup with [`KeyPower::Recover`] and [`KeyPower::RestrictAgent`],
+    /// and gives the user [`KeyPower::CancelRecovery`]. Recovery runs through
+    /// [`Self::request_backup_recovery`], [`Self::cancel_backup_recovery`]
+    /// and [`Self::complete_backup_recovery`]. Test:
+    /// `backup_recovery_waits_for_the_longer_delay_and_keeps_the_address`.
+    pub fn register_user_with_recovery(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
+        backup: Option<(&BackupEnrollment, &[u8; 32])>,
+    ) -> OicResult<UserKeyView> {
+        self.register(key_id, registration, escrow, backup)
+    }
+
+    fn register(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
+        backup: Option<(&BackupEnrollment, &[u8; 32])>,
+    ) -> OicResult<UserKeyView> {
         registration.verify()?;
         let (desc, pkp) = {
             let keys = self.keys.lock();
@@ -1550,6 +2206,44 @@ impl FrostEd25519Provider {
                 Some(EscrowState { consent: e.consent.clone(), point: e.escrow_point.clone(), commitment: e.commitment.clone(), share, next_attempt: 0, pending: None })
             }
         };
+        let backup = match backup {
+            None => None,
+            Some((b, share)) => {
+                check_recovery_factor(b.factor, None)?;
+                b.exit.check()?;
+                if b.root_id != registration.root_id {
+                    return Err(OicError::scope("backup enrollment is for another root id"));
+                }
+                let bp = point_from_bytes(b.backup_point.as_slice())?;
+                let mp = point_from_bytes(b.mask_point.as_slice())?;
+                if bp == a || escrow.as_ref().is_some_and(|e| e.point == b.backup_point) {
+                    return Err(OicError::invalid_request("the backup point equals the user point or the escrow point"));
+                }
+                verify_user_signature(b.backup_point.as_slice(), &backup_factor_statement(&b.root_id, b.factor, &b.backup_point, &b.mask_point), b.backup_proof.as_slice())?;
+                verify_user_signature(
+                    registration.user_point.as_slice(),
+                    &backup_user_statement(&b.root_id, b.factor, &b.exit, &b.backup_point, &b.mask_point, &b.commitment),
+                    b.authorization.as_slice(),
+                )?;
+                let (commitment, coeffs) = vss_coefficients(b.commitment.as_slice())?;
+                if coeffs.len() != desc.threshold as usize || coeffs[0].as_slice() != point_bytes(&(a - bp + mp)).as_slice() {
+                    return Err(OicError::scope("backup commitment does not commit to A_u - A_backup + M_b at the network threshold"));
+                }
+                let mut d = check_dealt_share(self.identifier, share, &commitment)?;
+                let share = Zeroizing::new(d.to_bytes());
+                d.zeroize();
+                Some(BackupState {
+                    factor: b.factor,
+                    exit: b.exit,
+                    next_attempt: 0,
+                    pending: None,
+                    point: b.backup_point.clone(),
+                    mask_point: b.mask_point.clone(),
+                    commitment: b.commitment.clone(),
+                    share,
+                })
+            }
+        };
         let view = UserKeyView {
             root_id: registration.root_id,
             network_key_id: key_id.clone(),
@@ -1562,17 +2256,30 @@ impl FrostEd25519Provider {
             addend_commitment: Bytes(Vec::new()),
             network_delegated: false,
             escrow: None,
+            backup: None,
+            agent: None,
+            pending_rotation: None,
             key_holders: Vec::new(),
         };
-        let mut users = self.users.lock();
-        let slot = (key_id.clone(), registration.root_id);
-        if users.contains_key(&slot) {
-            return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
-        }
-        let rec = UserRecord::new(view, escrow);
-        let out = rec.public_view();
-        users.insert(slot, rec);
-        Ok(out)
+        self.update_users(|users| {
+            if escrow.is_some() || backup.is_some() {
+                self.refuse_during_refresh(key_id)?;
+            }
+            // `install` swaps the key before it takes `users` to move every
+            // view, so a view built from the loaded epoch is either moved by
+            // it or refused here; retry the registration on `ResourceConflict`.
+            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(desc.key_epoch) {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", desc.key_epoch)));
+            }
+            let slot = (key_id.clone(), registration.root_id);
+            if users.contains_key(&slot) {
+                return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
+            }
+            let rec = UserRecord::new(view, escrow, backup);
+            let out = rec.public_view();
+            users.insert(slot, rec);
+            Ok(out)
+        })
     }
 
     /// An escrow holder asks to recover a user who opted in. `signature`
@@ -1585,35 +2292,42 @@ impl FrostEd25519Provider {
     /// (`ResourceConflict`), and a signature that is not the holder's for this
     /// attempt (`InvalidSignature`), so an old request cannot be replayed.
     pub fn request_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes, now: u64) -> OicResult<UserKeyView> {
-        let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
-        let e = rec.escrow.as_mut().ok_or_else(|| {
-            OicError::policy_denied("this user did not opt in to escrow recovery; the company plus the quorum can never rebuild its share")
-        })?;
-        if e.pending.is_some() {
-            return Err(OicError::resource_conflict("an escrow recovery is already pending"));
-        }
-        verify_user_signature(e.point.as_slice(), &escrow_attempt_statement(ESCROW_REQUEST_CONTEXT, root_id, &e.point, e.next_attempt), signature.as_slice())?;
-        let ready_at = now.checked_add(e.consent.delay_seconds).ok_or_else(|| OicError::invalid_request("clock value overflows"))?;
-        e.pending = Some(PendingRecovery { attempt: e.next_attempt, ready_at });
-        e.next_attempt += 1;
-        Ok(rec.public_view())
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let e = rec.escrow.as_mut().ok_or_else(|| {
+                OicError::policy_denied("this user did not opt in to escrow recovery; the company plus the quorum can never rebuild its share")
+            })?;
+            if e.pending.is_some() {
+                return Err(OicError::resource_conflict("an escrow recovery is already pending"));
+            }
+            verify_user_signature(e.point.as_slice(), &escrow_attempt_statement(ESCROW_REQUEST_CONTEXT, root_id, &e.point, e.next_attempt), signature.as_slice())?;
+            let ready_at = now.checked_add(e.consent.delay_seconds).ok_or_else(|| OicError::invalid_request("clock value overflows"))?;
+            e.pending = Some(PendingRecovery { attempt: e.next_attempt, ready_at });
+            e.next_attempt += 1;
+            Ok(rec.public_view())
+        })
     }
 
     /// The user cancels a pending escrow recovery. `signature` comes from
     /// [`UserShareKey::sign_escrow_cancel`] by the current user share (the
-    /// holder cannot cancel). Refuses when nothing is pending (`NotFound`)
-    /// or the signature is not the current user's for the pending attempt
-    /// (`InvalidSignature`).
+    /// holder cannot cancel). Refuses when nothing is pending (`NotFound`),
+    /// the signature is not the current user's for the pending attempt
+    /// (`InvalidSignature`), or the backup factor revoked an agent
+    /// capability, because the current share is then the revoked agent's
+    /// (`PolicyDenied`).
     pub fn cancel_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
-        let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
-        let user_point = rec.view.user_point.clone();
-        let e = rec.escrow.as_mut().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
-        let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
-        verify_user_signature(user_point.as_slice(), &escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, root_id, &e.point, pending.attempt), signature.as_slice())?;
-        e.pending = None;
-        Ok(rec.public_view())
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let user_point = rec.view.user_point.clone();
+            if rec.agent.as_ref().is_some_and(|a| a.revoked) {
+                return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
+            }
+            let e = rec.escrow.as_mut().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+            let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
+            verify_user_signature(user_point.as_slice(), &escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, root_id, &e.point, pending.attempt), signature.as_slice())?;
+            e.pending = None;
+            Ok(rec.public_view())
+        })
     }
 
     /// Complete a pending escrow recovery once `now >= ready_at`: the
@@ -1626,23 +2340,27 @@ impl FrostEd25519Provider {
     /// the delay (`PolicyDenied`), with nothing pending (`NotFound`), and for
     /// a network-delegated user (`UnsupportedCapability`).
     pub fn complete_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
-        let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
-        let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
-        let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
-        if now < pending.ready_at {
-            return Err(OicError::policy_denied(format!("escrow recovery delay has not elapsed; it can complete at {}", pending.ready_at)));
-        }
-        if rec.view.network_delegated {
-            return Err(OicError::unsupported("escrow recovery of a network-delegated user is not supported"));
-        }
-        let e = rec.escrow.take().ok_or_else(|| OicError::internal("escrow vanished"))?;
-        let current = point_from_bytes(rec.view.user_point.as_slice())?;
-        rec.retired.insert(point_bytes(&current));
-        rec.addend = Some(e.share.clone());
-        rec.view.addend_commitment = e.commitment.clone();
-        rec.view.user_point = e.point.clone();
-        Ok(rec.public_view())
+        self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+            let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
+            if now < pending.ready_at {
+                return Err(OicError::policy_denied(format!("escrow recovery delay has not elapsed; it can complete at {}", pending.ready_at)));
+            }
+            if rec.view.network_delegated {
+                return Err(OicError::unsupported("escrow recovery of a network-delegated user is not supported"));
+            }
+            let e = rec.escrow.take().ok_or_else(|| OicError::internal("escrow vanished"))?;
+            let current = point_from_bytes(rec.view.user_point.as_slice())?;
+            rec.retired.insert(point_bytes(&current));
+            rec.addend = Some(e.share.clone());
+            rec.view.addend_commitment = e.commitment.clone();
+            rec.view.user_point = e.point.clone();
+            // A rotation queued by the retired share must not delay the handoff.
+            rec.pending_rotation = None;
+            Ok(rec.public_view())
+        })
     }
 
     /// The current public view of a registered user (`NotFound` otherwise).
@@ -1656,20 +2374,205 @@ impl FrostEd25519Provider {
     /// [`UserShareKey::sign_agent_capability`] by the current share. Refuses
     /// an empty capability, a signature that does not verify, or replacing an
     /// existing capability (`ResourceConflict`: the agent holds the share and
-    /// could otherwise raise its own cap). Test:
+    /// could otherwise raise its own cap). To lower or revoke it later, use
+    /// [`Self::change_agent_capability`] with the backup factor. Test:
     /// `agent_capability_caps_sessions_and_networks`.
     pub fn grant_agent_capability(&self, key_id: &KeyId, root_id: &RootId, capability: &AgentCapability, signature: &Bytes) -> OicResult<()> {
         if capability.networks.is_empty() || capability.max_sessions == 0 {
             return Err(OicError::invalid_request("an agent capability needs at least one network and one session"));
         }
-        let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
-        verify_user_signature(rec.view.user_point.as_slice(), &capability.statement(root_id), signature.as_slice())?;
-        if rec.agent.is_some() {
-            return Err(OicError::resource_conflict("an agent capability is already in force for this user"));
-        }
-        rec.agent = Some((capability.clone(), 0));
-        Ok(())
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            verify_user_signature(rec.view.user_point.as_slice(), &capability.statement(root_id), signature.as_slice())?;
+            if rec.agent.is_some() {
+                return Err(OicError::resource_conflict("an agent capability is already in force for this user"));
+            }
+            rec.agent = Some(AgentState { capability: capability.clone(), used: 0, revoked: false });
+            Ok(())
+        })
+    }
+
+    /// Lower or revoke a user's agent capability with a factor the agent
+    /// does not hold: the backup factor enrolled at enrollment. `signature`
+    /// comes from [`UserShareKey::sign_agent_change`] by `a_backup` over
+    /// [`AgentCapabilityChange::statement`] for the capability in force.
+    /// [`AgentCapabilityChange::Lower`] must pass
+    /// [`AgentCapability::check_lowering`]; [`AgentCapabilityChange::Revoke`]
+    /// makes this validator refuse every session of the current share, and
+    /// of any share it rotates to, until a backup recovery completes (which
+    /// clears the capability). Narrowing applies at once; it does not wait
+    /// for the backup delay. Refuses: no backup enrolled (`PolicyDenied`; the
+    /// share alone never lowers its own cap), no capability (`NotFound`), a
+    /// revoked capability (`ResourceConflict`), a signature that is not the
+    /// backup's over this change of this capability (`InvalidSignature`).
+    /// Test: `agent_capability_is_lowered_or_revoked_only_with_the_backup_factor`.
+    pub fn change_agent_capability(&self, key_id: &KeyId, root_id: &RootId, change: &AgentCapabilityChange, signature: &Bytes) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let backup = rec.backup.as_ref().ok_or_else(|| {
+                OicError::policy_denied("no backup factor is enrolled, so no factor the agent does not hold can change its capability")
+            })?;
+            let agent = rec.agent.as_mut().ok_or_else(|| not_found("no agent capability is in force"))?;
+            if agent.revoked {
+                return Err(OicError::resource_conflict("the agent capability is revoked; recover with the backup factor"));
+            }
+            verify_user_signature(backup.point.as_slice(), &change.statement(root_id, backup.point.as_slice(), &agent.capability), signature.as_slice())?;
+            match change {
+                AgentCapabilityChange::Lower(lower) => {
+                    agent.capability.check_lowering(lower)?;
+                    agent.capability = lower.clone();
+                }
+                AgentCapabilityChange::Revoke => agent.revoked = true,
+            }
+            Ok(rec.public_view())
+        })
+    }
+
+    /// Withdraw a user's company escrow consent with the user's factor:
+    /// `signature` comes from [`UserShareKey::sign_escrow_withdrawal`] by the
+    /// current user share. The escrow dealing is erased (zeroized), any
+    /// pending escrow recovery ends, and the holder leaves the key-holder
+    /// record. There is no way to opt in again. Refuses: a user without
+    /// escrow (`PolicyDenied`); a user under an agent capability
+    /// (`PolicyDenied`: the agent holds the share and must not remove the
+    /// user's recovery path); a signature that is not the current share's
+    /// (`InvalidSignature`), so neither the holder nor a retired share can
+    /// withdraw. Test: `escrow_consent_is_withdrawn_only_with_the_user_share`.
+    pub fn withdraw_escrow_consent(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
+            if rec.agent.is_some() {
+                return Err(OicError::policy_denied("an agent holds the user share under a capability; it cannot withdraw the user's escrow recovery path"));
+            }
+            verify_user_signature(
+                rec.view.user_point.as_slice(),
+                &escrow_withdraw_statement(root_id, &e.point, &rec.view.user_point),
+                signature.as_slice(),
+            )?;
+            rec.escrow = None;
+            Ok(rec.public_view())
+        })
+    }
+
+    /// Backup recovery, step 1: the backup factor asks to take over the user
+    /// position. `proof` comes from [`UserShareKey::sign_backup_request`]:
+    /// a fresh proof of knowledge of `a_backup` over [`recover_statement`]
+    /// (context [`RECOVER_CONTEXT`], this root id and network key, the
+    /// current user point and the view's `next_attempt`). Starts the backup
+    /// delay of the user's [`ExitAuthority`]: the recovery can complete at
+    /// `now + backup_delay_seconds` (Unix seconds by this validator's clock),
+    /// and the primary (`W`) can cancel it until then
+    /// ([`Self::cancel_backup_recovery`]). The view shows the pending
+    /// recovery so the wallet can tell `W`. Nothing is unsealed yet.
+    /// Refuses: no backup enrolled (`PolicyDenied`: the quorum, or the
+    /// company plus the quorum, can never start one), a network-delegated
+    /// user (`UnsupportedCapability`), a recovery already pending
+    /// (`ResourceConflict`), and a proof that is not the enrolled backup's
+    /// over this exact statement (`InvalidSignature`).
+    pub fn request_backup_recovery(&self, key_id: &KeyId, root_id: &RootId, proof: &Bytes, now: u64) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            if rec.view.network_delegated {
+                return Err(OicError::unsupported("backup recovery of a network-delegated user is not supported"));
+            }
+            let user_point = rec.view.user_point.clone();
+            let b = rec.backup.as_mut().ok_or_else(|| {
+                OicError::policy_denied("no backup factor was enrolled for this user; the quorum alone can never recover its share")
+            })?;
+            if b.pending.is_some() {
+                return Err(OicError::resource_conflict("a backup recovery is already pending"));
+            }
+            verify_user_signature(
+                b.point.as_slice(),
+                &recover_statement(root_id, key_id, &b.point, &user_point, &b.commitment, b.next_attempt),
+                proof.as_slice(),
+            )?;
+            let ready_at = now.checked_add(b.exit.backup_delay_seconds).ok_or_else(|| OicError::invalid_request("clock value overflows"))?;
+            b.pending = Some(PendingRecovery { attempt: b.next_attempt, ready_at });
+            b.next_attempt += 1;
+            Ok(rec.public_view())
+        })
+    }
+
+    /// The primary (`W`, the current user share) cancels a pending backup
+    /// recovery during the backup delay. `signature` comes from
+    /// [`UserShareKey::sign_backup_cancel`]. The used attempt number is not
+    /// reused, so the cancelled request cannot be replayed. Refuses: no
+    /// backup (`PolicyDenied`), nothing pending (`NotFound`), and a signature
+    /// that is not the current share's for the pending attempt
+    /// (`InvalidSignature`; the backup cannot cancel itself into a retry
+    /// loop, and a retired share cannot cancel). Also refuses
+    /// (`PolicyDenied`) while the backup has revoked an agent capability:
+    /// the current share is then the revoked agent's, and it must not veto
+    /// the recovery that ends it.
+    pub fn cancel_backup_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let user_point = rec.view.user_point.clone();
+            if rec.agent.as_ref().is_some_and(|a| a.revoked) {
+                return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
+            }
+            let b = rec.backup.as_mut().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
+            let pending = b.pending.ok_or_else(|| not_found("no backup recovery is pending"))?;
+            verify_user_signature(user_point.as_slice(), &backup_cancel_statement(root_id, &b.point, pending.attempt), signature.as_slice())?;
+            b.pending = None;
+            Ok(rec.public_view())
+        })
+    }
+
+    /// Backup recovery, step 2, once `now >= ready_at`: `mask` is `m_b` from
+    /// [`UserShareKey::backup_unseal_mask`]. Checks `m_b*G == M_b`, unseals
+    /// this validator's share (`share - m_b` is its share of
+    /// `a_u(enrollment) - a_backup`, checked against the unsealed
+    /// commitment), makes it the per-user addend, retires the current user
+    /// point and makes `A_backup` the user point. The address does not
+    /// change; the lost share is refused at aggregation; the backup is used
+    /// up (it leaves the record); any agent capability ends, because the
+    /// share the agent held is retired; a pending primary rotation is
+    /// dropped. Refuses: before the delay (`PolicyDenied`), nothing pending
+    /// (`NotFound`), a mask that does not open the seal (`ScopeMismatch`),
+    /// a network-delegated user (`UnsupportedCapability`).
+    pub fn complete_backup_recovery(&self, key_id: &KeyId, root_id: &RootId, mask: &[u8; 32], now: u64) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let b = rec.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
+            let pending = b.pending.ok_or_else(|| not_found("no backup recovery is pending"))?;
+            if now < pending.ready_at {
+                return Err(OicError::policy_denied(format!("the backup delay has not elapsed; the recovery can complete at {}", pending.ready_at)));
+            }
+            if rec.view.network_delegated {
+                return Err(OicError::unsupported("backup recovery of a network-delegated user is not supported"));
+            }
+            let mut m = scalar_from_bytes(mask)?;
+            let mask_point = point_from_bytes(b.mask_point.as_slice())?;
+            if EdwardsPoint::mul_base(&m) != mask_point {
+                m.zeroize();
+                return Err(OicError::scope("the mask does not open the sealed backup deal"));
+            }
+            let (_, coeffs) = vss_coefficients(b.commitment.as_slice())?;
+            let mut unsealed = point_bytes(&(point_from_bytes(&coeffs[0])? - mask_point)).to_vec();
+            for c in &coeffs[1..] {
+                unsealed.extend_from_slice(c);
+            }
+            let unsealed = Bytes(unsealed);
+            let (commitment, _) = vss_coefficients(unsealed.as_slice())?;
+            let mut s = scalar_from_bytes(b.share.as_slice())? - m;
+            m.zeroize();
+            let share = Zeroizing::new(s.to_bytes());
+            s.zeroize();
+            check_dealt_share(self.identifier, share.as_slice(), &commitment)?;
+            let current = point_from_bytes(rec.view.user_point.as_slice())?;
+            let b = rec.backup.take().ok_or_else(|| OicError::internal("backup vanished"))?;
+            rec.retired.insert(point_bytes(&current));
+            rec.addend = Some(share);
+            rec.view.addend_commitment = unsealed;
+            rec.view.user_point = b.point.clone();
+            rec.agent = None;
+            rec.pending_rotation = None;
+            Ok(rec.public_view())
+        })
     }
 
     /// Accept a user's rotation or network-delegation deal. `share` is this
@@ -1678,66 +2581,80 @@ impl FrostEd25519Provider {
     /// point; the commitment has the network threshold's degree; this share
     /// matches the commitment; the commitment's constant term is
     /// `A_old - A_new` (rotation, with a valid registration proof for a new
-    /// point that is not retired) or `A_u` (delegation). Then adds the share
-    /// to this validator's per-user addend, and for a rotation retires the old
-    /// point, so a session with the old share fails at aggregation. Returns
-    /// the updated view. Test: `rotation_keeps_the_address_and_refuses_the_old_share`.
+    /// point that is neither retired nor the enrolled backup point) or `A_u`
+    /// (delegation). Then adds the share to this validator's per-user
+    /// addend, and for a rotation retires the old point, so a session with
+    /// the old share fails at aggregation. Returns the updated view.
+    ///
+    /// When the user's [`ExitAuthority`] has a non-zero primary delay, a
+    /// rotation (the primary's exit) is refused here (`PolicyDenied`): use
+    /// [`Self::accept_user_deal_at`], which holds it for that delay. Also
+    /// refuses any deal while a primary rotation is pending
+    /// (`ResourceConflict`). Test:
+    /// `rotation_keeps_the_address_and_refuses_the_old_share`.
     pub fn accept_user_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<UserKeyView> {
-        let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
-        verify_user_signature(rec.view.user_point.as_slice(), &deal_statement(&deal.root_id, &deal.kind, &deal.commitment), deal.authorization.as_slice())?;
-        let current = point_from_bytes(rec.view.user_point.as_slice())?;
-        let (commitment, coeffs) = vss_coefficients(deal.commitment.as_slice())?;
-        if coeffs.len() != rec.view.threshold as usize {
-            return Err(OicError::invalid_request("deal commitment degree does not match the network threshold"));
-        }
-        let expected = match &deal.kind {
-            UserDealKind::Rotation { new_registration } => {
-                if rec.view.network_delegated {
-                    return Err(OicError::unsupported("rotation of a network-delegated user is not supported"));
-                }
-                new_registration.verify()?;
-                if new_registration.root_id != deal.root_id {
-                    return Err(OicError::scope("new registration is for another root id"));
-                }
-                let new = point_from_bytes(new_registration.user_point.as_slice())?;
-                if new == current || rec.retired.contains(&point_bytes(&new)) {
-                    return Err(OicError::resource_conflict("the new user point is current or retired"));
-                }
-                current - new
+        self.accept_deal(key_id, deal, share, None)
+    }
+
+    /// [`Self::accept_user_deal`] with this validator's clock `now` (Unix
+    /// seconds). A rotation for a user whose [`ExitAuthority`] has a
+    /// non-zero primary delay is checked in full now and held until
+    /// `now + primary_delay_seconds`; the view shows it as
+    /// `pending_rotation`. Complete it with [`Self::complete_user_rotation`].
+    /// Any other deal applies at once, as with `accept_user_deal`.
+    pub fn accept_user_deal_at(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32], now: u64) -> OicResult<UserKeyView> {
+        self.accept_deal(key_id, deal, share, Some(now))
+    }
+
+    /// Apply a primary rotation held by [`Self::accept_user_deal_at`] once
+    /// `now >= ready_at`. The deal is checked again against the current
+    /// state, so it fails (and is dropped) if the user point changed since,
+    /// for example after a backup or escrow recovery. Refuses before the
+    /// primary delay (`PolicyDenied`) and with nothing pending (`NotFound`).
+    pub fn complete_user_rotation(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let ready_at = rec.pending_rotation.as_ref().ok_or_else(|| not_found("no primary rotation is pending"))?.ready_at;
+            if now < ready_at {
+                return Err(OicError::policy_denied(format!("the primary delay has not elapsed; the rotation can complete at {ready_at}")));
             }
-            UserDealKind::NetworkDelegation => {
-                if rec.view.network_delegated {
-                    return Err(OicError::resource_conflict("network delegation is already active"));
-                }
-                current
+            let p = rec.pending_rotation.take().ok_or_else(|| OicError::internal("pending rotation vanished"))?;
+            // A deal that no longer checks is dropped, and the drop is
+            // committed, so a stale rotation cannot block later deals.
+            let d = match rec.check_deal(self.identifier, &p.deal, &p.share) {
+                Ok(d) => d,
+                Err(e) => return Ok(Err(e)),
+            };
+            rec.apply_deal(&p.deal, d)?;
+            Ok(Ok(rec.public_view()))
+        })?
+    }
+
+    fn accept_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32], now: Option<u64>) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
+            let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
+            if rec.pending_rotation.is_some() {
+                return Err(OicError::resource_conflict("a primary rotation is pending; complete it first"));
             }
-        };
-        if coeffs[0].as_slice() != point_bytes(&expected).as_slice() {
-            return Err(OicError::scope("deal commitment does not commit to the expected secret"));
-        }
-        let mut d = check_dealt_share(self.identifier, share, &commitment)?;
-        let mut e = match &rec.addend {
-            Some(prev) => scalar_from_bytes(prev.as_slice())? + d,
-            None => d,
-        };
-        d.zeroize();
-        let new_commitment = if rec.view.addend_commitment.as_slice().is_empty() {
-            deal.commitment.clone()
-        } else {
-            add_commitments(rec.view.addend_commitment.as_slice(), deal.commitment.as_slice())?
-        };
-        rec.addend = Some(Zeroizing::new(e.to_bytes()));
-        e.zeroize();
-        rec.view.addend_commitment = new_commitment;
-        match &deal.kind {
-            UserDealKind::Rotation { new_registration } => {
-                rec.retired.insert(point_bytes(&current));
-                rec.view.user_point = new_registration.user_point.clone();
+            let mut d = rec.check_deal(self.identifier, deal, share)?;
+            let delay = match deal.kind {
+                UserDealKind::Rotation { .. } => rec.backup.as_ref().map_or(0, |b| b.exit.primary_delay_seconds),
+                UserDealKind::NetworkDelegation => 0,
+            };
+            if delay == 0 {
+                rec.apply_deal(deal, d)?;
+                return Ok(rec.public_view());
             }
-            UserDealKind::NetworkDelegation => rec.view.network_delegated = true,
-        }
-        Ok(rec.public_view())
+            d.zeroize();
+            let now = now.ok_or_else(|| {
+                OicError::policy_denied(format!("this user's exit authority holds primary rotations for {delay} s; use accept_user_deal_at"))
+            })?;
+            let ready_at = now.checked_add(delay).ok_or_else(|| OicError::invalid_request("clock value overflows"))?;
+            rec.pending_rotation = Some(PendingRotation { deal: deal.clone(), share: Zeroizing::new(*share), ready_at });
+            Ok(rec.public_view())
+        })
     }
 
     /// Committee change, dealer side: called by each validator in `dealers`
@@ -1771,6 +2688,8 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("a user party can never join a network committee"));
         }
         let lam = lagrange_at_zero(&t_set, &self.identifier)?;
+        // `users` before `rng`, the order `refresh_part1` takes them in.
+        let records = self.users.lock();
         let mut rng = self.rng.lock();
         let mut secret = lam * x;
         x.zeroize();
@@ -1779,8 +2698,9 @@ impl FrostEd25519Provider {
         let (network_commitment, mut network_shares) = dealt?;
         let mut user_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut escrow_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
+        let mut backup_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut users_public = Vec::new();
-        for ((k, root), rec) in self.users.lock().iter() {
+        for ((k, root), rec) in records.iter() {
             if k != key_id {
                 continue;
             }
@@ -1813,17 +2733,39 @@ impl FrostEd25519Provider {
                 }
                 None => None,
             };
+            let backup = match &rec.backup {
+                Some(b) => {
+                    let mut s = lam * scalar_from_bytes(b.share.as_slice())?;
+                    let r = deal(&s, new_committee, new_threshold, &mut **rng);
+                    s.zeroize();
+                    let (c, shares) = r?;
+                    backup_shares.insert(*root, shares);
+                    Some(ReshareBackup {
+                        factor: b.factor,
+                        exit: b.exit,
+                        next_attempt: b.next_attempt,
+                        pending: b.pending,
+                        backup_point: b.point.clone(),
+                        mask_point: b.mask_point.clone(),
+                        old_commitment: b.commitment.clone(),
+                        dealt_commitment: c,
+                    })
+                }
+                None => None,
+            };
             users_public.push(ReshareUser {
                 root_id: *root,
                 user_point: rec.view.user_point.clone(),
                 address_key: rec.view.address_key.clone(),
                 network_delegated: rec.view.network_delegated,
                 retired: rec.retired.iter().map(|p| Bytes(p.to_vec())).collect(),
-                agent: rec.agent.as_ref().map(|(c, _)| c.clone()),
-                agent_used: rec.agent.as_ref().map(|(_, u)| *u).unwrap_or(0),
+                agent: rec.agent.as_ref().map(|a| a.capability.clone()),
+                agent_used: rec.agent.as_ref().map(|a| a.used).unwrap_or(0),
+                agent_revoked: rec.agent.as_ref().is_some_and(|a| a.revoked),
                 old_addend_commitment: rec.view.addend_commitment.clone(),
                 dealt_commitment,
                 escrow,
+                backup,
             });
         }
         let mut shares = BTreeMap::new();
@@ -1837,7 +2779,11 @@ impl FrostEd25519Provider {
             for (root, per) in escrow_shares.iter_mut() {
                 escrow.insert(*root, per.remove(p).ok_or_else(|| OicError::internal("missing escrow sub-share"))?);
             }
-            shares.insert(p.clone(), ReshareShare { network, users, escrow });
+            let mut backup = BTreeMap::new();
+            for (root, per) in backup_shares.iter_mut() {
+                backup.insert(*root, per.remove(p).ok_or_else(|| OicError::internal("missing backup sub-share"))?);
+            }
+            shares.insert(p.clone(), ReshareShare { network, users, escrow, backup });
         }
         let mut sorted = dealers.to_vec();
         sorted.sort();
@@ -1863,7 +2809,10 @@ impl FrostEd25519Provider {
     /// reports the same per-user state, and that the new group key equals the
     /// old one; then installs the new share and per-user records and returns
     /// the new descriptor and this member's sealed share. Each opted-in
-    /// user's escrow dealing is reshared the same way, and a pending escrow
+    /// user's escrow dealing and each enrolled backup's sealed dealing is
+    /// reshared the same way (the seal stays closed: dealers reshare masked
+    /// shares), a pending primary rotation is dropped (the user deals it
+    /// again for the new committee), and a pending escrow or backup
     /// recovery keeps its attempt and the latest `ready_at` any dealer
     /// reported. Users fetch a fresh [`UserKeyView`] with [`Self::user_view`]
     /// afterwards.
@@ -2002,6 +2951,36 @@ impl FrostEd25519Provider {
                     })
                 }
             };
+            let backup = match &u.backup {
+                None => None,
+                Some(bk) => {
+                    let (old_c, _) = vss_coefficients(bk.old_commitment.as_slice())?;
+                    let old_backup = PublicKeyPackage::from_commitment(&old_set, &old_c).map_err(|e| frost_err("old backup commitment", e))?;
+                    let root = u.root_id;
+                    let (share, commitment) = combine(
+                        &|d| {
+                            let dealt = d.public.users[idx].backup.as_ref().ok_or_else(|| OicError::scope("dealer dropped a user's backup"))?;
+                            let share = mine(d, me)?.backup.get(&root).ok_or_else(|| OicError::scope("dealer sent no backup sub-share"))?;
+                            Ok((dealt.dealt_commitment.clone(), share.clone()))
+                        },
+                        &|id| {
+                            let vs = old_backup.verifying_shares().get(id).ok_or_else(|| OicError::scope("dealer has no old backup share"))?;
+                            point_from_bytes(&vs.serialize().map_err(|e| frost_err("backup share", e))?)
+                        },
+                    )?;
+                    let ready_at = deals.iter().filter_map(|d| d.public.users[idx].backup.as_ref().and_then(|b| b.pending)).map(|p| p.ready_at).max();
+                    Some(BackupState {
+                        factor: bk.factor,
+                        exit: bk.exit,
+                        next_attempt: bk.next_attempt,
+                        pending: bk.pending.map(|p| PendingRecovery { attempt: p.attempt, ready_at: ready_at.unwrap_or(p.ready_at) }),
+                        point: bk.backup_point.clone(),
+                        mask_point: bk.mask_point.clone(),
+                        commitment,
+                        share,
+                    })
+                }
+            };
             let used = deals.iter().map(|d| d.public.users[idx].agent_used).max().unwrap_or(0);
             let mut retired = BTreeSet::new();
             for p in &u.retired {
@@ -2019,20 +2998,25 @@ impl FrostEd25519Provider {
                 addend_commitment,
                 network_delegated: u.network_delegated,
                 escrow: None,
+                backup: None,
+                agent: None,
+                pending_rotation: None,
                 key_holders: Vec::new(),
             };
-            records.push((u.root_id, UserRecord { view, addend, retired, agent: u.agent.clone().map(|c| (c, used)), escrow }));
+            let agent = u.agent.clone().map(|capability| AgentState { capability, used, revoked: u.agent_revoked });
+            records.push((u.root_id, UserRecord { view, addend, retired, agent, escrow, backup, pending_rotation: None }));
         }
 
         let descriptor = Self::descriptor_for(ceremony, &pkp)?;
         let sealed = self.seal_share(&ceremony.key_id, ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp)?;
-        let mut users = self.users.lock();
-        users.retain(|(k, _), _| *k != ceremony.key_id);
-        for (root, rec) in records {
-            users.insert((ceremony.key_id.clone(), root), rec);
-        }
-        Ok((descriptor, sealed))
+        self.install(&descriptor, kp, pkp, false, true)?;
+        self.update_users(|users| {
+            users.retain(|(k, _), _| *k != ceremony.key_id);
+            for (root, rec) in records {
+                users.insert((ceremony.key_id.clone(), root), rec);
+            }
+            Ok((descriptor, sealed))
+        })
     }
 
     /// Erase a network key's share and every per-user addend for it from this
@@ -2042,10 +3026,16 @@ impl FrostEd25519Provider {
     /// is not loaded.
     pub fn erase_key(&self, key_id: &KeyId) -> OicResult<()> {
         let mut sessions = self.sessions.lock();
-        if self.keys.lock().remove(key_id).is_none() {
+        if !self.keys.lock().contains_key(key_id) {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
-        self.users.lock().retain(|(k, _), _| k != key_id);
+        // Persist the user records' removal first: if that write fails, the
+        // key stays loaded and erase_key can be retried.
+        self.update_users(|users| {
+            users.retain(|(k, _), _| k != key_id);
+            Ok(())
+        })?;
+        self.keys.lock().remove(key_id);
         for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
             s.abort("key erased".into());
         }
@@ -2088,13 +3078,14 @@ impl FrostEd25519Provider {
         let result = (|| {
             let identity = identity?;
             let (view, addend, agent) = record.ok_or_else(|| not_found(format!("root {} is not registered under {key_id}", user.key.root_id)))?;
-            if let Some((cap, used)) = &agent {
-                if !cap.allows(&user.nonce_slot.network) {
-                    return Err(OicError::policy_denied("the agent capability does not cover this network"));
-                }
-                if *used >= cap.max_sessions {
-                    return Err(OicError::budget("the agent capability's session budget is spent"));
-                }
+            // The share and the view were read under separate locks: an
+            // install in between leaves them at different epochs. Report it
+            // as the epoch check does, so the caller starts a new session.
+            if view.key_epoch != key_epoch {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {key_epoch}; start a new session")));
+            }
+            if let Some(a) = &agent {
+                a.check(&user.nonce_slot.network)?;
             }
             let mut validators = Vec::new();
             let mut user_present = false;
@@ -2133,6 +3124,7 @@ impl FrostEd25519Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.check_current_epoch(key_id, key_epoch)?;
         let rec = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let (nonces, commitments) = {
             let mut guard = self.rng.lock();
@@ -2187,22 +3179,23 @@ impl FrostEd25519Provider {
 
     /// Round-2 gate of a user session, before the one-time record is
     /// consumed: the user point must still be current (a rotation since the
-    /// start aborts), an agent capability's budget is charged, and the
+    /// start aborts), an agent capability must not be revoked or lowered
+    /// below this session, its budget is charged, and the
     /// `(nonce slot, operation)` pair is claimed.
     pub(crate) fn spend_user_session(&self, key_id: &KeyId, ctx: &UserSessionCtx, ledger: &dyn OneTimeStateLedger) -> OicResult<()> {
-        {
-            let mut users = self.users.lock();
+        // The agent budget is charged, and persisted when a store is set,
+        // before the share can leave: a restart never refunds a session.
+        self.update_users(|users| {
             let rec = users.get_mut(&(key_id.clone(), ctx.party.key.root_id)).ok_or_else(|| not_found("user is no longer registered"))?;
             if rec.view.user_point != ctx.user_point {
                 return Err(OicError::scope("the user rotated since this session started"));
             }
-            if let Some((cap, used)) = rec.agent.as_mut() {
-                if !cap.allows(&ctx.party.nonce_slot.network) || *used >= cap.max_sessions {
-                    return Err(OicError::budget("the agent capability does not allow another session"));
-                }
-                *used += 1;
+            if let Some(a) = rec.agent.as_mut() {
+                a.check(&ctx.party.nonce_slot.network)?;
+                a.used += 1;
             }
-        }
+            Ok(())
+        })?;
         ledger.claim_native_nonce(&ctx.party.nonce_slot, &ctx.party.operation)
     }
 }

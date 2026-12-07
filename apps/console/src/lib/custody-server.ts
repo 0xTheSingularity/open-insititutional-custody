@@ -1,3 +1,12 @@
+/**
+ * The custody bridge behind `/custody-api/v1/*`
+ * (`src/app/custody-api/v1/[...path]/route.ts`): forwards an allowlisted set
+ * of reads and transfer commands to the loopback custody API configured by
+ * `OIC_CONSOLE_CUSTODY_ORIGIN`, `OIC_CONSOLE_CUSTODY_TOKEN`, and optionally
+ * `OIC_CONSOLE_CUSTODY_READ_TOKEN`, after the signed-in person's capability
+ * and vault scope are checked. See {@link handleCustody} for the order of
+ * checks. Tests: `tests/custody.test.ts`.
+ */
 import { Buffer } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {

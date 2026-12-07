@@ -61,30 +61,42 @@ use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// `chain_profile_id` of the simulator's profile and of every bundle.
 pub const CHAIN_PROFILE_ID: &str = "solana-devsim-v1";
+/// `network_id` of the simulator's profile and of every bundle.
 pub const NETWORK_ID: &str = "solana-devsim";
 /// Honest evidence source id.
 pub const SOURCE_ID: &str = "devsim-solana";
+/// Slots behind the head that count as finalized by default.
 pub const DEFAULT_FINALITY_DEPTH: u64 = 4;
+/// Slots a blockhash stays usable by default.
 pub const DEFAULT_BLOCKHASH_VALIDITY_SLOTS: u64 = 150;
+/// Default base fee per signature, in lamports.
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 /// Rent-exempt minimum of a 165-byte token account.
 pub const RENT_EXEMPT_TOKEN_ACCOUNT: u64 = 2_039_280;
 /// Rent-exempt minimum of an 82-byte mint.
 pub const RENT_EXEMPT_MINT: u64 = 1_461_600;
+/// Default compute-unit limit published as `cu_limit` evidence.
 pub const DEFAULT_CU_LIMIT: u32 = 200_000;
 /// Micro-lamports per compute unit.
 pub const DEFAULT_CU_PRICE: u64 = 1_000;
 /// 10^9 SOL.
 pub const FAUCET_GENESIS_LAMPORTS: u64 = 1_000_000_000_000_000_000;
+/// Length of a packed classic SPL token account.
 pub const TOKEN_ACCOUNT_LEN: usize = 165;
+/// Length of a packed classic SPL mint.
 pub const MINT_LEN: usize = 82;
+/// Most addresses one lookup table may hold.
 pub const MAX_LOOKUP_TABLE_ADDRESSES: usize = 256;
 
+/// Base58 transaction id of a first signature, as the adapter produces it.
 pub fn tx_id(sig: &[u8; 64]) -> ChainTxId {
     ChainTxId::unchecked(to_base58(sig))
 }
 
+/// Parse a base58 transaction id; `InvalidRequest` unless it is a 64-byte
+/// signature.
 pub fn parse_tx_id(id: &ChainTxId) -> OicResult<[u8; 64]> {
     let v = bs58::decode(id.as_str()).into_vec().map_err(|_| OicError::invalid_request("Solana tx id must be base58"))?;
     v.try_into().map_err(|_| OicError::invalid_request("Solana tx id must be a 64-byte signature"))
@@ -131,16 +143,22 @@ fn get_option(b: &[u8]) -> OicResult<Option<Pubkey>> {
 /// Classic SPL Token account (165-byte packed layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenAccountData {
+    /// Mint.
     pub mint: Pubkey,
+    /// Owner.
     pub owner: Pubkey,
+    /// Balance, in base units.
     pub amount: u64,
+    /// Delegate; always `None` here (delegates are not modelled).
     pub delegate: Option<Pubkey>,
     /// 0 uninitialized, 1 initialized, 2 frozen.
     pub state: u8,
+    /// Close authority, if any.
     pub close_authority: Option<Pubkey>,
 }
 
 impl TokenAccountData {
+    /// The 165-byte packed layout; [`TokenAccountData::unpack`] reverses it.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(TOKEN_ACCOUNT_LEN);
         out.extend_from_slice(&self.mint);
@@ -176,6 +194,7 @@ impl TokenAccountData {
         })
     }
 
+    /// The adapter's `token_account:` evidence form of this account.
     pub fn to_evidence(&self) -> TokenAccountEvidence {
         TokenAccountEvidence {
             mint: Bytes(self.mint.to_vec()),
@@ -191,14 +210,20 @@ impl TokenAccountData {
 /// Classic SPL Token mint (82-byte packed layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MintData {
+    /// Mint authority, if any.
     pub mint_authority: Option<Pubkey>,
+    /// Total supply, in base units.
     pub supply: u64,
+    /// Decimals.
     pub decimals: u8,
+    /// Whether the mint is initialized.
     pub is_initialized: bool,
+    /// Freeze authority, if any.
     pub freeze_authority: Option<Pubkey>,
 }
 
 impl MintData {
+    /// The 82-byte packed layout; [`MintData::unpack`] reverses it.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MINT_LEN);
         put_option(&mut out, &self.mint_authority);
@@ -209,6 +234,8 @@ impl MintData {
         out
     }
 
+    /// Strictly unpack an 82-byte mint; `InvalidRequest` for a wrong length or a
+    /// malformed option or flag.
     pub fn unpack(b: &[u8]) -> OicResult<Self> {
         if b.len() != MINT_LEN {
             return Err(OicError::invalid_request("mint data must be 82 bytes"));
@@ -232,13 +259,19 @@ impl MintData {
 // public data
 // ---------------------------------------------------------------------------
 
+/// Settings for [`SolanaSimulator::new`]. Start from
+/// `SolanaSimConfig::default()` or [`SolanaSimConfig::with_seed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaSimConfig {
     /// Seeds the genesis hash and the faucet keypair.
     pub seed: [u8; 32],
+    /// Slots behind the head that count as finalized.
     pub finality_depth: u64,
+    /// Slots a blockhash stays usable after the slot that produced it.
     pub blockhash_validity_slots: u64,
+    /// Base fee per signature, in lamports.
     pub lamports_per_signature: u64,
+    /// Rent charged when a token account is created, in lamports.
     pub rent_exempt_token_account: u64,
     /// Published as evidence `cu_limit` when `Some`.
     pub cu_limit: Option<u32>,
@@ -261,21 +294,30 @@ impl Default for SolanaSimConfig {
 }
 
 impl SolanaSimConfig {
+    /// Default config with another seed (another genesis hash and faucet).
     pub fn with_seed(seed: [u8; 32]) -> Self {
         SolanaSimConfig { seed, ..Default::default() }
     }
 }
 
+/// One account at the head, as [`SolanaSimulator::account`] returns it.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SolanaAccount {
+    /// Balance, in lamports.
     pub lamports: u64,
+    /// Owning program.
     pub owner: Pubkey,
+    /// Account data.
     pub data: Vec<u8>,
 }
 
+/// An address lookup table created with
+/// [`SolanaSimulator::create_lookup_table`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookupTable {
+    /// Table contents in order.
     pub addresses: Vec<Pubkey>,
+    /// Slot the table was created in (tables are never extended here).
     pub last_extended_slot: u64,
 }
 
@@ -284,29 +326,46 @@ pub struct LookupTable {
 pub struct TokenBalance {
     /// Index into the transaction's resolved account keys.
     pub account_index: usize,
+    /// Token account.
     pub account: Pubkey,
+    /// Its mint.
     pub mint: Pubkey,
+    /// Its owner.
     pub owner: Pubkey,
+    /// Balance, in base units.
     pub amount: u64,
 }
 
+/// A transaction as included in a [`SolanaBlock`], with balance changes an
+/// indexer reconciles against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaTxRecord {
+    /// First signature (the transaction id).
     pub signature: [u8; 64],
+    /// Inclusion slot.
     pub slot: u64,
+    /// Whether every instruction succeeded.
     pub success: bool,
+    /// Failure reason when `success` is false.
     pub err: Option<String>,
+    /// Fee charged, in lamports.
     pub fee: u64,
     /// Static keys, then lookup-resolved writable, then readonly.
     pub account_keys: Vec<Pubkey>,
+    /// Lamports of each account before, in `account_keys` order.
     pub pre_lamports: Vec<u64>,
+    /// Lamports of each account after.
     pub post_lamports: Vec<u64>,
+    /// Token balances before.
     pub pre_token_balances: Vec<TokenBalance>,
+    /// Token balances after.
     pub post_token_balances: Vec<TokenBalance>,
+    /// Signed bytes as submitted.
     pub signed_bytes: Vec<u8>,
 }
 
 impl SolanaTxRecord {
+    /// The base58 transaction id.
     pub fn tx_id(&self) -> ChainTxId {
         tx_id(&self.signature)
     }
@@ -315,32 +374,50 @@ impl SolanaTxRecord {
 /// Out-of-band setup operation recorded in a slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolanaSystemOp {
+    /// [`SolanaSimulator::create_mint`].
     CreateMint { mint: Pubkey, authority: Pubkey, decimals: u8 },
+    /// [`SolanaSimulator::create_ata`].
     CreateTokenAccount { account: Pubkey, owner: Pubkey, mint: Pubkey },
+    /// [`SolanaSimulator::mint_to`].
     MintTo { mint: Pubkey, account: Pubkey, amount: u64 },
+    /// [`SolanaSimulator::freeze_token_account`].
     FreezeAccount { account: Pubkey },
+    /// [`SolanaSimulator::create_lookup_table`].
     CreateLookupTable { table: Pubkey, addresses: Vec<Pubkey> },
 }
 
+/// A produced slot; read it with [`SolanaSimulator::block`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaBlock {
+    /// Slot (equal to block height here).
     pub slot: u64,
+    /// Blockhash of the slot.
     pub blockhash: [u8; 32],
+    /// Blockhash of the parent slot.
     pub parent_blockhash: [u8; 32],
     /// Fork counter at production time (0 before any fork).
     pub fork: u64,
+    /// Clock time when it was produced.
     pub timestamp: UnixSeconds,
+    /// Setup operations recorded in this slot.
     pub system_ops: Vec<SolanaSystemOp>,
+    /// Included transactions, in order.
     pub transactions: Vec<SolanaTxRecord>,
 }
 
+/// Status of a transaction id, as [`SolanaSimulator::tx_status`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolanaTxStatus {
+    /// Accepted, waiting for the next slot.
     Queued,
+    /// Included at `slot`, with its current commitment and result.
     Included { slot: u64, blockhash: [u8; 32], commitment: String, success: bool, fee: u64, err: Option<String> },
+    /// Dropped without effect (expired blockhash, fork, or unpayable fee).
     Dropped { reason: String },
 }
 
+/// Which slot a [`SolanaEvidenceQuery`] reads: the head (`Processed`), the
+/// slot below it (`Confirmed`), or the finalized slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SolanaCommitment {
     #[default]
@@ -350,6 +427,7 @@ pub enum SolanaCommitment {
 }
 
 impl SolanaCommitment {
+    /// The commitment string written into the bundle.
     pub fn as_str(self) -> &'static str {
         match self {
             SolanaCommitment::Processed => COMMITMENT_PROCESSED,
@@ -359,10 +437,14 @@ impl SolanaCommitment {
     }
 }
 
+/// Signed bytes of a possibly issued candidate (`signed_tx:<cand>:<rev>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedTxItem {
+    /// Candidate id.
     pub candidate_id: String,
+    /// Candidate revision.
     pub revision: u32,
+    /// Signed transaction bytes.
     pub signed_bytes: Vec<u8>,
 }
 
@@ -370,28 +452,37 @@ pub struct SignedTxItem {
 /// blockhash and fee items.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SolanaEvidenceQuery {
+    /// Slot to read.
     pub commitment: SolanaCommitment,
+    /// `token_account:<a>` items; absent accounts are omitted.
     pub token_accounts: Vec<Pubkey>,
     /// Mint accounts to report as `mint:<mint>` ([`MintEvidence`]); an absent
     /// account or one too short for the mint layout is omitted.
     pub mints: Vec<Pubkey>,
+    /// `alt:<table>` items.
     pub lookup_tables: Vec<Pubkey>,
+    /// `tx:<signature>` items; signatures not canonical at the slot are omitted.
     pub signatures: Vec<[u8; 64]>,
     /// Extra `blockhash_last_valid_height:<hash>` items (invalidation proofs).
     pub blockhashes: Vec<[u8; 32]>,
+    /// `signed_tx:<cand>:<rev>` items.
     pub signed_txs: Vec<SignedTxItem>,
 }
 
 impl SolanaEvidenceQuery {
+    /// A query at the head slot.
     pub fn processed() -> Self {
         Self::default()
     }
+    /// A query at the confirmed slot.
     pub fn confirmed() -> Self {
         SolanaEvidenceQuery { commitment: SolanaCommitment::Confirmed, ..Default::default() }
     }
+    /// A query at the finalized slot; use it for finality and invalidation.
     pub fn finalized() -> Self {
         SolanaEvidenceQuery { commitment: SolanaCommitment::Finalized, ..Default::default() }
     }
+    /// Add `token_account:<a>`.
     pub fn token_account(mut self, a: Pubkey) -> Self {
         self.token_accounts.push(a);
         self
@@ -402,21 +493,26 @@ impl SolanaEvidenceQuery {
         self.mints.push(m);
         self
     }
+    /// Add `alt:<t>`.
     pub fn lookup_table(mut self, t: Pubkey) -> Self {
         self.lookup_tables.push(t);
         self
     }
+    /// Add `tx:<s>`.
     pub fn signature(mut self, s: [u8; 64]) -> Self {
         self.signatures.push(s);
         self
     }
+    /// [`Self::signature`] from a base58 id; `InvalidRequest` when malformed.
     pub fn tx_id(self, id: &ChainTxId) -> OicResult<Self> {
         Ok(self.signature(parse_tx_id(id)?))
     }
+    /// Add `blockhash_last_valid_height:<h>`.
     pub fn blockhash(mut self, h: [u8; 32]) -> Self {
         self.blockhashes.push(h);
         self
     }
+    /// Add `signed_tx:<candidate_id>:<revision>`.
     pub fn signed(mut self, candidate_id: impl Into<String>, revision: u32, signed_bytes: Vec<u8>) -> Self {
         self.signed_txs.push(SignedTxItem { candidate_id: candidate_id.into(), revision, signed_bytes });
         self
@@ -1053,6 +1149,18 @@ impl Inner {
 // ---------------------------------------------------------------------------
 
 /// Simulated Solana chain. `Send + Sync`; share it with `Arc`.
+///
+///
+/// How to use it: create one with [`SolanaSimulator::new`], credit wallets
+/// with [`SolanaSimulator::airdrop`] and [`SolanaSimulator::advance_slot`],
+/// set up tokens with [`SolanaSimulator::create_mint`] and
+/// [`SolanaSimulator::mint_to`], build evidence with
+/// [`SolanaSimulator::evidence`] and a [`SolanaEvidenceQuery`],
+/// [`SolanaSimulator::submit`] signed bytes, advance slots, and read
+/// finalized evidence to observe finality. `tests/solana.rs`
+/// (`native_transfer_end_to_end_processed_confirmed_finalized`,
+/// `spl_transfer_with_ata_create_idempotent_reconciles`) shows the loop with
+/// the real Solana adapter.
 pub struct SolanaSimulator {
     inner: Mutex<Inner>,
     clock: SimClock,
@@ -1107,18 +1215,22 @@ impl SolanaSimulator {
         Ok(SolanaSimulator { inner: Mutex::new(inner), clock, faucet })
     }
 
+    /// The config this simulator was created with.
     pub fn config(&self) -> SolanaSimConfig {
         lock(&self.inner).cfg.clone()
     }
 
+    /// The shared clock.
     pub fn clock(&self) -> &SimClock {
         &self.clock
     }
 
+    /// Genesis hash; the profile's `network_binding`.
     pub fn genesis_hash(&self) -> [u8; 32] {
         lock(&self.inner).genesis_hash
     }
 
+    /// Address of the simulator-held faucet keypair.
     pub fn faucet_address(&self) -> Pubkey {
         self.faucet.verifying_key().to_bytes()
     }
@@ -1227,6 +1339,7 @@ impl SolanaSimulator {
         Ok(g.advance(now))
     }
 
+    /// Produce `n` slots, returning them in order.
     pub fn advance_slots(&self, n: u64) -> OicResult<Vec<SolanaBlock>> {
         (0..n).map(|_| self.advance_slot()).collect()
     }
@@ -1244,26 +1357,31 @@ impl SolanaSimulator {
         Ok(())
     }
 
+    /// Slot, blockhash and `processed` commitment of the head.
     pub fn head(&self) -> StateReference {
         let g = lock(&self.inner);
         let b = g.head();
         StateReference { height: b.slot, hash: Bytes(b.blockhash.to_vec()), commitment: COMMITMENT_PROCESSED.to_string() }
     }
 
+    /// Highest finalized slot.
     pub fn finalized_slot(&self) -> u64 {
         lock(&self.inner).finalized
     }
 
+    /// Slot, blockhash and `finalized` commitment of the finalized slot.
     pub fn finalized(&self) -> StateReference {
         let g = lock(&self.inner);
         let b = &g.blocks[g.finalized as usize];
         StateReference { height: b.slot, hash: Bytes(b.blockhash.to_vec()), commitment: COMMITMENT_FINALIZED.to_string() }
     }
 
+    /// Blockhash of the head slot; build messages with it.
     pub fn latest_blockhash(&self) -> [u8; 32] {
         lock(&self.inner).head().blockhash
     }
 
+    /// The canonical block at `slot`, if produced.
     pub fn block(&self, slot: u64) -> Option<SolanaBlock> {
         lock(&self.inner).blocks.get(usize::try_from(slot).ok()?).cloned()
     }
@@ -1297,10 +1415,12 @@ impl SolanaSimulator {
         }
     }
 
+    /// Account `k` at the head, or `None`.
     pub fn account(&self, k: &Pubkey) -> Option<SolanaAccount> {
         lock(&self.inner).state.accounts.get(k).cloned()
     }
 
+    /// Lamports of `k` at the head (0 when absent).
     pub fn lamports(&self, k: &Pubkey) -> u64 {
         lock(&self.inner).state.lamports(k)
     }
@@ -1310,14 +1430,18 @@ impl SolanaSimulator {
         lock(&self.inner).state.token_account(account).map(|t| t.amount)
     }
 
+    /// Decoded token account at the head, or `None`.
     pub fn token_account(&self, account: &Pubkey) -> Option<TokenAccountData> {
         lock(&self.inner).state.token_account(account)
     }
 
+    /// Decoded mint at the head, or `None`.
     pub fn mint_info(&self, mint: &Pubkey) -> Option<MintData> {
         lock(&self.inner).state.mint(mint)
     }
 
+    /// Status of `id`, or `None` when never submitted; `InvalidRequest` for a
+    /// malformed id.
     pub fn tx_status(&self, id: &ChainTxId) -> OicResult<Option<SolanaTxStatus>> {
         let sig = parse_tx_id(id)?;
         let g = lock(&self.inner);
@@ -1359,6 +1483,7 @@ impl SolanaSimulator {
         Ok(())
     }
 
+    /// Make `source` honest again.
     pub fn clear_lies(&self, source: &EvidenceSourceId) {
         lock(&self.inner).lies.remove(source.as_str());
     }

@@ -1,3 +1,5 @@
+//! Private-file helpers for the local state directory. Every I/O failure is
+//! `RecoveryRequired`.
 use oic_domain_types::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{

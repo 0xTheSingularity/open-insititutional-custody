@@ -65,6 +65,7 @@ pub struct DiffEntry {
 /// The before/after diff of one configuration change and its overall direction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDiff {
+    /// One entry per changed setting.
     pub entries: Vec<DiffEntry>,
     /// `Widening` when any entry widens.
     pub direction: ChangeDirection,

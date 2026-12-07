@@ -6,6 +6,7 @@ use oic_adapter_api::{check_evidence_scope, decoded_operation_hash, evidence_has
 use oic_approval_verifier::verify_grants;
 use oic_authorization_state::{claims_hash, reservation_id_for, verify_receipt, ReceiptExpectation};
 use oic_domain_types::*;
+use oic_crypto_provider::{user_key_network, user_participant_id, UserKeyId};
 use oic_policy_kernel::{
     asset_hash, chain_wallet_hash, destination_hash, evaluate, intent_hash, key_descriptor_hash, policy_hash, preview_hash, vault_hash,
     verify_destination_admin_signatures, verify_policy_admin_signatures,
@@ -161,8 +162,21 @@ impl Signer {
         ensure(b.participant_set.contains(&id.participant_id), scope("this signer is not in the envelope participant set"))?;
         let distinct: BTreeSet<&ParticipantId> = b.participant_set.iter().collect();
         ensure(distinct.len() == b.participant_set.len(), scope("participant set contains duplicates"))?;
-        ensure(b.participant_set.iter().all(|p| m.key.participants.contains(p)), scope("participant set includes a non-member of the key"))?;
-        ensure(b.participant_set.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
+        // A user key co-signs with exactly its own user party; the other
+        // members are validators of the network key.
+        let user = match user_key_network(&m.key) {
+            Some(_) => Some(user_participant_id(&UserKeyId::parse(&m.key.key_id)?.root_id)),
+            None => None,
+        };
+        if let Some(party) = &user {
+            ensure(
+                b.participant_set.contains(party),
+                code(ErrorCode::ScopeMismatch, "a user-share session needs the user party in the participant set; validators alone never sign for a user key"),
+            )?;
+        }
+        let validators: Vec<&ParticipantId> = b.participant_set.iter().filter(|p| Some(*p) != user.as_ref()).collect();
+        ensure(validators.iter().all(|p| m.key.participants.contains(p)), scope("participant set includes a non-member of the key"))?;
+        ensure(validators.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
 
         // ---- 1 to 7. The checks an independent verifier also runs -------------
         let Derived { verified, decision, approvers, intent_hash: ih } =

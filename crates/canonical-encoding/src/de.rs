@@ -3,12 +3,17 @@
 //! Unknown struct fields are rejected (serde `deny_unknown_fields` is not
 //! required on every type because this deserializer refuses to hand a struct
 //! visitor a field it did not ask for, via `deserialize_struct`'s field list).
+//!
+//! Call [`from_value`] on a value from `value::decode`; the crate-level
+//! `from_canonical_bytes` does both steps. See `rejects_unknown_fields`.
 
 use crate::value::Value;
 use serde::de::{self, DeserializeSeed, Deserializer as _, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Why a [`Value`] does not fit the target type, such as an unknown field or
+/// a wrong value kind. The string is the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeError(pub String);
 
@@ -24,16 +29,22 @@ impl de::Error for DeError {
     }
 }
 
+/// The serde deserializer behind [`from_value`]. Use [`from_value`] instead
+/// of driving it directly.
 pub struct Deserializer {
     value: Value,
 }
 
 impl Deserializer {
+    /// A deserializer that reads `value`. Never fails.
     pub fn new(value: Value) -> Self {
         Deserializer { value }
     }
 }
 
+/// Deserialize a typed object from a decoded [`Value`]. Fails with
+/// [`DeError`] when the value does not match `T`, including any struct field
+/// `T` does not declare.
 pub fn from_value<'de, T: de::Deserialize<'de>>(v: Value) -> Result<T, DeError> {
     T::deserialize(Deserializer::new(v))
 }

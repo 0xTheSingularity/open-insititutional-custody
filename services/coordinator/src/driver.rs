@@ -14,6 +14,11 @@
 //!   attributed to another session participant (the backend refuses
 //!   `from == self`), with a sequence number above that participant's
 //!   round-1 sequence.
+//! * [`FrostEd25519UserDriver`] (super wallet user keys; not audited, never
+//!   use with real funds): the same two rounds over protocol
+//!   `frost-ed25519-user/1`, with the user party `sw-user:<root>` as one more
+//!   participant. Messages name the network key; the commitments inside
+//!   each round-1 message are read with `user_round1_commitments`.
 //! * [`DevSingleKeyDriver`]: no round-1 traffic; one release message per
 //!   session, attributed to the signer itself at its own generation, whose
 //!   payload is `SHA-256(message_or_digest)`.
@@ -27,9 +32,10 @@
 //!   share-producing round, which the signers buffer until release.
 
 use oic_canonical_encoding::sha256;
-use oic_crypto_provider::PeerMessage;
+use oic_crypto_provider::{is_user_participant, user_key_network, user_participant_id, PeerMessage, UserKeyId};
 use oic_crypto_provider_cggmp24_secp256k1 as cggmp24_backend;
 use oic_crypto_provider_frost_ed25519::build_signing_package;
+use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, USER_PROTOCOL_VERSION};
 use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -37,14 +43,18 @@ use std::sync::Arc;
 /// One message to deliver to one participant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
+    /// The participant to deliver to.
     pub to: ParticipantId,
+    /// The message, attributed to its sender.
     pub message: PeerMessage,
 }
 
 /// What a driver knows about the session it moves messages for.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionContext<'a> {
+    /// The signer session the messages belong to.
     pub session_id: &'a SigningSessionId,
+    /// The key being used; selects the backend.
     pub key: &'a KeyDescriptor,
     /// The single payload this key signs in the session.
     pub payload: &'a NativeSigningPayload,
@@ -91,6 +101,30 @@ pub trait BackendDriver: Send + Sync {
     /// messages (see [`Cggmp24Secp256k1Driver`]).
     fn relay_reply(&self, _ctx: &SessionContext<'_>, from: &ParticipantId, _messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
         Err(OicError::internal(format!("{from} answered a pre-release message with Send; backend {} has no reply rounds", self.backend_id())))
+    }
+
+    /// Recompute, from public data the coordinator itself relayed, which
+    /// participants' shares are bad (identifiable abort), so the coordinator
+    /// does not have to take the aggregating signer's word for it.
+    ///
+    /// `transcript` is every pre-release message the coordinator delivered,
+    /// `shares` the `(participant, share)` pairs it collected after release,
+    /// and `identities` the participants' Ed25519 identity public keys
+    /// configured with [`crate::SigningCoordinator::with_participant_identities`].
+    /// Returns the sorted culprits (empty: every share is consistent).
+    ///
+    /// The default refuses with `UnsupportedCapability`: the coordinator
+    /// then records the aggregator's report as such. The cggmp24 driver
+    /// implements it with
+    /// `oic_crypto_provider_cggmp24_secp256k1::attribution::partial_signature_culprits`.
+    fn attribute(
+        &self,
+        _ctx: &SessionContext<'_>,
+        _transcript: &[PeerMessage],
+        _shares: &[(ParticipantId, Bytes)],
+        _identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    ) -> OicResult<Vec<ParticipantId>> {
+        Err(OicError::unsupported(format!("backend {} has no coordinator-side attribution", self.backend_id())))
     }
 }
 
@@ -187,6 +221,125 @@ impl BackendDriver for FrostEd25519Driver {
                     round: 2,
                     sequence,
                     protocol_version: oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION.into(),
+                    payload: package.clone(),
+                },
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Driver for super wallet user keys on `oic-crypto-provider-frost-ed25519`
+/// (not audited; never use with real funds).
+///
+/// Use it through [`driver_for`], which picks it for a key descriptor built
+/// by `oic_crypto_provider::user_key_descriptor`.
+/// [`BackendDriver::check_participants`] requires exactly one user party,
+/// the key's own `sw-user:<root>`, and at least `threshold` distinct
+/// validators of the network key, so a job without the user side is refused
+/// before anything is reserved. Round 1 is relayed like
+/// [`FrostEd25519Driver`]'s, checked to name the network key and protocol
+/// `frost-ed25519-user/1`; round 2 builds the signing package from the
+/// commitments inside each round-1 message and delivers it to every party,
+/// the user included. The coordinator test
+/// `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`
+/// runs it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrostEd25519UserDriver;
+
+impl FrostEd25519UserDriver {
+    /// The network key a user key's protocol messages name.
+    fn network_key(key: &KeyDescriptor) -> OicResult<KeyId> {
+        user_key_network(key).ok_or_else(|| OicError::unsupported("the FROST user driver needs a super wallet user key"))
+    }
+
+    fn commitments<'r>(ctx: &SessionContext<'_>, round1: &'r Round1) -> OicResult<Vec<&'r PeerMessage>> {
+        let network = Self::network_key(ctx.key)?;
+        if round1.len() != ctx.participants.len() || ctx.participants.iter().any(|p| !round1.contains_key(p)) {
+            return Err(OicError::invalid_request("round-1 output must come from exactly the session participants"));
+        }
+        let mut out = Vec::with_capacity(ctx.participants.len());
+        for p in ctx.participants {
+            let [m] = round1[p].as_slice() else {
+                return Err(OicError::invalid_request(format!("{p} must emit exactly one round-1 commitment, emitted {}", round1[p].len())));
+            };
+            if &m.from != p || m.round != 1 || m.to.is_some() {
+                return Err(OicError::invalid_request(format!("{p}'s round-1 message is not its own broadcast commitment")));
+            }
+            if &m.session_id != ctx.session_id || m.key_id != network || m.key_epoch != ctx.key.key_epoch {
+                return Err(OicError::scope(format!("{p}'s round-1 message is for another session or key")));
+            }
+            if m.protocol_version != USER_PROTOCOL_VERSION {
+                return Err(OicError::invalid_request(format!("{p}'s round-1 message has protocol version {}", m.protocol_version)));
+            }
+            out.push(m);
+        }
+        Ok(out)
+    }
+}
+
+impl BackendDriver for FrostEd25519UserDriver {
+    fn backend_id(&self) -> &'static str {
+        oic_crypto_provider_frost_ed25519::BACKEND_ID
+    }
+
+    fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
+        if key.backend_id != self.backend_id() || key.scheme != SchemeId::Ed25519Pure {
+            return Err(OicError::unsupported("FROST(Ed25519) user driver requires an Ed25519Pure key of the frost-ed25519 backend"));
+        }
+        Self::network_key(key)?;
+        let user = user_participant_id(&UserKeyId::parse(&key.key_id)?.root_id);
+        if !participants.contains(&user) {
+            return Err(OicError::scope(format!("a user-share key signs only with its user party {user}; the participant set lacks it")));
+        }
+        if let Some(other) = participants.iter().find(|p| is_user_participant(p) && **p != user) {
+            return Err(OicError::scope(format!("{other} is another user's party")));
+        }
+        let validators: Vec<ParticipantId> = participants.iter().filter(|p| **p != user).cloned().collect();
+        distinct_members(key, &validators)?;
+        if validators.len() + 1 != participants.len() {
+            return Err(OicError::invalid_request("participant set contains duplicates"));
+        }
+        let needed = usize::from(key.threshold.max(oic_crypto_provider_frost_ed25519::MIN_THRESHOLD));
+        if validators.len() < needed {
+            return Err(OicError::invalid_request(format!("a user session needs at least {needed} validators, got {}", validators.len())));
+        }
+        Ok(())
+    }
+
+    fn relay_round1(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
+        let commitments = Self::commitments(ctx, round1)?;
+        let mut out = Vec::new();
+        for m in commitments {
+            for q in ctx.participants.iter().filter(|q| **q != m.from) {
+                out.push(Delivery { to: q.clone(), message: m.clone() });
+            }
+        }
+        Ok(out)
+    }
+
+    fn round2(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
+        let network = Self::network_key(ctx.key)?;
+        let commitments = Self::commitments(ctx, round1)?;
+        let pairs = commitments.iter().map(|m| Ok((m.from.clone(), user_round1_commitments(m)?))).collect::<OicResult<Vec<_>>>()?;
+        let package = build_signing_package(&pairs, ctx.payload.message_or_digest.as_slice())?;
+        let n = ctx.participants.len();
+        let mut out = Vec::with_capacity(n);
+        for (i, to) in ctx.participants.iter().enumerate() {
+            let relay = commitments[(i + 1) % n];
+            let sequence = relay.sequence.checked_add(1).ok_or_else(|| OicError::invalid_request("round-1 sequence exhausted"))?;
+            out.push(Delivery {
+                to: to.clone(),
+                message: PeerMessage {
+                    session_id: ctx.session_id.clone(),
+                    key_id: network.clone(),
+                    key_epoch: ctx.key.key_epoch,
+                    from: relay.from.clone(),
+                    from_generation: ctx.generation(&relay.from)?,
+                    to: Some(to.clone()),
+                    round: 2,
+                    sequence,
+                    protocol_version: USER_PROTOCOL_VERSION.into(),
                     payload: package.clone(),
                 },
             });
@@ -333,15 +486,44 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
     fn relay_reply(&self, ctx: &SessionContext<'_>, from: &ParticipantId, messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
         Self::route(ctx, from, &messages)
     }
+
+    /// Checks every partial signature against its sender's signed round-3
+    /// values in the relayed transcript (every message is signed by its
+    /// sender's identity key), so the result is the same one any auditor
+    /// with the transcript computes. Not audited; never use with real funds.
+    fn attribute(
+        &self,
+        ctx: &SessionContext<'_>,
+        transcript: &[PeerMessage],
+        shares: &[(ParticipantId, Bytes)],
+        identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    ) -> OicResult<Vec<ParticipantId>> {
+        let session = cggmp24_backend::attribution::SigningSession {
+            session_id: ctx.session_id,
+            key_id: &ctx.key.key_id,
+            key_epoch: ctx.key.key_epoch,
+            participants: ctx.participants,
+            digest: ctx.payload.message_or_digest.as_slice(),
+        };
+        cggmp24_backend::attribution::partial_signature_culprits(&session, identities, transcript, shares)
+    }
 }
 
 /// The driver for a key, chosen by its signature scheme and backend:
+/// a super wallet user key (`Ed25519Pure` on `frost-ed25519`) →
+/// [`FrostEd25519UserDriver`];
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`
 /// on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `Ed25519Pure` on `dev-single-key`
 /// → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
+    if user_key_network(key).is_some() {
+        return match (key.scheme, key.backend_id.as_str()) {
+            (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519UserDriver)),
+            (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for user keys of scheme {scheme:?} on backend `{backend}`"))),
+        };
+    }
     match (key.scheme, key.backend_id.as_str()) {
         (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
         (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::EcdsaSecp256k1Sha256dPrehashed, cggmp24_backend::BACKEND_ID) => {

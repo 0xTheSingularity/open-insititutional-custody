@@ -63,9 +63,13 @@ pub const FAUCET_GENESIS_BALANCE: u128 = 1_000_000_000_000_000;
 /// Simulator configuration. Use [`CosmosSimConfig::with_seed`] and override fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CosmosSimConfig {
+    /// Seeds the faucet key and the genesis hash.
     pub seed: [u8; 32],
+    /// Chain id signed into every `SignDoc`.
     pub chain_id: String,
+    /// Address prefix.
     pub bech32_prefix: String,
+    /// The one native denom.
     pub denom: String,
     /// Minimum fee per gas unit, in thousandths of a base unit.
     pub min_gas_price_milli: u128,
@@ -73,6 +77,7 @@ pub struct CosmosSimConfig {
     pub gas_limit: u64,
     /// `fee_amount` evidence item the builder offers.
     pub fee_amount: u128,
+    /// `max_timeout_blocks` of the profile's network binding.
     pub max_timeout_blocks: u64,
     /// Blocks the `finalized` view trails the head (0 = final at once).
     pub finality_lag: u64,
@@ -98,21 +103,30 @@ impl CosmosSimConfig {
 /// One `x/auth` account with its native balance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CosmosAccount {
+    /// `x/auth` account number.
     pub account_number: u64,
+    /// Next sequence.
     pub sequence: u64,
+    /// Native-denom balance.
     pub balance: u128,
 }
 
 /// A committed transaction's outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CosmosTxRecord {
+    /// `TxRaw` hash.
     pub hash: [u8; 32],
+    /// Sender address bytes.
     pub from: [u8; 20],
+    /// Recipient address bytes.
     pub to: [u8; 20],
     /// Amount moved: the requested amount on code 0, otherwise 0.
     pub amount: u128,
+    /// Fee charged.
     pub fee: u128,
+    /// ABCI result code; 0 is success.
     pub code: u32,
+    /// Gas used.
     pub gas_used: u64,
 }
 
@@ -123,12 +137,18 @@ impl CosmosTxRecord {
     }
 }
 
+/// A committed block; indexers scan its transactions for deposits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CosmosBlock {
+    /// Block height.
     pub height: u64,
+    /// Block hash.
     pub hash: [u8; 32],
+    /// Parent block hash.
     pub parent_hash: [u8; 32],
+    /// Clock time when it was committed.
     pub timestamp: UnixSeconds,
+    /// Committed transactions, in order.
     pub transactions: Vec<CosmosTxRecord>,
 }
 

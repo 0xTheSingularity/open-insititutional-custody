@@ -105,14 +105,25 @@ pub fn network_binding_for(network_id: u32) -> Bytes {
 /// approver's independent client displays besides recipient and amount.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XrplNativeDetail {
+    /// Always `"Payment"`.
     pub transaction_type: String,
+    /// Sender classic address; must be the wallet's.
     pub account: String,
+    /// Recipient classic address; must be the registered destination.
     pub destination: String,
+    /// Destination tag; must equal the tag in the registered destination bytes.
     pub destination_tag: Option<u32>,
+    /// Sender sequence; must be the account's next sequence in evidence.
     pub sequence: u32,
+    /// Last ledger the payment can be included in; within [`LEDGER_WINDOW`]
+    /// ledgers after the evidence's validated ledger.
     pub last_ledger_sequence: u32,
+    /// Transaction cost, in drops.
     pub fee_drops: u64,
+    /// Transaction flags; always 0 (partial payments and other flags are
+    /// refused).
     pub flags: u32,
+    /// `NetworkID`, present exactly when the profile's network id is above 1024.
     pub network_id: Option<u32>,
     /// Upper-case hex of the 33-byte `SigningPubKey`.
     pub signing_pub_key: String,

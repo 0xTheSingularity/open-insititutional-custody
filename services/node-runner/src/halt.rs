@@ -143,37 +143,50 @@ mod tests {
             .collect()
     }
 
+    /// Node-0's external ledger high-water mark, which `provision` keeps
+    /// outside the node directory (RFC 0001 §6.3).
+    fn ledger_mark(base: &Path) -> std::path::PathBuf {
+        base.join("ledger-witness/node-0.hwm")
+    }
+
+    /// Snapshot node-0's state files into `to/node` and its external ledger
+    /// mark into `to/ledger.hwm`.
     fn snapshot(base: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
+        std::fs::create_dir_all(to.join("node")).unwrap();
         for name in state_files(base) {
-            std::fs::copy(base.join("node-0").join(&name), to.join(&name)).unwrap();
+            std::fs::copy(base.join("node-0").join(&name), to.join("node").join(&name)).unwrap();
         }
+        std::fs::copy(ledger_mark(base), to.join("ledger.hwm")).unwrap();
     }
 
     /// Restore node-0's state files from `from`, deleting any created since,
-    /// then pin the next signer generation so the generation fence is not
-    /// what refuses the next start.
+    /// and roll its external ledger mark back with them, so the ledger fence
+    /// is not what refuses the next start. Then pin the next signer
+    /// generation so the generation fence is not either: only the halt floor
+    /// remains to catch the rollback.
     fn restore(base: &Path, from: &Path) {
         for name in state_files(base) {
             std::fs::remove_file(base.join("node-0").join(&name)).unwrap();
         }
-        for entry in std::fs::read_dir(from).unwrap() {
+        for entry in std::fs::read_dir(from.join("node")).unwrap() {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), base.join("node-0").join(entry.file_name())).unwrap();
         }
+        std::fs::copy(from.join("ledger.hwm"), ledger_mark(base)).unwrap();
         readmit::readmit(base, now()).unwrap();
     }
 
     /// Audit 0003-14: the issuer signs with the node's domain administrator,
     /// its floor becomes the core's `minimum_halt_sequence`, and a node disk
     /// restored to before the halt refuses to start instead of running
-    /// unhalted.
+    /// unhalted, even when the restore also rolls back the external ledger
+    /// mark (audit 0001-07), so the ledger fence cannot catch it first.
     #[test]
     fn halt_issuer_binds_the_floor_into_core_startup() {
         let out = tempfile::tempdir().unwrap();
         let base = out.path().join("topology");
         let addresses: Vec<_> = (0..provision::NODES).map(|i| SocketAddr::from(([127, 0, 0, 1], 21000 + i as u16))).collect();
-        provision::provision(&base, &addresses, now()).unwrap();
+        provision::provision(&base, &addresses, now(), &provision::ProvisionOptions::default()).unwrap();
         let floor = base.join("halt-floors/node-0");
         assert_eq!(read_floor(&floor).unwrap(), 0);
         assert!(issue(&base, provision::GATEWAY, true, now()).is_err(), "only signers accept a halt");
@@ -185,7 +198,7 @@ mod tests {
         stop_core(&base, core);
         let snap = out.path().join("snapshot");
         snapshot(&base, &snap);
-        assert!(!snap.join("halt").exists());
+        assert!(!snap.join("node/halt").exists());
 
         readmit::readmit(&base, now()).unwrap();
         let core = start_core(&base, &floor);
@@ -213,7 +226,10 @@ mod tests {
         restore(&base, &snap);
         let dir = base.join("node-0");
         let _ = std::fs::remove_file(dir.join("stop"));
-        assert_eq!(corerun::run(&dir, &floor).unwrap_err().code, ErrorCode::RecoveryRequired);
+        let refused = corerun::run(&dir, &floor).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RecoveryRequired);
+        // The core's halt check refused it, not the ledger fence.
+        assert_eq!(refused.detail, "signer-core request rejected");
         // A missing floor is an error, never a zero floor.
         assert!(corerun::run(&dir, &base.join("halt-floors/absent")).is_err());
     }

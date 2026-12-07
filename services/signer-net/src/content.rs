@@ -58,8 +58,11 @@ pub use oic_peer_wire::candidate_hash;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntakeRequest {
+    /// The intent being signed for.
     pub intent: Intent,
+    /// The built candidate.
     pub candidate: Candidate,
+    /// The evidence it was built from.
     pub evidence: EvidenceBundle,
 }
 
@@ -72,8 +75,11 @@ impl std::fmt::Debug for IntakeRequest {
 /// The content hashes under which [`ContentStore::put_request`] stored a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntakeReceipt {
+    /// Content hash of the intent.
     pub intent_hash: Hash32,
+    /// Content hash of the candidate; attestations are read under it.
     pub candidate_hash: Hash32,
+    /// Content hash of the evidence bundle.
     pub evidence_hash: Hash32,
 }
 

@@ -74,6 +74,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
 
     /// Register a network. The client must serve the profile's network and
     /// the adapter must be the profile's adapter.
+    ///
+    /// Call it once per chain profile before any `submit`. Refuses with
+    /// `ScopeMismatch` when the client's network or the adapter id differs
+    /// from the profile's, and with `InvalidRequest` when the client declares
+    /// no evidence sources. Test: `tests/evm.rs::bindings_and_registration_are_checked`.
     pub fn register_network(&mut self, profile: ChainProfile, adapter: Arc<dyn ChainAdapter>, client: Arc<dyn ChainClient>) -> OicResult<()> {
         if client.network_id() != profile.network_id {
             return Err(OicError::scope(format!("client serves {} but profile {} is for {}", client.network_id(), profile.chain_profile_id, profile.network_id)));
@@ -90,6 +95,8 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         Ok(())
     }
 
+    /// The authority seam this broadcaster reports to, for callers that need
+    /// to read the family record it feeds.
     pub fn authority(&self) -> &Arc<A> {
         &self.authority
     }
@@ -101,7 +108,8 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         Ok(Network { profile, adapter, client })
     }
 
-    /// The stored record of a family, if any.
+    /// The stored record of a family, if any. Read-only; it never touches the
+    /// chain or the authority.
     pub fn record(&self, family: &OperationFamilyId) -> OicResult<Option<SubmissionRecord>> {
         self.store.get(family)
     }
@@ -131,6 +139,13 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// Record (without broadcasting) a candidate whose signature may exist,
     /// e.g. recovered from a signer after an issuance timeout. The record
     /// shows `ISSUANCE_UNKNOWN` until chain evidence resolves it.
+    ///
+    /// Follow it with [`Self::resolve_unknown`]. Repeating it with the same
+    /// candidate and bytes returns the existing record; a different candidate
+    /// for a recorded family is `Conflict`. A candidate of another family or
+    /// profile, or signed bytes bound to another candidate revision, is
+    /// `ScopeMismatch`; an unregistered profile is `NotFound`. Test:
+    /// `tests/bitcoin_xrpl.rs::bitcoin_issuance_unknown_resolves_only_after_a_final_conflicting_spend`.
     pub fn register_possibly_issued(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &SignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
         Self::check_binding(candidate, signed, family, profile_id)?;
         let net = self.network(profile_id)?;
@@ -184,6 +199,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// not above the current one, when a candidate of the family is already
     /// included or the family is resolved (wait for `poll`), or after
     /// [`Self::request_cancel`]. Test: `replacement_*` in `tests/evm.rs`.
+    ///
+    /// Other refusals: the same `ScopeMismatch` binding checks and `NotFound`
+    /// as [`Self::register_possibly_issued`], and `IssuanceUncertain` for a
+    /// quarantined family. Only a `VerifiedSignedTransaction` (checked by the
+    /// adapter) can be submitted.
     pub fn submit(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &VerifiedSignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
         let signed = &signed.signed;
         Self::check_binding(candidate, signed, family, profile_id)?;
@@ -286,7 +306,9 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// Hand the recorded signed bytes to the chain again (the same bytes; no
     /// new signature can be created here). Used after a reorg dropped the
     /// transaction or after an unacknowledged attempt. Refused with
-    /// `Conflict` after [`Self::request_cancel`].
+    /// `Conflict` after [`Self::request_cancel`], `IssuanceUncertain` for a
+    /// quarantined family and `NotFound` without a record. Test:
+    /// `tests/solana.rs::solana_fork_drops_then_rebroadcast_finalizes`.
     pub fn rebroadcast(&self, family: &OperationFamilyId) -> OicResult<SubmissionRecord> {
         let claim = self.family_claim(family);
         let _claimed = claim.lock();
@@ -342,6 +364,10 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// After a restart: every attempt still `Pending` was interrupted between
     /// the durable record and the acknowledgement. Its outcome is unknown.
     /// Returns the affected families.
+    ///
+    /// Call it once at startup, before serving, and then
+    /// [`Self::resolve_unknown`] on each returned family. Test:
+    /// `tests/evm.rs::crash_before_ack_reopens_as_submission_unknown_then_resolves`.
     pub fn recover(&self) -> OicResult<Vec<OperationFamilyId>> {
         let mut out = Vec::new();
         for rec in self.store.list()? {
@@ -429,6 +455,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// Fetch evidence from every source, cross-check, and feed the agreed
     /// observation to the authority. Disagreement quarantines the family; a
     /// quarantined family is never fed again (no release, A30).
+    ///
+    /// Call it periodically per family until the returned lifecycle is
+    /// terminal; a terminal family returns at once. `NotFound` without a
+    /// record. Tests: `*_submitted_to_*_with_two_agreeing_sources` and
+    /// `tests/bitcoin_xrpl.rs::xrpl_lying_source_quarantines_instead_of_finalizing`.
     pub fn poll(&self, family: &OperationFamilyId) -> OicResult<LifecycleState> {
         let claim = self.family_claim(family);
         let _claimed = claim.lock();
@@ -501,6 +532,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// adapter to prove invalidation from the possibly issued signed bytes
     /// at the finality view of every source. Only unanimous `Definitive`
     /// proofs release the reservation; anything else stays unknown.
+    ///
+    /// Call it for families that `recover` returned or that are
+    /// `SUBMISSION_UNKNOWN` / `ISSUANCE_UNKNOWN`, and retry later while it
+    /// still returns an unknown state. Tests: the `*_issuance_unknown_*` cases
+    /// in `tests/solana.rs`, `tests/bitcoin_xrpl.rs` and `tests/cosmos_move.rs`.
     pub fn resolve_unknown(&self, family: &OperationFamilyId) -> OicResult<LifecycleState> {
         let claim = self.family_claim(family);
         let _claimed = claim.lock();

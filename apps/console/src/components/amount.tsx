@@ -1,5 +1,7 @@
 import type { SampleAsset } from "@/lib/sample-treasury";
 
+/** Render a base-unit string as a decimal amount with its symbol, without
+ * converting through `Number`; the title shows the raw base units. */
 export function Amount({
   units,
   asset,

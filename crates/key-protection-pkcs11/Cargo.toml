@@ -1,0 +1,21 @@
+[package]
+name = "oic-key-protection-pkcs11"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PKCS#11 key protection: seal signer shares and Class C records with an AES-256-GCM key that never leaves the token (RFC 0001 §7.1); not audited, never use with real funds"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-at-rest = { workspace = true }
+cryptoki = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+oic-authorization-state = { workspace = true }
+oic-crypto-provider = { workspace = true }
+oic-crypto-provider-frost-ed25519 = { workspace = true }
+tempfile = { workspace = true }

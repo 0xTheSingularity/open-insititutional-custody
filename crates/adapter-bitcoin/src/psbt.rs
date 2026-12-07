@@ -51,15 +51,22 @@ pub const MAX_PSBT_LEN: usize = 400_000;
 /// BIP-32 key origin: master fingerprint and derivation path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeySource {
+    /// Master key fingerprint.
     pub fingerprint: [u8; 4],
+    /// Derivation path from the master key.
     pub path: Vec<u32>,
 }
 
 /// One per-input map.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PsbtInput {
+    /// Full previous transaction, optional; when present it must match the
+    /// outpoint and the `utxo:` evidence.
     pub non_witness_utxo: Option<Transaction>,
+    /// Spent output (value and script); required, and must match the `utxo:`
+    /// evidence (A26 "misleading input value").
     pub witness_utxo: Option<TxOut>,
+    /// Requested sighash type; only absent or `SIGHASH_ALL` is accepted.
     pub sighash_type: Option<u32>,
     /// `(compressed public key, origin)`, sorted by key.
     pub bip32_derivation: Vec<([u8; 33], KeySource)>,
@@ -77,8 +84,11 @@ pub struct PsbtOutput {
 /// A version-0 PSBT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Psbt {
+    /// The unsigned transaction (empty script sigs and witnesses).
     pub tx: Transaction,
+    /// One map per transaction input, in order.
     pub inputs: Vec<PsbtInput>,
+    /// One map per transaction output, in order.
     pub outputs: Vec<PsbtOutput>,
 }
 

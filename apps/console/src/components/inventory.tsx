@@ -36,6 +36,9 @@ const networks = [
   "solana-devnet",
 ];
 
+/** Watch-only address inventory: paste a CSV of public addresses, preview
+ * valid and excluded rows with `onPreview`, and save only after the preview
+ * with `onSave`. `disabled` blocks both (for example in the hosted sample). */
 export function InventoryView({
   snapshot,
   disabled,

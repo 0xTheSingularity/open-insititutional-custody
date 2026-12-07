@@ -1,0 +1,31 @@
+[package]
+name = "oic-tee-attestation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TEE attestation for roster build measurements: a verifier trait and an AWS Nitro Enclaves attestation-document verifier (RFC 0001 §7.1, RFC 0003 §3.3); not audited, never use with real funds"
+
+[features]
+# Test PKI and document builder (`fixtures` module): a test CA that signs
+# attestation documents in the AWS Nitro format. For tests only.
+fixtures = ["x509-cert/builder", "p384/pem", "dep:sha2"]
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+oic-membership = { workspace = true }
+serde = { workspace = true }
+ciborium = { workspace = true }
+p384 = { workspace = true, features = ["pkcs8"] }
+x509-cert = { workspace = true, features = ["pem"] }
+# Only for `fixtures`: certificate builder needs the SHA-384 OID.
+sha2 = { workspace = true, features = ["oid"], optional = true }
+
+[dev-dependencies]
+oic-tee-attestation = { path = ".", features = ["fixtures"] }
+oic-crypto-provider = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+ciborium = { workspace = true }

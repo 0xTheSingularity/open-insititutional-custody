@@ -22,8 +22,11 @@ use tokio::sync::{oneshot, watch};
 /// rolled-back authority snapshot is refused (RFC 0003 §6.2, §10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitnessProgress {
+    /// The witness journal's durable floor; retain it outside the witness.
     pub floor: JournalFloor,
+    /// The witness saw equivocating checkpoints and stopped accepting.
     pub quarantined: bool,
+    /// Newest authority checkpoint durably recorded, if any.
     pub authority_checkpoint: Option<SignedCheckpoint>,
 }
 

@@ -44,7 +44,9 @@ pub fn spent_key(o: &OutPoint) -> String {
 /// An unspent output as the evidence source validated it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UtxoEvidence {
+    /// Output value in satoshis; the PSBT's witness UTXO must claim the same.
     pub value: u64,
+    /// Output script; inputs must spend the wallet's own `wpkh()` script.
     pub script_pubkey: Bytes,
     /// Height of the block that created it.
     pub height: u64,
@@ -55,7 +57,9 @@ pub struct UtxoEvidence {
 /// Status of one transaction at the evidence head.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Whether the transaction is in a block on the best chain.
     pub included: bool,
+    /// Inclusion height; must not exceed the evidence head.
     pub block_height: u64,
     /// 32 bytes when `included`.
     pub block_hash: Bytes,

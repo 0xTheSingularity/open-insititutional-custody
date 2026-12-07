@@ -11,6 +11,27 @@
 //! registered-address checks. What stays development-grade is provisioning —
 //! one machine generates every secret, so these are not independent domains
 //! (RFC 0002 §9) — and the chain, which remains the development simulator.
+//! Not audited; never use it with real funds.
+//!
+//! How to use it (the binary is `oic-node`):
+//!
+//! 1. `oic-node provision --out <dir> --address <six addresses>` writes
+//!    `node-0` to `node-5` (three signers, gateway, authority, witness).
+//! 2. Start each node with `oic-node run --dir <dir>/node-N` plus its
+//!    role's required flag (`--halt-floor` for signers,
+//!    `--witness-checkpoint` for the authority, `--retained` for the
+//!    witness); `oic-node run --check` on the gateway exits 0 once the
+//!    topology converges.
+//! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key.
+//! 4. `halt` stops or resumes one signer; after a signer restart,
+//!    `readmit --base <dir>` stages the next roster epoch and the fleet
+//!    restarts onto it.
+//!
+//! `oic-node --help` lists the exact flags.
+//! `tests/topology.rs::provisioned_topology_converges_across_real_processes`
+//! runs the whole sequence across real processes. A misconfigured directory
+//! (not `development_only`, group/other-readable secrets, a missing required
+//! flag) is refused before the node starts.
 
 mod ceremony;
 mod corerun;
@@ -59,6 +80,50 @@ enum Cmd {
         /// (signer, signer, signer, gateway, authority, witness).
         #[arg(long, num_args = 6, required = true)]
         address: Vec<std::net::SocketAddr>,
+        /// Opt-in: the PKCS#11 module of an initialized token to keep every
+        /// sealing key in (signers' share sealing, the authority's and the
+        /// gateway's at-rest keys), such as /usr/lib/softhsm/libsofthsm2.so.
+        /// Needs --pkcs11-token and --pkcs11-pin-file.
+        #[arg(long, requires_all = ["pkcs11_token", "pkcs11_pin_file"])]
+        pkcs11_module: Option<PathBuf>,
+        /// The token's label.
+        #[arg(long, requires = "pkcs11_module")]
+        pkcs11_token: Option<String>,
+        /// A mode-0600 file holding the token's user PIN.
+        #[arg(long, requires = "pkcs11_module")]
+        pkcs11_pin_file: Option<PathBuf>,
+        /// Opt-in: require every signer to present an AWS Nitro Enclaves
+        /// attestation of this approved enclave measurement (hex, from
+        /// `oic-node tee-measurement`). Each signer reads its document from
+        /// `<node dir>/tee/attestation.cbor`.
+        #[arg(long)]
+        tee_measurement: Option<String>,
+        /// The root certificate (DER or PEM) signer cores pin for attestation;
+        /// default: the AWS Nitro Enclaves Root-G1 certificate.
+        #[arg(long, requires = "tee_measurement")]
+        tee_root_certificate: Option<PathBuf>,
+        /// The oldest attestation document a signer core accepts, in seconds.
+        #[arg(long, default_value_t = 600, requires = "tee_measurement")]
+        tee_max_age: u64,
+    },
+    /// Print the approved build hash of an AWS Nitro enclave image from its
+    /// PCR0, PCR1 and PCR2 (hex, as `nitro-cli describe-eif` prints them),
+    /// for `provision --tee-measurement` or a roster's approved builds.
+    TeeMeasurement {
+        #[arg(long)]
+        pcr0: String,
+        #[arg(long)]
+        pcr1: String,
+        #[arg(long)]
+        pcr2: String,
+    },
+    /// Print the 32-byte `user_data` (hex) a node's attestation document
+    /// must carry: the binding of the node, its transport key and its signer
+    /// instance generation in the node's current roster. The enclave passes
+    /// it to the Nitro Secure Module when it requests its document.
+    AttestationBinding {
+        #[arg(long)]
+        dir: PathBuf,
     },
     /// Run one node from its provisioned directory until SIGTERM/SIGINT.
     Run {
@@ -133,6 +198,11 @@ enum Cmd {
         /// Seconds to wait for every signer to complete.
         #[arg(long, default_value_t = 300)]
         budget: u64,
+        /// The root certificate (DER or PEM) this ceremony pins to check the
+        /// attestation of every signer the roster requires it of, before any
+        /// share is generated. Default: the AWS Nitro Enclaves Root-G1 certificate.
+        #[arg(long)]
+        tee_root_certificate: Option<PathBuf>,
     },
     /// Internal: the signer-core child entrypoint. Spawned by `run`.
     #[command(hide = true)]
@@ -154,7 +224,34 @@ fn main() -> std::process::ExitCode {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(tracing_subscriber::EnvFilter::from_default_env()))
         .init();
     let result = match Cli::parse().command {
-        Cmd::Provision { out, address } => provision::provision(&out, &address, wall_clock()),
+        Cmd::Provision { out, address, pkcs11_module, pkcs11_token, pkcs11_pin_file, tee_measurement, tee_root_certificate, tee_max_age } => (|| {
+            let pkcs11 = match (pkcs11_module, pkcs11_token, pkcs11_pin_file) {
+                (Some(module), Some(token_label), Some(pin_file)) => Some(provision::Pkcs11Provision { module, token_label, pin_file }),
+                _ => None,
+            };
+            let tee = match tee_measurement {
+                Some(hex) => Some(provision::TeeProvision {
+                    measurement: Hash32::from_hex(&hex).ok_or_else(|| OicError::invalid_request("--tee-measurement must be 32 bytes of hex"))?,
+                    root_certificate: tee_root_certificate,
+                    max_age_seconds: tee_max_age,
+                }),
+                None => None,
+            };
+            provision::provision(&out, &address, wall_clock(), &provision::ProvisionOptions { pkcs11, tee })
+        })(),
+        Cmd::TeeMeasurement { pcr0, pcr1, pcr2 } => (|| {
+            let pcr = |h: &str| hex::decode(h).map_err(|_| OicError::invalid_request("PCRs are hex"));
+            let hash = oic_tee_attestation::nitro::nitro_measurement(&pcr(&pcr0)?, &pcr(&pcr1)?, &pcr(&pcr2)?)?;
+            println!("{}", hash.to_hex());
+            Ok(())
+        })(),
+        Cmd::AttestationBinding { dir } => (|| {
+            let config = files::read_config(&dir)?;
+            let roster: SignedRoster = files::read_canonical(&dir, "roster.bin")?;
+            let binding = oic_tee_attestation::AttestationBinding::for_node(&roster, &files::node_id(config.index))?;
+            println!("{}", binding.hash()?.to_hex());
+            Ok(())
+        })(),
         Cmd::Run { dir, check, check_budget, check_require, operator_listen, halt_floor, witness_checkpoint, retained } => run(
             &dir,
             check,
@@ -165,7 +262,8 @@ fn main() -> std::process::ExitCode {
         ),
         Cmd::Halt { base, node, unhalt } => halt::issue(&base, node, !unhalt, wall_clock()),
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
-        Cmd::Ceremony { base, budget } => ceremony::generate(&base, wall_clock(), Duration::from_secs(budget)).map(|_| ()),
+        Cmd::Ceremony { base, budget, tee_root_certificate } => files::nitro_verifier(tee_root_certificate.as_deref())
+            .and_then(|verifier| ceremony::generate(&base, wall_clock(), Duration::from_secs(budget), &verifier).map(|_| ())),
         Cmd::Core { dir, halt_floor } => corerun::run(&dir, &halt_floor),
     };
     match result {
@@ -242,7 +340,7 @@ fn run(
             })?;
             let checkpoint: SignedCheckpoint = read_outside(path)?;
             let key = SigningKey::from_bytes(&files::read_key32(dir, "authority.key")?);
-            let storage_key = oic_at_rest::AtRestKey::load(dir.join("storage.key"))?;
+            let storage_key = files::at_rest_key(dir, &config)?;
             Some(open_authority(&dir.join("authority.json"), Some(&checkpoint), &admins, key, storage_key)?)
         }
         _ => None,
@@ -284,7 +382,7 @@ fn run(
     let content = match config.role {
         Role::Gateway => Some(Arc::new(oic_service_signer_net::content::ContentStore::open(
             dir.join("content"),
-            oic_at_rest::AtRestKey::load(dir.join("storage.key"))?,
+            files::at_rest_key(dir, &config)?,
             roster.clone(),
             node_id.clone(),
             journal.clone(),

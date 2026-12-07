@@ -18,6 +18,8 @@
 //!   with `RecoveryRequired`, leaving the file untouched;
 //! * only then is a final frame that is incomplete (crash in the middle of a
 //!   write) truncated away: it was never acknowledged.
+//!
+//! The `file_log_*` tests in `tests/audit.rs` show each rule.
 
 use crate::chain::{seal_event, verify_next, AuditLog, AuditLogConfig, SealInput};
 use crate::checkpoint::{sign_audit_checkpoint, AuditCheckpoint, AuditCheckpointBody};
@@ -55,6 +57,10 @@ struct Inner {
 }
 
 /// Durable audit log in one append-only file.
+///
+/// Open it with [`FileAuditLog::open`] and use it through the [`AuditLog`]
+/// trait. Store I/O failures are `AuthorityUnavailable`; corruption and
+/// rollback are `RecoveryRequired`.
 pub struct FileAuditLog {
     path: PathBuf,
     config: AuditLogConfig,
@@ -66,6 +72,11 @@ impl FileAuditLog {
     /// Open (or create) the log at `path`, replaying and verifying every
     /// frame against `config`'s service key. See the module docs for the
     /// recovery rules.
+    ///
+    /// Pass the last sequence you know was acknowledged (for example from a
+    /// witness checkpoint) as `expected_min_sequence` to catch a rollback of
+    /// both the file and its sidecar. A log signed by another key fails to
+    /// open. See `file_log_persists_and_replays` and `file_log_detects_rollback`.
     pub fn open(path: impl AsRef<Path>, expected_min_sequence: Option<u64>, config: AuditLogConfig) -> OicResult<Self> {
         let path = path.as_ref().to_path_buf();
         let existed = path.exists();
@@ -123,10 +134,12 @@ impl FileAuditLog {
         Ok(FileAuditLog { path, config, truncated_tail_bytes, inner: Mutex::new(Inner { file, len, frames, head, poisoned: false }) })
     }
 
+    /// The log file path this log was opened with.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// The service public key; pass it to [`verify_chain`](crate::verify_chain).
     pub fn verifying_key(&self) -> VerifyingKey {
         self.config.verifying_key()
     }

@@ -21,26 +21,47 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Which local simulator a control targets (`"evm"` or `"solana"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Chain {
+    /// The EVM simulator.
     Evm,
+    /// The Solana simulator.
     Solana,
 }
 
+/// What a [`Control`] does, tagged by `"action"` in JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Pay `amount` base units into the vault wallet (an inbound deposit).
+    /// `amount` must be in 1..=10^20 (`InvalidRequest` otherwise).
     Receive { amount: Amount },
+    /// Same transfer as `Receive`, used to fund network fees.
     FundFees { amount: Amount },
+    /// Mine `blocks` EVM blocks or advance that many Solana slots; `blocks`
+    /// must be in 1..=64.
     Advance { blocks: u8 },
+    /// Accept the next signed submission but drop its acknowledgement.
+    /// Refused unless the stack was started with `--enable-faults`.
     LoseNextSubmissionAck,
 }
 
+/// One simulator control, posted as JSON to `/local/v1/controls` with the
+/// operator bearer, for example
+/// `{"id":"fund-1","chain":"evm","action":"receive","amount":"1000"}`.
+///
+/// Controls are journaled durably and replayed on restart. Reusing an `id`
+/// with the same contents returns the recorded [`Outcome`]; reusing it with
+/// different contents is `Conflict`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Control {
+    /// Caller-chosen idempotency id.
     pub id: String,
+    /// The simulator to act on.
     pub chain: Chain,
+    /// The action, flattened into the same JSON object.
     #[serde(flatten)]
     pub action: Action,
 }
@@ -51,11 +72,17 @@ enum Mutation {
     Submit { chain: Chain, bytes: Bytes },
 }
 
+/// What a control or submission did, as journaled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
+    /// Transaction created by a funding control or submission.
     pub tx_id: Option<ChainTxId>,
+    /// The submission's acknowledgement was dropped by
+    /// `LoseNextSubmissionAck` (never set on a replayed outcome).
     pub lost_ack: bool,
+    /// EVM head after the mutation.
     pub evm_head: Option<StateReference>,
+    /// Solana head after the mutation.
     pub solana_head: Option<StateReference>,
 }
 

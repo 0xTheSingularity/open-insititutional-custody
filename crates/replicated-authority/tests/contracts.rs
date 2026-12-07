@@ -798,6 +798,7 @@ fn follower_sync_reopen_independent_floor_and_gap_replay_contract() {
                 genesis_state: ReplicatedState::default(),
                 minimum_floor: floor,
                 local_now: now(),
+                storage_key: None,
             };
             let mut rng = TestRng::new(13);
             let mut follower = Follower::open(
@@ -1164,4 +1165,315 @@ fn reserve_rejects_an_intent_body_that_was_not_registered() {
             ErrorCode::ScopeMismatch
         );
     }
+}
+
+/// A Solana fixture whose 1-of-1 key the test holds, so it can produce the
+/// native signature `Command::RecordSignature` verifies, released and
+/// signature-observed under D2. Returns the fixture, the state, and the
+/// ordered transaction id.
+fn signed_solana() -> (Fixture, ReplicatedState, ChainTxId) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+    let fixture = Fixture::with_inputs(Chain::Solana, 2, |inputs| {
+        inputs.key.public_key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: key.verifying_key().to_bytes().to_vec().into() };
+        inputs.wallet = common::signer::sol_wallet(&inputs.key);
+    });
+    let proof = fixture.proof();
+    let (released, _, _) = fixture.executor.execute(ready(&fixture), &[Command::Reserve(Box::new(proof.clone())), fixture.release()], now()).unwrap();
+    use ed25519_dalek::Signer as _;
+    let payload = &proof.envelope.native_signing_payloads[0];
+    let signature = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(payload.message_or_digest.as_slice()).to_bytes().to_vec().into() };
+    let record = Command::RecordSignature { reservation_id: proof.envelope.budget_reservation_id.clone(), signatures: vec![signature] };
+    let (signed, _, _) = fixture.executor.execute(released, &[record], now()).unwrap();
+    let tx_id = signed.authority.reservations[&proof.envelope.budget_reservation_id].observed_signature.clone().unwrap().signed_tx_id;
+    (fixture, signed, tx_id)
+}
+
+fn attest(fixture: &Fixture, observer: u8, signing: u8, observation: &ChainObservation) -> ObservationAttestation {
+    attest_proving(fixture, observer, signing, observation, vec![])
+}
+
+fn attest_proving(fixture: &Fixture, observer: u8, signing: u8, observation: &ChainObservation, proven_transactions: Vec<Hash32>) -> ObservationAttestation {
+    let envelope = &fixture.proof().envelope;
+    sign_observation(
+        &common::observer_key(signing),
+        ObservationAttestationBody {
+            institution_id: common::signer::inst(),
+            environment_id: common::signer::env_id(),
+            operation_family_id: envelope.operation_family_id.clone(),
+            candidate_id: envelope.candidate_id.clone(),
+            observation: observation.clone(),
+            observer: common::observer_id(observer),
+            attested_at: now(),
+            proven_transactions,
+        },
+    )
+    .unwrap()
+}
+
+fn observe(fixture: &Fixture, sequence: u64, observation: &ChainObservation, attestations: Vec<ObservationAttestation>) -> Command {
+    let envelope = &fixture.proof().envelope;
+    Command::RecordObservation {
+        family_id: envelope.operation_family_id.clone(),
+        candidate_id: envelope.candidate_id.clone(),
+        sequence,
+        observation: observation.clone(),
+        attestations,
+    }
+}
+
+fn finalized(tx_id: &ChainTxId, success: bool, commitment: &str) -> ChainObservation {
+    ChainObservation::Finalized {
+        tx_id: tx_id.clone(),
+        state: StateReference { height: 40, hash: Bytes(vec![4; 32]), commitment: commitment.into() },
+        execution_success: success,
+        fee_paid: Amount(5_000),
+        effects_hash: Hash32([9; 32]),
+    }
+}
+
+/// Gap 0003-02: D2 orders chain observations with the same transition as D1,
+/// but settles only on a quorum of pinned observers that each signed exactly
+/// the observation, binds every transaction-naming observation to the
+/// ordered signature, and applies each family sequence number once. The
+/// state D2 reaches equals D1 `apply` over the same observations.
+#[test]
+fn d2_settles_only_on_an_observer_quorum_like_d1() {
+    let (fixture, signed, tx_id) = signed_solana();
+    let exec = &fixture.executor;
+    let envelope = fixture.proof().envelope;
+    let (family, rid) = (envelope.operation_family_id.clone(), envelope.budget_reservation_id.clone());
+    let submitted = ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked("broadcaster"), at: now() };
+    let included = ChainObservation::Included {
+        tx_id: tx_id.clone(),
+        state: StateReference { height: 10, hash: Bytes(vec![1; 32]), commitment: "confirmed".into() },
+        execution_success: true,
+        fee_paid: Amount(5_000),
+    };
+    let settled = finalized(&tx_id, true, "finalized");
+    let code = |state: &ReplicatedState, command: Command| exec.execute(state.clone(), &[command], now()).unwrap_err().code;
+
+    // A raw D1 observation stays refused; a transaction must be ordered first
+    // and must be the ordered one.
+    let raw = authority(AuthorityCommand::RecordObservation { family_id: family.clone(), candidate_id: envelope.candidate_id.clone(), observation: submitted.clone() });
+    assert_eq!(code(&signed, raw), ErrorCode::InvalidRequest);
+    let (released, _, _) = exec.execute(ready(&fixture), &[Command::Reserve(Box::new(fixture.proof())), fixture.release()], now()).unwrap();
+    assert_eq!(code(&released, observe(&fixture, 1, &submitted, vec![])), ErrorCode::Conflict, "no ordered signature yet");
+    let other = ChainObservation::Submitted { tx_id: ChainTxId::unchecked("another-transaction"), source: EvidenceSourceId::unchecked("b"), at: now() };
+    assert_eq!(code(&signed, observe(&fixture, 1, &other, vec![])), ErrorCode::ScopeMismatch);
+
+    // Lifecycle-only observations apply once per sequence number.
+    let (s1, _, _) = exec.execute(signed.clone(), &[observe(&fixture, 1, &submitted, vec![])], now()).unwrap();
+    assert_eq!(s1.authority.families[&family].lifecycle, LifecycleState::Submitted);
+    assert_eq!(code(&s1, observe(&fixture, 1, &submitted, vec![])), ErrorCode::Conflict, "a resubmitted copy never applies twice");
+    assert_eq!(code(&s1, observe(&fixture, 3, &included, vec![])), ErrorCode::Conflict, "a sequence gap is refused");
+    let (s2, _, _) = exec.execute(s1, &[observe(&fixture, 2, &included, vec![])], now()).unwrap();
+    assert_eq!(s2.authority.families[&family].lifecycle, LifecycleState::Included);
+    assert!(matches!(s2.authority.reservations[&rid].state, ReservationState::Released { .. }), "inclusion keeps exposure");
+
+    // Settlement needs two distinct pinned observers signing exactly it.
+    let good = [attest(&fixture, 0, 0, &settled), attest(&fixture, 2, 2, &settled)];
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![])), ErrorCode::UnverifiableTransaction);
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![good[0].clone()])), ErrorCode::UnverifiableTransaction);
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![good[0].clone(), good[0].clone()])), ErrorCode::InvalidRequest, "one observer twice");
+    let mut unpinned = attest(&fixture, 0, 0, &settled);
+    unpinned.body.observer = NodeId::unchecked("observer-9");
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![good[0].clone(), unpinned])), ErrorCode::PeerNotAdmitted);
+    let forged = attest(&fixture, 1, 0, &settled);
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![good[0].clone(), forged])), ErrorCode::InvalidSignature, "observer-0's key claiming observer-1");
+    let dissent = attest(&fixture, 1, 1, &finalized(&tx_id, false, "finalized"));
+    assert_eq!(code(&s2, observe(&fixture, 3, &settled, vec![good[0].clone(), good[1].clone(), dissent])), ErrorCode::ScopeMismatch, "a dissenting observer cannot be hidden");
+    let confirmed = finalized(&tx_id, true, "confirmed");
+    let quorum = vec![attest(&fixture, 0, 0, &confirmed), attest(&fixture, 1, 1, &confirmed)];
+    assert_eq!(code(&s2, observe(&fixture, 3, &confirmed, quorum)), ErrorCode::StaleEvidence, "not the profile's finality commitment");
+    let mut unpinned_exec = exec.clone();
+    unpinned_exec.registry.settlement = None;
+    assert_eq!(unpinned_exec.execute(s2.clone(), &[observe(&fixture, 3, &settled, good.to_vec())], now()).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    assert_eq!(s2.authority.ledger.len(), 0, "no refusal settled anything");
+
+    let (s3, _, _) = exec.execute(s2, &[observe(&fixture, 3, &settled, good.to_vec())], now()).unwrap();
+    assert_eq!(s3.authority.families[&family].lifecycle, LifecycleState::FinalizedSuccess);
+    assert!(matches!(s3.authority.reservations[&rid].state, ReservationState::Settled { success: true, .. }));
+    assert_eq!(s3.observations[&family], ObservationLog { entries: [&submitted, &included, &settled].map(|o| observation_identity(&envelope.candidate_id, o).unwrap()).to_vec(), settlements: good.to_vec() });
+
+    // D1 over the same observations reaches the same authority state.
+    let mut d1 = signed.authority.clone();
+    for observation in [submitted, included, settled] {
+        let command = AuthorityCommand::RecordObservation { family_id: family.clone(), candidate_id: envelope.candidate_id.clone(), observation };
+        d1 = apply(&exec.authority, d1, command, now()).unwrap().0;
+    }
+    assert_eq!(d1, s3.authority);
+    assert!(d1.ledger.iter().any(|entry| entry.budget == BudgetKey::Asset { asset_id: fixture.built.package.asset.asset_id.clone() }));
+}
+
+/// An observer that signs two contradicting settlements for one candidate
+/// produces evidence anyone verifies offline against the pinned observers;
+/// ordering it keeps it once in replicated state and quarantines the family.
+#[test]
+fn observer_equivocation_is_ordered_attributable_evidence() {
+    let (fixture, signed, tx_id) = signed_solana();
+    let exec = &fixture.executor;
+    let envelope = fixture.proof().envelope;
+    let family = envelope.operation_family_id.clone();
+    let settled = finalized(&tx_id, true, "finalized");
+    let good = vec![attest(&fixture, 0, 0, &settled), attest(&fixture, 1, 1, &settled)];
+    let (state, _, _) = exec.execute(signed, &[observe(&fixture, 1, &settled, good.clone())], now()).unwrap();
+    let ledger = state.authority.ledger.clone();
+
+    let lie = attest(&fixture, 0, 0, &finalized(&tx_id, false, "finalized"));
+    let evidence = ObserverEquivocation::new(lie.clone(), good[0].clone()).unwrap();
+    assert_eq!(evidence, ObserverEquivocation::new(good[0].clone(), lie.clone()).unwrap(), "one canonical form");
+    let trust = exec.registry.settlement.clone().unwrap();
+    assert_eq!(evidence.verify(&trust, &common::signer::inst(), &common::signer::env_id()).unwrap(), common::observer_id(0));
+    assert_eq!(ObserverEquivocation::new(good[0].clone(), good[1].clone()).unwrap_err().code, ErrorCode::InvalidRequest, "two observers agreeing");
+    let invalidated = ChainObservation::DefinitivelyInvalidated { reason: "expired".into(), state: StateReference { height: 1, hash: Bytes(vec![2; 32]), commitment: "finalized".into() } };
+    let other_invalidated = ChainObservation::DefinitivelyInvalidated { reason: "expired".into(), state: StateReference { height: 2, hash: Bytes(vec![3; 32]), commitment: "finalized".into() } };
+    assert!(ObserverEquivocation::new(attest(&fixture, 0, 0, &invalidated), attest(&fixture, 0, 0, &other_invalidated)).is_err(), "two invalidation proofs are not a contradiction");
+    assert!(ObserverEquivocation::new(attest(&fixture, 0, 0, &invalidated), good[0].clone()).is_ok(), "finality against invalidation is");
+    let mut tampered = evidence.clone();
+    tampered.second.body.attested_at = UnixSeconds(1);
+    assert_eq!(tampered.verify(&trust, &common::signer::inst(), &common::signer::env_id()).unwrap_err().code, ErrorCode::InvalidSignature);
+    let mut misattributed = evidence.clone();
+    misattributed.first.body.observer = common::observer_id(2);
+    misattributed.second.body.observer = common::observer_id(2);
+    assert_eq!(misattributed.verify(&trust, &common::signer::inst(), &common::signer::env_id()).unwrap_err().code, ErrorCode::InvalidSignature);
+
+    let report = Command::ReportObserverEquivocation(Box::new(evidence.clone()));
+    let (reported, _, _) = exec.execute(state, std::slice::from_ref(&report), now()).unwrap();
+    assert_eq!(reported.observer_equivocations, vec![evidence]);
+    assert!(reported.authority.families[&family].quarantined);
+    assert_eq!(reported.authority.families[&family].lifecycle, LifecycleState::FinalizedSuccess, "the settlement stands; the family is flagged");
+    assert_eq!(reported.authority.ledger, ledger);
+    assert_eq!(exec.execute(reported, &[report], now()).unwrap_err().code, ErrorCode::Conflict, "kept once");
+}
+
+/// PR #51 finding 2: two honest observers reading one EVM-style settlement at
+/// different heights sign different `effects_hash`es (the EVM adapter hashes
+/// the receipt including its growing confirmation count). That is one
+/// settlement: it is not an equivocation, and the two attestations form a
+/// quorum. A different inclusion block, result or fee still contradicts.
+#[test]
+fn finalized_observations_read_at_different_heights_are_one_settlement() {
+    let (fixture, signed, tx_id) = signed_solana();
+    let early = finalized(&tx_id, true, "finalized");
+    let later = match early.clone() {
+        ChainObservation::Finalized { tx_id, state, execution_success, fee_paid, .. } => {
+            ChainObservation::Finalized { tx_id, state, execution_success, fee_paid, effects_hash: Hash32([10; 32]) }
+        }
+        _ => unreachable!(),
+    };
+    assert!(same_settlement(&early, &later) && !settlements_conflict(&early, &later));
+    let (first, second) = (attest(&fixture, 0, 0, &early), attest(&fixture, 0, 0, &later));
+    assert_eq!(ObserverEquivocation::new(first.clone(), second).unwrap_err().code, ErrorCode::InvalidRequest, "an honest observer is not blamed");
+
+    let quorum = vec![first.clone(), attest(&fixture, 1, 1, &later)];
+    let (settled, _, _) = fixture.executor.execute(signed.clone(), &[observe(&fixture, 1, &early, quorum)], now()).unwrap();
+    let rid = fixture.proof().envelope.budget_reservation_id;
+    assert!(matches!(settled.authority.reservations[&rid].state, ReservationState::Settled { success: true, .. }));
+
+    let moved = |edit: fn(&mut ChainObservation)| {
+        let mut other = early.clone();
+        edit(&mut other);
+        other
+    };
+    for other in [
+        moved(|o| if let ChainObservation::Finalized { state, .. } = o { state.hash = Bytes(vec![5; 32]) }),
+        moved(|o| if let ChainObservation::Finalized { state, .. } = o { state.height += 1 }),
+        moved(|o| if let ChainObservation::Finalized { execution_success, .. } = o { *execution_success = false }),
+        moved(|o| if let ChainObservation::Finalized { fee_paid, .. } = o { *fee_paid = Amount(6_000) }),
+    ] {
+        assert!(settlements_conflict(&early, &other), "{other:?}");
+        assert!(ObserverEquivocation::new(first.clone(), attest(&fixture, 0, 0, &other)).is_ok());
+        let mixed = vec![first.clone(), attest(&fixture, 1, 1, &other)];
+        assert!(fixture.executor.execute(signed.clone(), &[observe(&fixture, 1, &early, mixed)], now()).is_err());
+    }
+}
+
+/// PR #51 finding 1, replica side: an invalidation settles only when every
+/// attestation proved the signed transaction `RecordSignature` ordered for
+/// the target candidate. A quorum proving another transaction (an expired
+/// sibling) is refused, and so is any invalidation before a signature is
+/// ordered, because the replicas would not know which bytes to require.
+#[test]
+fn invalidation_settles_only_when_the_target_signature_was_proven() {
+    let (fixture, signed, _) = signed_solana();
+    let exec = &fixture.executor;
+    let rid = fixture.proof().envelope.budget_reservation_id;
+    let target = signed.authority.reservations[&rid].observed_signature.clone().unwrap().signed_transaction_hash;
+    let sibling = Hash32([77; 32]);
+    let invalidated = ChainObservation::DefinitivelyInvalidated {
+        reason: "all family blockhashes expired".into(),
+        state: StateReference { height: 400, hash: Bytes(vec![6; 32]), commitment: "finalized".into() },
+    };
+    let proving = |proven: Vec<Hash32>| (0..2).map(|i| attest_proving(&fixture, i, i, &invalidated, proven.clone())).collect::<Vec<_>>();
+
+    let refused = exec.execute(signed.clone(), &[observe(&fixture, 1, &invalidated, proving(vec![sibling]))], now()).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ScopeMismatch, "an expired sibling's proof cannot release the target");
+    let mut one_short = proving(vec![sibling, target]);
+    one_short[1] = attest_proving(&fixture, 1, 1, &invalidated, vec![sibling]);
+    assert_eq!(exec.execute(signed.clone(), &[observe(&fixture, 1, &invalidated, one_short)], now()).unwrap_err().code, ErrorCode::ScopeMismatch);
+    let (released, _, _) = exec.execute(ready(&fixture), &[Command::Reserve(Box::new(fixture.proof())), fixture.release()], now()).unwrap();
+    assert_eq!(exec.execute(released, &[observe(&fixture, 1, &invalidated, proving(vec![target]))], now()).unwrap_err().code, ErrorCode::Conflict);
+
+    let (invalid, _, _) = exec.execute(signed, &[observe(&fixture, 1, &invalidated, proving(vec![sibling, target]))], now()).unwrap();
+    assert!(matches!(invalid.authority.reservations[&rid].state, ReservationState::Invalidated { .. }));
+}
+
+/// Every blob of a storage partition, by name.
+async fn journal_files(context: &deterministic::Context, partition: &str) -> Vec<(String, Vec<u8>)> {
+    use commonware_runtime::{Blob as _, ReadOptions, Storage as _};
+    let mut files = Vec::new();
+    for name in context.scan(partition).await.unwrap() {
+        let (blob, size) = context.open(partition, &name).await.unwrap();
+        let bytes = blob.read_at(0, size as usize, ReadOptions::default()).await.unwrap().coalesce().as_ref().to_vec();
+        files.push((format!("{partition}/{name:?}"), bytes));
+    }
+    assert!(!files.is_empty(), "{partition} has no blobs");
+    files
+}
+
+/// The D2 follower journal is sealed at rest: no record holds a block's
+/// plaintext (a plaintext journal of the same block does), replay needs the
+/// same key, and a sealed journal never reopens as plaintext.
+#[test]
+fn sealed_follower_journal_hides_class_c_blocks_and_needs_its_key() {
+    deterministic::Runner::default().start(|context| async move {
+        let fixture = Fixture::new(Chain::Solana, 2);
+        let committee = Committee::new();
+        let genesis = fixture.genesis(&committee);
+        let marker = fixture.built.package.intent.intent_id.as_str().as_bytes().to_vec();
+        let (block, _) = fixture
+            .executor
+            .propose_block(&genesis, ReplicatedState::default(), committee.context(&genesis, 1), &fixture.bootstrap(), now(), now())
+            .unwrap();
+        let config = |partition: &str, key: Option<oic_at_rest::AtRestKey>| FollowerConfig {
+            partition: partition.into(),
+            executor: fixture.executor.clone(),
+            trust: committee.trust.clone(),
+            genesis: genesis.clone(),
+            genesis_state: ReplicatedState::default(),
+            minimum_floor: FinalizedFloor::at(&genesis),
+            local_now: now(),
+            storage_key: key,
+        };
+        let key = || Some(oic_at_rest::AtRestKey::from_bytes([44; 32]));
+        let mut rng = TestRng::new(5);
+        for (label, partition, storage_key) in [("plain", "plain-follower", None), ("sealed", "sealed-follower", key())] {
+            let mut follower = Follower::open(context.child(label), config(partition, storage_key), &mut rng).await.unwrap();
+            assert!(follower.apply_finalized(&mut rng, block.clone(), committee.certify(&block), now()).await.unwrap());
+            let page = follower.read_page(FinalizedFloor::at(&genesis)).await.unwrap();
+            assert_eq!(page.entries.len(), 1, "{partition} serves its history");
+        }
+        let leaks = |files: Vec<(String, Vec<u8>)>| files.iter().any(|(_, bytes)| bytes.windows(marker.len()).any(|w| w == marker));
+        assert!(leaks(journal_files(&context, "plain-follower").await), "control: a plaintext journal holds the intent id");
+        assert!(!leaks(journal_files(&context, "sealed-follower").await), "the sealed journal leaks the intent id");
+
+        let reopened = Follower::open(context.child("again"), config("sealed-follower", key()), &mut rng).await.unwrap();
+        assert_eq!(reopened.floor(), FinalizedFloor::at(&block));
+        let wrong = Follower::open(context.child("wrong"), config("sealed-follower", Some(oic_at_rest::AtRestKey::from_bytes([45; 32]))), &mut rng).await;
+        assert_eq!(wrong.err().unwrap().code, ErrorCode::RecoveryRequired);
+        let plaintext = Follower::open(context.child("unkeyed"), config("sealed-follower", None), &mut rng).await;
+        assert_eq!(plaintext.err().unwrap().code, ErrorCode::RecoveryRequired);
+        let sealed_over_plain = Follower::open(context.child("swap"), config("plain-follower", key()), &mut rng).await;
+        assert_eq!(sealed_over_plain.err().unwrap().code, ErrorCode::RecoveryRequired);
+    });
 }

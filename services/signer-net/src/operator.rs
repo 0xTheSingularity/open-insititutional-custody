@@ -62,9 +62,13 @@ const MAX_EXPORT: usize = 256;
 /// `GET /v1/node/health` body.
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
+    /// This node's roster id.
     pub node_id: NodeId,
+    /// The active roster epoch.
     pub roster_epoch: u64,
+    /// Hash of the active roster body.
     pub roster_hash: Hash32,
+    /// Transport counters from the stats reader.
     pub transport: TransportStats,
     /// Present on a signer: what its signer-core reports, including `halted`.
     pub signer_core: Option<CoreStatus>,
@@ -143,6 +147,9 @@ impl OperatorApi {
         self
     }
 
+    /// The axum router with every operator route and a 1 MiB body limit.
+    /// Each route needs `Authorization: Bearer <token>` matching one of the
+    /// configured digests.
     pub fn router(self) -> Router {
         Router::new()
             .route("/v1/node/health", get(health))

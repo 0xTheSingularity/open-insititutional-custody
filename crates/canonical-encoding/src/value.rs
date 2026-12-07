@@ -15,66 +15,110 @@
 //!   bounded by the input itself, which is at most [`MAX_TOTAL_LEN`].
 //!
 //! Decoding rejects anything that does not round-trip to identical bytes.
+//!
+//! Use [`encode`] and [`decode`] when you need the generic value tree, for
+//! example to inspect key order; typed callers use the crate-level
+//! `canonical_bytes` and `from_canonical_bytes`. Every refusal is a
+//! [`CodecError`].
 
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+/// Deepest nesting [`decode`] accepts; deeper input fails with
+/// [`CodecError::Depth`].
 pub const MAX_DEPTH: usize = 64;
+/// Most array items or map pairs in one collection that [`decode`] accepts;
+/// more fails with [`CodecError::TooManyItems`]. Byte and text payloads do not
+/// count. See `collection_items_and_total_size_stay_bounded`.
 pub const MAX_ITEMS: usize = 1 << 16;
+/// Largest input [`decode`] accepts; longer input fails with
+/// [`CodecError::TooLarge`].
 pub const MAX_TOTAL_LEN: usize = 4 * 1024 * 1024;
 
+/// Why [`decode`] refused its input. Offsets are byte positions in the
+/// input. The crate-level `from_canonical_bytes` turns these into
+/// `InvalidRequest` errors. See `rejects_non_canonical_ints_and_unsorted_maps`.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CodecError {
+    /// The input ended in the middle of an item, or a declared length runs
+    /// past the end.
     #[error("unexpected end of input at offset {0}")]
     Eof(usize),
+    /// A major type or simple value outside the profile (initial byte, offset).
     #[error("unsupported major type or simple value {0:#x} at offset {1}")]
     Unsupported(u8, usize),
+    /// An integer or length not in its shortest encoding.
     #[error("non-canonical integer encoding at offset {0}")]
     NonCanonicalInt(usize),
+    /// An indefinite-length item.
     #[error("indefinite-length item at offset {0}")]
     Indefinite(usize),
+    /// A floating-point value.
     #[error("floating point value at offset {0}")]
     Float(usize),
+    /// A CBOR tag.
     #[error("tag at offset {0}")]
     Tag(usize),
+    /// Text that is not valid UTF-8.
     #[error("invalid utf-8 text at offset {0}")]
     Utf8(usize),
+    /// Map keys not in bytewise order of their encodings.
     #[error("map keys not in canonical order at offset {0}")]
     KeyOrder(usize),
+    /// The same map key twice.
     #[error("duplicate map key at offset {0}")]
     DuplicateKey(usize),
+    /// Nesting deeper than [`MAX_DEPTH`].
     #[error("nesting depth exceeds {MAX_DEPTH}")]
     Depth,
+    /// A collection with more than [`MAX_ITEMS`] entries.
     #[error("collection size exceeds {MAX_ITEMS}")]
     TooManyItems,
+    /// Input longer than [`MAX_TOTAL_LEN`].
     #[error("input exceeds {MAX_TOTAL_LEN} bytes")]
     TooLarge,
+    /// Bytes left over after one complete value.
     #[error("trailing bytes after value at offset {0}")]
     Trailing(usize),
+    /// A negative integer below `-2^63`.
     #[error("integer out of supported range at offset {0}")]
     IntRange(usize),
 }
 
 /// Map keys are canonical encodings; ordering a `BTreeMap<Vec<u8>, Value>` by
 /// key bytes therefore *is* the deterministic map order.
+///
+/// One decoded canonical item. Build maps with [`map_insert`] so the key
+/// bytes stay consistent with the key value; [`encode`] writes a value and
+/// [`decode`] reads one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
+    /// A non-negative integer (major type 0).
     Unsigned(u64),
     /// Stored as the non-negative magnitude minus one (CBOR major type 1 semantics): value = -1 - n.
     Negative(u64),
+    /// A byte string (major type 2).
     Bytes(Vec<u8>),
+    /// A UTF-8 text string (major type 3).
     Text(String),
+    /// An array (major type 4).
     Array(Vec<Value>),
+    /// A map (major type 5), keyed by each key's canonical encoding.
     Map(BTreeMap<Vec<u8>, (Value, Value)>),
+    /// `true` or `false`.
     Bool(bool),
+    /// `null`; also how `Option::None` serializes.
     Null,
 }
 
 impl Value {
+    /// A [`Value::Text`] holding a copy of `s`.
     pub fn text(s: &str) -> Value {
         Value::Text(s.to_string())
     }
 
+    /// The integer this value holds, for [`Value::Unsigned`] and
+    /// [`Value::Negative`]; `None` for every other variant.
     pub fn as_i128(&self) -> Option<i128> {
         match self {
             Value::Unsigned(u) => Some(*u as i128),
@@ -103,6 +147,8 @@ fn write_head(out: &mut Vec<u8>, major: u8, arg: u64) {
     }
 }
 
+/// Append the canonical encoding of `v` to `out`. Never fails; the caller
+/// must build maps with [`map_insert`] so keys are consistent.
 pub fn encode_into(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Unsigned(u) => write_head(out, 0, *u),
@@ -134,6 +180,7 @@ pub fn encode_into(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// The canonical encoding of `v` as a new buffer. See [`encode_into`].
 pub fn encode(v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     encode_into(v, &mut out);
@@ -286,6 +333,10 @@ impl<'a> Reader<'a> {
 
 /// Strictly decode one canonical value. Rejects every deviation from the
 /// profile and any trailing bytes.
+///
+/// Returns the matching [`CodecError`]. It never panics on arbitrary input
+/// (property test `arbitrary_bytes_never_panic`) and never allocates for a
+/// declared length beyond the input.
 pub fn decode(buf: &[u8]) -> Result<Value, CodecError> {
     if buf.len() > MAX_TOTAL_LEN {
         return Err(CodecError::TooLarge);
@@ -300,6 +351,9 @@ pub fn decode(buf: &[u8]) -> Result<Value, CodecError> {
 }
 
 /// Insert into a canonical map by encoding the key.
+///
+/// Returns `false` and leaves the map unchanged when the key is already
+/// present, so a caller can report a duplicate instead of overwriting.
 pub fn map_insert(map: &mut BTreeMap<Vec<u8>, (Value, Value)>, key: Value, val: Value) -> bool {
     let kb = encode(&key);
     if map.contains_key(&kb) {

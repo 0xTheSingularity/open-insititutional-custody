@@ -9,6 +9,36 @@
 //! never touches a user-supplied or production state directory: `oic demo`
 //! operates exclusively on its own `tempfile::TempDir`, which is discarded when
 //! the command exits. No real funds are ever involved.
+//!
+//! # How to run it
+//!
+//! ```text
+//! cargo run -p oic-cli -- demo          # narrated walkthrough
+//! cargo run -p oic-cli -- demo --check  # CI mode: PASS lines, then RESULT
+//! ```
+//!
+//! The demo bootstraps a development stack in a temp dir, serves its router
+//! on an ephemeral loopback port, and drives it over HTTP: an EVM transfer
+//! (development single-key secp256k1, 1-of-1) and a Solana transfer (FROST
+//! ed25519 2-of-3) each settle after an independent approver recomputes and
+//! signs the operation. It then tampers with the EVM approval package's
+//! amount and requires the independent verifier to refuse it, and finally
+//! verifies the `OperationsExport` audit journal and its signed events and
+//! checkpoints.
+//!
+//! # What it refuses
+//!
+//! * A stack that is not the `dev` environment with a development profile
+//!   ([`guard_dev_only`]): exit 1 before any transfer.
+//! * Any settlement whose recomputed amount, registry match, dispatch state,
+//!   beneficiary credit, or wallet debit differs from the expected values:
+//!   exit 1.
+//! * A verifier that signs the tampered package: exit 3
+//!   ([`EXIT_SECURITY_REGRESSION`]). Clap usage errors exit 2.
+//!
+//! The custody-check GitHub Action (`action.yml`, `docs/custody-check.md`)
+//! runs `oic demo --check`. `tests/demo.rs` runs both modes of the built
+//! binary; the unit tests below pin the exit codes.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -57,10 +87,14 @@ enum Command {
 
 /// Exit code when the independent verifier signs a tampered approval package.
 /// Distinct from 1 (the flow did not complete) and 2 (clap usage error).
+/// CI treats it as a failed security property, not a flaky run.
 const EXIT_SECURITY_REGRESSION: u8 = 3;
 
 /// The independent verifier signed a tampered approval package: the property
 /// the demo exists to prove no longer holds.
+///
+/// Raised only by [`judge_theft_attempt`]; [`exit_code`] finds it through
+/// any added `anyhow` context and maps it to [`EXIT_SECURITY_REGRESSION`].
 #[derive(Debug)]
 struct SecurityRegression(String);
 
@@ -79,6 +113,8 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Print the error (if any) to stderr, in `--check` mode print the final
+/// `RESULT:` line, and return the process exit code from [`exit_code`].
 fn finish(result: Result<()>, check: bool) -> ExitCode {
     let code = exit_code(&result);
     if let Err(e) = &result {
@@ -94,6 +130,9 @@ fn finish(result: Result<()>, check: bool) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// `0` on success, [`EXIT_SECURITY_REGRESSION`] when the error chain holds a
+/// [`SecurityRegression`], and `1` for any other failure. Unit test:
+/// `exit_code_separates_a_security_regression_from_an_incomplete_run`.
 fn exit_code(result: &Result<()>) -> u8 {
     match result {
         Ok(()) => 0,
@@ -106,10 +145,18 @@ fn exit_code(result: &Result<()>) -> u8 {
 // Transfer amount and expected fees are fixed to mirror the money-loop E2E
 // (services/local-stack/tests/money_loop.rs).
 // ---------------------------------------------------------------------------
+/// Amount of each transfer, in the asset's base units.
 const TRANSFER: u128 = 1_234_567;
+/// Expected EVM network fee in wei; the wallet must be debited exactly
+/// `TRANSFER + EVM_FEE`.
 const EVM_FEE: u128 = 21_000 * 1_100_000_000; // gas * price, per the EVM simulator profile
+/// Expected Solana network fee in lamports.
 const SOL_FEE: u128 = 5_200; // lamports, per the Solana simulator profile
 
+/// The whole demo: bootstrap a throwaway stack, refuse a non-dev stack,
+/// settle EVM then Solana, prove the tampered package is refused, and verify
+/// the audit export. Each step's failure is returned with context naming the
+/// step; nothing is retried.
 async fn run_demo(check: bool) -> Result<()> {
     let report = Report { check };
 
@@ -205,12 +252,17 @@ async fn run_demo(check: bool) -> Result<()> {
 /// Fail closed unless this is the dev/development profile.
 ///
 /// The boundary today: `provision::environment() == EnvironmentId::unchecked("dev")`
-/// (services/local-stack/src/provision.rs:15). The policy kernel's
+/// (`environment` in services/local-stack/src/provision.rs). The policy kernel's
 /// `trust_sufficient` only accepts `DevelopmentSimulator` evidence when the
-/// environment is `"dev"` (crates/policy-kernel/src/lib.rs:226), so a stack that
+/// environment is `"dev"` (`trust_sufficient` in crates/policy-kernel/src/lib.rs), so a stack that
 /// is not dev/development must never be driven by this demo. We check the value
 /// the authenticated catalog actually reports, and refuse otherwise. This does
 /// not weaken any production guard — it only adds a demo-side one.
+///
+/// Both the catalog's `profile` and the compiled-in local-stack `PROFILE`
+/// must contain "development". The refusal message and the narrated header
+/// point at `trust_sufficient` in `crates/policy-kernel/src/lib.rs`, the
+/// production guard this one mirrors.
 fn guard_dev_only(catalog: &Value) -> Result<()> {
     let env: EnvironmentId = serde_json::from_value(catalog["environment_id"].clone())
         .context("catalog environment_id")?;
@@ -220,7 +272,7 @@ fn guard_dev_only(catalog: &Value) -> Result<()> {
     if env != EnvironmentId::unchecked("dev") || !is_development_profile {
         bail!(
             "refusing to run: not a dev/development stack \
-             (environment_id={env:?}, profile={profile:?}); see crates/policy-kernel/src/lib.rs:226"
+             (environment_id={env:?}, profile={profile:?}); see trust_sufficient in crates/policy-kernel/src/lib.rs"
         );
     }
     Ok(())
@@ -229,6 +281,9 @@ fn guard_dev_only(catalog: &Value) -> Result<()> {
 // ---------------------------------------------------------------------------
 // HTTP harness over loopback
 // ---------------------------------------------------------------------------
+/// HTTP client for the in-process stack: the base URL, one bearer token per
+/// handoff role (`console`, `reader`, `approval`, `operator`), and a counter
+/// for idempotency keys.
 struct Harness {
     base: String,
     client: Client,
@@ -240,6 +295,8 @@ struct Harness {
 }
 
 impl Harness {
+    /// Send one request with `token` and a fresh idempotency key. Returns the
+    /// status and the JSON body; a non-JSON body comes back as `{"raw": ...}`.
     async fn call(
         &self,
         method: &str,
@@ -265,6 +322,7 @@ impl Harness {
         Ok((status, value))
     }
 
+    /// [`Harness::call`], failing unless the status is `200 OK`.
     async fn ok(&self, method: &str, path: &str, token: &str, body: Option<Value>) -> Result<Value> {
         let (status, value) = self.call(method, path, token, body).await?;
         if status != StatusCode::OK {
@@ -273,6 +331,7 @@ impl Harness {
         Ok(value)
     }
 
+    /// Drive a chain simulator through `/local/v1/controls` as the operator.
     async fn control(&self, chain: &str, id: &str, action: Value) -> Result<Value> {
         let mut body = json!({ "id": id, "chain": chain });
         if let (Value::Object(dst), Value::Object(src)) = (&mut body, action) {
@@ -282,16 +341,19 @@ impl Harness {
             .await
     }
 
+    /// Credit `amount` of the asset to the demo wallet.
     async fn receive(&self, chain: &str, id: &str, amount: u128) -> Result<Value> {
         self.control(chain, id, json!({ "action": "receive", "amount": amount.to_string() }))
             .await
     }
 
+    /// Credit `amount` of the native fee asset to the demo wallet.
     async fn fund_fees(&self, chain: &str, id: &str, amount: u128) -> Result<Value> {
         self.control(chain, id, json!({ "action": "fund_fees", "amount": amount.to_string() }))
             .await
     }
 
+    /// Advance the simulator four blocks.
     async fn advance(&self, chain: &str, id: &str) -> Result<Value> {
         self.control(chain, id, json!({ "action": "advance", "blocks": 4 }))
             .await
@@ -301,6 +363,8 @@ impl Harness {
 // ---------------------------------------------------------------------------
 // Flow (mirrors money_loop.rs prepare + settle)
 // ---------------------------------------------------------------------------
+/// What one settled transfer printed in the receipt, plus the approved
+/// package and display kept for [`attempt_theft`].
 struct Settlement {
     label: &'static str,
     symbol: String,
@@ -316,6 +380,12 @@ struct Settlement {
     display: ApprovalDisplay,
 }
 
+/// Run one transfer end to end on `chain` (`evm` or `solana`), using the
+/// catalog's wallet, asset, and destination at `index`: fund and finalize the
+/// wallet, post the intent, have the independent verifier render and approve
+/// the preview, submit, finalize, and check that the beneficiary received
+/// exactly [`TRANSFER`] and the wallet paid exactly `TRANSFER` plus the
+/// expected fee. Any mismatch fails with an error naming the chain.
 async fn settle(
     h: &Harness,
     verifier: &IndependentVerifier,
@@ -477,6 +547,7 @@ async fn settle(
     })
 }
 
+/// Borrow an approval package as the verifier's display inputs.
 fn inputs(p: &ApprovalPackage) -> DisplayInputs<'_> {
     DisplayInputs {
         intent: &p.intent,
@@ -491,18 +562,21 @@ fn inputs(p: &ApprovalPackage) -> DisplayInputs<'_> {
     }
 }
 
+/// Parse a JSON [`Amount`] (a decimal string) into base units.
 fn amount(v: &Value) -> Result<u128> {
     Ok(serde_json::from_value::<Amount>(v.clone())
         .with_context(|| format!("parse amount from {v}"))?
         .0)
 }
 
+/// A chain transaction id as printable text.
 fn render_tx_id(v: &Value) -> String {
     v.as_str()
         .map(|s| s.to_string())
         .unwrap_or_else(|| v.to_string())
 }
 
+/// Read the bearer token for role `name` from `<handoff>/<name>.json`.
 fn token(handoff: &Path, name: &str) -> Result<String> {
     let v: Value = serde_json::from_slice(&fs::read(handoff.join(format!("{name}.json")))?)
         .with_context(|| format!("parse handoff {name}.json"))?;
@@ -512,6 +586,9 @@ fn token(handoff: &Path, name: &str) -> Result<String> {
         .to_string())
 }
 
+/// Build the independent verifier from the handoff `trust.json`: its
+/// administrative keys, chain profiles, the EVM and Solana adapters, and an
+/// administrative quorum of 2.
 fn build_verifier(handoff: &Path) -> Result<IndependentVerifier> {
     let trust: Value = serde_json::from_slice(&fs::read(handoff.join("trust.json"))?)
         .context("parse handoff trust.json")?;
@@ -544,6 +621,8 @@ fn build_verifier(handoff: &Path) -> Result<IndependentVerifier> {
 // ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
+/// Narrated mode: the banner, profile, environment, backends, and what each
+/// party verified.
 fn print_header(catalog: &Value) {
     println!("================================================================================");
     println!("OIC — 5-minute self-host custody quickstart");
@@ -551,7 +630,7 @@ fn print_header(catalog: &Value) {
     println!("================================================================================");
     println!("profile:     {}", catalog["profile"].as_str().unwrap_or("?"));
     println!(
-        "environment: {}   [dev-only guard passed — see crates/policy-kernel/src/lib.rs:226]",
+        "environment: {}   [dev-only guard passed — see trust_sufficient in crates/policy-kernel/src/lib.rs]",
         catalog["environment_id"].as_str().unwrap_or("?")
     );
     println!(
@@ -571,6 +650,7 @@ fn print_header(catalog: &Value) {
     println!("    chain signature only for an approved candidate: no approval, no signature.");
 }
 
+/// Narrated mode: one transfer's receipt.
 fn print_settlement(n: usize, chain: &str, s: &Settlement) {
     println!();
     println!("[{n}/2] {chain} transfer  —  {}", s.label);
@@ -598,7 +678,8 @@ fn print_settlement(n: usize, chain: &str, s: &Settlement) {
     );
 }
 
-/// How the verifier refused the tampered package.
+/// How the verifier refused the tampered package: the error code and its
+/// detail, printed in the receipt.
 struct TheftRefusal {
     code: String,
     detail: String,
@@ -653,6 +734,7 @@ fn judge_theft_attempt<T>(attempt: OicResult<T>) -> Result<TheftRefusal> {
     }
 }
 
+/// Narrated mode: the THEFT BLOCKED section.
 fn print_theft_blocked(refusal: &TheftRefusal) {
     println!();
     println!("--------------------------------------------------------------------------------");
@@ -678,6 +760,10 @@ struct AuditSummary {
     checkpoints: usize,
 }
 
+/// Verify the `operations` object of the `/v1/export` body with
+/// `OperationsExport::verify` and the catalog's `event_verifying_key`:
+/// journal hash and sequence links, event signatures, and checkpoint
+/// signatures and journal commitments. An empty journal is an error.
 fn verify_audit(export: &Value, catalog: &Value) -> Result<AuditSummary> {
     let data: OperationsExport = serde_json::from_value(export["operations"].clone())
         .context("parse OperationsExport")?;
@@ -699,6 +785,7 @@ fn verify_audit(export: &Value, catalog: &Value) -> Result<AuditSummary> {
     })
 }
 
+/// Narrated mode: the audit-log section.
 fn print_audit(audit: &AuditSummary) {
     println!();
     println!("Audit log — signed OperationsExport (verified against catalog event_verifying_key):");

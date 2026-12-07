@@ -21,6 +21,14 @@
 //! * [`envelope_body`] produces the [`AuthorizationEnvelopeBody`] (RFC 0001
 //!   §3.3) for a built candidate, field for field what signers verify.
 //! * [`signing_materials`] converts the package into the signer's input.
+//!
+//! How to use it: get an [`EvidenceBundle`] from an [`EvidenceSource`], fill
+//! [`BuildInputs`] from the registry objects the intent names, call [`build`]
+//! with the profile's pinned adapter, send `built.package` to approvers, then
+//! [`evaluate`] the grants they return. [`build_replacement`] does the same for
+//! a higher-fee revision. `tests/builder.rs` shows the whole path on EVM and
+//! Solana, `tests/bitcoin_xrpl.rs` on Bitcoin and XRPL, and
+//! `tests/cosmos_move.rs` on Cosmos, Sui and Aptos.
 
 mod evidence;
 
@@ -39,40 +47,64 @@ use serde::{Deserialize, Serialize};
 
 /// Everything the builder needs for one candidate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Every object must be the one the intent names, in the intent's
+/// institution, environment and network; [`build`] refuses any mismatch with
+/// `ScopeMismatch` before the adapter runs
+/// (`tests/builder.rs::inconsistent_references_are_scope_mismatch_before_the_adapter_runs`).
 pub struct BuildInputs {
+    /// The intent being fulfilled (exact or bounded mode).
     pub intent: Intent,
+    /// The intent's vault; its `policy_id` must be `policy`'s.
     pub vault: Vault,
+    /// The intent's chain wallet: active, in the vault, on `profile`.
     pub wallet: ChainWallet,
+    /// The wallet's key at the wallet's key epoch, enrolled for the network.
     pub key: KeyDescriptor,
+    /// The registry asset the intent transfers.
     pub asset: Asset,
+    /// The registry destination at the version the intent names.
     pub destination: CounterpartyDestination,
+    /// The chain profile the intent names; its adapter must be the one passed
+    /// to [`build`].
     pub profile: ChainProfile,
+    /// The vault's policy bundle; approvals are evaluated under it.
     pub policy: PolicyBundle,
+    /// Chain state for this transfer, from an [`EvidenceSource`].
     pub evidence: EvidenceBundle,
+    /// Id for the new candidate.
     pub candidate_id: CandidateId,
+    /// Revision within the operation family (1 for a first build).
     pub candidate_revision: u32,
+    /// Must equal `family_id_for(&intent.intent_id)`.
     pub operation_family_id: OperationFamilyId,
+    /// Build time recorded on the candidate.
     pub built_at: UnixSeconds,
 }
 
 /// A candidate built and re-verified from its own bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltCandidate {
+    /// The adapter-built candidate (unsigned native bytes and metadata).
     pub candidate: Candidate,
     /// Verification against the approval target: the intent in exact mode,
     /// the bounded template in bounded mode (what signers re-derive).
     pub verified: VerifiedOperation,
+    /// The adapter's decoding of the candidate bytes.
     pub decoded: DecodedOperation,
     /// `preview_hash(candidate_id, revision, decoded_operation_hash, evidence_bundle_hash)`.
     pub preview_hash: Hash32,
     /// The bounded template approvers sign in `BoundedDirectTransfer` mode.
     pub template: Option<BoundedTransferTemplate>,
+    /// What every approver and signer receives; see [`signing_materials`].
     pub package: ApprovalPackage,
 }
 
 /// Result of [`evaluate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evaluation {
+    /// The policy kernel's decision: `Allow`, `RequireApprovals` or `Deny`.
+    /// A preview only; the authority re-evaluates at reservation.
     pub decision: Decision,
     /// Distinct approver credentials whose grant signatures verified.
     pub approvers: Vec<CredentialId>,
@@ -141,6 +173,17 @@ fn bounded_template(i: &BuildInputs, decoded: &DecodedOperation) -> OicResult<Bo
 }
 
 /// Build, verify, and package one candidate. See the crate docs.
+///
+/// Pass the profile's pinned adapter and the [`BuildInputs`]. Errors:
+/// `ScopeMismatch` for any inconsistent reference; any adapter build or
+/// verification error (a missing mandatory evidence item fails with the
+/// adapter's own error, as
+/// `spl_wallet_without_source_account_fails_with_the_adapters_own_error`
+/// shows). In bounded mode the result carries the
+/// [`BoundedTransferTemplate`] approvers sign. Tests:
+/// `solana_native_build_and_evaluate_with_exposure_and_denials` and
+/// `bounded_mode_returns_a_template_the_adapter_and_signer_accept` in
+/// `tests/builder.rs`.
 pub fn build(adapter: &dyn ChainAdapter, inputs: &BuildInputs) -> OicResult<BuiltCandidate> {
     check_scope(adapter, inputs)?;
     let candidate = adapter.build_candidate(&build_context(inputs))?;
@@ -256,6 +299,13 @@ fn package(adapter: &dyn ChainAdapter, inputs: &BuildInputs, candidate: Candidat
 ///
 /// `policy` must be the bundle the candidate was built under
 /// (`StalePolicy` otherwise): the envelope commits to the package's policy.
+///
+/// Returns the kernel's [`Decision`], the approvers whose grants verified,
+/// and the matched rule. A grant that fails verification fails the whole
+/// call; it is never silently dropped.
+/// The result is a preview: the authority repeats the check at reservation
+/// and every signer recomputes it. Test:
+/// `tests/builder.rs::solana_native_build_and_evaluate_with_exposure_and_denials`.
 pub fn evaluate(
     built: &BuiltCandidate,
     policy: &PolicyBundle,
@@ -314,6 +364,11 @@ pub fn required_approvals(policy: &PolicyBundle, built: &BuiltCandidate) -> Opti
 /// `grants`, the signer session, the participant set, and the issuance
 /// deadline. The reservation id is the deterministic id the authority will
 /// assign (`reservation_id_for`), at reservation version 1.
+///
+/// Pass the same adapter and profile that built the candidate (`ScopeMismatch`
+/// otherwise). Hash the result and have the authority sign it; signers
+/// rebuild and compare it field for field. Test:
+/// `tests/builder.rs::envelope_body_hashes_like_the_signer_and_verifies_on_evm_and_solana`.
 #[allow(clippy::too_many_arguments)]
 pub fn envelope_body(
     built: &BuiltCandidate,
@@ -373,7 +428,9 @@ pub fn envelope_body(
     })
 }
 
-/// The signer's view of an approval package.
+/// The signer's view of an approval package: the same objects, in the
+/// `oic_signer::SigningMaterials` shape each signer verifies before signing.
+/// Infallible; it copies fields.
 pub fn signing_materials(package: &ApprovalPackage) -> SigningMaterials {
     SigningMaterials {
         intent: package.intent.clone(),

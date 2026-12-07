@@ -47,10 +47,15 @@ pub fn tx_key(hash: &[u8; 32]) -> String {
 /// The validated ledger the bundle was read at, and its fee schedule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEvidence {
+    /// Index of the validated ledger the bundle was read at.
     pub validated_ledger_index: u32,
     /// Transaction cost the builder pays, in drops.
     pub base_fee_drops: u64,
+    /// Base account reserve, in drops; a payment that creates the destination
+    /// account must send at least this much.
     pub reserve_base_drops: u64,
+    /// Reserve per owned object, in drops; the sender's reserve is
+    /// `reserve_base_drops + owner_count * reserve_increment_drops`.
     pub reserve_increment_drops: u64,
 }
 
@@ -59,9 +64,12 @@ pub struct LedgerEvidence {
 pub struct AccountEvidence {
     /// False when no AccountRoot exists; every other field is then zero/empty.
     pub exists: bool,
+    /// Account balance, in drops; above the reserve it must cover amount plus
+    /// fee.
     pub balance_drops: u64,
     /// Next sequence number the account will use.
     pub sequence: u32,
+    /// Number of ledger objects the account owns.
     pub owner_count: u32,
     /// AccountRoot `Flags` (`lsf*`).
     pub flags: u32,
@@ -74,14 +82,17 @@ pub struct AccountEvidence {
 /// Status of one transaction id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxObservation {
+    /// Whether the server knows the transaction.
     pub found: bool,
     /// True only when the transaction is in a validated ledger (final).
     pub validated: bool,
+    /// Ledger the transaction is in.
     pub ledger_index: u32,
     /// 32-byte ledger hash when `found`.
     pub ledger_hash: Bytes,
     /// Engine result code, such as `tesSUCCESS` or `tecUNFUNDED_PAYMENT`.
     pub result: String,
+    /// Fee charged, in drops.
     pub fee_drops: u64,
     /// `meta.delivered_amount` in drops (0 unless the payment succeeded).
     pub delivered_drops: u64,

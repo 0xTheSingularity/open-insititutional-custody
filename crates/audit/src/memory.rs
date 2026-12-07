@@ -13,16 +13,25 @@ struct Inner {
 }
 
 /// Audit log held in memory behind one lock. Not durable.
+///
+/// Use it in tests, when embedding, or in a witness that replays a stream;
+/// use [`FileAuditLog`](crate::FileAuditLog) for anything that must survive a
+/// restart. Call it through the [`AuditLog`] trait. See
+/// `appends_chain_and_verify` in `tests/audit.rs`.
 pub struct MemoryAuditLog {
     config: AuditLogConfig,
     inner: Mutex<Inner>,
 }
 
 impl MemoryAuditLog {
+    /// An empty log that seals events with `config`'s key and clock. Never
+    /// fails.
     pub fn new(config: AuditLogConfig) -> Self {
         MemoryAuditLog { config, inner: Mutex::new(Inner { events: Vec::new(), head: None }) }
     }
 
+    /// The service public key; pass it to [`verify_chain`](crate::verify_chain)
+    /// and [`verify_checkpoint`](crate::verify_checkpoint).
     pub fn verifying_key(&self) -> VerifyingKey {
         self.config.verifying_key()
     }

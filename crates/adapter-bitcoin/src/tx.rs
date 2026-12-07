@@ -38,7 +38,9 @@ pub const MAX_IO: usize = 2_500;
 /// see [`txid_display`] for the reversed hex users and RPCs show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutPoint {
+    /// Previous transaction id in internal byte order.
     pub txid: [u8; 32],
+    /// Output index within that transaction.
     pub vout: u32,
 }
 
@@ -57,16 +59,22 @@ impl OutPoint {
 /// Transaction input; `witness` is empty for unsigned candidates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxIn {
+    /// Output being spent.
     pub prevout: OutPoint,
+    /// Script sig; empty for the SegWit inputs this adapter builds.
     pub script_sig: Vec<u8>,
+    /// Sequence number; the adapter requires [`SEQUENCE_RBF`].
     pub sequence: u32,
+    /// Witness stack; `[DER signature || 0x01, compressed public key]` once signed.
     pub witness: Vec<Vec<u8>>,
 }
 
 /// Transaction output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxOut {
+    /// Value in satoshis, at most [`MAX_MONEY`].
     pub value: u64,
+    /// Locking script.
     pub script_pubkey: Vec<u8>,
 }
 
@@ -97,9 +105,13 @@ impl TxOut {
 /// A Bitcoin transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
+    /// Transaction version.
     pub version: i32,
+    /// Inputs, at most [`MAX_IO`].
     pub inputs: Vec<TxIn>,
+    /// Outputs, at most [`MAX_IO`].
     pub outputs: Vec<TxOut>,
+    /// Lock time.
     pub lock_time: u32,
 }
 

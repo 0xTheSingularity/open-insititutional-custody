@@ -1,3 +1,13 @@
+//! Fixtures for the approver-client tests and the `browser-fixture`
+//! example: a four-validator committee, a provision for the localhost
+//! development profile, and a P-256 WebAuthn approval credential. Test keys
+//! only; never for real funds.
+//!
+//! How to use it: `Scenario::new(chain)` builds the provision and the first
+//! finalized entry, [`Scenario::client`] returns a [`Client`] that has applied
+//! it, [`Scenario::order`] finalizes commands into a new entry, and
+//! [`Assertion::new`] signs a WebAuthn assertion with chosen origin, RP,
+//! flags, and ceremony type.
 #![allow(dead_code)]
 #[path = "../../../../crates/replicated-authority/tests/common/mod.rs"]
 pub mod d2;
@@ -14,15 +24,21 @@ use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
+/// Installed development origin.
 pub const ORIGIN: &str = "http://localhost:4317";
+/// Installed raw WebAuthn credential id.
 pub const RAW_ID: &[u8] = b"oic-browser-approval-only";
 
+/// The browser approver's credential id.
 pub fn credential_id() -> CredentialId {
     CredentialId::unchecked("browser-approver")
 }
+/// The browser approver's deterministic P-256 key.
 pub fn key() -> SigningKey {
     SigningKey::from_bytes((&[42; 32]).into()).unwrap()
 }
+/// The approval-only WebAuthn credential enrolled for [`ORIGIN`] and RP
+/// `localhost`.
 pub fn credential() -> ApproverCredential {
     ApproverCredential {
         credential_id: credential_id(),
@@ -43,6 +59,7 @@ pub fn credential() -> ApproverCredential {
     }
 }
 
+/// A committee, its finalized history, and the provision installed for it.
 pub struct Scenario {
     pub fixture: Fixture,
     pub committee: Committee,
@@ -120,12 +137,16 @@ impl Scenario {
         }
     }
 
+    /// A client constructed from the provision that has applied the initial
+    /// entry.
     pub fn client(&self) -> Client {
         let mut client = Client::new(self.provision.clone(), [81; 32], ORIGIN, d2::now()).unwrap();
         client.apply(&self.initial, d2::now()).unwrap();
         client
     }
 
+    /// Propose and certify one block containing `commands`; returns the
+    /// entry to apply. Fails when the executor rejects a command.
     pub fn order(&mut self, commands: &[Command]) -> OicResult<FinalizedEntry> {
         use commonware_consensus::Heightable;
         let (tip, state) = self.fixture.executor.propose_block(
@@ -144,12 +165,16 @@ impl Scenario {
     }
 }
 
+/// A WebAuthn assertion signed with [`key`].
 pub struct Assertion {
     pub auth: Vec<u8>,
     pub client: Vec<u8>,
     pub signature: Vec<u8>,
 }
 impl Assertion {
+    /// Sign `challenge` as the authenticator would, with the given origin,
+    /// RP id, flags byte (`5` is user present and verified), and ceremony
+    /// type (`webauthn.get`).
     pub fn new(challenge: Hash32, origin: &str, rp: &str, flags: u8, ceremony: &str) -> Self {
         let mut auth = Sha256::digest(rp).to_vec();
         auth.push(flags);
@@ -164,6 +189,7 @@ impl Assertion {
             signature: signature.to_der().as_bytes().to_vec(),
         }
     }
+    /// Borrow as the assertion [`Client::assertion`] takes.
     pub fn raw(&self) -> oic_webauthn::Assertion<'_> {
         oic_webauthn::Assertion {
             authenticator_data: &self.auth,

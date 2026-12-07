@@ -14,6 +14,32 @@
 //!
 //! Outputs are `Allow`, `Deny`, or `RequireApprovals` with stable
 //! [`ReasonCode`]s.
+//!
+//! ## How to use it
+//!
+//! 1. Authenticate the inputs first: [`verify_policy_admin_signatures`] for
+//!    the policy, [`verify_destination_admin_signatures`] for the destination,
+//!    and [`verify_grants`] for the approval grants. The kernel checks
+//!    binding and limits, not signatures.
+//! 2. Recompute the commitments with [`policy_hash`], [`intent_hash`], and
+//!    [`preview_hash`], decode the candidate with the pinned adapter, and get
+//!    an [`ExposureView`] from the authorization-state authority.
+//! 3. Fill a [`PolicyInput`] and call [`evaluate`]. Sign only on
+//!    [`Decision::Allow`]; on `RequireApprovals` collect more grants; on
+//!    `Deny` stop and show the [`ReasonCode`]s.
+//! 4. To explain which rule applies without deciding, call [`match_rule`].
+//!
+//! Evaluation order: configuration binding, then hard denials, then rule
+//! selection and limits, then approvals. The first three stages return `Deny`
+//! with that stage's reasons only; the approvals stage returns `Allow` or
+//! `RequireApprovals`.
+//!
+//! The unit tests in `src/tests.rs` show each rule, for example
+//! `baseline_allows`, `hard_denial_dominates_permissive_rule`,
+//! `evidence_freshness_boundaries`, `rolling_limit_boundary`,
+//! `grant_binding_failures`, `bounded_template_grants`, and the property tests
+//! `evaluation_is_deterministic`, `denied_destination_always_denies`, and
+//! `allow_implies_limits_respected`.
 
 mod approvals;
 mod hashing;
@@ -35,25 +61,37 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// the kernel checks binding, scope, freshness, and limits.
 #[derive(Clone, Debug)]
 pub struct PolicyInput<'a> {
+    /// The vault's policy bundle, already quorum-verified by the caller.
     pub policy: &'a PolicyBundle,
     /// Caller-computed `policy_hash(policy)`; recomputed and compared.
     pub policy_hash: Hash32,
     /// The authority's current policy epoch.
     pub expected_policy_epoch: Epoch,
+    /// The intent being executed.
     pub intent: &'a Intent,
     /// Caller-computed `intent_hash(intent)`; recomputed and compared.
     pub intent_hash: Hash32,
+    /// What the pinned adapter decoded and verified from the candidate bytes.
     pub verified: &'a VerifiedOperation,
     /// Already signature-verified by the caller.
     pub grants: &'a [ApprovalGrant],
+    /// The registry destination the intent names.
     pub destination: &'a CounterpartyDestination,
+    /// The registry asset the intent names.
     pub asset: &'a Asset,
+    /// The intent's vault.
     pub vault: &'a Vault,
+    /// The chain evidence the candidate was built against.
     pub evidence: &'a EvidenceBundle,
+    /// The caller's clock, the only way time enters the kernel.
     pub freshness: FreshnessContext,
+    /// Global exposure from the authorization-state authority.
     pub exposure: &'a ExposureView,
+    /// The candidate being evaluated.
     pub candidate_id: &'a CandidateId,
+    /// That candidate's revision.
     pub candidate_revision: u32,
+    /// [`preview_hash`] of the candidate, which exact-candidate grants must name.
     pub preview_hash: Hash32,
 }
 
@@ -61,6 +99,8 @@ pub struct PolicyInput<'a> {
 /// authority for the intent's vault.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureView {
+    /// Asset outflow exposure, one entry per (asset, window) a matched rule's
+    /// rolling limits name; a missing entry denies with `MISSING_EXPOSURE_DATA`.
     pub windows: Vec<WindowExposure>,
     /// Native-fee exposure per (fee network, window), one entry for every
     /// window in a matched rule's `rolling_native_fee_limits`. The
@@ -82,7 +122,9 @@ pub struct ExposureView {
 /// this crate's tests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeFeeWindowExposure {
+    /// The fee network.
     pub network_id: NetworkId,
+    /// Length of the rolling window.
     pub window_seconds: u64,
     /// Fees of finalized operations settled inside the window.
     pub settled: Amount,
@@ -90,9 +132,15 @@ pub struct NativeFeeWindowExposure {
     pub outstanding: Amount,
 }
 
+/// Settled and outstanding outflow of one asset for one vault over one rolling
+/// window. Build one per `(asset_id, window_seconds)` a rule's rolling limits
+/// name; see `rolling_limit_boundary` and
+/// `a36_outstanding_counted_after_settled_window_resets` in `src/tests.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowExposure {
+    /// The asset.
     pub asset_id: AssetId,
+    /// Length of the rolling window.
     pub window_seconds: u64,
     /// Finalized debits whose settlement time falls inside the window.
     pub settled: Amount,
@@ -101,6 +149,7 @@ pub struct WindowExposure {
 }
 
 impl ExposureView {
+    /// The exposure for `asset_id` over `window_seconds`, if supplied.
     pub fn find(&self, asset_id: &AssetId, window_seconds: u64) -> Option<&WindowExposure> {
         self.windows.iter().find(|w| &w.asset_id == asset_id && w.window_seconds == window_seconds)
     }
@@ -115,72 +164,134 @@ impl ExposureView {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReasonCode {
     // configuration binding
+    /// The policy epoch is not the authority's current epoch.
     PolicyEpochMismatch,
+    /// The policy's activation epoch is after the authority's current epoch.
     PolicyNotActive,
+    /// The supplied policy hash does not recompute.
     PolicyHashMismatch,
+    /// The vault names another policy.
     PolicyIdMismatch,
+    /// The supplied intent hash does not recompute.
     IntentHashMismatch,
+    /// Policy, intent, and vault are in different environments.
     EnvironmentMismatch,
+    /// Policy, intent, and vault belong to different institutions.
     InstitutionMismatch,
+    /// The vault is not the intent's vault.
     VaultMismatch,
     // hard denials
+    /// The destination is on the policy's deny list.
     DeniedDestination,
+    /// The asset is on the policy's deny list.
     DeniedAsset,
+    /// The registry destination is not the one the intent names.
     DestinationIdMismatch,
+    /// The destination's allowed assets exclude this asset.
     DestinationNotRegisteredForAsset,
+    /// The destination version differs from the intent's.
     DestinationVersionMismatch,
+    /// The destination activates after the current policy epoch.
     DestinationNotActive,
+    /// The destination is on another network.
     DestinationNetworkMismatch,
+    /// The registry asset is not the one the intent names.
     AssetIdMismatch,
+    /// The asset is on another network.
     AssetNetworkMismatch,
+    /// The asset's behavior profile is `Nonstandard`.
     AssetNonstandard,
+    /// The decoded asset differs from the registry asset.
     AssetKindMismatch,
+    /// The evidence is from another network.
     EvidenceNetworkMismatch,
+    /// The evidence is older than the allowed age.
     EvidenceStale,
+    /// The evidence is timestamped after the caller's clock.
     EvidenceFromFuture,
+    /// The evidence trust level is not allowed in this environment.
     EvidenceTrustInsufficient,
+    /// The decoded recipient is not the destination address.
     RecipientMismatch,
+    /// The decoded amount differs from the intent's amount.
     AmountMismatch,
+    /// The decoded native value transfer does not match the intent.
     NativeValueMismatch,
+    /// The decoded maximum fee exceeds the intent's fee constraint.
     FeeExceedsIntentConstraint,
+    /// The operation shape is not supported, such as zero allowed payments.
     UnsupportedOperation,
+    /// More than [`MAX_GRANTS`] grants were supplied.
     TooManyGrants,
     // rule requirements
+    /// No rule matches the vault, tier, asset, destination, and purpose.
     NoMatchingRule,
+    /// A rule matched the scope but not the intent's purpose.
     PurposeNotPermitted,
+    /// The amount exceeds the rule's per-operation limit.
     AmountExceedsRule,
+    /// The fee exceeds the rule's per-operation fee limit.
     FeeExceedsRule,
+    /// The caller's clock is outside the rule's operating window.
     OutsideOperatingWindow,
+    /// Settled plus outstanding plus this operation exceeds rule `rule_id`'s
+    /// rolling limit over `window_seconds`.
     RollingLimitExceeded { rule_id: String, window_seconds: u64 },
+    /// The [`ExposureView`] has no entry for `asset_id` over `window_seconds`.
     MissingExposureData { asset_id: AssetId, window_seconds: u64 },
+    /// Native fees on `network_id` would exceed rule `rule_id`'s rolling fee limit
+    /// over `window_seconds`.
     RollingNativeFeeLimitExceeded { rule_id: String, network_id: NetworkId, window_seconds: u64 },
+    /// The [`ExposureView`] has no native-fee entry for `network_id` over
+    /// `window_seconds`.
     MissingNativeFeeExposureData { network_id: NetworkId, window_seconds: u64 },
+    /// Adding exposures overflowed.
     ExposureOverflow,
+    /// The rule needs no approvals but does not list the `Automated` role.
     AutomatedApprovalNotPermitted,
     // grants
+    /// A grant's expiry is at or before now (expiry is exclusive).
     GrantExpired,
+    /// A grant is issued after now.
     GrantNotYetValid,
+    /// A grant names another institution, environment, or vault, or its scope
+/// does not cover this candidate or template.
     GrantScopeMismatch,
+    /// A grant names another intent or intent hash.
     GrantWrongIntent,
+    /// A grant names another policy or policy epoch.
     GrantWrongPolicyEpoch,
+    /// A grant's role is not one the rule accepts.
     GrantRoleNotPermitted,
+    /// The rule excludes the proposer and the proposer approved.
     GrantProposerIsApprover,
+    /// One credential approved more than once; it counts once.
     DuplicateApprover,
+    /// Fewer valid approvals than the rule requires.
     InsufficientApprovals,
 }
 
+/// The kernel's verdict for one candidate. Only `Allow` permits signing; act on
+/// it with [`Decision::is_allow`] and show [`Decision::reasons`] otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
+    /// Permitted under rule `rule_id`.
     Allow { rule_id: String },
+    /// Refused for `reasons`; no approval can change this.
     Deny { reasons: Vec<ReasonCode> },
+    /// Rule `rule_id` needs `required` approvals from `roles`; `satisfied` were
+    /// valid. `reasons` lists why other grants did not count, then
+    /// `InsufficientApprovals`.
     RequireApprovals { rule_id: String, required: u8, satisfied: u8, roles: Vec<ApprovalRole>, reasons: Vec<ReasonCode> },
 }
 
 impl Decision {
+    /// Whether this is [`Decision::Allow`].
     pub fn is_allow(&self) -> bool {
         matches!(self, Decision::Allow { .. })
     }
+    /// The reason codes; empty for `Allow`.
     pub fn reasons(&self) -> &[ReasonCode] {
         match self {
             Decision::Allow { .. } => &[],
@@ -190,6 +301,9 @@ impl Decision {
 }
 
 /// Evaluate one candidate. Deterministic: equal inputs always give equal output.
+///
+/// It returns no error; every problem becomes a [`Decision::Deny`] or
+/// [`Decision::RequireApprovals`] with [`ReasonCode`]s. See the crate how-to.
 pub fn evaluate(input: &PolicyInput) -> Decision {
     let binding = check_binding(input);
     if !binding.is_empty() {

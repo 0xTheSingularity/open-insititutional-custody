@@ -24,4 +24,7 @@ fn regenerate_vectors() {
     for (file, vectors) in common::build_native_vectors() {
         fs::write(dir.join(&file), to_file_json(&vectors).unwrap()).unwrap();
     }
+    for (file, vectors) in common::build_super_wallet_vectors() {
+        fs::write(dir.join(&file), to_file_json(&vectors).unwrap()).unwrap();
+    }
 }

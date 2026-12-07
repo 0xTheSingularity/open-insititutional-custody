@@ -2,6 +2,13 @@
 //!
 //! No floating-point value exists anywhere in this crate. Amounts are `u128`
 //! base units and every arithmetic operation is checked.
+//!
+//! How to use it: add and subtract [`Amount`]s with `checked_add` and
+//! `checked_sub` and refuse the operation on `None`. Build [`Bytes`] from
+//! untrusted input with [`Bytes::new`], which refuses more than
+//! [`MAX_BYTES_LEN`]. Decoding refuses non-canonical amounts, hashes that are
+//! not 32 bytes, and oversized byte strings. The crate-level example shows
+//! each.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -12,24 +19,32 @@ use std::fmt;
 pub struct Amount(pub u128);
 
 impl Amount {
+    /// Zero base units.
     pub const ZERO: Amount = Amount(0);
 
+    /// `self + other`, or `None` on `u128` overflow. Use it for every sum
+    /// that feeds a limit or a budget.
     pub fn checked_add(self, other: Amount) -> Option<Amount> {
         self.0.checked_add(other.0).map(Amount)
     }
 
+    /// `self - other`, or `None` when `other` is larger.
     pub fn checked_sub(self, other: Amount) -> Option<Amount> {
         self.0.checked_sub(other.0).map(Amount)
     }
 
+    /// `self * factor`, or `None` on overflow.
     pub fn checked_mul(self, factor: u128) -> Option<Amount> {
         self.0.checked_mul(factor).map(Amount)
     }
 
+    /// `self + other`, clamped at `u128::MAX`. Use it only for display or
+    /// reporting totals, never for a limit check.
     pub fn saturating_add(self, other: Amount) -> Amount {
         Amount(self.0.saturating_add(other.0))
     }
 
+    /// True for zero base units.
     pub fn is_zero(self) -> bool {
         self.0 == 0
     }
@@ -68,16 +83,22 @@ impl<'de> Deserialize<'de> for Amount {
 pub struct Hash32(pub [u8; 32]);
 
 impl Hash32 {
+    /// All-zero hash, used as the previous-hash of the first entry in a
+    /// hash chain.
     pub const ZERO: Hash32 = Hash32([0u8; 32]);
 
+    /// Copy exactly 32 bytes into a hash; `None` for any other length.
     pub fn from_slice(b: &[u8]) -> Option<Hash32> {
         b.try_into().ok().map(Hash32)
     }
 
+    /// Lowercase hex without a `0x` prefix.
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
 
+    /// Parse 64 hex digits, with or without a `0x` prefix. Returns `None`
+    /// for bad hex or any length other than 32 bytes.
     pub fn from_hex(s: &str) -> Option<Hash32> {
         let v = hex::decode(s.trim_start_matches("0x")).ok()?;
         Hash32::from_slice(&v)
@@ -133,6 +154,8 @@ pub struct Bytes(pub Vec<u8>);
 pub const MAX_BYTES_LEN: usize = 1024 * 1024;
 
 impl Bytes {
+    /// Wrap `v`, or return `None` when it is longer than [`MAX_BYTES_LEN`].
+    /// Use it for untrusted input; `From<Vec<u8>>` does not check the bound.
     pub fn new(v: Vec<u8>) -> Option<Bytes> {
         if v.len() > MAX_BYTES_LEN {
             None
@@ -141,18 +164,22 @@ impl Bytes {
         }
     }
 
+    /// The raw bytes.
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
+    /// Length in bytes.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// True when there are no bytes.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Lowercase hex without a `0x` prefix (JSON adds the prefix).
     pub fn to_hex(&self) -> String {
         hex::encode(&self.0)
     }
@@ -216,9 +243,11 @@ impl<'de> Deserialize<'de> for Bytes {
 pub struct UnixSeconds(pub u64);
 
 impl UnixSeconds {
+    /// `self + secs`, clamped at `u64::MAX`; use it to compute expiries.
     pub fn saturating_add(self, secs: u64) -> UnixSeconds {
         UnixSeconds(self.0.saturating_add(secs))
     }
+    /// `self - secs`, clamped at zero; use it to compute window starts.
     pub fn saturating_sub(self, secs: u64) -> UnixSeconds {
         UnixSeconds(self.0.saturating_sub(secs))
     }
@@ -228,14 +257,18 @@ impl UnixSeconds {
 /// always explicit; raw bytes are never interpreted without it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignatureBytes {
+    /// Signature scheme; verifiers refuse a scheme they did not expect.
     pub scheme: SchemeId,
+    /// Encoded signature as the scheme defines it.
     pub bytes: Bytes,
 }
 
 /// Public key with explicit scheme.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct PublicKey {
+    /// Signature scheme the key belongs to.
     pub scheme: SchemeId,
+    /// Encoded public key as the scheme defines it.
     pub bytes: Bytes,
 }
 

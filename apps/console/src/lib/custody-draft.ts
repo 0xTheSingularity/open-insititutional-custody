@@ -1,3 +1,15 @@
+/**
+ * Browser-side preparation of a local custody transfer intent, and the
+ * pending record kept in `localStorage` until the custody API acknowledges
+ * it.
+ *
+ * Flow (`local-transfer-composer.tsx`): {@link prepareIntent} from the form,
+ * store the {@link PendingIntent} under {@link pendingStorageKey}, POST it
+ * with its idempotency key, and on reload {@link readPending} it and compare
+ * any saved record with {@link sameIntent} before offering anything new.
+ * Each function throws an `Error` whose message tells the operator what to
+ * do. Tests: `tests/custody-model.test.ts`.
+ */
 import { parseDecimalUnits } from "./amount";
 import {
   readIntent,
@@ -6,13 +18,18 @@ import {
   type LocalStatus,
 } from "./custody-model";
 
+/** `localStorage` key of the one pending, possibly unacknowledged intent. */
 export const pendingStorageKey = "oic-local-custody-pending-v1";
+/** An intent the browser sent or will send, bound to the installation's
+ * event verifying key and its idempotency key (the intent id). */
 export type PendingIntent = {
   installation: string;
   idempotencyKey: string;
   intent: CustodyIntent;
 };
 
+/** Whether every field of `expected` appears with the same value in
+ * `actual`; extra fields the server adds do not matter. */
 export function sameIntent(
   expected: CustodyIntent,
   actual: CustodyIntent,
@@ -30,6 +47,9 @@ export function sameIntent(
   return matches(expected, actual);
 }
 
+/** Parse a stored pending record and refuse one from another installation,
+ * with a malformed idempotency key, or scoped to another institution,
+ * environment, or proposer. */
 export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
   const value = JSON.parse(raw) as PendingIntent;
   if (
@@ -54,6 +74,14 @@ export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
   return value;
 }
 
+/**
+ * Build an exact-candidate settlement intent for one transfer. Refuses an
+ * inactive or unknown wallet, a destination on another network or not
+ * allowing the asset, an amount or fee that is zero, inexact for the asset's
+ * decimals, or above u128, an amount plus fee above observed available
+ * holdings, a reference outside 1–80 UTF-8 bytes or with control
+ * characters, and a reference already used (case-insensitive).
+ */
 export function prepareIntent(
   catalog: LocalCatalog,
   status: LocalStatus,

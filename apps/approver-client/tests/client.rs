@@ -1,3 +1,7 @@
+//! Native tests of the approver light client over a real four-validator
+//! committee. Run with `cargo test -p oic-approver-client --test client`.
+//! Fixtures are in `common/mod.rs`.
+
 mod common;
 use common::{
     d2::{self, Chain},

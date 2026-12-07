@@ -48,7 +48,9 @@ export class AuthError extends Error {
   }
 }
 
+/** Name of the HttpOnly session cookie. */
 export const SESSION_COOKIE = "oic_session";
+/** Session lifetime: eight hours. */
 export const SESSION_SECONDS = 8 * 60 * 60;
 const INVITE_SECONDS = 24 * 60 * 60;
 const MAX_FAILURES = 5;

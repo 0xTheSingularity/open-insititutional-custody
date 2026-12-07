@@ -10,6 +10,27 @@
 //!
 //! The adapter is pure: no I/O, no clock. All chain state arrives through
 //! `EvidenceBundle` items described in [`evidence`].
+//!
+//! ## How to use it
+//!
+//! 1. Enrol a `ChainProfile` with `adapter_id = "evm"`,
+//!    `accepted_versions = ["eip1559-type2"]` (add `"eip155-legacy"` only to
+//!    verify legacy transactions), and `network_binding` from
+//!    [`network_binding`] with the chain id, the genesis hash and an
+//!    [`EvmFeeModel`].
+//! 2. Fill an evidence bundle as the [`evidence`] table describes;
+//!    `services/chain-rpc` does it against a node and
+//!    `crates/chain-simulator` does it from simulated state.
+//! 3. Call [`EvmAdapter`] through `oic_adapter_api::ChainAdapter`:
+//!    `build_candidate`, then on each signer `verify_candidate` and
+//!    `signing_payloads`, then `assemble_signed_transaction` with one 65-byte
+//!    `r || s || v` signature. For a stuck transaction use
+//!    `build_fee_replacement` (same nonce, fees bumped by at least 10%).
+//! 4. Observe with `observe`; on OP Stack also call [`l2_settlement`].
+//!
+//! `tests/adapter.rs` covers each step and each refusal by name;
+//! `tests/differential.rs` checks encodings, digests and signer recovery
+//! against `alloy`.
 
 pub mod address;
 pub mod calldata;
@@ -25,19 +46,35 @@ use oic_domain_types::*;
 use serde::Serialize;
 use tx::{Eip1559Tx, EvmTx, RawSignature};
 
+/// `ChainProfile.adapter_id` and `Candidate.adapter_id` of this adapter; a
+/// profile with any other id is refused with `ScopeMismatch`.
 pub const ADAPTER_ID: &str = "evm";
+/// Crate version, reported in the manifest and in every candidate.
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
     concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-v3");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
+///
+///
+/// Enable it in a profile to build and verify EIP-1559 transactions; building
+/// requires it.
 pub const VERSION_TYPE2: &str = "eip1559-type2";
+/// Enable it in a profile to decode, verify and assemble EIP-155 legacy
+/// transactions; the builder never produces them. Test:
+/// `legacy_gated_by_profile`.
 pub const VERSION_LEGACY: &str = "eip155-legacy";
 
+/// `NativeSigningPayload` context for the digest of a type-2 transaction.
 pub const SIGNING_CONTEXT_TYPE2: &str = "evm-type2-eip1559";
+/// `NativeSigningPayload` context for the digest of a legacy transaction.
 pub const SIGNING_CONTEXT_LEGACY: &str = "evm-legacy-eip155";
 
+/// Replacement rule reported in the manifest and in
+/// `ChainAdapter::validity_constraints`: EVM transactions never expire, so a
+/// candidate's `(sender, nonce)` stays reserved until that nonce is consumed
+/// under the profile's finality.
 pub const REPLACEMENT_RULE: &str =
     "EIP-1559 EOA transactions do not expire; replacement shares (sender, nonce); exposure retained until nonce consumed under profile finality";
 
@@ -55,23 +92,50 @@ pub fn verifier_build_hash() -> Hash32 {
 /// Canonically-encoded `native_detail` of a decoded EVM operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EvmNativeDetail {
+    /// [`VERSION_TYPE2`] or [`VERSION_LEGACY`].
     pub tx_type: String,
+    /// Chain id signed into the transaction.
     pub chain_id: u64,
+    /// Sender nonce the transaction consumes.
     pub nonce: u64,
+    /// Priority fee per gas (legacy: the gas price).
     pub max_priority_fee_per_gas: Amount,
+    /// Fee cap per gas (legacy: the gas price).
     pub max_fee_per_gas: Amount,
+    /// Gas limit, bound to the evidence gas estimate.
     pub gas_limit: u64,
+    /// Call target: the recipient for a native transfer, the token contract for
+    /// an ERC-20 transfer.
     pub to: Bytes,
+    /// Wei sent with the call; zero for an ERC-20 transfer.
     pub value: Amount,
+    /// 4-byte calldata selector, `None` for a native transfer.
     pub selector: Option<Bytes>,
+    /// Keccak-256 digest the key signs.
     pub signing_digest: Hash32,
 }
 
 /// The EVM adapter. Stateless.
+///
+///
+/// How to use it: `EvmAdapter` (or `EvmAdapter::new()`) is the whole adapter;
+/// call it through [`oic_adapter_api::ChainAdapter`]. Enrol a profile with
+/// `adapter_id = "evm"`, `accepted_versions` containing [`VERSION_TYPE2`], and
+/// `network_binding` from [`network_binding`]; give it evidence as described
+/// in [`evidence`]. Keys must use `EcdsaSecp256k1Keccak256Prehashed`.
+///
+/// It builds only native transfers and ERC-20 `transfer` to a registered
+/// `Standard` token and refuses everything else with `UnsupportedCapability`
+/// (other calldata, contract creation, access lists, blob and set-code
+/// transactions, proxies, senders with code, outstanding allowances). Tests:
+/// `native_build_verify_sign_round_trip` and `erc20_build_verify_round_trip`
+/// in `tests/adapter.rs`; `tests/differential.rs` checks digests and
+/// signatures against `alloy`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EvmAdapter;
 
 impl EvmAdapter {
+    /// Same as `EvmAdapter` or `EvmAdapter::default()`.
     pub fn new() -> Self {
         EvmAdapter
     }
@@ -113,8 +177,11 @@ pub enum EvmFeeModel {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EvmNetworkBinding {
+    /// EIP-155 chain id every transaction must sign.
     pub chain_id: u64,
+    /// Hash of block 0; evidence must report the same `genesis_hash`.
     pub genesis_hash: Hash32,
+    /// Fee model used for the worst-case fee.
     pub fee_model: EvmFeeModel,
 }
 
@@ -371,8 +438,11 @@ pub fn transfer_call(asset: &AssetKind, recipient: &Address, amount: u128) -> Oi
 /// A call as [`transfer_call`] returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferCall {
+    /// Call target.
     pub to: Address,
+    /// Wei sent with the call.
     pub value: u128,
+    /// Calldata; empty for a native transfer.
     pub data: Vec<u8>,
 }
 
@@ -661,6 +731,12 @@ fn check_low_s(s: &[u8; 32]) -> OicResult<()> {
 }
 
 /// Recover the signing address from a digest and canonical signature.
+///
+///
+/// Refuses with `InvalidSignature` when `s` is above
+/// [`SECP256K1_HALF_ORDER`] (EIP-2), when `r` or `s` is out of range, or when
+/// no key recovers. `verify_signed_transaction` compares the result with the
+/// registered key's address.
 pub fn recover_address(digest: &[u8; 32], sig: &RawSignature) -> OicResult<Address> {
     check_low_s(&sig.s)?;
     let mut rs = [0u8; 64];
@@ -1206,6 +1282,10 @@ impl ChainAdapter for EvmAdapter {
 }
 
 /// Keccak-256 re-export for callers computing `code:` evidence values.
+///
+///
+/// Use it when filling `code:<address>` evidence from `code_bytes:`; the
+/// adapter refuses an ERC-20 whose code does not hash to the `code:` item.
 pub fn code_hash(code: &[u8]) -> [u8; 32] {
     keccak256(code)
 }

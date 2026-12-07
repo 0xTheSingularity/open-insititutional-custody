@@ -47,11 +47,21 @@ pub enum EvidenceCommitment {
 /// One evidence request: everything a source needs to decide which items
 /// the adapter will read for this transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Every object must be on the source's network and `profile` must be the
+/// source's own profile, or the source refuses with `ScopeMismatch` before
+/// it reads the chain.
 pub struct EvidenceRequest {
+    /// The chain profile to read; must be the source's enrolled profile.
     pub profile: ChainProfile,
+    /// The sending wallet.
     pub wallet: ChainWallet,
+    /// The asset being transferred; selects the per-asset items.
     pub asset: Asset,
+    /// The recipient; EVM uses it for the gas estimate, Solana SPL for the
+    /// destination token account.
     pub destination: CounterpartyDestination,
+    /// Which chain view to read.
     pub commitment: EvidenceCommitment,
     /// Amount of the transfer the evidence is for, in base units. EVM
     /// sources estimate gas for exactly this call (the adapter refuses an
@@ -65,7 +75,15 @@ pub struct EvidenceRequest {
 
 /// A chain-state provider. Implementations package state in the item
 /// formats of the pinned adapters (see the module docs).
+///
+/// Implement it for a real RPC client, or use one of the simulator sources
+/// in tests and the local stack. Wrap several providers in
+/// [`CrossCheckedEvidence`] for production-style trust levels.
 pub trait EvidenceSource: Send + Sync {
+    /// Return the evidence bundle for `req`. Refuse requests outside the
+    /// source's profile or network (`ScopeMismatch`), unsupported assets
+    /// (`UnsupportedCapability`) and inputs that make no sense for the chain
+    /// (`InvalidRequest`); never invent a missing item.
     fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle>;
 }
 
@@ -96,6 +114,13 @@ fn evm_address(b: &Bytes, what: &str) -> OicResult<Address> {
 }
 
 /// Evidence from the in-process EVM development simulator.
+///
+/// Wrap a shared simulator and pass it wherever an [`EvidenceSource`] is
+/// expected. Refuses a request for another profile or network and a wallet,
+/// destination or ERC-20 contract that is not a 20-byte address
+/// (`ScopeMismatch`), lookup tables (`InvalidRequest`) and non-EVM assets
+/// (`UnsupportedCapability`). Shown by
+/// `tests/builder.rs::evidence_sources_refuse_foreign_requests_and_fetch_lookup_tables`.
 #[derive(Clone)]
 pub struct EvmSimulatorEvidence(pub Arc<EvmSimulator>);
 
@@ -129,6 +154,13 @@ impl EvidenceSource for EvmSimulatorEvidence {
 }
 
 /// Evidence from the in-process Solana development simulator.
+///
+/// Reads `processed` for `Latest` and `finalized` for `Finalized`. SPL
+/// requests add both associated token accounts and the mint; each requested
+/// lookup table is fetched. Refuses a request for another profile or network
+/// (`ScopeMismatch`), a malformed address and a non-Solana asset
+/// (`UnsupportedCapability`). Shown by
+/// `tests/builder.rs::evidence_sources_refuse_foreign_requests_and_fetch_lookup_tables`.
 #[derive(Clone)]
 pub struct SolanaSimulatorEvidence(pub Arc<SolanaSimulator>);
 
@@ -163,6 +195,9 @@ impl EvidenceSource for SolanaSimulatorEvidence {
 /// Evidence from the in-process Bitcoin development simulator: every
 /// unspent output of the wallet script, at the head (`Latest`) or the depth
 /// finality view (`Finalized`). Refuses lookup tables and non-native assets.
+///
+/// Also refuses a request for another profile or network (`ScopeMismatch`).
+/// Shown by `tests/bitcoin_xrpl.rs`.
 #[derive(Clone)]
 pub struct BitcoinSimulatorEvidence(pub Arc<BitcoinSimulator>);
 
@@ -188,6 +223,9 @@ impl EvidenceSource for BitcoinSimulatorEvidence {
 /// validated ledger; `commitment` only chooses the bundle's anchor.
 /// Refuses lookup tables, non-native assets and a destination that is not
 /// an AccountID (+ tag).
+///
+/// Also refuses a request for another profile or network (`ScopeMismatch`).
+/// Shown by `tests/bitcoin_xrpl.rs`.
 #[derive(Clone)]
 pub struct XrplSimulatorEvidence(pub Arc<XrplSimulator>);
 
@@ -307,6 +345,7 @@ pub struct EvidenceProvider {
     /// endpoints of one provider share one failure domain (RFC 0001 §12.3)
     /// and count once.
     pub provider: String,
+    /// The source this provider answers through.
     pub source: Arc<dyn EvidenceSource>,
 }
 
@@ -344,6 +383,8 @@ pub struct CrossCheckedEvidence {
 }
 
 impl CrossCheckedEvidence {
+    /// Combine `providers`; refuses with `InvalidRequest` unless at least two
+    /// distinct `provider` names are present.
     pub fn new(providers: Vec<EvidenceProvider>) -> OicResult<Self> {
         let distinct: std::collections::BTreeSet<&str> = providers.iter().map(|p| p.provider.as_str()).collect();
         if distinct.len() < 2 {

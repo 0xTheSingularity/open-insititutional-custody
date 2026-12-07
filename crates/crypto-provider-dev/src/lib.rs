@@ -41,6 +41,21 @@
 //! * `advance_protocol` consumes the ledger record, signs, and returns
 //!   [`ProtocolStep::Complete`]; any later advance returns
 //!   [`ProtocolStep::Aborted`].
+//!
+//! ## How to use it
+//!
+//! 1. Create an instance with [`DevSingleKeyProvider::with_os_rng`] for one
+//!    scheme and a 32-byte sealing key.
+//! 2. Run a 1-of-1 [`KeygenCeremony`] with
+//!    `CryptoProvider::generate_distributed_key`, publish the descriptor,
+//!    and load the sealed share with `CryptoProvider::load_share`.
+//! 3. Per payload: `start_signing_session`, then one release message as
+//!    above through `advance_protocol`, then `verify_result`.
+//!
+//! `tests/dev_provider.rs` shows each step, the EVM recovery of a
+//! secp256k1 signature, and the refusals (wrong scheme, replayed release,
+//! failed consume, aborted session). The local stack uses this provider for
+//! its development keys.
 
 mod seal;
 
@@ -54,11 +69,14 @@ use seal::{SealContext, SealingKey};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
+/// `BackendDescriptor.backend_id` of this provider; also bound into every
+/// sealed share, so a share sealed by another backend does not load.
 pub const BACKEND_ID: &str = "dev-single-key";
 /// `PeerMessage.protocol_version` for the single release round.
 pub const PROTOCOL_VERSION: &str = "oic-dev-single-key/1";
 /// Pinned upstream crate versions (as resolved in the workspace `Cargo.lock`).
 pub const PINNED_VERSIONS: &str = "k256=0.13.4;ed25519-dalek=2.2.0;chacha20poly1305=0.10.1";
+/// `BackendDescriptor.security_note`; operator tooling must show it.
 pub const SECURITY_NOTE: &str = "DEVELOPMENT ONLY: single key, NO threshold security. The entire private key lives in one process; \
 compromise of this instance or its sealing key is compromise of the key. Use only for development and conformance testing.";
 
@@ -105,13 +123,26 @@ impl DevSingleKeyProvider {
     /// `Ed25519Pure`) with a 32-byte share-sealing key and an injectable RNG
     /// (used for key generation and sealing nonces).
     pub fn new(scheme: SchemeId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(scheme, SealingKey::new(sealing_key), rng)
+    }
+
+    /// [`Self::new`] with keys sealed by a key-protection backend, such as
+    /// `oic_key_protection_pkcs11`'s token key, so the sealing key never
+    /// enters this process. Keys it seals start with `OICSEAL2` and open only
+    /// through the same backend. The signing key itself is still whole in
+    /// this process while loaded: this is a development provider.
+    pub fn with_key_protection(scheme: SchemeId, sealing: std::sync::Arc<dyn oic_at_rest::KeyProtection>, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(scheme, SealingKey::protected(sealing), rng)
+    }
+
+    fn build(scheme: SchemeId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
         match scheme {
             SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure => {}
             other => return Err(OicError::unsupported(format!("{BACKEND_ID} does not support scheme {other:?}"))),
         }
         Ok(DevSingleKeyProvider {
             scheme,
-            sealing: SealingKey::new(sealing_key),
+            sealing,
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
@@ -123,6 +154,8 @@ impl DevSingleKeyProvider {
         Self::new(scheme, sealing_key, Box::new(OsRng))
     }
 
+    /// The one scheme this instance was created for; sessions and keys of any
+    /// other scheme are refused with `UnsupportedCapability`.
     pub fn scheme(&self) -> SchemeId {
         self.scheme
     }

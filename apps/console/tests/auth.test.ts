@@ -1,3 +1,6 @@
+// Console identity (`src/lib/auth.ts`): bootstrap, lockout, people
+// management, and the custody bridge's capability and vault checks.
+// Run with `npm test` from `apps/console`.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

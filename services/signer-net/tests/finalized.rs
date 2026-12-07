@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use oic_adapter_api::ChainAdapter;
 use oic_approval_verifier::sign_grant;
 use oic_audit::AuditLog;
-use oic_authorization_state::{AuthorityCommand, ReleaseRequest, SystemClock};
+use oic_authorization_state::{AuthorityCommand, ReleaseRequest, ReservationState, SystemClock};
 use oic_canonical_encoding::{domain_hash, sha256};
 use oic_crypto_provider::ProtocolStep;
 use oic_domain_types::*;
@@ -35,17 +35,53 @@ use support::{
     common::{admin_signatures, authority, signer},
     core_id,
 };
+use oic_chain_simulator::{
+    SimClock,
+    solana::{SolanaEvidenceQuery, SolanaSimConfig, SolanaSimulator, parse_tx_id},
+};
+use oic_service_broadcaster::{ChainBroadcaster, ChainClient, Commitment, MemorySubmissionStore, SolanaSimulatorClient, SubmissionStore};
+use oic_service_authority_rpc::LifecycleEndpoint;
+use oic_service_signer_net::settle::{ChainObserver, D2Lifecycle};
 use tokio::time::{Instant, sleep, timeout};
+
+/// Simulator time for evidence freshness on the broadcaster and observers.
+struct SimTime(SimClock);
+impl oic_authorization_state::Clock for SimTime {
+    fn now(&self) -> UnixSeconds {
+        self.0.now()
+    }
+}
+
+fn signed_tx_id(progress: &tokio::sync::watch::Receiver<oic_replicated_authority::runtime::FinalizedSnapshot>, reservation: &ReservationId) -> ChainTxId {
+    progress.borrow().state.authority.reservations[reservation].observed_signature.clone().unwrap().signed_tx_id
+}
 
 fn now() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs())
 }
 
 /// `gateway_signer` also gives signer core-0 the `Gateway` role and admits
-/// channel 12, so that keyless follower can submit to a replica.
-fn live_contract(gateway_signer: bool) -> Contract {
+/// channel 12, so that keyless follower can submit to a replica. With
+/// `chain`, the candidate is built for that Solana simulator: its profile,
+/// its finalized evidence, and a wallet it funded, so the signed transaction
+/// can be broadcast and settle there.
+fn live_contract(gateway_signer: bool, chain: Option<&SolanaSimulator>) -> Contract {
     let clock = now();
     let mut contract = Contract::with_inputs(|inputs| {
+        if let Some(sim) = chain {
+            let profile = sim.profile();
+            let wallet: [u8; 32] = inputs.wallet.address.as_slice().try_into().unwrap();
+            sim.airdrop(&wallet, 10_000_000_000).unwrap();
+            sim.advance_slots(sim.config().finality_depth + 1).unwrap();
+            inputs.key.networks = vec![profile.network_id.clone()];
+            inputs.wallet.chain_profile_id = profile.chain_profile_id.clone();
+            inputs.wallet.network_id = profile.network_id.clone();
+            inputs.asset.network_id = profile.network_id.clone();
+            inputs.destination.network_id = profile.network_id.clone();
+            inputs.intent.chain_profile_id = profile.chain_profile_id.clone();
+            inputs.evidence = sim.evidence(&SolanaEvidenceQuery::finalized()).unwrap();
+            inputs.profile = profile;
+        }
         inputs.intent.created_at = UnixSeconds(clock.0 - 100);
         inputs.built_at = clock;
         inputs.evidence.observed_at = clock;
@@ -122,6 +158,8 @@ fn follower(contract: &Contract, index: usize, floor: FinalizedFloor) -> Followe
         genesis_state: ReplicatedState::default(),
         minimum_floor: floor,
         local_now: now(),
+        // Every replica and keyless follower seals its finalized journal.
+        storage_key: Some(oic_at_rest::AtRestKey::from_bytes([200 + index as u8; 32])),
     }
 }
 
@@ -299,7 +337,7 @@ fn live_simplex_keyless_followers_and_tcp_mpc_gate_one_native_threshold_signatur
     let _cleanup = Cleanup(config.storage_directory().to_owned());
     runtime::Runner::new(config).start(|context| async move {
         timeout(Duration::from_secs(700), async {
-            let contract = Arc::new(live_contract(false));
+            let contract = Arc::new(live_contract(false, None));
             let genesis = contract.fixture.genesis(&contract.committee);
             let floor = FinalizedFloor::at(&genesis);
             let mut commands = contract.fixture.bootstrap();
@@ -441,7 +479,11 @@ async fn post_approval(api: &axum::Router, token: &str, command: &Command) -> ax
 /// `SIGNATURE_OBSERVED`. Signer cores relay MPC rounds over channel 20.
 /// Every submission goes through `Submitter::submit_until`, which resubmits
 /// until the effect is finalized, so the test starts submitting as soon as
-/// the paths are ready, with no settling delay.
+/// the paths are ready, with no settling delay. It then continues through
+/// step 8: a gateway whose observation sequence another gateway took
+/// resubmits at the next one (PR #51 finding 3), the unchanged broadcaster
+/// reaches `FINALIZED_SUCCESS` through `settle::D2Lifecycle`, and a lying
+/// observer's contradicting attestation is ordered as equivocation evidence.
 #[test]
 fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
     struct Cleanup(std::path::PathBuf);
@@ -454,7 +496,8 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
     let _cleanup = Cleanup(config.storage_directory().to_owned());
     runtime::Runner::new(config).start(|context| async move {
         timeout(Duration::from_secs(900), async {
-            let contract = Arc::new(live_contract(true));
+            let sim = Arc::new(SolanaSimulator::new(SolanaSimConfig::with_seed([12; 32]), SimClock::new(now())).unwrap());
+            let contract = Arc::new(live_contract(true, Some(&sim)));
             let fixture = &contract.fixture;
             let genesis = fixture.genesis(&contract.committee);
             let floor = FinalizedFloor::at(&genesis);
@@ -586,6 +629,122 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
                 assert_eq!(events.iter().filter(|event| event.body.action == "signer.share_released").count(), 1);
             }
             println!("D2 lifecycle Reserve -> Release -> FROST -> RecordSignature finalized on all replicas from a gateway submission");
+
+            // PR #51 finding 3: another gateway takes this family's next
+            // observation sequence while this gateway's finalized view still
+            // lags behind it. The lagging gateway's observation is refused at
+            // that sequence; once its view catches up it must see that the
+            // slot holds the other observation and resubmit at the next one,
+            // not report success for an observation that was never ordered.
+            let family = body.operation_family_id.clone();
+            let tx_id = signed.signed.chain_tx_id.clone();
+            let submitted_by = |source: &str| ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked(source), at: now() };
+            let (theirs, ours) = (submitted_by("other-gateway"), submitted_by("lagging-gateway"));
+            let identity = |observation: &ChainObservation| oic_replicated_authority::observation_identity(&body.candidate_id, observation).unwrap();
+            let (lag, lagging_view) = tokio::sync::watch::channel(progress.borrow().clone());
+            let lagging = Arc::new(D2Lifecycle::new(
+                Submitter::Gateway(client.clone()), lagging_view, vec![], fixture.executor.registry.settlement.clone().unwrap(),
+                Arc::new(MemorySubmissionStore::new()), Duration::from_secs(60),
+            ).unwrap());
+            let other_family = family.clone();
+            Submitter::Gateway(client.clone())
+                .submit_until(
+                    vec![Command::RecordObservation { family_id: family.clone(), candidate_id: body.candidate_id.clone(), sequence: 1, observation: theirs.clone(), attestations: vec![] }],
+                    &progress,
+                    move |state| state.observations.get(&other_family).is_some_and(|log| log.applied() >= 1),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            let (racer, race_family, race_candidate, race_observation) = (lagging.clone(), family.clone(), body.candidate_id.clone(), ours.clone());
+            let racing = tokio::task::spawn_blocking(move || racer.record_observation(&race_family, &race_candidate, race_observation));
+            sleep(Duration::from_secs(3)).await;
+            let mut replica_view = progress.clone();
+            let catch_up = tokio::spawn(async move {
+                loop {
+                    let snapshot = replica_view.borrow_and_update().clone();
+                    if lag.send(snapshot).is_err() || replica_view.changed().await.is_err() { break; }
+                }
+            });
+            assert_eq!(racing.await.unwrap().unwrap(), LifecycleState::Submitted);
+            catch_up.abort();
+            let entries = progress.borrow().state.observations[&family].entries.clone();
+            assert_eq!(entries, vec![identity(&theirs), identity(&ours)], "the lagging gateway's observation was ordered at the next sequence");
+            println!("a gateway whose observation sequence was taken by another gateway resubmitted at the next sequence");
+
+            // RFC 0003 §5 step 8 in D2 (gap 0003-02): the unchanged broadcaster
+            // hands the signed bytes to the chain and orders what it sees
+            // through the D2 committee. Three pinned observers read the chain
+            // through their own sources; observer-2 alone uses "provider-2".
+            let profile = fixture.profile.clone();
+            let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_solana::SolanaAdapter);
+            let liar = EvidenceSourceId::unchecked("provider-2");
+            let clients: [Arc<dyn ChainClient>; 3] = [
+                Arc::new(SolanaSimulatorClient::new(sim.clone())),
+                Arc::new(SolanaSimulatorClient::with_sources(sim.clone(), vec![EvidenceSourceId::unchecked("provider-1a"), EvidenceSourceId::unchecked("provider-1b")]).unwrap()),
+                Arc::new(SolanaSimulatorClient::with_sources(sim.clone(), vec![liar.clone()]).unwrap()),
+            ];
+            let observers = clients.iter().enumerate().map(|(index, chain)| {
+                Arc::new(ChainObserver::new(
+                    support::common::observer_id(index as u8), support::common::observer_key(index as u8), signer::inst(), signer::env_id(),
+                    profile.clone(), adapter.clone(), chain.clone(), Arc::new(SimTime(sim.clock().clone())),
+                ).unwrap())
+            }).collect();
+            let store: Arc<dyn SubmissionStore> = Arc::new(MemorySubmissionStore::new());
+            let trust = fixture.executor.registry.settlement.clone().unwrap();
+            let lifecycle = Arc::new(D2Lifecycle::new(Submitter::Gateway(client.clone()), progress.clone(), observers, trust.clone(), store.clone(), Duration::from_secs(60)).unwrap());
+            let (chain, sim2, lifecycle2, family2, candidate, profile2, adapter2) =
+                (clients[0].clone(), sim.clone(), lifecycle.clone(), family.clone(), materials.candidate.clone(), profile.clone(), adapter.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut broadcaster = ChainBroadcaster::new(lifecycle2, store, Arc::new(SimTime(sim2.clock().clone())));
+                broadcaster.register_network(profile2.clone(), adapter2, chain).unwrap();
+                assert_eq!(broadcaster.submit(&family2, &candidate, &signed, &profile2.chain_profile_id).unwrap().lifecycle, LifecycleState::Submitted);
+                sim2.advance_slot().unwrap();
+                assert_eq!(broadcaster.poll(&family2).unwrap(), LifecycleState::Included);
+                sim2.advance_slots(sim2.config().finality_depth).unwrap();
+                assert_eq!(broadcaster.poll(&family2).unwrap(), LifecycleState::FinalizedSuccess);
+            }).await.unwrap();
+            wait_for(|| replicas.iter().all(|host| host.runtime().progress.borrow().state.authority.families[&family].lifecycle == LifecycleState::FinalizedSuccess)).await;
+            let IntentOperation::AssetTransfer { amount_base_units, .. } = &fixture.built.package.intent.operation;
+            for state in replicas.iter().map(|host| host.runtime().progress.borrow().state.clone()).chain([progress.borrow().state.clone()]) {
+                let record = &state.authority.reservations[&body.budget_reservation_id];
+                assert!(matches!(record.state, ReservationState::Settled { success: true, .. }), "settled on every replica");
+                assert_eq!(state.observations[&family].applied(), 5, "two racing Submitted, then the broadcaster's Submitted, Included, Finalized, each once");
+                assert_eq!(state.observations[&family].settlements.len(), 3, "all three observers attested finality");
+                assert!(state.authority.ledger.iter().any(|entry| entry.amount == *amount_base_units), "settled outflow charged like D1");
+            }
+            let beneficiary: [u8; 32] = fixture.built.package.destination.address.as_slice().try_into().unwrap();
+            assert_eq!(sim.lamports(&beneficiary) as u128, amount_base_units.0);
+            println!("D2 broadcaster observations ordered to FINALIZED_SUCCESS on all replicas with a 3-of-3 observer attestation (threshold 2)");
+
+            // Observer-2's provider now lies that the transaction failed. The
+            // honest observers refuse to sign it, so it never settles, and
+            // observer-2's contradicting signature becomes ordered evidence.
+            let tx_id = signed_tx_id(&progress, &body.budget_reservation_id);
+            let honest = adapter.observe(&tx_id, &profile, &clients[2].evidence_for_tx(&liar, &tx_id, Commitment::Finalized).unwrap()).unwrap();
+            let ChainObservation::Finalized { state: finalized_at, fee_paid, .. } = &honest else { panic!("{honest:?}") };
+            sim.set_lie(&liar, parse_tx_id(&tx_id).unwrap(), oic_adapter_solana::evidence::TxObservation {
+                slot: finalized_at.height,
+                block_hash: finalized_at.hash.clone(),
+                commitment: finalized_at.commitment.clone(),
+                success: false,
+                fee: fee_paid.0 as u64,
+                account_funding: 0,
+                err: Some("observer-2's provider lies".into()),
+            }).unwrap();
+            let lie = adapter.observe(&tx_id, &profile, &clients[2].evidence_for_tx(&liar, &tx_id, Commitment::Finalized).unwrap()).unwrap();
+            assert!(oic_replicated_authority::settlements_conflict(&honest, &lie));
+            let (lifecycle2, family2, candidate_id) = (lifecycle.clone(), family.clone(), body.candidate_id.clone());
+            let refused = tokio::task::spawn_blocking(move || lifecycle2.record_observation(&family2, &candidate_id, lie)).await.unwrap();
+            assert_eq!(refused.unwrap_err().code, ErrorCode::UnverifiableTransaction, "two honest observers refuse the lie");
+            wait_for(|| replicas.iter().all(|host| host.runtime().progress.borrow().state.authority.families[&family].quarantined)).await;
+            for state in replicas.iter().map(|host| host.runtime().progress.borrow().state.clone()) {
+                let [evidence] = state.observer_equivocations.as_slice() else { panic!("one equivocation expected") };
+                assert_eq!(evidence.verify(&trust, &signer::inst(), &signer::env_id()).unwrap(), support::common::observer_id(2));
+                assert!(matches!(state.authority.reservations[&body.budget_reservation_id].state, ReservationState::Settled { success: true, .. }));
+                assert_eq!(state.observations[&family].applied(), 5, "the lie was never ordered");
+            }
+            println!("observer-2's contradicting finality attestation ordered as equivocation evidence; family quarantined on every replica");
 
             let _ = stop_serving.send(());
             let _ = stop_relay.send(());
