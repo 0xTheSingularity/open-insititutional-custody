@@ -140,16 +140,19 @@ impl<S: AuthorityStore> Api<S> {
             _ => return Err(OicError::invalid_request("the chain has no symbol for this token; type one (1 to 32 characters)")),
         };
         let asset = Asset { asset_id: asset_id.clone(), network_id: facts.network_id.clone(), asset: facts.asset.clone(), decimals: facts.decimals, symbol, behavior: facts.behavior };
+        if let Some(active) = self.coordinator.authority().active_policy()? {
+            self.check_mainnet_floor(&active, Some(&asset))?;
+        }
+        // Read the enrollment before the uniqueness checks: an asset that
+        // activates after this read moves the epoch, so this proposal is
+        // rejected at activation instead of enrolling a duplicate.
+        let mut next = self.material_enrollment()?;
         if let Some(existing) = self.enrolled_identity(&asset.network_id, &asset.asset)? {
             return Err(OicError::new(ErrorCode::Conflict, format!("this token is already enrolled as {existing}")));
         }
         if self.asset_entries()?.iter().any(|e| e.asset.asset_id == asset_id || (e.asset.network_id == asset.network_id && e.asset.asset == asset.asset)) {
             return Err(OicError::new(ErrorCode::Conflict, "an asset with this id or chain identity is enrolled or proposed"));
         }
-        if let Some(active) = self.coordinator.authority().active_policy()? {
-            self.check_mainnet_floor(&active, Some(&asset))?;
-        }
-        let mut next = self.material_enrollment()?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
         next.assets.insert(asset_hash(&asset)?);
         next.administrative_signatures.clear();
@@ -234,7 +237,8 @@ impl<S: AuthorityStore> Api<S> {
     /// disagree; then the reconciler journals the asset. A repeat after a
     /// lost acknowledgement finds the asset recorded by this proposal and
     /// completes; a proposal built on an enrollment that has since moved is
-    /// rejected (propose the asset again), as is one whose asset the active
+    /// rejected (propose the asset again), as is one whose token is already
+    /// enrolled under another asset id, and one whose asset the active
     /// policy would cover below the mainnet floor. The caller persists the
     /// returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
@@ -250,6 +254,12 @@ impl<S: AuthorityStore> Api<S> {
             let current = self.material_enrollment()?;
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || !current.assets.is_subset(&enrollment.assets) {
                 return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose the asset again", current.enrollment_epoch.0) });
+            }
+            // Every activation replaces the enrollment in the same commit as
+            // its asset record, so the records read after `current` are the
+            // ones the conditional commit below is checked against.
+            if let Some(existing) = self.enrolled_identity(&asset.network_id, &asset.asset)? {
+                return Ok(ProposalState::Rejected { reason: format!("this token is already enrolled as {existing}") });
             }
             if let Some(active) = self.coordinator.authority().active_policy()? {
                 if let Err(e) = self.check_mainnet_floor(&active, Some(asset)) {
