@@ -138,7 +138,7 @@ impl Stack {
             for entry in state.read_dir().map_err(io)? {
                 let name = entry.map_err(io)?.file_name();
                 let name = name.to_string_lossy();
-                if !["key-ceremony.json", "scan-anchors.json", "process.lock"].contains(&name.as_ref())
+                if !["key-ceremony.json", "scan-anchors.json", "process.lock", provision::BOOTSTRAP_LOCK].contains(&name.as_ref())
                     && !name.starts_with("incomplete-bootstrap-")
                 {
                     residue = true;

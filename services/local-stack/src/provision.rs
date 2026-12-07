@@ -640,7 +640,7 @@ fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
     }
     for entry in state.read_dir().map_err(io)? {
         let name = entry.map_err(io)?.file_name();
-        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", "provisioned.json"].iter().any(|k| name == *k)
+        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", BOOTSTRAP_LOCK, "provisioned.json"].iter().any(|k| name == *k)
             || name.to_string_lossy().starts_with("incomplete-bootstrap-");
         if !keep {
             std::fs::rename(state.join(&name), aside.join(&name)).map_err(io)?;
@@ -650,6 +650,20 @@ fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
     eprintln!("Moved an unfinished bootstrap aside to {}; the key ceremony and scan anchors stay in place.", aside.display());
     Ok(())
 }
+
+/// Take the exclusive `state/bootstrap.lock`; refuse when another
+/// bootstrap holds it. The lock is released when the file is dropped.
+fn bootstrap_lock(state: &Path) -> OicResult<std::fs::File> {
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(state.join(BOOTSTRAP_LOCK)).map_err(io)?;
+    file.try_lock_exclusive()
+        .map_err(|_| OicError::new(ErrorCode::AuthorityUnavailable, "another bootstrap of this state directory is running; wait for it to finish"))?;
+    Ok(file)
+}
+
+/// The file a live bootstrap locks for its whole run.
+pub(crate) const BOOTSTRAP_LOCK: &str = "bootstrap.lock";
 
 /// Rename one file; across filesystems, copy it (keeping its mode), sync
 /// the copy, then remove the source.
@@ -677,6 +691,11 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     if handoff_real.starts_with(&state_real) || state_real.starts_with(&handoff_real) {
         return Err(OicError::invalid_request("handoff and server-state directories must be disjoint"));
     }
+    // Hold `bootstrap.lock` until this returns, so a second bootstrap of
+    // the same state refuses instead of mistaking this one's
+    // provisioned.json for an abandoned run and moving its stores aside.
+    // (`start` never locks an unfinished install: it checks ready.json first.)
+    let _bootstrap = bootstrap_lock(state)?;
     if state.join("ready.json").exists() {
         return Err(OicError::invalid_request("bootstrap never reruns on an existing installation"));
     }
@@ -835,5 +854,21 @@ mod tests {
         assert_eq!(handoff.read_dir().unwrap().count(), 0, "the handoff directory is empty again");
         assert!(!state.join("provisioned.json").exists() && !state.join("authority.json").exists());
         assert!(state.join(crate::testnet::CEREMONY_FILE).exists(), "the key ceremony stays");
+    }
+
+    /// Codex finding on PR #83: while one live bootstrap runs, a second one
+    /// must refuse before touching its files.
+    #[test]
+    fn a_second_bootstrap_refuses_while_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, handoff) = (dir.path().join("state"), dir.path().join("handoff"));
+        private_directory(&state).unwrap();
+        std::fs::write(state.join("provisioned.json"), "{}").unwrap();
+        let running = bootstrap_lock(&state).unwrap();
+        let err = bootstrap_live(&state, &handoff, ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes(), NetworkKind::Testnet).unwrap_err();
+        assert!(err.detail.contains("another bootstrap"), "{}", err.detail);
+        assert!(state.join("provisioned.json").exists(), "nothing was moved aside");
+        drop(running);
+        assert!(bootstrap_lock(&state).is_ok(), "the lock is free once the first bootstrap ends");
     }
 }
