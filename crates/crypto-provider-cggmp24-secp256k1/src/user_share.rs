@@ -8,7 +8,8 @@
 //! exact cggmp24 0.7.0 release is done.
 //!
 //! A user's key for one scheme (`EcdsaSecp256k1Keccak256Prehashed` for EVM,
-//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH) is
+//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH,
+//! `EcdsaSecp256k1Sha256Prehashed` for Cosmos) is
 //! `X_u = A_u + X_net + tau_u*G`:
 //!
 //! * `a_u = H_c("SW/share/v1" || c || root_id || s)`, held only by the user
@@ -19,8 +20,8 @@
 //!
 //! `H_c` is SHA-512 over `lp(tag) || lp(c) || lp(field)...`
 //! ([`oic_crypto_provider::length_prefixed`]) reduced mod the group order,
-//! and `c` is [`curve_id`] of the scheme (`secp256k1/keccak256` or
-//! `secp256k1/sha256d`), so the two ECDSA schemes get different user shares
+//! and `c` is [`curve_id`] of the scheme (`secp256k1/keccak256`,
+//! `secp256k1/sha256d` or `secp256k1/sha256`), so the ECDSA schemes get different user shares
 //! and tweaks from the same share secret.
 //!
 //! ## Signing: cggmp24 n-of-n signing over an ad-hoc additive set
@@ -133,12 +134,14 @@ type P = Point<Curve>;
 // ---------------------------------------------------------------------------
 
 /// The curve id `c` of the derivations for one secp256k1 scheme:
-/// `secp256k1/keccak256` (EVM) or `secp256k1/sha256d` (Bitcoin P2WPKH).
+/// `secp256k1/keccak256` (EVM), `secp256k1/sha256d` (Bitcoin P2WPKH) or
+/// `secp256k1/sha256` (Cosmos SDK).
 /// Any other scheme is refused with `UnsupportedCapability`.
 pub fn curve_id(scheme: SchemeId) -> OicResult<&'static str> {
     match scheme {
         SchemeId::EcdsaSecp256k1Keccak256Prehashed => Ok("secp256k1/keccak256"),
         SchemeId::EcdsaSecp256k1Sha256dPrehashed => Ok("secp256k1/sha256d"),
+        SchemeId::EcdsaSecp256k1Sha256Prehashed => Ok("secp256k1/sha256"),
         other => Err(OicError::unsupported(format!("{} has no user share for {other:?}", crate::BACKEND_ID))),
     }
 }
@@ -1098,8 +1101,9 @@ impl Cggmp24UserSigner {
     }
 
     /// Combine every party's partial signature (each a signed round-4
-    /// message, after this signer released its own) into a 65-byte
-    /// `r || s || recid` low-s signature verified with `k256` under the
+    /// message, after this signer released its own) into a low-s signature
+    /// of [`crate::signature_len`] bytes (`r || s || recid`, or `r || s`
+    /// for Cosmos) verified with `k256` under the
     /// address key. As on a validator ([`CryptoProvider::aggregate`]), each
     /// partial is first checked against its sender's signed round-3 values;
     /// a bad one fails with `MisbehavingParticipant` naming exactly its

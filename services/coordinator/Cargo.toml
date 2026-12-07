@@ -24,6 +24,7 @@ parking_lot = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+oic-adapter-cosmos = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-approval-verifier = { workspace = true }
