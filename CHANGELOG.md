@@ -133,6 +133,17 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
   signature verdicts, and `reference.py` checks them independently. Not
   audited.
+- Super wallet: `oic_user_share::exit::derive_exit_key` derives an exit key
+  for the `evm`, `bitcoin` and `solana` families from the share secret `s`:
+  HKDF-SHA256 with `s`, the root id as salt and `singularity/exit/v1/`
+  followed by the family as info. Delegates and network key shares never
+  carry `s`. `tests/vectors/exit_keys.json` pins 9 keys, and `reference.py`
+  checks them independently. Not audited.
+- Super wallet: `oic_user_share::secp256k1::account_key` gives a user's
+  secp256k1 key `X_u = A_u + X_net + tau_u*G` from public points, and
+  `oic_user_share::address` gives its EVM address and Bitcoin P2WPKH
+  program. `tests/vectors/secp256k1_account_keys.json` pins 4 accounts.
+  Not audited.
 - Super wallet: `oic-crypto-provider-cggmp24-secp256k1` signs under a user's
   `X_u` with the user and any `t` or more validators (module `user_share`):
   user registration, one auxiliary-info run per user, and
