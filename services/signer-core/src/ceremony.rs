@@ -374,15 +374,19 @@ impl SignerCore {
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(rejected(ErrorCode::InvalidRequest));
         }
-        // A share staged by a refresh that did not finish before a restart
-        // can still be installed: keep per-user deals frozen until it is
-        // (`resume_refresh`) or discarded (`discard_staged_refresh`).
+        // A share staged or published by a refresh that did not finish before
+        // a restart can still be installed: keep per-user deals frozen until
+        // it is (`resume_refresh`) or discarded (`discard_staged_refresh`).
         for entry in std::fs::read_dir(&key_store).map_err(|_| rejected(ErrorCode::InvalidRequest))? {
             let dir = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.path();
-            if dir.extension().is_some_and(|e| e == "staged") {
-                let bytes = std::fs::read(dir.join("descriptor.bin")).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                let staged: KeyDescriptor = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-                provider.hold_refresh_freeze(&staged.key_id, staged.key_epoch);
+            let Ok(bytes) = std::fs::read(dir.join("descriptor.bin")) else { continue };
+            let stored: KeyDescriptor = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+            // A staged share, or a published epoch newer than the loaded key
+            // (a crash between publish and load), can still be installed.
+            let staged = dir.extension().is_some_and(|e| e == "staged");
+            let published_ahead = provider.key_descriptor(&stored.key_id).is_ok_and(|loaded| stored.key_epoch > loaded.key_epoch);
+            if staged || published_ahead {
+                provider.hold_refresh_freeze(&stored.key_id, stored.key_epoch);
             }
         }
         self.ceremonies = Some(CeremonyKeys { provider, key_store });

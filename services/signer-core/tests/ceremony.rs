@@ -500,6 +500,22 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     let deal = user.rotation_deal(&next, &view, &mut rng).unwrap();
     let frozen = members[1].provider.accept_user_deal(&key_id, &deal.public, &deal.shares[&pid(2)]).unwrap_err();
     assert_eq!(frozen.code, ErrorCode::ResourceConflict);
+    // A crash on node-0 after publishing epoch 2 but before loading it
+    // restarts on epoch 1 with epoch 2 published beside it: deals stay
+    // frozen there too, since that epoch can still be installed.
+    let restarted = member(dir.path(), &sol, &world, 0, Some(share(0)));
+    let (published, _) = ceremony_key_paths(&members[0].keys, &key_id, Epoch(2));
+    let (target, _) = ceremony_key_paths(&restarted.keys, &key_id, Epoch(2));
+    std::fs::DirBuilder::new().mode(0o700).create(target.parent().unwrap()).unwrap();
+    for entry in std::fs::read_dir(published.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), target.parent().unwrap().join(entry.file_name())).unwrap();
+    }
+    let _restarted_core = core(dir.path(), &world, &roster, &admins, 0, &restarted, "published");
+    let view0 = restarted.provider.register_user(&key_id, &user.register(&root, &mut rng).unwrap()).unwrap();
+    let deal0 = user.rotation_deal(&next, &view0, &mut rng).unwrap();
+    let frozen0 = restarted.provider.accept_user_deal(&key_id, &deal0.public, &deal0.shares[&pid(1)]).unwrap_err();
+    assert_eq!(frozen0.code, ErrorCode::ResourceConflict, "a published, unloaded epoch keeps deals frozen after a restart");
     // A core with nothing staged has nothing to resume.
     assert_eq!(cores[0].core.resume_refresh(&key_id, Epoch(2)).unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(cores[1].core.resume_refresh(&key_id, Epoch(2)).unwrap(), new);
