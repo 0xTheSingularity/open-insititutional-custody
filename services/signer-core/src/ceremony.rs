@@ -129,7 +129,10 @@ pub enum CeremonyStatus {
     Running,
     /// Every participant reported this descriptor; the key is stored and loaded.
     Complete(Box<KeyDescriptor>),
-    /// This core gave up; nothing was stored.
+    /// This core gave up. A share may still be staged, or even published
+    /// and loaded (for example after a completion-journal failure), so
+    /// `Aborted` alone never makes `discard_staged_refresh` safe; follow
+    /// the recovery steps in docs/share-refresh-and-repair.md.
     Aborted,
 }
 
