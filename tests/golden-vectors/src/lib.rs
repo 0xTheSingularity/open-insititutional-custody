@@ -164,6 +164,49 @@ pub struct NativeVector {
     pub differential: String,
 }
 
+/// One super wallet derivation vector (`vectors/super-wallet.json`; not
+/// audited; never use with real funds).
+///
+/// Use: an independent implementation of the super wallet user share
+/// derives, from `canonical_address` and `share_secret_hex`, every other
+/// field and compares hex strings. The conformance test
+/// `super_wallet_vectors_match_an_independent_derivation` does this with
+/// SHA-256, SHA-512 and curve25519 arithmetic only, and the generator
+/// builds the file with the real `oic-crypto-provider` and
+/// `oic-crypto-provider-frost-ed25519` functions. Scalars are 32-byte
+/// little-endian; points are compressed Edwards-Y; `H_c(tag, fields)` is
+/// `SHA-512(lp(tag) || lp("ed25519") || lp(field)...)` reduced mod the group
+/// order, with `lp` a 4-byte big-endian length prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperWalletVector {
+    /// Unique name of the case within the file.
+    pub name: String,
+    /// The enrollment wallet `W`'s canonical address (EVM lowercase `0x`
+    /// hex, Solana base58).
+    pub canonical_address: String,
+    /// `passkey-prf` (32-byte PRF output) or `wallet-signature` (the
+    /// deterministic signature of the enrollment message).
+    pub share_source: String,
+    /// The share secret `s` the source produced, hex.
+    pub share_secret_hex: String,
+    /// `SHA-256("SW/root/v1" || canonical_address)`.
+    pub root_id_hex: String,
+    /// `SHA-256("SW/prf/v1" || root_id)`.
+    pub prf_salt_hex: String,
+    /// `a_u = H_c("SW/share/v1", root_id, share_secret)`.
+    pub a_u_hex: String,
+    /// `A_u = a_u*G`.
+    pub user_point_hex: String,
+    /// `tau_u = H_c("SW/tweak/v1", root_id)`.
+    pub tau_u_hex: String,
+    /// `tau_u*G`.
+    pub tau_point_hex: String,
+    /// An example network key `X_net` (a fixed test point).
+    pub network_key_hex: String,
+    /// `X_u = A_u + X_net + tau_u*G`, the user's address key.
+    pub address_key_hex: String,
+}
+
 /// Re-derived content of a domain vector, returned by [`compute`]. Compare
 /// each field with the matching [`DomainVector`] field.
 #[derive(Clone, Debug, PartialEq, Eq)]

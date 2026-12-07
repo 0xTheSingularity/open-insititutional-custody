@@ -246,6 +246,115 @@ impl NativeNonceSlot {
         buf.extend_from_slice(&self.nonce.to_be_bytes());
         sha256(&buf).to_hex()
     }
+
+    /// The replay slot a verified transaction spends, read from the
+    /// adapter's resource claims (`VerifiedOperation::claims.resources`).
+    ///
+    /// Use: a signer calls this on the resources its own pinned adapter
+    /// derived from the native bytes, never on values a coordinator supplies,
+    /// and passes the result as [`UserParty::nonce_slot`]. The claims must
+    /// hold exactly one resource; none or several is
+    /// [`ErrorCode::UnsupportedCapability`], because a user session binds one
+    /// operation to one slot. The mapping is injective per resource kind:
+    ///
+    /// | Resource | `account` | `nonce` |
+    /// |---|---|---|
+    /// | `EvmNonce` | `0x` + hex sender | nonce |
+    /// | `SolanaBlockhash` | base58 fee payer `@` base58 blockhash | 0 |
+    /// | `SolanaDurableNonce` | base58 nonce account `/` base58 nonce value | 0 |
+    /// | `XrplSequence`, `AptosSequence`, `CosmosSequence` | hex account | sequence |
+    /// | `SuiObject` | hex object id | version |
+    /// | `BitcoinUtxo` | hex txid | vout |
+    ///
+    /// A Solana transaction in recent-blockhash mode has no nonce, so its
+    /// slot is the `(fee payer, blockhash)` pair: a fee bump with the same
+    /// blockhash is the same slot; the same operation with a new blockhash
+    /// is a second slot and is refused by the ledger, and so is a different
+    /// operation with the same fee payer and blockhash.
+    ///
+    /// ```
+    /// use oic_crypto_provider::NativeNonceSlot;
+    /// use oic_domain_types::*;
+    /// let slot = NativeNonceSlot::from_resources(&[NativeResource::EvmNonce {
+    ///     network_id: NetworkId::unchecked("evm-1"),
+    ///     sender: Bytes(vec![0xab; 20]),
+    ///     nonce: 9,
+    /// }])
+    /// .unwrap();
+    /// assert_eq!((slot.account.as_str(), slot.nonce), ("0xabababababababababababababababababababab", 9));
+    /// assert!(NativeNonceSlot::from_resources(&[]).is_err());
+    /// ```
+    pub fn from_resources(resources: &[NativeResource]) -> OicResult<NativeNonceSlot> {
+        let [resource] = resources else {
+            return Err(OicError::unsupported(format!(
+                "a user-share session spends exactly one native replay slot; the transaction claims {} resources",
+                resources.len()
+            )));
+        };
+        let b58 = |b: &Bytes| bs58::encode(b.as_slice()).into_string();
+        let (network, account, nonce) = match resource {
+            NativeResource::EvmNonce { network_id, sender, nonce } => (network_id, format!("0x{}", sender.to_hex()), *nonce),
+            NativeResource::SolanaBlockhash { network_id, fee_payer, blockhash } => (network_id, format!("{}@{}", b58(fee_payer), b58(blockhash)), 0),
+            NativeResource::SolanaDurableNonce { network_id, nonce_account, nonce_value } => {
+                (network_id, format!("{}/{}", b58(nonce_account), b58(nonce_value)), 0)
+            }
+            NativeResource::XrplSequence { network_id, account, sequence } => (network_id, account.to_hex(), u64::from(*sequence)),
+            NativeResource::AptosSequence { network_id, sender, sequence } => (network_id, sender.to_hex(), *sequence),
+            NativeResource::CosmosSequence { network_id, account, sequence } => (network_id, account.to_hex(), *sequence),
+            NativeResource::SuiObject { network_id, object_id, version } => (network_id, object_id.to_hex(), *version),
+            NativeResource::BitcoinUtxo { network_id, txid, vout } => (network_id, txid.to_hex(), u64::from(*vout)),
+        };
+        Ok(NativeNonceSlot { network: network.clone(), account, nonce })
+    }
+}
+
+/// Prefix of a user key descriptor's `recovery_profile`; the network key id
+/// follows it (see [`user_key_descriptor`]).
+pub const USER_KEY_PROFILE_PREFIX: &str = "sw-user-share/v1;network-key=";
+
+/// The [`KeyDescriptor`] of a user's super wallet key under the network key
+/// `network`: the descriptor a chain wallet, an envelope and a material
+/// enrollment name for this user.
+///
+/// Use: a signer builds it with the address key its backend returns from
+/// [`crate::CryptoProvider::user_address_key`] (for example
+/// `oic_signer::Signer::load_user_key`), and the administrative quorum
+/// enrolls its `key_descriptor_hash` like any other key. Fields: `key_id` is
+/// [`UserKeyId::key_id`]; `public_key` is `X_u`; `recovery_profile` is
+/// [`USER_KEY_PROFILE_PREFIX`] followed by the network key id, so the
+/// enrollment commits to the network key; everything else (epoch, backend,
+/// participants, threshold, institution, environment, networks) is the
+/// network key's, because the same validators co-sign. Refuses
+/// (`ScopeMismatch`) a user scheme or address key scheme other than the
+/// network key's scheme.
+pub fn user_key_descriptor(network: &KeyDescriptor, user: &UserKeyId, address_key: PublicKey) -> OicResult<KeyDescriptor> {
+    if user.scheme != network.scheme || address_key.scheme != network.scheme {
+        return Err(OicError::scope("user key scheme differs from the network key scheme"));
+    }
+    Ok(KeyDescriptor {
+        key_id: user.key_id(),
+        key_epoch: network.key_epoch,
+        scheme: network.scheme,
+        public_key: address_key,
+        backend_id: network.backend_id.clone(),
+        backend_commit: network.backend_commit.clone(),
+        participants: network.participants.clone(),
+        threshold: network.threshold,
+        institution_id: network.institution_id.clone(),
+        environment_id: network.environment_id.clone(),
+        networks: network.networks.clone(),
+        recovery_profile: format!("{USER_KEY_PROFILE_PREFIX}{}", network.key_id),
+    })
+}
+
+/// The network key id a user key descriptor names, or `None` when
+/// `descriptor` is not one ([`user_key_descriptor`] builds them).
+///
+/// Use: a node that finds a user key in an envelope looks up the roster
+/// committee of the returned network key, because that committee co-signs.
+pub fn user_key_network(descriptor: &KeyDescriptor) -> Option<KeyId> {
+    UserKeyId::parse(&descriptor.key_id).ok()?;
+    KeyId::new(descriptor.recovery_profile.strip_prefix(USER_KEY_PROFILE_PREFIX)?)
 }
 
 /// The participant id of the user party for `root_id`: `sw-user:<root hex>`.
