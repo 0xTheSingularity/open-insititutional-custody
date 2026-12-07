@@ -21,7 +21,7 @@
 //! #     purposes: vec![], max_amount_per_operation: Amount(100), max_native_fee_per_operation: Amount(10),
 //! #     rolling_limits: vec![], required_approvals: 2, approval_roles: vec![], exclude_proposer: true,
 //! #     operating_window: None, vault_tiers: vec![], rolling_native_fee_limits: vec![],
-//! #     allowed_authenticator_aaguids: vec![] };
+//! #     allowed_authenticator_aaguids: vec![], approval_tiers: vec![] };
 //! # let before = PolicyBundle { policy_id: PolicyId::unchecked("p"), policy_epoch: Epoch(1),
 //! #     institution_id: InstitutionId::unchecked("i"), environment_id: EnvironmentId::unchecked("e"),
 //! #     rules: vec![rule], denied_destinations: vec![], denied_assets: vec![], max_evidence_age_seconds: 60,
@@ -100,6 +100,14 @@ fn limits_widen(before: &[ExposureLimit], after: &[ExposureLimit]) -> bool {
     before.iter().any(|b| !after.iter().any(|a| a.window_seconds == b.window_seconds && a.max_outflow_base_units <= b.max_outflow_base_units))
 }
 
+/// Approval tiers widen when some amount needs fewer approvals after the
+/// change. The requirement only steps up just above a threshold, so checking
+/// zero and one past every threshold of either rule covers every amount.
+fn tiers_widen(b: &PolicyRule, a: &PolicyRule) -> bool {
+    let steps = b.approval_tiers.iter().chain(&a.approval_tiers).map(|t| Amount(t.above_base_units.0.saturating_add(1)));
+    std::iter::once(Amount::ZERO).chain(steps).any(|amount| a.required_approvals_for(amount) < b.required_approvals_for(amount))
+}
+
 fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
     let p = |f: &str| format!("rules[{}].{f}", a.rule_id);
     push(out, p("vaults"), &b.vaults, &a.vaults, scope_widens(&b.vaults, &a.vaults));
@@ -124,6 +132,7 @@ fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
         limits_widen(&b.rolling_native_fee_limits, &a.rolling_native_fee_limits),
     );
     push(out, p("required_approvals"), &b.required_approvals, &a.required_approvals, a.required_approvals < b.required_approvals);
+    push(out, p("approval_tiers"), &b.approval_tiers, &a.approval_tiers, tiers_widen(b, a));
     push(out, p("approval_roles"), &b.approval_roles, &a.approval_roles, a.approval_roles.iter().any(|r| !b.approval_roles.contains(r)));
     push(
         out,

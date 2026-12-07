@@ -249,7 +249,7 @@ pub fn rule(asset: &AssetId, required_approvals: u8) -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
     }
 }
 

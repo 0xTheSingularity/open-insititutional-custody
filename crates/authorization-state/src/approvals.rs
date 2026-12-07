@@ -185,7 +185,11 @@ pub(crate) fn approve(
     let sign_count = verify_grant_counter(&grant, &credentials, now)?;
     let record = &approvals.credentials[&body.approver_credential_id];
     let credential = record.credential.as_ref().expect("verified enrollment");
+    // The proposer may be named by a credential id or, when a team gateway
+    // such as the console proposes for a signed-in member, by that member's
+    // person id. Either way the same person cannot approve.
     if body.approver_credential_id == intent.proposer_credential_id
+        || credential.person_id == intent.proposer_credential_id
         || approvals.credentials.get(&intent.proposer_credential_id).is_some_and(|proposer| proposer.person_id == credential.person_id)
     {
         return Err(OicError::policy_denied("proposer cannot approve their own intent"));
