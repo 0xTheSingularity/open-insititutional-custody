@@ -30,3 +30,4 @@
 pub mod evm;
 pub mod jsonrpc;
 pub mod solana;
+pub mod tokens;

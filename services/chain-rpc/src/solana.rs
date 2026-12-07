@@ -676,3 +676,102 @@ fn decode_spl_token_account(data: &[u8]) -> OicResult<TokenAccountEvidence> {
         close_authority: coption_pubkey(129),
     })
 }
+
+/// Metaplex Token Metadata program, where most SPL mints keep their symbol.
+const METADATA_PROGRAM: &str = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+
+impl SolanaRpcClient {
+    /// Raw account at `confirmed`: owner program and data, `None` when absent.
+    fn account(&self, key: &Pubkey) -> OicResult<Option<(Pubkey, Vec<u8>)>> {
+        let v = self
+            .rpc
+            .call_value("getAccountInfo", json!([to_base58(key), { "encoding": "base64", "commitment": COMMITMENT_CONFIRMED }]))?;
+        let value = &v["value"];
+        if value.is_null() {
+            return Ok(None);
+        }
+        let owner = from_base58(value["owner"].as_str().ok_or_else(|| OicError::stale_evidence("account has no owner"))?)?;
+        Ok(Some((owner, account_data(value)?)))
+    }
+
+    /// The symbol in the mint's Metaplex metadata account, if it has one:
+    /// key (1), update authority (32), mint (32), then Borsh `name` and
+    /// `symbol` strings (u32 length + bytes).
+    fn metaplex_symbol(&self, mint: &Pubkey) -> OicResult<Option<String>> {
+        let program = from_base58(METADATA_PROGRAM)?;
+        let (pda, _) = oic_adapter_solana::address::find_program_address(&[b"metadata", &program, mint], &program)?;
+        let Some((owner, data)) = self.account(&pda)? else { return Ok(None) };
+        if owner != program || data.len() < 65 || data[33..65] != mint[..] {
+            return Ok(None);
+        }
+        let string_at = |at: usize| -> Option<(&[u8], usize)> {
+            let len = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+            Some((data.get(at + 4..at + 4 + len)?, at + 4 + len))
+        };
+        Ok(string_at(65).and_then(|(_, next)| string_at(next)).and_then(|(symbol, _)| crate::tokens::clean_symbol(symbol)))
+    }
+}
+
+impl crate::tokens::TokenDirectory for SolanaRpcClient {
+    fn token_network(&self) -> NetworkId {
+        self.network_id.clone()
+    }
+
+    /// Reads the mint account itself (not a token account): an SPL Token
+    /// mint is exactly 82 bytes; a Token-2022 mint is 82 bytes, or longer
+    /// with account type 1 at byte 165. Token-2022 mints come back watch
+    /// only.
+    fn token_facts(&self, address: &str) -> OicResult<crate::tokens::TokenFacts> {
+        let mint = from_base58(address.trim()).map_err(|_| OicError::invalid_request("a Solana mint address is 32 bytes of base58"))?;
+        let (program, data) = self.account(&mint)?.ok_or_else(|| OicError::invalid_request(format!("no account at {} on this network", to_base58(&mint))))?;
+        let is_mint = data.len() == MINT_LEN || (program == oic_adapter_solana::address::TOKEN_2022_PROGRAM_ID && data.len() > TOKEN_ACCOUNT_LEN && data[TOKEN_ACCOUNT_LEN] == 1);
+        let (behavior, note) = if program == TOKEN_PROGRAM_ID {
+            (AssetBehaviorProfile::Standard, None)
+        } else if program == oic_adapter_solana::address::TOKEN_2022_PROGRAM_ID {
+            (
+                AssetBehaviorProfile::Nonstandard,
+                Some("Token-2022 mint: extensions such as transfer hooks and transfer fees are not modelled, so it is watch only".to_string()),
+            )
+        } else {
+            return Err(OicError::invalid_request("this account is not owned by the SPL Token or Token-2022 program"));
+        };
+        if !is_mint {
+            return Err(OicError::invalid_request("this account is a token account, not a mint; paste the mint address"));
+        }
+        let parsed = MintData::unpack(&data[..MINT_LEN])?;
+        if !parsed.is_initialized {
+            return Err(OicError::invalid_request("this mint is not initialized"));
+        }
+        Ok(crate::tokens::TokenFacts {
+            network_id: self.network_id.clone(),
+            asset: AssetKind::SplToken { mint: Bytes(mint.to_vec()), token_program: Bytes(program.to_vec()) },
+            decimals: parsed.decimals,
+            symbol: self.metaplex_symbol(&mint)?,
+            behavior,
+            note,
+        })
+    }
+
+    /// SOL in lamports, or the SPL amount in the owner's associated token
+    /// account for the asset's program (zero when that account is absent).
+    fn balance(&self, owner: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        let owner = oic_adapter_solana::address::to_pubkey(owner.as_slice(), "owner")?;
+        match asset {
+            AssetKind::Native => {
+                let v = self.rpc.call_value("getBalance", json!([to_base58(&owner), { "commitment": COMMITMENT_CONFIRMED }]))?;
+                Ok(Amount(u128::from(v["value"].as_u64().ok_or_else(|| OicError::stale_evidence("getBalance has no value"))?)))
+            }
+            AssetKind::SplToken { mint, token_program } => {
+                let mint = oic_adapter_solana::address::to_pubkey(mint.as_slice(), "mint")?;
+                let program = oic_adapter_solana::address::to_pubkey(token_program.as_slice(), "token program")?;
+                let ata = oic_adapter_solana::address::associated_token_address(&owner, &mint, &program)?;
+                let Some((holder, data)) = self.account(&ata)? else { return Ok(Amount::ZERO) };
+                if holder != program || data.len() < 72 || data[0..32] != mint[..] || data[32..64] != owner[..] {
+                    return Err(OicError::stale_evidence(format!("{} is not the owner's token account for this mint", to_base58(&ata))));
+                }
+                Ok(Amount(u128::from(u64::from_le_bytes(data[64..72].try_into().expect("8 bytes")))))
+            }
+            AssetKind::Erc20 { .. } => Err(OicError::scope("an ERC-20 asset is not on a Solana network")),
+        }
+    }
+}
