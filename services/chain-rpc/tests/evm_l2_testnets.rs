@@ -83,9 +83,11 @@ fn fee_estimation(chain_id: u64, url: &str) {
     let priority = u128::from_be_bytes(ev.items[KEY_PRIORITY_FEE].as_slice().try_into().unwrap());
     let est: GasEstimate = oic_canonical_encoding::from_canonical_bytes(ev.items[KEY_GAS_ESTIMATE].as_slice()).unwrap();
     assert!(base > 0, "base fee {base}");
-    // Arbitrum's estimate includes its L1 component; a plain transfer
-    // costs at least intrinsic gas on every chain here.
-    assert!(est.gas >= 21_000 && est.gas < 1_000_000, "gas {}", est.gas);
+    // Arbitrum's estimate includes its L1 component. This zero-value call
+    // costs 21000 before EIP-2780 and 15000 after it (Sepolia since
+    // 2026-10-06); 12000 is EIP-2780's TX_BASE_COST, so nothing lower is
+    // a real estimate on any fork.
+    assert!(est.gas >= 12_000 && est.gas < 1_000_000, "gas {}", est.gas);
     let fee_model = evm_chain(chain_id).unwrap().fee_model;
     assert_eq!(ev.items.contains_key(KEY_L1_FEE_PARAMS), fee_model == EvmFeeModel::OpStack);
     eprintln!("chain {chain_id}: base fee {base} wei, priority fee {priority} wei, transfer gas {}", est.gas);
