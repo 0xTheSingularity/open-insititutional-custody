@@ -258,14 +258,14 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     "340282366920938463463374607431768211456",
   ]) {
     const bad = structuredClone(status);
-    bad.balances[0].holdings.settled = value;
+    bad.balances[0].holdings!.settled = value;
     assert.throws(() => readStatus(bad));
   }
   const unsafe = structuredClone(status);
-  unsafe.balances[0].holdings.as_of_sequence = 9007199254740992;
+  unsafe.balances[0].holdings!.as_of_sequence = 9007199254740992;
   assert.throws(() => readStatus(unsafe));
   const wrongAvailable = structuredClone(status);
-  wrongAvailable.balances[0].holdings.available = "2000000000000000000";
+  wrongAvailable.balances[0].holdings!.available = "2000000000000000000";
   assert.throws(() => readStatus(wrongAvailable));
   assert.throws(() => readCatalog({ ...catalog, environment_id: "prod" }));
   assert.throws(() =>

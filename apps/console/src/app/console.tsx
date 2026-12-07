@@ -17,6 +17,8 @@ import {
   ClipboardCheck,
   ContactRound,
   Workflow,
+  Globe,
+  HandCoins,
   History,
   Settings2,
   Menu,
@@ -33,6 +35,7 @@ import { ReadinessView } from "@/components/readiness";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { TreasuryView, CustodyUnavailable } from "@/components/treasury";
 import { SampleSearchView } from "@/components/sample-search";
+import type { CustodyConnection } from "@/lib/custody-model";
 import { TransferListView, TransferDetailView } from "@/components/transfers";
 import {
   VaultsView,
@@ -116,6 +119,8 @@ const navigation = [
   { href: "/destinations", label: "Destinations", icon: ContactRound },
   { href: "/operations", label: "Operations", icon: Workflow },
   { href: "/activity", label: "Activity", icon: History },
+  { href: "/funding", label: "Funding", icon: HandCoins },
+  { href: "/setup/networks", label: "Networks", icon: Globe },
   { href: "/administration", label: "Administration", icon: Settings2 },
   {
     href: "/setup",
@@ -165,7 +170,7 @@ export default function Console() {
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [search, setSearch] = useState("");
-  const [, setCustodyConnected] = useState(false);
+  const [connection, setConnection] = useState<CustodyConnection | null>(null);
   const [custodyRefresh, setCustodyRefresh] = useState(0);
   const demo = data?.mode === "demo";
   const operator = [
@@ -177,6 +182,8 @@ export default function Console() {
     "/operations",
     "/activity",
     "/search",
+    "/funding",
+    "/setup/networks",
   ].includes(current.href);
   const treasury = data?.sample_treasury;
   const transfer = treasury?.transfers.find(
@@ -274,6 +281,8 @@ export default function Console() {
               ? "Vault details"
               : pathname === "/readiness"
                 ? "Production readiness"
+                : pathname === "/funding"
+                  ? "Fund test wallets"
                 : pathname === "/setup"
                   ? "Workspace setup"
                   : current.label;
@@ -378,10 +387,13 @@ export default function Console() {
             </span>
             <span className="text-foreground">{current.label}</span>
           </span>
-          <NetworkBadge
-            className="hidden sm:inline-flex"
-            network={demo ? "sample" : "simulator"}
-          />
+          {(demo || connection) && (
+            <NetworkBadge
+              className="hidden sm:inline-flex"
+              network={demo ? "sample" : connection!.network}
+              detail={demo ? undefined : connection!.names.join(" · ")}
+            />
+          )}
           {!demo && principal && (
             <form
               role="search"
@@ -437,7 +449,9 @@ export default function Console() {
             <span className="hidden text-muted-foreground md:inline">
               {demo
                 ? "Sample data only."
-                : "Test networks and simulators only."}
+                : connection?.network === "mainnet"
+                  ? "Mainnet: real funds are at risk."
+                  : "Test networks and simulators only."}
             </span>
           </p>
           <div className="flex flex-wrap items-start justify-between gap-5">
@@ -459,6 +473,10 @@ export default function Console() {
                   ? demo
                     ? "Fixed sample records. Nothing here is live."
                     : "Vaults, transfers and evidence from your local custody stack."
+                  : pathname === "/funding"
+                    ? "Send test funds to your vault. Balances update on their own."
+                    : pathname === "/setup/networks"
+                      ? "The networks this install reads, and the mainnet lock."
                   : pathname === "/inventory"
                     ? demo
                       ? "Sample public addresses."
@@ -498,19 +516,19 @@ export default function Console() {
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
-          <Alert
-            role="status"
-            aria-live="polite"
-            className={
-              message
-                ? "border-success-border bg-success-surface text-success"
-                : "sr-only"
-            }
-          >
-            <AlertDescription className="text-inherit">
-              {message || (busy ? "Request in progress." : "")}
-            </AlertDescription>
-          </Alert>
+          {/* One live region that stays mounted, so announcements are read;
+              it takes no space until there is a message to show. */}
+          <div role="status" aria-live="polite" className={message ? undefined : "sr-only"}>
+            <Alert
+              className={
+                message ? "border-success-border bg-success-surface text-success" : undefined
+              }
+            >
+              <AlertDescription className="text-inherit">
+                {message || (busy ? "Request in progress." : "")}
+              </AlertDescription>
+            </Alert>
+          </div>
           {stale && data && (
             <Alert className="border-warning-border bg-warning-surface">
               <LockKeyhole aria-hidden="true" />
@@ -539,7 +557,7 @@ export default function Console() {
                   principal={principal}
                   pathname={pathname}
                   refreshKey={custodyRefresh}
-                  onConnection={setCustodyConnected}
+                  onConnection={setConnection}
                 />
               )}
               {demo && (

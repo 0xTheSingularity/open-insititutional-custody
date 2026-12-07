@@ -167,7 +167,7 @@ function safeJson(text: string): unknown {
   return value;
 }
 
-type Wallet = { chain_wallet_id: string; vault_id: string };
+type Wallet = { chain_wallet_id: string; vault_id: string; network_id: string };
 
 /**
  * Narrow a read response to the person's vaults. Returns the original bytes
@@ -209,12 +209,22 @@ async function scopeResponse(
   }
   if (path === "status") {
     const value = safeJson(text) as {
-      balances: { holdings: { chain_wallet_id: string } }[];
+      balances: { holdings: { chain_wallet_id: string } | null; network_id?: string }[];
       checkpoints: { body: { balances: { chain_wallet_id: string }[] } }[];
     };
+    // A refused row has no holdings and names only its network, so it is
+    // kept only when every wallet on that network is in scope.
+    const scopedNetwork = (network: string | undefined) =>
+      network !== undefined &&
+      catalog.wallets.some((w) => w.network_id === network) &&
+      catalog.wallets
+        .filter((w) => w.network_id === network)
+        .every((w) => wallets.has(w.chain_wallet_id));
     return JSON.stringify({
       ...value,
-      balances: value.balances.filter((b) => wallets.has(b.holdings.chain_wallet_id)),
+      balances: value.balances.filter((b) =>
+        b.holdings ? wallets.has(b.holdings.chain_wallet_id) : scopedNetwork(b.network_id),
+      ),
       checkpoints: value.checkpoints.filter((c) =>
         c.body.balances.every((b) => wallets.has(b.chain_wallet_id)),
       ),

@@ -12,6 +12,7 @@
  */
 import { parseDecimalUnits } from "./amount";
 import {
+  balanceFor,
   readIntent,
   type CustodyIntent,
   type LocalCatalog,
@@ -129,15 +130,8 @@ export function prepareIntent(
     throw new Error(
       `Enter positive exact amounts with at most ${asset.decimals} decimals, within u128. No rounding or exponents.`,
     );
-  const balance = status.balances.find(
-    (b) =>
-      b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
-      b.holdings.asset_id === asset.asset_id,
-  );
-  if (
-    !balance ||
-    BigInt(amount) + BigInt(fee) > BigInt(balance.holdings.available)
-  )
+  const holdings = balanceFor(status, wallet, asset.asset_id)?.holdings;
+  if (!holdings || BigInt(amount) + BigInt(fee) > BigInt(holdings.available))
     throw new Error(
       "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first.",
     );

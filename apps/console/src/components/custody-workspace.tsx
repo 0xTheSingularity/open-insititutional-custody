@@ -44,9 +44,14 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Amount } from "@/components/amount";
 import { LocalTransferComposer } from "@/components/local-transfer-composer";
+import { ExternalLink, WalletHoldings } from "@/components/wallet-holdings";
+import { FundingView, NetworksView } from "@/components/funding-networks";
+import { displayTxId, explorerTxUrl, publicNetworks } from "@/lib/networks";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  catalogNetwork,
   readCatalog,
+  type CustodyConnection,
   readIntentIds,
   readIntentRecord,
   readOperation,
@@ -69,13 +74,11 @@ import {
   ActivityPanel,
   CaseDetail,
   CasesList,
-  FreshnessBadge,
   MovementsTable,
   OperationTimeline,
   ReceivePanel,
   SearchResults,
   WorkflowsPanel,
-  indexFreshness,
   type PanelData,
 } from "@/components/operations-panels";
 
@@ -150,7 +153,9 @@ export function CustodyWorkspace({
   principal: Principal | null;
   pathname: string;
   refreshKey: number;
-  onConnection: (connected: boolean) => void;
+  /** Called with the catalog's networks once custody state loads, and with
+   * `null` when it cannot be read. */
+  onConnection: (connection: CustodyConnection | null) => void;
 }) {
   const searchParams = useSearchParams();
   const [data, setData] = useState<Data | null>(null);
@@ -233,13 +238,18 @@ export function CustodyWorkspace({
       });
       setBlocked(false);
       setError("");
-      onConnection(true);
+      onConnection({
+        network: catalogNetwork(catalog),
+        names: catalog.profiles.map(
+          (p) => publicNetworks[p.network_id]?.name ?? p.network_id,
+        ),
+      });
     } catch (e) {
       setBlocked(true);
       setError(
         e instanceof Error ? e.message : "Custody state could not be loaded.",
       );
-      onConnection(false);
+      onConnection(null);
     } finally {
       flight.current = false;
       setBusy(false);
@@ -394,6 +404,12 @@ export function CustodyWorkspace({
         </Alert>
       )}
 
+      {pathname === "/funding" && (
+        <FundingView catalog={catalog} status={status} mayPropose={mayPropose} />
+      )}
+      {pathname === "/setup/networks" && (
+        <NetworksView catalog={catalog} status={status} />
+      )}
       {pathname === "/transfers/new" && !mayPropose && (
         <Alert>
           <LockKeyhole aria-hidden="true" />
@@ -450,95 +466,13 @@ export function CustodyWorkspace({
               </Button>
             )}
           </div>
-          <div
-            className="grid gap-4 xl:grid-cols-2"
-            aria-label="Local custody holdings"
-          >
-            {catalog.wallets
-              .filter((w) => !isVaults || !id || w.vault_id === id)
-              .map((wallet) => {
-                const balance = status.balances.find(
-                  (b) => b.holdings.chain_wallet_id === wallet.chain_wallet_id,
-                );
-                const asset = catalog.assets.find(
-                  (a) => a.asset_id === balance?.holdings.asset_id,
-                );
-                const fresh = indexFreshness(panel, wallet.chain_profile_id);
-                return (
-                  <Card key={wallet.chain_wallet_id} className="min-w-0">
-                    <CardHeader>
-                      <CardTitle>
-                        <h3>{wallet.chain_wallet_id}</h3>
-                      </CardTitle>
-                      <CardDescription>
-                        {
-                          catalog.vaults.find(
-                            (v) => v.vault_id === wallet.vault_id,
-                          )?.display_name
-                        }{" "}
-                        · {wallet.network_id}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-5">
-                      <code className="block text-xs break-all">
-                        {wallet.address_display}
-                      </code>
-                      {fresh ? (
-                        <FreshnessBadge
-                          stale={fresh.stale}
-                          age={fresh.age_seconds}
-                          threshold={fresh.threshold_seconds}
-                        />
-                      ) : (
-                        <Badge variant="outline" className={toneClass.attention}>
-                          Freshness unknown: no index observation time
-                        </Badge>
-                      )}
-                      {fresh?.stale && (
-                        <p className="text-xs text-warning">
-                          Last-known values. Do not treat available as live
-                          spendable funds until the index catches up.
-                        </p>
-                      )}
-                      <dl className="grid gap-5 sm:grid-cols-2">
-                        {(
-                          [
-                            "settled",
-                            "reserved",
-                            "available",
-                            "pending_inbound",
-                          ] as const
-                        ).map((key) => (
-                          <div key={key} className="min-w-0">
-                            <dt className="text-xs text-muted-foreground capitalize">
-                              {key.replaceAll("_", " ")}
-                              {key === "available" && (!fresh || fresh.stale)
-                                ? " (last known)"
-                                : ""}
-                            </dt>
-                            <dd className="mt-2">
-                              {balance && asset ? (
-                                <Amount
-                                  units={balance.holdings[key]}
-                                  asset={asset}
-                                />
-                              ) : (
-                                "Unavailable"
-                              )}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                      {!wallet.active && (
-                        <p className="text-xs text-muted-foreground">
-                          Inactive in enrollment
-                        </p>
-                      )}
-                    </CardContent>
-                  </Card>
-                );
-              })}
-          </div>
+          <WalletHoldings
+            panel={panel}
+            status={status}
+            wallets={catalog.wallets.filter(
+              (w) => !isVaults || !id || w.vault_id === id,
+            )}
+          />
           {isVaults && <ReceivePanel data={panel} vault={id} />}
           {isOverview && (
             <Card>
@@ -870,6 +804,26 @@ export function CustodyWorkspace({
   );
 }
 
+/**
+ * The approver page the local stack serves on its own origin. The console
+ * only links to it; the page reads the package and signs on its own.
+ */
+const APPROVER_ORIGIN = "http://127.0.0.1:8788";
+
+/** The broadcast transaction id, linked to the network's explorer. */
+function TransactionLink({ networkId, txId }: { networkId: string; txId: string }) {
+  const url = explorerTxUrl(networkId, txId);
+  const chain = publicNetworks[networkId]?.chain;
+  const shown = chain ? displayTxId(chain, txId) : txId;
+  return (
+    <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+      <span className="text-muted-foreground">Transaction</span>
+      <code className="min-w-0 font-mono text-xs break-all">{shown}</code>
+      {url && <ExternalLink href={url}>View on {publicNetworks[networkId].name} explorer</ExternalLink>}
+    </p>
+  );
+}
+
 function TransferDetail({
   panel,
   mayPropose,
@@ -1091,6 +1045,18 @@ function TransferDetail({
               Never enter an approval passphrase or key here.
             </AlertDescription>
           </Alert>
+          {required !== null && record.approvals.length < required && canDispatch && (
+            <Button asChild>
+              <a
+                href={`${APPROVER_ORIGIN}/#intent=${encodeURIComponent(intent.intent_id)}`}
+                target="_blank"
+                rel="noopener"
+              >
+                Open in approver client
+                <ArrowUpRight aria-hidden="true" />
+              </a>
+            </Button>
+          )}
           <div className="flex flex-wrap gap-3">
             <Button
               disabled={disabled || submitReason !== null}
@@ -1151,10 +1117,10 @@ function TransferDetail({
             </ul>
           )}
           {record.issuance && (
-            <p className="text-sm break-all">
-              Native transaction ID:{" "}
-              <code>{record.issuance.signed.signed.chain_tx_id}</code>
-            </p>
+            <TransactionLink
+              networkId={built.package.wallet.network_id}
+              txId={record.issuance.signed.signed.chain_tx_id}
+            />
           )}
         </CardContent>
       </Card>

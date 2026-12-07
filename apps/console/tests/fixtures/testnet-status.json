@@ -1,0 +1,255 @@
+{
+  "balances": [
+    {
+      "asset_id": "native-evm",
+      "caught_up": true,
+      "chain": "evm",
+      "decimals": 18,
+      "error": null,
+      "head": {
+        "commitment": "latest",
+        "hash": "0x72610e063677d2aa012b69877c65a27782a74350351b37eca170bc47f1d936b3",
+        "height": 12291386
+      },
+      "holdings": {
+        "as_of_sequence": 0,
+        "asset_id": "native-evm",
+        "available": "0",
+        "chain_wallet_id": "wallet-evm",
+        "pending_inbound": "0",
+        "reserved": "0",
+        "settled": "0"
+      },
+      "holdings_error": null,
+      "network_id": "evm-11155111",
+      "symbol": "ETH",
+      "wallet_balance": "0"
+    },
+    {
+      "asset_id": "evm-usdc",
+      "caught_up": true,
+      "chain": "evm",
+      "decimals": 6,
+      "error": null,
+      "head": {
+        "commitment": "latest",
+        "hash": "0x72610e063677d2aa012b69877c65a27782a74350351b37eca170bc47f1d936b3",
+        "height": 12291386
+      },
+      "holdings": {
+        "as_of_sequence": 0,
+        "asset_id": "evm-usdc",
+        "available": "0",
+        "chain_wallet_id": "wallet-evm",
+        "pending_inbound": "0",
+        "reserved": "0",
+        "settled": "0"
+      },
+      "holdings_error": null,
+      "network_id": "evm-11155111",
+      "symbol": "USDC",
+      "wallet_balance": "0"
+    },
+    {
+      "asset_id": "native-solana",
+      "caught_up": true,
+      "chain": "solana",
+      "decimals": 9,
+      "error": null,
+      "head": {
+        "commitment": "finalized",
+        "hash": "0xf932b1afbbc700f1214c59118649a5837fc3b9cb0e90e613c802643429a6f369",
+        "height": 530607115
+      },
+      "holdings": {
+        "as_of_sequence": 0,
+        "asset_id": "native-solana",
+        "available": "0",
+        "chain_wallet_id": "wallet-solana",
+        "pending_inbound": "0",
+        "reserved": "0",
+        "settled": "0"
+      },
+      "holdings_error": null,
+      "network_id": "solana-EtWTRABZ",
+      "symbol": "SOL",
+      "wallet_balance": "0"
+    },
+    {
+      "asset_id": "solana-usdc",
+      "caught_up": true,
+      "chain": "solana",
+      "decimals": 6,
+      "error": null,
+      "head": {
+        "commitment": "finalized",
+        "hash": "0xf932b1afbbc700f1214c59118649a5837fc3b9cb0e90e613c802643429a6f369",
+        "height": 530607115
+      },
+      "holdings": {
+        "as_of_sequence": 0,
+        "asset_id": "solana-usdc",
+        "available": "0",
+        "chain_wallet_id": "wallet-solana",
+        "pending_inbound": "0",
+        "reserved": "0",
+        "settled": "0"
+      },
+      "holdings_error": null,
+      "network_id": "solana-EtWTRABZ",
+      "symbol": "USDC",
+      "wallet_balance": "0"
+    },
+    {
+      "asset_id": "native-bitcoin",
+      "caught_up": true,
+      "chain": "bitcoin",
+      "decimals": 8,
+      "error": null,
+      "head": {
+        "commitment": "latest",
+        "hash": "0x55deccff8bff80d2989c51822eb240801981e51b421eccafc7094b8b02000000",
+        "height": 334218
+      },
+      "holdings": {
+        "as_of_sequence": 0,
+        "asset_id": "native-bitcoin",
+        "available": "0",
+        "chain_wallet_id": "wallet-bitcoin",
+        "pending_inbound": "0",
+        "reserved": "0",
+        "settled": "0"
+      },
+      "holdings_error": null,
+      "network_id": "bitcoin-signet",
+      "symbol": "BTC",
+      "wallet_balance": "0"
+    }
+  ],
+  "checkpoints": [
+    {
+      "body": {
+        "at": 1796681212,
+        "balances": [
+          {
+            "asset_id": "native-evm",
+            "chain_balance": "0",
+            "chain_wallet_id": "wallet-evm",
+            "journal_balance": "0",
+            "journal_shortfall": "0",
+            "pending_inbound": "0",
+            "reserved": "0"
+          },
+          {
+            "asset_id": "evm-usdc",
+            "chain_balance": "0",
+            "chain_wallet_id": "wallet-evm",
+            "journal_balance": "0",
+            "journal_shortfall": "0",
+            "pending_inbound": "0",
+            "reserved": "0"
+          }
+        ],
+        "cases_opened": [],
+        "chain_profile_id": "evm-rpc-v1",
+        "checkpoint_id": "checkpoint-69",
+        "journal_head_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "journal_sequence": 0,
+        "network_id": "evm-11155111",
+        "sources": [
+          "evm-rpc"
+        ],
+        "state": {
+          "commitment": "finalized",
+          "hash": "0x6ba3a75c401007b5985241221b3a066cde9e1c3138fa9c16d2c083cee48309ed",
+          "height": 12291322
+        }
+      },
+      "reconciler_key_id": "local-reconciler-events",
+      "signature": {
+        "bytes": "0xbf9831dade8169dd7f132fb98fb1614db5147039475029176e9b1c3566ea1643d329fffd70360e5c1cab1b821298c061273fc69ce0a8959b7da7c6ed93812906",
+        "scheme": "ed25519_pure"
+      }
+    },
+    {
+      "body": {
+        "at": 1796681214,
+        "balances": [
+          {
+            "asset_id": "native-solana",
+            "chain_balance": "0",
+            "chain_wallet_id": "wallet-solana",
+            "journal_balance": "0",
+            "journal_shortfall": "0",
+            "pending_inbound": "0",
+            "reserved": "0"
+          },
+          {
+            "asset_id": "solana-usdc",
+            "chain_balance": "0",
+            "chain_wallet_id": "wallet-solana",
+            "journal_balance": "0",
+            "journal_shortfall": "0",
+            "pending_inbound": "0",
+            "reserved": "0"
+          }
+        ],
+        "cases_opened": [],
+        "chain_profile_id": "solana-rpc-v1",
+        "checkpoint_id": "checkpoint-70",
+        "journal_head_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "journal_sequence": 0,
+        "network_id": "solana-EtWTRABZ",
+        "sources": [
+          "solana-rpc"
+        ],
+        "state": {
+          "commitment": "finalized",
+          "hash": "0xf932b1afbbc700f1214c59118649a5837fc3b9cb0e90e613c802643429a6f369",
+          "height": 530607115
+        }
+      },
+      "reconciler_key_id": "local-reconciler-events",
+      "signature": {
+        "bytes": "0x76cab811d25b6500c182859d7d5cbaa4221a438ab1b9b438bd38c3bde4f4bc1da26237895469c3efda03e5157a78905c3f4600ab357141b023dc0e3d4ef58a0a",
+        "scheme": "ed25519_pure"
+      }
+    },
+    {
+      "body": {
+        "at": 1796681217,
+        "balances": [
+          {
+            "asset_id": "native-bitcoin",
+            "chain_balance": "0",
+            "chain_wallet_id": "wallet-bitcoin",
+            "journal_balance": "0",
+            "journal_shortfall": "0",
+            "pending_inbound": "0",
+            "reserved": "0"
+          }
+        ],
+        "cases_opened": [],
+        "chain_profile_id": "bitcoin-esplora-signet-v1",
+        "checkpoint_id": "checkpoint-71",
+        "journal_head_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "journal_sequence": 0,
+        "network_id": "bitcoin-signet",
+        "sources": [
+          "esplora-mempool-space"
+        ],
+        "state": {
+          "commitment": "depth-final",
+          "hash": "0xdb6a8fb28832981423d42a8fcda810349a3655d5e3a54ce233ce479e10000000",
+          "height": 334216
+        }
+      },
+      "reconciler_key_id": "local-reconciler-events",
+      "signature": {
+        "bytes": "0x982b9b9fb7c22c035533276df467d5fda7f024b7f27b5e03a8e46c2eb723d22e8e48a5d5e2c8dadefffbc013dde286c6d06ba2d01afd0bfab654cb3e997ded00",
+        "scheme": "ed25519_pure"
+      }
+    }
+  ],
+  "scanned_at": 1796681218
+}

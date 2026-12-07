@@ -24,7 +24,7 @@ export default async function OperatorPage({
         (sample
           ? sampleTreasury.holdings.some((item) => item.id === id)
           : /^[A-Za-z0-9_-]{1,128}$/.test(id)))) ||
-      (["approvals", "destinations", "operations", "activity", "search"].includes(
+      (["approvals", "destinations", "operations", "activity", "search", "funding"].includes(
         section,
       ) &&
         !id) ||
