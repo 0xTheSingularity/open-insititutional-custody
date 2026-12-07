@@ -239,6 +239,40 @@ Not audited; never use with real funds.
 
 Verify: `cargo test -p oic-service-api --test http_flow user_key`
 
+#### Lifecycle over the API (not audited; never use with real funds)
+
+Every write needs `administer` on every vault, is forwarded to every
+validator (`UserRegistry::call`), and returns their common `UserKeyView`.
+Deals never reach the API in plaintext: the device seals each validator's
+share to that validator's Ed25519 identity key (`UserDeal::seal`,
+`BackupDeal::seal`, `EscrowDeal::seal`; ECIES on Edwards25519 with
+ChaCha20-Poly1305, bound to the participant, root, deal kind and
+commitment). Read the identities from `GET /v1/users/{root}`
+(`validator_identities`), or before enrollment from
+`GET /v1/user-networks/{key}`.
+
+| Step | Route | Body |
+|---|---|---|
+| Enroll with backup or escrow | `POST /v1/users` | `{network_key_id, registration, backup?, escrow?}` (sealed deals) |
+| Rotate | `POST /v1/users/{root}/rotations`, `.../rotations/complete`, `.../rotations/cancel` | `{deal}`, `{}`, `{signature}` (`sign_rotation_cancel`, current share) |
+| Network delegation (irreversible) | `POST /v1/users/{root}/network-delegation` | `{deal}` |
+| Backup recovery | `POST /v1/users/{root}/recoveries`, `/cancel`, `/complete` | `{proof}`, `{signature}`, `{mask}` |
+| Escrow recovery | `POST /v1/users/{root}/escrow/requests`, `/cancel`, `/complete`; `.../escrow/withdraw` | `{signature}`, `{signature}`, `{}`; `{signature}` |
+| Agent | `POST /v1/users/{root}/agent`, `.../agent/change` | `{capability, signature}`, `{change, signature}` |
+
+Delays use the API's clock. A held rotation, a backup or escrow recovery
+request, and the cancel or completion that ends each, append a signed
+`user.*` event (`{root_id, attempt, ready_at}`) to `GET /v1/events`, so a
+console or webhook can alert the user while they can still cancel.
+
+The browser device is `apps/super-wallet-device` (WASM): it derives `a_u`
+from a passkey PRF output or two wallet signatures of `M(W)`, registers,
+answers session steps, signs the lifecycle statements and seals deals.
+`a_u` never leaves it. Build with
+`apps/super-wallet-device/build-web.sh <out dir>`.
+
+Verify: `cargo test --locked -p oic-service-api --test http_flow user_key && cargo test --locked -p oic-super-wallet-device`
+
 ### On `oic-node` (development topology)
 
 1. Run `oic-node ceremony --base <dir>` to generate the network key.
@@ -523,7 +557,21 @@ a wrong mask then fails the unsealed-share check with the same error.
     inputs) are refused for user keys.
   - The user party does not check the release receipt; the validators do,
     and its share alone signs nothing.
-  - No API route exposes rotation, escrow, backup, exit authority or agent
-    change calls; only enrollment, the passkey and signing.
+  - The lifecycle routes forward each call to every validator and accept
+    the result only when all return the same view. Events (`user.*` in
+    `GET /v1/events`) are appended after the validators commit; if
+    appending fails, the route reports an error although the change took
+    effect. A device still using a rotated-out share reaches release and
+    the job ends `ISSUANCE_UNCERTAIN` naming the user, rather than being
+    refused before release.
+  - The local stack signs material enrollments for user keys and wallets
+    with its own development admin keys (`POST /local/v1/users/{root}/materials`);
+    installs without `development-admin-keys.json` get 409.
+  - The WASM device (`apps/super-wallet-device`) keeps its replay-slot
+    ledger in memory per `DeviceSession`, so it only guards one page's
+    lifetime; the validators keep the durable slot claims. It rechecks the
+    envelope's commitments, key, session, deadline, payload and statement,
+    but not admin or receipt signatures, grants or evidence; the
+    validators check those.
 - **Share-to-stake mapping** and the record format for ETO attestations are
   ETO open question 6.
