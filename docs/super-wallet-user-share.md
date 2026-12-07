@@ -380,7 +380,12 @@ a wrong mask then fails the unsealed-share check with the same error.
     cancels, but it can lower or revoke an agent capability at once. That
     stops the agent signing, but the share still cancels the thief's
     backup recovery. The trade-off: a rogue agent can block a backup
-    recovery for good; escrow, if the user opted in, is then the way out.
+    recovery for good, and escrow recovery too: the user share cancels an
+    escrow attempt as well (owner rule: escrow waits for a delay the user
+    can cancel), and the holder cannot complete without a pending attempt.
+    Neither recovery path gets past an agent that keeps cancelling; the
+    wallet stays frozen, not spent. Users should delegate only to an agent
+    they would trust to hold that veto.
 - **Escrow details.**
   - The delay is measured with the `now` that each validator passes in from
     its own clock. A trusted time source, and limits on clock skew, are
