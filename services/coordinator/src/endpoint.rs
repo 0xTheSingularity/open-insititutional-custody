@@ -66,6 +66,26 @@ pub trait SignerEndpoint: Send + Sync {
     fn abort(&self, session_id: &SigningSessionId) -> OicResult<()>;
 }
 
+/// Where a coordinator finds the user party `sw-user:<root>` of a super
+/// wallet user enrolled after the coordinator was built (not audited; never
+/// use with real funds).
+///
+/// How to use it: give one to
+/// [`crate::SigningCoordinator::with_user_endpoints`]. When a job names a
+/// participant that has no endpoint from `SigningCoordinator::new`, the
+/// coordinator calls [`UserEndpoints::user_endpoint`] with it; return the
+/// endpoint for an enrolled user party, `None` otherwise (the job is then
+/// refused with `NotFound`). The returned endpoint goes through every check
+/// a configured one does, so it must be a local endpoint
+/// (`exchanges_peer_messages` false). `oic_service_api::UserDesk` implements
+/// it for users enrolled over the HTTP API.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+pub trait UserEndpoints: Send + Sync {
+    /// The endpoint for `participant`, a user party, or `None`.
+    fn user_endpoint(&self, participant: &ParticipantId) -> Option<Arc<dyn SignerEndpoint>>;
+}
+
 /// A signer running in this process.
 #[derive(Clone)]
 pub struct InProcessSigner(pub Arc<Signer>);

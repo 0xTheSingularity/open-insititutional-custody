@@ -70,6 +70,22 @@ const CORE_DIR: &str = "OIC_E2E_CORE_DIRECTORY";
 /// The key the roster's `dkg-key` committee generates over the network.
 const DKG_KEY: &str = "networked-dkg-key";
 
+/// Node index of signer core `core`. Cores 0 to 2 are nodes 0 to 2, the
+/// gateway and the authority stay nodes 3 and 4, and any further core runs
+/// from node 5 on, so the three-core layout every other test uses is
+/// unchanged when a test runs more cores.
+fn signer_node(core: usize) -> usize {
+    if core < GATEWAY { core } else { core + 2 }
+}
+/// The core a node index runs, or `None` for the gateway and the authority.
+fn signer_core(node: usize) -> Option<usize> {
+    match node {
+        GATEWAY | AUTHORITY => None,
+        n if n < GATEWAY => Some(n),
+        n => Some(n - 2),
+    }
+}
+
 fn node_id(index: usize) -> NodeId {
     NodeId::unchecked(format!("node-{index}"))
 }
@@ -259,7 +275,7 @@ fn signer_core_process() {
         // Per-user state sealed at rest and fenced by a mark kept apart
         // from it; the registration is applied once and reloaded after.
         provider.set_identity_key(identity_seed(fixture.index));
-        for peer in 0..3 {
+        for peer in 0..fixture.key.participants.len() {
             if peer != fixture.index {
                 let public = SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes();
                 provider.set_peer_identity(&pid(peer as u8 + 1), public).unwrap();
@@ -285,7 +301,7 @@ fn signer_core_process() {
     let core = Arc::new(
         SignerCore::open(
             CoreConfig {
-                node_id: node_id(fixture.index),
+                node_id: node_id(signer_node(fixture.index)),
                 committed_roster_hash: roster_hash(&fixture.roster.body).unwrap(),
                 roster: fixture.roster,
                 previous_roster: None,
@@ -438,15 +454,17 @@ enum Fault {
     LyingVerifier,
 }
 
-fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
-    let listeners: Vec<_> = (0..5)
+/// The roster of `signers` signer cores (see [`signer_node`]), the gateway
+/// and the authority.
+fn roster(world: &World, chain: &Chain, signers: usize) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
+    let listeners: Vec<_> = (0..signers + 2)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
-    let nodes = (0..5)
+    let nodes = (0..signers + 2)
         .map(|i| Node {
             node_id: node_id(i),
             domain_id: TrustDomainId::unchecked(format!("domain-{i}")),
-            roles: vec![if i < 3 {
+            roles: vec![if signer_core(i).is_some() {
                 Role::Signer
             } else if i == GATEWAY {
                 Role::Gateway
@@ -455,16 +473,15 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
             }],
             transport_key: public(120 + i as u8),
             consensus_key: None,
-            attestation_key: (i < 3).then(|| public(140 + i as u8)),
+            attestation_key: signer_core(i).is_some().then(|| public(140 + i as u8)),
             address: listeners[i].local_addr().unwrap(),
             peer_class: PeerClass::Primary,
-            participant_keys: if i < 3 {
-                BTreeMap::from([(pid(i as u8 + 1), public(80 + i as u8))])
-            } else {
-                BTreeMap::new()
+            participant_keys: match signer_core(i) {
+                Some(core) => BTreeMap::from([(pid(core as u8 + 1), public(80 + core as u8))]),
+                None => BTreeMap::new(),
             },
             required_attestation: None,
-            approved_build_hashes: if i < 3 {
+            approved_build_hashes: if signer_core(i).is_some() {
                 vec![chain.adapter.manifest().verifier_build_hash]
             } else {
                 vec![]
@@ -506,8 +523,8 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                     participants: chain.key.participants.clone(),
                     backend: chain.nodes[0].signer.backend().clone(),
                 },
-                members: (0..3).map(node_id).collect(),
-                threshold: 2,
+                members: (0..signers).map(|core| node_id(signer_node(core))).collect(),
+                threshold: chain.key.threshold,
             },
             Committee {
                 committee_id: CommitteeId::unchecked("verifiers"),
@@ -520,7 +537,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 kind: CommitteeKind::Key {
                     key_id: KeyId::unchecked(DKG_KEY),
                     key_epoch: Epoch(1),
-                    participants: chain.key.participants.clone(),
+                    participants: (1..=3).map(pid).collect(),
                     backend: chain.nodes[0].signer.backend().clone(),
                 },
                 members: (0..3).map(node_id).collect(),
@@ -630,6 +647,8 @@ struct Network {
     signer_senders: Vec<oic_node::SendHandle>,
     stats: Vec<oic_node::StatsReader>,
     runtime: tokio::runtime::Handle,
+    /// Node indices of the signer cores, in core order.
+    signer_nodes: Vec<usize>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -640,13 +659,14 @@ impl Network {
         roster: SignedRoster,
         admins: AdminTrust,
         placeholders: Vec<TcpListener>,
-        clients: Vec<ipc::Client>,
+        clients: BTreeMap<usize, ipc::Client>,
         content: Arc<ContentStore>,
         verifiers: Vec<VerifierHandler>,
         fault: Fault,
         calls: Arc<Mutex<Vec<&'static str>>>,
     ) -> Self {
         let authority = world.authority.clone();
+        let signer_nodes: Vec<usize> = clients.keys().copied().collect();
         let (ready, receive) = mpsc::sync_channel(1);
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
@@ -658,7 +678,7 @@ impl Network {
                 let mut signer_senders = Vec::new();
                 let mut gateway_parts = None;
                 let measured: Vec<(Epoch, Hash32)> = (0..placeholders.len())
-                    .map(|index| match clients.get(index) {
+                    .map(|index| match clients.get(&index) {
                         Some(core) => {
                             let status = core.status().unwrap();
                             (status.generation, status.build_hash)
@@ -700,7 +720,7 @@ impl Network {
                     .unwrap();
                     let send = transport.sender();
                     stats.push(transport.stats_reader());
-                    if index < 3 {
+                    if signer_core(index).is_some() {
                         signer_senders.push(send.clone());
                     }
                     let handler = if index == AUTHORITY {
@@ -743,7 +763,7 @@ impl Network {
                     // Deliberately discard this node's controls in one case.
                     // Its socket/roster remain live; its child still owns the key.
                     let core = clients
-                        .get(index)
+                        .get(&index)
                         .filter(|_| !(index == 1 && fault == Fault::DropSignerControl))
                         .cloned();
                     let (bridge, gateway) = Bridge::new(transport, 0, core, handler);
@@ -791,6 +811,7 @@ impl Network {
             signer_senders,
             stats,
             runtime,
+            signer_nodes,
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -801,7 +822,7 @@ impl Network {
         // attempts without changing admission checks or the mutation RPC deadline.
         let started = Instant::now();
         let deadline = started + Duration::from_secs(300);
-        for index in 0..3 {
+        for &index in &self.signer_nodes {
             let client = self.gateway.signer(node_id(index));
             loop {
                 let result = client.request(SessionControl::Status {
@@ -924,7 +945,7 @@ impl Harness {
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let (roster, admins, placeholders) = roster(world, &sol.chain);
+        let (roster, admins, placeholders) = roster(world, &sol.chain, sealed.len());
         let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
         roots.enrolled_materials = Some(world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination));
         sol.chain.nodes.clear(); // No live participant provider in the network process.
@@ -968,7 +989,7 @@ impl Harness {
             roster.clone(),
             admins,
             placeholders,
-            cores.iter().map(CoreProcess::client).collect(),
+            cores.iter().enumerate().map(|(core, process)| (signer_node(core), process.client())).collect(),
             content,
             verifiers,
             fault,
@@ -1008,12 +1029,12 @@ impl Harness {
             )
             .unwrap(),
         );
-        let signers = (0..3)
+        let signers = (0..self.cores.len())
             .map(|i| {
                 Arc::new(RemoteSigner::new(
                     pid(i as u8 + 1),
                     Epoch(1),
-                    self.network.gateway.signer(node_id(i)),
+                    self.network.gateway.signer(node_id(signer_node(i))),
                     Duration::from_secs(5),
                 )) as Arc<dyn SignerEndpoint>
             })
@@ -1740,15 +1761,40 @@ impl oic_service_coordinator::PasskeyPrompt for TestPasskey {
 /// the Solana adapter verifies the signed transaction, `verify_strict`
 /// accepts it under `X_u`, the simulator executes it, and the co-sign
 /// record names the two cores. A plain `Open` for the user key, which
-/// carries no user commitment, is refused by signer-core. The harness runs
-/// three signer cores, so this is 2-of-3; the 5-of-7 run is in process
-/// (`ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`
-/// in `oic-service-coordinator`).
+/// carries no user commitment, is refused by signer-core. The user + 5-of-7
+/// run over seven core processes is
+/// `ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address`.
+///
+/// Verify: `cargo test -p oic-service-signer-net --test network ac04`
 #[test]
 fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
+    user_plus_signer_core_processes_sign(3, 2);
+}
+
+/// AC4 at ETO's committee size over real processes, not audited; never use
+/// with real funds: a super wallet user plus five of seven separate
+/// signer-core processes (a FROST 5-of-7 network key) sign a native Solana
+/// transfer from `X_u`, with the same checks as the 2-of-3 run: passkey
+/// approval, `verify_strict` under `X_u` and not `X_net`, the simulator
+/// executes it, the co-sign record names exactly the five cores, the two
+/// idle cores produce no share, and signer-core refuses a plain `Open` for
+/// the user key. Nine processes share 127.0.0.1, so the transport's per-IP
+/// handshake quota slows startup (about 70 s on two cores); CI runs it in
+/// the "Topology qualification" job.
+///
+/// Verify: `cargo test -p oic-service-signer-net --test network ac04_user_plus_five_of_seven -- --ignored`
+#[test]
+#[ignore = "about a minute: nine processes on one address; CI runs it in the topology qualification job (-- --ignored)"]
+fn ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address() {
+    user_plus_signer_core_processes_sign(7, 5);
+}
+
+/// The user plus the first `threshold` of `signers` core processes sign for
+/// the user's address; see the two `ac04_*` tests.
+fn user_plus_signer_core_processes_sign(signers: u8, threshold: u16) {
     use oic_crypto_provider_frost_ed25519::user_share::{FrostEd25519UserSigner, PasskeyApprover, UserShareKey};
     let world = World::new();
-    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let (mut sol, sealed) = sol_chain_with_committee(&world, false, signers, threshold);
     let network = sol.chain.key.clone();
 
     // Offline enrollment: the user registers A_u; one validator's view
@@ -1789,7 +1835,8 @@ fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
 
     let store = Arc::new(InMemoryOperationStore::new());
     let mut job = signing_job(&world, &sol.chain, "user-share-network");
-    job.participant_set = vec![pid(1), pid(2), user_participant_id(&root)];
+    let validators: Vec<ParticipantId> = (1..=threshold as u8).map(pid).collect();
+    job.participant_set = validators.iter().cloned().chain([user_participant_id(&root)]).collect();
     let family = job.built.candidate.operation_family_id.clone();
     let materials = oic_service_builder::signing_materials(&job.built.package);
     let issued = harness.coordinator_with(&world, &sol.chain, store.clone(), Some(endpoint)).execute(job).unwrap();
@@ -1807,18 +1854,19 @@ fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
     assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
     let co_sign = issued.co_sign.clone().expect("co-sign record");
     let identities: BTreeMap<ParticipantId, [u8; 32]> =
-        (0..3).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
-    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), [pid(1), pid(2)]);
+        (0..signers as usize).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
+    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), validators);
 
     // AC5: an Open (no user commitment) for the user key is refused by the core.
     let reply = harness
         .network
         .gateway
-        .signer(node_id(2))
+        .signer(node_id(signer_node(signers as usize - 1)))
         .request(SessionControl::Open { request_id: 77, envelope: issued.envelope.clone(), materials: MaterialRefs::of(&materials).unwrap() }, Some(&materials))
         .unwrap();
     assert_eq!(reply.result.unwrap_err().code, ErrorCode::ScopeMismatch);
 
     let reports = harness.finish();
-    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
+    let expected: Vec<usize> = (0..signers as usize).map(|core| usize::from(core < threshold as usize)).collect();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), expected);
 }

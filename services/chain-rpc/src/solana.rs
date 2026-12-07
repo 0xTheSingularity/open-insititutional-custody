@@ -65,6 +65,8 @@ pub struct SolanaRpcConfig {
     pub finality_depth: u64,
     /// Base fee reported as build evidence; verified against observations later.
     pub lamports_per_signature: u64,
+    /// Must be `true` to connect to Solana mainnet-beta. Off by default.
+    pub mainnet_enabled: bool,
 }
 
 impl SolanaRpcConfig {
@@ -78,6 +80,7 @@ impl SolanaRpcConfig {
             trust_level: EvidenceTrustLevel::SingleProvider,
             finality_depth: 4,
             lamports_per_signature: 5_000,
+            mainnet_enabled: false,
         }
     }
 }
@@ -94,10 +97,12 @@ impl SolanaRpcClient {
     /// Connect and bind to the node's genesis hash, the network identity the
     /// adapter re-checks on every verification. The network id is
     /// `solana-<first 8 base58 chars of the genesis hash>`. Fails with
-    /// `StaleEvidence` when the node does not answer.
+    /// `StaleEvidence` when the node does not answer, and with
+    /// `InvalidRequest` for mainnet-beta while `mainnet_enabled` is off.
     pub fn connect(cfg: SolanaRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let genesis: String = rpc.call("getGenesisHash", json!([]))?;
+        crate::network::require_enabled(crate::network::solana_network_class(&genesis), cfg.mainnet_enabled, "Solana mainnet-beta")?;
         let genesis_hash = from_base58(&genesis)?;
         let network_id = NetworkId::unchecked(format!("solana-{}", &to_base58(&genesis_hash)[..8]));
         Ok(SolanaRpcClient { rpc, cfg, genesis_hash, network_id })
