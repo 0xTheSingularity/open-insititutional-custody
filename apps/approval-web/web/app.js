@@ -76,16 +76,25 @@ function tick() {
 }
 
 async function review(id) {
-  reviewSeq += 1;
+  // Only the newest review may change the page: a slower reply for an
+  // earlier intent is dropped after each await.
+  const seq = ++reviewSeq;
+  const superseded = () => seq !== reviewSeq;
   intent = id;
+  pkg = null;
   $("review").hidden = true;
   $("done").hidden = true;
   clearInterval(timer);
   status("Fetching the approval package…");
   try {
-    trust ??= await bytes("/install/trust.json");
-    pkg = await bytes(`/api/intents/${encodeURIComponent(id)}/preview`);
-    const card = JSON.parse(reviewPackage(trust, pkg, BigInt(now())));
+    const roots = trust ?? (await bytes("/install/trust.json"));
+    if (superseded()) return;
+    trust = roots;
+    const fetched = await bytes(`/api/intents/${encodeURIComponent(id)}/preview`);
+    if (superseded()) return;
+    const card = JSON.parse(reviewPackage(trust, fetched, BigInt(now())));
+    if (String(card.intent_id) !== id) throw new Error(`The package is for intent ${card.intent_id}, not ${id}; nothing to approve.`);
+    pkg = fetched;
     const p = JSON.parse(new TextDecoder().decode(pkg));
     const network = NETWORKS[card.network_id] ?? card.network_id;
     $("network").textContent = network;
@@ -116,7 +125,7 @@ async function review(id) {
     status("Recomputed in this page from the signed package bytes. Check it before you approve.");
     $("passphrase").focus();
   } catch (e) {
-    status(String(e.message ?? e), "bad");
+    if (!superseded()) status(String(e.message ?? e), "bad");
   }
 }
 
