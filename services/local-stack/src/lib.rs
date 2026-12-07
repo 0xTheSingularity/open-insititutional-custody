@@ -30,6 +30,7 @@ mod dev_admin;
 mod http;
 mod provision;
 mod storage;
+mod users;
 pub use chain::{Action, Chain, Control, Outcome};
 pub use provision::bootstrap;
 
@@ -40,7 +41,6 @@ use oic_authorization_state::{
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
-use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
 use oic_service_api::{Api, ApiCredential, ApiStore, Catalog, Scope};
@@ -78,6 +78,8 @@ pub struct Stack {
     /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
     /// bootstrapped before they were kept.
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
+    /// Super wallet users on the Solana FROST key (see `users.rs`).
+    users: Arc<users::LocalUsers>,
     _lock: File,
 }
 
@@ -226,12 +228,13 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             accepted_verifier_builds: builds(),
             chain_profiles: p.profiles.clone(),
-            enrolled_materials: Some(p.material_enrollment.clone()),
+            enrolled_materials: Some(users::material_enrollment(state, &p.material_enrollment)?),
             max_clock_skew_seconds: 30,
         };
         let adapter_list = adapters();
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
+        let mut validators = Vec::new();
         let fail = Arc::new(AtomicBool::new(fail_after_release));
         for (key_index, key) in p.keys.iter().enumerate() {
             for (participant, sealed) in &p.sealed[key_index] {
@@ -242,10 +245,9 @@ impl Stack {
                         secrets.sealing[i],
                     )?)
                 } else {
-                    Arc::new(FrostEd25519Provider::with_os_rng(
-                        participant.clone(),
-                        secrets.sealing[i],
-                    )?)
+                    let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
+                    validators.push(frost.clone());
+                    frost
                 };
                 let signer = Arc::new(Signer::open(
                     SignerIdentity {
@@ -295,13 +297,17 @@ impl Stack {
             ),
         )?;
         let (evm, solana) = chains.simulators()?;
+        let frost_signers = signers.iter().skip(p.sealed[0].len()).cloned();
+        let users = users::LocalUsers::open(state, &p, &p.keys[1], validators.into_iter().zip(frost_signers).collect(), &signers, roots.enrolled_materials.clone().ok_or_else(|| io("no material enrollment"))?)?;
+        let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment())?);
+        let desk = users.desk(api_store.clone());
         let coordinator = Arc::new(Coordinator::new(
             authority.clone(),
             endpoints,
             adapter_list.clone(),
             clock.clone(),
             Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
-        )?);
+        )?.with_user_endpoints(desk.clone()));
         // A previous process may have stopped mid-session: abort what never
         // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
         if let Some(e) = coordinator.recover().into_iter().find_map(|r| r.error) {
@@ -402,11 +408,7 @@ impl Stack {
         })
         .collect();
         let api = Arc::new(Api {
-            store: Arc::new(ApiStore::open(
-                state.join("api.sqlite"),
-                inst(),
-                environment(),
-            )?),
+            store: api_store,
             coordinator,
             broadcaster: Arc::new(broadcaster),
             reconciler,
@@ -414,7 +416,7 @@ impl Stack {
             credentials,
             approvers: approver_credentials(&p)?,
             clock,
-            users: None,
+            users: Some(desk),
         });
         protect_files(state)?;
         Ok(Arc::new(Self {
@@ -427,6 +429,7 @@ impl Stack {
                 .verifying_key()
                 .to_bytes(),
             dev_admin,
+            users,
             _lock: lock,
         }))
     }
@@ -509,7 +512,8 @@ impl Stack {
             .collect();
         let reservations = outstanding_reservations(
             self.api.coordinator.authority().store().as_ref(),
-            &self.provisioned.wallets,
+            // API-enrolled wallets too, such as a super wallet user's.
+            &self.api.wallets()?,
             &native,
         )?;
         let mut checkpoints = Vec::new();

@@ -64,6 +64,11 @@ pub struct Control {
     /// The action, flattened into the same JSON object.
     #[serde(flatten)]
     pub action: Action,
+    /// Solana `receive`/`fund_fees` only: pay this 32-byte address instead
+    /// of the provisioned wallet, for example a super wallet user's `X_u`
+    /// (`"to":"0x<hex>"`). Absent pays the provisioned wallet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Bytes>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +135,9 @@ impl Pair {
         self.solana.clock().set(at)?;
         let mut result = Outcome::default();
         match mutation {
+            Mutation::Control(c) if c.to.is_some() && !matches!(c.action, Action::Receive { .. } | Action::FundFees { .. }) => {
+                return Err(OicError::invalid_request("\"to\" names whom a funding control pays"));
+            }
             Mutation::Control(c) => match c.action {
                 Action::Receive { amount } | Action::FundFees { amount } => {
                     if amount.0 == 0 || amount.0 > 100_000_000_000_000_000_000u128 {
@@ -138,9 +146,15 @@ impl Pair {
                         ));
                     }
                     result.tx_id = Some(match c.chain {
+                        Chain::Evm if c.to.is_some() => {
+                            return Err(OicError::invalid_request("\"to\" is for Solana funding only"))
+                        }
                         Chain::Evm => self.evm.fund(self.evm_wallet, amount.0)?,
                         Chain::Solana => self.solana.airdrop(
-                            &self.solana_wallet,
+                            &match &c.to {
+                                Some(to) => to.as_slice().try_into().map_err(|_| OicError::invalid_request("\"to\" must be 32 bytes"))?,
+                                None => self.solana_wallet,
+                            },
                             amount
                                 .0
                                 .try_into()

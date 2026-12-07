@@ -927,3 +927,287 @@ fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
     let err = open().err().expect("a rolled-back signer ledger must not open");
     assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
 }
+
+// ---------------------------------------------------------------------------
+// Super wallet users on the local stack (FROST Ed25519). Not audited; never
+// use with real funds.
+// ---------------------------------------------------------------------------
+
+const PASSKEY_RP: &str = "wallet.singularity.example";
+const PASSKEY_ORIGIN: &str = "https://wallet.singularity.example";
+
+fn user_root() -> oic_crypto_provider::RootId {
+    oic_crypto_provider::RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap()
+}
+
+fn user_share() -> oic_crypto_provider_frost_ed25519::user_share::UserShareKey {
+    oic_crypto_provider_frost_ed25519::user_share::UserShareKey::derive(&user_root(), &oic_crypto_provider::ShareSecret::from_prf_output([9; 32])).unwrap()
+}
+
+fn passkey() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap()
+}
+
+/// A WebAuthn assertion by [`passkey`] over `statement`.
+fn passkey_assertion(statement: &Hash32) -> Bytes {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Signer as _;
+    use sha2::Digest as _;
+    let mut auth = sha2::Sha256::digest(PASSKEY_RP.as_bytes()).to_vec();
+    auth.push(0x05);
+    auth.extend_from_slice(&1u32.to_be_bytes());
+    let client = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.0),
+        "origin": PASSKEY_ORIGIN,
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&sha2::Sha256::digest(&client));
+    let signature: p256::ecdsa::Signature = passkey().sign(&signed);
+    let der = signature.to_der();
+    Bytes(oic_webauthn::encode_assertion(oic_webauthn::Assertion { authenticator_data: &auth, client_data_json: &client, signature: der.as_bytes() }).unwrap())
+}
+
+/// The device's own envelope verifier, from what a client can read: the
+/// handoff's trust.json, the catalog's authority key, the approver's public
+/// key and the material enrollment `POST /local/v1/users/{root}/materials`
+/// returned.
+fn device_verifier(install: &Installation, catalog: &Value, enrollment: &MaterialEnrollment) -> oic_signer::PolicyVerifier {
+    let t: Value = serde_json::from_slice(&fs::read(install.handoff.join("trust.json")).unwrap()).unwrap();
+    let key = |hex_str: &str| VerifyingKey::from_bytes(&hex::decode(hex_str).unwrap().try_into().unwrap()).unwrap();
+    let admin_keys = t["admin_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (serde_json::from_value(v["credential_id"].clone()).unwrap(), key(v["public_key_hex"].as_str().unwrap())))
+        .collect();
+    let roots = oic_signer::TrustRoots {
+        authority_key_id: KeyId::unchecked("local-d1-authority"),
+        authority_pubkey: key(catalog["authority_verifying_key"].as_str().unwrap()),
+        admin_keys,
+        admin_quorum: 2,
+        approvers: vec![oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked("independent-approver"),
+            person_id: CredentialId::unchecked("independent-approver"),
+            verifying_key: install.key.verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        }],
+        accepted_verifier_builds: serde_json::from_value(t["accepted_verifier_builds"].clone()).unwrap(),
+        chain_profiles: serde_json::from_value(t["chain_profiles"].clone()).unwrap(),
+        enrolled_materials: Some(enrollment.clone()),
+        max_clock_skew_seconds: 30,
+    };
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_solana::SolanaAdapter);
+    oic_signer::PolicyVerifier::new(
+        serde_json::from_value(catalog["institution_id"].clone()).unwrap(),
+        serde_json::from_value(catalog["environment_id"].clone()).unwrap(),
+        roots,
+        BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
+    )
+    .unwrap()
+}
+
+/// The user's device: polls `GET /v1/users/{root}/sessions` with the console
+/// bearer and answers every step with its own `UserSignerEndpoint` (it holds
+/// `a_u`; the stack never does) until `stop` is set.
+fn spawn_device(
+    url: String,
+    token: String,
+    endpoint: Arc<oic_service_coordinator::UserSignerEndpoint>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    use oic_service_api::{PendingUserStep, UserReply, UserStep};
+    use oic_service_coordinator::SignerEndpoint as _;
+    tokio::spawn(async move {
+        let client = Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+        let root = user_root().to_hex();
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            let pending = client.get(format!("{url}/v1/users/{root}/sessions")).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(pending.status(), StatusCode::OK);
+            for p in pending.json::<Vec<PendingUserStep>>().await.unwrap() {
+                let reply = match p.step {
+                    UserStep::Open { envelope, materials, now, statement } => match endpoint.open_session(&envelope, &materials, now) {
+                        Ok(oic_crypto_provider::ProtocolStep::Send(m)) if m.len() == 1 => {
+                            UserReply::Opened { round1: (&m[0]).into(), assertion: Some(passkey_assertion(&statement)) }
+                        }
+                        Ok(_) => UserReply::Refused { error: OicError::internal("unexpected open step") },
+                        Err(error) => UserReply::Refused { error },
+                    },
+                    UserStep::Release { messages, release_receipt, now } => {
+                        let fed = messages.into_iter().try_for_each(|m| endpoint.receive(&p.session_id, &m.into()).map(|_| ()));
+                        match fed.and_then(|()| endpoint.release(&p.session_id, &release_receipt, now)) {
+                            Ok(steps) => match steps.into_iter().find_map(|s| match s {
+                                oic_crypto_provider::ProtocolStep::Share(share) => Some(share),
+                                _ => None,
+                            }) {
+                                Some(share) => UserReply::Released { share },
+                                None => UserReply::Refused { error: OicError::internal("no share on release") },
+                            },
+                            Err(error) => UserReply::Refused { error },
+                        }
+                    }
+                    UserStep::Abort => {
+                        let _ = endpoint.abort(&p.session_id);
+                        UserReply::Aborted
+                    }
+                };
+                let answered = client.post(format!("{url}/v1/users/{root}/sessions/{}", p.session_id)).bearer_auth(&token).json(&reply).send().await.unwrap();
+                assert_eq!(answered.status(), StatusCode::OK, "{}", answered.text().await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+}
+
+/// Create, approve (independent verifier) and submit intent `id` paying
+/// 1_234_567 lamports from the user's wallet to the Solana beneficiary while
+/// the device answers the user side; returns the issued record.
+async fn pay_from_user_wallet(install: &Installation, s: &Server, wallet: &ChainWallet, device: Arc<oic_service_coordinator::UserSignerEndpoint>, id: &str) -> IntentRecord {
+    let token = install.token("console");
+    let c = s.ok("GET", "/local/v1/catalog", &token, None).await;
+    let dest: CounterpartyDestination = serde_json::from_value(c["destinations"][1].clone()).unwrap();
+    let asset: Asset = serde_json::from_value(c["assets"][1].clone()).unwrap();
+    let intent = Intent {
+        schema_version: 1,
+        intent_id: IntentId::unchecked(id),
+        institution_id: serde_json::from_value(c["institution_id"].clone()).unwrap(),
+        environment_id: serde_json::from_value(c["environment_id"].clone()).unwrap(),
+        vault_id: wallet.vault_id.clone(),
+        chain_wallet_id: wallet.chain_wallet_id.clone(),
+        chain_profile_id: wallet.chain_profile_id.clone(),
+        operation: IntentOperation::AssetTransfer {
+            asset_id: asset.asset_id,
+            amount_base_units: Amount(1_234_567),
+            destination_id: dest.destination_id,
+            destination_version: dest.version,
+        },
+        constraints: IntentConstraints { max_network_fee_base_units: Amount(20_000), approval_mode: ApprovalMode::ExactCandidate, maximum_successful_payments: 1 },
+        purpose: OperationPurpose::Settlement,
+        external_reference: format!("super-wallet-{id}"),
+        proposer_credential_id: serde_json::from_value(c["proposer_credential_id"].clone()).unwrap(),
+        created_at: SystemClock.now(),
+    };
+    // One idempotency key per intent (`Server::call` keys by path).
+    let created = s.client.post(format!("{}/v1/intents", s.url)).bearer_auth(&token).header("idempotency-key", id).json(&intent).send().await.unwrap();
+    assert_eq!(created.status(), StatusCode::OK, "{}", created.text().await.unwrap());
+    let package: ApprovalPackage = serde_json::from_value(s.ok("GET", &format!("/v1/intents/{id}/preview"), &install.token("approval"), None).await).unwrap();
+    let verifier = install.verifier();
+    let now = SystemClock.now();
+    let display = verifier.render(&inputs(&package), now).unwrap();
+    let grant = verifier
+        .approve(
+            &display,
+            &inputs(&package),
+            (CredentialId::unchecked("independent-approver"), ApprovalRole::TreasuryApprover, &install.key),
+            GrantId::unchecked(format!("grant-{id}")),
+            now,
+            120,
+        )
+        .unwrap();
+    s.ok("POST", &format!("/v1/intents/{id}/approvals"), &install.token("approval"), Some(serde_json::to_value(&grant).unwrap())).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task = spawn_device(s.url.clone(), token.clone(), device, stop.clone());
+    let (status, body) = s.call("POST", &format!("/v1/intents/{id}/submit"), &token, None).await;
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serde_json::from_value(body).unwrap()
+}
+
+/// A running `oic-local-stack` serves super wallet users end to end on its
+/// FROST 2-of-3 Solana key, over HTTP only (not audited; never use with real
+/// funds): enroll the user, register its passkey, enroll and activate the
+/// wallet at `X_u`, enroll the user key and wallet in the signers' material
+/// enrollment, fund it, and pay from it with the Rust device answering the
+/// user side; the signature verifies under `X_u` and the beneficiary is paid
+/// after finality. After a restart the user key still signs.
+///
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
+    use oic_service_api::{EnrolledUser, PasskeyRegistration, UserNetwork};
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let admin = install.token("administrator");
+    let catalog = s.ok("GET", "/local/v1/catalog", &install.token("reader"), None).await;
+    let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
+    let profile: ChainProfile = serde_json::from_value(catalog["profiles"][1].clone()).unwrap();
+    let root = user_root();
+
+    // 1. The network's validators and their identity keys.
+    let user_network: UserNetwork = serde_json::from_value(s.ok("GET", &format!("/v1/user-networks/{}", network.key_id), &install.token("reader"), None).await).unwrap();
+    assert_eq!((user_network.committee.len(), user_network.validator_identities.len(), user_network.threshold), (3, 3, 2));
+    // 2. Enroll the user (administrator only).
+    let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
+    let body = json!({ "network_key_id": network.key_id, "registration": registration });
+    assert_eq!(s.call("POST", "/v1/users", &install.token("console"), Some(body.clone())).await.0, StatusCode::FORBIDDEN);
+    let enrolled: EnrolledUser = serde_json::from_value(s.ok("POST", "/v1/users", &admin, Some(body)).await).unwrap();
+    // 3. Register the passkey.
+    let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] };
+    s.ok("POST", &format!("/v1/users/{root}/passkeys"), &admin, Some(serde_json::to_value(passkey).unwrap())).await;
+    // 4-5. Enroll the wallet at X_u and activate it with the development admins.
+    let key = enrolled.key.clone();
+    let (address, address_display) = oic_adapter_solana::SolanaAdapter.derive_address(&key.public_key).unwrap();
+    assert_eq!(address.as_slice(), enrolled.view.address_key.as_slice(), "the Solana address is X_u");
+    let wallet = ChainWallet {
+        chain_wallet_id: ChainWalletId::unchecked("wallet-sol-user"),
+        vault_id: VaultId::unchecked("operating"),
+        chain_profile_id: profile.chain_profile_id.clone(),
+        network_id: profile.network_id.clone(),
+        key_id: key.key_id.clone(),
+        key_epoch: key.key_epoch,
+        address,
+        address_display,
+        active: false,
+    };
+    let proposal = s.ok("POST", "/v1/vaults/operating/wallets", &admin, Some(json!({ "wallet": wallet, "key": key }))).await;
+    let id = proposal["proposal_id"].as_str().unwrap();
+    for who in ["local-admin-1", "local-admin-2"] {
+        s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": who }))).await;
+    }
+    let wallet = ChainWallet { active: true, ..wallet };
+    assert_eq!(serde_json::from_value::<ChainWallet>(s.ok("GET", "/v1/wallets/wallet-sol-user", &install.token("reader"), None).await).unwrap(), wallet);
+    // 6. The signers' material enrollment lists the user key and its wallet.
+    assert_eq!(s.call("POST", &format!("/local/v1/users/{root}/materials"), &install.token("console"), None).await.0, StatusCode::FORBIDDEN);
+    let enrollment: MaterialEnrollment = serde_json::from_value(s.ok("POST", &format!("/local/v1/users/{root}/materials"), &admin, None).await).unwrap();
+    assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&key).unwrap()));
+    assert!(enrollment.wallets.contains(&oic_policy_kernel::chain_wallet_hash(&wallet).unwrap()));
+    // 7. Fund X_u.
+    let to = format!("0x{}", hex::encode(wallet.address.as_slice()));
+    s.ok("POST", "/local/v1/controls", &install.token("operator"), Some(json!({"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":to}))).await;
+    s.control(&install, "solana", "fund-user-final", "advance", None).await;
+    s.control(&install, "solana", "fund-user-final-next", "advance", None).await;
+
+    // 8. Pay from the user's wallet with the device answering the user side.
+    let device = |view| {
+        let signer = oic_crypto_provider_frost_ed25519::user_share::FrostEd25519UserSigner::new(user_share(), view, Box::new(rand::rngs::OsRng)).unwrap();
+        Arc::new(oic_service_coordinator::UserSignerEndpoint::new(
+            signer,
+            device_verifier(&install, &catalog, &enrollment),
+            Arc::new(oic_one_time_state_ledger::InMemoryLedger::new()),
+            None,
+        ))
+    };
+    let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &install.token("reader"), None).await).unwrap();
+    assert_eq!(live.validator_identities, user_network.validator_identities);
+    let issued = pay_from_user_wallet(&install, &s, &wallet, device(live.view.clone()), "user-pay-1").await;
+    verify_native(&issued, "solana");
+    assert_eq!(issued.issuance.as_ref().unwrap().co_sign.as_ref().expect("co-sign record").record.entries.len(), 2);
+    s.control(&install, "solana", "user-pay-1-final", "advance", None).await;
+    let settled = s.control(&install, "solana", "user-pay-1-final-next", "advance", None).await;
+    assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 1_234_567);
+
+    // After a restart every signer reloads the user key and the enrollment.
+    drop(s);
+    let s = Server::start(&install, false).await;
+    let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &install.token("reader"), None).await).unwrap();
+    assert_eq!(live.view.address_key, enrolled.view.address_key);
+    let issued = pay_from_user_wallet(&install, &s, &wallet, device(live.view), "user-pay-2").await;
+    verify_native(&issued, "solana");
+    s.control(&install, "solana", "user-pay-2-final", "advance", None).await;
+    let settled = s.control(&install, "solana", "user-pay-2-final-next", "advance", None).await;
+    assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 2 * 1_234_567);
+}
