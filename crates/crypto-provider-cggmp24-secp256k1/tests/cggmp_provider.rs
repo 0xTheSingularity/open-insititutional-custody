@@ -526,3 +526,25 @@ fn signing_refuses_without_identity_keys() {
     assert_eq!(e.code, ErrorCode::UnsupportedCapability, "bob's identity key is not pinned");
     assert!(ledger.snapshot().is_empty(), "nothing allocated");
 }
+
+/// How to keep `insecure-assume-preimage-known` to its one reviewed use
+/// (owner decision, 2026-12-07): `attribution.rs` calls it only to check
+/// partial signatures from public transcript data, with no secret share.
+/// Any other call site, such as issuing a signature from a presignature over
+/// an unagreed hash, fails this test and needs a new review.
+/// Verify: cargo test --locked -p oic-crypto-provider-cggmp24-secp256k1 --test cggmp_provider preimage
+#[test]
+fn insecure_assume_preimage_known_is_called_only_in_attribution() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut callers = Vec::new();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        if text.contains(".insecure_assume_preimage_known(") {
+            callers.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(callers, vec!["attribution.rs".to_string()]);
+    let manifest = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("insecure-possible-presignature-reuse"), "presignature reuse must stay off");
+}

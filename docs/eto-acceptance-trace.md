@@ -48,4 +48,9 @@ Bitcoin exit (owner ruling): `exit_sweep_is_valid_only_after_the_24h_lock_time` 
 - The API has no user or passkey enrollment endpoint; D2 refuses user keys; `oic-node` does not load user keys.
 - No real HSM or Nitro hardware has been tested (SoftHSM only).
 - A33 manual-recovery items: see `docs/share-refresh-and-repair.md`, "What is still open".
-- Specialist review (Naman) pending, including the cggmp24 `insecure-assume-preimage-known` feature.
+- Specialist review (Naman) pending.
+
+## Owner decisions (2026-12-07)
+
+- cggmp24 `insecure-assume-preimage-known`: allowed for its one use in `attribution.rs`, which checks partial signatures from public transcript data and holds no secret share. `insecure_assume_preimage_known_is_called_only_in_attribution` fails if another call site appears or `insecure-possible-presignature-reuse` is turned on.
+- A revoked agent's share keeps its veto over backup and escrow recovery, because it is also `W`'s share; revocation only stops it signing and network-delegating. Test: `agent_capability_is_lowered_or_revoked_only_with_the_backup_factor`.
