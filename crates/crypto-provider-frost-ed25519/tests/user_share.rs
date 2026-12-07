@@ -1913,15 +1913,24 @@ fn agent_capability_is_lowered_or_revoked_only_with_the_backup_factor() {
     assert_eq!(vs[0].accept_user_deal(&net(), &lock.public, &lock.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::PolicyDenied);
     assert!(!vs[0].user_view(&net(), &root()).unwrap().network_delegated);
 
-    // Only a backup recovery ends it, and the revoked agent's share cannot veto that recovery.
+    // Only a backup recovery ends it. The revoked share keeps its veto, because
+    // it is also W's share: a stolen backup must not revoke and then recover unopposed.
     let request = backup_key().sign_backup_request(&escaped, &mut rng(9)).unwrap();
     for v in &all {
         v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
     }
     let pending = vs[0].user_view(&net(), &root()).unwrap();
-    assert!(!holds(&pending, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
+    assert!(holds(&pending, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
     let veto = prf_key(5).sign_backup_cancel(&pending, &mut rng(10)).unwrap();
-    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::PolicyDenied);
+    for v in &all {
+        v.cancel_backup_recovery(&net(), &root(), &veto).unwrap();
+    }
+    // When the share holder does not cancel, the backup recovery completes.
+    let cancelled = vs[0].user_view(&net(), &root()).unwrap();
+    let request = backup_key().sign_backup_request(&cancelled, &mut rng(12)).unwrap();
+    for v in &all {
+        v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    }
     let mask = backup_key().backup_unseal_mask(&escaped).unwrap();
     let recovered: Vec<UserKeyView> = all.iter().map(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect();
     assert_eq!(recovered[0].agent, None);
@@ -2235,9 +2244,8 @@ fn ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart() {
     let mut ledgers = Ledgers::new();
     let agent = signer(prf_key(2), &rotated, 5);
     assert_eq!(sign(&all[..2], Some(&agent), "revoked", b"m", &slot(0), &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
-    // ...and cannot veto the pending backup recovery.
-    let veto = prf_key(2).sign_backup_cancel(&rotated, &mut rng(6)).unwrap();
-    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::PolicyDenied);
+    // ...but keeps its veto over the pending backup recovery, as W's share.
+    assert!(holds(&rotated, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
     // The sealed backup share and its pending request survived: after the
     // backup delay the mask opens it and the backup signs for the same address.
     let mask = backup_key().backup_unseal_mask(&view).unwrap();

@@ -171,8 +171,12 @@ The full flow runs in
     for `change_agent_capability(net, &root_id, &change, &sig)`. Lowering
     must narrow (no new network, no more sessions). Revoking makes
     validators refuse every session of the current share, also after it
-    rotates; it also removes that share's power to cancel a recovery, so
-    the revoked agent cannot veto the backup recovery that ends it. The
+    rotates, and the share can no longer network-delegate. The share
+    keeps its power to cancel a recovery (owner decision, 2026-12-07):
+    the agent holds the same `a_u` as `W`, so removing the veto from it
+    would remove `W`'s veto too, and a stolen backup factor could revoke
+    and then recover unopposed. A rogue agent can at worst block recovery
+    and freeze the wallet; it cannot sign. The
     change applies at once; it does not wait for the backup delay.
 
 ## What landed, requirement by requirement
@@ -373,10 +377,15 @@ a wrong mask then fails the unsealed-share check with the same error.
     `now`.
   - Backup recovery of a network-delegated user is refused.
   - A stolen backup factor cannot take the wallet while `W` watches and
-    cancels, but it can lower or revoke an agent capability at once. After
-    a revocation, the agent's share can no longer cancel a backup recovery,
-    so the thief could then complete it after the backup delay. Users who
-    run an agent should treat the backup as a key with that power.
+    cancels, but it can lower or revoke an agent capability at once. That
+    stops the agent signing, but the share still cancels the thief's
+    backup recovery. The trade-off: a rogue agent can block a backup
+    recovery for good, and escrow recovery too: the user share cancels an
+    escrow attempt as well (owner rule: escrow waits for a delay the user
+    can cancel), and the holder cannot complete without a pending attempt.
+    Neither recovery path gets past an agent that keeps cancelling; the
+    wallet stays frozen, not spent. Users should delegate only to an agent
+    they would trust to hold that veto.
 - **Escrow details.**
   - The delay is measured with the `now` that each validator passes in from
     its own clock. A trusted time source, and limits on clock skew, are

@@ -1672,8 +1672,8 @@ pub(crate) struct PendingRotation {
     pub(crate) ready_at: u64,
 }
 
-const REVOKED_AGENT_CANNOT_VETO: &str =
-    "the backup factor revoked the agent that holds the current share; that share cannot veto a recovery";
+const REVOKED_AGENT_CANNOT_DELEGATE: &str =
+    "the backup factor revoked the agent that holds the current share; that share cannot network-delegate";
 
 /// A validator's agent capability state for one user: the cap, how many
 /// sessions this validator co-signed under it, and whether the backup
@@ -1762,7 +1762,7 @@ impl UserRecord {
                 // A revoked agent holds the current share; delegating would
                 // block backup recovery for good.
                 if self.agent.as_ref().is_some_and(|a| a.revoked) {
-                    return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
+                    return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_DELEGATE));
                 }
                 if self.view.network_delegated {
                     return Err(OicError::resource_conflict("network delegation is already active"));
@@ -1858,8 +1858,13 @@ impl UserRecord {
         if !v.network_delegated {
             user.extend([KeyPower::CoSign, KeyPower::Rotate, KeyPower::Delegate]);
         }
-        let agent_revoked = self.agent.as_ref().is_some_and(|a| a.revoked);
-        if (self.escrow.is_some() || self.backup.is_some()) && !agent_revoked {
+        // How a revoked agent's share keeps its veto (owner decision,
+        // 2026-12-07): the agent holds the same `a_u` as `W`, so taking the
+        // veto from it would also take it from `W`, and a stolen backup
+        // factor could revoke and then recover unopposed. A rogue agent can
+        // at worst block recovery; it still cannot sign.
+        // Verify: cargo test --locked -p oic-crypto-provider-frost-ed25519 --test user_share agent_capability
+        if self.escrow.is_some() || self.backup.is_some() {
             user.push(KeyPower::CancelRecovery);
         }
         if self.escrow.is_some() && self.agent.is_none() {
@@ -2305,16 +2310,12 @@ impl FrostEd25519Provider {
     /// [`UserShareKey::sign_escrow_cancel`] by the current user share (the
     /// holder cannot cancel). Refuses when nothing is pending (`NotFound`),
     /// the signature is not the current user's for the pending attempt
-    /// (`InvalidSignature`), or the backup factor revoked an agent
-    /// capability, because the current share is then the revoked agent's
-    /// (`PolicyDenied`).
+    /// (`InvalidSignature`). A share whose agent capability the backup
+    /// revoked can still cancel: it is also `W`'s share.
     pub fn cancel_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
         self.update_users(|users| {
             let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
             let user_point = rec.view.user_point.clone();
-            if rec.agent.as_ref().is_some_and(|a| a.revoked) {
-                return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
-            }
             let e = rec.escrow.as_mut().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
             let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
             verify_user_signature(user_point.as_slice(), &escrow_attempt_statement(ESCROW_CANCEL_CONTEXT, root_id, &e.point, pending.attempt), signature.as_slice())?;
@@ -2495,17 +2496,14 @@ impl FrostEd25519Provider {
     /// backup (`PolicyDenied`), nothing pending (`NotFound`), and a signature
     /// that is not the current share's for the pending attempt
     /// (`InvalidSignature`; the backup cannot cancel itself into a retry
-    /// loop, and a retired share cannot cancel). Also refuses
-    /// (`PolicyDenied`) while the backup has revoked an agent capability:
-    /// the current share is then the revoked agent's, and it must not veto
-    /// the recovery that ends it.
+    /// loop, and a retired share cannot cancel). A share whose agent
+    /// capability the backup revoked can still cancel: it is also `W`'s
+    /// share, and a stolen backup must not be able to revoke and then
+    /// recover unopposed.
     pub fn cancel_backup_recovery(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
         self.update_users(|users| {
             let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
             let user_point = rec.view.user_point.clone();
-            if rec.agent.as_ref().is_some_and(|a| a.revoked) {
-                return Err(OicError::policy_denied(REVOKED_AGENT_CANNOT_VETO));
-            }
             let b = rec.backup.as_mut().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
             let pending = b.pending.ok_or_else(|| not_found("no backup recovery is pending"))?;
             verify_user_signature(user_point.as_slice(), &backup_cancel_statement(root_id, &b.point, pending.attempt), signature.as_slice())?;
