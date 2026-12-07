@@ -527,3 +527,43 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     assert!(actions(&cores[1].audit).iter().any(|a| a == "signer.refresh_resumed"));
     signs(&members[0].provider, &members[1].provider, &new, "resumed", b"after resume").unwrap();
 }
+
+/// How to: check that the startup scan in `with_ceremonies` freezes per-user
+/// deals only for a share it can install later. A `.staging-*` directory (a
+/// write that crashed before its rename) and a directory under any other name
+/// hold an epoch-2 descriptor but are not a staged or published epoch: the
+/// first is removed, the second ignored, and refresh round 1 is still
+/// admitted. The canonical `.staged` directory does freeze the key.
+#[test]
+fn a33_startup_scan_ignores_leftover_staging_directories() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let mut ahead = sol.chain.key.clone();
+    ahead.key_epoch = Epoch(2);
+    let plant = |name: &str| {
+        let d = members[0].keys.join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        std::fs::write(d.join("descriptor.bin"), canonical_bytes(&ahead).unwrap()).unwrap();
+        d
+    };
+    let leftover = plant(".staging-crashed");
+    let stray = plant("not-a-key-dir");
+    let refresh = open(&sol, "refresh-after-crash", 2, CeremonyProcedure::Refresh).ceremony;
+    let _core = core(dir.path(), &world, &roster, &admins, 0, &members[0], "scan");
+    assert!(!leftover.exists(), "the crashed staging directory is removed");
+    assert!(stray.exists());
+    members[0].provider.refresh_part1(&refresh).unwrap();
+    members[0].provider.dkg_abort(&sol.chain.key.key_id);
+    // Control: the canonical staged directory does freeze.
+    let (published, _) = ceremony_key_paths(&members[0].keys, &ahead.key_id, Epoch(2));
+    let mut staged = published.parent().unwrap().as_os_str().to_owned();
+    staged.push(".staged");
+    std::fs::rename(&stray, &staged).unwrap();
+    let _again = core(dir.path(), &world, &roster, &admins, 0, &members[0], "scan-2");
+    assert_eq!(members[0].provider.refresh_part1(&refresh).unwrap_err().code, ErrorCode::ResourceConflict);
+}

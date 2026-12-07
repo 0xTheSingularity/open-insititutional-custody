@@ -379,11 +379,26 @@ impl SignerCore {
         // it is (`resume_refresh`) or discarded (`discard_staged_refresh`).
         for entry in std::fs::read_dir(&key_store).map_err(|_| rejected(ErrorCode::InvalidRequest))? {
             let dir = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.path();
+            // A `.staging-*` directory is a write that crashed before its
+            // rename: nothing can install it, so remove it rather than let
+            // its descriptor freeze the key for good.
+            if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-")) {
+                std::fs::remove_dir_all(&dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                sync_dir(&key_store)?;
+                continue;
+            }
             let Ok(bytes) = std::fs::read(dir.join("descriptor.bin")) else { continue };
             let stored: KeyDescriptor = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+            // Honor only the paths `resume_refresh` and
+            // `discard_staged_refresh` look at: the descriptor's published
+            // epoch directory, or that directory plus `.staged`.
+            let published = ceremony_key_paths(&key_store, &stored.key_id, stored.key_epoch).0.parent().map(Path::to_path_buf);
+            let staged = dir == staged_key_dir(&key_store, &stored.key_id, stored.key_epoch);
+            if !staged && published.as_ref() != Some(&dir) {
+                continue;
+            }
             // A staged share, or a published epoch newer than the loaded key
             // (a crash between publish and load), can still be installed.
-            let staged = dir.extension().is_some_and(|e| e == "staged");
             let published_ahead = provider.key_descriptor(&stored.key_id).is_ok_and(|loaded| stored.key_epoch > loaded.key_epoch);
             if staged || published_ahead {
                 provider.hold_refresh_freeze(&stored.key_id, stored.key_epoch);
