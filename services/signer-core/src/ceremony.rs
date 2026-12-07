@@ -48,7 +48,7 @@
 //!
 //! REVIEW REQUIRED: this construction is this repository's own choice, not
 //! a scheme the RFC specifies. It has not had a specialist cryptography
-//! review (key reuse of the Ed25519 participant key for X25519 key
+//! review by Naman (key reuse of the Ed25519 participant key for X25519 key
 //! agreement, the ad hoc SHA-256 key derivation, the fixed nonce under a
 //! per-message key). Do not rely on it for real key material before that
 //! review signs it off.
