@@ -167,8 +167,10 @@ for review** by Naman. It is now implemented in
 user share survives a committee change. The reshare also carries each
 user's rotation offset. Test
 `ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares`
-reshares a 5-of-7 key to 5-of-9. No provider declares `supports_refresh`,
-and the validator-only signing path does not use it.
+reshares a 5-of-7 key to 5-of-9. The cggmp24 provider does not declare
+`supports_refresh` (only FROST Ed25519 does, see
+`docs/share-refresh-and-repair.md`), and the validator-only signing path
+does not use the reshare.
 
 ### The prototype
 

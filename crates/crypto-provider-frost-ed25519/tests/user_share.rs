@@ -1002,6 +1002,39 @@ fn committee_change_reshares_network_and_per_user_state() {
     assert!(n1.reshare_receive(&ceremony(&["v2", "v3", "v4", "n1"], 3, 3), &dkg.descriptor, &old_pkp, &deals[..2]).is_err());
 }
 
+/// A33: a share refresh of the network key keeps every registered user's
+/// address, and the user signs with the refreshed validators. A validator
+/// that holds per-user secret shares (here a rotation addend) refuses the
+/// refresh, because refresh would leave those shares with a removed
+/// validator; such keys move with the committee change instead.
+#[test]
+fn refresh_keeps_user_addresses_and_refuses_keys_with_per_user_shares() {
+    let (vs, dkg) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let refreshed = run_refresh(&all, &ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap();
+    assert_eq!(refreshed.descriptor.public_key, dkg.descriptor.public_key);
+    let views: Vec<UserKeyView> = all.iter().map(|v| v.user_view(&net(), &root()).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(views[0].address_key, view.address_key, "the user's address does not change");
+    assert_eq!(views[0].key_epoch, Epoch(2));
+    assert_ne!(views[0].network_public_package, view.network_public_package);
+    let user = signer(prf_key(1), &views[0], 3);
+    let mut ledgers = Ledgers::new();
+    let out = sign(&[&vs[0], &vs[2]], Some(&user), "after-refresh", b"after refresh", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"after refresh", &out.signature));
+    // A user signer still holding the pre-refresh view cannot open a session.
+    let stale = signer(prf_key(1), &view, 4);
+    assert!(sign(&[&vs[0], &vs[1]], Some(&stale), "stale-view", b"m", &slot(1), &mut ledgers).is_err());
+
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &views[0], &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+    let err = vs[0].refresh_part1(&ceremony(&["v1", "v2", "v3"], 2, 3)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedCapability);
+}
+
 const HOLDER: &str = "Singularity Custody Ltd";
 const DAY: u64 = 86_400;
 const T0: u64 = 1_800_000_000;
@@ -2215,4 +2248,46 @@ fn ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart() {
     let restored = signer(backup_key(), &recovered, 7);
     let out = sign(&all[1..], Some(&restored), "restored", b"recovered", &slot(1), &mut ledgers).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"recovered", &out.signature));
+}
+
+/// How to: check that recovery mutations that create or replace a
+/// validator-held per-user secret wait while a refresh of the key can still
+/// install. A refresh round 1 refuses a backup enrollment; under the freeze
+/// a staged refresh share holds (`hold_refresh_freeze`), completing a backup
+/// recovery or a held rotation is refused with `ResourceConflict` and the
+/// user state is unchanged. A refresh would not re-deal those shares.
+#[test]
+fn a33_backup_and_held_rotation_wait_for_a_refresh() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    // Backup enrollment during refresh round 1.
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    vs[0].refresh_part1(&c).unwrap();
+    let committee: Vec<ParticipantId> = all.iter().map(|v| v.participant().clone()).collect();
+    let deal = prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &ExitAuthority::default(), &root(), &committee, 2, &mut rng(30)).unwrap();
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let err = vs[0].register_user_with_recovery(&net(), &reg, None, Some((&deal.public, &deal.shares[vs[0].participant()]))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    vs[0].dkg_abort(&net());
+
+    // A backup recovery and a held rotation, both ready to complete.
+    let (view, _) = enroll_with_backup(&all, &prf_key(1), ExitAuthority::default(), 2);
+    let request = backup_key().sign_backup_request(&view, &mut rng(11)).unwrap();
+    vs[0].request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    let mask = backup_key().backup_unseal_mask(&view).unwrap();
+    let rotation = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(1)).unwrap();
+    vs[1].accept_user_deal_at(&net(), &rotation.public, &rotation.shares[vs[1].participant()], T0).unwrap();
+
+    for v in &all[..2] {
+        v.hold_refresh_freeze(&net(), Epoch(2));
+    }
+    let before = vs[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(vs[0].complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert_eq!(vs[0].user_view(&net(), &root()).unwrap(), before);
+    assert_eq!(vs[1].complete_user_rotation(&net(), &root(), T0 + DAY).unwrap_err().code, ErrorCode::ResourceConflict);
+    // Once the freeze lifts, both complete.
+    vs[0].dkg_abort(&net());
+    vs[1].dkg_abort(&net());
+    vs[0].complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap();
+    vs[1].complete_user_rotation(&net(), &root(), T0 + DAY).unwrap();
 }

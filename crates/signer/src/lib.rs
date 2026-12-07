@@ -677,6 +677,14 @@ impl Signer {
         &self.backend
     }
 
+    /// Whether `provider` is the very instance this signer was opened with
+    /// (same allocation, not just the same participant). Signer-core checks
+    /// it so ceremony steps and per-user state checks run on the provider
+    /// that signs.
+    pub fn uses_provider<T: ?Sized>(&self, provider: &Arc<T>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.provider), Arc::as_ptr(provider))
+    }
+
     /// The verifier build hash of every adapter linked into this signer, in
     /// adapter-id order: the build this process actually runs, read from
     /// each adapter's compiled-in manifest, never from an envelope or peer.
@@ -693,6 +701,14 @@ impl Signer {
     /// This instance's participant identity (configured at open).
     pub fn identity(&self) -> &SignerIdentity {
         &self.identity
+    }
+
+    /// The descriptor of `key_id` this signer loaded last, if any. Use it
+    /// to see which epoch the signer itself serves: it can trail the
+    /// provider's when [`Signer::load_key`] failed after the provider took
+    /// the share (retry `load_key` with the same descriptor to catch up).
+    pub fn loaded_key(&self, key_id: &KeyId) -> Option<KeyDescriptor> {
+        self.keys.lock().get(key_id).cloned()
     }
 
     /// Load this participant's sealed share for a key and tombstone every

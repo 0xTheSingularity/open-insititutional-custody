@@ -57,20 +57,24 @@
           "section": "§6.1, §1.2",
           "status": "partial",
           "severity": "high",
-          "summary": "EVM now has a t-of-n threshold ECDSA backend: crates/crypto-provider-cggmp24-secp256k1 over cggmp24 0.7.0 (not audited; never use with real funds), with the coordinator's Cggmp24Secp256k1Driver. Narrowed: cggmp24 now has a Feldman-checked reshare of x_net to a new committee that keeps X_net, used by the super wallet user share (crates/crypto-provider-cggmp24-secp256k1/src/user_share.rs: reshare_deal, reshare_start, run_reshare; test ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares). It is an unreviewed design (needs specialist cryptography review by Naman; not audited; never use with real funds), so it is not declared. The same branch adds the cggmp24 super wallet user share (start_user_signing_session and user_address_key for EVM and Bitcoin P2WPKH, per-user aux generation, rotation, the pre-signed nLockTime exit sweep in oic_adapter_bitcoin::exit); its sessions sign every round message with the user's and validators' identity keys, so the 0001-15 attribution covers them (test a_bad_partial_signature_in_a_user_session_names_exactly_its_sender). Its ETO acceptance tests are #[ignore]d in the build job and run in the CI job \"ECDSA user-share acceptance\" with --release. Still open: no backend declares share refresh or recover/replace (FROST and cggmp24 both declare supports_refresh=false and supports_recover_or_replace=false), the reshare has no complaint round or dealer-set agreement and relies on departed validators erasing their shares, and the local stack, node runner and signer network still provision EVM with the dev single-key backend.",
+          "summary": "EVM now has a t-of-n threshold ECDSA backend: crates/crypto-provider-cggmp24-secp256k1 over cggmp24 0.7.0 (not audited; never use with real funds), with the coordinator's Cggmp24Secp256k1Driver. FROST Ed25519 now declares supports_refresh and supports_recover_or_replace: zero-constant share refresh (same group key, higher epoch, members may be dropped, old shares retired) and lost-share repair (frost-core repairable; never for sw-user participants) run per participant and as signer-core ceremonies (CeremonyProcedure::Refresh/Repair; not audited, never use with real funds; docs/share-refresh-and-repair.md). Narrowed: cggmp24 now has a Feldman-checked reshare of x_net to a new committee that keeps X_net, used by the super wallet user share (crates/crypto-provider-cggmp24-secp256k1/src/user_share.rs: reshare_deal, reshare_start, run_reshare; test ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares). It is an unreviewed design (needs specialist cryptography review by Naman; not audited; never use with real funds), so it is not declared. The same branch adds the cggmp24 super wallet user share (start_user_signing_session and user_address_key for EVM and Bitcoin P2WPKH, per-user aux generation, rotation, the pre-signed nLockTime exit sweep in oic_adapter_bitcoin::exit); its sessions sign every round message with the user's and validators' identity keys, so the 0001-15 attribution covers them (test a_bad_partial_signature_in_a_user_session_names_exactly_its_sender). Its ETO acceptance tests are #[ignore]d in the build job and run in the CI job \"ECDSA user-share acceptance\" with --release. Still open: cggmp24 declares neither refresh nor recover/replace (supports_refresh=false, supports_recover_or_replace=false), its reshare has no complaint round or dealer-set agreement and relies on departed validators erasing their shares, FROST refresh/repair are not wired into oic-node or the API's recovery-ceremony route, the retired-epoch floor is in memory only, and the local stack, node runner and signer network still provision EVM with the dev single-key backend.",
           "evidence": [
             "crates/crypto-provider-cggmp24-secp256k1/src/lib.rs",
             "crates/crypto-provider-cggmp24-secp256k1/tests/cggmp_provider.rs",
             "services/coordinator/src/driver.rs (Cggmp24Secp256k1Driver, driver_for)",
             "services/coordinator/tests/coordinator.rs (evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair)",
             "crates/signer/tests/evm_threshold.rs",
-            "crates/crypto-provider-frost-ed25519/src/lib.rs:552-553",
+            "crates/crypto-provider-frost-ed25519/src/refresh.rs (refresh_part1..3, repair_part1..3, run_refresh, run_repair)",
+            "crates/crypto-provider-frost-ed25519/tests/refresh.rs (cargo test -p oic-crypto-provider-frost-ed25519 --test refresh)",
+            "services/signer-core/src/ceremony.rs (CeremonyProcedure::Refresh and ::Repair over mpc.ceremony)",
+            "services/signer-core/tests/ceremony.rs (a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares)",
+            "crates/crypto-provider-frost-ed25519/src/lib.rs (BackendDescriptor: supports_refresh, supports_recover_or_replace)",
             "crates/crypto-provider-cggmp24-secp256k1/src/user_share.rs (reshare_deal, reshare_start, run_reshare)",
             "crates/crypto-provider-cggmp24-secp256k1/tests/user_share_ac.rs (ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares)",
             "docs/super-wallet-ecdsa-user-share.md",
             "docs/super-wallet-ecdsa-findings.md (section 4)"
           ],
-          "note": "cggmp24 0.7.0 has no published audit; Kudelski's 2023-09-21 report covered cggmp21 commit d2b8494a, before cggmp21 0.1.0. The super wallet reshare is reached only through the user-share API (validator-only signing never uses it). The coordinator, signer endpoints and signer-net are not wired for cggmp24 user keys (0001-17 covers FROST only): driver_for refuses them, and per-user cggmp24 state is not sealed. Share refresh is a reserved design decision (RFC-0002 §3 decision 1); blocks A33."
+          "note": "cggmp24 0.7.0 has no published audit; Kudelski's 2023-09-21 report covered cggmp21 commit d2b8494a, before cggmp21 0.1.0. A33 is now cited (FROST refresh and repair); refresh cannot undo a theft of t or more old shares, so key replacement and asset migration (RFC 0001 §7.4) remain manual for that case. Open from the PR #55 review (docs/share-refresh-and-repair.md, What is still open): a multi-core refresh is not atomic (a core can erase its old epoch while another misses the last result); each core stages its new share before sending its result and SignerCore::resume_refresh installs it, but the operator must detect the split and call it, a repaired target whose completion journal write fails cannot finish the ceremony, and upgrading to this backend descriptor needs a newly signed roster before signing resumes. The cggmp24 super wallet reshare is reached only through the user-share API (validator-only signing never uses it). The coordinator, signer endpoints and signer-net are not wired for cggmp24 user keys (0001-17 covers FROST only): driver_for refuses them, and per-user cggmp24 state is not sealed. cggmp24 share refresh is a reserved design decision (RFC-0002 §3 decision 1)."
         },
         {
           "id": "0001-05",
@@ -246,12 +250,11 @@
         "E": "not started (one requested capability at a time)"
       },
       "acceptance": {
-        "cited": 32,
+        "cited": 38,
         "total": 38,
-        "uncited": ["A25", "A26", "A27", "A28", "A29", "A33"],
+        "uncited": [],
         "reasons": {
-          "A25-A29": "chain adapters not built (Gate E)",
-          "A33": "share refresh reserved decision; FROST supports_refresh=false"
+          "A33": "cited since FROST share refresh and lost-share repair (docs/share-refresh-and-repair.md); migration after a stolen threshold stays an operator decision; cggmp24 has neither procedure"
         }
       },
       "gaps": [
@@ -261,7 +264,7 @@
           "status": "closed",
           "severity": "low",
           "summary": "Triage prose still lists A32/A38 as unreferenced although the autogenerated table cites them.",
-          "fixed_in": "PR #36: the triage prose now matches the generated table; only A33 remains operationally blocked."
+          "fixed_in": "PR #36: the triage prose now matches the generated table; only A33 remained operationally blocked, and FROST refresh/repair since cite it (38 of 38)."
         }
       ]
     },

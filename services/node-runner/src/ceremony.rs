@@ -31,7 +31,7 @@ use ed25519_dalek::SigningKey;
 use oic_crypto_provider::KeygenCeremony;
 use oic_domain_types::*;
 use oic_membership::{CommitteeKind, SignedRoster};
-use oic_peer_wire::CeremonyOpen;
+use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
 use oic_service_signer_core::{ipc, CeremonyStatus};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -119,6 +119,7 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn 
             networks: vec![NetworkId::unchecked("dev-reference")],
             recovery_profile: "development-only".into(),
         },
+        procedure: CeremonyProcedure::Dkg,
         deadline: UnixSeconds(now.0 + CEREMONY_SECONDS),
     };
     let clients: Vec<ipc::Client> = signers.iter().map(|dir| ipc::Client::new(dir.join("core.sock"))).collect();

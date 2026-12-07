@@ -45,9 +45,13 @@
 //!   (every participant must see identical packages) and the round-2 packages
 //!   over mutually authenticated, encrypted point-to-point channels (§6.4).
 //!   This crate does not provide that transport.
-//! * Share refresh and recover/replace are **not** supported (descriptor says
-//!   so); FROST signing is not robust: one non-cooperating signer forces a
+//! * FROST signing is not robust: one non-cooperating signer forces a
 //!   retry with a different subset.
+//! * Share refresh and lost-share repair ([`refresh`]) run the upstream
+//!   `frost-core` 2.2.0 `keys::refresh` and `keys::repairable` code per
+//!   participant; signer-core runs them as ceremonies. Not audited; never use
+//!   with real funds. Refresh does not undo a theft of `t` or more old shares:
+//!   that needs key replacement and asset migration (RFC 0001 §7.4).
 //! * Nonce state is in memory only: after a crash the session is lost (never
 //!   resumed), which is the safe direction.
 //!
@@ -101,11 +105,14 @@
 //! sessions use `protocol_version` [`user_share::USER_PROTOCOL_VERSION`].
 //! Not audited; never use with real funds.
 
+pub mod refresh;
 mod seal;
 pub mod user_share;
 mod user_state;
 
 pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
+
+pub use refresh::{run_refresh, run_repair, CeremonyRun, NewShare, RepairContribution};
 
 use frost_ed25519 as frost;
 use frost::keys::dkg;
@@ -141,7 +148,9 @@ pub const MIN_THRESHOLD: u16 = 2;
 /// `BackendDescriptor.security_note`; operator tooling must show it.
 pub const SECURITY_NOTE: &str = "FROST(Ed25519, SHA-512) t-of-n threshold signing (RFC 9591) via frost-ed25519 2.x. \
 Signatures are standard Ed25519. Use distributed key generation; the trusted-dealer profile is development only. \
-No share refresh or recover/replace. Requires authenticated broadcast and encrypted point-to-point transport.";
+Share refresh (zero-constant re-sharing, same group key) and lost-share repair (repairable threshold scheme) run \
+frost-core 2.2.0 code per participant; not audited, never use with real funds. Refresh cannot undo a theft of t or more \
+old shares. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-frost-ed25519-share/v1";
 
@@ -254,22 +263,41 @@ struct DkgRound2 {
     secret: dkg::round2::SecretPackage,
 }
 
+/// One running ceremony per key and instance: a DKG, a refresh (same
+/// round shapes, zero-constant polynomial) or a repair helper's state.
+/// A refresh also carries the key epoch round 1 validated (its source)
+/// and the token of the run that started it.
 enum DkgState {
     Round1(DkgRound1),
     Round2(DkgRound2),
+    RefreshRound1(DkgRound1, Epoch, CeremonyRun),
+    RefreshRound2(DkgRound2, Epoch, CeremonyRun),
+    Repair(refresh::RepairHelper),
 }
 
 impl Drop for DkgState {
     fn drop(&mut self) {
         match self {
-            DkgState::Round1(r) => {
+            DkgState::Round1(r) | DkgState::RefreshRound1(r, ..) => {
                 if let Some(s) = r.secret.as_mut() {
                     s.zeroize();
                 }
             }
-            DkgState::Round2(r) => r.secret.zeroize(),
+            DkgState::Round2(r) | DkgState::RefreshRound2(r, ..) => r.secret.zeroize(),
+            // The helper's own delta is `Zeroizing`.
+            DkgState::Repair(_) => {}
         }
     }
+}
+
+/// A refresh output waiting to load: its new epoch, the loaded epoch it
+/// re-shared (`None` when only signer-core's staged copy is known, after a
+/// restart), and the run that produced it.
+#[derive(Clone, Copy)]
+struct PendingRefresh {
+    epoch: Epoch,
+    source: Option<Epoch>,
+    run: CeremonyRun,
 }
 
 /// One participant's FROST(Ed25519) provider instance. See the crate docs.
@@ -286,6 +314,19 @@ pub struct FrostEd25519Provider {
     identity: Mutex<Option<ed25519_dalek::SigningKey>>,
     peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Highest key epoch ever installed per key: an older epoch (a share a
+    /// refresh retired) is never installed again, even after `erase_key`.
+    key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
+    /// Descriptor and public key package last installed at the floor epoch,
+    /// kept after `erase_key` like the floor: a reload at that epoch must
+    /// bring exactly this share set. Taken under `key_floor`.
+    floor_material: Mutex<BTreeMap<KeyId, (KeyDescriptor, Bytes)>>,
+    /// Refreshes past round 3 whose new epoch is not loaded yet, with the
+    /// new epoch and the run that produced it; per-user deals stay frozen
+    /// until it loads (or the ceremony aborts).
+    refresh_pending: Mutex<BTreeMap<KeyId, PendingRefresh>>,
+    /// Source of [`CeremonyRun`] tokens: one per refresh round 1 or repair step 1.
+    next_run: std::sync::atomic::AtomicU64,
     /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
     user_store: Mutex<Option<user_state::UserStateFile>>,
 }
@@ -320,6 +361,10 @@ impl FrostEd25519Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            key_floor: Mutex::new(BTreeMap::new()),
+            floor_material: Mutex::new(BTreeMap::new()),
+            refresh_pending: Mutex::new(BTreeMap::new()),
+            next_run: std::sync::atomic::AtomicU64::new(1),
             user_store: Mutex::new(None),
         })
     }
@@ -418,7 +463,24 @@ impl FrostEd25519Provider {
     }
 
     /// Validate key material against a descriptor and install it in memory.
-    fn install(&self, descriptor: &KeyDescriptor, key_package: KeyPackage, public_key_package: PublicKeyPackage) -> OicResult<()> {
+    /// `check_users`: refuse (`UnsupportedCapability`) a share newer than
+    /// the users' views while validators hold per-user secret shares for
+    /// the key, which only a committee change re-deals (so `load_share`
+    /// passes `true`, `reshare_receive` `false`): an aborted refresh's
+    /// output then never installs over deals made after the abort.
+    ///
+    /// `bind`: record this share set as the floor epoch's material, which
+    /// survives `erase_key`. `load_share` binds (the share is stored or
+    /// loaded by a signer); `dkg_part3` does not, so a DKG output that no
+    /// core stored can be erased and the DKG retried at the same epoch.
+    fn install(
+        &self,
+        descriptor: &KeyDescriptor,
+        key_package: KeyPackage,
+        public_key_package: PublicKeyPackage,
+        check_users: bool,
+        bind: bool,
+    ) -> OicResult<()> {
         if *key_package.identifier() != self.identifier {
             return Err(OicError::scope("key package identifier is not this participant"));
         }
@@ -440,7 +502,91 @@ impl FrostEd25519Provider {
         if public_key_package.verifying_shares().get(&self.identifier) != Some(key_package.verifying_share()) {
             return Err(OicError::scope("own verifying share does not match the public key package"));
         }
-        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+        let pkp_bytes = Bytes(public_key_package.serialize().map_err(|e| frost_err("public key package", e))?);
+        // Publish the key with `sessions` held: round 2 of a signing session
+        // holds `sessions` from its epoch check through consuming its record
+        // and signing, so a new epoch never lands inside that window. Order:
+        // `sessions`, `users`, then `key_floor`, `refresh_pending`, `keys`.
+        // `users` stays held from the per-user check through the view move,
+        // so no deal lands between them.
+        let mut sessions = self.sessions.lock();
+        let mut users = self.users.lock();
+        if check_users
+            && users.iter().any(|((k, _), rec)| *k == descriptor.key_id && rec.holds_secret_share() && rec.view.key_epoch < descriptor.key_epoch)
+        {
+            return Err(OicError::unsupported(format!(
+                "key {} has users with per-user validator shares that epoch {} was not dealt for; use a committee change (reshare_deal / reshare_receive)",
+                descriptor.key_id, descriptor.key_epoch
+            )));
+        }
+        {
+            let mut floor = self.key_floor.lock();
+            let current = floor.entry(descriptor.key_id.clone()).or_default();
+            if descriptor.key_epoch < *current {
+                return Err(OicError::resource_conflict(format!(
+                    "epoch {} of key {} was retired by epoch {current}; an older share is never loaded again",
+                    descriptor.key_epoch, descriptor.key_id
+                )));
+            }
+            // `refresh_pending` stays held across the key swap, so a deal
+            // that checks the freeze sees either the marker or the new key.
+            let mut pending = self.refresh_pending.lock();
+            if let Some(p) = pending.get(&descriptor.key_id) {
+                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != *current) {
+                    return Err(OicError::resource_conflict(format!(
+                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {current} was loaded since; abort it and refresh again",
+                        p.epoch, p.source
+                    )));
+                }
+            }
+            // The floor epoch keeps its share set even after `erase_key`.
+            let mut material = self.floor_material.lock();
+            if descriptor.key_epoch == *current {
+                if let Some((d, p)) = material.get(&descriptor.key_id).filter(|(d, _)| d.key_epoch == descriptor.key_epoch) {
+                    if d != descriptor || *p != pkp_bytes {
+                        return Err(OicError::resource_conflict(format!(
+                            "epoch {} of key {} was installed with other share material",
+                            descriptor.key_epoch, descriptor.key_id
+                        )));
+                    }
+                }
+            }
+            let mut keys = self.keys.lock();
+            // One share set per installed epoch: an exact reload is fine,
+            // other material at the same epoch (a second refresh's output)
+            // would split this validator from its peers.
+            if let Some(k) = keys.get(&descriptor.key_id).filter(|k| k.descriptor.key_epoch == descriptor.key_epoch) {
+                if k.descriptor != *descriptor || k.public_key_package != public_key_package || k.key_package != key_package {
+                    return Err(OicError::resource_conflict(format!(
+                        "epoch {} of key {} is already loaded with other share material",
+                        descriptor.key_epoch, descriptor.key_id
+                    )));
+                }
+            }
+            *current = descriptor.key_epoch;
+            if bind {
+                material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
+            }
+            keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
+            pending.retain(|k, p| !(k == &descriptor.key_id && p.epoch <= descriptor.key_epoch));
+        }
+        // A newer epoch retires the old share: its open sessions abort, and
+        // registered users' public views move to the new share set. A
+        // session start re-checks the epoch under the sessions lock, so none
+        // lands after this sweep; `move_to_epoch` never moves a view back, so
+        // a slower older install cannot overwrite a newer one's views.
+        for s in sessions.values_mut().filter(|s| s.key_id == descriptor.key_id && s.key_epoch < descriptor.key_epoch) {
+            s.abort(format!("key {} moved to epoch {}", descriptor.key_id, descriptor.key_epoch));
+        }
+        drop(sessions);
+        // In memory only, not through `update_users`: the views follow from
+        // the loaded key, every install (including the one after a restart)
+        // moves them again, and the next sealed user-state write stores them.
+        for ((k, _), rec) in users.iter_mut() {
+            if *k == descriptor.key_id {
+                rec.move_to_epoch(descriptor, &pkp_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -538,20 +684,41 @@ impl FrostEd25519Provider {
         let (kp, pkp) = dkg::part3(&r.secret, &r1, &r2).map_err(|e| frost_err("dkg part3", e))?;
         let descriptor = Self::descriptor_for(&r.ceremony, &pkp)?;
         let sealed = self.seal_share(key_id, r.ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp)?;
+        self.install(&descriptor, kp, pkp, true, false)?;
         Ok((descriptor, sealed))
     }
 
-    /// Drop this participant's in-progress DKG for `key_id`, wiping its
-    /// round secrets, so a failed or timed-out ceremony does not block a new
-    /// [`dkg_part1`](Self::dkg_part1) for the same key.
+    /// Drop this participant's in-progress DKG, refresh or repair for
+    /// `key_id`, wiping its round secrets, so a failed or timed-out ceremony
+    /// does not block a new [`dkg_part1`](Self::dkg_part1),
+    /// [`refresh_part1`](Self::refresh_part1) or
+    /// [`repair_part1`](Self::repair_part1) for the same key.
     ///
     /// Call it when a networked ceremony aborts (signer-core does so on a
     /// deadline, an equivocating peer or a disagreeing result). Returns
     /// whether a DKG was in progress; never fails. A completed DKG has no
     /// state left here and is unaffected: its share stays installed.
+    ///
+    /// Takes the `users` lock, which `refresh_part3` holds from taking its
+    /// round state to publishing its pending marker, so a concurrent round 3
+    /// either finds no state or has its marker removed here: once this
+    /// returns, no marker of the aborted run freezes user deals.
     pub fn dkg_abort(&self, key_id: &KeyId) -> bool {
+        let _users = self.users.lock();
+        self.refresh_pending.lock().remove(key_id);
         self.dkg.lock().remove(key_id).is_some()
+    }
+
+    /// Refuse a session whose key epoch is no longer the loaded one
+    /// (`ResourceConflict`; retry on the new epoch). Call it with the
+    /// `sessions` lock held: `install` swaps the key only while it holds
+    /// that lock, so the epoch that passes here stays loaded until the
+    /// caller releases `sessions` (round 2 keeps it through consume and sign).
+    fn check_current_epoch(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
+        match self.keys.lock().get(key_id) {
+            Some(k) if k.descriptor.key_epoch == key_epoch => Ok(()),
+            _ => Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {key_epoch}; start a new session"))),
+        }
     }
 
     fn check_peer(&self, ceremony: &KeygenCeremony, p: &ParticipantId) -> OicResult<()> {
@@ -706,8 +873,8 @@ impl CryptoProvider for FrostEd25519Provider {
             scheme: SchemeId::Ed25519Pure,
             message_convention: MessageConvention::PureMessage,
             topology: ThresholdTopology::Threshold { max_participants: MAX_PARTICIPANTS, min_threshold: MIN_THRESHOLD },
-            supports_refresh: false,
-            supports_recover_or_replace: false,
+            supports_refresh: true,
+            supports_recover_or_replace: true,
             native_verifier_compatible: true,
             has_one_time_state: true,
             share_producing_round: 2,
@@ -762,7 +929,7 @@ impl CryptoProvider for FrostEd25519Provider {
         }
         let kp = KeyPackage::deserialize(share.key_package.as_slice()).map_err(|e| frost_err("key package", e))?;
         let pkp = PublicKeyPackage::deserialize(share.public_key_package.as_slice()).map_err(|e| frost_err("public key package", e))?;
-        self.install(descriptor, kp, pkp)
+        self.install(descriptor, kp, pkp, true, true)
     }
 
     fn start_signing_session(
@@ -808,6 +975,7 @@ impl CryptoProvider for FrostEd25519Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.check_current_epoch(key_id, key_epoch)?;
         let record = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let (nonces, commitments) = {
             let mut guard = self.rng.lock();
@@ -953,6 +1121,11 @@ impl CryptoProvider for FrostEd25519Provider {
                 }
                 s.last_sequence.insert(message.from.clone(), message.sequence);
 
+                // A session of a retired epoch never consumes its record.
+                if let Err(e) = self.check_current_epoch(&s.key_id, s.key_epoch) {
+                    s.abort(e.detail.clone());
+                    return Err(e);
+                }
                 if let Some(ctx) = &s.user {
                     if let Err(e) = self.spend_user_session(&s.key_id, ctx, ledger) {
                         s.abort(format!("user session refused: {}", e.detail));
@@ -975,8 +1148,10 @@ impl CryptoProvider for FrostEd25519Provider {
                     None => {
                         let keys = self.keys.lock();
                         match keys.get(&s.key_id) {
-                            Some(k) => frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e)),
-                            None => Err(not_found("share unloaded during session")),
+                            Some(k) if k.descriptor.key_epoch == s.key_epoch => {
+                                frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e))
+                            }
+                            _ => Err(not_found("share unloaded or replaced during session")),
                         }
                     }
                 };
@@ -1039,5 +1214,27 @@ impl CryptoProvider for FrostEd25519Provider {
             return Err(OicError::unsupported(format!("{BACKEND_ID} verifies only Ed25519Pure payloads")));
         }
         ed25519_verify(public_key, payload.message_or_digest.as_slice(), signature)
+    }
+
+    /// Refresh is a multi-party protocol, so one instance cannot run it
+    /// alone: always `UnsupportedCapability`, naming the per-participant
+    /// calls. Every member runs [`FrostEd25519Provider::refresh_part1`],
+    /// `refresh_part2` and `refresh_part3` ([`run_refresh`] in process;
+    /// signer-core's refresh ceremony over `mpc.ceremony` in production).
+    fn refresh_shares(&self, _ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
+        Err(OicError::unsupported(format!(
+            "{BACKEND_ID}: a single instance cannot refresh alone; every member runs refresh_part1..3 (run_refresh, or the signer-core refresh ceremony)"
+        )))
+    }
+
+    /// Repair is a multi-party protocol: always `UnsupportedCapability`,
+    /// naming the per-participant calls. `t` helpers run
+    /// [`FrostEd25519Provider::repair_part1`] and `repair_part2`, and the
+    /// lost participant runs `repair_part3` ([`run_repair`] in process;
+    /// signer-core's repair ceremony in production). Never for a `sw-user:` party.
+    fn recover_or_replace(&self, _ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
+        Err(OicError::unsupported(format!(
+            "{BACKEND_ID}: a single instance cannot repair alone; t helpers run repair_part1..2 and the lost member runs repair_part3 (run_repair, or the signer-core repair ceremony)"
+        )))
     }
 }

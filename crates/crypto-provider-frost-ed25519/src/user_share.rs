@@ -1807,6 +1807,28 @@ impl UserRecord {
         UserRecord { view, addend: None, retired: BTreeSet::new(), agent: None, escrow, backup, pending_rotation: None }
     }
 
+    /// Whether this validator holds a secret share for this user (a
+    /// rotation addend, a company-escrow share, a backup share or a held
+    /// primary rotation's share). A share refresh does not
+    /// re-deal these, so `crate::refresh` refuses to refresh such a key.
+    pub(crate) fn holds_secret_share(&self) -> bool {
+        self.addend.is_some() || self.escrow.is_some() || self.backup.is_some() || self.pending_rotation.is_some()
+    }
+
+    /// Point the public view at a newly installed share set of the network
+    /// key (a refresh keeps `X_net`, so the address key is unchanged). An
+    /// older epoch than the view's is ignored: two installs that race keep
+    /// the newer one's view.
+    pub(crate) fn move_to_epoch(&mut self, descriptor: &KeyDescriptor, network_public_package: &Bytes) {
+        if descriptor.key_epoch < self.view.key_epoch {
+            return;
+        }
+        self.view.key_epoch = descriptor.key_epoch;
+        self.view.committee = descriptor.participants.clone();
+        self.view.threshold = descriptor.threshold;
+        self.view.network_public_package = network_public_package.clone();
+    }
+
     /// The view handed out: the stored view plus the escrow section and the
     /// key-holder record, derived from the current state.
     fn public_view(&self) -> UserKeyView {
@@ -2233,6 +2255,15 @@ impl FrostEd25519Provider {
             key_holders: Vec::new(),
         };
         self.update_users(|users| {
+            if escrow.is_some() || backup.is_some() {
+                self.refuse_during_refresh(key_id)?;
+            }
+            // `install` swaps the key before it takes `users` to move every
+            // view, so a view built from the loaded epoch is either moved by
+            // it or refused here; retry the registration on `ResourceConflict`.
+            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(desc.key_epoch) {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", desc.key_epoch)));
+            }
             let slot = (key_id.clone(), registration.root_id);
             if users.contains_key(&slot) {
                 return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
@@ -2303,6 +2334,7 @@ impl FrostEd25519Provider {
     /// a network-delegated user (`UnsupportedCapability`).
     pub fn complete_escrow_recovery(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
         self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
             let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
             let e = rec.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
             let pending = e.pending.ok_or_else(|| not_found("no escrow recovery is pending"))?;
@@ -2496,6 +2528,7 @@ impl FrostEd25519Provider {
     /// a network-delegated user (`UnsupportedCapability`).
     pub fn complete_backup_recovery(&self, key_id: &KeyId, root_id: &RootId, mask: &[u8; 32], now: u64) -> OicResult<UserKeyView> {
         self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
             let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
             let b = rec.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
             let pending = b.pending.ok_or_else(|| not_found("no backup recovery is pending"))?;
@@ -2573,6 +2606,7 @@ impl FrostEd25519Provider {
     /// primary delay (`PolicyDenied`) and with nothing pending (`NotFound`).
     pub fn complete_user_rotation(&self, key_id: &KeyId, root_id: &RootId, now: u64) -> OicResult<UserKeyView> {
         self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
             let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
             let ready_at = rec.pending_rotation.as_ref().ok_or_else(|| not_found("no primary rotation is pending"))?.ready_at;
             if now < ready_at {
@@ -2592,6 +2626,7 @@ impl FrostEd25519Provider {
 
     fn accept_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32], now: Option<u64>) -> OicResult<UserKeyView> {
         self.update_users(|users| {
+            self.refuse_during_refresh(key_id)?;
             let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
             if rec.pending_rotation.is_some() {
                 return Err(OicError::resource_conflict("a primary rotation is pending; complete it first"));
@@ -2646,6 +2681,8 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("a user party can never join a network committee"));
         }
         let lam = lagrange_at_zero(&t_set, &self.identifier)?;
+        // `users` before `rng`, the order `refresh_part1` takes them in.
+        let records = self.users.lock();
         let mut rng = self.rng.lock();
         let mut secret = lam * x;
         x.zeroize();
@@ -2656,7 +2693,7 @@ impl FrostEd25519Provider {
         let mut escrow_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut backup_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut users_public = Vec::new();
-        for ((k, root), rec) in self.users.lock().iter() {
+        for ((k, root), rec) in records.iter() {
             if k != key_id {
                 continue;
             }
@@ -2965,7 +3002,7 @@ impl FrostEd25519Provider {
 
         let descriptor = Self::descriptor_for(ceremony, &pkp)?;
         let sealed = self.seal_share(&ceremony.key_id, ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp)?;
+        self.install(&descriptor, kp, pkp, false, true)?;
         self.update_users(|users| {
             users.retain(|(k, _), _| *k != ceremony.key_id);
             for (root, rec) in records {
@@ -3034,6 +3071,12 @@ impl FrostEd25519Provider {
         let result = (|| {
             let identity = identity?;
             let (view, addend, agent) = record.ok_or_else(|| not_found(format!("root {} is not registered under {key_id}", user.key.root_id)))?;
+            // The share and the view were read under separate locks: an
+            // install in between leaves them at different epochs. Report it
+            // as the epoch check does, so the caller starts a new session.
+            if view.key_epoch != key_epoch {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {key_epoch}; start a new session")));
+            }
             if let Some(a) = &agent {
                 a.check(&user.nonce_slot.network)?;
             }
@@ -3074,6 +3117,7 @@ impl FrostEd25519Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.check_current_epoch(key_id, key_epoch)?;
         let rec = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let (nonces, commitments) = {
             let mut guard = self.rng.lock();
