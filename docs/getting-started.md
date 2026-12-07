@@ -23,8 +23,8 @@ workspace Rust 1.85 declaration is not a verified minimum for the locked depende
 graph. Network builds also require CMake and a native C/C++ toolchain on Linux.
 
 ```sh
-git clone https://github.com/0xTheSingularity/oss-wallet-insitutional.git
-cd oss-wallet-insitutional
+git clone https://github.com/0xTheSingularity/open-insititutional-custody.git
+cd open-insititutional-custody
 rustc --version
 cargo --version
 cargo build --workspace --locked

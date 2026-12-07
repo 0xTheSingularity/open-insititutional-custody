@@ -32,6 +32,7 @@ import { InventoryView } from "@/components/inventory";
 import { ReadinessView } from "@/components/readiness";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { TreasuryView, CustodyUnavailable } from "@/components/treasury";
+import { SampleSearchView } from "@/components/sample-search";
 import { TransferListView, TransferDetailView } from "@/components/transfers";
 import {
   VaultsView,
@@ -144,7 +145,11 @@ const navigation = [
  */
 export default function Console() {
   const pathname = usePathname();
+  // Search has no navigation entry, so no nav link is marked current there.
   const current =
+    (pathname === "/search"
+      ? { href: "/search", label: "Search", icon: Search }
+      : undefined) ??
     navigation.find(
       (item) =>
         item.href === pathname ||
@@ -171,6 +176,7 @@ export default function Console() {
     "/destinations",
     "/operations",
     "/activity",
+    "/search",
   ].includes(current.href);
   const treasury = data?.sample_treasury;
   const transfer = treasury?.transfers.find(
@@ -239,6 +245,8 @@ export default function Console() {
   }, [perform]);
   const principal = session?.principal ?? null;
   const canAdmin = sectionsFor(principal).length > 0;
+  const canImport =
+    demo || Boolean(principal?.capabilities.includes("migration.manage"));
 
   useEffect(() => {
     void reload();
@@ -431,6 +439,14 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
+          <p className="flex items-center gap-3 rounded-2xl border border-warning-border bg-warning-surface px-4 py-2.5 text-sm">
+            <AuditNotice />
+            <span className="hidden text-muted-foreground md:inline">
+              {demo
+                ? "Sample data only."
+                : "Test networks and simulators only."}
+            </span>
+          </p>
           <div className="flex flex-wrap items-start justify-between gap-5">
             <div className="max-w-2xl">
               <h1 className="font-heading text-[32px] leading-tight font-normal tracking-[-0.02em] sm:text-4xl">
@@ -445,6 +461,7 @@ export default function Console() {
                   "/destinations",
                   "/operations",
                   "/activity",
+                  "/search",
                 ].includes(current.href)
                   ? demo
                     ? "Historical treasury examples. Balances, approvals and chain outcomes are unverified."
@@ -598,6 +615,12 @@ export default function Console() {
                     ) : (
                       <CustodyUnavailable />
                     ))}
+                  {pathname === "/search" &&
+                    (treasury ? (
+                      <SampleSearchView treasury={treasury} />
+                    ) : (
+                      <CustodyUnavailable />
+                    ))}
                 </>
               )}
               {current.href === "/administration" && (
@@ -632,7 +655,12 @@ export default function Console() {
               {pathname === "/inventory" && (
                 <InventoryView
                   snapshot={data}
-                  disabled={busy || stale}
+                  disabled={busy || stale || !canImport}
+                  readOnlyReason={
+                    canImport
+                      ? undefined
+                      : "Your role can view this inventory. Importing addresses needs a treasury operator or security administrator."
+                  }
                   onPreview={(csv) =>
                     perform(() =>
                       api<Preview>("inventory/preview", "POST", { csv }),
@@ -657,7 +685,6 @@ export default function Console() {
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                  <AuditNotice />
                   <span className="flex items-center gap-2">
                     <ShieldCheck className="size-4" aria-hidden="true" />
                     No private keys. No implicit approval authority.

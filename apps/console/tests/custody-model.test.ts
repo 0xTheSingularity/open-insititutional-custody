@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CHECKPOINT_STALE_SECONDS,
   checkpointView,
   readCatalog,
   readIntentRecord,
@@ -17,6 +16,7 @@ import {
   readStatus,
   requiredApprovals,
 } from "../src/lib/custody-model";
+import { defaultFreshness } from "../src/lib/freshness";
 import {
   prepareIntent,
   readPending,
@@ -453,9 +453,18 @@ test("reconciliation is shown as a current match only while the checkpoint is fr
   const now = 10_000;
   const fresh = status(checkpoint(now - 10)).checkpoints[0].body;
   assert.equal(checkpointView(fresh, now).tone, "success");
-  const stale = status(checkpoint(now - CHECKPOINT_STALE_SECONDS - 1)).checkpoints[0].body;
+  const stale = status(checkpoint(now - defaultFreshness.defaults.checkpoint - 1)).checkpoints[0].body;
   assert.equal(checkpointView(stale, now).tone, "attention");
   assert.match(checkpointView(stale, now).label, /stale/);
+  // The saved freshness policy sets the threshold: 300 s old is stale by
+  // default (120 s) but current under a 600 s checkpoint policy.
+  const relaxed = {
+    ...defaultFreshness,
+    defaults: { ...defaultFreshness.defaults, checkpoint: 600 },
+  };
+  const older = status(checkpoint(now - 300)).checkpoints[0].body;
+  assert.equal(checkpointView(older, now).tone, "attention");
+  assert.equal(checkpointView(older, now, relaxed).tone, "success");
   const mismatch = status(checkpoint(now - 10, "4")).checkpoints[0].body;
   assert.equal(checkpointView(mismatch, now).tone, "danger");
   // A checkpoint without its timestamp is not accepted at all.

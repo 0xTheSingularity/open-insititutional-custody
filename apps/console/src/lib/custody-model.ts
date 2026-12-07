@@ -11,6 +11,12 @@
  * Amounts stay decimal base-unit strings. Tests:
  * `tests/custody-model.test.ts`.
  */
+import {
+  defaultFreshness,
+  freshnessOf,
+  type FreshnessPolicy,
+} from "./freshness";
+
 export type LocalAsset = {
   asset_id: string;
   network_id: string;
@@ -155,26 +161,36 @@ export function needsApproval(
   );
 }
 
-/** Checkpoints older than this are reported as stale, not as a current match. */
-export const CHECKPOINT_STALE_SECONDS = 120;
 /** How {@link checkpointView} labels one reconciliation checkpoint. */
 export type CheckpointView = {
   tone: "success" | "attention" | "danger";
   label: string;
   ageSeconds: number;
 };
-/** RFC 004 §9: a reconciliation result is shown as current only while fresh. */
+/**
+ * RFC 004 §9: a reconciliation result is shown as current only while fresh.
+ * The threshold is the saved freshness policy's `checkpoint` value for the
+ * checkpoint's chain profile, so the Administration › Freshness setting
+ * takes effect.
+ */
 export function checkpointView(
   body: LocalStatus["checkpoints"][number]["body"],
   now: number,
+  policy: FreshnessPolicy = defaultFreshness,
 ): CheckpointView {
-  const ageSeconds = Math.max(0, now - body.at);
+  const { age_seconds: ageSeconds, stale } = freshnessOf(
+    policy,
+    "checkpoint",
+    body.chain_profile_id,
+    body.at,
+    now,
+  );
   const consistent =
     body.balances.every((b) => b.chain_balance === b.journal_balance) &&
     body.cases_opened.length === 0;
   if (!consistent)
     return { tone: "danger", label: "Reconciliation exception", ageSeconds };
-  if (ageSeconds > CHECKPOINT_STALE_SECONDS)
+  if (stale)
     return {
       tone: "attention",
       label: `Matched ${Math.round(ageSeconds / 60)} min ago; stale`,
