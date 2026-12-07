@@ -371,11 +371,19 @@ fn real_validator_frost_2_of_3_native_transfer() {
         );
         std::thread::sleep(Duration::from_millis(500));
     }
+    // How to reconcile against a chain that keeps finalizing: reconcile only
+    // accepts an index whose cursor sits at the current finalized slot, and
+    // the validator finalizes a new slot about every 400 ms. So sync right
+    // before every attempt (a retry without a sync can never catch up), and
+    // give these attempts their own budget rather than what the settle loop
+    // left over.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let checkpoint = loop {
-        match reconciler.reconcile(&client, &std::collections::BTreeMap::new()) {
+        let attempt = reconciler.sync(&client).and_then(|_| reconciler.reconcile(&client, &std::collections::BTreeMap::new()));
+        match attempt {
             Ok(checkpoint) => break checkpoint,
             Err(e) if e.code == ErrorCode::StaleEvidence && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => panic!("reconcile failed: {e}"),
         }
