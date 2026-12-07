@@ -118,6 +118,13 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
 - Super wallet: `oic_crypto_provider_frost_ed25519::user_share::point_from_bytes`
   is public. It is the Ed25519 point check for user points: 32 bytes, a
   canonical encoding, not the identity, and in the prime-order subgroup.
+- Super wallet: new crate `oic-user-share` with the user's secp256k1 share
+  (`a_u` and `A_u`, for EVM and Bitcoin P2WPKH) and its registration, a
+  Schnorr proof of knowledge `c || s` under `SW/pok/secp256k1/v1` that is
+  bound to the root id. It needs no signing backend, so a verifier outside
+  OIC can link it without cggmp24. `tests/vectors/secp256k1_registration.json`
+  pins 17 registration verdicts, and `reference.py` checks them
+  independently. Not audited.
 
 ## v0.1.3 — 2026-10-22
 

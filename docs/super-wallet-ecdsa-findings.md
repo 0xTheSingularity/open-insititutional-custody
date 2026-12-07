@@ -203,7 +203,9 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
 
 ## Still open
 
-* **ECDSA user share in the provider.** A user-party signing session (the
+* **ECDSA user share in the provider.** The user's share `a_u`, the point
+  `A_u` and its registration proof exist in `oic_user_share::secp256k1`,
+  which links no signing backend. A user-party signing session (the
   FROST work's `CryptoProvider::start_user_signing_session` and `UserParty`)
   is not implemented for cggmp24. The ECDSA version also needs the per-user
   aux run of section 2, which FROST does not have.

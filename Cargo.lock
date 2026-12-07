@@ -77,7 +77,7 @@ dependencies = [
  "c-kzg",
  "derive_more",
  "either",
- "k256",
+ "k256 0.13.4",
  "once_cell",
  "secp256k1 0.30.0",
  "serde",
@@ -120,7 +120,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "borsh",
- "k256",
+ "k256 0.13.4",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -192,7 +192,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itoa",
- "k256",
+ "k256 0.13.4",
  "keccak-asm",
  "paste",
  "proptest",
@@ -3047,7 +3047,7 @@ checksum = "ffbc925fd3e3679dc46eb028029be23f3eb215f9392847d10223d853a459ab3c"
 dependencies = [
  "elliptic-curve 0.13.8",
  "generic-ec-core",
- "k256",
+ "k256 0.13.4",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "subtle",
@@ -3834,6 +3834,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "elliptic-curve 0.14.3",
+ "primeorder 0.14.0",
+ "wnaf",
+]
+
+[[package]]
 name = "keccak"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4265,7 +4277,7 @@ dependencies = [
  "bitcoin",
  "bs58",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-canonical-encoding",
  "oic-domain-types",
@@ -4283,7 +4295,7 @@ dependencies = [
  "bech32",
  "cosmos-sdk-proto",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-canonical-encoding",
  "oic-domain-types",
@@ -4302,7 +4314,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-canonical-encoding",
  "oic-domain-types",
@@ -4384,7 +4396,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hmac 0.12.1",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -4409,7 +4421,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -4526,7 +4538,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-aptos",
  "oic-adapter-bitcoin",
@@ -4584,7 +4596,7 @@ dependencies = [
  "cggmp24",
  "chacha20poly1305 0.10.1",
  "generic-ec-zkp",
- "k256",
+ "k256 0.13.4",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4604,7 +4616,7 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "ed25519-dalek",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-evm",
  "oic-canonical-encoding",
  "oic-crypto-provider",
@@ -4667,7 +4679,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "jsonschema",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-aptos",
  "oic-adapter-bitcoin",
@@ -4890,7 +4902,7 @@ name = "oic-service-broadcaster"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-aptos",
  "oic-adapter-bitcoin",
@@ -4916,7 +4928,7 @@ name = "oic-service-builder"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-aptos",
  "oic-adapter-bitcoin",
@@ -4946,7 +4958,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "hex",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -5073,7 +5085,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "fs2",
- "k256",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-aptos",
  "oic-adapter-bitcoin",
@@ -5247,6 +5259,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "oic-user-share"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "k256 0.14.0",
+ "oic-crypto-provider",
+ "oic-domain-types",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "zeroize",
 ]
 
 [[package]]

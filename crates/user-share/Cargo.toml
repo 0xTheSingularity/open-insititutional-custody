@@ -1,0 +1,22 @@
+[package]
+name = "oic-user-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Super wallet user share pieces that need no signing backend: secp256k1 share and registration proof; not audited, never use with real funds"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-crypto-provider = { workspace = true }
+# The RustCrypto 0.14 line (crypto-bigint 0.7.11), not the workspace's k256
+# 0.13, which links crypto-bigint 0.5.5 (RUSTSEC-2026-0387).
+k256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+sha2 = "0.11"
+rand_core = { workspace = true }
+serde = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true }

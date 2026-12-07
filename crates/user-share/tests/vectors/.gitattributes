@@ -1,0 +1,3 @@
+# Golden vectors: verifiers outside OIC compare these bytes, so git must
+# never convert their line endings.
+secp256k1_registration.json -text
