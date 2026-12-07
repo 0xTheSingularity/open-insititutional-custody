@@ -69,7 +69,7 @@
             "services/signer-core/src/ceremony.rs (CeremonyProcedure::Refresh and ::Repair over mpc.ceremony)",
             "services/signer-core/tests/ceremony.rs (a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares)"
           ],
-          "note": "cggmp24 0.7.0 has no published audit; Kudelski's 2023-09-21 report covered cggmp21 commit d2b8494a, before cggmp21 0.1.0. A33 is now cited (FROST refresh and repair); refresh cannot undo a theft of t or more old shares, so key replacement and asset migration (RFC 0001 §7.4) remain manual for that case."
+          "note": "cggmp24 0.7.0 has no published audit; Kudelski's 2023-09-21 report covered cggmp21 commit d2b8494a, before cggmp21 0.1.0. A33 is now cited (FROST refresh and repair); refresh cannot undo a theft of t or more old shares, so key replacement and asset migration (RFC 0001 §7.4) remain manual for that case. Open from the PR #55 review (docs/share-refresh-and-repair.md, What is still open): a multi-core refresh is not atomic or resumable (a core can erase its old epoch while another fails to store or misses the last result; 2-of-2 can lose its quorum), a repaired target whose completion journal write fails cannot finish the ceremony, and upgrading to this backend descriptor needs a newly signed roster before signing resumes."
         },
         {
           "id": "0001-05",

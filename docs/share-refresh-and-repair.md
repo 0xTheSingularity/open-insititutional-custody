@@ -104,6 +104,15 @@ cargo test -p oic-service-signer-core --test ceremony
   over signed, encrypted `mpc.ceremony` frames; checks agreement, storage,
   erasure of the retired share, journaling, user-share refusal, and
   signatures with `ed25519-dalek` `verify_strict`.
+- Concurrency and state (PR #55 review): `a33_new_refresh_waits_for_the_pending_output`,
+  `a33_abort_racing_round_3_never_leaves_deals_frozen`,
+  `a33_round_3_refuses_a_source_epoch_loaded_after_round_1`,
+  `a33_failed_run_refresh_releases_the_members_it_started`,
+  `a33_installs_racing_sessions_and_registrations_leave_nothing_on_the_retired_epoch`,
+  `a33_refresh_round_1_and_reshare_deal_do_not_deadlock` (refresh test);
+  `refresh_installs_the_new_epoch_on_a_separate_ceremony_provider` (ceremony
+  test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
+  (`cargo test -p oic-service-signer-core --lib`).
 
 ## What is still open
 
@@ -135,3 +144,27 @@ cargo test -p oic-service-signer-core --test ceremony
 - **Per-user state.** Keys whose validators hold rotation addends or escrow
   shares refuse refresh; use the committee change.
 - **cggmp24 (EVM)** has neither refresh nor repair.
+- **Partial completion across cores.** A refresh is not atomic across
+  cores. Each core erases its old epoch as soon as it holds every result,
+  so if another core never gets the last result (it aborts at the
+  deadline) or fails to store its new share, the cores end on different
+  epochs. With 2-of-2 the key can then no longer sign: re-running the
+  refresh is refused (the new epoch's descriptor exists) and a repair needs
+  `t` helpers besides the target. Closing this needs a confirmation round
+  before any core erases its old epoch, and new shares stored durably before
+  a core announces its result so a failed core can resume the same epoch.
+  Until then, keep backups of the old epoch until every core reports
+  `Complete`, and prefer `t < n`.
+- **Repaired target after a journal error.** If the target stores and
+  loads its repaired share but the completion journal write fails, the
+  ceremony aborts and its result to the helpers is dropped; the helpers
+  time out without `signer.repair_helped`, and a new repair is refused
+  because the target now holds the key. The share itself is fine. A
+  resumable completion state is not built; record the helpers' side by hand.
+- **Backend upgrade and signed rosters.** This change sets
+  `supports_refresh` and `supports_recover_or_replace` in the FROST backend
+  descriptor, which signed rosters embed. After upgrading, sign and activate
+  a roster whose key committees carry the new descriptor, and open a signing
+  session for an existing key on the upgraded signers before resuming
+  intake; an old roster makes signing fail with `ScopeMismatch`. No roster
+  migration tool is built.
