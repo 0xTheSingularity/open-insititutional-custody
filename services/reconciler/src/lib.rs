@@ -1524,6 +1524,9 @@ pub fn outstanding_reservations<S: AuthorityStore>(
                             fee_payer,
                             ..
                         } => network_id == &w.network_id && fee_payer == &w.address,
+                        // A UTXO names no owner: attribute it by network,
+                        // which is exact while each network has one wallet.
+                        NativeResource::BitcoinUtxo { network_id, .. } => network_id == &w.network_id,
                         _ => false,
                     })
                 })
