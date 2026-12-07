@@ -7,6 +7,9 @@
  * that host, the request is not `Sec-Fetch-Site: cross-site`, and every
  * method other than GET/HEAD carries `X-OIC-Console: 1`. With `demo` (the
  * hosted sample) any host is accepted, but `Origin` must still match it.
+ * `OIC_CONSOLE_PUBLIC_ORIGIN` (such as an Amp portal or a Codespaces
+ * forwarded port) adds exactly one more origin: its host is accepted in
+ * `Host` and the full origin, scheme included, in `Origin`.
  * This blocks DNS rebinding and CSRF from browsers; it is not
  * authentication, and local processes can still reach the server.
  * Test: "direct API calls reject cross-origin access, DNS rebinding, and
@@ -21,6 +24,12 @@ export function consoleRequestAllowed(request: Request, demo = false): boolean {
   const origins = demo
     ? [`${new URL(request.url).protocol}//${host}`]
     : hosts.map((host) => `http://${host}`);
+  const configured = process.env.OIC_CONSOLE_PUBLIC_ORIGIN;
+  if (configured) {
+    const url = new URL(configured);
+    hosts.push(url.host);
+    origins.push(url.origin);
+  }
   const origin = request.headers.get("origin");
   return (
     host !== null &&

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { handle } from "../src/lib/server";
+import { consoleRequestAllowed } from "../src/lib/boundary";
 import type { Snapshot, Preview } from "../src/lib/contracts";
 import { signIn } from "./session";
 
@@ -226,6 +227,26 @@ test("direct API calls reject cross-origin access, DNS rebinding, and CSRF witho
   assert.equal(result.body.setup.revision, 0);
   assert.equal(result.body.setup.workspace_name, null);
   assert.equal(result.headers.get("cache-control"), "no-store");
+});
+
+test("a configured public origin is accepted exactly, and no other host is", () => {
+  const request = (host: string, origin: string) =>
+    new Request(`https://${host}/console-api/v1/workspace`, {
+      method: "PUT",
+      headers: { host, origin, "x-oic-console": "1" },
+    });
+  const saved = process.env.OIC_CONSOLE_PUBLIC_ORIGIN;
+  try {
+    assert.equal(consoleRequestAllowed(request("console.example.dev", "https://console.example.dev")), false);
+    process.env.OIC_CONSOLE_PUBLIC_ORIGIN = "https://console.example.dev";
+    assert.equal(consoleRequestAllowed(request("console.example.dev", "https://console.example.dev")), true);
+    assert.equal(consoleRequestAllowed(request("console.example.dev", "http://console.example.dev")), false);
+    assert.equal(consoleRequestAllowed(request("other.example.dev", "https://other.example.dev")), false);
+    assert.equal(consoleRequestAllowed(request("127.0.0.1:4174", "http://127.0.0.1:4174")), true);
+  } finally {
+    if (saved === undefined) delete process.env.OIC_CONSOLE_PUBLIC_ORIGIN;
+    else process.env.OIC_CONSOLE_PUBLIC_ORIGIN = saved;
+  }
 });
 
 test("corrupt local storage fails closed instead of creating a replacement workspace", async (t) => {
