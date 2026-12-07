@@ -815,6 +815,36 @@ export function CustodyWorkspace({
  */
 const APPROVER_ORIGIN = "http://127.0.0.1:8788";
 
+/**
+ * Time left to approve and submit before the candidate's chain evidence is
+ * older than the policy allows. After that the signers refuse it and a new
+ * candidate is needed.
+ */
+function EvidenceWindow({ deadline, seconds }: { deadline: number; seconds: number }) {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = deadline - now;
+  return (
+    <p className={left > 0 ? "text-sm" : "text-sm text-warning"} role="timer" aria-live="off">
+      {left > 0 ? (
+        <>
+          <span className="font-mono tabular-nums">
+            {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+          </span>{" "}
+          <span className="text-muted-foreground">
+            left to approve and submit, counted from when this transfer was proposed. Policy accepts chain evidence up to {seconds}s old.
+          </span>
+        </>
+      ) : (
+        "The evidence window has passed. The signers may refuse this candidate; if submitting fails, propose the transfer again."
+      )}
+    </p>
+  );
+}
+
 /** The broadcast transaction id, linked to the network's explorer. */
 function TransactionLink({ networkId, txId }: { networkId: string; txId: string }) {
   const url = explorerTxUrl(networkId, txId);
@@ -1050,6 +1080,12 @@ function TransferDetail({
               Never enter an approval passphrase or key here.
             </AlertDescription>
           </Alert>
+          {canDispatch && built.package.policy.max_evidence_age_seconds && (
+            <EvidenceWindow
+              deadline={intent.created_at + built.package.policy.max_evidence_age_seconds}
+              seconds={built.package.policy.max_evidence_age_seconds}
+            />
+          )}
           {required !== null && record.approvals.length < required && canDispatch && (
             <Button asChild>
               <a

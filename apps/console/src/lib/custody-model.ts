@@ -56,6 +56,8 @@ export type LocalDestination = {
 type Policy = {
   policy_id: string;
   policy_epoch: number;
+  /** How old a candidate's chain evidence may be when it is signed. */
+  max_evidence_age_seconds?: number;
   rules: {
     vaults: string[];
     assets: string[];
