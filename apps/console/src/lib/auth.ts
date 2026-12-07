@@ -122,20 +122,29 @@ export function auditHash(record: Omit<AuditRecord, "hash">): string {
  * triggers that abort every UPDATE and DELETE. Runs on every store open.
  */
 function migrateAuditChain(db: DatabaseSync) {
-  const columns = (db.prepare("PRAGMA table_info(console_audit)").all() as { name: string }[]).map((c) => c.name);
-  if (!columns.includes("hash")) {
-    db.exec("ALTER TABLE console_audit ADD COLUMN prev_hash TEXT; ALTER TABLE console_audit ADD COLUMN hash TEXT;");
-    let prev = GENESIS;
-    for (const row of db.prepare("SELECT sequence, at, actor, action, subject, detail FROM console_audit ORDER BY sequence").all() as Omit<AuditRecord, "prev_hash" | "hash">[]) {
-      const hash = auditHash({ ...row, prev_hash: prev });
-      db.prepare("UPDATE console_audit SET prev_hash = ?, hash = ? WHERE sequence = ?").run(prev, hash, row.sequence);
-      prev = hash;
+  // One transaction: an upgrade interrupted mid-backfill rolls back whole,
+  // so the next open retries it instead of locking null hashes in place.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const columns = (db.prepare("PRAGMA table_info(console_audit)").all() as { name: string }[]).map((c) => c.name);
+    if (!columns.includes("hash")) {
+      db.exec("ALTER TABLE console_audit ADD COLUMN prev_hash TEXT; ALTER TABLE console_audit ADD COLUMN hash TEXT;");
+      let prev = GENESIS;
+      for (const row of db.prepare("SELECT sequence, at, actor, action, subject, detail FROM console_audit ORDER BY sequence").all() as Omit<AuditRecord, "prev_hash" | "hash">[]) {
+        const hash = auditHash({ ...row, prev_hash: prev });
+        db.prepare("UPDATE console_audit SET prev_hash = ?, hash = ? WHERE sequence = ?").run(prev, hash, row.sequence);
+        prev = hash;
+      }
     }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS console_audit_append_only_update BEFORE UPDATE ON console_audit
+        BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS console_audit_append_only_delete BEFORE DELETE ON console_audit
+        BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;`);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
-  db.exec(`CREATE TRIGGER IF NOT EXISTS console_audit_append_only_update BEFORE UPDATE ON console_audit
-      BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;
-    CREATE TRIGGER IF NOT EXISTS console_audit_append_only_delete BEFORE DELETE ON console_audit
-      BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;`);
 }
 
 /**
@@ -588,7 +597,9 @@ export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Reado
 /**
  * Add a passkey to your own account, step 2: check the proof (`assertion`
  * from an existing passkey, or `password` when there is none), then
- * register `credential`. Refuses (403) a missing or wrong proof.
+ * register `credential`. Refuses (403) a missing or wrong proof; wrong
+ * passwords count toward the sign-in lockout (429 while locked). Call it
+ * outside a transaction.
  */
 export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
   const label = typeof body.label === "string" && body.label.trim() ? checkDisplayName(body.label) : "Passkey";
@@ -596,15 +607,34 @@ export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<stri
     if (!body.assertion) throw new AuthError(403, "Confirm with one of your passkeys before adding another.");
     stepUp(db, actor, "passkey-add", body.assertion, env);
   } else {
-    const row = db.prepare("SELECT password_hash FROM users WHERE user_id = ?").get(actor.user_id) as { password_hash: string | null } | undefined;
-    if (typeof body.password !== "string" || !passwordMatches(body.password, row?.password_hash ?? null))
+    // The same lockout as sign-in: a stolen session cannot guess the
+    // password here without limit.
+    const row = db.prepare("SELECT password_hash, failed_logins, locked_until FROM users WHERE user_id = ?").get(actor.user_id) as
+      | { password_hash: string | null; failed_logins: number; locked_until: number }
+      | undefined;
+    if (!row) throw new AuthError(403, "Confirm with your password before adding your first passkey.");
+    if (row.locked_until > now()) throw new AuthError(429, "Too many attempts. Try again later.");
+    if (typeof body.password !== "string" || !passwordMatches(body.password, row.password_hash)) {
+      const failures = row.failed_logins + 1;
+      db.prepare("UPDATE users SET failed_logins = ?, locked_until = ? WHERE user_id = ?").run(
+        failures >= MAX_FAILURES ? 0 : failures,
+        failures >= MAX_FAILURES ? now() + LOCK_SECONDS : 0,
+        actor.user_id,
+      );
       throw new AuthError(403, "Confirm with your password before adding your first passkey.");
+    }
+    db.prepare("UPDATE users SET failed_logins = 0, locked_until = 0 WHERE user_id = ?").run(actor.user_id);
   }
+  // The proof above runs in autocommit so a refused guess still counts;
+  // the registration and its audit record commit together.
+  db.exec("BEGIN IMMEDIATE");
   try {
     const result = registerPasskey(db, actor.user_id, `register:${actor.user_id}`, (body.credential ?? {}) as Record<string, unknown>, label, env);
     audit(db, actor.username, "identity.passkey_add", actor.user_id, label);
+    db.exec("COMMIT");
     return result;
   } catch (error) {
+    db.exec("ROLLBACK");
     if (error instanceof PasskeyError) throw new AuthError(error.status, error.message);
     throw error;
   }

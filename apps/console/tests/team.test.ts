@@ -324,6 +324,23 @@ test("adding a passkey needs proof: a stolen session alone cannot register a key
   await addPasskey(call, member, own);
 });
 
+test("wrong passwords when adding a first passkey lock the account", async (t) => {
+  const directory = state(t);
+  const member = signIn(directory, ["business_approver"]);
+  const call = consoleCall(directory);
+  const attacker = new SoftPasskey();
+  for (let i = 0; i < 5; i++) {
+    const options = await call("passkeys/options", "POST", {}, member);
+    const guess = await call("passkeys", "POST", { credential: attacker.create(options.body.challenge as string), password: `guess-${i}` }, member);
+    assert.equal(guess.status, 403);
+  }
+  // Locked now: even the right password is refused, and no key was added.
+  const options = await call("passkeys/options", "POST", {}, member);
+  const right = await call("passkeys", "POST", { credential: attacker.create(options.body.challenge as string), password: "person-password-1" }, member);
+  assert.equal(right.status, 429);
+  assert.equal((await call("passkeys", "GET", undefined, member)).body.count, 0);
+});
+
 test("admin change needs quorum: an offboarded admin's earlier vote no longer counts", async (t) => {
   const directory = state(t);
   const naman = signIn(directory, ["security_admin"]);

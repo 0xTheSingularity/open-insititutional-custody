@@ -62,7 +62,7 @@ import {
 } from "@/components/ui/table";
 import type { Snapshot } from "@/lib/contracts";
 import { consoleApi, can, type Capability, type Principal } from "@/lib/console-client";
-import { custodyRequest } from "@/lib/custody-client";
+import { CustodyRequestError, custodyRequest } from "@/lib/custody-client";
 import {
   readCatalog,
   readIntentIds,
@@ -766,6 +766,9 @@ function OffboardDialog({ person, open, onOpenChange, onDone }: { person: Person
                   })) as { proposal_id: string }[];
                   return `${done} Approval key retirement proposed (${proposals.map((p) => p.proposal_id).join(", ")}); it applies when 2 admins sign.`;
                 } catch (e) {
+                  // A custody service older than POST /v1/approval-credentials/retirements answers 404.
+                  if (e instanceof CustodyRequestError && e.status === 404)
+                    return `${done} Approval key NOT retired: this custody service has no retirement route. It keeps working until an admin quorum retires it by a configuration change.`;
                   return `${done} Approval key not retired: ${message(e)}`;
                 }
               })

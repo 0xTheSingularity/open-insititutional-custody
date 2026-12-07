@@ -332,7 +332,8 @@ async function route(
   if (path === "passkeys/options") return { status: 200, body: write(db, () => addPasskeyOptions(db, principal, env)) };
   if (path === "passkeys" && method === "GET")
     return { status: 200, body: { count: passkeyCounts(db).get(principal.user_id) ?? 0 } };
-  if (path === "passkeys") return { status: 201, body: write(db, () => addPasskey(db, principal, body, env)) };
+  // Autocommit, like sign-in: a refused password proof still counts toward the lockout.
+  if (path === "passkeys") return { status: 201, body: addPasskey(db, principal, body, env) };
   if (path === "settings") {
     requireCapability(principal, "funds.read");
     return { status: 200, body: { mainnet_enabled: mainnetEnabled(db) } };

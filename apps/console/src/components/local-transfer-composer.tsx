@@ -88,11 +88,25 @@ export function LocalTransferComposer({
   // One retained request per member: another member's record in this
   // browser stays put and does not block this member's composer.
   const storageKey = `${pendingStorageKey}:${proposer}`;
+  // A record the console kept before team sign-in, under the unsuffixed key
+  // and the installation's shared proposer. Its outcome may be unknown, so it
+  // is shown to every member and blocks new requests until it is reconciled;
+  // it is never rewritten to a member's identity.
+  const [legacy, setLegacy] = useState(false);
+  const retainedKey = legacy ? pendingStorageKey : storageKey;
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     try {
       const raw = localStorage.getItem(storageKey);
-      setPending(raw ? readPending(raw, catalog, proposer) : null);
+      const old = raw ? null : localStorage.getItem(pendingStorageKey);
+      setLegacy(Boolean(old));
+      setPending(
+        raw
+          ? readPending(raw, catalog, proposer)
+          : old
+            ? readPending(old, catalog, catalog.proposer_credential_id)
+            : null,
+      );
       setAccepted(false);
       setLoaded(true);
     } catch (e) {
@@ -122,6 +136,10 @@ export function LocalTransferComposer({
             "Another tab already prepared a request. Inspect the retained intent; no new request was sent.",
           );
         }
+        if (localStorage.getItem(pendingStorageKey))
+          throw new Error(
+            "This browser retains a request from the previous console version. Reload and reconcile it; no new request was sent.",
+          );
         // The rendered list may predate another tab's completed request.
         const ids = readIntentIds(await custodyRequest("intents"));
         for (const id of ids) {
@@ -168,16 +186,18 @@ export function LocalTransferComposer({
   async function clearAccepted() {
     if (!pending || (!saved && !accepted) || busy) return;
     try {
-      await navigator.locks.request(storageKey, () => {
-        const raw = localStorage.getItem(storageKey);
+      await navigator.locks.request(retainedKey, () => {
+        const raw = localStorage.getItem(retainedKey);
+        const owner = legacy ? catalog.proposer_credential_id : proposer;
         if (
           !raw ||
-          !sameIntent(pending.intent, readPending(raw, catalog, proposer).intent)
+          !sameIntent(pending.intent, readPending(raw, catalog, owner).intent)
         )
           throw new Error(
             "The retained request changed in another tab. Reload before acting.",
           );
-        localStorage.removeItem(storageKey);
+        localStorage.removeItem(retainedKey);
+        setLegacy(false);
         setPending(null);
         setReview(null);
         setAccepted(false);
@@ -217,6 +237,8 @@ export function LocalTransferComposer({
               </h2>
             </CardTitle>
             <CardDescription>
+              {legacy &&
+                "Kept by the previous console version under the installation's shared proposer; new requests from this browser wait until it is reconciled. "}
               No automatic retry or replacement is offered. Reload custody state
               to find this exact intent, including after a process restart.
             </CardDescription>
