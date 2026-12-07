@@ -371,8 +371,10 @@ export default function Console() {
               </nav>
             </SheetContent>
           </Sheet>
-          <span className="mr-auto shrink-0 whitespace-nowrap text-muted-foreground">
-            Custody <span className="px-2">/</span>
+          <span className="mr-auto min-w-0 truncate text-muted-foreground">
+            <span className="hidden sm:inline">
+              Custody <span className="px-2">/</span>
+            </span>
             <span className="text-foreground">{current.label}</span>
           </span>
           <NetworkBadge
