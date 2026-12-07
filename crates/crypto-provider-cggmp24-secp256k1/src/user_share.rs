@@ -1154,6 +1154,15 @@ pub fn run_user_aux(validators: &[&Cggmp24Secp256k1Provider], user: &Cggmp24User
 // Validator side
 // ---------------------------------------------------------------------------
 
+/// Refuse (`ResourceConflict`) a user change under `key_id` while a reshare
+/// of it runs here; it ends when the ceremony finishes or fails.
+fn refuse_during_reshare(ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
+    if ceremonies.get(key_id).is_some_and(|c| c.reshare_snapshot.is_some()) {
+        return Err(OicError::resource_conflict(format!("a reshare of {key_id} is running; retry after it finishes")));
+    }
+    Ok(())
+}
+
 /// One user's state at one validator, per network key.
 pub(crate) struct UserRecord {
     view: UserKeyView,
@@ -1247,7 +1256,15 @@ fn mine<'a>(d: &'a ReshareDeal, me: &ParticipantId) -> OicResult<&'a ReshareShar
     d.shares.get(me).ok_or_else(|| OicError::scope(format!("dealer {} sent no share for this member", d.public.dealer)))
 }
 
+/// One user's state that a reshare carries over: root id, user point,
+/// address key, retired points (sorted) and addend commitment.
+pub(crate) type UserState = (RootId, Bytes, Bytes, Vec<Bytes>, Vec<Bytes>);
+
 impl ReshareUser {
+    fn state(&self) -> UserState {
+        (self.root_id, self.user_point.clone(), self.address_key.clone(), self.retired.clone(), self.old_addend_commitment.clone())
+    }
+
     fn same_state(&self, other: &ReshareUser) -> bool {
         (&self.root_id, &self.user_point, &self.address_key, &self.retired, &self.old_addend_commitment)
             == (&other.root_id, &other.user_point, &other.address_key, &other.retired, &other.old_addend_commitment)
@@ -1277,9 +1294,12 @@ impl Cggmp24Secp256k1Provider {
     /// scheme (`UnsupportedCapability`; each scheme has its own network key);
     /// a proof that does not verify (`InvalidSignature`), so a rogue point is
     /// never accepted; an unloaded key (`NotFound`); a root id already
-    /// registered under this key (`ResourceConflict`; rotate instead). The
+    /// registered under this key or a reshare of the key running on this
+    /// instance (`ResourceConflict`; rotate instead, or retry later). The
     /// user then runs the per-user aux generation with every validator.
     pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
+        let ceremonies = self.ceremonies.lock();
+        refuse_during_reshare(&ceremonies, key_id)?;
         if registration.scheme != self.scheme {
             return Err(OicError::unsupported(format!("this instance serves {:?} keys, not {:?}", self.scheme, registration.scheme)));
         }
@@ -1353,9 +1373,14 @@ impl Cggmp24Secp256k1Provider {
     /// `key_id` is aborted in the same step: it started with the old share,
     /// and one already past its round-3 gate would otherwise still release
     /// a partial signature. The address key is unchanged. Returns the
-    /// updated view.
+    /// updated view. Refused (`ResourceConflict`) while a reshare of
+    /// `key_id` runs on this instance: the reshare installs the user state
+    /// its deals reported and would undo the rotation.
     pub fn accept_user_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<UserKeyView> {
-        // Lock order: sessions, then users (as in `advance_protocol`).
+        // Lock order: ceremonies, sessions, then users (as in
+        // `dkg_receive` and `advance_protocol`).
+        let ceremonies = self.ceremonies.lock();
+        refuse_during_reshare(&ceremonies, key_id)?;
         let mut sessions = self.sessions.lock();
         let mut users = self.users.lock();
         let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
@@ -1573,6 +1598,12 @@ impl Cggmp24Secp256k1Provider {
     /// per-user records and returns the new descriptor and sealed share.
     /// Every user then runs a new per-user aux generation with the new
     /// committee before signing again.
+    ///
+    /// If this instance holds user records for the key, they must equal the
+    /// state the deals report (`ResourceConflict` otherwise: deal again).
+    /// From here until the ceremony finishes or fails, rotations and
+    /// registrations under the key are refused (`ResourceConflict`), and the
+    /// finished step installs nothing if the records changed anyway.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
         let i = self.validate_ceremony(ceremony)?;
         let od = &old.descriptor;
@@ -1693,7 +1724,26 @@ impl Cggmp24Secp256k1Provider {
         };
         let secret = NonZero::from_secret_scalar(SecretScalar::new(&mut xs)).ok_or_else(|| OicError::invalid_request("reshared share is zero"));
         let core = IncompleteKeyShare::<Curve>::from_parts((i, key_info, secret?)).map_err(|e| OicError::scope(format!("reshared share is inconsistent: {}", e.error())))?;
-        crate::start_aux_ceremony(self, ceremony, i, core, records, primes)
+        let snapshot = first.users.iter().map(ReshareUser::state).collect();
+        crate::start_aux_ceremony(self, ceremony, i, core, records, snapshot, primes)
+    }
+
+    /// Refuse (`ResourceConflict`) when this instance holds user records
+    /// under `key_id` that differ from `snapshot`, the state a reshare's
+    /// deals reported: a rotation or registration accepted after the deals
+    /// would be undone by installing the reshared records. An instance
+    /// without records for the key (a new member) has nothing to compare.
+    pub(crate) fn check_user_snapshot(&self, key_id: &KeyId, snapshot: &[UserState]) -> OicResult<()> {
+        let users = self.users.lock();
+        let local: Vec<UserState> = users
+            .iter()
+            .filter(|((k, _), _)| k == key_id)
+            .map(|((_, root), r)| (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone()))
+            .collect();
+        if !local.is_empty() && local != snapshot {
+            return Err(OicError::resource_conflict("this instance's user records changed since the reshare deals; deal again"));
+        }
+        Ok(())
     }
 
     /// Erase a network key's share and every per-user record for it from

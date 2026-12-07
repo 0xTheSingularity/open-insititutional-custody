@@ -621,6 +621,7 @@ fn start_aux_ceremony(
     i: u16,
     core: IncompleteKeyShare<Curve>,
     users: Vec<(RootId, user_share::UserRecord)>,
+    snapshot: Vec<user_share::UserState>,
     primes: Primes,
 ) -> OicResult<Vec<CeremonyMessage>> {
     let n = ceremony.participants.len() as u16;
@@ -628,6 +629,9 @@ fn start_aux_ceremony(
     if ceremonies.contains_key(&ceremony.key_id) {
         return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
     }
+    // Checked under the ceremonies lock, which user changes also take, so
+    // nothing changes between this check and the freeze below.
+    provider.check_user_snapshot(&ceremony.key_id, &snapshot)?;
     let aux_eid = wire::ceremony_execution_id(CeremonyPhase::Aux, ceremony)?;
     let mut aux_rng = fresh_rng(&provider.rng);
     let mut aux = Worker::spawn("cggmp24-aux", move |driver| {
@@ -635,7 +639,7 @@ fn start_aux_ceremony(
         driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
     })?;
     let first = aux.start();
-    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users };
+    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users, reshare_snapshot: Some(snapshot) };
     let mut out = Vec::new();
     provider.absorb_aux(&mut c, first, &mut out)?;
     ceremonies.insert(ceremony.key_id.clone(), c);
@@ -651,6 +655,10 @@ struct Ceremony {
     next_incoming_id: u64,
     /// Per-user records a reshare installs when the ceremony finishes.
     users: Vec<(RootId, user_share::UserRecord)>,
+    /// In a reshare, the old per-user state the deals reported. While it is
+    /// set, user changes under this key are refused, and the records are
+    /// installed only if this instance's state still equals it.
+    reshare_snapshot: Option<Vec<user_share::UserState>>,
 }
 
 /// One participant's cggmp24 threshold-ECDSA provider instance. See the
@@ -896,7 +904,7 @@ impl Cggmp24Secp256k1Provider {
             let eid = ExecutionId::new(&aux_eid.0);
             driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
         })?;
-        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new() };
+        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new(), reshare_snapshot: None };
         let mut out = Vec::new();
         let first_keygen = keygen.start();
         let first_aux = aux.start();
@@ -1033,6 +1041,9 @@ impl Cggmp24Secp256k1Provider {
             networks: ceremony.networks.clone(),
             recovery_profile: ceremony.recovery_profile.clone(),
         };
+        if let Some(snapshot) = &c.reshare_snapshot {
+            self.check_user_snapshot(&descriptor.key_id, snapshot)?;
+        }
         let sealed = self.seal_share(&descriptor, &share)?;
         self.install(&descriptor, share)?;
         self.install_users(&descriptor.key_id, std::mem::take(&mut c.users));

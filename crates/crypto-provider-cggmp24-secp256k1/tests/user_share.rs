@@ -466,3 +466,60 @@ fn a_higher_aux_epoch_replaces_a_stalled_per_user_aux_run() {
     let sig = sign(&n.key_id, &n.by_name(&["v1", "v3"]), Some(&user), "aux-restart", &payload(EVM, d), &evm_party(0, "op-aux"), &mut Ledgers::default()).unwrap();
     assert!(k256_verify(view.address_key.as_slice(), &d, &sig));
 }
+
+/// A reshare freezes user changes under its key on every member until it
+/// finishes: a rotation attempted while the new committee's aux generation
+/// runs is refused, so the reshare cannot install pre-rotation records over
+/// it. Retried after the reshare, the rotation is accepted, the retired
+/// share cannot sign, and the new share signs under the same `X_u`.
+#[test]
+fn a_rotation_during_a_reshare_is_refused_and_the_retired_share_stays_retired() {
+    use std::collections::VecDeque;
+    let n = Net::new(EVM, "net-evm-reshare", &names("v", 3), 2, validator_primes(), 500);
+    let view = enroll(&n.refs(), &n.key_id, &share_key(EVM, 1));
+    // The same members reshare 2-of-3 to epoch 2.
+    let dealers = n.by_name(&["v1", "v2"]);
+    let ids: Vec<ParticipantId> = dealers.iter().map(|d| d.participant().clone()).collect();
+    let c = ceremony("net-evm-reshare", &names("v", 3), 2, 2);
+    let old = n.vs[0].network_public(&n.key_id).unwrap();
+    let deals: Vec<ReshareDeal> = dealers.iter().map(|d| d.reshare_deal(&n.key_id, &ids, &c.participants, 2).unwrap()).collect();
+    let mut queue: VecDeque<_> = VecDeque::new();
+    for (v, p) in n.refs().into_iter().zip(validator_primes()) {
+        queue.extend(v.reshare_start(&c, &old, &deals, p).unwrap());
+    }
+
+    // Mid-reshare: every member refuses the rotation and a registration.
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(501)).unwrap();
+    for v in n.refs() {
+        let err = v.accept_user_deal(&n.key_id, &deal.public, &deal.shares[v.participant()]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceConflict, "{}", err.detail);
+        assert!(err.detail.contains("reshare"), "{}", err.detail);
+        let other = RootId::from_canonical_address("0x0000000000000000000000000000000000000002").unwrap();
+        let reg = UserShareKey::derive(EVM, &other, &prf_secret(9)).unwrap().register(&other, &mut rng(502)).unwrap();
+        assert_eq!(v.register_user(&n.key_id, &reg).unwrap_err().code, ErrorCode::ResourceConflict);
+    }
+
+    let mut finished = 0;
+    while let Some(m) = queue.pop_front() {
+        for v in n.refs().into_iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|to| to == v.participant())) {
+            let step = v.dkg_receive(&n.key_id, &m).unwrap();
+            queue.extend(step.outgoing);
+            finished += usize::from(step.finished.is_some());
+        }
+    }
+    assert_eq!(finished, 3, "every member finished the reshare");
+    let reshared: Vec<UserKeyView> = n.refs().iter().map(|v| v.user_view(&n.key_id, &root()).unwrap()).collect();
+    assert!(reshared.iter().all(|w| w.key_epoch == Epoch(2) && w.user_point == view.user_point && w.address_key == view.address_key));
+
+    // After the reshare: W1 signs with the new committee, then rotates to W2.
+    let old_user = user_with_aux(&n.refs(), share_key(EVM, 1), &reshared[0], 1, validator_primes(), more_primes().swap_remove(11));
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &reshared[0], &mut rng(503)).unwrap();
+    let rotated: Vec<UserKeyView> = n.refs().iter().map(|v| v.accept_user_deal(&n.key_id, &deal.public, &deal.shares[v.participant()]).unwrap()).collect();
+    let new_user = old_user.rotated(share_key(EVM, 2), rotated[0].clone(), Box::new(rng(504))).unwrap();
+    let vs = n.by_name(&["v1", "v3"]);
+    let d = digest("retired share after reshare");
+    let out = sign(&n.key_id, &vs, Some(&old_user), "reshare-old", &payload(EVM, d), &evm_party(0, "op-old"), &mut Ledgers::default());
+    assert!(out.is_err(), "the retired share signed after the reshare");
+    let sig = sign(&n.key_id, &vs, Some(&new_user), "reshare-new", &payload(EVM, d), &evm_party(1, "op-new"), &mut Ledgers::default()).unwrap();
+    assert!(k256_verify(view.address_key.as_slice(), &d, &sig), "the new share signs under the unchanged X_u");
+}
