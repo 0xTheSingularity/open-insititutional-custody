@@ -523,7 +523,14 @@ async fn offboarded_members_approval_key_retires_at_admin_quorum() {
     let (_, one) = admin_approves(&app, &world, proposal, 0).await;
     assert_eq!(state(&one), "pending_approvals", "{one}");
     assert!(api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
+    // Simulate a lost acknowledgement: the authority retires the credential
+    // with the quorum's signatures, but the API never records it.
+    let change: oic_authorization_state::CredentialChange = serde_json::from_value(proposal["change"]["approval_credential"]["change"].clone()).unwrap();
+    let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+    let quorum = world.admins[..2].iter().map(|(id, key)| sign(key, id, &hash)).collect();
+    let committed = world.authority.change_credential(change, quorum).unwrap();
     let (_, done) = admin_approves(&app, &world, proposal, 1).await;
     assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(done["state"]["active"]["commit_sequence"], committed, "{done}");
     assert!(!api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
 }

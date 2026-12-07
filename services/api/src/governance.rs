@@ -714,7 +714,16 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::ApprovalCredential { change } => {
-                return match self.coordinator.authority().change_credential(change.clone(), proposal.signatures.clone()) {
+                let authority = self.coordinator.authority();
+                // A retry after a lost acknowledgement: the authority already
+                // retired the credential, so record that instead of replaying
+                // a change whose `previous_change` is now stale.
+                if let Some(done) = authority.approval_enrollments()?.get(&change.credential_id) {
+                    if done.credential.is_none() && done.commit_sequence > change.previous_change {
+                        return Ok(ProposalState::Active { at: now, commit_sequence: Some(done.commit_sequence) });
+                    }
+                }
+                return match authority.change_credential(change.clone(), proposal.signatures.clone()) {
                     Ok(seq) => Ok(ProposalState::Active { at: now, commit_sequence: Some(seq) }),
                     Err(e) if is_final(&e) => Ok(ProposalState::Rejected { reason: e.to_string() }),
                     Err(e) => Err(e),
