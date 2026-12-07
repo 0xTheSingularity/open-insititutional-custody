@@ -109,9 +109,12 @@ cargo test -p oic-service-signer-core --test ceremony
   `a33_round_3_refuses_a_source_epoch_loaded_after_round_1`,
   `a33_failed_run_refresh_releases_the_members_it_started`,
   `a33_installs_racing_sessions_and_registrations_leave_nothing_on_the_retired_epoch`,
-  `a33_refresh_round_1_and_reshare_deal_do_not_deadlock` (refresh test);
-  `refresh_installs_the_new_epoch_on_a_separate_ceremony_provider` (ceremony
-  test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
+  `a33_refresh_round_1_and_reshare_deal_do_not_deadlock`,
+  `a33_abort_refresh_leaves_another_ceremony_running`,
+  `a33_failed_run_repair_releases_the_helpers_it_started`,
+  `a33_install_waits_for_round_2_to_consume_and_sign` (refresh test);
+  `with_ceremonies_refuses_a_provider_other_than_the_signers_instance`
+  (ceremony test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
   (`cargo test -p oic-service-signer-core --lib`).
 
 ## What is still open

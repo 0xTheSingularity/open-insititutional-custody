@@ -89,7 +89,7 @@ use chacha20poly1305::{aead::Aead, aead::Payload, ChaCha20Poly1305, KeyInit};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
-use oic_crypto_provider::{is_user_participant, CryptoProvider, PeerMessage};
+use oic_crypto_provider::{is_user_participant, PeerMessage};
 use oic_crypto_provider_frost_ed25519::{FrostEd25519Provider, RepairContribution};
 use oic_domain_types::*;
 use oic_membership::CommitteeKind;
@@ -311,19 +311,24 @@ impl SignerCore {
     /// Enable networked key ceremonies on this core (RFC 0003 §8.3): DKG,
     /// share refresh and lost-share repair.
     ///
-    /// `provider` must be the FROST-Ed25519 provider this core's signer was
-    /// opened with (or one with the same participant and sealing key), and
-    /// `key_store` an existing directory private to this core (no group or
+    /// `provider` must be the same FROST-Ed25519 provider instance (the same
+    /// `Arc`) this core's signer was opened with: a refresh checks and
+    /// freezes per-user secret state in that instance's user records, so a
+    /// second instance with an empty user map would let a key with rotation
+    /// addends or escrow shares be refreshed. `key_store` must be an
+    /// existing directory private to this core (no group or
     /// other permission bits), where completed ceremonies write their output
     /// ([`ceremony_key_paths`]). Call it once, right after
-    /// [`SignerCore::open`]. Refusals: a second call, or a signer on another
-    /// backend → `UnsupportedCapability`; a missing or shared directory →
+    /// [`SignerCore::open`]. Refusals: a second call, a signer on another
+    /// backend, or a provider that is not the signer's own instance →
+    /// `UnsupportedCapability`; a missing or shared directory →
     /// `InvalidRequest`. The module docs describe the ceremony runs.
     pub fn with_ceremonies(mut self, provider: Arc<FrostEd25519Provider>, key_store: PathBuf) -> OicResult<Self> {
         use std::os::unix::fs::PermissionsExt;
         if self.ceremonies.is_some()
             || self.signer.backend().backend_id != oic_crypto_provider_frost_ed25519::BACKEND_ID
             || provider.participant() != &self.signer.identity().participant_id
+            || !self.signer.uses_provider(&provider)
         {
             return Err(rejected(ErrorCode::UnsupportedCapability));
         }
@@ -722,12 +727,9 @@ impl SignerCore {
         let descriptor = &result.descriptor;
         if let Some(sealed) = &sealed {
             store_key(&keys.key_store, descriptor, sealed)?;
+            // `with_ceremonies` requires the signer's own provider instance,
+            // so this installs the new epoch where the ceremony ran.
             self.signer.load_key(descriptor, sealed)?;
-            // The ceremony provider may be a second instance with the same
-            // participant and sealing key: load it there too, so it holds the
-            // new epoch (and leaves the refresh freeze). Reloading the same
-            // epoch into the same instance changes nothing.
-            keys.provider.load_share(descriptor, me, sealed)?;
         }
         if let Some(epoch) = ceremony.retired_epoch.filter(|epoch| *epoch != descriptor.key_epoch) {
             erase_stored_key(&keys.key_store, &descriptor.key_id, epoch)?;

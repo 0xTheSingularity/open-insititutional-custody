@@ -382,16 +382,15 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     signs(&members[2].provider, &replacement.provider, &new, "repaired-3", b"after repair").unwrap();
 }
 
-/// How to: run a refresh where a core's ceremony provider is a second
-/// instance of its participant (same sealing key) rather than the signer's
-/// own. Both instances must hold the new epoch when the core reports
-/// `Complete`; before, the ceremony instance stayed on epoch 1 with user
-/// deals frozen.
+/// How to: check that ceremonies only run on the signer's own provider
+/// instance. A second instance of the participant (same sealing key) has its
+/// own, empty user records, so a refresh there would skip the signer
+/// instance's per-user secret check and deal freeze; `with_ceremonies`
+/// refuses it, and accepts the signer's own `Arc`.
 #[test]
-fn refresh_installs_the_new_epoch_on_a_separate_ceremony_provider() {
+fn with_ceremonies_refuses_a_provider_other_than_the_signers_instance() {
     let world = World::new();
     let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
-    let key_id = sol.chain.key.key_id.clone();
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
@@ -399,18 +398,33 @@ fn refresh_installs_the_new_epoch_on_a_separate_ceremony_provider() {
     let (roster, admins) = roster(&world, &sol, &members);
     let second = Arc::new(FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap());
     second.load_share(&sol.chain.key, &pid(1), share(0)).unwrap();
-    let split = Member { provider: second.clone(), signer: members[0].signer.clone(), keys: members[0].keys.clone() };
-    let cores: Vec<Core> = members
-        .iter()
-        .enumerate()
-        .map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, if i == 0 { &split } else { m }, "split"))
-        .collect();
-    let refresh = open(&sol, "refresh-split", 2, CeremonyProcedure::Refresh);
-    cores[0].core.open_ceremony(refresh.clone()).unwrap();
-    let statuses = run(&cores.iter().collect::<Vec<_>>(), &refresh.ceremony_id);
-    assert!(statuses.iter().all(|s| matches!(s, Some(CeremonyStatus::Complete(_)))), "{statuses:?}");
-    assert_eq!(second.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
-    assert_eq!(members[0].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
-    assert_eq!(second.network_public_package(&key_id).unwrap(), members[1].provider.network_public_package(&key_id).unwrap());
-    signs(&second, &members[1].provider, &second.key_descriptor(&key_id).unwrap(), "split", b"after refresh").unwrap();
+    let open_with = |provider: Arc<FrostEd25519Provider>, tag: &str| {
+        let audit = Arc::new(
+            FileAuditLog::open(
+                dir.path().join(format!("audit-0-{tag}")),
+                Some(0),
+                AuditLogConfig::new(KeyId::unchecked("audit-0"), SigningKey::from_bytes(&[200; 32]), world.clock.clone()),
+            )
+            .unwrap(),
+        );
+        SignerCore::open(
+            CoreConfig {
+                node_id: node_id(0),
+                roster: roster.clone(),
+                previous_roster: None,
+                admins: admins.clone(),
+                committed_roster_hash: roster_hash(&roster.body).unwrap(),
+                halt_state_path: dir.path().join(format!("halt-0-{tag}")),
+                minimum_halt_sequence: 0,
+                audit,
+            },
+            members[0].signer.clone(),
+            SigningKey::from_bytes(&[80; 32]),
+            world.clock.clone(),
+        )
+        .unwrap()
+        .with_ceremonies(provider, members[0].keys.clone())
+    };
+    assert_eq!(open_with(second, "second").err().unwrap().code, ErrorCode::UnsupportedCapability);
+    assert!(open_with(members[0].provider.clone(), "own").is_ok());
 }
