@@ -283,3 +283,77 @@ pub fn open_round(identity: &VerifyingKey, header: &RoundHeader<'_>, payload: &[
         .map_err(|_| OicError::invalid_signature(format!("round-{} message is not signed by {}'s identity key", header.round, header.from)))?;
     Ok(signed.message)
 }
+
+#[derive(Serialize)]
+struct UserAuxContext<'a> {
+    purpose: &'static str,
+    backend_id: &'static str,
+    network_key_id: &'a KeyId,
+    key_epoch: Epoch,
+    user_key: &'a KeyId,
+    aux_epoch: u64,
+    parties: &'a [ParticipantId],
+}
+
+/// cggmp24 execution id of one per-user auxiliary-info run:
+/// `SHA256("OIC/CGGMP24_EXECUTION_ID/v1" || CanonicalEncode({purpose: "user-aux",
+/// backend_id, network_key_id, key_epoch, user_key, aux_epoch, parties}))`.
+///
+/// `parties` is the user party followed by the network committee in
+/// descriptor order, and `user_key` the per-user key id
+/// (`sw-user-key/<scheme>/<root hex>`). Every party derives it from the
+/// user view it holds, so a party with another view, network key epoch or
+/// aux epoch fails the run's proofs. A failed run is retried with a higher
+/// `aux_epoch`. See [`crate::user_share`].
+pub fn user_aux_execution_id(network_key_id: &KeyId, key_epoch: Epoch, user_key: &KeyId, aux_epoch: u64, parties: &[ParticipantId]) -> OicResult<Hash32> {
+    domain_hash(
+        EXECUTION_ID_DOMAIN,
+        &UserAuxContext { purpose: "user-aux", backend_id: crate::BACKEND_ID, network_key_id, key_epoch, user_key, aux_epoch, parties },
+    )
+}
+
+/// What a user-party signing session binds, besides the session id.
+///
+/// Every field is public. Build it from the user view and the session's own
+/// inputs and pass it to [`user_signing_execution_id`].
+#[derive(Serialize)]
+pub struct UserSigningContext<'a> {
+    /// The network key (`x_net`) id.
+    pub network_key_id: &'a KeyId,
+    /// The network key's epoch.
+    pub key_epoch: Epoch,
+    /// The per-user key id, the payload's `required_key_id`.
+    pub user_key: &'a KeyId,
+    /// Aux epoch of the per-user auxiliary info both sides use.
+    pub aux_epoch: u64,
+    /// The current user point `A_u` (33-byte compressed SEC1).
+    pub user_point: &'a Bytes,
+    /// `NativeNonceSlot::slot_id` of the slot the payload spends.
+    pub slot_id: &'a str,
+    /// The operation the payload carries out.
+    pub operation: &'a OperationFamilyId,
+    /// The signing set (validators and the user party) in session order.
+    pub participants: &'a [ParticipantId],
+    /// The 32-byte digest being signed.
+    pub message: &'a Bytes,
+}
+
+#[derive(Serialize)]
+struct UserSigningEnvelope<'a> {
+    purpose: &'static str,
+    backend_id: &'static str,
+    session_id: &'a SigningSessionId,
+    context: &'a UserSigningContext<'a>,
+}
+
+/// cggmp24 execution id of one user-party signing session:
+/// `SHA256("OIC/CGGMP24_EXECUTION_ID/v1" || CanonicalEncode({purpose: "user-sign",
+/// backend_id, session_id, context}))`.
+///
+/// Because it binds the user point, the aux epoch, the nonce slot and the
+/// operation, a party whose view or session inputs differ (for example the
+/// user still signing with a share rotated away) fails the first proofs,
+/// before any share is released.
+pub fn user_signing_execution_id(session_id: &SigningSessionId, context: &UserSigningContext<'_>) -> OicResult<Hash32> {
+    domain_hash(EXECUTION_ID_DOMAIN, &UserSigningEnvelope { purpose: "user-sign", backend_id: crate::BACKEND_ID, session_id, context })
+}
