@@ -160,6 +160,7 @@ test("local native requests preserve exact quantities, source/version binding an
       [],
       "intent-42",
       1792550000,
+      "user-member-1",
     );
   const pending = prepare();
   assert.equal(
@@ -189,6 +190,7 @@ test("local native requests preserve exact quantities, source/version binding an
         ["invoice-42"],
         "intent-43",
         1792550000,
+        "user-member-1",
       ),
     /already exists/,
   );
@@ -220,8 +222,9 @@ test("retained intent identity survives JSON reload and fails closed on changed 
     [],
     "intent-42",
     1792550000,
+    "user-member-1",
   );
-  const recovered = readPending(JSON.stringify(pending), catalog);
+  const recovered = readPending(JSON.stringify(pending), catalog, "user-member-1");
   assert.deepEqual(recovered, pending);
   assert.equal(sameIntent(pending.intent, recovered.intent), true);
   const changed = structuredClone(recovered.intent);
@@ -232,7 +235,7 @@ test("retained intent identity survives JSON reload and fails closed on changed 
       readPending(JSON.stringify(pending), {
         ...catalog,
         event_verifying_key: "cd".repeat(32),
-      }),
+      }, "user-member-1"),
     /another installation/,
   );
   assert.throws(
@@ -243,10 +246,11 @@ test("retained intent identity survives JSON reload and fails closed on changed 
           intent: { ...pending.intent, proposer_credential_id: "someone-else" },
         }),
         catalog,
+        "user-member-1",
       ),
     /scope/,
   );
-  assert.throws(() => readPending("{partial", catalog));
+  assert.throws(() => readPending("{partial", catalog, "user-member-1"));
 });
 
 test("read models reject rounded sequences, invalid holdings, unsupported lifecycles and mismatched candidate identity", () => {
@@ -309,6 +313,7 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     [],
     "intent-42",
     1792550000,
+    "user-member-1",
   );
   const record = {
     intent: pending.intent,
@@ -358,6 +363,15 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     requiredApprovals(withRules([rule(["other-vault"], 5), rule([], 2), rule([], 3)])),
     2,
   );
+  // Approval tiers: a rule with no base approvals still queues a transfer
+  // whose amount is above a tier, and only strictly above it.
+  const amountOf = BigInt(record.intent.operation.asset_transfer.amount_base_units);
+  const tiered = (above: bigint) =>
+    withRules([{ ...rule([], 0), approval_tiers: [{ above_base_units: String(above), required_approvals: 2 }] }]);
+  assert.equal(requiredApprovals(tiered(amountOf - 1n)), 2);
+  assert.equal(needsApproval(tiered(amountOf - 1n), "AWAITING_APPROVAL"), true);
+  assert.equal(requiredApprovals(tiered(amountOf)), 0, "at the threshold the base count applies");
+  assert.equal(needsApproval(tiered(amountOf), "AWAITING_APPROVAL"), false);
   // Approval queue: before dispatch, unissued, and a rule that requires
   // approvals. The local grant count is shown, never used to hide a transfer.
   const two = withRules([rule([], 2)]);

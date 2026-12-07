@@ -95,6 +95,14 @@ pub enum Scope {
     Reconcile,
     /// Freeze vaults and propose key ceremonies.
     Recover,
+    /// Name a signed-in team member as an intent's proposer instead of this
+    /// credential. Only a gateway that authenticates its own members, such
+    /// as the console, holds it, and only beside `Propose`. The authority
+    /// then refuses that member's own approval by person id, so a member who
+    /// proposed cannot approve. Grants no route by itself.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
+    ProposeForMembers,
 }
 
 impl Scope {
@@ -316,12 +324,16 @@ impl<S: AuthorityStore> Api<S> {
         idempotency_key: &str,
     ) -> OicResult<IntentRecord> {
         self.authorize(principal, &intent.vault_id, Scope::Propose)?;
+        // Naming someone else as proposer needs `propose_for_members` in the
+        // active roster, not only in a retained copy of the principal.
+        let names_other = intent.proposer_credential_id != principal.credential_id;
+        let may_name_other = names_other && self.authorize(principal, &intent.vault_id, Scope::ProposeForMembers).is_ok();
         let authority = self.coordinator.authority();
         if intent.schema_version != 1
             || IntentId::new(intent.intent_id.to_string()).is_none()
             || intent.institution_id != authority.config().institution_id
             || intent.environment_id != authority.config().environment_id
-            || intent.proposer_credential_id != principal.credential_id
+            || (names_other && !may_name_other)
             || intent.external_reference.trim().is_empty()
             || idempotency_key.is_empty()
             || idempotency_key.len() > 128
