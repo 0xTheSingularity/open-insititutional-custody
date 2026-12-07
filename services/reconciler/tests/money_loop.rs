@@ -1983,3 +1983,48 @@ fn allowance_inventory_follows_approval_logs() {
     // Owners that are not enrolled were never indexed.
     assert_eq!(r.allowance_inventory(&profile, &[0x99; 20]).unwrap_err().code, ErrorCode::InvalidRequest);
 }
+
+/// A token the admin quorum enrolls after the wallet was enrolled is
+/// journaled from then on, and the provisioning-time re-enrollment on
+/// restart keeps it.
+/// Verify: `cargo test -p oic-service-reconciler --test money_loop support_asset`.
+#[test]
+fn support_asset_journals_a_token_added_after_enrollment_and_restart_keeps_it() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let native = native(c);
+    let r = reconciler(Arc::new(OperationsStore::memory()));
+    enroll(&r, c, &native);
+    let contract = evm.sim.deploy_erc20("MEME", 9, evm.sim.faucet_address(), 1_000_000).unwrap();
+    evm.sim.mine().unwrap();
+    let meme = Asset {
+        asset_id: AssetId::unchecked("meme-sepolia"),
+        network_id: c.asset.network_id.clone(),
+        asset: AssetKind::Erc20 { contract: Bytes(contract.to_vec()) },
+        decimals: 9,
+        symbol: "MEME".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    assert_eq!(r.support_asset(&meme).unwrap(), vec![c.wallet.chain_wallet_id.clone()]);
+    assert_eq!(r.support_asset(&meme).unwrap(), vec![c.wallet.chain_wallet_id.clone()], "idempotent");
+    let tx = evm.sim.erc20_fund(contract, c.wallet.address.as_slice().try_into().unwrap(), 777).unwrap();
+    evm.sim.mine_blocks(4).unwrap();
+    r.sync(&EvmBlocks(evm.sim.clone())).unwrap();
+    let export = r.export().unwrap();
+    assert_ne!(export.movements().iter().find(|m| m.tx_id == tx).unwrap().acceptance, MovementAcceptance::Quarantined);
+    assert!(!export.cases.values().any(|c| c.kind == CaseKind::UnknownAsset));
+
+    // Restart: provisioning re-enrolls the wallet with its original assets.
+    let address = deposit_address(c, &native);
+    r.enroll(address.clone(), &[native.clone(), c.asset.clone()], Amount(100)).unwrap();
+    assert!(r.export().unwrap().enrollments[&address.deposit_address_id].address.supported_assets.contains(&meme.asset_id));
+
+    // The same contract under another id, or another asset under this id, is refused.
+    let mut alias = meme.clone();
+    alias.asset_id = AssetId::unchecked("meme-alias");
+    assert_eq!(r.support_asset(&alias).unwrap_err().code, ErrorCode::ResourceConflict);
+    let mut changed = meme.clone();
+    changed.decimals = 6;
+    assert_eq!(r.support_asset(&changed).unwrap_err().code, ErrorCode::ResourceConflict);
+}

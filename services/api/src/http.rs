@@ -133,6 +133,11 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
         .route("/v1/wallets/{id}", get(wallet::<S>))
         .route("/v1/wallets/{id}/balances", get(balances::<S>))
+        .route("/v1/wallets/{id}/chain-balances", get(chain_balances::<S>))
+        .route("/v1/assets", get(assets::<S>))
+        .route("/v1/assets/lookup", post(lookup_token::<S>))
+        .route("/v1/assets/proposals", post(propose_asset::<S>))
+        .route("/v1/material-enrollment", get(material_enrollment::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
         .route("/v1/vaults", post(create_vault::<S>))
@@ -240,6 +245,33 @@ async fn propose_destination<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "destination", |a, p, d| a.propose_destination(p, d)).await
+}
+/// `GET /v1/assets` (read on any vault): enrolled and proposed assets.
+async fn assets<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<AssetEntry>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.list_assets(&p)).await
+}
+/// `POST /v1/assets/lookup` (administer on every vault): read a token from chain.
+async fn lookup_token<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<TokenLookup>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "token address", |a, p, r| a.lookup_token(p, r)).await
+}
+/// `POST /v1/assets/proposals` (administer on every vault): propose enrolling a token.
+async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "token address", |a, p, r| a.propose_asset(p, r)).await
+}
+/// `GET /v1/material-enrollment` (administer on every vault): the newest signed enrollment.
+async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<MaterialEnrollment>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || {
+        api.authorize_institution(&p, Scope::Administer)?;
+        api.material_enrollment()
+    })
+    .await
+}
+/// `GET /v1/wallets/{id}/chain-balances` (read on the wallet's vault): balances read from chain now.
+async fn chain_balances<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.chain_balances(&p, &ChainWalletId::unchecked(id))).await
 }
 /// `POST /v1/approval-credentials/retirements` (administer on every vault):
 /// one proposal per active approval credential of `person_id`.

@@ -31,11 +31,13 @@
 //! (`evm_http_approval_native_signature_execution_and_restart`,
 //! `solana_http_approval_frost_execution_and_rent_budget`, the lost-ack,
 //! racing and recovery cases) and `tests/governance.rs`.
+mod assets;
 mod governance;
 mod http;
 mod store;
 mod users;
 mod webhooks;
+pub use assets::*;
 pub use governance::*;
 pub use users::*;
 pub use http::router;
@@ -157,6 +159,10 @@ pub struct Catalog {
     pub evidence: BTreeMap<ChainProfileId, Arc<dyn EvidenceSource>>,
     /// Signing participant set per key, in envelope order.
     pub participants: BTreeMap<KeyId, Vec<ParticipantId>>,
+    /// Networks whose assets have real value. Policy proposals covering
+    /// their assets must meet `oic_policy_kernel::mainnet_floor_violations`;
+    /// the stack fills it only for a mainnet install.
+    pub mainnet_networks: std::collections::BTreeSet<NetworkId>,
 }
 
 /// Where an intent is in dispatch, as stored in its [`IntentRecord`].
@@ -219,6 +225,11 @@ pub struct Api<S: AuthorityStore> {
     /// every `/v1/users` route (`UnsupportedCapability`). Give the same desk
     /// to the coordinator with `SigningCoordinator::with_user_endpoints`.
     pub users: Option<Arc<UserDesk>>,
+    /// Token facts and chain balances per network, for
+    /// `POST /v1/assets/lookup`, asset proposals and
+    /// `GET /v1/wallets/{id}/chain-balances`; a network without one answers
+    /// `UnsupportedCapability`. See `assets.rs`.
+    pub tokens: BTreeMap<NetworkId, Arc<dyn TokenDirectory>>,
 }
 
 /// Construct a not-found error for an absent catalog or operation record.
@@ -428,7 +439,7 @@ impl<S: AuthorityStore> Api<S> {
             .profiles
             .get(&intent.chain_profile_id)
             .ok_or_else(|| missing("profile"))?;
-        let asset = c.assets.get(asset_id).ok_or_else(|| missing("asset"))?;
+        let asset = &self.asset(asset_id)?;
         let versions = self.destination_versions(destination_id)?;
         let destination = versions
             .iter()

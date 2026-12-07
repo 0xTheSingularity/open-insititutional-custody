@@ -4963,6 +4963,7 @@ dependencies = [
  "oic-policy-kernel",
  "oic-service-broadcaster",
  "oic-service-builder",
+ "oic-service-chain-rpc",
  "oic-service-coordinator",
  "oic-service-reconciler",
  "oic-signer",
