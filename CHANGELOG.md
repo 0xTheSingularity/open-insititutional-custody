@@ -125,6 +125,14 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   OIC can link it without cggmp24. `tests/vectors/secp256k1_registration.json`
   pins 17 registration verdicts, and `reference.py` checks them
   independently. Not audited.
+- Super wallet: `oic_user_share::eip191` checks an EVM wallet's
+  `personal_sign` signature (`verify_personal_sign`): `v` must be 27 or 28
+  and `s` must be low (EIP-2), so a signature has one accepted encoding.
+  `share_secret_from_evm_wallet` is the wallet share source for an EVM
+  wallet, and `evm_root_id` gives its root id. Smart-contract wallets
+  (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
+  signature verdicts, and `reference.py` checks them independently. Not
+  audited.
 
 ## v0.1.3 — 2026-10-22
 

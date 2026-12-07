@@ -12,8 +12,11 @@
 //!
 //! * [`secp256k1`]: the secp256k1 user share `a_u` (EVM, and Bitcoin segwit
 //!   v0 under ECDSA over sha256d) and its Schnorr proof of knowledge.
+//! * [`eip191`]: the EVM wallet's `personal_sign` signature check, and the
+//!   wallet share source for an EVM wallet.
 //!
 //! Signing with a user share stays in the backend crates
 //! (`oic-crypto-provider-frost-ed25519`, `oic-crypto-provider-cggmp24-secp256k1`).
 
+pub mod eip191;
 pub mod secp256k1;

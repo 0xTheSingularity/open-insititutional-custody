@@ -3840,8 +3840,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
+ "ecdsa 0.17.0",
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
+ "sha2 0.11.1",
  "wnaf",
 ]
 
@@ -5265,6 +5267,7 @@ dependencies = [
 name = "oic-user-share"
 version = "0.1.0"
 dependencies = [
+ "ecdsa 0.17.0",
  "hex",
  "k256 0.14.0",
  "oic-crypto-provider",
@@ -5274,6 +5277,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "sha3 0.11.0",
  "zeroize",
 ]
 

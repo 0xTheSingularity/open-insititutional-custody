@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Independent check of the secp256k1 user share vectors.
+"""Independent check of the secp256k1 user share and EIP-191 vectors.
 
-Shares no code with the Rust crate: Python's hashlib and hand-written affine
-secp256k1 arithmetic only. It checks secp256k1_registration.json (written by
-the Rust crate):
+Shares no code with the Rust crate: Python's hashlib, hand-written affine
+secp256k1 arithmetic and a hand-written Keccak-256 (after the Keccak team's
+CompactFIPS202.py) only. It checks
 
-* every derivation of A_u from (root_id, share secret);
-* the verdict of every registration;
+* secp256k1_registration.json (written by the Rust crate): every
+  derivation of A_u from (root_id, share secret), and the verdict of every
+  registration;
 * that at least one refused registration has R = s*G - c*A_u equal to the
   identity and c equal to the challenge over the identity's SEC1 encoding
   00. A verifier that skips the identity check, and encodes the identity as
-  00, accepts that registration, so the vector finds a missing check.
+  00, accepts that registration, so the vector finds a missing check;
+* known answers: the Keccak-256 of the empty string, Foundry `cast
+  hash-message` of "hello world" and of M(W) (the first vector of
+  eip191.json), and the root id of Anvil account 0;
+* eip191.json (written by the Rust crate): the verdict of every
+  personal_sign signature.
 
 Run from anywhere:
 
@@ -130,6 +136,72 @@ def passes_without_identity_check(root_id, point, proof):
     )
 
 
+def keccak_f1600(lanes):
+    """The Keccak-f[1600] permutation on lanes[x][y], 64-bit integers."""
+    mask = (1 << 64) - 1
+
+    def rol(value, n):
+        n %= 64
+        return ((value << n) | (value >> (64 - n))) & mask
+
+    lfsr = 1
+    for _ in range(24):
+        c = [lanes[x][0] ^ lanes[x][1] ^ lanes[x][2] ^ lanes[x][3] ^ lanes[x][4] for x in range(5)]
+        d = [c[(x + 4) % 5] ^ rol(c[(x + 1) % 5], 1) for x in range(5)]
+        lanes = [[lanes[x][y] ^ d[x] for y in range(5)] for x in range(5)]
+        x, y = 1, 0
+        current = lanes[x][y]
+        for t in range(24):
+            x, y = y, (2 * x + 3 * y) % 5
+            current, lanes[x][y] = lanes[x][y], rol(current, (t + 1) * (t + 2) // 2)
+        for y in range(5):
+            row = [lanes[x][y] for x in range(5)]
+            for x in range(5):
+                lanes[x][y] = row[x] ^ (~row[(x + 1) % 5] & row[(x + 2) % 5])
+        for j in range(7):
+            lfsr = ((lfsr << 1) ^ ((lfsr >> 7) * 0x71)) % 256
+            if lfsr & 2:
+                lanes[0][0] ^= 1 << ((1 << j) - 1)
+    return lanes
+
+
+def keccak256(data):
+    """Keccak-256 as Ethereum uses it: rate 136 bytes, pad10*1 with suffix 0x01."""
+    rate = 136
+    padded = bytearray(data) + b"\x01" + bytes(-(len(data) + 1) % rate)
+    padded[-1] |= 0x80
+    lanes = [[0] * 5 for _ in range(5)]
+    for offset in range(0, len(padded), rate):
+        for i in range(rate // 8):
+            word = padded[offset + 8 * i : offset + 8 * i + 8]
+            lanes[i % 5][i // 5] ^= int.from_bytes(word, "little")
+        lanes = keccak_f1600(lanes)
+    return b"".join(lanes[i][0].to_bytes(8, "little") for i in range(4))
+
+
+def personal_sign_hash(message):
+    return keccak256(b"\x19Ethereum Signed Message:\n" + str(len(message)).encode() + message)
+
+
+def personal_sign_verdict(address, message, sig):
+    """accept or InvalidSignature, by the rules of verify_personal_sign."""
+    if len(sig) != 65 or sig[64] not in (27, 28):
+        return "InvalidSignature"
+    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:64], "big")
+    if not (0 < r < N and 0 < s <= N // 2):
+        return "InvalidSignature"
+    nonce_point = decompress(bytes([2 + sig[64] - 27]) + sig[:32])
+    if nonce_point is None:
+        return "InvalidSignature"
+    z = int.from_bytes(personal_sign_hash(message), "big") % N
+    r_inv = pow(r, -1, N)
+    key = add(mul(-z * r_inv % N, G), mul(s * r_inv % N, nonce_point))
+    if key is None:
+        return "InvalidSignature"
+    recovered = keccak256(key[0].to_bytes(32, "big") + key[1].to_bytes(32, "big"))[12:]
+    return "accept" if recovered == address else "InvalidSignature"
+
+
 def fail(message):
     print(f"MISMATCH: {message}")
     sys.exit(1)
@@ -151,10 +223,31 @@ def main():
         strong_identity += passes_without_identity_check(*fields)
     if strong_identity == 0:
         fail("no registration has R = identity with c over the SEC1 encoding 00")
+
+    if keccak256(b"").hex() != "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470":
+        fail("Keccak-256 of the empty string")
+    if personal_sign_hash(b"hello world").hex() != "d9eba16ed0ecae432b71fe008c98cc872bb4cc214d3220a36f365326cf807d68":
+        fail("personal_sign hash of 'hello world' (Foundry cast hash-message)")
+    anvil_0 = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+    if hashlib.sha256(b"SW/root/v1" + anvil_0.encode()).hexdigest() != (
+        "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749"
+    ):
+        fail("root id of Anvil account 0")
+    signatures = json.loads((here / "eip191.json").read_text())["signatures"]
+    m_w = bytes.fromhex(signatures[0]["message"])
+    if personal_sign_hash(m_w).hex() != "b9164068a01b7754be71a8d60f29b975cc93c2ffa4f172548bf09d14aa7da3f7":
+        fail("personal_sign hash of M(W) (Foundry cast hash-message)")
+    for v in signatures:
+        got = personal_sign_verdict(
+            bytes.fromhex(v["address"]), bytes.fromhex(v["message"]), bytes.fromhex(v["signature"])
+        )
+        if got != v["verdict"]:
+            fail(f"personal_sign '{v['name']}': expected {v['verdict']}, got {got}")
     print(
         f"ok: {len(oic['derivations'])} derivations and {len(oic['registrations'])} "
         f"registration verdicts agree; {strong_identity} refused registration has R = identity "
-        f"and c over its SEC1 encoding 00"
+        f"and c over its SEC1 encoding 00; Keccak, M(W) hash and root id known answers agree; "
+        f"{len(signatures)} personal_sign verdicts agree"
     )
 
 
