@@ -53,7 +53,7 @@ fn rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
     }
 }
 
@@ -73,7 +73,7 @@ fn permissive_rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
     }
 }
 
@@ -732,6 +732,44 @@ fn empty_tier_and_fee_fields_keep_policy_hash_stable() {
     let mut tiered = fx.policy.clone();
     tiered.rules[0].vault_tiers = vec![VaultTier::Operating];
     assert_ne!(policy_hash(&fx.policy).unwrap(), policy_hash(&tiered).unwrap());
+}
+
+/// One approver up to 500 base units, two above 500, and a tier asking for
+/// fewer approvals than the rule never lowers the rule's own count.
+#[test]
+fn approval_tiers_raise_quorum_above_each_threshold() {
+    let mut fx = Fx::new();
+    fx.policy.rules[0].required_approvals = 1;
+    fx.policy.rules[0].approval_tiers = vec![
+        ApprovalTier { above_base_units: Amount(500), required_approvals: 2 },
+        ApprovalTier { above_base_units: Amount(100), required_approvals: 0 },
+    ];
+    let amount = |fx: &mut Fx, a: u128| {
+        fx.set_intent_amount(a);
+        fx.set_decoded(|amount, _, _, _, _| *amount = Amount(a));
+        fx.verified.claims.asset_outflows[0].amount_base_units = Amount(a);
+        fx.grants = vec![fx.grant("g-1", "cred-alice", ApprovalRole::TreasuryApprover)];
+    };
+    amount(&mut fx, 500);
+    assert!(allowed(&fx.eval()), "at the threshold one approver is enough: {:?}", fx.eval());
+    fx.grants.clear();
+    assert!(matches!(fx.eval(), Decision::RequireApprovals { required: 1, .. }), "the zero tier must not lower the rule's count: {:?}", fx.eval());
+    amount(&mut fx, 501);
+    assert!(
+        matches!(fx.eval(), Decision::RequireApprovals { required: 2, satisfied: 1, .. }),
+        "one base unit above the threshold needs the tier's two approvers: {:?}",
+        fx.eval()
+    );
+    fx.grants.push(fx.grant("g-2", "cred-bob", ApprovalRole::SecurityApprover));
+    assert!(allowed(&fx.eval()));
+    // An adapter claiming a larger outflow than the intent's amount is held
+    // to the tier of the larger outflow.
+    amount(&mut fx, 500);
+    fx.verified.claims.asset_outflows.push(AssetOutflow { asset_id: usdc(), amount_base_units: Amount(1) });
+    assert!(matches!(fx.eval(), Decision::RequireApprovals { required: 2, .. }), "{:?}", fx.eval());
+    // Empty tiers are not encoded, so policies written before tiers hash the same.
+    let encoded = oic_canonical_encoding::canonical_bytes(&Fx::new().policy.rules[0]).unwrap();
+    assert!(!encoded.windows(14).any(|w| w == b"approval_tiers"));
 }
 
 #[test]

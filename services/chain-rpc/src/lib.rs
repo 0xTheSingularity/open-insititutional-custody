@@ -41,4 +41,5 @@ pub mod evm;
 pub mod jsonrpc;
 pub mod network;
 pub mod solana;
+pub mod tokens;
 pub mod xrpl;

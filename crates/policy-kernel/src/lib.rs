@@ -599,7 +599,7 @@ fn check_rule(input: &PolicyInput, rule: &PolicyRule) -> Vec<ReasonCode> {
             }
         }
     }
-    if rule.required_approvals == 0 && !rule.approval_roles.contains(&ApprovalRole::Automated) {
+    if outflow.is_some_and(|o| rule.required_approvals_for(o) == 0) && !rule.approval_roles.contains(&ApprovalRole::Automated) {
         r.push(ReasonCode::AutomatedApprovalNotPermitted);
     }
     r
@@ -656,8 +656,13 @@ fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody) ->
     Ok(())
 }
 
+/// Approvals are counted against [`PolicyRule::required_approvals_for`] the
+/// operation's worst-case outflow, so an amount above a tier's threshold
+/// needs that tier's quorum. `check_rule` already denied an overflowing
+/// outflow, so `None` cannot reach here; it is treated as the largest amount.
 fn evaluate_approvals(input: &PolicyInput, rule: &PolicyRule) -> Decision {
-    let required = rule.required_approvals;
+    let (asset_id, ..) = intent_transfer(input.intent);
+    let required = rule.required_approvals_for(operation_outflow(input, asset_id).unwrap_or(Amount(u128::MAX)));
     if required == 0 {
         // Preapproved automatic path (role `Automated`, checked in `check_rule`).
         return Decision::Allow { rule_id: rule.rule_id.clone() };

@@ -404,6 +404,7 @@ export function CustodyWorkspace({
       )}
       {pathname === "/transfers/new" && mayPropose && (
         <LocalTransferComposer
+          proposer={principal!.user_id}
           catalog={catalog}
           status={status}
           records={records}
