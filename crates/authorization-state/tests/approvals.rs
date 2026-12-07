@@ -99,7 +99,7 @@ fn policy_with_aaguids(required: u8, aaguids: Vec<Bytes>) -> PolicyBundle {
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: aaguids,
+            allowed_authenticator_aaguids: aaguids, approval_tiers: vec![],
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
@@ -243,10 +243,13 @@ impl<S: AuthorityStore> Scenario<S> {
     }
 
     fn with_policy(store: Arc<S>, policy: PolicyBundle, proposer: &str) -> Self {
+        Self::with_intent(store, policy, intent(proposer))
+    }
+
+    fn with_intent(store: Arc<S>, policy: PolicyBundle, intent: Intent) -> Self {
         let clock = Arc::new(ManualClock::new(NOW));
         let authority = Authority::open(store, 0, config(), admin_key(90), clock.clone()).unwrap();
         authority.set_policy(&policy).unwrap();
-        let intent = intent(proposer);
         let registered = authority
             .register_intent(
                 &intent,
@@ -311,9 +314,16 @@ impl<S: AuthorityStore> Scenario<S> {
                     fee_payer: Bytes(vec![0x91; 32]),
                     blockhash: Bytes(vec![0x92; 32]),
                 }],
-                asset_outflows: vec![AssetOutflow {
-                    asset_id: AssetId::unchecked("native-sol"),
-                    amount_base_units: Amount(137),
+                asset_outflows: vec![{
+                    let IntentOperation::AssetTransfer {
+                        asset_id,
+                        amount_base_units,
+                        ..
+                    } = &self.intent.operation;
+                    AssetOutflow {
+                        asset_id: asset_id.clone(),
+                        amount_base_units: *amount_base_units,
+                    }
                 }],
                 native_fees: vec![NativeFee {
                     network_id: NetworkId::unchecked("solana-devnet"),
@@ -948,4 +958,196 @@ fn aaguid_allowlist_refuses_unlisted_and_unattested_authenticators() {
         scenario.authority.change_credential(proposal.clone(), signatures(proposal.hash().unwrap())).unwrap_err().code,
         ErrorCode::InvalidRequest
     );
+}
+
+// ------------------------------------------------------------ team rules
+//
+// One test per team-access rule, each through the D1 authority with real
+// ES256 passkey assertions. People are named by `person_id`, as the console
+// names a signed-in member when it proposes. Verify:
+// `cargo test -p oic-authorization-state --test approvals -- self_approval_refused quorum_enforced offboarded_members_passkey_refused token_transfer_over_limit_needs_extra_approvers`.
+
+/// A member who proposed (named by person id, with no enrolled proposer key)
+/// cannot approve the same intent with their own passkey; another member can.
+#[test]
+fn self_approval_refused() {
+    let scenario = setup(1, "alice");
+    let alice = Passkey::new(51, "alice-passkey", "alice");
+    let bob = Passkey::new(63, "bob-passkey", "bob");
+    scenario.enroll(&alice);
+    scenario.enroll(&bob);
+    scenario.reject(ErrorCode::PolicyDenied, || {
+        scenario
+            .authority
+            .approve(&scenario.intent, alice.grant(scenario.body(&alice)))
+    });
+    let bob_grant = bob.grant(scenario.body(&bob));
+    scenario
+        .authority
+        .approve(&scenario.intent, bob_grant.clone())
+        .unwrap();
+    scenario
+        .authority
+        .reserve(scenario.request(vec![bob_grant]))
+        .unwrap();
+}
+
+/// With a two-approver vault rule, one recorded approval is not enough to
+/// reserve; the second distinct member's approval is.
+#[test]
+fn quorum_enforced() {
+    let scenario = setup(2, "carol");
+    let alice = Passkey::new(51, "alice-passkey", "alice");
+    let bob = Passkey::new(63, "bob-passkey", "bob");
+    scenario.enroll(&alice);
+    scenario.enroll(&bob);
+    let alice_grant = alice.grant(scenario.body(&alice));
+    scenario
+        .authority
+        .approve(&scenario.intent, alice_grant.clone())
+        .unwrap();
+    scenario.reject(ErrorCode::ApprovalRequired, || {
+        scenario
+            .authority
+            .reserve(scenario.request(vec![alice_grant.clone()]))
+    });
+    let bob_grant = bob.grant(scenario.body(&bob));
+    scenario
+        .authority
+        .approve(&scenario.intent, bob_grant.clone())
+        .unwrap();
+    scenario
+        .authority
+        .reserve(scenario.request(vec![alice_grant, bob_grant]))
+        .unwrap();
+}
+
+/// Offboarding retires the member's approval credential through the admin
+/// quorum. Their passkey can then neither record a new approval nor keep an
+/// approval it recorded before offboarding counting toward the quorum.
+#[test]
+fn offboarded_members_passkey_refused() {
+    let scenario = setup(1, "carol");
+    let bob = Passkey::new(63, "bob-passkey", "bob");
+    let enrolled = scenario.enroll(&bob);
+    let early = bob.grant(scenario.body(&bob));
+    scenario
+        .authority
+        .approve(&scenario.intent, early.clone())
+        .unwrap();
+    let offboard = change(bob.credential.credential_id.clone(), enrolled, None);
+    let mut one_admin = signatures(offboard.hash().unwrap());
+    one_admin.pop();
+    scenario.reject(ErrorCode::InvalidSignature, || {
+        scenario
+            .authority
+            .change_credential(offboard.clone(), one_admin)
+    });
+    scenario
+        .authority
+        .change_credential(offboard.clone(), signatures(offboard.hash().unwrap()))
+        .unwrap();
+    let mut later = scenario.body(&bob);
+    later.grant_id = GrantId::unchecked("grant-bob-after-offboarding");
+    scenario.reject(ErrorCode::InvalidSignature, || {
+        scenario.authority.approve(&scenario.intent, bob.grant(later))
+    });
+    scenario.reject(ErrorCode::InvalidSignature, || {
+        scenario.authority.reserve(scenario.request(vec![early]))
+    });
+}
+
+/// A token rule: one approver up to 100 base units, two above. A 137-unit
+/// transfer needs the second approver before it can reserve. The rule names
+/// only an asset and an amount, so it runs once per chain family: an SPL
+/// token on Solana, an ERC-20 on EVM and a Bitcoin UTXO spend, each with its
+/// own native resource claim and fee network.
+#[test]
+fn token_transfer_over_limit_needs_extra_approvers() {
+    let families = [
+        (
+            "meme-spl-devnet",
+            NativeResource::SolanaBlockhash {
+                network_id: NetworkId::unchecked("solana-devnet"),
+                fee_payer: Bytes(vec![0x91; 32]),
+                blockhash: Bytes(vec![0x92; 32]),
+            },
+        ),
+        (
+            "meme-erc20-sepolia",
+            NativeResource::EvmNonce {
+                network_id: NetworkId::unchecked("evm-sepolia"),
+                sender: Bytes(vec![0xcc; 20]),
+                nonce: 7,
+            },
+        ),
+        (
+            "btc-signet",
+            NativeResource::BitcoinUtxo {
+                network_id: NetworkId::unchecked("bitcoin-signet"),
+                txid: Bytes(vec![0xb7; 32]),
+                vout: 1,
+            },
+        ),
+    ];
+    for (asset, resource) in families {
+        let token = AssetId::unchecked(asset);
+        let mut tiered = policy(1);
+        tiered.rules[0].assets = vec![token.clone()];
+        tiered.rules[0].approval_tiers = vec![ApprovalTier {
+            above_base_units: Amount(100),
+            required_approvals: 2,
+        }];
+        tiered.administrative_signatures = signatures(policy_hash(&tiered).unwrap());
+        let mut transfer = intent("carol");
+        let IntentOperation::AssetTransfer { asset_id, .. } = &mut transfer.operation;
+        *asset_id = token;
+        let scenario =
+            Scenario::with_intent(Arc::new(InMemoryAuthorityStore::new()), tiered, transfer);
+        let request = |grants| {
+            let mut request = scenario.request(grants);
+            let network_id = match &resource {
+                NativeResource::SolanaBlockhash { network_id, .. }
+                | NativeResource::EvmNonce { network_id, .. }
+                | NativeResource::BitcoinUtxo { network_id, .. } => network_id.clone(),
+                _ => unreachable!(),
+            };
+            request.claims.resources = vec![resource.clone()];
+            request.claims.native_fees[0].network_id = network_id;
+            request
+        };
+        let alice = Passkey::new(51, "alice-passkey", "alice");
+        let bob = Passkey::new(63, "bob-passkey", "bob");
+        scenario.enroll(&alice);
+        scenario.enroll(&bob);
+        let alice_grant = alice.grant(scenario.body(&alice));
+        scenario
+            .authority
+            .approve(&scenario.intent, alice_grant.clone())
+            .unwrap();
+        scenario.reject(ErrorCode::ApprovalRequired, || {
+            scenario.authority.reserve(request(vec![alice_grant.clone()]))
+        });
+        // Splitting the 137 units into claims of 60 and 77, each under the
+        // 100-unit tier, still needs the second approver.
+        scenario.reject(ErrorCode::ApprovalRequired, || {
+            let mut split = request(vec![alice_grant.clone()]);
+            let whole = split.claims.asset_outflows[0].clone();
+            split.claims.asset_outflows = vec![
+                AssetOutflow { asset_id: whole.asset_id.clone(), amount_base_units: Amount(60) },
+                AssetOutflow { asset_id: whole.asset_id, amount_base_units: Amount(77) },
+            ];
+            scenario.authority.reserve(split)
+        });
+        let bob_grant = bob.grant(scenario.body(&bob));
+        scenario
+            .authority
+            .approve(&scenario.intent, bob_grant.clone())
+            .unwrap();
+        let (reservation, _) = scenario
+            .authority
+            .reserve(request(vec![alice_grant, bob_grant]))
+            .unwrap_or_else(|e| panic!("{asset}: {e:?}"));
+        assert_eq!(reservation.claims.resources, vec![resource.clone()], "{asset}");
+    }
 }

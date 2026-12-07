@@ -14,9 +14,9 @@
 //! ## Refresh: new shares, same group key
 //!
 //! Every participant of the refreshed committee runs a DKG over a polynomial
-//! whose constant term is zero ([`FrostEd25519Provider::refresh_part1`],
-//! [`FrostEd25519Provider::refresh_part2`],
-//! [`FrostEd25519Provider::refresh_part3`]). Each round-1 package commits to
+//! whose constant term is zero ([`FrostProvider::refresh_part1`],
+//! [`FrostProvider::refresh_part2`],
+//! [`FrostProvider::refresh_part3`]). Each round-1 package commits to
 //! the dealer's non-constant coefficients; every recipient prepends the
 //! identity point itself, so a dealer cannot deal a non-zero constant, and
 //! checks its round-2 share against that commitment. Each new share is the
@@ -50,10 +50,10 @@
 //! The repairable threshold scheme (eprint 2017/1155) as implemented by
 //! `frost_core::keys::repairable`. Each helper splits `zeta_i * x_i` (its
 //! Lagrange-weighted share at the lost participant's identifier) into random
-//! deltas, one per helper ([`FrostEd25519Provider::repair_part1`]); each
+//! deltas, one per helper ([`FrostProvider::repair_part1`]); each
 //! helper sums the deltas it receives into one sigma for the lost
-//! participant ([`FrostEd25519Provider::repair_part2`]); the lost
-//! participant sums the sigmas ([`FrostEd25519Provider::repair_part3`]).
+//! participant ([`FrostProvider::repair_part2`]); the lost
+//! participant sums the sigmas ([`FrostProvider::repair_part3`]).
 //! No single delta or sigma reveals a helper's share. The lost participant
 //! checks the result against its verifying share in the public key package,
 //! which every helper must report identically, so a wrong delta or sigma
@@ -64,12 +64,11 @@
 //! user's share is the user's alone (see [`crate::user_share`]), and the
 //! quorum must not be able to rebuild it.
 
-use crate::{frost_err, not_found, participant_identifier, DkgRound1, DkgRound2, DkgState, FrostEd25519Provider};
+use crate::{frost_err, not_found, participant_identifier, DkgRound1, DkgRound2, DkgState, FrostProvider};
 use crate::user_share::UserRecord;
-use curve25519_dalek::scalar::Scalar;
 use frost::keys::{dkg, KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::Identifier;
-use frost_ed25519 as frost;
+use crate::suite::{self, frost, Scalar};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_crypto_provider::*;
 use oic_domain_types::*;
@@ -102,10 +101,10 @@ impl fmt::Debug for NewShare {
 /// participant only: its `sigma` (secret) plus the key's public descriptor
 /// and public key package, which every helper must report identically.
 ///
-/// Use: [`FrostEd25519Provider::repair_part2`] returns it; send
+/// Use: [`FrostProvider::repair_part2`] returns it; send
 /// [`RepairContribution::to_bytes`] encrypted to the lost participant, which
 /// decodes it with [`RepairContribution::from_bytes`] and passes all of them
-/// to [`FrostEd25519Provider::repair_part3`]. `Debug` is redacted.
+/// to [`FrostProvider::repair_part3`]. `Debug` is redacted.
 pub struct RepairContribution {
     pub descriptor: KeyDescriptor,
     pub public_key_package: Bytes,
@@ -151,10 +150,10 @@ impl RepairContribution {
 }
 
 /// Token of one refresh or repair run on one provider instance, unique for
-/// the instance's lifetime. [`FrostEd25519Provider::refresh_part1_run`] and
-/// [`FrostEd25519Provider::repair_part1_run`] return it; pass it to
-/// [`FrostEd25519Provider::abort_refresh`] or
-/// [`FrostEd25519Provider::abort_repair`] to abort exactly that run, even
+/// the instance's lifetime. [`FrostProvider::refresh_part1_run`] and
+/// [`FrostProvider::repair_part1_run`] return it; pass it to
+/// [`FrostProvider::abort_refresh`] or
+/// [`FrostProvider::abort_repair`] to abort exactly that run, even
 /// when an identical ceremony was started again since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeremonyRun(u64);
@@ -172,8 +171,7 @@ fn empty_commitment() -> OicResult<VerifiableSecretSharingCommitment> {
 }
 
 fn scalar(bytes: &[u8]) -> OicResult<Scalar> {
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| OicError::invalid_request("repair value must be 32 bytes"))?;
-    Option::<Scalar>::from(Scalar::from_canonical_bytes(arr)).ok_or_else(|| OicError::invalid_request("repair value is not a canonical scalar"))
+    suite::scalar_from_bytes(bytes).map_err(|e| OicError::invalid_request(format!("repair value: {}", e.detail)))
 }
 
 /// Refuse (`ResourceConflict`) when `expected` names a run and the stored
@@ -203,7 +201,7 @@ fn same_key(descriptor: &KeyDescriptor, ceremony: &KeygenCeremony) -> bool {
         && descriptor.recovery_profile == ceremony.recovery_profile
 }
 
-impl FrostEd25519Provider {
+impl FrostProvider {
     /// The descriptor of the key loaded under `key_id` (public). `NotFound`
     /// if none is loaded. Signer-core reads it to check that a refresh
     /// starts from the epoch the ceremony names.
@@ -615,7 +613,7 @@ impl FrostEd25519Provider {
         let mut deltas = {
             let mut guard = self.rng.lock();
             let mut rng: &mut (dyn rand_core::CryptoRngCore + Send) = &mut **guard;
-            frost::keys::repairable::repair_share_step_1::<frost::Ed25519Sha512, _>(&ids, &share, &mut rng, target_id)
+            frost::keys::repairable::repair_share_step_1::<suite::Suite, _>(&ids, &share, &mut rng, target_id)
                 .map_err(|e| frost_err("repair step 1", e))?
         };
         drop(share);
@@ -624,9 +622,9 @@ impl FrostEd25519Provider {
         for (p, id) in helpers.iter().zip(&ids) {
             let mut delta = deltas.remove(id).ok_or_else(|| OicError::internal("repair produced no delta for a helper"))?;
             if *p == self.participant {
-                own = Some(Zeroizing::new(delta.to_bytes()));
+                own = Some(Zeroizing::new(suite::scalar_bytes(&delta)));
             } else {
-                out.insert(p.clone(), Bytes(delta.to_bytes().to_vec()));
+                out.insert(p.clone(), Bytes(suite::scalar_bytes(&delta).to_vec()));
             }
             delta.zeroize();
         }
@@ -682,7 +680,7 @@ impl FrostEd25519Provider {
             }
             (k.descriptor.clone(), Bytes(k.public_key_package.serialize().map_err(|e| frost_err("public key package", e))?))
         };
-        Ok(RepairContribution { descriptor, public_key_package, sigma: Zeroizing::new(sigma.to_bytes()) })
+        Ok(RepairContribution { descriptor, public_key_package, sigma: Zeroizing::new(suite::scalar_bytes(&sigma)) })
     }
 
     /// Repair step 3, run by the lost participant (`target`, this instance)
@@ -717,11 +715,11 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("helpers report different keys"));
         }
         let descriptor = first.descriptor.clone();
-        if !same_key(&descriptor, ceremony) || descriptor.backend_id != crate::BACKEND_ID || descriptor.scheme != SchemeId::Ed25519Pure {
+        if !same_key(&descriptor, ceremony) || descriptor.backend_id != crate::BACKEND_ID || descriptor.scheme != suite::SCHEME {
             return Err(OicError::scope("helpers report a key other than the one named for repair"));
         }
         let pkp = PublicKeyPackage::deserialize(first.public_key_package.as_slice()).map_err(|e| frost_err("public key package", e))?;
-        let vk = pkp.verifying_key().serialize().map_err(|e| frost_err("verifying key", e))?;
+        let vk = suite::network_chain_key(pkp.verifying_key())?;
         if vk.as_slice() != descriptor.public_key.bytes.as_slice() {
             return Err(OicError::scope("public key package does not match the descriptor's group key"));
         }
@@ -763,12 +761,12 @@ impl FrostEd25519Provider {
 /// refuses a retry; instances that refused round 1, and any other run
 /// started for the key since (even of an identical ceremony), are left alone. It does not roll back: an instance that
 /// already loaded the new epoch keeps it.
-pub fn run_refresh(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
+pub fn run_refresh(providers: &[&FrostProvider], ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
     let mine: BTreeSet<&ParticipantId> = providers.iter().map(|p| &p.participant).collect();
     if mine != ceremony.participants.iter().collect() || providers.len() != ceremony.participants.len() {
         return Err(OicError::invalid_request("run_refresh needs exactly one provider per member of the refreshed committee"));
     }
-    let mut started: Vec<(&FrostEd25519Provider, CeremonyRun)> = Vec::new();
+    let mut started: Vec<(&FrostProvider, CeremonyRun)> = Vec::new();
     let result = refresh_rounds(providers, ceremony, &mut started);
     if result.is_err() {
         for (p, run) in started {
@@ -779,9 +777,9 @@ pub fn run_refresh(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremon
 }
 
 fn refresh_rounds<'a>(
-    providers: &[&'a FrostEd25519Provider],
+    providers: &[&'a FrostProvider],
     ceremony: &KeygenCeremony,
-    started: &mut Vec<(&'a FrostEd25519Provider, CeremonyRun)>,
+    started: &mut Vec<(&'a FrostProvider, CeremonyRun)>,
 ) -> OicResult<DistributedKeyResult> {
     let mut round1 = BTreeMap::new();
     for p in providers {
@@ -825,9 +823,9 @@ fn refresh_rounds<'a>(
 /// On an error it calls `abort_repair` with this call's run token on every
 /// helper whose step 1 this call started, so none keeps its state and
 /// refuses a retry; any other run for the key is left alone.
-pub fn run_repair(helpers: &[&FrostEd25519Provider], target: &FrostEd25519Provider, ceremony: &KeygenCeremony) -> OicResult<(KeyDescriptor, Bytes)> {
+pub fn run_repair(helpers: &[&FrostProvider], target: &FrostProvider, ceremony: &KeygenCeremony) -> OicResult<(KeyDescriptor, Bytes)> {
     let ids: Vec<ParticipantId> = helpers.iter().map(|h| h.participant.clone()).collect();
-    let mut started: Vec<(&FrostEd25519Provider, CeremonyRun)> = Vec::new();
+    let mut started: Vec<(&FrostProvider, CeremonyRun)> = Vec::new();
     let result = repair_rounds(helpers, target, ceremony, &ids, &mut started);
     if result.is_err() {
         for (h, run) in started {
@@ -838,11 +836,11 @@ pub fn run_repair(helpers: &[&FrostEd25519Provider], target: &FrostEd25519Provid
 }
 
 fn repair_rounds<'a>(
-    helpers: &[&'a FrostEd25519Provider],
-    target: &FrostEd25519Provider,
+    helpers: &[&'a FrostProvider],
+    target: &FrostProvider,
     ceremony: &KeygenCeremony,
     ids: &[ParticipantId],
-    started: &mut Vec<(&'a FrostEd25519Provider, CeremonyRun)>,
+    started: &mut Vec<(&'a FrostProvider, CeremonyRun)>,
 ) -> OicResult<(KeyDescriptor, Bytes)> {
     let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
     for h in helpers {

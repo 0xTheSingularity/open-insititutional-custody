@@ -366,6 +366,57 @@ pub struct PolicyRule {
     /// canonical encoding when empty, so existing policy hashes do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_authenticator_aaguids: Vec<Bytes>,
+    /// More approvals for larger amounts, on top of `required_approvals`.
+    ///
+    /// How to use: add `ApprovalTier { above_base_units: Amount(1_000), required_approvals: 2 }`
+    /// so an operation moving more than 1,000 base units of the rule's asset
+    /// needs two distinct approvers while smaller ones need `required_approvals`.
+    /// Amounts are base units of whatever asset the rule matches, so the same
+    /// rule shape works on every chain. [`PolicyRule::required_approvals_for`]
+    /// gives the count for an amount; the policy kernel and the authority both
+    /// use it. Omitted from the canonical encoding when empty, so existing
+    /// policy hashes do not change.
+    ///
+    /// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold` and
+    /// `cargo test -p oic-authorization-state --test approvals token_transfer_over_limit_needs_extra_approvers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_tiers: Vec<ApprovalTier>,
+}
+
+/// An amount threshold in a [`PolicyRule`]: an operation whose amount is
+/// strictly greater than `above_base_units` needs at least `required_approvals`.
+///
+/// How to use: list one per threshold in `PolicyRule::approval_tiers`; the
+/// largest count among the tiers an amount exceeds applies, and never fewer
+/// than the rule's own `required_approvals`.
+///
+/// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalTier {
+    /// Amounts strictly above this many base units use this tier.
+    pub above_base_units: Amount,
+    /// Distinct approvals an amount in this tier needs.
+    pub required_approvals: u8,
+}
+
+impl PolicyRule {
+    /// How many distinct approvals an operation moving `amount` base units
+    /// needs under this rule: the largest of `required_approvals` and every
+    /// tier whose `above_base_units` the amount exceeds.
+    ///
+    /// How to use: pass the operation's largest asset outflow. The policy
+    /// kernel and the authority's reserve check call it, so callers that only
+    /// explain a requirement (builders, approval displays) should too.
+    ///
+    /// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold`.
+    pub fn required_approvals_for(&self, amount: Amount) -> u8 {
+        self.approval_tiers
+            .iter()
+            .filter(|tier| amount > tier.above_base_units)
+            .map(|tier| tier.required_approvals)
+            .fold(self.required_approvals, u8::max)
+    }
 }
 
 /// Signed, versioned policy: ordered allow rules plus hard denials.

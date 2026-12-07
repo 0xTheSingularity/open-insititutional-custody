@@ -233,7 +233,7 @@ test("migration: one canary, receipt must match exactly, and the owner cannot ap
   assert.equal((await step(owner, "rows/2/instruct")).status, 200);
   const audit = await call(otherAdmin, "audit");
   assert.deepEqual(
-    (audit.body as unknown as { action: string }[]).map((a) => a.action).filter((a) => a.startsWith("migration.")).reverse(),
+    ((audit.body as { records: { action: string }[] }).records).map((a) => a.action).filter((a) => a.startsWith("migration.")).reverse(),
     ["migration.create", "migration.instruct", "migration.source_ack", "migration.receipt", "migration.approve", "migration.instruct"],
   );
 });

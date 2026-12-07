@@ -221,6 +221,14 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.ordered_approvals.as_ref().map(|a| a.credentials.values().filter_map(|r| r.credential.clone()).collect())))
     }
 
+    /// Every approver identity the authority has enrolled, including retired
+    /// ones (`credential: None`), with the commit sequence a retirement must
+    /// name as `CredentialChange::previous_change`. Empty before ordered
+    /// approvals are enabled.
+    pub fn approval_enrollments(&self) -> OicResult<std::collections::BTreeMap<CredentialId, crate::EnrolledApprover>> {
+        self.view(|state| Ok(state.ordered_approvals.as_ref().map(|a| a.credentials.clone()).unwrap_or_default()))
+    }
+
     /// Historical approvals, including removed/expired credentials. Consumers
     /// must verify them against the current enrollment before counting them.
     pub fn recorded_approvals(&self, intent_id: &IntentId) -> OicResult<Vec<crate::RecordedApproval>> {
