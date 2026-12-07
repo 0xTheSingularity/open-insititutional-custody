@@ -3,3 +3,4 @@
 secp256k1_registration.json -text
 eip191.json -text
 exit_keys.json -text
+secp256k1_account_keys.json -text

@@ -1,0 +1,53 @@
+{
+  "about": "secp256k1 account keys of oic-user-share: user_point = A_u = H_c(\"SW/share/v1\" || \"secp256k1\" || root_id || share_secret)*G, tweak = tau_u = H_c(\"SW/tweak/v1\" || \"secp256k1\" || root_id), account_key = X_u = A_u + X_net + tau_u*G under each network key below (test points, not real network keys), evm_address and p2wpkh_program of those keys. Regenerate with OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share account_key_vectors; check independently with reference.py.",
+  "accounts": [
+    {
+      "account_key_bitcoin": "021b4d7daaa1b4b0b3f115b333dba04bc383d5d9fa9cea85d34670c390710c3204",
+      "account_key_evm": "02ec4d073a314af7ebd146101b2b0b212a6a8e06284a7679ef8708a1149d6b1230",
+      "evm_address": "f93701ed717ffd2839e1be60867856347fefc225",
+      "name": "evm root, wallet-signature share",
+      "p2wpkh_program": "48d99cef4dfde8aaa550e1fc50ca202590e792c4",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "share_secret": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "tweak": "44f11b6207de66b0f5e1fdb38282bb19e9a1485f935cd322be1b8c44048bfb6f",
+      "user_point": "021696bb9c923662950659aae59d0600241b97d9b0d9948863f7c218c84f8205c2"
+    },
+    {
+      "account_key_bitcoin": "027d9cae40ef38ada4a43af9f0c4d73a92e6087c5eba8ac4a496bd560e02890c2f",
+      "account_key_evm": "0216106532c8ec4b210f84c97ef9d7726f22738ac0202cbfd08a6eb63853c142d8",
+      "evm_address": "d141f0192d04ccecffe592a8feb38367581e7548",
+      "name": "evm root, passkey share",
+      "p2wpkh_program": "a80073ad22df73b479d49dc2d333b5bd759056b9",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707",
+      "tweak": "44f11b6207de66b0f5e1fdb38282bb19e9a1485f935cd322be1b8c44048bfb6f",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317"
+    },
+    {
+      "account_key_bitcoin": "02ec3ec7989decaf65bd427293ae859ba222b93cb894834e4f07af2cc4dd7515e2",
+      "account_key_evm": "02e3edef8a8bd5b61803e76e80c182e5665295223b3808e67b99f8d63223d6659b",
+      "evm_address": "a0b52881ebc791ce27e475a2dbdfe56a9477e41b",
+      "name": "evm root, another passkey share",
+      "p2wpkh_program": "0586d3e5ceeddd3f54976a8739230c24721e6070",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "share_secret": "1717171717171717171717171717171717171717171717171717171717171717",
+      "tweak": "44f11b6207de66b0f5e1fdb38282bb19e9a1485f935cd322be1b8c44048bfb6f",
+      "user_point": "039177b118a16e53ed7d81c77b2a63e398230e77fb24b78dc9ffc684632e33d00e"
+    },
+    {
+      "account_key_bitcoin": "033e8c2c225881d3e7915c6b5d8fad020ec9051c1a04bd43d9820fbb571159c4b7",
+      "account_key_evm": "0397965696453b2db6ca917e0b30c91d2206fca3c01d8cfa12fc64cadcecf826ef",
+      "evm_address": "ad243fe9346eb47214b28d148e97f75ade5a7e8e",
+      "name": "solana root, passkey share",
+      "p2wpkh_program": "398534029a3ca0f09cefb80e9b449111c73c8c66",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707",
+      "tweak": "7b88df55f105badc6315e560d7b1165bb4d616b0f27ac900ab29a45c11b5ffe3",
+      "user_point": "02f9fc9dbcbf90f3b7fa00eca04a882d9cebba67ec2b581340a15d08d1c5a0741a"
+    }
+  ],
+  "network_keys": {
+    "bitcoin": "028041091f61e2308ff13d16a1fb7996ee2202b10b414caf93abb3b3d5b7c68072",
+    "evm": "029e2adf154c83a525a382ed1c2c569785d359e6d71909c371cbfd81fa9dd5d72c"
+  }
+}

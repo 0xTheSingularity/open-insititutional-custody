@@ -12,6 +12,11 @@
 //! * The registration: `A_u` and a Schnorr proof of knowledge of `a_u`
 //!   ([`UserShareKey::register`]), checked by [`UserRegistration::verify`] or
 //!   [`verify_proof_of_knowledge`].
+//! * The public tweak `tau_u = H_c("SW/tweak/v1" || "secp256k1" || root_id)`
+//!   ([`public_tweak`]) and the account key `X_u` itself, from `A_u` and a
+//!   network key `X_net` ([`account_key`]). `tests/vectors/secp256k1_account_keys.json`
+//!   pins `A_u`, `tau_u`, `X_u` and their EVM and P2WPKH addresses for test
+//!   network keys, and `reference.py` derives them again.
 //!
 //! `H_c` is SHA-512 over `lp(tag) || lp("secp256k1") || lp(field)...`
 //! ([`oic_crypto_provider::length_prefixed`]), read as a big-endian integer
@@ -63,7 +68,9 @@ use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::elliptic_curve::PrimeField;
 use k256::{FieldBytes, ProjectivePoint, PublicKey, Scalar, WideBytes};
-use oic_crypto_provider::{length_prefixed, RootId, ShareSecret, REGISTER_CONTEXT, SHARE_TAG};
+use oic_crypto_provider::{
+    length_prefixed, RootId, ShareSecret, REGISTER_CONTEXT, SHARE_TAG, TWEAK_TAG,
+};
 use oic_domain_types::{Bytes, OicError, OicResult};
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
@@ -118,16 +125,60 @@ fn compress(p: &ProjectivePoint) -> [u8; POINT_LEN] {
     out
 }
 
-/// Decode `A_u`: exactly 33 bytes, compressed SEC1, on the curve.
-fn point_from_bytes(bytes: &[u8]) -> OicResult<ProjectivePoint> {
+/// Decode a point such as `A_u` or `X_net`: exactly 33 bytes, compressed
+/// SEC1, on the curve.
+pub(crate) fn point_from_bytes(bytes: &[u8]) -> OicResult<ProjectivePoint> {
     if bytes.len() != POINT_LEN || !matches!(bytes[0], 0x02 | 0x03) {
         return Err(OicError::invalid_request(
-            "secp256k1 user point must be a 33-byte compressed SEC1 point",
+            "secp256k1 point must be a 33-byte compressed SEC1 point",
         ));
     }
     let key = PublicKey::from_sec1_bytes(bytes)
-        .map_err(|_| OicError::invalid_request("secp256k1 user point is not on the curve"))?;
+        .map_err(|_| OicError::invalid_request("secp256k1 point is not on the curve"))?;
     Ok(key.to_projective())
+}
+
+/// `tau_u` as a scalar; refuses a zero result.
+fn tweak_scalar(root_id: &RootId) -> OicResult<Scalar> {
+    let tau = hash_to_scalar(TWEAK_TAG, &[root_id.as_bytes()]);
+    if tau == Scalar::ZERO {
+        return Err(OicError::invalid_request(
+            "public tweak is zero for this root id",
+        ));
+    }
+    Ok(tau)
+}
+
+/// `tau_u = H_c("SW/tweak/v1" || "secp256k1" || root_id)`, the public tweak
+/// of the user's account key, as a 32-byte big-endian scalar. Refuses
+/// (`InvalidRequest`) a zero result, which has probability below 2^-255.
+pub fn public_tweak(root_id: &RootId) -> OicResult<[u8; 32]> {
+    Ok(tweak_scalar(root_id)?.to_bytes().into())
+}
+
+/// The user's account key `X_u = A_u + X_net + tau_u*G` for one network
+/// key, from public data only, as a 33-byte compressed SEC1 point.
+///
+/// `user_point` is the registered `A_u` and `network_key` is the scheme's
+/// network key `X_net`. EVM and Bitcoin each have their own network key, so
+/// one user has one account key per scheme; [`crate::address`] turns them
+/// into an EVM address and a P2WPKH witness program. Refuses
+/// (`InvalidRequest`) a point that is not a 33-byte compressed SEC1 point on
+/// the curve, and a sum equal to the identity.
+pub fn account_key(
+    root_id: &RootId,
+    user_point: &[u8],
+    network_key: &[u8],
+) -> OicResult<[u8; POINT_LEN]> {
+    let sum = point_from_bytes(user_point)?
+        + point_from_bytes(network_key)?
+        + ProjectivePoint::GENERATOR * tweak_scalar(root_id)?;
+    if sum == ProjectivePoint::IDENTITY {
+        return Err(OicError::invalid_request(
+            "account key A_u + X_net + tau_u*G is the identity",
+        ));
+    }
+    Ok(compress(&sum))
 }
 
 /// The proof `c || s` of knowledge of `a` for `point` (`= a*G`) under nonce `k`.
@@ -224,6 +275,14 @@ impl UserShareKey {
     /// `A_u = a_u*G`, 33 bytes (compressed SEC1).
     pub fn user_point(&self) -> [u8; POINT_LEN] {
         compress(&(ProjectivePoint::GENERATOR * self.a))
+    }
+
+    /// `a_u` as a 32-byte big-endian scalar, for the signing backend on the
+    /// user's own device: it adds `tau_u` and signs as the user party. Never
+    /// send it anywhere. A holder of `a_u` and a validator quorum together
+    /// hold the whole account key.
+    pub fn expose_secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.a.to_bytes().into())
     }
 
     /// The registration: `A_u` and the Schnorr proof of knowledge of `a_u`
@@ -679,5 +738,201 @@ mod tests {
         }
         let pinned = std::fs::read_to_string(VECTORS_PATH).unwrap_or_default();
         assert!(pinned == text, "{VECTORS_PATH} is stale; run `OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share registration_vectors` and review the diff");
+    }
+
+    const ACCOUNT_VECTORS_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/secp256k1_account_keys.json"
+    );
+
+    /// A test network key: `int(SHA-256("oic-user-share test network key " ||
+    /// label)) mod n` times `G`. Stands in for a scheme's `X_net`.
+    fn network_key(label: &str) -> [u8; POINT_LEN] {
+        let digest: [u8; 32] =
+            Sha256::digest(format!("oic-user-share test network key {label}")).into();
+        let k = <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(digest));
+        compress(&(ProjectivePoint::GENERATOR * k))
+    }
+
+    fn wallet_secret() -> ShareSecret {
+        ShareSecret::from_wallet_signatures(&[0x5a; 65], &[0x5a; 65]).unwrap()
+    }
+
+    /// The EVM address under the EVM network key and the P2WPKH program
+    /// under the Bitcoin network key, for one share secret.
+    fn account_addresses(root_id: &RootId, secret: &ShareSecret) -> ([u8; 20], [u8; 20]) {
+        let user_point = UserShareKey::derive(root_id, secret).unwrap().user_point();
+        let evm = account_key(root_id, &user_point, &network_key("evm")).unwrap();
+        let bitcoin = account_key(root_id, &user_point, &network_key("bitcoin")).unwrap();
+        (
+            crate::address::evm_address(&evm).unwrap(),
+            crate::address::p2wpkh_program(&bitcoin).unwrap(),
+        )
+    }
+
+    /// protects=the user's EVM and Bitcoin addresses: deriving twice from one share secret gives the
+    /// same EVM address and P2WPKH program, and another share secret gives other ones;
+    /// fails_when=the account key stops depending on the share secret or the root id, or a
+    /// derivation is not repeatable.
+    #[test]
+    fn account_addresses_repeat_for_one_share_secret_and_change_with_another() {
+        let evm_root = RootId::from_canonical_address(EVM_WALLET).unwrap();
+        let prf = |byte: u8| ShareSecret::from_prf_output([byte; 32]);
+        for secret in [wallet_secret, || ShareSecret::from_prf_output([0x07; 32])] {
+            assert_eq!(
+                account_addresses(&evm_root, &secret()),
+                account_addresses(&evm_root, &secret()),
+                "a fresh enrollment from the same share secret"
+            );
+        }
+        let (evm_1, bitcoin_1) = account_addresses(&evm_root, &prf(0x07));
+        for other in [prf(0x17), wallet_secret()] {
+            let (evm_2, bitcoin_2) = account_addresses(&evm_root, &other);
+            assert_ne!(evm_1, evm_2, "another share secret, EVM address");
+            assert_ne!(bitcoin_1, bitcoin_2, "another share secret, P2WPKH program");
+        }
+        let solana_root = RootId::from_canonical_address(SOLANA_WALLET).unwrap();
+        let (evm_3, bitcoin_3) = account_addresses(&solana_root, &prf(0x07));
+        assert_ne!(evm_1, evm_3, "another root id, EVM address");
+        assert_ne!(bitcoin_1, bitcoin_3, "another root id, P2WPKH program");
+    }
+
+    /// protects=X_u is exactly A_u + X_net + tau_u*G, with tau_u from the root id alone, and
+    /// each scheme's network key gives its own account key;
+    /// fails_when=a term of the sum is dropped or doubled, or the tweak takes another input.
+    #[test]
+    fn account_key_is_the_sum_of_its_three_terms() {
+        let root_id = root(3);
+        let a = key(3);
+        let user_point = point_from_bytes(&a.user_point()).unwrap();
+        let tau = tweak_scalar(&root_id).unwrap();
+        assert_eq!(
+            public_tweak(&root_id).unwrap(),
+            <[u8; 32]>::from(tau.to_bytes())
+        );
+        assert_ne!(
+            public_tweak(&root(4)).unwrap(),
+            public_tweak(&root_id).unwrap()
+        );
+        for label in ["evm", "bitcoin"] {
+            let net = point_from_bytes(&network_key(label)).unwrap();
+            let expected = compress(&(user_point + net + ProjectivePoint::GENERATOR * tau));
+            assert_eq!(
+                account_key(&root_id, &a.user_point(), &network_key(label)).unwrap(),
+                expected
+            );
+        }
+        assert_ne!(
+            account_key(&root_id, &a.user_point(), &network_key("evm")).unwrap(),
+            account_key(&root_id, &a.user_point(), &network_key("bitcoin")).unwrap()
+        );
+        // The secret that the signing backend adds tau_u to is a_u itself.
+        let secret =
+            Option::<Scalar>::from(Scalar::from_repr(FieldBytes::from(*a.expose_secret())))
+                .unwrap();
+        assert_eq!(
+            compress(&(ProjectivePoint::GENERATOR * secret)),
+            a.user_point()
+        );
+    }
+
+    /// protects=the account key reads only valid points and never returns the identity;
+    /// fails_when=a malformed A_u or X_net is accepted, or a sum equal to the identity
+    /// becomes an account key.
+    #[test]
+    fn account_key_refuses_bad_points_and_the_identity() {
+        let root_id = root(5);
+        let user_point = key(5).user_point();
+        let net = network_key("evm");
+        let mut off_curve = net;
+        off_curve[1..].copy_from_slice(&[0xff; 32]);
+        for bad in [&net[..32], &off_curve[..], &[0x04; 33][..]] {
+            assert_eq!(
+                code(account_key(&root_id, bad, &net).map(|_| ())),
+                ErrorCode::InvalidRequest
+            );
+            assert_eq!(
+                code(account_key(&root_id, &user_point, bad).map(|_| ())),
+                ErrorCode::InvalidRequest
+            );
+        }
+        // A network key equal to -(A_u + tau_u*G) makes the sum the identity.
+        let cancelling = compress(
+            &-(point_from_bytes(&user_point).unwrap()
+                + ProjectivePoint::GENERATOR * tweak_scalar(&root_id).unwrap()),
+        );
+        assert_eq!(
+            code(account_key(&root_id, &user_point, &cancelling).map(|_| ())),
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    /// Every account vector: A_u, tau_u, and the account key with its
+    /// address under each test network key, for 4 (root id, share secret)
+    /// pairs. Two pairs differ only in the share secret, as in a rotation.
+    fn account_key_vectors() -> serde_json::Value {
+        let evm_root = RootId::from_canonical_address(EVM_WALLET).unwrap();
+        let solana_root = RootId::from_canonical_address(SOLANA_WALLET).unwrap();
+        let cases = [
+            (
+                "evm root, wallet-signature share",
+                evm_root,
+                wallet_secret(),
+            ),
+            (
+                "evm root, passkey share",
+                evm_root,
+                ShareSecret::from_prf_output([0x07; 32]),
+            ),
+            (
+                "evm root, another passkey share",
+                evm_root,
+                ShareSecret::from_prf_output([0x17; 32]),
+            ),
+            (
+                "solana root, passkey share",
+                solana_root,
+                ShareSecret::from_prf_output([0x07; 32]),
+            ),
+        ];
+        let (evm_net, bitcoin_net) = (network_key("evm"), network_key("bitcoin"));
+        let accounts: Vec<serde_json::Value> = cases
+            .iter()
+            .map(|(name, root_id, secret)| {
+                let user_point = UserShareKey::derive(root_id, secret).unwrap().user_point();
+                let evm = account_key(root_id, &user_point, &evm_net).unwrap();
+                let bitcoin = account_key(root_id, &user_point, &bitcoin_net).unwrap();
+                serde_json::json!({
+                    "name": name,
+                    "root_id": root_id.to_hex(),
+                    "share_secret": hex::encode(secret.as_bytes()),
+                    "user_point": hex::encode(user_point),
+                    "tweak": hex::encode(public_tweak(root_id).unwrap()),
+                    "account_key_evm": hex::encode(evm),
+                    "evm_address": hex::encode(crate::address::evm_address(&evm).unwrap()),
+                    "account_key_bitcoin": hex::encode(bitcoin),
+                    "p2wpkh_program": hex::encode(crate::address::p2wpkh_program(&bitcoin).unwrap()),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "about": "secp256k1 account keys of oic-user-share: user_point = A_u = H_c(\"SW/share/v1\" || \"secp256k1\" || root_id || share_secret)*G, tweak = tau_u = H_c(\"SW/tweak/v1\" || \"secp256k1\" || root_id), account_key = X_u = A_u + X_net + tau_u*G under each network key below (test points, not real network keys), evm_address and p2wpkh_program of those keys. Regenerate with OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share account_key_vectors; check independently with reference.py.",
+            "network_keys": { "evm": hex::encode(evm_net), "bitcoin": hex::encode(bitcoin_net) },
+            "accounts": accounts,
+        })
+    }
+
+    /// protects=the pinned account keys that verifiers outside OIC derive addresses against;
+    /// fails_when=the tweak, the sum or an address rule changes. Set
+    /// `OIC_REGENERATE_VECTORS=1` to rewrite the file after a deliberate change.
+    #[test]
+    fn account_key_vectors_match_the_pinned_file() {
+        let text = serde_json::to_string_pretty(&account_key_vectors()).unwrap() + "\n";
+        if std::env::var("OIC_REGENERATE_VECTORS").as_deref() == Ok("1") {
+            std::fs::write(ACCOUNT_VECTORS_PATH, &text).unwrap();
+            return;
+        }
+        let pinned = std::fs::read_to_string(ACCOUNT_VECTORS_PATH).unwrap_or_default();
+        assert!(pinned == text, "{ACCOUNT_VECTORS_PATH} is stale; run `OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share account_key_vectors` and review the diff");
     }
 }
