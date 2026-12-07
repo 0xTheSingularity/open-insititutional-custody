@@ -305,8 +305,19 @@ impl LifecycleEndpoint for D2Lifecycle {
         let applied = |state: &ReplicatedState, family: &OperationFamilyId| state.observations.get(family).map_or(0, ObservationLog::applied);
         let first = applied(&self.state(), family_id);
         let end = Instant::now() + self.finality_timeout;
+        let ordered = |state: &ReplicatedState, family: &OperationFamilyId, identity: &Hash32| {
+            state.observations.get(family).is_some_and(|log| log.entries.iter().skip(first as usize).any(|entry| entry == identity))
+        };
         loop {
-            let sequence = applied(&self.state(), family_id) + 1;
+            // One snapshot: stop if this observation is already ordered
+            // (possibly by another gateway), else take the next sequence.
+            let sequence = {
+                let state = self.state();
+                if ordered(&state, family_id, &identity) {
+                    return Ok(self.family(family_id)?.lifecycle);
+                }
+                applied(&state, family_id) + 1
+            };
             let family = family_id.clone();
             let command = Command::RecordObservation {
                 family_id: family_id.clone(),
@@ -320,15 +331,9 @@ impl LifecycleEndpoint for D2Lifecycle {
             if remaining.is_zero() {
                 return Err(OicError::new(ErrorCode::OrderingUnavailable, "other observations kept taking this family's next sequence"));
             }
-            self.runtime.block_on(self.submitter.submit_until(vec![command], &self.progress, move |state| applied(state, &family) >= sequence, remaining))?;
-            let state = self.state();
-            let ordered = state.observations.get(family_id).is_some_and(|log| log.entries.iter().skip(first as usize).any(|entry| *entry == identity));
-            if ordered {
-                return Ok(self.family(family_id)?.lifecycle);
-            }
-            if Instant::now() >= end {
-                return Err(OicError::new(ErrorCode::OrderingUnavailable, "other observations kept taking this family's next sequence"));
-            }
+            let target = identity;
+            let done = move |state: &ReplicatedState| applied(state, &family) >= sequence || ordered(state, &family, &target);
+            self.runtime.block_on(self.submitter.submit_until(vec![command], &self.progress, done, remaining))?;
         }
     }
 }
