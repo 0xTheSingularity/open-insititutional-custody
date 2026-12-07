@@ -673,7 +673,9 @@ impl Transition<'_> {
                     approvers.push(&b.approver_credential_id);
                 }
             }
-            if approvers.len() < usize::from(rule.required_approvals) {
+            // Larger outflows may need a higher tier's quorum (`PolicyRule::approval_tiers`).
+            let largest_outflow = req.claims.asset_outflows.iter().map(|o| o.amount_base_units).max().unwrap_or(Amount::ZERO);
+            if approvers.len() < usize::from(rule.required_approvals_for(largest_outflow)) {
                 return Err(err(ErrorCode::ApprovalRequired, "fewer distinct approvers than the rule requires"));
             }
             if req.issuance_deadline <= now {

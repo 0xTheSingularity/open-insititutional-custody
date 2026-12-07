@@ -128,7 +128,7 @@ pub fn policy(asset: &AssetId, signers: &[u8]) -> PolicyBundle {
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: vec![],
+            allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
