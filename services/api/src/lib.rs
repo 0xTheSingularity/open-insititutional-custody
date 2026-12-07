@@ -16,7 +16,11 @@
 //! ([`Api::approve`]), `POST /v1/intents/{id}/submit` ([`Api::submit`]), then
 //! `POST /v1/operations/{id}/refresh` until the operation is final.
 //! Configuration changes start at [`Api::propose_policy`] and its siblings
-//! (see [`ConfigurationProposal`]); webhooks at [`WebhookRequest`].
+//! (see [`ConfigurationProposal`]); webhooks at [`WebhookRequest`]. Super
+//! wallet users (FROST Ed25519; not audited, never use with real funds)
+//! enroll with `POST /v1/users` and `POST /v1/users/{root}/passkeys`, and
+//! their device answers each signing step under `/v1/users/{root}/sessions`
+//! (see [`UserDesk`]).
 //!
 //! HTTP status mapping, with the `OicError` as the JSON body: a missing or
 //! unknown bearer 401; `NotFound` 404; `ScopeMismatch`/`InvalidSignature`
@@ -30,8 +34,10 @@
 mod governance;
 mod http;
 mod store;
+mod users;
 mod webhooks;
 pub use governance::*;
+pub use users::*;
 pub use http::router;
 pub use store::ApiStore;
 pub use webhooks::*;
@@ -201,6 +207,10 @@ pub struct Api<S: AuthorityStore> {
     pub approvers: Vec<ApproverCredential>,
     /// Time source for freshness and events.
     pub clock: Arc<dyn Clock>,
+    /// Super wallet users and the relay to their devices; `None` refuses
+    /// every `/v1/users` route (`UnsupportedCapability`). Give the same desk
+    /// to the coordinator with `SigningCoordinator::with_user_endpoints`.
+    pub users: Option<Arc<UserDesk>>,
 }
 
 /// Construct a not-found error for an absent catalog or operation record.

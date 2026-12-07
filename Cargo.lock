@@ -4939,6 +4939,7 @@ name = "oic-service-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "ed25519-dalek",
  "oic-adapter-api",
  "oic-adapter-evm",
@@ -4958,12 +4959,15 @@ dependencies = [
  "oic-service-coordinator",
  "oic-service-reconciler",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "parking_lot",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",

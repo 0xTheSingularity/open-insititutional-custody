@@ -414,6 +414,7 @@ impl Stack {
             credentials,
             approvers: approver_credentials(&p)?,
             clock,
+            users: None,
         });
         protect_files(state)?;
         Ok(Arc::new(Self {
