@@ -45,11 +45,14 @@ import {
  * `records` supplies existing references so duplicates are refused.
  */
 export function LocalTransferComposer({
+  proposer,
   catalog,
   status,
   records,
   disabled,
 }: {
+  /** The signed-in member's user ID; the intent names them as proposer. */
+  proposer: string;
   catalog: LocalCatalog;
   status: LocalStatus;
   records: CustodyIntentRecord[];
@@ -86,14 +89,14 @@ export function LocalTransferComposer({
   useEffect(() => {
     try {
       const raw = localStorage.getItem(pendingStorageKey);
-      setPending(raw ? readPending(raw, catalog) : null);
+      setPending(raw ? readPending(raw, catalog, proposer) : null);
       setAccepted(false);
       setLoaded(true);
     } catch (e) {
       setStorageFailed(true);
       setError((e as Error).message);
     }
-  }, [catalog]);
+  }, [catalog, proposer]);
   const saved =
     pending && records.find((r) => sameIntent(pending.intent, r.intent));
 
@@ -111,7 +114,7 @@ export function LocalTransferComposer({
       await navigator.locks.request(pendingStorageKey, async () => {
         const raw = localStorage.getItem(pendingStorageKey);
         if (raw) {
-          setPending(readPending(raw, catalog));
+          setPending(readPending(raw, catalog, proposer));
           throw new Error(
             "Another tab already prepared a request. Inspect the retained intent; no new request was sent.",
           );
@@ -166,7 +169,7 @@ export function LocalTransferComposer({
         const raw = localStorage.getItem(pendingStorageKey);
         if (
           !raw ||
-          !sameIntent(pending.intent, readPending(raw, catalog).intent)
+          !sameIntent(pending.intent, readPending(raw, catalog, proposer).intent)
         )
           throw new Error(
             "The retained request changed in another tab. Reload before acting.",
@@ -286,6 +289,7 @@ export function LocalTransferComposer({
                       records.map((r) => r.intent.external_reference),
                       `console-${crypto.randomUUID()}`,
                       Math.floor(Date.now() / 1000),
+                      proposer,
                     ),
                   );
                   requestAnimationFrame(() => heading.current?.focus());

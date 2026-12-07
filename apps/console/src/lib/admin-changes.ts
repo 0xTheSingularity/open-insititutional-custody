@@ -1,0 +1,215 @@
+/**
+ * Admin-quorum changes: granting or removing the Admin (security_admin)
+ * role, and turning on `mainnet_enabled`, wait for approval by other
+ * admins before they apply.
+ *
+ * How to use: {@link proposeAdminChange} records the change with the
+ * proposer's approval. Every other active admin can then call
+ * {@link approveAdminChange} with a fresh passkey assertion (step-up,
+ * challenge from `stepUpOptions(db, actor, "admin-change:<id>")`), or
+ * {@link rejectAdminChange}. The change applies when approvals reach
+ * `required`, which is the smaller of {@link ADMIN_QUORUM} and the number of
+ * active admins who may vote. The person a role change is about cannot
+ * vote on it, and nobody approves twice. Changes expire after 48 hours.
+ * Turning mainnet off narrows and applies at once. Every step is written
+ * to the hash-chained console audit log.
+ *
+ * Verify: `npm test -- --test-name-pattern "admin change needs quorum"` in `apps/console`.
+ */
+import { randomBytes } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  AuthError,
+  audit,
+  checkRoles,
+  checkVaults,
+  requireCapability,
+  stepUp,
+  updatePerson,
+  type Principal,
+  type Role,
+} from "./auth";
+import { getRecord, listRecords, putRecord } from "./store";
+
+/** Approvals an admin change needs, counting the proposer, when enough admins can vote. */
+export const ADMIN_QUORUM = 2;
+const EXPIRY_SECONDS = 48 * 60 * 60;
+const now = () => Math.floor(Date.now() / 1000);
+
+/** What an admin change does once approved. */
+export type AdminChangeAction =
+  | { kind: "role"; user_id: string; roles: Role[]; vaults: string[] }
+  | { kind: "setting"; key: "mainnet_enabled"; value: boolean };
+
+/** One admin change and its votes, as the pending-changes screen shows it. */
+export type AdminChange = {
+  change_id: string;
+  action: AdminChangeAction;
+  summary: string;
+  status: "pending" | "applied" | "rejected" | "expired";
+  required: number;
+  approvals: { user_id: string; at: number }[];
+  proposed_by: string;
+  created_at: number;
+  expires_at: number;
+  decided_at: number | null;
+  reason: string | null;
+};
+
+function save(db: DatabaseSync, change: AdminChange) {
+  putRecord(db, "admin-change", change.change_id, change, getRecord(db, "admin-change", change.change_id)?.revision ?? 0);
+}
+
+function load(db: DatabaseSync, id: string): AdminChange {
+  const saved = getRecord<AdminChange>(db, "admin-change", id);
+  if (!saved) throw new AuthError(422, "No such admin change.");
+  return expire(db, saved.value);
+}
+
+function expire(db: DatabaseSync, change: AdminChange): AdminChange {
+  if (change.status === "pending" && change.expires_at <= now()) {
+    const expired = { ...change, status: "expired" as const, decided_at: now() };
+    save(db, expired);
+    audit(db, "console", "admin_change.expire", change.change_id, change.summary);
+    return expired;
+  }
+  return change;
+}
+
+/** Active admins other than the person a role change is about. */
+function voters(db: DatabaseSync, action: AdminChangeAction): string[] {
+  return (db.prepare("SELECT user_id, roles FROM users WHERE status = 'active'").all() as { user_id: string; roles: string }[])
+    .filter((u) => (JSON.parse(u.roles) as Role[]).includes("security_admin"))
+    .map((u) => u.user_id)
+    .filter((id) => action.kind !== "role" || id !== action.user_id);
+}
+
+/** The `mainnet_enabled` setting; off until an admin quorum turns it on. */
+export function mainnetEnabled(db: DatabaseSync): boolean {
+  return getRecord<boolean>(db, "setting", "mainnet_enabled")?.value === true;
+}
+
+/** List admin changes, newest first. Requires `admin.read`. */
+export function listAdminChanges(db: DatabaseSync, actor: Principal): AdminChange[] {
+  requireCapability(actor, "admin.read");
+  return listRecords<AdminChange>(db, "admin-change")
+    .map((record) => expire(db, record.value))
+    .sort((a, b) => b.created_at - a.created_at);
+}
+
+function apply(db: DatabaseSync, actor: Principal, change: AdminChange): AdminChange {
+  const action = change.action;
+  if (action.kind === "role") {
+    // Re-run every person rule (last admin, own account) at apply time.
+    updatePerson(db, actor, action.user_id, { roles: action.roles, vaults: action.vaults }, change.change_id);
+  } else {
+    const saved = getRecord<boolean>(db, "setting", action.key);
+    putRecord(db, "setting", action.key, action.value, saved?.revision ?? 0);
+    audit(db, actor.username, "setting.update", action.key, `${action.value} quorum=${change.change_id}`);
+  }
+  const applied = { ...change, status: "applied" as const, decided_at: now() };
+  save(db, applied);
+  audit(db, actor.username, "admin_change.apply", change.change_id, change.summary);
+  return applied;
+}
+
+/**
+ * Propose an admin change. Requires `people.manage`. `body` is
+ * `{ kind: "role", user_id, roles, vaults }` for a change that grants or
+ * removes Admin (other role changes use `PUT people/{id}` directly), or
+ * `{ kind: "setting", key: "mainnet_enabled", value }`. The proposer's
+ * approval counts. When the quorum is already met (a sole admin), or the
+ * change turns mainnet off, it applies at once.
+ */
+export function proposeAdminChange(db: DatabaseSync, actor: Principal, body: Record<string, unknown>): AdminChange {
+  requireCapability(actor, "people.manage");
+  let action: AdminChangeAction;
+  let summary: string;
+  if (body.kind === "role") {
+    const userId = typeof body.user_id === "string" ? body.user_id : "";
+    const person = db.prepare("SELECT display_name, roles, status FROM users WHERE user_id = ?").get(userId) as
+      | { display_name: string; roles: string; status: string }
+      | undefined;
+    if (!person || person.status === "disabled") throw new AuthError(422, "Choose an invited or active person.");
+    if (userId === actor.user_id)
+      throw new AuthError(403, "You cannot change your own roles. Another admin must propose it.");
+    action = { kind: "role", user_id: userId, roles: checkRoles(body.roles), vaults: checkVaults(body.vaults) };
+    const before = (JSON.parse(person.roles) as Role[]).includes("security_admin");
+    const after = action.roles.includes("security_admin");
+    if (before === after) throw new AuthError(422, "This change neither grants nor removes Admin; save it on the person instead.");
+    summary = `${after ? "Grant Admin to" : "Remove Admin from"} ${person.display_name}`;
+  } else if (body.kind === "setting" && body.key === "mainnet_enabled" && typeof body.value === "boolean") {
+    action = { kind: "setting", key: "mainnet_enabled", value: body.value };
+    summary = `${body.value ? "Turn on" : "Turn off"} mainnet`;
+  } else throw new AuthError(422, 'Propose { kind: "role", user_id, roles, vaults } or { kind: "setting", key: "mainnet_enabled", value }.');
+  const eligible = voters(db, action);
+  const change: AdminChange = {
+    change_id: `chg-${randomBytes(6).toString("hex")}`,
+    action,
+    summary,
+    status: "pending",
+    required: Math.max(1, Math.min(ADMIN_QUORUM, eligible.length)),
+    approvals: [{ user_id: actor.user_id, at: now() }],
+    proposed_by: actor.user_id,
+    created_at: now(),
+    expires_at: now() + EXPIRY_SECONDS,
+    decided_at: null,
+    reason: null,
+  };
+  save(db, change);
+  audit(db, actor.username, "admin_change.propose", change.change_id, `${summary}; needs ${change.required} of ${eligible.length} admins`);
+  const narrowing = action.kind === "setting" && !action.value;
+  return change.approvals.length >= change.required || narrowing ? apply(db, actor, change) : change;
+}
+
+/**
+ * Approve a pending admin change with a fresh passkey assertion. Requires
+ * `people.manage`. Refuses (403) the proposer approving again, anyone
+ * approving twice, the person a role change is about, and a wrong or reused
+ * assertion; (409) a change that is no longer pending.
+ */
+export function approveAdminChange(
+  db: DatabaseSync,
+  actor: Principal,
+  id: string,
+  credential: unknown,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): AdminChange {
+  requireCapability(actor, "people.manage");
+  const change = load(db, id);
+  if (change.status !== "pending") throw new AuthError(409, `This change is ${change.status}.`);
+  if (change.approvals.some((a) => a.user_id === actor.user_id))
+    throw new AuthError(
+      403,
+      change.proposed_by === actor.user_id
+        ? "You proposed this change. Another admin must approve it."
+        : "You already approved this change.",
+    );
+  if (!voters(db, change.action).includes(actor.user_id))
+    throw new AuthError(403, "You cannot approve a change to your own roles.");
+  stepUp(db, actor, `admin-change:${id}`, credential, env);
+  const approved = { ...change, approvals: [...change.approvals, { user_id: actor.user_id, at: now() }] };
+  save(db, approved);
+  audit(db, actor.username, "admin_change.approve", id, `${approved.approvals.length} of ${approved.required}`);
+  return approved.approvals.length >= approved.required ? apply(db, actor, approved) : approved;
+}
+
+/** Reject a pending admin change. Requires `people.manage`; any admin may reject. */
+export function rejectAdminChange(db: DatabaseSync, actor: Principal, id: string, body: Record<string, unknown>): AdminChange {
+  requireCapability(actor, "people.manage");
+  const change = load(db, id);
+  if (change.status !== "pending") throw new AuthError(409, `This change is ${change.status}.`);
+  const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 200) : "";
+  const rejected = { ...change, status: "rejected" as const, decided_at: now(), reason: reason || null };
+  save(db, rejected);
+  audit(db, actor.username, "admin_change.reject", id, reason);
+  return rejected;
+}
+
+/** Whether a `PUT people/{id}` body grants or removes Admin, so it needs {@link proposeAdminChange}. */
+export function changesAdmin(db: DatabaseSync, userId: string, body: Record<string, unknown>): boolean {
+  const row = db.prepare("SELECT roles FROM users WHERE user_id = ?").get(userId) as { roles: string } | undefined;
+  if (!row || !Array.isArray(body.roles)) return false;
+  return (JSON.parse(row.roles) as Role[]).includes("security_admin") !== body.roles.includes("security_admin");
+}
+

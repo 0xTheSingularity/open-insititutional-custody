@@ -29,8 +29,10 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -84,18 +86,20 @@ import {
 } from "@/lib/freshness";
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
+import type { AdminChange } from "@/lib/admin-changes";
+import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 import type { PolicyDraft } from "@/lib/console-routes";
 
 /** The administration sections, in navigation order. */
 export const adminSections = [
-  { id: "people", needs: ["admin.read"], title: "People & access", screen: "S17", description: "Invitations, roles, vault scope, sessions and offboarding." },
+  { id: "people", needs: ["admin.read"], title: "Team & access", screen: "S17", description: "Invitations, roles, vault scope, passkeys, admin-quorum changes and offboarding." },
   { id: "policies", needs: ["admin.read"], title: "Policies", screen: "S18–S19", description: "Draft, validate, compare and simulate a policy change." },
   { id: "signers", needs: ["admin.read"], title: "Signers & authority", screen: "S20–S21", description: "Authority state, chain profiles and backend limits." },
   { id: "recovery", needs: ["admin.read"], title: "Recovery", screen: "S22", description: "Recovery evidence on enrolled addresses and what is not yet supported." },
   { id: "integrations", needs: ["admin.read"], title: "Integrations", screen: "S23", description: "Lifecycle event feed health and sequence completeness." },
   { id: "migration", needs: ["admin.read", "migration.manage"], title: "Migration", screen: "S24", description: "Manifest, semantic gaps, canary, batch approval and receipts." },
   { id: "freshness", needs: ["admin.read", "freshness.configure"], title: "Freshness", screen: "§9", description: "Per-scope age thresholds for checkpoints, index and events." },
-  { id: "audit", needs: ["admin.read"], title: "Console audit", screen: "S16", description: "Every console sign-in, access and configuration change." },
+  { id: "audit", needs: ["admin.read"], title: "Audit log", screen: "S16", description: "Append-only, hash-chained record of every member, role, policy and console action; JSON and CSV export." },
 ] as const satisfies readonly { id: string; needs: readonly Capability[]; title: string; screen: string; description: string }[];
 
 /** Sections `principal` may open: any one of a section's `needs` capabilities. */
@@ -363,13 +367,22 @@ function authorities(person: PersonView): Authority[] {
         person.active_sessions > 0
           ? `${person.active_sessions} active`
           : person.status === "disabled"
-            ? "Revoked; sign-in disabled"
+            ? "Revoked; offboarded"
             : "None active",
       tone: person.active_sessions > 0 ? "attention" : "success",
-      detail: "Held by this console. Revoke sessions or disable sign-in below.",
+      detail: "Held by this console. Revoke sessions or offboard below.",
     },
-    manual("Proposer / API credentials", "The custody API lists no credentials; check the stack's handoff credentials."),
-    manual("Business approval grants", "Approver credentials are enrolled with the authority; issued grants stay valid until they expire."),
+    {
+      row: "Console passkeys",
+      state: person.passkeys > 0 ? `${person.passkeys} active` : person.status === "disabled" ? "Revoked" : "None registered",
+      tone: person.passkeys > 0 && person.status === "disabled" ? "danger" : "success",
+      detail: "Held by this console. Offboarding revokes every one of them.",
+    },
+    manual("Proposer / API credentials", "The console proposes as this person through its own gateway credential; nothing extra to revoke here."),
+    manual(
+      "Approval passkey (custody)",
+      `Enrolled with the custody authority as person ${person.user_id}. Retire it with an admin-quorum credential change; until then the authority still accepts it.`,
+    ),
     manual("Administrative credentials", "Administrative keys sign policy and destinations outside this console."),
     manual("Automation delegations", "Workflow controllers run under the custody service's own credential."),
     manual("MPC / recovery authority", "Removing signer or recovery control needs the domain's replacement or rotation procedure."),
@@ -413,8 +426,190 @@ const vaultList = (text: string) =>
     .map((v) => v.trim())
     .filter(Boolean);
 
+/**
+ * Pending admin-quorum changes (granting or removing Admin, turning mainnet
+ * on) with Approve with passkey and Reject, plus the mainnet switch. The
+ * server refuses the proposer, the person being changed and anyone without
+ * a fresh passkey assertion; this card only shows those rules.
+ */
+function AdminChanges({
+  principal,
+  changes,
+  names,
+  onApplied,
+}: {
+  principal: Principal;
+  changes: ReturnType<typeof useConsole<AdminChange[]>>;
+  names: Map<string, string>;
+  onApplied: () => void;
+}) {
+  const settings = useConsole<{ mainnet_enabled: boolean }>("settings");
+  const action = useAction();
+  const manage = can(principal, "people.manage");
+  const pending = changes.data?.filter((c) => c.status === "pending") ?? [];
+  const recent = changes.data?.filter((c) => c.status !== "pending").slice(0, 3) ?? [];
+  const name = (id: string) => names.get(id) ?? id;
+  const approve = (change: AdminChange) =>
+    void action.run(async () => {
+      const options = await consoleApi<GetOptions>(`admin-changes/${change.change_id}/challenge`, "POST");
+      const credential = await getPasskey(options);
+      const result = await consoleApi<AdminChange>(`admin-changes/${change.change_id}/approve`, "POST", { credential });
+      changes.reload();
+      settings.reload();
+      onApplied();
+      return result.status === "applied"
+        ? `${result.summary}: applied and recorded in the audit log.`
+        : `Approved (${result.approvals.length} of ${result.required}).`;
+    });
+  const reject = (change: AdminChange) =>
+    void action.run(async () => {
+      const reason = window.prompt(`Why reject "${change.summary}"? (optional)`) ?? "";
+      await consoleApi(`admin-changes/${change.change_id}/reject`, "POST", { reason });
+      changes.reload();
+      return `Rejected: ${change.summary}.`;
+    });
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
+        <CardDescription>
+          Granting or removing Admin and turning mainnet on take effect only
+          after 2 admins approve, each with a fresh passkey prompt. The
+          proposer counts as the first approval; the person being changed
+          cannot approve. Unapproved changes expire after 48 hours.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {changes.error && <Problem title="Admin changes unavailable">{changes.error}</Problem>}
+        {pending.length === 0 && <p className="text-sm text-muted-foreground">No pending changes.</p>}
+        {pending.map((change) => {
+          const voted = change.approvals.some((a) => a.user_id === principal.user_id);
+          const subject = change.action.kind === "role" && change.action.user_id === principal.user_id;
+          return (
+            <div key={change.change_id} className="space-y-3 rounded-lg border p-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="font-medium">{change.summary}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Proposed by {name(change.proposed_by)} · {time(change.created_at)} · expires {time(change.expires_at)}
+                  </p>
+                </div>
+                <Badge variant="outline" className={tone.attention}>
+                  {change.approvals.length} of {change.required}
+                </Badge>
+              </div>
+              <ul className="text-sm">
+                {change.approvals.map((a) => (
+                  <li key={a.user_id}>
+                    ✓ {name(a.user_id)} approved{a.user_id === change.proposed_by ? " (proposer)" : ""}
+                  </li>
+                ))}
+              </ul>
+              {manage && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button size="sm" disabled={action.busy || voted || subject} onClick={() => approve(change)}>
+                    Approve with passkey
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={action.busy} onClick={() => reject(change)}>
+                    Reject
+                  </Button>
+                  {(voted || subject) && (
+                    <span className="text-xs text-muted-foreground">
+                      {subject
+                        ? "This change is about you; other admins decide it."
+                        : change.proposed_by === principal.user_id
+                          ? "You proposed this change. Another admin must approve it."
+                          : "You already approved this change."}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {recent.length > 0 && (
+          <ul className="space-y-1 text-sm text-muted-foreground">
+            {recent.map((c) => (
+              <li key={c.change_id}>
+                {c.summary}: {c.status}
+                {c.decided_at ? ` ${time(c.decided_at)}` : ""}
+                {c.reason ? ` (${c.reason})` : ""}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+          <div>
+            <p className="font-medium">Mainnet: {settings.data ? (settings.data.mainnet_enabled ? "on" : "off") : "…"}</p>
+            <p className="text-xs text-muted-foreground">
+              Off by default. Turning it on needs the admin quorum; turning it off applies at once.
+            </p>
+          </div>
+          {manage && settings.data && (
+            <Button
+              size="sm"
+              variant={settings.data.mainnet_enabled ? "destructive" : "outline"}
+              disabled={action.busy}
+              onClick={() =>
+                void action.run(async () => {
+                  const change = await consoleApi<AdminChange>("admin-changes", "POST", {
+                    kind: "setting",
+                    key: "mainnet_enabled",
+                    value: !settings.data!.mainnet_enabled,
+                  });
+                  changes.reload();
+                  settings.reload();
+                  return change.status === "applied" ? `${change.summary}: applied.` : `${change.summary}: proposed; waiting for another admin.`;
+                })
+              }
+            >
+              {settings.data.mainnet_enabled ? "Turn mainnet off" : "Propose turning mainnet on"}
+            </Button>
+          )}
+        </div>
+        {action.status}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** The signed-in person's sign-in passkeys, with Add a passkey. */
+function YourPasskeys({ count, onAdded }: { count: number; onAdded: () => void }) {
+  const action = useAction();
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Your passkeys: {count}</CardTitle>
+        <CardDescription>
+          Sign in and approve admin changes with a passkey. Add one on each device you use.
+        </CardDescription>
+        <CardAction>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={action.busy}
+            onClick={() =>
+              void action.run(async () => {
+                const options = await consoleApi<CreateOptions>("passkeys/options", "POST");
+                const credential = await createPasskey(options);
+                await consoleApi("passkeys", "POST", { credential, label: "Passkey" });
+                onAdded();
+                return "Passkey added. Use it next time you sign in.";
+              })
+            }
+          >
+            Add a passkey
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent className="empty:hidden">{action.status}</CardContent>
+    </Card>
+  );
+}
+
 function PeopleSection({ principal }: { principal: Principal }) {
   const people = useConsole<PersonView[]>("people");
+  const changes = useConsole<AdminChange[]>("admin-changes");
   const manage = can(principal, "people.manage");
   const action = useAction();
   const [username, setUsername] = useState("");
@@ -435,15 +630,19 @@ function PeopleSection({ principal }: { principal: Principal }) {
 
   if (people.error) return <Problem title="People unavailable">{people.error}</Problem>;
   if (!people.data) return <p className="text-sm text-muted-foreground">Loading people…</p>;
+  const names = new Map(people.data.map((p) => [p.user_id, p.display_name]));
   return (
     <div className="space-y-6">
+      <AdminChanges principal={principal} changes={changes} names={names} onApplied={people.reload} />
+      <YourPasskeys count={people.data.find((p) => p.user_id === principal.user_id)?.passkeys ?? 0} onAdded={people.reload} />
       <Card>
         <CardHeader>
-          <CardTitle>People & access</CardTitle>
+          <CardTitle>Team & access</CardTitle>
           <CardDescription>
-            Console sign-in is separate from business approval, administrative
-            and MPC authority. Holding several roles is shown; hiding a control
-            is not enforcement, the server checks every request.
+            Roles decide what each person can do in the console: Admin,
+            Proposer, Approver, Viewer or Auditor. Approving a transfer on
+            chain still needs that approver&apos;s own approval passkey. Hiding
+            a control is not enforcement; the server checks every request.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -455,6 +654,7 @@ function PeopleSection({ principal }: { principal: Principal }) {
                 <TableHead>Roles</TableHead>
                 <TableHead>Vault scope</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead>Passkeys</TableHead>
                 <TableHead>Sessions</TableHead>
                 <TableHead><span className="sr-only">Open</span></TableHead>
               </TableRow>
@@ -487,9 +687,10 @@ function PeopleSection({ principal }: { principal: Principal }) {
                           ? p.locked_until > nowSeconds()
                             ? "Locked"
                             : "Active"
-                          : "Disabled"}
+                          : "Offboarded"}
                     </Badge>
                   </TableCell>
+                  <TableCell className="whitespace-normal">{p.passkeys}</TableCell>
                   <TableCell className="whitespace-normal">{p.active_sessions}</TableCell>
                   <TableCell className="whitespace-normal">
                     <Button size="sm" variant="outline" aria-label={`Review access for ${p.display_name}`} onClick={() => setSelected(p.user_id)}>
@@ -546,6 +747,19 @@ function PeopleSection({ principal }: { principal: Principal }) {
                 onSubmit={(e) => {
                   e.preventDefault();
                   void action.run(async () => {
+                    if (person.roles.includes("security_admin") !== editRoles.includes("security_admin")) {
+                      const change = await consoleApi<AdminChange>("admin-changes", "POST", {
+                        kind: "role",
+                        user_id: person.user_id,
+                        roles: editRoles,
+                        vaults: vaultList(editVaults),
+                      });
+                      people.reload();
+                      changes.reload();
+                      return change.status === "applied"
+                        ? `${change.summary}: applied; you were the whole quorum.`
+                        : `${change.summary}: proposed. It applies after ${change.required} of the admins approve (your proposal counts as one).`;
+                    }
                     await consoleApi(`people/${person.user_id}`, "PUT", {
                       roles: editRoles,
                       vaults: vaultList(editVaults),
@@ -561,7 +775,11 @@ function PeopleSection({ principal }: { principal: Principal }) {
                   <Input id="edit-vaults" value={editVaults} onChange={(e) => setEditVaults(e.target.value)} />
                 </div>
                 <div className="flex flex-wrap gap-3">
-                  <Button type="submit" disabled={action.busy}>Save roles and scope</Button>
+                  <Button type="submit" disabled={action.busy}>
+                    {person.roles.includes("security_admin") !== editRoles.includes("security_admin")
+                      ? "Propose admin change"
+                      : "Save roles and scope"}
+                  </Button>
                   <Button
                     type="button"
                     variant="outline"
@@ -584,16 +802,23 @@ function PeopleSection({ principal }: { principal: Principal }) {
                     variant="destructive"
                     disabled={action.busy}
                     onClick={() => {
-                      if (!window.confirm(`Disable console sign-in for ${person.display_name}? Approval, administrative and MPC authority are not affected.`))
+                      if (
+                        !window.confirm(
+                          `Offboard ${person.display_name}? This ends their sessions, blocks sign-in and revokes their console passkeys. Their custody approval passkey stays enrolled until the admin quorum retires it.`,
+                        )
+                      )
                         return;
                       void action.run(async () => {
-                        await consoleApi(`people/${person.user_id}/disable`, "POST");
+                        const r = await consoleApi<{ sessions_revoked: number; passkeys_revoked: number }>(
+                          `people/${person.user_id}/disable`,
+                          "POST",
+                        );
                         people.reload();
-                        return `Console sign-in disabled for ${person.display_name}. Review the remaining authority rows.`;
+                        return `Offboarded ${person.display_name}: ${r.sessions_revoked} sessions ended, ${r.passkeys_revoked} passkeys revoked. Retire their custody approval passkey next.`;
                       });
                     }}
                   >
-                    Disable console sign-in
+                    Offboard
                   </Button>
                 </div>
               </form>
@@ -1696,43 +1921,110 @@ function FreshnessSection({ principal }: { principal: Principal }) {
   );
 }
 
-type AuditRow = { sequence: number; at: number; actor: string; action: string; subject: string; detail: string };
+type AuditRow = {
+  sequence: number;
+  at: number;
+  actor: string;
+  action: string;
+  subject: string;
+  detail: string;
+  prev_hash: string;
+  hash: string;
+};
+type AuditView = {
+  records: AuditRow[];
+  chain: { ok: boolean; records: number; head: string; broken_at: number | null };
+};
 
+/**
+ * The append-only console audit log: chain check banner, actor and action
+ * filters, hash column, and JSON or CSV export of the filtered records.
+ * Custody proposals, approvals and signing are in the custody event log
+ * (Activity); console-side proposals and approvals are recorded here too.
+ */
 function AuditSection() {
-  const log = useConsole<AuditRow[]>("audit");
+  const [actor, setActor] = useState("");
+  const [kind, setKind] = useState("");
+  const query = new URLSearchParams({ ...(actor ? { actor } : {}), ...(kind ? { action: kind } : {}) }).toString();
+  const log = useConsole<AuditView>(`audit${query ? `?${query}` : ""}`);
+  const exportHref = (format: "json" | "csv") =>
+    `/console-api/v1/audit/export?${new URLSearchParams({ format, ...(actor ? { actor } : {}), ...(kind ? { action: kind } : {}) })}`;
   if (log.error) return <Problem title="Audit log unavailable">{log.error}</Problem>;
   if (!log.data) return <p className="text-sm text-muted-foreground">Loading audit log…</p>;
+  const { chain, records } = log.data;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Console audit</CardTitle>
+        <CardTitle>Audit log</CardTitle>
         <CardDescription>
-          The latest 200 console records, newest first: sign-ins, people and
-          access changes, drafts, case owners, thresholds and migration steps.
-          Custody lifecycle evidence is in Activity.
+          Every member, role, passkey, admin change, policy draft, custody
+          request, case and migration action in this console, newest first.
+          Records cannot be edited or deleted, and each one&apos;s hash covers
+          the record before it. The custody service&apos;s own signed events
+          (approvals recorded, signing, broadcast) are in Activity.
         </CardDescription>
+        <CardAction className="flex gap-2">
+          <Button asChild size="sm" variant="outline">
+            <a href={exportHref("json")} download>Export JSON</a>
+          </Button>
+          <Button asChild size="sm" variant="outline">
+            <a href={exportHref("csv")} download>Export CSV</a>
+          </Button>
+        </CardAction>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
+        <p
+          role="status"
+          className={`rounded-lg border px-3 py-2 text-sm ${chain.ok ? tone.success : tone.danger}`}
+        >
+          {chain.ok
+            ? `Hash chain checked: ${chain.records} records link to head ${chain.head.slice(0, 16)}…`
+            : `Hash chain broken at record ${chain.broken_at}: a record was changed outside the console. Preserve the state directory and investigate.`}
+        </p>
+        <div className="flex flex-wrap items-end gap-4">
+          <div className="grid gap-2">
+            <Label htmlFor="audit-actor">Actor (username)</Label>
+            <Input id="audit-actor" className="w-48" value={actor} onChange={(e) => setActor(e.target.value.trim())} placeholder="any" />
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="audit-action">Action</Label>
+            <Select value={kind || "any"} onValueChange={(v) => setKind(v === "any" ? "" : v)}>
+              <SelectTrigger id="audit-action" size="sm" className="w-48">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="any">Any action</SelectItem>
+                {["identity", "people", "admin_change", "setting", "policy", "custody", "case", "migration", "freshness", "audit"].map((k) => (
+                  <SelectItem key={k} value={k}>{k}.*</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
         <Table>
+          <TableCaption>{records.length} records shown (latest 500 matching)</TableCaption>
           <TableHeader>
             <TableRow>
               <TableHead>#</TableHead>
               <TableHead>Time</TableHead>
               <TableHead>Actor</TableHead>
-              <TableHead>Action</TableHead>
-              <TableHead>Subject</TableHead>
+              <TableHead>Action and subject</TableHead>
               <TableHead>Detail</TableHead>
+              <TableHead>Hash</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {log.data.map((row) => (
+            {records.map((row) => (
               <TableRow key={row.sequence}>
-                <TableCell className="whitespace-normal">{row.sequence}</TableCell>
-                <TableCell className="whitespace-normal text-sm">{time(row.at)}</TableCell>
-                <TableCell className="whitespace-normal">{row.actor}</TableCell>
-                <TableCell className="whitespace-normal font-mono text-xs">{row.action}</TableCell>
-                <TableCell className="whitespace-normal font-mono text-xs">{row.subject}</TableCell>
-                <TableCell className="whitespace-normal text-xs">{row.detail}</TableCell>
+                <TableCell>{row.sequence}</TableCell>
+                <TableCell className="text-xs">{new Date(row.at * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" })}</TableCell>
+                <TableCell>{row.actor}</TableCell>
+                <TableCell className="font-mono text-xs">
+                  {row.action}
+                  <div className="max-w-48 truncate text-muted-foreground" title={row.subject}>{row.subject}</div>
+                </TableCell>
+                <TableCell className="max-w-56 truncate text-xs" title={row.detail}>{row.detail}</TableCell>
+                <TableCell className="font-mono text-xs" title={row.hash}>{row.hash.slice(0, 10)}…</TableCell>
               </TableRow>
             ))}
           </TableBody>

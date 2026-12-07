@@ -11,6 +11,7 @@ import { Buffer } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {
   AuthError,
+  audit,
   authenticate,
   requireCapability,
   vaultAllowed,
@@ -401,6 +402,10 @@ export async function handleCustody(
           (typeof vault !== "string" || !vaultAllowed(principal, vault))
         )
           return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
+        // The intent names the signed-in member as proposer, so the custody
+        // authority refuses that member's own approval of it.
+        if ((value as { proposer_credential_id?: unknown }).proposer_credential_id !== principal.user_id)
+          return failure(403, "An intent must name you as its proposer. No intent was created.");
         headers["Content-Type"] = "application/json";
       } else if (path === "intents") {
         return failure(400, "An intent JSON object is required.");
@@ -431,6 +436,28 @@ export async function handleCustody(
       } catch {
         return failure(502, "Scope could not be checked against the custody service. Nothing was sent.");
       }
+    }
+  }
+
+  // Record every forwarded proposal, submission, cancellation and refresh
+  // in the console audit log before it is sent, so an unknown outcome is
+  // still on record. The custody event log records what the authority did.
+  if (mutation) {
+    let audited: DatabaseSync | undefined;
+    try {
+      audited = openStore(env.OIC_CONSOLE_STATE_DIR);
+      const intentId = path === "intents" && body ? String((JSON.parse(body) as { intent_id?: unknown }).intent_id ?? "") : "";
+      audit(
+        audited,
+        principal.username,
+        path === "intents" ? "custody.intent_propose" : `custody.${path.split("/")[0]}_${action}`,
+        path === "intents" ? intentId : decodeURIComponent(path.split("/")[1] ?? ""),
+        "sent to the custody service",
+      );
+    } catch {
+      return failure(500, "Console audit storage is unavailable. Nothing was sent.");
+    } finally {
+      audited?.close();
     }
   }
 
