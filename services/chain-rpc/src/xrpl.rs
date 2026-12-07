@@ -1,0 +1,618 @@
+//! XRP Ledger chain client for public networks, over rippled's JSON-RPC
+//! (`https://s.altnet.rippletest.net:51234` for testnet, devnet, or a
+//! self-hosted rippled or Clio).
+//!
+//! Implements the broadcaster's [`ChainClient`] and the reconciler's
+//! [`BlockSource`], filling exactly the evidence items the XRPL adapter
+//! documents in `oic_adapter_xrpl::evidence`. Transaction ids, commitment
+//! names and ledger effects reuse the XRPL simulator's formats, so a
+//! movement deduplicates identically whichever source observed it.
+//!
+//! How to use it:
+//!
+//! 1. `XrplRpcClient::connect(XrplRpcConfig::public(XrplNetwork::Testnet))`.
+//!    `connect` reads `server_state` and refuses an endpoint whose
+//!    `network_id` is not the configured network's (`ScopeMismatch`).
+//! 2. Enroll `client.profile()`, derive the wallet with the XRPL adapter
+//!    (FROST Ed25519 key, AccountID bytes) and build with
+//!    `client.build_evidence(&[wallet, destination], Commitment::Latest)`:
+//!    network id, the validated ledger's fees and reserves, and each
+//!    account root at that validated ledger.
+//! 3. Pass the client to `Broadcaster::register_network` and to the
+//!    reconciler, like the other clients in this crate.
+//!
+//! Mainnet: [`XrplNetwork::Mainnet`] (NetworkID 0) is a complete profile,
+//! but `connect` refuses it unless `mainnet_enabled` is set, and nothing in
+//! this repository sets it. A server reporting no `network_id`, or one this
+//! client does not know, is classified as mainnet (fail closed). Not
+//! audited; never use with real funds.
+//!
+//! Limits, stated plainly:
+//!
+//! * One endpoint is one evidence source ([`EvidenceTrustLevel::SingleProvider`]).
+//! * Ledger effects cover native-XRP `Payment`s and every transaction's fee,
+//!   as the simulator does; issued-currency amounts are not reported.
+//! * Public test servers keep only recent history (`complete_ledgers`);
+//!   older ledgers return `StaleEvidence`.
+//!
+//! Verify: `cargo test -p oic-service-chain-rpc --test xrpl_testnet` runs
+//! the offline checks; add `-- --ignored` to run the live testnet tests.
+
+use crate::jsonrpc::redact;
+use crate::network::{xrpl_network_class, NetworkClass};
+use oic_adapter_api::{ChainProfile, SignedTransaction};
+use oic_adapter_xrpl::address::{decode_classic, encode_classic};
+use oic_adapter_xrpl::codec::{tx_hash, tx_hash_display, tx_hash_from_display, Payment};
+use oic_adapter_xrpl::evidence::{account_key, tx_key, AccountEvidence, LedgerEvidence, TxObservation, KEY_LEDGER, KEY_NETWORK_ID};
+use oic_adapter_xrpl::{network_binding_for, ADAPTER_ID, VERSION_PAYMENT};
+use oic_chain_simulator::xrpl::{tx_id, CURRENT_COMMITMENT, FINALITY_COMMITMENT};
+use oic_chain_simulator::EVIDENCE_MAX_STALENESS_SECONDS;
+use oic_domain_types::*;
+use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued};
+use oic_service_reconciler::{BlockSource, ChainEffect, EffectKind, IndexedBlock};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Version string recorded in produced evidence bundles.
+pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
+
+/// An XRP Ledger network, identified by its NetworkID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrplNetwork {
+    /// The public XRPL testnet (NetworkID 1).
+    Testnet,
+    /// The public XRPL devnet (NetworkID 2).
+    Devnet,
+    /// XRPL mainnet (NetworkID 0). Refused by [`XrplRpcClient::connect`]
+    /// unless [`XrplRpcConfig::mainnet_enabled`] is set.
+    Mainnet,
+}
+
+impl XrplNetwork {
+    /// The NetworkID the server must report.
+    pub fn network_id_value(self) -> u32 {
+        match self {
+            XrplNetwork::Mainnet => 0,
+            XrplNetwork::Testnet => 1,
+            XrplNetwork::Devnet => 2,
+        }
+    }
+
+    /// `chain_profile_id` of the profile and of every bundle.
+    pub fn chain_profile_id(self) -> &'static str {
+        match self {
+            XrplNetwork::Testnet => "xrpl-rippled-testnet-v1",
+            XrplNetwork::Devnet => "xrpl-rippled-devnet-v1",
+            XrplNetwork::Mainnet => "xrpl-rippled-mainnet-v1",
+        }
+    }
+
+    /// `network_id` of the profile and of every bundle.
+    pub fn network_id(self) -> &'static str {
+        match self {
+            XrplNetwork::Testnet => "xrpl-testnet",
+            XrplNetwork::Devnet => "xrpl-devnet",
+            XrplNetwork::Mainnet => "xrpl-mainnet",
+        }
+    }
+
+    /// Public JSON-RPC URL operated by Ripple for this network.
+    pub fn public_url(self) -> &'static str {
+        match self {
+            XrplNetwork::Testnet => "https://s.altnet.rippletest.net:51234",
+            XrplNetwork::Devnet => "https://s.devnet.rippletest.net:51234",
+            XrplNetwork::Mainnet => "https://xrplcluster.com",
+        }
+    }
+
+    /// Whether this network holds real value.
+    pub fn class(self) -> NetworkClass {
+        xrpl_network_class(Some(self.network_id_value()))
+    }
+}
+
+/// Configuration for [`XrplRpcClient::connect`]. Start from
+/// [`XrplRpcConfig::public`] and override fields as needed.
+pub struct XrplRpcConfig {
+    /// JSON-RPC URL. May embed an API key; errors carry only scheme and host.
+    pub url: String,
+    /// The network the endpoint must serve.
+    pub network: XrplNetwork,
+    /// Must be `true` to connect to [`XrplNetwork::Mainnet`]. Off by default.
+    pub mainnet_enabled: bool,
+    /// Evidence source identity recorded in bundles and movements.
+    pub source_id: EvidenceSourceId,
+    /// Human-readable name recorded in the profile.
+    pub display_name: String,
+    /// End-to-end timeout for each request.
+    pub timeout: Duration,
+    /// Trust level declared for this endpoint's evidence.
+    pub trust_level: EvidenceTrustLevel,
+}
+
+impl XrplRpcConfig {
+    /// Single-provider profile for Ripple's public server of `network`,
+    /// mainnet disabled.
+    pub fn public(network: XrplNetwork) -> Self {
+        XrplRpcConfig {
+            url: network.public_url().to_string(),
+            network,
+            mainnet_enabled: false,
+            source_id: EvidenceSourceId::unchecked("rippled-public"),
+            display_name: format!("XRPL {} via rippled JSON-RPC", network.network_id()),
+            timeout: Duration::from_secs(20),
+            trust_level: EvidenceTrustLevel::SingleProvider,
+        }
+    }
+}
+
+/// rippled JSON-RPC: `{"method", "params": [obj]}`, errors inside `result`.
+struct Rpc {
+    url: String,
+    redacted: String,
+    http: reqwest::blocking::Client,
+}
+
+/// A rippled error answer: the server looked and said no (`actNotFound`,
+/// `txnNotFound`, `lgrNotFound`), as opposed to an outage.
+enum Answer {
+    Ok(Value),
+    Error(String),
+}
+
+impl Rpc {
+    fn new(url: &str, timeout: Duration) -> OicResult<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| OicError::internal(format!("building the rippled HTTP client failed: {e}")))?;
+        Ok(Rpc { url: url.to_string(), redacted: redact(url), http })
+    }
+
+    fn err(&self, method: &str, detail: String) -> OicError {
+        OicError::stale_evidence(format!("{method} against {}: {detail}", self.redacted))
+    }
+
+    fn answer(&self, method: &str, mut params: Value) -> OicResult<Answer> {
+        params["api_version"] = json!(2);
+        let response = self
+            .http
+            .post(&self.url)
+            .json(&json!({ "method": method, "params": [params] }))
+            .send()
+            .map_err(|e| self.err(method, format!("transport failure: {}", e.without_url())))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.err(method, format!("HTTP {status}")));
+        }
+        let body: Value = response.json().map_err(|e| self.err(method, format!("response is not JSON: {}", e.without_url())))?;
+        let result = body.get("result").cloned().ok_or_else(|| self.err(method, "response has no result".into()))?;
+        match result["status"].as_str() {
+            Some("success") => Ok(Answer::Ok(result)),
+            Some("error") => Ok(Answer::Error(result["error"].as_str().unwrap_or("unknown").to_string())),
+            _ => Err(self.err(method, "result has no status".into())),
+        }
+    }
+
+    /// A successful result, or `StaleEvidence` for any error answer.
+    fn call(&self, method: &str, params: Value) -> OicResult<Value> {
+        match self.answer(method, params)? {
+            Answer::Ok(v) => Ok(v),
+            Answer::Error(e) => Err(self.err(method, format!("node error `{e}`"))),
+        }
+    }
+}
+
+/// One ledger view: index and hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct View {
+    index: u32,
+    hash: [u8; 32],
+}
+
+/// Live XRP Ledger network through a rippled JSON-RPC endpoint.
+pub struct XrplRpcClient {
+    rpc: Rpc,
+    cfg: XrplRpcConfig,
+}
+
+impl XrplRpcClient {
+    /// Connect and bind to the endpoint's network.
+    ///
+    /// Refuses [`XrplNetwork::Mainnet`] unless `mainnet_enabled` is set
+    /// (`InvalidRequest`), and an endpoint whose reported `network_id` is
+    /// not the configured network's (`ScopeMismatch`); a mainnet server
+    /// reached through a testnet config is refused by the switch too.
+    /// Fails with `StaleEvidence` when the endpoint does not answer.
+    pub fn connect(cfg: XrplRpcConfig) -> OicResult<Self> {
+        crate::network::require_enabled(cfg.network.class(), cfg.mainnet_enabled, cfg.network.network_id())?;
+        let rpc = Rpc::new(&cfg.url, cfg.timeout)?;
+        let state = rpc.call("server_state", json!({}))?;
+        let served = state["state"]["network_id"].as_u64().and_then(|n| u32::try_from(n).ok());
+        crate::network::require_enabled(xrpl_network_class(served), cfg.mainnet_enabled, &format!("XRPL network id {served:?}"))?;
+        if served.unwrap_or(0) != cfg.network.network_id_value() {
+            return Err(OicError::scope(format!("endpoint serves XRPL network id {served:?}, not {} ({})", cfg.network.network_id_value(), cfg.network.network_id())));
+        }
+        Ok(XrplRpcClient { rpc, cfg })
+    }
+
+    /// The network this client is bound to.
+    pub fn network(&self) -> XrplNetwork {
+        self.cfg.network
+    }
+
+    /// The chain profile to enroll: adapter `xrpl`, native Ed25519
+    /// payments, the simulator's `validated` finality commitment, and the
+    /// NetworkID as network binding.
+    pub fn profile(&self) -> ChainProfile {
+        ChainProfile {
+            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            adapter_id: AdapterId::unchecked(ADAPTER_ID),
+            network_id: NetworkId::unchecked(self.cfg.network.network_id()),
+            network_binding: network_binding_for(self.cfg.network.network_id_value()),
+            display_name: self.cfg.display_name.clone(),
+            accepted_versions: vec![VERSION_PAYMENT.to_string()],
+            finality_commitment: FINALITY_COMMITMENT.to_string(),
+            finality_depth: 1,
+            max_evidence_age_seconds: oic_chain_simulator::PROFILE_MAX_EVIDENCE_AGE_SECONDS,
+            accepted_trust_levels: vec![self.cfg.trust_level],
+        }
+    }
+
+    /// Build evidence: network id, the validated ledger's fee schedule, and
+    /// each account root of `accounts` at that same validated ledger
+    /// (`exists: false` for an account the ledger does not have). The bundle
+    /// is anchored at `commitment`'s view.
+    pub fn build_evidence(&self, accounts: &[[u8; 20]], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        let (validated, ledger) = self.validated_ledger()?;
+        let view = match commitment {
+            Commitment::Finalized => validated.clone(),
+            Commitment::Latest => self.closed()?,
+        };
+        let mut items = self.base_items(&ledger)?;
+        for a in accounts {
+            items.insert(account_key(a), canon(&self.account(a, &validated)?)?);
+        }
+        self.bundle(&view, commitment, items)
+    }
+
+    /// XRP drops held by `account` at the latest validated ledger, 0 when
+    /// the account does not exist.
+    pub fn validated_balance(&self, account: &[u8; 20]) -> OicResult<u64> {
+        let (validated, _) = self.validated_ledger()?;
+        Ok(self.account(account, &validated)?.balance_drops)
+    }
+
+    /// The validated ledger and its fee schedule, from `server_state` (drops).
+    fn validated_ledger(&self) -> OicResult<(View, LedgerEvidence)> {
+        let state = self.rpc.call("server_state", json!({}))?;
+        let v = &state["state"]["validated_ledger"];
+        let index = u32_field(v, "seq")?;
+        let view = View { index, hash: hash_field(v, "hash")? };
+        let ledger = LedgerEvidence {
+            validated_ledger_index: index,
+            base_fee_drops: u64_field(v, "base_fee")?,
+            reserve_base_drops: u64_field(v, "reserve_base")?,
+            reserve_increment_drops: u64_field(v, "reserve_inc")?,
+        };
+        Ok((view, ledger))
+    }
+
+    fn header(&self, selector: Value) -> OicResult<(View, [u8; 32])> {
+        let mut params = json!({ "transactions": false });
+        params["ledger_index"] = selector;
+        let r = self.rpc.call("ledger", params)?;
+        let l = &r["ledger"];
+        Ok((View { index: u32_field(l, "ledger_index")?, hash: hash_field(l, "ledger_hash")? }, hash_field(l, "parent_hash")?))
+    }
+
+    /// The last closed ledger (`Latest` view).
+    fn closed(&self) -> OicResult<View> {
+        Ok(self.header(json!("closed"))?.0)
+    }
+
+    fn view(&self, commitment: Commitment) -> OicResult<View> {
+        match commitment {
+            Commitment::Latest => self.closed(),
+            Commitment::Finalized => Ok(self.validated_ledger()?.0),
+        }
+    }
+
+    fn account(&self, a: &[u8; 20], at: &View) -> OicResult<AccountEvidence> {
+        let params = json!({ "account": encode_classic(a), "ledger_hash": hex::encode_upper(at.hash), "signer_lists": true });
+        let r = match self.rpc.answer("account_info", params)? {
+            Answer::Ok(r) => r,
+            Answer::Error(e) if e == "actNotFound" => {
+                return Ok(AccountEvidence { exists: false, balance_drops: 0, sequence: 0, owner_count: 0, flags: 0, regular_key: None, signer_list: false });
+            }
+            Answer::Error(e) => return Err(self.rpc.err("account_info", format!("node error `{e}`"))),
+        };
+        let d = &r["account_data"];
+        let regular_key = match d.get("RegularKey").and_then(Value::as_str) {
+            Some(k) => Some(Bytes(decode_classic(k).map_err(|_| OicError::stale_evidence("RegularKey is not a classic address"))?.to_vec())),
+            None => None,
+        };
+        let signer_list = r["signer_lists"].as_array().is_some_and(|l| !l.is_empty());
+        Ok(AccountEvidence {
+            exists: true,
+            balance_drops: drops_field(d, "Balance")?,
+            sequence: u32_field(d, "Sequence")?,
+            owner_count: u32_field(d, "OwnerCount")?,
+            flags: u32_field(d, "Flags")?,
+            regular_key,
+            signer_list,
+        })
+    }
+
+    fn base_items(&self, ledger: &LedgerEvidence) -> OicResult<BTreeMap<String, Bytes>> {
+        let mut items = BTreeMap::new();
+        items.insert(KEY_NETWORK_ID.to_string(), Bytes(self.cfg.network.network_id_value().to_be_bytes().to_vec()));
+        items.insert(KEY_LEDGER.to_string(), canon(ledger)?);
+        Ok(items)
+    }
+
+    fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
+        Ok(EvidenceBundle {
+            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            network_id: NetworkId::unchecked(self.cfg.network.network_id()),
+            state: StateReference { height: u64::from(view.index), hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).into() },
+            sources: vec![self.cfg.source_id.clone()],
+            trust_level: self.cfg.trust_level,
+            observed_at: wall_clock(),
+            max_staleness_seconds: EVIDENCE_MAX_STALENESS_SECONDS,
+            verifier_version: VERIFIER_VERSION.to_string(),
+            items,
+        })
+    }
+
+    /// Status of `hash` as of `view`: found only when it is in a ledger at
+    /// or below the view, as the simulator reports it.
+    fn observation(&self, view: &View, hash: &[u8; 32]) -> OicResult<TxObservation> {
+        let not_found = TxObservation { found: false, validated: false, ledger_index: 0, ledger_hash: Bytes(vec![]), result: String::new(), fee_drops: 0, delivered_drops: 0 };
+        let r = match self.rpc.answer("tx", json!({ "transaction": tx_hash_display(hash), "binary": false }))? {
+            Answer::Ok(r) => r,
+            Answer::Error(e) if e == "txnNotFound" => return Ok(not_found),
+            Answer::Error(e) => return Err(self.rpc.err("tx", format!("node error `{e}`"))),
+        };
+        let Some(index) = r["ledger_index"].as_u64() else { return Ok(not_found) };
+        let index = u32::try_from(index).map_err(|_| OicError::stale_evidence("ledger_index exceeds u32"))?;
+        if index > view.index || r["meta"].is_null() {
+            return Ok(not_found);
+        }
+        let ledger_hash = match r.get("ledger_hash").and_then(Value::as_str) {
+            Some(_) => hash_field(&r, "ledger_hash")?,
+            None => self.header(json!(index))?.0.hash,
+        };
+        Ok(TxObservation {
+            found: true,
+            validated: r["validated"].as_bool() == Some(true),
+            ledger_index: index,
+            ledger_hash: Bytes(ledger_hash.to_vec()),
+            result: str_field(&r["meta"], "TransactionResult")?.to_string(),
+            fee_drops: drops_field(&r["tx_json"], "Fee")?,
+            delivered_drops: native_drops(&r["meta"]["delivered_amount"])?.unwrap_or(0),
+        })
+    }
+
+    fn check_source(&self, source: &EvidenceSourceId) -> OicResult<()> {
+        if *source == self.cfg.source_id {
+            Ok(())
+        } else {
+            Err(OicError::invalid_request(format!("evidence source {source} is not configured for this client")))
+        }
+    }
+
+    fn state_reference(&self, commitment: Commitment) -> StateReference {
+        match self.view(commitment) {
+            Ok(v) => StateReference { height: u64::from(v.index), hash: Bytes(v.hash.to_vec()), commitment: commitment_str(commitment).to_string() },
+            Err(_) => StateReference { height: 0, hash: Bytes(Vec::new()), commitment: commitment_str(commitment).to_string() },
+        }
+    }
+}
+
+impl ChainClient for XrplRpcClient {
+    fn network_id(&self) -> NetworkId {
+        NetworkId::unchecked(self.cfg.network.network_id())
+    }
+
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        vec![self.cfg.source_id.clone()]
+    }
+
+    /// `submit` with the signed blob. `tes`, `ter` (queued or held) and
+    /// `tec` (applied, fee claimed) answers are acknowledgements;
+    /// `tem`/`tef` (malformed, past sequence, already applied) are the
+    /// server refusing these bytes (`ResourceConflict`); `tel` and other
+    /// answers are this server's local state (`StaleEvidence`).
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        let bytes = signed.signed_bytes.as_slice();
+        let hash = tx_hash(bytes);
+        if tx_id(&hash) != signed.chain_tx_id {
+            return Err(OicError::invalid_request("chain_tx_id is not the rippled hash of the signed blob"));
+        }
+        let r = self.rpc.call("submit", json!({ "tx_blob": hex::encode_upper(bytes) }))?;
+        let engine = str_field(&r, "engine_result")?;
+        match &engine[..3.min(engine.len())] {
+            "tes" | "ter" | "tec" => Ok(signed.chain_tx_id.clone()),
+            "tem" | "tef" => Err(OicError::resource_conflict(format!("rippled refused the transaction: {engine}: {}", r["engine_result_message"].as_str().unwrap_or("")))),
+            _ => Err(OicError::stale_evidence(format!("rippled answered {engine}: {}", r["engine_result_message"].as_str().unwrap_or("")))),
+        }
+    }
+
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, tx: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.check_source(source)?;
+        let hash = tx_hash_from_display(tx.as_str())?;
+        let (validated, ledger) = self.validated_ledger()?;
+        let view = if commitment == Commitment::Finalized { validated } else { self.closed()? };
+        let mut items = self.base_items(&ledger)?;
+        items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
+        self.bundle(&view, commitment, items)
+    }
+
+    /// For each candidate: its sender's account root at the validated
+    /// ledger (sequence, for `prove_invalidation`) and its hash's status.
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.check_source(source)?;
+        let (validated, ledger) = self.validated_ledger()?;
+        let view = if commitment == Commitment::Finalized { validated.clone() } else { self.closed()? };
+        let mut items = self.base_items(&ledger)?;
+        for c in candidates {
+            let bytes = c.signed.signed_bytes.as_slice();
+            let p = Payment::decode(bytes)?;
+            items.insert(account_key(&p.account), canon(&self.account(&p.account, &validated)?)?);
+            let hash = tx_hash(bytes);
+            items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
+        }
+        self.bundle(&view, commitment, items)
+    }
+
+    fn head(&self) -> StateReference {
+        self.state_reference(Commitment::Latest)
+    }
+
+    fn finalized(&self) -> StateReference {
+        self.state_reference(Commitment::Finalized)
+    }
+}
+
+impl BlockSource for XrplRpcClient {
+    fn profile(&self) -> ChainProfile {
+        XrplRpcClient::profile(self)
+    }
+
+    fn source_id(&self) -> EvidenceSourceId {
+        self.cfg.source_id.clone()
+    }
+
+    fn now(&self) -> UnixSeconds {
+        wall_clock()
+    }
+
+    fn head(&self) -> StateReference {
+        self.state_reference(Commitment::Latest)
+    }
+
+    fn finalized(&self) -> StateReference {
+        self.state_reference(Commitment::Finalized)
+    }
+
+    /// The ledger's effects, computed exactly as the simulator source does
+    /// (`oic_service_reconciler::XrplBlocks`); see [`ledger_effects`].
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        let index = u32::try_from(height).map_err(|_| OicError::invalid_request("XRPL ledger index exceeds u32"))?;
+        let r = self.rpc.call("ledger", json!({ "ledger_index": index, "transactions": true, "expand": true }))?;
+        let l = &r["ledger"];
+        if u32_field(l, "ledger_index")? != index || l["closed"].as_bool() != Some(true) {
+            return Err(OicError::stale_evidence(format!("ledger {index} is not closed")));
+        }
+        let txs = l["transactions"].as_array().ok_or_else(|| OicError::stale_evidence("ledger transactions are not a list"))?;
+        Ok(IndexedBlock {
+            state: StateReference { height, hash: Bytes(hash_field(l, "ledger_hash")?.to_vec()), commitment: CURRENT_COMMITMENT.into() },
+            parent_hash: Bytes(hash_field(l, "parent_hash")?.to_vec()),
+            effects: ledger_effects(txs)?,
+            approvals: Vec::new(),
+        })
+    }
+
+    /// XRP drops held by the AccountID `address` at ledger `state` (read
+    /// by its hash, so a replaced ledger is `StaleEvidence`); 0 for an
+    /// account the ledger does not have.
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        if *asset != AssetKind::Native {
+            return Err(OicError::unsupported("this XRPL client reports native XRP balances only"));
+        }
+        let a: [u8; 20] = address.as_slice().try_into().map_err(|_| OicError::invalid_request("XRPL AccountID length"))?;
+        let hash: [u8; 32] = state.hash.as_slice().try_into().map_err(|_| OicError::stale_evidence("state hash must be 32 bytes"))?;
+        let index = u32::try_from(state.height).map_err(|_| OicError::invalid_request("XRPL ledger index exceeds u32"))?;
+        Ok(Amount(u128::from(self.account(&a, &View { index, hash })?.balance_drops)))
+    }
+}
+
+/// Reconciler effects of a ledger's transactions (rippled `ledger` with
+/// `expand`, API v2), identical to the XRPL simulator source: per
+/// transaction, the fee charged to `Account` (index 0, `Fee`,
+/// `XrplAccountRootDelta`) whatever the result; per native-XRP `Payment`
+/// with a nonzero `delivered_amount`, an outbound sender leg (index 1) and
+/// an inbound destination leg (index 2), both `XrplDeliveredAmount`.
+/// Issued-currency payments contribute only their fee.
+pub fn ledger_effects(txs: &[Value]) -> OicResult<Vec<ChainEffect>> {
+    let mut effects = Vec::new();
+    for t in txs {
+        let id = tx_id(&tx_hash_from_display(str_field(t, "hash")?)?);
+        let tx = &t["tx_json"];
+        let account = decode_classic(str_field(tx, "Account")?)?;
+        let mut push = |index, address: [u8; 20], counterparty: [u8; 20], direction, amount: u64, mechanism, kind| {
+            if amount > 0 {
+                effects.push(ChainEffect {
+                    tx_id: id.clone(),
+                    index,
+                    address: Bytes(address.to_vec()),
+                    counterparty: Bytes(counterparty.to_vec()),
+                    direction,
+                    asset: AssetKind::Native,
+                    amount: Amount(u128::from(amount)),
+                    mechanism,
+                    kind,
+                });
+            }
+        };
+        push(0, account, [0; 20], MovementDirection::Outbound, drops_field(tx, "Fee")?, DiscoveryMechanism::XrplAccountRootDelta, EffectKind::Fee);
+        if tx["TransactionType"].as_str() != Some("Payment") {
+            continue;
+        }
+        let Some(delivered) = native_drops(&t["meta"]["delivered_amount"])? else { continue };
+        let destination = decode_classic(str_field(tx, "Destination")?)?;
+        push(1, account, destination, MovementDirection::Outbound, delivered, DiscoveryMechanism::XrplDeliveredAmount, EffectKind::Transfer);
+        push(2, destination, account, MovementDirection::Inbound, delivered, DiscoveryMechanism::XrplDeliveredAmount, EffectKind::Transfer);
+    }
+    Ok(effects)
+}
+
+/// A native amount (a decimal drops string) as drops; `None` for an
+/// issued-currency object or `unavailable`.
+fn native_drops(v: &Value) -> OicResult<Option<u64>> {
+    match v {
+        Value::String(s) if s == "unavailable" => Ok(None),
+        Value::String(s) => s.parse().map(Some).map_err(|_| OicError::stale_evidence(format!("XRP amount `{s}` is not drops"))),
+        Value::Object(_) | Value::Null => Ok(None),
+        _ => Err(OicError::stale_evidence("amount is neither drops nor an issued amount")),
+    }
+}
+
+fn commitment_str(commitment: Commitment) -> &'static str {
+    match commitment {
+        Commitment::Latest => CURRENT_COMMITMENT,
+        Commitment::Finalized => FINALITY_COMMITMENT,
+    }
+}
+
+fn canon<T: serde::Serialize>(v: &T) -> OicResult<Bytes> {
+    Ok(Bytes(oic_canonical_encoding::canonical_bytes(v)?))
+}
+
+fn wall_clock() -> UnixSeconds {
+    UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs())
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> OicResult<&'a str> {
+    v[key].as_str().ok_or_else(|| OicError::stale_evidence(format!("rippled field `{key}` is not a string")))
+}
+
+fn u64_field(v: &Value, key: &str) -> OicResult<u64> {
+    v[key].as_u64().ok_or_else(|| OicError::stale_evidence(format!("rippled field `{key}` is not an unsigned integer")))
+}
+
+fn u32_field(v: &Value, key: &str) -> OicResult<u32> {
+    u32::try_from(u64_field(v, key)?).map_err(|_| OicError::stale_evidence(format!("rippled field `{key}` exceeds u32")))
+}
+
+fn drops_field(v: &Value, key: &str) -> OicResult<u64> {
+    native_drops(&v[key])?.ok_or_else(|| OicError::stale_evidence(format!("rippled field `{key}` is not an XRP amount")))
+}
+
+fn hash_field(v: &Value, key: &str) -> OicResult<[u8; 32]> {
+    let b = hex::decode(str_field(v, key)?).map_err(|_| OicError::stale_evidence(format!("rippled field `{key}` is not hex")))?;
+    b.try_into().map_err(|_| OicError::stale_evidence(format!("rippled field `{key}` is not 32 bytes")))
+}

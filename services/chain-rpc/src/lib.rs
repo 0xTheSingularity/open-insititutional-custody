@@ -17,7 +17,9 @@
 //!
 //! How to use it: build an [`evm::EvmRpcConfig`] or [`solana::SolanaRpcConfig`]
 //! (`development(url)` for a local node), or a [`bitcoin::BitcoinRpcConfig`]
-//! (`public(network)` for public signet or testnet4 over Esplora), `connect`, enroll the client's
+//! (`public(network)` for public signet or testnet4 over Esplora), or an
+//! [`xrpl::XrplRpcConfig`] (`public(network)` for the public XRPL testnet),
+//! `connect`, enroll the client's
 //! `profile()`, and pass the client to `Broadcaster::register_network` (it is
 //! a `ChainClient`) and to the reconciler (it is a `BlockSource`). Node
 //! failures surface as `StaleEvidence`, never as chain evidence.
@@ -28,7 +30,8 @@
 //! print a skip notice and pass when their node binary is not installed; CI
 //! installs them and runs them for real. `tests/bitcoin_esplora.rs` runs its
 //! offline checks by default; its live signet and testnet4 tests are
-//! `#[ignore]`d because they need the public internet.
+//! `#[ignore]`d because they need the public internet, and so are the live
+//! tests in `tests/xrpl_testnet.rs`.
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
 //! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
@@ -38,3 +41,4 @@ pub mod evm;
 pub mod jsonrpc;
 pub mod network;
 pub mod solana;
+pub mod xrpl;

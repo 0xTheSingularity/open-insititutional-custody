@@ -326,6 +326,47 @@ impl Reconciler {
         self.sync_from(source, None)
     }
 
+    /// Start indexing `source`'s profile at `height` instead of at genesis,
+    /// for a live network with a long history: the block at `height` is
+    /// recorded as scanned (its hash is the durable anchor that later scans
+    /// must descend from), so the next [`Reconciler::sync`] scans from
+    /// `height + 1`. Effects at or below `height` are never discovered, so
+    /// anchor before the wallet's first deposit.
+    ///
+    /// Enroll every address first: enrolling another address later makes
+    /// `sync` rescan from genesis, which a pruned public node refuses. Refused
+    /// (`InvalidRequest`) once the profile has scanned blocks, or above the
+    /// source head. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
+    /// in `tests/bitcoin_xrpl.rs`.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl xrpl_sync_starts_at_an_anchor`
+    pub fn start_at(&self, source: &dyn BlockSource, height: u64) -> OicResult<IndexCursor> {
+        if height > source.head().height {
+            return Err(OicError::invalid_request("anchor is above the source head"));
+        }
+        let profile = source.profile();
+        let block = source.block(height)?;
+        let now = source.now();
+        self.store.transact(|s| {
+            if s.scanned_blocks.get(&profile.chain_profile_id).is_some_and(|b| !b.is_empty()) {
+                return Err(OicError::invalid_request("chain profile already has scanned blocks; anchor only a fresh profile"));
+            }
+            s.scanned_blocks.entry(profile.chain_profile_id.clone()).or_default().insert(height, block.state.hash.clone());
+            let cursor = IndexCursor {
+                cursor_id: CursorId::unchecked(profile.chain_profile_id.to_string()),
+                chain_profile_id: profile.chain_profile_id.clone(),
+                network_id: profile.network_id.clone(),
+                last_scanned_height: Some(height),
+                last_scanned_hash: Some(block.state.hash.clone()),
+                finalized_height: source.finalized().height,
+                monitored_addresses: s.enrollments.values().filter(|e| e.address.chain_profile_id == profile.chain_profile_id).count() as u64,
+                updated_at: now,
+            };
+            s.cursors.insert(profile.chain_profile_id.clone(), cursor.clone());
+            Ok(cursor)
+        })
+    }
+
     /// Catch up to the source head, or rescan exactly the supplied inclusive
     /// backfill range. Reconcile forks and finality in the same store
     /// transaction as the cursor; propagate scan or persistence errors.
@@ -459,8 +500,19 @@ impl Reconciler {
             for id in ids {
                 self.accept(s, &id, now)?;
             }
-            if source.head() != head || source.finalized() != finality {
+            // A live chain keeps producing blocks while the scan runs, so a
+            // newer head is fine. What is not fine is a replaced scanned
+            // tip (every replaced ancestor changes it too) or a finality
+            // checkpoint that moved back or was replaced.
+            let final_now = source.finalized();
+            if final_now.height < finality.height || (final_now.height == finality.height && final_now.hash != finality.hash) {
                 return Err(OicError::stale_evidence("chain changed during scan; retry"));
+            }
+            if start <= end {
+                let recorded = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&end)).cloned();
+                if Some(source.block(end)?.state.hash) != recorded {
+                    return Err(OicError::stale_evidence("chain changed during scan; retry"));
+                }
             }
             // Recorded block hashes are kept for the whole scanned range:
             // they are the durable anchor that keeps rescans and fork

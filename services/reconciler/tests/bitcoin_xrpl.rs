@@ -345,3 +345,71 @@ fn xrpl_source_refuses_unclosed_ledgers_and_bad_addresses() {
         ErrorCode::InvalidRequest
     );
 }
+
+/// A source whose chain closes one more ledger while a scan is running, as
+/// a live network does: the first `block()` read of each scan closes a
+/// ledger, so the head moves under the reconciler.
+struct MovingHead {
+    inner: XrplBlocks,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl BlockSource for MovingHead {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.inner.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        self.inner.source_id()
+    }
+    fn now(&self) -> UnixSeconds {
+        self.inner.now()
+    }
+    fn head(&self) -> StateReference {
+        self.inner.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.inner.finalized()
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.0.close_ledger().unwrap();
+        }
+        self.inner.block(height)
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.inner.balance(state, address, asset)
+    }
+}
+
+/// Live networks have long histories and never stop: the reconciler starts
+/// at an anchor ledger (nothing below it is read), and a head that moves
+/// during a scan no longer fails the scan; a replaced scanned tip still does.
+#[test]
+fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
+    let sim = Arc::new(xrpl::XrplSimulator::new(xrpl::XrplSimConfig::with_seed([10; 32]), SimClock::default()).unwrap());
+    let sk = EdKey::from_bytes(&[0x32; 32]);
+    let account = xrpl::account_of(&sk);
+    // History before the anchor, including a deposit the anchor skips.
+    let early = sim.fund(account, 7_000_000).unwrap();
+    sim.close_ledgers(5).unwrap();
+    let source = MovingHead { inner: XrplBlocks(sim.clone()), armed: std::sync::atomic::AtomicBool::new(false) };
+    let r = reconciler();
+    let (wallet, asset) = enroll(&r, &source, &account, "xrpl-anchored");
+    let anchor = sim.head().height;
+    let cursor = r.start_at(&source, anchor).unwrap();
+    assert_eq!(cursor.last_scanned_height, Some(anchor));
+    assert_eq!(r.start_at(&source, anchor).unwrap_err().code, ErrorCode::InvalidRequest, "anchor only a fresh profile");
+    assert_eq!(r.start_at(&source, anchor + 10).unwrap_err().code, ErrorCode::InvalidRequest);
+
+    let deposit = sim.fund(account, 50_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let head_before = sim.head().height;
+    let cursor = r.sync(&source).unwrap();
+    assert!(sim.head().height > head_before, "the head moved during the scan");
+    assert_eq!(cursor.last_scanned_height, Some(head_before), "scanned to the head it started from");
+    assert!(movement(&r, &early, MovementDirection::Inbound).is_empty(), "below the anchor is never read");
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
+    r.sync(&source).unwrap();
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+}
