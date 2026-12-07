@@ -165,6 +165,19 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/users", Scope::Administer),
         ("/v1/users/x/passkeys", Scope::Administer),
         ("/v1/users/x/sessions/s", Scope::Submit),
+        ("/v1/users/x/rotations", Scope::Administer),
+        ("/v1/users/x/rotations/complete", Scope::Administer),
+        ("/v1/users/x/rotations/cancel", Scope::Administer),
+        ("/v1/users/x/network-delegation", Scope::Administer),
+        ("/v1/users/x/recoveries", Scope::Administer),
+        ("/v1/users/x/recoveries/cancel", Scope::Administer),
+        ("/v1/users/x/recoveries/complete", Scope::Administer),
+        ("/v1/users/x/escrow/requests", Scope::Administer),
+        ("/v1/users/x/escrow/requests/cancel", Scope::Administer),
+        ("/v1/users/x/escrow/requests/complete", Scope::Administer),
+        ("/v1/users/x/escrow/withdraw", Scope::Administer),
+        ("/v1/users/x/agent", Scope::Administer),
+        ("/v1/users/x/agent/change", Scope::Administer),
     ];
     for credential in credentials().iter().filter(|c| c.scopes.len() == 1) {
         let held = credential.scopes[0];

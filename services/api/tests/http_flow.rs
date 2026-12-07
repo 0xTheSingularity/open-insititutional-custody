@@ -989,6 +989,23 @@ impl UserRegistry for TestRegistry {
             })
             .collect()
     }
+
+    fn call(&self, network_key_id: &KeyId, call: &UserCall) -> OicResult<Vec<oic_crypto_provider_frost_ed25519::user_share::UserKeyView>> {
+        self.validators
+            .iter()
+            .map(|(provider, signer)| {
+                let view = call.apply(provider, network_key_id)?;
+                if matches!(call, UserCall::Register { .. }) {
+                    signer.load_user_key(network_key_id, &view.user_key_id())?;
+                }
+                Ok(view)
+            })
+            .collect()
+    }
+
+    fn validator_identities(&self, _network_key_id: &KeyId) -> OicResult<BTreeMap<ParticipantId, [u8; 32]>> {
+        self.validators.iter().map(|(provider, _)| Ok((provider.participant().clone(), provider.identity_public_key()?))).collect()
+    }
 }
 
 /// A Solana wallet at a super wallet user's `X_u` over a FROST 2-of-3
@@ -1068,6 +1085,28 @@ fn user_api_chain(world: &World) -> UserApiChain {
     let registry = Arc::new(TestRegistry { validators: providers.into_iter().zip(nodes.iter().map(|n| n.signer.clone())).collect() });
     sol.chain.nodes = nodes;
     UserApiChain { sol, network, registration, registry }
+}
+
+/// The API over [`user_api_chain`] with a user desk on the test registry,
+/// the network key in the catalog, no catalog participant set for the user
+/// key (the API picks `t` validators and then the user party), and an
+/// `admin` bearer with read and administer.
+fn user_api(world: &World, u: &UserApiChain, path: &std::path::Path) -> Arc<Api<InMemoryAuthorityStore>> {
+    let c = &u.sol.chain;
+    let mut api = api(world, c, Arc::new(SolanaSimulatorClient::new(u.sol.sim.clone())), path);
+    let a = Arc::get_mut(&mut api).unwrap();
+    let desk = Arc::new(UserDesk::new(a.store.clone(), u.registry.clone(), std::time::Duration::from_secs(30)));
+    a.coordinator = Arc::new(coordinator(world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new())).with_user_endpoints(desk.clone()));
+    a.users = Some(desk);
+    a.catalog.keys.insert(u.network.key_id.clone(), u.network.clone());
+    a.catalog.participants.remove(&c.key.key_id);
+    a.credentials.push(ApiCredential {
+        token_hash: sha256(b"admin"),
+        credential_id: CredentialId::unchecked("admin-1"),
+        vaults: vec![vault_id()],
+        scopes: vec![Scope::Read, Scope::Administer],
+    });
+    api
 }
 
 /// How the test device answers the passkey part of an `open` step.
@@ -1192,27 +1231,11 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
     let c = &u.sol.chain;
     world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 100 * SOL as u128)]))).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut api = api(&world, c, Arc::new(SolanaSimulatorClient::new(u.sol.sim.clone())), &dir.path().join("api.sqlite"));
+    let api = user_api(&world, &u, &dir.path().join("api.sqlite"));
     let root = u.registration.root_id;
     let user_pid = user_participant_id(&root);
-    {
-        let a = Arc::get_mut(&mut api).unwrap();
-        let desk = Arc::new(UserDesk::new(a.store.clone(), u.registry.clone(), std::time::Duration::from_secs(30)));
-        a.coordinator = Arc::new(coordinator(&world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new())).with_user_endpoints(desk.clone()));
-        a.users = Some(desk);
-        a.catalog.keys.insert(u.network.key_id.clone(), u.network.clone());
-        // No catalog participant set: the API picks t validators and then
-        // the user party for an enrolled user key.
-        a.catalog.participants.remove(&c.key.key_id);
-        a.credentials.push(ApiCredential {
-            token_hash: sha256(b"admin"),
-            credential_id: CredentialId::unchecked("admin-1"),
-            vaults: vec![vault_id()],
-            scopes: vec![Scope::Read, Scope::Administer],
-        });
-    }
     let app = router(api.clone());
-    let enroll = |registration| serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration }).unwrap();
+    let enroll = |registration| serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration, backup: None, escrow: None }).unwrap();
 
     // Registration: a forged proof, and a rogue point under a copied proof,
     // are refused before any validator registers anything.
@@ -1311,4 +1334,351 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
     assert_eq!(issuance.co_sign.expect("co-sign record").record.entries.len(), 2);
     u.sol.sim.advance_slot().unwrap();
     assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10);
+}
+
+/// The user side of [`user_api_chain`]'s wallet as a device endpoint: `key`
+/// with `view`, its own envelope verifier and a fresh one-time ledger.
+fn user_device(
+    world: &World,
+    c: &Chain,
+    key: oic_crypto_provider_frost_ed25519::user_share::UserShareKey,
+    view: oic_crypto_provider_frost_ed25519::user_share::UserKeyView,
+    seed: u64,
+) -> OicResult<Arc<oic_service_coordinator::UserSignerEndpoint>> {
+    let signer = oic_crypto_provider_frost_ed25519::user_share::FrostEd25519UserSigner::new(key, view, Box::new(<rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(seed)))?;
+    let adapters = BTreeMap::from([(c.adapter.manifest().adapter_id, c.adapter.clone())]);
+    let verifier = oic_signer::PolicyVerifier::new(inst(), env_id(), user_roots(world, c, &c.key), adapters)?;
+    Ok(Arc::new(oic_service_coordinator::UserSignerEndpoint::new(signer, verifier, Arc::new(oic_one_time_state_ledger::InMemoryLedger::new()), None)))
+}
+
+/// Create intent `id` (0.1 SOL from the user's wallet) with its own
+/// idempotency key and record the approver's exact grant.
+async fn approved_user_intent(app: &Router, world: &World, c: &Chain, id: &str) {
+    let intent = c.intent(id, (SOL / 10).into(), 10_000, ApprovalMode::ExactCandidate);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/intents")
+        .header("authorization", "Bearer proposer")
+        .header("content-type", "application/json")
+        .header("idempotency-key", id)
+        .body(Body::from(serde_json::to_string(&intent).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let record: IntentRecord = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+    let grant = serde_json::to_value(world.exact_grant(&record.built, 0)).unwrap();
+    let (status, body) = call(app, "POST", &format!("/v1/intents/{id}/approvals"), "approver", Some(grant)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Submit intent `id` while a device holding `endpoint` answers the user
+/// side; returns the submit status and body.
+async fn submit_with_device(app: &Router, root: &oic_crypto_provider::RootId, endpoint: Arc<oic_service_coordinator::UserSignerEndpoint>, id: &str) -> (StatusCode, serde_json::Value) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let device = spawn_device(app.clone(), root.to_hex(), endpoint, Arc::new(std::sync::Mutex::new(Approval::Valid)), stop.clone());
+    let out = call(app, "POST", &format!("/v1/intents/{id}/submit"), "proposer", None).await;
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    device.await.unwrap();
+    out
+}
+
+/// The signed `user.*` delay events on `GET /v1/events`, as
+/// `(kind, attempt, ready_at)`, after checking each event's signature
+/// covers its body (`event_kind_name` gives the kind).
+async fn user_events(app: &Router) -> Vec<(String, Option<u64>, u64)> {
+    let (status, events) = call(app, "GET", "/v1/events?after=0&limit=1000", "reader", None).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let reconciler_key = SigningKey::from_bytes(&[44; 32]).verifying_key();
+    serde_json::from_value::<Vec<LifecycleEvent>>(events)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body.kind.is_user_delay())
+        .map(|e| {
+            let hash = domain_hash(domains::WEBHOOK, &e.body).unwrap();
+            reconciler_key.verify_strict(&hash.0, &ed25519_dalek::Signature::from_slice(e.signature.bytes.as_slice()).unwrap()).unwrap();
+            let d = match &e.body.kind {
+                LifecycleEventKind::UserRotationPending(d)
+                | LifecycleEventKind::UserRotationCancelled(d)
+                | LifecycleEventKind::UserRotationCompleted(d)
+                | LifecycleEventKind::UserBackupRecoveryRequested(d)
+                | LifecycleEventKind::UserBackupRecoveryCancelled(d)
+                | LifecycleEventKind::UserBackupRecoveryCompleted(d)
+                | LifecycleEventKind::UserEscrowRecoveryRequested(d)
+                | LifecycleEventKind::UserEscrowRecoveryCancelled(d)
+                | LifecycleEventKind::UserEscrowRecoveryCompleted(d) => d.clone(),
+                _ => unreachable!(),
+            };
+            (event_kind_name(&e.body.kind), d.attempt, d.ready_at.0)
+        })
+        .collect()
+}
+
+fn identity_keys(user: &EnrolledUser) -> BTreeMap<ParticipantId, [u8; 32]> {
+    user.validator_identities.iter().map(|(p, k)| (p.clone(), k.as_slice().try_into().unwrap())).collect()
+}
+
+/// `POST /v1/users/{root}/rotations` with a rotation deal sealed to the
+/// validator identities of `GET /v1/users/{root}` (not audited; never use
+/// with real funds).
+///
+/// Shows: an enrollment body without `backup` or `escrow` still parses; the
+/// GET lists every validator's identity key; a network delegation deal on
+/// the rotation route (400) and a non-admin caller (403) change nothing;
+/// the rotation keeps `X_u`; the device with the new share signs a transfer
+/// that `verify_strict` accepts under `X_u` and the simulator executes; the
+/// device with the old share is refused.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_key_rotation_delivered_sealed_signs_with_the_new_share_only() {
+    use oic_crypto_provider_frost_ed25519::user_share::{UserKeyView, UserShareKey};
+    let world = World::new();
+    enroll_approvers(&world);
+    let u = user_api_chain(&world);
+    let c = &u.sol.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 100 * SOL as u128)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let api = user_api(&world, &u, &dir.path().join("api.sqlite"));
+    let app = router(api.clone());
+    let root = u.registration.root_id;
+    let base = format!("/v1/users/{root}");
+
+    // A body from before backup and escrow existed.
+    let body = serde_json::json!({ "network_key_id": u.network.key_id, "registration": u.registration });
+    let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] };
+    let (status, body) = call(&app, "POST", &format!("{base}/passkeys"), "admin", Some(serde_json::to_value(passkey).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, user) = call(&app, "GET", &base, "reader", None).await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let user: EnrolledUser = serde_json::from_value(user).unwrap();
+    let ids = identity_keys(&user);
+    let expected: BTreeMap<ParticipantId, [u8; 32]> = u.registry.validators.iter().map(|(p, _)| (p.participant().clone(), p.identity_public_key().unwrap())).collect();
+    assert_eq!(ids, expected, "GET lists each validator's identity key");
+    let old_view = user.view.clone();
+
+    let new_key = || UserShareKey::derive(&root, &oic_crypto_provider::ShareSecret::from_prf_output([10; 32])).unwrap();
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(21);
+    let delegation = user_share().network_delegation_deal(&old_view, &mut rng).unwrap().seal(&ids, &mut rng).unwrap();
+    let rotation = user_share().rotation_deal(&new_key(), &old_view, &mut rng).unwrap().seal(&ids, &mut rng).unwrap();
+    let path = format!("{base}/rotations");
+    let (status, error) = call(&app, "POST", &path, "admin", Some(serde_json::json!({ "deal": delegation }))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("INVALID_REQUEST")), "{error}");
+    let (status, error) = call(&app, "POST", &path, "proposer", Some(serde_json::json!({ "deal": rotation }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only administer rotates: {error}");
+    assert!(u.registry.validators.iter().all(|(p, _)| p.user_view(&u.network.key_id, &root).unwrap() == old_view), "no refusal changed a validator");
+
+    let (status, rotated) = call(&app, "POST", &path, "admin", Some(serde_json::json!({ "deal": rotation }))).await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let rotated: UserKeyView = serde_json::from_value(rotated).unwrap();
+    assert_eq!(rotated.user_point.as_slice(), new_key().user_point().as_slice());
+    assert_eq!(rotated.address_key, old_view.address_key, "the address does not change");
+    let (_, live) = call(&app, "GET", &base, "reader", None).await;
+    assert_eq!(serde_json::from_value::<EnrolledUser>(live).unwrap().view, rotated);
+    let (status, error) = call(&app, "POST", &format!("{path}/complete"), "admin", Some(serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no rotation is held: {error}");
+    assert_eq!(user_events(&app).await, vec![], "a rotation that applies at once leaves nothing to cancel");
+
+    // The new share signs for the same X_u.
+    approved_user_intent(&app, &world, c, "user-key-rotated").await;
+    let (status, signed) = submit_with_device(&app, &root, user_device(&world, c, new_key(), rotated.clone(), 31).unwrap(), "user-key-rotated").await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let issuance = serde_json::from_value::<IntentRecord>(signed).unwrap().issuance.expect("issuance");
+    let message = issuance.envelope.body.native_signing_payloads[0].message_or_digest.clone();
+    let signature = ed25519_dalek::Signature::from_slice(&issuance.signed.signed.signed_bytes.as_slice()[1..65]).unwrap();
+    let x_u = ed25519_dalek::VerifyingKey::from_bytes(rotated.address_key.as_slice().try_into().unwrap()).unwrap();
+    x_u.verify_strict(message.as_slice(), &signature).unwrap();
+    assert_eq!(x_u.to_bytes().as_slice(), c.wallet.address.as_slice());
+    u.sol.sim.advance_slot().unwrap();
+    assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10);
+
+    // The old share cannot pair with the live view, and with its stale view it is refused.
+    assert_eq!(user_device(&world, c, user_share(), rotated, 32).err().unwrap().code, ErrorCode::ScopeMismatch);
+    approved_user_intent(&app, &world, c, "user-key-old-share").await;
+    let (status, error) = submit_with_device(&app, &root, user_device(&world, c, user_share(), old_view, 33).unwrap(), "user-key-old-share").await;
+    // Released, then the validators' aggregation names the user's share as
+    // invalid: no signature exists, so the coordinator reports the
+    // reservation as uncertain, naming the user.
+    assert_ne!(status, StatusCode::OK, "{error}");
+    assert_eq!(error["code"], "ISSUANCE_UNCERTAIN", "{error}");
+    assert_eq!(error["culprits"], serde_json::json!([oic_crypto_provider::user_participant_id(&root)]), "{error}");
+    u.sol.sim.advance_slot().unwrap();
+    assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10, "nothing more was paid");
+}
+
+/// Backup and escrow enrolled at `POST /v1/users` as sealed deals, then the
+/// whole lifecycle over HTTP (not audited; never use with real funds): a
+/// held rotation cancelled by the current share, a second one completed
+/// after the primary delay; an escrow request cancelled by the
+/// current share, then the consent withdrawn; an agent grant revoked with
+/// the backup factor; a backup recovery cancelled by the primary, requested
+/// again and completed after the backup delay (the API clock advances).
+/// Forged cancellations (403) and a non-admin caller (403) are refused.
+/// Each delay and its end is a signed `user.*` event on `GET /v1/events`.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_key_backup_escrow_and_agent_lifecycle_over_http() {
+    use oic_crypto_provider::{AgentCapability, AgentCapabilityChange, EscrowConsent, ExitAuthority, RecoveryFactor, ShareSecret};
+    use oic_authorization_state::Clock as _;
+    use oic_crypto_provider_frost_ed25519::user_share::{AgentView, UserKeyView, UserShareKey};
+    const DAY: u64 = 86_400;
+    let world = World::new();
+    enroll_approvers(&world);
+    let u = user_api_chain(&world);
+    let c = &u.sol.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = user_api(&world, &u, &dir.path().join("api.sqlite"));
+    let app = router(api.clone());
+    let root = u.registration.root_id;
+    let base = format!("/v1/users/{root}");
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(41);
+    let post = |path: String, token: &'static str, body: serde_json::Value| {
+        let app = app.clone();
+        async move { call(&app, "POST", &path, token, Some(body)).await }
+    };
+    let ok = |path: String, body: serde_json::Value| {
+        let post = post.clone();
+        async move {
+            let (status, view) = post(path.clone(), "admin", body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {view}");
+            serde_json::from_value::<UserKeyView>(view).unwrap()
+        }
+    };
+    let refused = |path: String, token: &'static str, body: serde_json::Value, want: StatusCode, code: &'static str| {
+        let post = post.clone();
+        async move {
+            let (status, error) = post(path.clone(), token, body).await;
+            assert_eq!(status, want, "{path}: {error}");
+            assert_eq!(error["code"], code, "{path}: {error}");
+        }
+    };
+
+    // Deal before enrollment from GET /v1/user-networks/{key}.
+    let (status, network) = call(&app, "GET", &format!("/v1/user-networks/{}", u.network.key_id), "reader", None).await;
+    assert_eq!(status, StatusCode::OK, "{network}");
+    let network: UserNetwork = serde_json::from_value(network).unwrap();
+    assert_eq!((network.committee.clone(), network.threshold), (u.network.participants.clone(), u.network.threshold));
+    let ids: BTreeMap<ParticipantId, [u8; 32]> = network.validator_identities.iter().map(|(p, k)| (p.clone(), k.as_slice().try_into().unwrap())).collect();
+    let backup = || UserShareKey::derive(&root, &ShareSecret::from_prf_output([20; 32])).unwrap();
+    let holder = UserShareKey::generate(&mut rng);
+    let exit = ExitAuthority { primary_delay_seconds: DAY, backup_delay_seconds: 7 * DAY };
+    let consent = EscrowConsent { holder: "Singularity Custody Ltd".into(), delay_seconds: 3 * DAY };
+    let backup_deal = user_share().backup_deal(&backup(), RecoveryFactor::PasskeyPrf, &exit, &root, &network.committee, network.threshold, &mut rng).unwrap();
+    let escrow_deal = user_share().escrow_deal(&holder, &root, &consent, &network.committee, network.threshold, &mut rng).unwrap();
+    let request = UserEnrollmentRequest {
+        network_key_id: u.network.key_id.clone(),
+        registration: u.registration.clone(),
+        backup: Some(backup_deal.seal(&ids, &mut rng).unwrap()),
+        escrow: Some(escrow_deal.seal(&ids, &mut rng).unwrap()),
+    };
+    let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(serde_json::to_value(&request).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let view = serde_json::from_value::<EnrolledUser>(enrolled).unwrap().view;
+    assert!(view.backup.is_some() && view.escrow.is_some(), "{view:?}");
+    assert!(u.registry.validators.iter().all(|(_, s)| s.loaded_key(&c.key.key_id) == Some(c.key.clone())), "every signer loaded the user key");
+
+    // A rotation waits for the primary delay of the exit authority; the
+    // current share cancels it (the share it moves to cannot), and a second
+    // one completes after the delay.
+    let t0 = world.clock.now().0;
+    let primary = || UserShareKey::derive(&root, &ShareSecret::from_prf_output([21; 32])).unwrap();
+    let rotation = user_share().rotation_deal(&primary(), &view, &mut rng).unwrap().seal(&ids, &mut rng).unwrap();
+    let held = ok(format!("{base}/rotations"), serde_json::json!({ "deal": rotation })).await;
+    assert_eq!(held.pending_rotation.as_ref().map(|p| p.new_user_point.clone()), Some(Bytes(primary().user_point().to_vec())));
+    let by_new = primary().sign_rotation_cancel(&held, &mut rng).unwrap();
+    refused(format!("{base}/rotations/cancel"), "admin", serde_json::json!({ "signature": by_new }), StatusCode::FORBIDDEN, "INVALID_SIGNATURE").await;
+    let signature = user_share().sign_rotation_cancel(&held, &mut rng).unwrap();
+    refused(format!("{base}/rotations/cancel"), "proposer", serde_json::json!({ "signature": signature }), StatusCode::FORBIDDEN, "SCOPE_MISMATCH").await;
+    let view = ok(format!("{base}/rotations/cancel"), serde_json::json!({ "signature": signature })).await;
+    assert_eq!((view.pending_rotation.clone(), view.user_point.clone()), (None, u.registration.user_point.clone()));
+    refused(format!("{base}/rotations/complete"), "admin", serde_json::json!({}), StatusCode::NOT_FOUND, "NOT_FOUND").await;
+    world.clock.advance(10);
+    let rotation = user_share().rotation_deal(&primary(), &view, &mut rng).unwrap().seal(&ids, &mut rng).unwrap();
+    ok(format!("{base}/rotations"), serde_json::json!({ "deal": rotation })).await;
+    refused(format!("{base}/rotations/complete"), "admin", serde_json::json!({}), StatusCode::CONFLICT, "POLICY_DENIED").await;
+    world.clock.advance(DAY);
+    let view = ok(format!("{base}/rotations/complete"), serde_json::json!({})).await;
+    assert_eq!((view.user_point.as_slice(), view.pending_rotation.is_none()), (primary().user_point().as_slice(), true));
+    let rotated_at = t0 + 10 + DAY;
+
+    // (c) Escrow: the holder requests; the holder cannot cancel; the user does; then withdraws.
+    let escrow_at = world.clock.now().0;
+    let signature = holder.sign_escrow_request(&view, &mut rng).unwrap();
+    let view = ok(format!("{base}/escrow/requests"), serde_json::json!({ "signature": signature })).await;
+    assert!(view.escrow.as_ref().unwrap().pending.is_some());
+    let forged = holder.sign_escrow_cancel(&view, &mut rng).unwrap();
+    refused(format!("{base}/escrow/requests/cancel"), "admin", serde_json::json!({ "signature": forged }), StatusCode::FORBIDDEN, "INVALID_SIGNATURE").await;
+    let signature = primary().sign_escrow_cancel(&view, &mut rng).unwrap();
+    let view = ok(format!("{base}/escrow/requests/cancel"), serde_json::json!({ "signature": signature })).await;
+    assert_eq!(view.escrow.as_ref().unwrap().pending, None);
+    refused(format!("{base}/escrow/requests/complete"), "admin", serde_json::json!({}), StatusCode::NOT_FOUND, "NOT_FOUND").await;
+    let signature = primary().sign_escrow_withdrawal(&view, &mut rng).unwrap();
+    let view = ok(format!("{base}/escrow/withdraw"), serde_json::json!({ "signature": signature })).await;
+    assert_eq!(view.escrow, None);
+
+    // (d) Agent: granted by the current share, revoked by the backup factor only.
+    let capability = AgentCapability { networks: vec![c.wallet.network_id.clone()], max_sessions: 5 };
+    let signature = primary().sign_agent_capability(&root, &capability, &mut rng).unwrap();
+    let view = ok(format!("{base}/agent"), serde_json::json!({ "capability": capability, "signature": signature })).await;
+    assert_eq!(view.agent, Some(AgentView { capability: capability.clone(), revoked: false }));
+    let change = AgentCapabilityChange::Revoke;
+    let by_agent = primary().sign_agent_change(&view, &change, &mut rng).unwrap();
+    refused(format!("{base}/agent/change"), "admin", serde_json::json!({ "change": change, "signature": by_agent }), StatusCode::FORBIDDEN, "INVALID_SIGNATURE").await;
+    let signature = backup().sign_agent_change(&view, &change, &mut rng).unwrap();
+    let view = ok(format!("{base}/agent/change"), serde_json::json!({ "change": change, "signature": signature })).await;
+    assert_eq!(view.agent, Some(AgentView { capability, revoked: true }));
+
+    // (b) Backup recovery: requested, a forged cancel and a non-admin caller
+    // are refused, the primary cancels, a second request completes after the delay.
+    let backup_at = world.clock.now().0;
+    let proof = backup().sign_backup_request(&view, &mut rng).unwrap();
+    let view = ok(format!("{base}/recoveries"), serde_json::json!({ "proof": proof })).await;
+    assert_eq!(view.backup.as_ref().unwrap().pending.map(|p| p.attempt), Some(0));
+    let forged = backup().sign_backup_cancel(&view, &mut rng).unwrap();
+    refused(format!("{base}/recoveries/cancel"), "admin", serde_json::json!({ "signature": forged }), StatusCode::FORBIDDEN, "INVALID_SIGNATURE").await;
+    let signature = primary().sign_backup_cancel(&view, &mut rng).unwrap();
+    refused(format!("{base}/recoveries/cancel"), "proposer", serde_json::json!({ "signature": signature }), StatusCode::FORBIDDEN, "SCOPE_MISMATCH").await;
+    let view = ok(format!("{base}/recoveries/cancel"), serde_json::json!({ "signature": signature })).await;
+    assert_eq!(view.backup.as_ref().unwrap().pending, None);
+    let proof = backup().sign_backup_request(&view, &mut rng).unwrap();
+    let view = ok(format!("{base}/recoveries"), serde_json::json!({ "proof": proof })).await;
+    assert_eq!(view.backup.as_ref().unwrap().pending.map(|p| p.attempt), Some(1));
+    let mask = Bytes(backup().backup_unseal_mask(&view).unwrap().to_vec());
+    refused(format!("{base}/recoveries/complete"), "admin", serde_json::json!({ "mask": mask }), StatusCode::CONFLICT, "POLICY_DENIED").await;
+    world.clock.advance(7 * DAY);
+    let recovered = ok(format!("{base}/recoveries/complete"), serde_json::json!({ "mask": mask })).await;
+    assert_eq!(recovered.user_point.as_slice(), backup().user_point().as_slice());
+    assert_eq!((recovered.backup.clone(), recovered.agent.clone()), (None, None), "the backup is used up and the agent ends");
+    assert_eq!(recovered.address_key.as_slice(), c.wallet.address.as_slice(), "the address does not change");
+    let (_, live) = call(&app, "GET", &base, "reader", None).await;
+    assert_eq!(serde_json::from_value::<EnrolledUser>(live).unwrap().view, recovered);
+    // The stored record moved to the recovered point: the enrollment-time
+    // registration no longer matches it.
+    let (status, error) = call(&app, "POST", "/v1/users", "admin", Some(serde_json::to_value(&request).unwrap())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    // The recovered backup factor builds a user signer against the live view.
+    assert!(user_device(&world, c, backup(), recovered, 51).is_ok());
+
+    // Every delay the user could cancel, and how it ended, is a signed
+    // `user.*` event with its attempt and ready_at, in order.
+    let (escrow_ready, backup_ready) = (escrow_at + 3 * DAY, backup_at + 7 * DAY);
+    let s = |k: &str| k.to_string();
+    assert_eq!(
+        user_events(&app).await,
+        vec![
+            (s("user.rotation_pending"), None, t0 + DAY),
+            (s("user.rotation_cancelled"), None, t0 + DAY),
+            (s("user.rotation_pending"), None, rotated_at),
+            (s("user.rotation_completed"), None, rotated_at),
+            (s("user.escrow_recovery_requested"), Some(0), escrow_ready),
+            (s("user.escrow_recovery_cancelled"), Some(0), escrow_ready),
+            (s("user.backup_recovery_requested"), Some(0), backup_ready),
+            (s("user.backup_recovery_cancelled"), Some(0), backup_ready),
+            (s("user.backup_recovery_requested"), Some(1), backup_ready),
+            (s("user.backup_recovery_completed"), Some(1), backup_ready),
+        ]
+    );
 }

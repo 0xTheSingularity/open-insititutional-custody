@@ -121,7 +121,7 @@ impl<S: AuthorityStore> Api<S> {
     /// unknown kinds are `InvalidRequest`.
     pub fn subscribe_webhook(&self, principal: &ApiCredential, request: WebhookRequest) -> OicResult<WebhookSubscription> {
         self.authorize_institution(principal, Scope::Audit)?;
-        const KINDS: [&str; 8] = [
+        const KINDS: [&str; 17] = [
             "operation_state_changed",
             "movement_observed",
             "case_opened",
@@ -130,6 +130,15 @@ impl<S: AuthorityStore> Api<S> {
             "checkpoint_published",
             "policy_activated",
             "destination_activated",
+            "user.rotation_pending",
+            "user.rotation_cancelled",
+            "user.rotation_completed",
+            "user.backup_recovery_requested",
+            "user.backup_recovery_cancelled",
+            "user.backup_recovery_completed",
+            "user.escrow_recovery_requested",
+            "user.escrow_recovery_cancelled",
+            "user.escrow_recovery_completed",
         ];
         if WebhookSubscriptionId::new(request.subscription_id.to_string()).is_none()
             || !valid_url(&request.url)

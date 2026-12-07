@@ -155,6 +155,20 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/users/{id}/passkeys", post(register_passkey::<S>))
         .route("/v1/users/{id}/sessions", get(user_sessions::<S>))
         .route("/v1/users/{id}/sessions/{session}", post(answer_user_session::<S>))
+        .route("/v1/user-networks/{id}", get(user_network::<S>))
+        .route("/v1/users/{id}/rotations", post(rotate_user::<S>))
+        .route("/v1/users/{id}/rotations/complete", post(complete_user_rotation::<S>))
+        .route("/v1/users/{id}/rotations/cancel", post(cancel_user_rotation::<S>))
+        .route("/v1/users/{id}/network-delegation", post(delegate_user_to_network::<S>))
+        .route("/v1/users/{id}/recoveries", post(request_user_recovery::<S>))
+        .route("/v1/users/{id}/recoveries/cancel", post(cancel_user_recovery::<S>))
+        .route("/v1/users/{id}/recoveries/complete", post(complete_user_recovery::<S>))
+        .route("/v1/users/{id}/escrow/requests", post(request_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/requests/cancel", post(cancel_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/requests/complete", post(complete_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/withdraw", post(withdraw_user_escrow::<S>))
+        .route("/v1/users/{id}/agent", post(grant_user_agent::<S>))
+        .route("/v1/users/{id}/agent/change", post(change_user_agent::<S>))
         .layer(DefaultBodyLimit::max(1_048_576))
         .with_state(api)
 }
@@ -351,6 +365,72 @@ async fn answer_user_session<S: AuthorityStore + 'static>(
 ) -> Result<Json<()>, HttpError> {
     post_body(api, headers, body, Scope::Submit, "user session reply", move |a, p, r| a.answer_user_session(p, &id, &session, r)).await
 }
+/// `GET /v1/user-networks/{network_key_id}` (read on every vault): committee,
+/// threshold and validator identity keys for dealing before enrollment.
+async fn user_network<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<UserNetwork>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.user_network(&p, &id)).await
+}
+
+/// One `POST /v1/users/{root}/...` lifecycle route: administer on every
+/// vault, a JSON body, the validators' common `UserKeyView` as the reply.
+macro_rules! user_lifecycle_route {
+    ($(#[$doc:meta])* $name:ident, $what:literal) => {
+        $(#[$doc])*
+        async fn $name<S: AuthorityStore + 'static>(
+            State(api): State<Arc<Api<S>>>,
+            headers: HeaderMap,
+            Path(id): Path<String>,
+            body: JsonBody,
+        ) -> Result<Json<oic_crypto_provider_frost_ed25519::user_share::UserKeyView>, HttpError> {
+            post_body(api, headers, body, Scope::Administer, $what, move |a, p, r| a.$name(p, &id, r)).await
+        }
+    };
+}
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations` `{deal}`: a sealed rotation deal.
+    rotate_user, "user rotation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations/complete` `{}`: apply a held rotation.
+    complete_user_rotation, "rotation completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations/cancel` `{signature}`: the current share cancels a held rotation.
+    cancel_user_rotation, "rotation cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/network-delegation` `{deal}`: a sealed delegation deal.
+    delegate_user_to_network, "network delegation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries` `{proof}`: the backup requests a recovery.
+    request_user_recovery, "backup recovery request");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries/cancel` `{signature}`: the primary cancels it.
+    cancel_user_recovery, "backup recovery cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries/complete` `{mask}`: unseal after the delay.
+    complete_user_recovery, "backup recovery completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests` `{signature}`: the escrow holder's request.
+    request_user_escrow, "escrow request");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests/cancel` `{signature}`: the user cancels it.
+    cancel_user_escrow, "escrow cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests/complete` `{}`: complete after the delay.
+    complete_user_escrow, "escrow completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/withdraw` `{signature}`: withdraw the consent.
+    withdraw_user_escrow, "escrow withdrawal");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/agent` `{capability, signature}`: grant an agent capability.
+    grant_user_agent, "agent capability");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/agent/change` `{change, signature}`: lower or revoke it.
+    change_user_agent, "agent capability change");
+
 /// `GET /v1/wallets/{id}` (read on the wallet's vault): the wallet, including
 /// an API enrollment that is not yet active (`active: false`).
 async fn wallet<S: AuthorityStore + 'static>(
