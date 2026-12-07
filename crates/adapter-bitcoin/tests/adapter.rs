@@ -466,6 +466,126 @@ fn prove_invalidation_requires_a_final_non_family_spend() {
 }
 
 // ---------------------------------------------------------------------------
+// Fee bump (BIP-125 replace-by-fee)
+// ---------------------------------------------------------------------------
+
+/// A replacement context: revision 2, a new candidate id, evidence at `fee_rate`.
+fn bump_ctx(fx: &Fx, fee_rate: u64) -> BuildContext {
+    let mut ctx = fx.build_ctx();
+    ctx.candidate_id = CandidateId::unchecked("btc-cand-1-r2");
+    ctx.candidate_revision = 2;
+    ctx.evidence.items.insert(KEY_FEE_RATE.to_string(), Bytes(fee_rate.to_be_bytes().to_vec()));
+    ctx
+}
+
+fn fee_and_vsize(fx: &Fx, c: &Candidate) -> (u64, u64) {
+    let v = fx.verify(c).unwrap();
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let d: BitcoinNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
+    (d.fee_sats, d.max_vsize)
+}
+
+#[test]
+fn fee_bump_spends_the_same_inputs_to_the_same_destination_at_a_higher_fee_and_rate() {
+    let mut fx = fixture();
+    // Two inputs, so the bump must keep a set, not a single outpoint.
+    fx.intent.operation = IntentOperation::AssetTransfer {
+        asset_id: fx.asset.asset_id.clone(),
+        amount_base_units: Amount(180_000),
+        destination_id: fx.destination.destination_id.clone(),
+        destination_version: fx.destination.version,
+    };
+    let original = fx.build();
+    let (old_fee, vsize) = fee_and_vsize(&fx, &original);
+
+    // Same market fee rate: the bump adds the incremental relay fee (BIP-125 rule 4).
+    let same_rate = BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, FEE_RATE), &original).unwrap();
+    let (fee, new_vsize) = fee_and_vsize(&fx, &same_rate);
+    assert_eq!(new_vsize, vsize);
+    assert_eq!(fee, old_fee + INCREMENTAL_RELAY_FEE_RATE * vsize);
+    // A higher market rate: the bump pays it.
+    let market = BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, 3 * FEE_RATE), &original).unwrap();
+    assert_eq!(fee_and_vsize(&fx, &market).0, 3 * FEE_RATE * vsize);
+
+    let (a, b) = (psbt_of(&original).tx, psbt_of(&market).tx);
+    assert_eq!(a.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), b.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), "same inputs, same order");
+    assert!(b.inputs.iter().all(|i| i.sequence == oic_adapter_bitcoin::tx::SEQUENCE_RBF), "the bump can itself be bumped");
+    assert_eq!(a.outputs[0], b.outputs[0], "the destination output is unchanged");
+    assert_eq!(b.outputs[1].value, a.outputs[1].value - (3 * FEE_RATE * vsize - old_fee), "the higher fee comes out of change");
+    assert_ne!(a.txid(), b.txid());
+    assert_eq!((market.candidate_revision, market.operation_family_id.clone()), (2, original.operation_family_id.clone()));
+    assert_eq!(fx.verify(&market).unwrap().claims.resources, fx.verify(&original).unwrap().claims.resources, "same claimed input set");
+    // It signs and assembles like any candidate.
+    let signed = BitcoinAdapter.assemble_signed_transaction(&market, &fx.key, &fx.sign(&market)).unwrap();
+    BitcoinAdapter.verify_signed_transaction(&signed, &market, &fx.key).unwrap();
+    // A bump of the bump (revision 3) pays more again.
+    let mut third = bump_ctx(&fx, 3 * FEE_RATE);
+    third.candidate_id = CandidateId::unchecked("btc-cand-1-r3");
+    third.candidate_revision = 3;
+    let third = BitcoinAdapter.build_fee_replacement(&third, &market).unwrap();
+    assert_eq!(fee_and_vsize(&fx, &third).0, 3 * FEE_RATE * vsize + vsize);
+}
+
+#[test]
+fn fee_bump_gives_dust_change_to_the_fee_and_refuses_when_inputs_cannot_pay() {
+    let fx = fixture();
+    let original = fx.build();
+    let (old_fee, _) = fee_and_vsize(&fx, &original);
+    let change = psbt_of(&original).tx.outputs[1].value;
+    // A rate that leaves change below dust drops the change output; the fee is all the rest.
+    let no_change_vsize = max_vsize(1, &[&dest_script()]);
+    let mut ctx = bump_ctx(&fx, (change + old_fee - 100) / max_vsize(1, &[&dest_script(), &fx.desc.script_pubkey()]));
+    ctx.intent.constraints.max_network_fee_base_units = Amount(u128::MAX);
+    let mut fx2 = fixture();
+    fx2.intent.constraints.max_network_fee_base_units = Amount(u128::MAX);
+    let bumped = BitcoinAdapter.build_fee_replacement(&ctx, &original).unwrap();
+    let tx = psbt_of(&bumped).tx;
+    assert_eq!(tx.outputs.len(), 1);
+    assert_eq!(fee_and_vsize(&fx2, &bumped).0, UTXO_A - AMOUNT as u64);
+    assert!(UTXO_A - AMOUNT as u64 >= no_change_vsize * INCREMENTAL_RELAY_FEE_RATE + old_fee);
+    // A rate the inputs cannot pay is refused; adding an input is not a fee bump.
+    let mut ctx = bump_ctx(&fx, UTXO_A);
+    ctx.intent.constraints.max_network_fee_base_units = Amount(u128::MAX);
+    let e = BitcoinAdapter.build_fee_replacement(&ctx, &original).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BudgetExceeded);
+    assert!(e.detail.contains("input set"), "{e}");
+}
+
+#[test]
+fn fee_bump_refuses_another_family_a_reused_revision_a_spent_input_and_a_fee_above_the_intent() {
+    let fx = fixture();
+    let original = fx.build();
+    // Another family or intent.
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.operation_family_id = OperationFamilyId::unchecked("other-family");
+    assert_eq!(code(BitcoinAdapter.build_fee_replacement(&ctx, &original)), ErrorCode::ScopeMismatch);
+    // The same id, or a revision that does not increase.
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.candidate_id = original.candidate_id.clone();
+    assert_eq!(code(BitcoinAdapter.build_fee_replacement(&ctx, &original)), ErrorCode::InvalidRequest);
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.candidate_revision = 1;
+    assert_eq!(code(BitcoinAdapter.build_fee_replacement(&ctx, &original)), ErrorCode::InvalidRequest);
+    // An input that is no longer a confirmed wallet output in the fresh evidence.
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.evidence.items.remove(&utxo_key(&outpoint_a()));
+    assert!(BitcoinAdapter.build_fee_replacement(&ctx, &original).is_err());
+    // A fee the intent does not allow.
+    let ctx = bump_ctx(&fx, 1_000);
+    assert_eq!(code(BitcoinAdapter.build_fee_replacement(&ctx, &original)), ErrorCode::BudgetExceeded);
+    // A candidate that is not this intent's transfer (another amount).
+    let mut other = fixture();
+    other.intent.operation = IntentOperation::AssetTransfer {
+        asset_id: other.asset.asset_id.clone(),
+        amount_base_units: Amount(90_000),
+        destination_id: other.destination.destination_id.clone(),
+        destination_version: other.destination.version,
+    };
+    let foreign = other.build();
+    assert_eq!(code(BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, FEE_RATE), &foreign)), ErrorCode::UnverifiableTransaction);
+}
+
+// ---------------------------------------------------------------------------
 // A37: bounded rejection of garbage
 // ---------------------------------------------------------------------------
 

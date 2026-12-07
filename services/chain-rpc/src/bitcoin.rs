@@ -345,8 +345,47 @@ impl BitcoinRpcClient {
     /// view. A coinbase output is left out until [`coinbase_spendable`]
     /// says a transaction in the next block may spend it.
     pub fn build_evidence(&self, scripts: &[Vec<u8>], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.fee_bump_evidence(scripts, &[], commitment)
+    }
+
+    /// [`Self::build_evidence`] for a BIP-125 fee bump: also one `utxo:`
+    /// item for each outpoint in `replaced` (the inputs of the transaction
+    /// being replaced) that is confirmed at the view and not spent by a
+    /// confirmed transaction. Esplora's `/address/:a/utxo` leaves out
+    /// outputs already spent in its mempool, which is exactly where the
+    /// stuck transaction spends them; a mempool spend does not consume an
+    /// output, so the replacement may spend it again.
+    ///
+    /// Use: pass the result to
+    /// `oic_adapter_bitcoin::BitcoinAdapter::build_fee_replacement`. An
+    /// input spent by a confirmed transaction is left out, so the bump
+    /// fails rather than signing over a consumed input. The test
+    /// `bitcoin_live_fee_bump_replacement_accepted_with_txids` in
+    /// `tests/bitcoin_fee_bump.rs` uses it.
+    pub fn fee_bump_evidence(&self, scripts: &[Vec<u8>], replaced: &[OutPoint], commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.view(commitment)?;
         let mut items = self.base_items()?;
+        for o in replaced {
+            let display = txid_display(&o.txid);
+            let tx = self.rest.json(&format!("/tx/{display}"))?;
+            let status = &tx["status"];
+            if status["confirmed"].as_bool() != Some(true) || u64_field(status, "block_height")? > view.height {
+                continue;
+            }
+            let height = u64_field(status, "block_height")?;
+            let confirmations = view.height - height + 1;
+            let is_coinbase = tx["vin"][0]["is_coinbase"].as_bool().ok_or_else(|| OicError::stale_evidence("Esplora field `is_coinbase` is missing"))?;
+            if is_coinbase && !coinbase_spendable(confirmations) {
+                continue;
+            }
+            let spend = self.rest.json(&format!("/tx/{display}/outspend/{}", o.vout))?;
+            if spend["spent"].as_bool() == Some(true) && spend["status"]["confirmed"].as_bool() == Some(true) {
+                continue;
+            }
+            let out = &tx["vout"][o.vout as usize];
+            let e = UtxoEvidence { value: u64_field(out, "value")?, script_pubkey: Bytes(hex_field(out, "scriptpubkey")?), height, confirmations };
+            items.insert(utxo_key(o), canon(&e)?);
+        }
         let mut coinbase: BTreeMap<String, bool> = BTreeMap::new();
         for script in scripts {
             let address = script_to_address(script, self.cfg.network.address_network())?;

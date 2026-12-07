@@ -745,6 +745,10 @@ impl Transition<'_> {
             let evm: Vec<&NativeResource> = resources.iter().copied().filter(|r| matches!(r, NativeResource::EvmNonce { .. })).collect();
             let claim_mode = match evm.as_slice() {
                 [only] => ExposureClaimMode::MutuallyExclusiveWithFamily { resource: (*only).clone() },
+                // `resources` is sorted and deduplicated: equal sets compare equal.
+                [] if !resources.is_empty() && resources.iter().all(|r| matches!(r, NativeResource::BitcoinUtxo { .. })) => {
+                    ExposureClaimMode::MutuallyExclusiveInputSet { inputs: resources.iter().map(|r| (*r).clone()).collect() }
+                }
                 _ => ExposureClaimMode::Additive,
             };
             let reservation = Reservation {
@@ -878,8 +882,7 @@ impl Transition<'_> {
                 if id == &req.reservation_id || other.reservation.operation_family_id != fam_id {
                     continue;
                 }
-                let exclusive = matches!((&rec.claim_mode, &other.claim_mode),
-                    (ExposureClaimMode::MutuallyExclusiveWithFamily { resource: a }, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: b }) if a == b);
+                let exclusive = rec.claim_mode.excludes(&other.claim_mode);
                 match &other.state {
                     ReservationState::Released { .. } if !exclusive => {
                         return Err(err(ErrorCode::IssuanceUncertain, "a non-exclusive sibling may already be issued; invalidation evidence required"));
@@ -1168,13 +1171,13 @@ impl Transition<'_> {
                         r.state = ReservationState::Settled { issuance_id, success: execution_success, fee_paid };
                         r.candidate_lifecycle = l;
                     }
-                    // The nonce is consumed: mutually exclusive siblings can never execute.
-                    if let ExposureClaimMode::MutuallyExclusiveWithFamily { resource } = &rec.claim_mode {
+                    // The nonce or the inputs are consumed: mutually exclusive siblings can never execute.
+                    if rec.claim_mode != ExposureClaimMode::Additive {
                         for (id, other) in st.reservations.iter_mut() {
                             if id == &rid || &other.reservation.operation_family_id != family_id || !other.state.is_active() {
                                 continue;
                             }
-                            if matches!(&other.claim_mode, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: r } if r == resource) {
+                            if rec.claim_mode.excludes(&other.claim_mode) {
                                 let issued = match &other.state {
                                     ReservationState::Released { issuance_id } => Some(issuance_id.clone()),
                                     _ => None,

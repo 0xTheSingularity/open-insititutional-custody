@@ -198,7 +198,8 @@ pub fn build(adapter: &dyn ChainAdapter, inputs: &BuildInputs) -> OicResult<Buil
 /// and family, with fresh evidence, a new `candidate_id`, and a
 /// `candidate_revision` above `replaced.candidate_revision`. The adapter's
 /// `ChainAdapter::build_fee_replacement` produces a candidate that spends
-/// the same native resource (EVM: sender and nonce), so the authority
+/// the same native resource (EVM: sender and nonce; Bitcoin: the same set
+/// of inputs), so the authority
 /// treats the two as mutually exclusive and releases the replacement while
 /// the earlier one is still possibly issued. The result goes through the
 /// same verification, approval package, and policy path as a first build;
