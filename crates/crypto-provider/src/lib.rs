@@ -380,6 +380,18 @@ pub trait CryptoProvider: Send + Sync {
         Err(OicError::unsupported("backend does not support a user party"))
     }
 
+    /// The address key `X_u` of a user registered under the network key
+    /// `network_key_id` (scheme `user.scheme`).
+    ///
+    /// Use: a signer calls it after loading the network key, builds the
+    /// user's descriptor with [`user_key_descriptor`], and from then on
+    /// verifies envelopes for that descriptor (`oic_signer::Signer::load_user_key`).
+    /// The default returns [`ErrorCode::UnsupportedCapability`]; FROST
+    /// Ed25519 implements it and returns `NotFound` for an unregistered user.
+    fn user_address_key(&self, _network_key_id: &KeyId, _user: &UserKeyId) -> OicResult<PublicKey> {
+        Err(OicError::unsupported("backend holds no user-share keys"))
+    }
+
     /// Feed one authenticated peer message. The backend MUST consume its
     /// one-time record via `ledger` before returning a step that reveals a
     /// signature share.

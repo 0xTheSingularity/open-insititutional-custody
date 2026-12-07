@@ -479,7 +479,11 @@ async fn post_approval(api: &axum::Router, token: &str, command: &Command) -> ax
 /// `SIGNATURE_OBSERVED`. Signer cores relay MPC rounds over channel 20.
 /// Every submission goes through `Submitter::submit_until`, which resubmits
 /// until the effect is finalized, so the test starts submitting as soon as
-/// the paths are ready, with no settling delay.
+/// the paths are ready, with no settling delay. It then continues through
+/// step 8: a gateway whose observation sequence another gateway took
+/// resubmits at the next one (PR #51 finding 3), the unchanged broadcaster
+/// reaches `FINALIZED_SUCCESS` through `settle::D2Lifecycle`, and a lying
+/// observer's contradicting attestation is ordered as equivocation evidence.
 #[test]
 fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
     struct Cleanup(std::path::PathBuf);
@@ -626,6 +630,48 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
             }
             println!("D2 lifecycle Reserve -> Release -> FROST -> RecordSignature finalized on all replicas from a gateway submission");
 
+            // PR #51 finding 3: another gateway takes this family's next
+            // observation sequence while this gateway's finalized view still
+            // lags behind it. The lagging gateway's observation is refused at
+            // that sequence; once its view catches up it must see that the
+            // slot holds the other observation and resubmit at the next one,
+            // not report success for an observation that was never ordered.
+            let family = body.operation_family_id.clone();
+            let tx_id = signed.signed.chain_tx_id.clone();
+            let submitted_by = |source: &str| ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked(source), at: now() };
+            let (theirs, ours) = (submitted_by("other-gateway"), submitted_by("lagging-gateway"));
+            let identity = |observation: &ChainObservation| oic_replicated_authority::observation_identity(&body.candidate_id, observation).unwrap();
+            let (lag, lagging_view) = tokio::sync::watch::channel(progress.borrow().clone());
+            let lagging = Arc::new(D2Lifecycle::new(
+                Submitter::Gateway(client.clone()), lagging_view, vec![], fixture.executor.registry.settlement.clone().unwrap(),
+                Arc::new(MemorySubmissionStore::new()), Duration::from_secs(60),
+            ).unwrap());
+            let other_family = family.clone();
+            Submitter::Gateway(client.clone())
+                .submit_until(
+                    vec![Command::RecordObservation { family_id: family.clone(), candidate_id: body.candidate_id.clone(), sequence: 1, observation: theirs.clone(), attestations: vec![] }],
+                    &progress,
+                    move |state| state.observations.get(&other_family).is_some_and(|log| log.applied() >= 1),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            let (racer, race_family, race_candidate, race_observation) = (lagging.clone(), family.clone(), body.candidate_id.clone(), ours.clone());
+            let racing = tokio::task::spawn_blocking(move || racer.record_observation(&race_family, &race_candidate, race_observation));
+            sleep(Duration::from_secs(3)).await;
+            let mut replica_view = progress.clone();
+            let catch_up = tokio::spawn(async move {
+                loop {
+                    let snapshot = replica_view.borrow_and_update().clone();
+                    if lag.send(snapshot).is_err() || replica_view.changed().await.is_err() { break; }
+                }
+            });
+            assert_eq!(racing.await.unwrap().unwrap(), LifecycleState::Submitted);
+            catch_up.abort();
+            let entries = progress.borrow().state.observations[&family].entries.clone();
+            assert_eq!(entries, vec![identity(&theirs), identity(&ours)], "the lagging gateway's observation was ordered at the next sequence");
+            println!("a gateway whose observation sequence was taken by another gateway resubmitted at the next sequence");
+
             // RFC 0003 §5 step 8 in D2 (gap 0003-02): the unchanged broadcaster
             // hands the signed bytes to the chain and orders what it sees
             // through the D2 committee. Three pinned observers read the chain
@@ -647,7 +693,6 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
             let store: Arc<dyn SubmissionStore> = Arc::new(MemorySubmissionStore::new());
             let trust = fixture.executor.registry.settlement.clone().unwrap();
             let lifecycle = Arc::new(D2Lifecycle::new(Submitter::Gateway(client.clone()), progress.clone(), observers, trust.clone(), store.clone(), Duration::from_secs(60)).unwrap());
-            let family = body.operation_family_id.clone();
             let (chain, sim2, lifecycle2, family2, candidate, profile2, adapter2) =
                 (clients[0].clone(), sim.clone(), lifecycle.clone(), family.clone(), materials.candidate.clone(), profile.clone(), adapter.clone());
             tokio::task::spawn_blocking(move || {
@@ -664,7 +709,7 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
             for state in replicas.iter().map(|host| host.runtime().progress.borrow().state.clone()).chain([progress.borrow().state.clone()]) {
                 let record = &state.authority.reservations[&body.budget_reservation_id];
                 assert!(matches!(record.state, ReservationState::Settled { success: true, .. }), "settled on every replica");
-                assert_eq!(state.observations[&family].applied, 3, "Submitted, Included, Finalized, each once");
+                assert_eq!(state.observations[&family].applied(), 5, "two racing Submitted, then the broadcaster's Submitted, Included, Finalized, each once");
                 assert_eq!(state.observations[&family].settlements.len(), 3, "all three observers attested finality");
                 assert!(state.authority.ledger.iter().any(|entry| entry.amount == *amount_base_units), "settled outflow charged like D1");
             }
@@ -697,7 +742,7 @@ fn gateway_drives_the_d2_lifecycle_through_replica_submission() {
                 let [evidence] = state.observer_equivocations.as_slice() else { panic!("one equivocation expected") };
                 assert_eq!(evidence.verify(&trust, &signer::inst(), &signer::env_id()).unwrap(), support::common::observer_id(2));
                 assert!(matches!(state.authority.reservations[&body.budget_reservation_id].state, ReservationState::Settled { success: true, .. }));
-                assert_eq!(state.observations[&family].applied, 3, "the lie was never ordered");
+                assert_eq!(state.observations[&family].applied(), 5, "the lie was never ordered");
             }
             println!("observer-2's contradicting finality attestation ordered as equivocation evidence; family quarantined on every replica");
 

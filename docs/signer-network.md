@@ -232,12 +232,22 @@ the execution registry:
    `oic_service_broadcaster::ChainBroadcaster::new`. Call the broadcaster from a
    blocking thread. Its `submit`, `poll` and `resolve_unknown` work as in D1;
    each observation becomes a `Command::RecordObservation` with the family's
-   next sequence number, resubmitted until finalized.
+   next sequence number, resubmitted until finalized. Finalized state keeps the
+   identity of the observation applied at each sequence
+   (`ObservationLog::entries`), so when another gateway took the sequence first,
+   `D2Lifecycle` resubmits at the next one instead of reporting success.
 
 Every replica checks the sequence number (a resubmitted copy never applies
 twice), that a transaction-naming observation names the transaction
 `RecordSignature` ordered, and, for settling observations, the observer quorum
-and the profile's finality commitment. It then runs the same
+and the profile's finality commitment. Observers agree on a `Finalized`
+settlement when its transaction, inclusion block, result and fee agree
+(`same_settlement`); the read-time `effects_hash` may differ, because the EVM
+adapter hashes a receipt that includes its growing confirmation count. A
+`DefinitivelyInvalidated` observation needs every attestation to list the
+target's ordered signed-transaction hash in `proven_transactions`, so a proof
+over an expired sibling cannot release a live replacement; before
+`RecordSignature` is ordered no invalidation applies. It then runs the same
 `record_observation` transition as D1, so ledger entries, fee attribution and
 sibling invalidation match D1. `Submitted`, `Included`, `Reorged` and `Conflict`
 only move the lifecycle or quarantine the family and need no attestations.
@@ -251,13 +261,20 @@ verify the pair (`ObserverEquivocation::verify` works offline), keep it once in
 ```sh
 cargo test -p oic-replicated-authority --test contracts d2_settles_only_on_an_observer_quorum_like_d1 --locked
 cargo test -p oic-replicated-authority --test contracts observer_equivocation_is_ordered_attributable_evidence --locked
+cargo test -p oic-replicated-authority --test contracts finalized_observations_read_at_different_heights_are_one_settlement --locked
+cargo test -p oic-replicated-authority --test contracts invalidation_settles_only_when_the_target_signature_was_proven --locked
+cargo test -p oic-service-signer-net --test settle --locked
 cargo test -p oic-service-signer-net --test finalized gateway_drives_the_d2_lifecycle_through_replica_submission --locked
 ```
 
 Still open: observers run in-process with the gateway's broadcaster; there is no
 peer-wire request for remote observer attestations. Settlement trusts the pinned
 observers' chain providers, not a light client. Replicated state keeps observer
-equivocations, but the witness export does not list them separately.
+equivocations, but the witness export does not list them separately. Two
+observers must name the same invalidation reason and state, so invalidation
+proofs read at different heights do not form a quorum. A candidate whose
+signature was never ordered cannot be invalidated in D2, so its exposure stays
+reserved (fail closed).
 
 ## Witnesses and equivocation evidence
 

@@ -218,7 +218,9 @@ impl ControlClient for SignerClient {
 
 fn opened_refs(control: &SessionControl) -> Option<&MaterialRefs> {
     match control {
-        SessionControl::Open { materials, .. } | SessionControl::OpenFinalized { materials, .. } => Some(materials),
+        SessionControl::Open { materials, .. } | SessionControl::OpenFinalized { materials, .. } | SessionControl::OpenUser { materials, .. } => {
+            Some(materials)
+        }
         _ => None,
     }
 }
@@ -249,7 +251,8 @@ fn request_id(control: &SessionControl) -> u64 {
         | SessionControl::ReleaseFinalized { request_id, .. }
         | SessionControl::Aggregate { request_id, .. }
         | SessionControl::Abort { request_id, .. }
-        | SessionControl::Status { request_id, .. } => *request_id,
+        | SessionControl::Status { request_id, .. }
+        | SessionControl::OpenUser { request_id, .. } => *request_id,
     }
 }
 

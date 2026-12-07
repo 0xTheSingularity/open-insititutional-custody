@@ -167,6 +167,22 @@ pub enum SessionControl {
         /// The session to query.
         session_id: SigningSessionId,
     },
+    /// Open a super wallet user-key session (not audited; never use with
+    /// real funds). Like `Open`, plus `user_commitment`: the payload of the
+    /// user party's public round-1 message (its FROST commitment, protocol
+    /// `frost-ed25519-user/1`), which the core feeds to its own signer and
+    /// counts toward the signing package. The core answers
+    /// `SessionResult::Round1` with its own round-1 payload for the user.
+    /// Every user-key session opens this way; a core refuses `Open` and
+    /// `OpenFinalized` for a user key, so no control reaches signing for a
+    /// user key without the user side. Sent by
+    /// `oic_service_signer_core::remote::RemoteSigner::open_user_session`.
+    OpenUser {
+        request_id: u64,
+        envelope: AuthorizationEnvelope,
+        materials: MaterialRefs,
+        user_commitment: Bytes,
+    },
 }
 
 /// Class C replies. A core may expose Share/Complete only after its release gate
@@ -194,6 +210,10 @@ pub enum SessionResult {
     Complete(SignatureBytes),
     /// The session was aborted.
     Aborted,
+    /// Reply to `SessionControl::OpenUser`: this core's public round-1
+    /// payload (FROST commitment and identity-key co-sign attestation) for
+    /// the user party.
+    Round1(Bytes),
 }
 
 // Even Class C controls/results are not safe for logs or crash reports.

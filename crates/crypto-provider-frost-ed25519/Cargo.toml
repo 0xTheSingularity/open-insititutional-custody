@@ -21,9 +21,11 @@ curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 bs58 = { workspace = true }
 oic-webauthn = { workspace = true }
+oic-at-rest = { workspace = true }
+oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 
 [dev-dependencies]
-oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
+tempfile = { workspace = true }
 rand = { workspace = true }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
 base64 = "0.22"

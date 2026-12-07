@@ -4570,6 +4570,7 @@ dependencies = [
 name = "oic-crypto-provider"
 version = "0.1.0"
 dependencies = [
+ "bs58",
  "oic-domain-types",
  "serde",
  "sha2 0.10.9",
@@ -4630,6 +4631,7 @@ dependencies = [
  "ed25519-dalek",
  "frost-core",
  "frost-ed25519",
+ "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
@@ -4642,6 +4644,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4666,6 +4669,7 @@ dependencies = [
  "bincode",
  "bitcoin",
  "cosmos-sdk-proto",
+ "curve25519-dalek 4.1.3",
  "ed25519-dalek",
  "hex",
  "jsonschema",
@@ -4684,6 +4688,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-crypto-provider-dev",
+ "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
  "oic-one-time-state-ledger",
  "oic-policy-kernel",
@@ -4866,6 +4871,7 @@ dependencies = [
  "oic-service-reconciler",
  "oic-signer",
  "parking_lot",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -4972,11 +4978,13 @@ dependencies = [
 name = "oic-service-coordinator"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-chain-simulator",
@@ -4990,9 +4998,13 @@ dependencies = [
  "oic-service-authority-rpc",
  "oic-service-builder",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "parking_lot",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]

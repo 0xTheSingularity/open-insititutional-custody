@@ -38,6 +38,20 @@ pub trait SignerEndpoint: Send + Sync {
         Err(OicError::unsupported("endpoint does not exchange peer messages"))
     }
 
+    /// Open a super wallet user session at a core that exchanges MPC rounds
+    /// with its peers itself ([`Self::exchanges_peer_messages`]): hand it the
+    /// user party's public round-1 message `user_round1`, and return the
+    /// core's own public round-1 message (its commitment and identity-key
+    /// attestation), which the coordinator relays to the user.
+    ///
+    /// Only the coordinator calls it, for user-key jobs whose validators are
+    /// networked; nonces never travel. The default refuses
+    /// (`UnsupportedCapability`); `oic_service_signer_core::remote::RemoteSigner`
+    /// implements it over `SessionControl::OpenUser`.
+    fn open_user_session(&self, _envelope: &AuthorizationEnvelope, _materials: &SigningMaterials, _now: UnixSeconds, _user_round1: &PeerMessage) -> OicResult<PeerMessage> {
+        Err(OicError::unsupported("endpoint cannot open a user session with a relayed user round-1 message"))
+    }
+
     /// Deliver one peer or coordinator message.
     fn receive(&self, session_id: &SigningSessionId, message: &PeerMessage) -> OicResult<ProtocolStep>;
 

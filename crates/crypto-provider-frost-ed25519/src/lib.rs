@@ -103,6 +103,9 @@
 
 mod seal;
 pub mod user_share;
+mod user_state;
+
+pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
 
 use frost_ed25519 as frost;
 use frost::keys::dkg;
@@ -283,6 +286,8 @@ pub struct FrostEd25519Provider {
     identity: Mutex<Option<ed25519_dalek::SigningKey>>,
     peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
+    user_store: Mutex<Option<user_state::UserStateFile>>,
 }
 
 impl FrostEd25519Provider {
@@ -302,6 +307,7 @@ impl FrostEd25519Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            user_store: Mutex::new(None),
         })
     }
 
@@ -850,6 +856,13 @@ impl CryptoProvider for FrostEd25519Provider {
         signer_generation: Epoch,
     ) -> OicResult<ProtocolStep> {
         self.start_user_session(session_id, key_id, payload, participants, user, ledger, signer_generation)
+    }
+
+    /// `X_u` of a user registered with [`FrostEd25519Provider::register_user`]
+    /// under `network_key_id`; `NotFound` otherwise, `UnsupportedCapability`
+    /// for a scheme other than `Ed25519Pure`.
+    fn user_address_key(&self, network_key_id: &KeyId, user: &UserKeyId) -> OicResult<PublicKey> {
+        self.registered_address_key(network_key_id, user)
     }
 
     fn advance_protocol(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {

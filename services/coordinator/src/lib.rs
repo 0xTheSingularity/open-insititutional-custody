@@ -39,6 +39,21 @@
 //!    [`AuthorityEndpoint::record_signature`] (locally or over channel 12).
 //!    Lifecycle `SIGNATURE_OBSERVED`, at the authority and in the local log.
 //!
+//! ## Super wallet user keys (not audited; never use with real funds)
+//!
+//! For a user key (`oic_crypto_provider::user_key_descriptor`) the job's
+//! participant set must hold the user party `sw-user:<root>` and at least
+//! `t` validators; [`FrostEd25519UserDriver`] refuses anything else before
+//! reservation. The user party is a [`UserSignerEndpoint`], which needs the
+//! user's passkey approval of that exact session. With in-process
+//! validators every message goes through the driver; with networked
+//! validators the user's public round-1 message travels in each core's open
+//! request ([`SignerEndpoint::open_user_session`]) and each core's round-1
+//! message comes back to the user. Either way the [`Issuance`] carries a
+//! [`UserCoSign`]: the validators' identity-attested round-1 commitments and
+//! the signing package, which `CoSignRecord::verify` checks against the
+//! roster's identity keys.
+//!
 //! ## Failure semantics (§5.4, §12.2)
 //!
 //! * Any failure before `release` succeeds: every opened session is
@@ -82,14 +97,17 @@
 mod driver;
 mod endpoint;
 mod store;
+mod user;
 
 pub use driver::*;
 pub use endpoint::*;
 pub use store::*;
+pub use user::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile, VerifiedSignedTransaction};
 use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest, SignatureObservation};
-use oic_crypto_provider::ProtocolStep;
+use oic_crypto_provider::{user_key_network, user_participant_id, ProtocolStep, UserKeyId};
+use oic_crypto_provider_frost_ed25519::user_share::{CoSignRecord, USER_PROTOCOL_VERSION};
 use oic_domain_types::*;
 use oic_policy_kernel::{policy_hash, Decision};
 use oic_service_authority_rpc::AuthorityEndpoint;
@@ -135,7 +153,7 @@ pub struct SigningJob {
     pub issuance_deadline: UnixSeconds,
 }
 
-/// A completed issuance.
+/// A completed issuance: returned by [`SigningCoordinator::execute`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Issuance {
     /// The complete envelope every signer verified.
@@ -146,6 +164,25 @@ pub struct Issuance {
     pub issuance_record: IssuanceRecord,
     /// The adapter-verified signed transaction, ready for the broadcaster.
     pub signed: VerifiedSignedTransaction,
+    /// For a super wallet user key: which validators co-signed with the
+    /// user; `None` for every other key.
+    #[serde(default)]
+    pub co_sign: Option<UserCoSign>,
+}
+
+/// Who co-signed one super wallet user session (not audited; never use
+/// with real funds): the validators' identity-attested round-1 commitments
+/// and the FROST signing package that produced the signature.
+///
+/// Use: `record.verify(&identities, &signing_package)` with the roster's
+/// validator identity keys returns the validators that took part and fails
+/// if any attestation, commitment or package participant does not match.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserCoSign {
+    /// The validators' identity-attested round-1 commitments.
+    pub record: CoSignRecord,
+    /// The serialized FROST signing package the signature was produced from.
+    pub signing_package: Bytes,
 }
 
 /// Existing in-process authority API, preserved for API/broadcaster callers.
@@ -220,6 +257,22 @@ fn with_note(mut e: OicError, note: Option<String>) -> OicError {
 
 /// Rolling limits the authority derives for `claims` under `rule`: every
 /// asset outflow in the rule's asset scope gets every rolling limit.
+/// The co-sign record of a user session from its round-1 messages and the
+/// package the driver built for it.
+fn co_sign(
+    session_id: &SigningSessionId,
+    network: &KeyId,
+    party: &oic_crypto_provider::UserParty,
+    payload: &NativeSigningPayload,
+    round1: &Round1,
+    round2: &[Delivery],
+) -> OicResult<UserCoSign> {
+    let messages: Vec<_> = round1.values().flatten().cloned().collect();
+    let record = CoSignRecord::collect(session_id, network, party, payload.message_or_digest.as_slice(), &messages)?;
+    let signing_package = round2.first().map(|d| d.message.payload.clone()).ok_or_else(|| OicError::internal("the driver built no signing package"))?;
+    Ok(UserCoSign { record, signing_package })
+}
+
 fn exposure_limits(rule: &PolicyRule, claims: &ResourceClaims) -> Vec<(AssetId, ExposureLimit)> {
     let assets: BTreeSet<&AssetId> = claims.asset_outflows.iter().map(|o| &o.asset_id).collect();
     let mut out = Vec::new();
@@ -451,8 +504,15 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 .iter()
                 .map(|p| self.signers.get(p).cloned().map(|e| (p.clone(), e)).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no signer endpoint for participant {p}"))))
                 .collect::<OicResult<Vec<_>>>()?;
-            if endpoints.iter().any(|(_, e)| e.exchanges_peer_messages()) && endpoints.iter().any(|(_, e)| !e.exchanges_peer_messages()) {
+            // A user key's user party is always local to the coordinator;
+            // only the validators may exchange rounds over the network.
+            let user = user_key_network(key).map(|_| UserKeyId::parse(&key.key_id).map(|u| user_participant_id(&u.root_id))).transpose()?;
+            let validators = || endpoints.iter().filter(|(p, _)| Some(p) != user.as_ref());
+            if validators().any(|(_, e)| e.exchanges_peer_messages()) && validators().any(|(_, e)| !e.exchanges_peer_messages()) {
                 return Err(OicError::unsupported("mixed local and peer-network protocol drivers"));
+            }
+            if endpoints.iter().any(|(p, e)| Some(p) == user.as_ref() && e.exchanges_peer_messages()) {
+                return Err(OicError::unsupported("the user party must be a local endpoint"));
             }
             let session_id = SigningSessionId::new(format!("sess-{}", uuid::Uuid::new_v4())).ok_or_else(|| OicError::internal("session id"))?;
             let body = envelope_body(built, adapter.as_ref(), &job.profile, job.grants.clone(), session_id, job.participant_set.clone(), job.issuance_deadline)?;
@@ -504,8 +564,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
         // 4. Sessions, round 1, share-round delivery (buffered by signers).
         let materials = signing_materials(&built.package);
-        let pre = self.pre_release(&envelope, &materials, &payload, driver.as_ref(), &endpoints, &mut opened);
-        let transcript = match pre.and_then(|t| self.record(&jr, LifecycleState::Authorized, None, None, None).map(|_| t)) {
+        let pre = self.pre_release(&envelope, &materials, &payload, built, driver.as_ref(), &endpoints, &mut opened);
+        let (transcript, co_sign) = match pre.and_then(|t| self.record(&jr, LifecycleState::Authorized, None, None, None).map(|_| t)) {
             Ok(t) => t,
             Err(e) => return Err(self.abort_before_issuance(&jr, &opened, e)),
         };
@@ -555,7 +615,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 Ok(signed)
             });
         match post {
-            Ok(signed) => Ok(Issuance { envelope, release_receipt, issuance_record, signed }),
+            Ok(signed) => Ok(Issuance { envelope, release_receipt, issuance_record, signed, co_sign }),
             Err(e) => {
                 let err = uncertain(&jr.reservation_id, &jr.session_id, &e);
                 let appended = self.record(&jr, LifecycleState::IssuanceUnknown, Some(issuance_record.issuance_id.clone()), None, Some(e));
@@ -567,19 +627,28 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// Open every session, relay round 1, and deliver the share-round
     /// messages. Every endpoint whose session opened is pushed to `opened`.
     /// Returns every message delivered (the public transcript that
-    /// [`BackendDriver::attribute`] reads; empty for networked endpoints).
+    /// [`BackendDriver::attribute`] reads; empty for networked endpoints)
+    /// and, for a user key, the co-sign record of the session.
+    #[allow(clippy::too_many_arguments)]
     fn pre_release(
         &self,
         envelope: &AuthorizationEnvelope,
         materials: &oic_signer::SigningMaterials,
         payload: &NativeSigningPayload,
+        built: &BuiltCandidate,
         driver: &dyn BackendDriver,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
         opened: &mut Vec<Arc<dyn SignerEndpoint>>,
-    ) -> OicResult<Vec<oic_crypto_provider::PeerMessage>> {
+    ) -> OicResult<(Vec<oic_crypto_provider::PeerMessage>, Option<UserCoSign>)> {
         let session_id = &envelope.body.signer_session_id;
         let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
+        let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
         let now = self.clock.now();
+        let user = oic_signer::user_party(&envelope.body, &materials.key, &built.verified)?;
+        let networked = endpoints.iter().any(|(_, e)| e.exchanges_peer_messages());
+        if let (Some((network, party)), true) = (&user, networked) {
+            return self.pre_release_networked_user(envelope, materials, network, party, driver, &ctx, endpoints, opened).map(|c| (Vec::new(), Some(c)));
+        }
         let mut round1 = Round1::new();
         for (p, ep) in endpoints {
             let step = ep.open_session(envelope, materials, now)?;
@@ -591,17 +660,21 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             };
             round1.insert(p.clone(), msgs);
         }
-        if endpoints.iter().all(|(_, e)| e.exchanges_peer_messages()) {
+        if networked {
             if round1.values().any(|messages| !messages.is_empty()) {
                 return Err(OicError::internal("network endpoint exposed an MPC round"));
             }
             for (_, ep) in endpoints {
                 ep.await_prepared(session_id)?;
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
-        let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(driver.round2(&ctx, &round1)?).collect();
+        let round2 = driver.round2(&ctx, &round1)?;
+        let co_sign = match &user {
+            Some((network, party)) => Some(co_sign(session_id, network, party, payload, &round1, &round2)?),
+            None => None,
+        };
+        let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(round2).collect();
         let mut delivered = 0usize;
         let mut transcript = Vec::new();
         while let Some(d) = queue.pop_front() {
@@ -617,7 +690,62 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             transcript.push(d.message);
         }
-        Ok(transcript)
+        Ok((transcript, co_sign))
+    }
+
+    /// A user session whose validators are networked cores: the user (a
+    /// local endpoint) opens first; each core opens with the user's public
+    /// round-1 message and returns its own, which go to the user; once
+    /// every core has its signing package, the user gets the same package.
+    #[allow(clippy::too_many_arguments)]
+    fn pre_release_networked_user(
+        &self,
+        envelope: &AuthorizationEnvelope,
+        materials: &oic_signer::SigningMaterials,
+        network: &KeyId,
+        party: &oic_crypto_provider::UserParty,
+        driver: &dyn BackendDriver,
+        ctx: &SessionContext<'_>,
+        endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        opened: &mut Vec<Arc<dyn SignerEndpoint>>,
+    ) -> OicResult<UserCoSign> {
+        let session_id = ctx.session_id;
+        let now = self.clock.now();
+        let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
+        let user_round1 = match user.open_session(envelope, materials, now)? {
+            ProtocolStep::Send(messages) => match <[_; 1]>::try_from(messages) {
+                Ok([m]) => m,
+                Err(_) => return Err(OicError::internal("the user party must emit exactly one round-1 message")),
+            },
+            other => return Err(OicError::internal(format!("the user party answered open_session with {other:?}"))),
+        };
+        opened.push(user.clone());
+        let mut round1 = Round1::from([(party.participant.clone(), vec![user_round1.clone()])]);
+        for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
+            let message = ep.open_user_session(envelope, materials, now, &user_round1)?;
+            opened.push(ep.clone());
+            if message.from != *p || message.key_id != *network || message.protocol_version != USER_PROTOCOL_VERSION {
+                return Err(OicError::internal(format!("{p} returned a round-1 message that is not its own user-session commitment")));
+            }
+            round1.insert(p.clone(), vec![message]);
+        }
+        let round2 = driver.round2(ctx, &round1)?;
+        for (p, messages) in round1.iter().filter(|(p, _)| **p != party.participant) {
+            for m in messages {
+                if user.receive(session_id, m)? != ProtocolStep::Waiting {
+                    return Err(OicError::internal(format!("the user party answered {p}'s round-1 message with output")));
+                }
+            }
+        }
+        for (_, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
+            ep.await_prepared(session_id)?;
+        }
+        for d in round2.iter().filter(|d| d.to == party.participant) {
+            if user.receive(session_id, &d.message)? != ProtocolStep::Waiting {
+                return Err(OicError::internal("the user party answered the signing package before release"));
+            }
+        }
+        co_sign(session_id, network, party, ctx.payload, &round1, &round2)
     }
 
     /// Deliver the authority's release receipt, collect one output per
