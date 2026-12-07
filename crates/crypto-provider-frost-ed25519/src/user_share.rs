@@ -121,8 +121,15 @@ fn scalar_from_bytes(bytes: &[u8]) -> OicResult<Scalar> {
     Option::<Scalar>::from(Scalar::from_canonical_bytes(arr)).ok_or_else(|| OicError::invalid_request("scalar is not canonical"))
 }
 
-/// Decode a public point: canonical encoding, not the identity, prime order.
-fn point_from_bytes(bytes: &[u8]) -> OicResult<EdwardsPoint> {
+/// Decode a public point: exactly 32 bytes, a canonical encoding, not the
+/// identity, and in the prime-order subgroup. Anything else is refused with
+/// `InvalidRequest`.
+///
+/// User points, escrow points, the network key and verifying shares pass
+/// this check before this module uses them. It is public so that a verifier
+/// outside OIC (for example a chain that records registrations) applies the
+/// same rule instead of keeping a copy.
+pub fn point_from_bytes(bytes: &[u8]) -> OicResult<EdwardsPoint> {
     let c = CompressedEdwardsY::from_slice(bytes).map_err(|_| OicError::invalid_request("point must be 32 bytes"))?;
     let p = c.decompress().ok_or_else(|| OicError::invalid_request("point does not decode"))?;
     if p.compress() != c || p.is_identity() || !p.is_torsion_free() {

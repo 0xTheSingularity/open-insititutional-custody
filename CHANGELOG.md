@@ -115,6 +115,9 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (`oic-domain-types`, `oic-canonical-encoding`, `oic-crypto-provider`,
   `oic-crypto-provider-frost-ed25519`, `oic-one-time-state-ledger`,
   `oic-webauthn`) reaches `crypto-bigint` 0.5.5 now.
+- Super wallet: `oic_crypto_provider_frost_ed25519::user_share::point_from_bytes`
+  is public. It is the Ed25519 point check for user points: 32 bytes, a
+  canonical encoding, not the identity, and in the prime-order subgroup.
 
 ## v0.1.3 — 2026-10-22
 
