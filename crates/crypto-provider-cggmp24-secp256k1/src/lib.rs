@@ -47,6 +47,9 @@
 //!    [`CryptoProvider::aggregate`] on one participant. The test
 //!    `two_of_three_signs_for_every_pair` in `tests/cggmp_provider.rs`
 //!    drives the calls directly.
+//! 5. **Sign for a super wallet user**, whose key `X_u = A_u + X_net +
+//!    tau_u*G` needs the user's share and any `t` or more validators: see
+//!    [`user_share`].
 //!
 //! ## What it enforces
 //!
@@ -94,7 +97,8 @@
 //!
 //! ## Wire contract
 //!
-//! * `protocol_version` = [`PROTOCOL_VERSION`].
+//! * `protocol_version` = [`PROTOCOL_VERSION`], or
+//!   [`user_share::USER_PROTOCOL_VERSION`] in a super wallet user session.
 //! * `round` = [`wire::signing_round`] of the payload's message; rounds
 //!   [`wire::ROUND_1B`] and [`wire::ROUND_2`] are point to point (`to` set),
 //!   the others broadcast (`to == None`). The provider refuses any mismatch.
@@ -109,6 +113,7 @@
 //!   session's participant list (envelope order).
 
 mod seal;
+pub mod user_share;
 pub mod wire;
 mod worker;
 
@@ -152,8 +157,9 @@ pub const AUDIT_LABEL: &str = "not audited; never use with real funds";
 /// status, and what the backend does not support.
 pub const SECURITY_NOTE: &str = "NOT AUDITED; NEVER USE WITH REAL FUNDS. Threshold secp256k1 ECDSA via cggmp24 0.7.0 \
 (LFDT-Lockness, num-bigint backend). cggmp24 has no published audit: Kudelski's 2023-09-21 report covered cggmp21 commit \
-d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer, share refresh, recover/replace, or \
-identifiable abort. Requires authenticated broadcast and encrypted point-to-point transport.";
+d2b8494a, before cggmp21 0.1.0. Exactly t signers per network-key session. Super wallet user sessions sign on ad-hoc \
+n-of-n key shares, new usage outside the analysis of the CGGMP24 paper. No trusted dealer, share refresh, recover/replace, \
+or identifiable abort. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-cggmp24-secp256k1-share/v1";
 /// The secp256k1 prehashed schemes an instance can be created for.
@@ -246,10 +252,16 @@ struct Session {
     key_epoch: Epoch,
     generation: Epoch,
     payload: NativeSigningPayload,
+    /// The key the result verifies under: the network key, or a user's `X_u`.
     public_key: PublicKey,
     /// Signing set in envelope order; position = cggmp24 signing index.
     participants: Vec<ParticipantId>,
     roster: BTreeMap<ParticipantId, Epoch>,
+    /// `PeerMessage.protocol_version` of the session's messages.
+    protocol_version: &'static str,
+    /// User sessions: the native nonce slot and operation claimed in the
+    /// ledger before the one-time record is consumed.
+    claim: Option<(NativeNonceSlot, OperationFamilyId)>,
     record_id: String,
     consumed: bool,
     worker: Option<SignWorker>,
@@ -272,6 +284,295 @@ impl Session {
     }
 }
 
+/// Everything a new signing session runs with. The caller has already
+/// checked the payload, the signing set and the key share.
+pub(crate) struct SessionPlan {
+    /// Key id and epoch the session's messages carry.
+    pub(crate) key_id: KeyId,
+    pub(crate) key_epoch: Epoch,
+    pub(crate) generation: Epoch,
+    pub(crate) payload: NativeSigningPayload,
+    pub(crate) digest: [u8; 32],
+    pub(crate) public_key: PublicKey,
+    pub(crate) participants: Vec<ParticipantId>,
+    pub(crate) roster: BTreeMap<ParticipantId, Epoch>,
+    pub(crate) protocol_version: &'static str,
+    pub(crate) claim: Option<(NativeNonceSlot, OperationFamilyId)>,
+    pub(crate) share: Arc<KeyShare<Suite>>,
+    /// This party's position in `participants`.
+    pub(crate) i: u16,
+    /// Each signer's index in `share`, in `participants` order.
+    pub(crate) share_indexes: Vec<u16>,
+    pub(crate) eid: Hash32,
+    /// Key id of the one-time record (allocated at `key_epoch` and `generation`).
+    pub(crate) record_key_id: KeyId,
+}
+
+/// One party's signing sessions and the protocol threads they hold.
+pub(crate) struct SessionTable {
+    sessions: Mutex<BTreeMap<SigningSessionId, Session>>,
+    /// Sessions holding a protocol thread, oldest first.
+    live: Mutex<VecDeque<SigningSessionId>>,
+}
+
+impl SessionTable {
+    pub(crate) fn new() -> Self {
+        SessionTable { sessions: Mutex::new(BTreeMap::new()), live: Mutex::new(VecDeque::new()) }
+    }
+
+    fn record_id(&self, session_id: &SigningSessionId) -> OicResult<String> {
+        self.sessions.lock().get(session_id).map(|s| s.record_id.clone()).ok_or_else(|| not_found(format!("unknown session {session_id}")))
+    }
+
+    fn abort(&self, session_id: &SigningSessionId, reason: &str) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        s.abort(reason.to_string());
+        Ok(())
+    }
+
+    /// Allocate the session's one-time record, start cggmp24 signing and
+    /// return this party's first step. Refuses (`ResourceConflict`) a reused
+    /// session id before the ledger sees anything.
+    pub(crate) fn launch(&self, me: &ParticipantId, session_id: &SigningSessionId, plan: SessionPlan, ledger: &dyn OneTimeStateLedger, mut rng: ChaCha20Rng) -> OicResult<ProtocolStep> {
+        let mut sessions = self.sessions.lock();
+        if sessions.contains_key(session_id) {
+            return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
+        }
+        let record = ledger.allocate(&plan.record_key_id, plan.key_epoch, plan.generation, session_id)?;
+        let SessionPlan { share, i, share_indexes, eid, digest, .. } = plan;
+        let mut worker = Worker::spawn("cggmp24-sign", move |driver| {
+            let eid = ExecutionId::new(&eid.0);
+            let data = PrehashedDataToSign::<Suite>::from_scalar(Scalar::from_be_bytes_mod_order(digest));
+            driver.run(cggmp24::signing(eid, i, &share_indexes, &share).sign_sync(&mut rng, &data));
+        })?;
+        let first = worker.start();
+        let mut s = Session {
+            key_id: plan.key_id,
+            key_epoch: plan.key_epoch,
+            generation: plan.generation,
+            payload: plan.payload,
+            public_key: plan.public_key,
+            participants: plan.participants,
+            roster: plan.roster,
+            protocol_version: plan.protocol_version,
+            claim: plan.claim,
+            record_id: record.record_id,
+            consumed: false,
+            worker: Some(worker),
+            seen: BTreeSet::new(),
+            last_sequence: BTreeMap::new(),
+            next_sequence: 0,
+            next_incoming_id: 0,
+            own_partial: None,
+            state: SessionState::Running,
+        };
+        let step = step(me, session_id, &mut s, first);
+        sessions.insert(session_id.clone(), s);
+        self.admit_live(&mut sessions, session_id);
+        step
+    }
+
+    /// Register `session_id` as holding a thread and stop the oldest
+    /// threads beyond [`MAX_LIVE_SESSIONS`]: a running session is aborted, a
+    /// released one only loses the ability to aggregate here.
+    fn admit_live(&self, sessions: &mut BTreeMap<SigningSessionId, Session>, session_id: &SigningSessionId) {
+        let mut live = self.live.lock();
+        live.retain(|id| sessions.get(id).is_some_and(|s| s.worker.is_some()));
+        live.push_back(session_id.clone());
+        while live.len() > MAX_LIVE_SESSIONS {
+            if let Some(s) = live.pop_front().and_then(|old| sessions.get_mut(&old)) {
+                match s.state {
+                    SessionState::Running => s.abort(format!("evicted: more than {MAX_LIVE_SESSIONS} live sessions")),
+                    _ => s.worker = None,
+                }
+            }
+        }
+    }
+
+    /// [`CryptoProvider::advance_protocol`] for party `me`.
+    pub(crate) fn advance(&self, me: &ParticipantId, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        match &s.state {
+            SessionState::Running => {}
+            SessionState::ShareReleased | SessionState::Aggregated => {
+                return Ok(ProtocolStep::Aborted("session already released its partial signature; its nonce is used".into()))
+            }
+            SessionState::Aborted(r) => return Ok(ProtocolStep::Aborted(format!("session aborted: {r}"))),
+        }
+        if message.session_id != *session_id || message.key_id != s.key_id || message.key_epoch != s.key_epoch {
+            return Err(OicError::scope("peer message session/key/epoch does not match the session"));
+        }
+        if message.protocol_version != s.protocol_version {
+            return Err(OicError::invalid_request(format!("protocol_version must be {}", s.protocol_version)));
+        }
+        if message.from == *me {
+            return Err(OicError::scope("peer message claims to be from this participant"));
+        }
+        let sender = s.index_of(&message.from).ok_or_else(|| OicError::scope(format!("{} is not in this signing set", message.from)))?;
+        if message.round == wire::ROUND_4 {
+            return Err(OicError::invalid_request("round-4 partial signatures are combined by aggregate, not fed to the protocol"));
+        }
+        let p2p = wire::is_p2p_round(message.round);
+        match (&message.to, p2p) {
+            (Some(to), true) if to == me => {}
+            (None, false) => {}
+            _ => return Err(OicError::scope(format!("round {} message has the wrong addressing for this participant", message.round))),
+        }
+        let floor = s.roster.get(&message.from).copied().unwrap_or_default();
+        if message.from_generation < floor {
+            return Err(OicError::scope(format!("message from {} has stale generation {} below roster generation {floor}", message.from, message.from_generation)));
+        }
+        if let Some(last) = s.last_sequence.get(&message.from) {
+            if message.sequence <= *last {
+                return Err(OicError::resource_conflict(format!("non-monotonic sequence {} from {} (last {last})", message.sequence, message.from)));
+            }
+        }
+        if s.seen.contains(&(message.from.clone(), message.round)) {
+            return Err(OicError::resource_conflict(format!("duplicate round-{} message from {}", message.round, message.from)));
+        }
+        let msg: SigningMsg = wire::decode(message.payload.as_slice())?;
+        if wire::signing_round(&msg) != message.round {
+            return Err(OicError::invalid_request(format!("payload is a round-{} message, not round {}", wire::signing_round(&msg), message.round)));
+        }
+        s.seen.insert((message.from.clone(), message.round));
+        s.last_sequence.insert(message.from.clone(), message.sequence);
+
+        // §6.3: durable consumption precedes the input that yields the share.
+        // A user session first binds its native nonce slot to its operation.
+        if message.round == wire::ROUND_3 && !s.consumed {
+            if let Some((slot, operation)) = &s.claim {
+                if let Err(e) = ledger.claim_native_nonce(slot, operation) {
+                    s.abort(format!("native nonce claim refused: {}", e.detail));
+                    return Err(e);
+                }
+            }
+            if let Err(e) = ledger.consume(&s.record_id, sha256(s.payload.message_or_digest.as_slice())) {
+                s.abort(format!("one-time record consume failed: {}", e.detail));
+                return Err(e);
+            }
+            s.consumed = true;
+        }
+        let id = s.next_incoming_id;
+        s.next_incoming_id += 1;
+        let msg_type = if p2p { MessageType::P2P } else { MessageType::Broadcast };
+        let Some(worker) = s.worker.as_mut() else {
+            s.abort("protocol thread missing".into());
+            return Err(OicError::internal("session protocol thread missing"));
+        };
+        let progress = worker.feed(Incoming { id, sender, msg_type, msg });
+        step(me, session_id, s, progress)
+    }
+
+    /// [`CryptoProvider::aggregate`] for party `me`.
+    pub(crate) fn aggregate(&self, me: &ParticipantId, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        if s.state != SessionState::ShareReleased {
+            return Err(OicError::invalid_request(format!("session is {:?}; only a session that released its share here can aggregate", s.state)));
+        }
+        let own = s.own_partial.ok_or_else(|| OicError::internal("released session without its partial"))?;
+        let mut by_sender: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+        for (p, bytes) in shares {
+            let j = s.index_of(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
+            let sigma: [u8; 32] = bytes.as_slice().try_into().map_err(|_| OicError::invalid_signature(format!("share from {p} is not 32 bytes")))?;
+            if by_sender.insert(j, sigma).is_some() {
+                return Err(OicError::invalid_request(format!("duplicate share from {p}")));
+            }
+        }
+        if by_sender.len() != s.participants.len() {
+            return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", s.participants.len(), by_sender.len())));
+        }
+        let mine = s.index_of(me).ok_or_else(|| OicError::internal("this participant left the session"))?;
+        if by_sender.get(&mine) != Some(&own) {
+            return Err(OicError::invalid_signature("the share given for this participant is not the one it produced"));
+        }
+        let mut partials = Vec::new();
+        for (j, sigma) in by_sender.iter().filter(|(j, _)| **j != mine) {
+            let sigma = Scalar::from_be_bytes(sigma).map_err(|_| OicError::invalid_signature(format!("share from {} is not a canonical scalar", s.participants[usize::from(*j)])))?;
+            partials.push((*j, sigma));
+        }
+        let Some(mut worker) = s.worker.take() else {
+            return Err(OicError::invalid_request("this session's protocol thread was evicted; aggregate on another signing participant"));
+        };
+        let mut output = None;
+        for (j, sigma) in partials {
+            let id = s.next_incoming_id;
+            s.next_incoming_id += 1;
+            let msg = SignMsg::Round4(MsgRound4 { partial_sig: PartialSignature { sigma } });
+            let p = worker.feed(Incoming { id, sender: j, msg_type: MessageType::Broadcast, msg });
+            if p.output.is_some() {
+                output = p.output;
+                break;
+            }
+        }
+        let sig = match output {
+            Some(Ok(sig)) => sig,
+            other => {
+                let reason = match other {
+                    Some(Err(e)) => format!("partial signatures do not combine into a valid signature ({e}); no signature produced"),
+                    _ => "cggmp24 did not finish after every partial signature".into(),
+                };
+                s.abort(reason.clone());
+                return Err(OicError::invalid_signature(reason));
+            }
+        };
+        s.state = SessionState::Aggregated;
+        let out = native_signature(&s.public_key, s.payload.message_or_digest.as_slice(), &sig)?;
+        verify_native(&s.public_key, s.payload.message_or_digest.as_slice(), &out)?;
+        Ok(out)
+    }
+}
+
+fn peer_message(me: &ParticipantId, s: &mut Session, session_id: &SigningSessionId, out: Outgoing<SigningMsg>) -> OicResult<PeerMessage> {
+    let to = match out.recipient {
+        MessageDestination::AllParties => None,
+        MessageDestination::OneParty(j) => Some(s.participants.get(usize::from(j)).cloned().ok_or_else(|| OicError::internal("cggmp24 addressed an unknown signer"))?),
+    };
+    s.next_sequence += 1;
+    Ok(PeerMessage {
+        session_id: session_id.clone(),
+        key_id: s.key_id.clone(),
+        key_epoch: s.key_epoch,
+        from: me.clone(),
+        from_generation: s.generation,
+        to,
+        round: wire::signing_round(&out.msg),
+        sequence: s.next_sequence,
+        protocol_version: s.protocol_version.into(),
+        payload: wire::encode(&out.msg)?,
+    })
+}
+
+/// Turn protocol progress into the step the signer sees.
+fn step(me: &ParticipantId, session_id: &SigningSessionId, s: &mut Session, p: Progress<SigningMsg, Signature<Suite>>) -> OicResult<ProtocolStep> {
+    let mut msgs = Vec::new();
+    let mut partial = None;
+    for out in p.outgoing {
+        match out.msg {
+            SignMsg::Round4(MsgRound4 { partial_sig }) => partial = Some(partial_sig.sigma.to_be_bytes()),
+            _ => msgs.push(peer_message(me, s, session_id, out)?),
+        }
+    }
+    if let Some(Err(reason)) = p.output {
+        s.abort(format!("cggmp24 signing failed: {reason}"));
+        return Ok(ProtocolStep::Aborted(format!("cggmp24 signing failed: {reason}")));
+    }
+    if let Some(sigma) = partial {
+        if !s.consumed || !msgs.is_empty() {
+            s.abort("partial signature without a consumed one-time record".into());
+            return Err(OicError::internal("cggmp24 produced a partial signature out of order; session aborted"));
+        }
+        let mut own = [0u8; 32];
+        own.copy_from_slice(sigma.as_ref());
+        s.own_partial = Some(own);
+        s.state = SessionState::ShareReleased;
+        return Ok(ProtocolStep::Share(Bytes(own.to_vec())));
+    }
+    Ok(if msgs.is_empty() { ProtocolStep::Waiting } else { ProtocolStep::Send(msgs) })
+}
+
 struct Ceremony {
     ceremony: KeygenCeremony,
     keygen: Option<Worker<KeygenMsg, IncompleteKeyShare<Curve>>>,
@@ -289,11 +590,11 @@ pub struct Cggmp24Secp256k1Provider {
     sealing: SealingKey,
     rng: Mutex<Box<dyn CryptoRngCore + Send>>,
     keys: Mutex<BTreeMap<KeyId, LoadedKey>>,
-    sessions: Mutex<BTreeMap<SigningSessionId, Session>>,
-    /// Sessions holding a protocol thread, oldest first.
-    live: Mutex<VecDeque<SigningSessionId>>,
+    table: SessionTable,
     roster: Mutex<BTreeMap<ParticipantId, Epoch>>,
     ceremonies: Mutex<BTreeMap<KeyId, Ceremony>>,
+    /// Registered super wallet users ([`user_share`]).
+    users: user_share::UserTable,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -311,10 +612,10 @@ impl Cggmp24Secp256k1Provider {
             sealing: SealingKey::new(sealing_key),
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
-            sessions: Mutex::new(BTreeMap::new()),
-            live: Mutex::new(VecDeque::new()),
+            table: SessionTable::new(),
             roster: Mutex::new(BTreeMap::new()),
             ceremonies: Mutex::new(BTreeMap::new()),
+            users: user_share::UserTable::default(),
         }
     }
 
@@ -359,17 +660,14 @@ impl Cggmp24Secp256k1Provider {
     /// The one-time-state record id a session allocated; `NotFound` for an
     /// unknown session.
     pub fn session_record_id(&self, session_id: &SigningSessionId) -> OicResult<String> {
-        self.sessions.lock().get(session_id).map(|s| s.record_id.clone()).ok_or_else(|| not_found(format!("unknown session {session_id}")))
+        self.table.record_id(session_id)
     }
 
     /// Abort a session (for example after a coordinator timeout): its
     /// protocol thread stops and the session never produces a share
     /// afterwards. `NotFound` for an unknown session.
     pub fn abort_session(&self, session_id: &SigningSessionId, reason: &str) -> OicResult<()> {
-        let mut sessions = self.sessions.lock();
-        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
-        s.abort(reason.to_string());
-        Ok(())
+        self.table.abort(session_id, reason)
     }
 
     fn seal_ctx<'a>(&'a self, key_id: &'a KeyId, key_epoch: Epoch, participant: &'a ParticipantId) -> SealContext<'a> {
@@ -381,6 +679,9 @@ impl Cggmp24Secp256k1Provider {
         let distinct: BTreeSet<&ParticipantId> = ceremony.participants.iter().collect();
         if distinct.len() != ceremony.participants.len() {
             return Err(OicError::invalid_request("ceremony participants contain duplicates"));
+        }
+        if let Some(p) = ceremony.participants.iter().find(|p| is_user_participant(p)) {
+            return Err(OicError::invalid_request(format!("{p} is a user party; a user never holds a share of a network key")));
         }
         let i = ceremony.participants.iter().position(|p| *p == self.participant).ok_or_else(|| OicError::scope("this participant is not in the ceremony"))?;
         u16::try_from(i).map_err(|_| OicError::invalid_request("too many participants"))
@@ -413,7 +714,8 @@ impl Cggmp24Secp256k1Provider {
     /// become its Paillier key and ring-Pedersen modulus. Refuses
     /// (`UnsupportedCapability`) a topology outside 2 ≤ t ≤ n ≤ 16,
     /// (`ScopeMismatch`) a ceremony without this participant, (`InvalidRequest`)
-    /// duplicate participants, and (`ResourceConflict`) a second ceremony
+    /// duplicate participants or a user party (`sw-user:`), and
+    /// (`ResourceConflict`) a second ceremony
     /// for the same key id while one runs. The cggmp24 execution ids come
     /// from [`wire::ceremony_execution_id`], so retry a failed ceremony
     /// with a new `key_id` or `key_epoch`.
@@ -586,76 +888,6 @@ impl Cggmp24Secp256k1Provider {
         Ok(Bytes(seal::seal(&self.sealing, &mut **rng, &self.seal_ctx(&descriptor.key_id, descriptor.key_epoch, &self.participant), &bytes)?))
     }
 
-    // -----------------------------------------------------------------------
-    // Signing helpers
-    // -----------------------------------------------------------------------
-
-    fn peer_message(&self, s: &mut Session, session_id: &SigningSessionId, out: Outgoing<SigningMsg>) -> OicResult<PeerMessage> {
-        let to = match out.recipient {
-            MessageDestination::AllParties => None,
-            MessageDestination::OneParty(j) => {
-                Some(s.participants.get(usize::from(j)).cloned().ok_or_else(|| OicError::internal("cggmp24 addressed an unknown signer"))?)
-            }
-        };
-        s.next_sequence += 1;
-        Ok(PeerMessage {
-            session_id: session_id.clone(),
-            key_id: s.key_id.clone(),
-            key_epoch: s.key_epoch,
-            from: self.participant.clone(),
-            from_generation: s.generation,
-            to,
-            round: wire::signing_round(&out.msg),
-            sequence: s.next_sequence,
-            protocol_version: PROTOCOL_VERSION.into(),
-            payload: wire::encode(&out.msg)?,
-        })
-    }
-
-    /// Turn protocol progress into the step the signer sees.
-    fn step(&self, session_id: &SigningSessionId, s: &mut Session, p: Progress<SigningMsg, Signature<Suite>>) -> OicResult<ProtocolStep> {
-        let mut msgs = Vec::new();
-        let mut partial = None;
-        for out in p.outgoing {
-            match out.msg {
-                SignMsg::Round4(MsgRound4 { partial_sig }) => partial = Some(partial_sig.sigma.to_be_bytes()),
-                _ => msgs.push(self.peer_message(s, session_id, out)?),
-            }
-        }
-        if let Some(Err(reason)) = p.output {
-            s.abort(format!("cggmp24 signing failed: {reason}"));
-            return Ok(ProtocolStep::Aborted(format!("cggmp24 signing failed: {reason}")));
-        }
-        if let Some(sigma) = partial {
-            if !s.consumed || !msgs.is_empty() {
-                s.abort("partial signature without a consumed one-time record".into());
-                return Err(OicError::internal("cggmp24 produced a partial signature out of order; session aborted"));
-            }
-            let mut own = [0u8; 32];
-            own.copy_from_slice(sigma.as_ref());
-            s.own_partial = Some(own);
-            s.state = SessionState::ShareReleased;
-            return Ok(ProtocolStep::Share(Bytes(own.to_vec())));
-        }
-        Ok(if msgs.is_empty() { ProtocolStep::Waiting } else { ProtocolStep::Send(msgs) })
-    }
-
-    /// Register `session_id` as holding a thread and stop the oldest
-    /// threads beyond [`MAX_LIVE_SESSIONS`]: a running session is aborted, a
-    /// released one only loses the ability to aggregate here.
-    fn admit_live(&self, sessions: &mut BTreeMap<SigningSessionId, Session>, session_id: &SigningSessionId) {
-        let mut live = self.live.lock();
-        live.retain(|id| sessions.get(id).is_some_and(|s| s.worker.is_some()));
-        live.push_back(session_id.clone());
-        while live.len() > MAX_LIVE_SESSIONS {
-            if let Some(s) = live.pop_front().and_then(|old| sessions.get_mut(&old)) {
-                match s.state {
-                    SessionState::Running => s.abort(format!("evicted: more than {MAX_LIVE_SESSIONS} live sessions")),
-                    _ => s.worker = None,
-                }
-            }
-        }
-    }
 }
 
 /// Compressed SEC1 bytes of the key share's group public key.
@@ -857,42 +1089,56 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
                 participants.len()
             )));
         }
-        let roster = self.roster.lock().clone();
-        let mut sessions = self.sessions.lock();
-        if sessions.contains_key(session_id) {
-            return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
-        }
         let eid = wire::signing_execution_id(session_id, key_id, descriptor.key_epoch, participants, &payload.message_or_digest)?;
-        let record = ledger.allocate(key_id, descriptor.key_epoch, signer_generation, session_id)?;
-        let mut rng = fresh_rng(&self.rng);
-        let mut worker = Worker::spawn("cggmp24-sign", move |driver| {
-            let eid = ExecutionId::new(&eid.0);
-            let data = PrehashedDataToSign::<Suite>::from_scalar(Scalar::from_be_bytes_mod_order(digest));
-            driver.run(cggmp24::signing(eid, i, &keygen_indexes, &share).sign_sync(&mut rng, &data));
-        })?;
-        let first = worker.start();
-        let mut s = Session {
+        let plan = SessionPlan {
             key_id: key_id.clone(),
             key_epoch: descriptor.key_epoch,
             generation: signer_generation,
             payload: payload.clone(),
+            digest,
             public_key: descriptor.public_key.clone(),
             participants: participants.to_vec(),
-            roster,
-            record_id: record.record_id,
-            consumed: false,
-            worker: Some(worker),
-            seen: BTreeSet::new(),
-            last_sequence: BTreeMap::new(),
-            next_sequence: 0,
-            next_incoming_id: 0,
-            own_partial: None,
-            state: SessionState::Running,
+            roster: self.roster.lock().clone(),
+            protocol_version: PROTOCOL_VERSION,
+            claim: None,
+            share,
+            i,
+            share_indexes: keygen_indexes,
+            eid,
+            record_key_id: key_id.clone(),
         };
-        let step = self.step(session_id, &mut s, first);
-        sessions.insert(session_id.clone(), s);
-        self.admit_live(&mut sessions, session_id);
-        step
+        self.table.launch(&self.participant, session_id, plan, ledger, fresh_rng(&self.rng))
+    }
+
+    /// Validator side of a super wallet user session: signs under the
+    /// user's `X_u` together with the user party and at least `t`
+    /// validators. See [`user_share`] for the composition and
+    /// [`Cggmp24Secp256k1Provider::register_user`] for the registration it
+    /// needs.
+    ///
+    /// Refuses, before the ledger sees anything: (`UnsupportedCapability`)
+    /// a user key or payload of another scheme; (`ScopeMismatch`) a payload
+    /// for another key, a user participant id of another root, a set
+    /// without the user party (this backend has no network delegation),
+    /// another user's party, a validator outside the committee, or a set
+    /// without this participant; (`InvalidRequest`) a digest that is not 32
+    /// bytes, duplicates, or fewer than `t` validators; (`NotFound`) an
+    /// unloaded key, an unregistered user or unfinished auxiliary info;
+    /// (`ResourceConflict`) a reused session id. Before the first round-3
+    /// message it claims `(user.nonce_slot, user.operation)` with
+    /// [`OneTimeStateLedger::claim_native_nonce`], then consumes its
+    /// one-time record; a refused claim aborts the session.
+    fn start_user_signing_session(
+        &self,
+        session_id: &SigningSessionId,
+        key_id: &KeyId,
+        payload: &NativeSigningPayload,
+        participants: &[ParticipantId],
+        user: &UserParty,
+        ledger: &dyn OneTimeStateLedger,
+        signer_generation: Epoch,
+    ) -> OicResult<ProtocolStep> {
+        self.start_user_session(session_id, key_id, payload, participants, user, ledger, signer_generation)
     }
 
     /// Feed one peer signing message.
@@ -905,76 +1151,15 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// payload's own round equals `round`. Round 4 is refused: partial
     /// signatures go to [`CryptoProvider::aggregate`].
     ///
-    /// Before the first round-3 message is fed, the session's one-time
-    /// record is consumed for `SHA-256(digest)`; if that fails the session
+    /// Before the first round-3 message is fed, a user session claims its
+    /// `(nonce slot, operation)` with
+    /// [`OneTimeStateLedger::claim_native_nonce`], and every session consumes
+    /// its one-time record for `SHA-256(digest)`; if either fails the session
     /// aborts. The step after the last round-3 message is `Share` with this
     /// participant's partial signature. A cggmp24 failure (bad proof,
     /// inconsistent broadcast) returns `Aborted` and ends the session.
     fn advance_protocol(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
-        let mut sessions = self.sessions.lock();
-        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
-        match &s.state {
-            SessionState::Running => {}
-            SessionState::ShareReleased | SessionState::Aggregated => {
-                return Ok(ProtocolStep::Aborted("session already released its partial signature; its nonce is used".into()))
-            }
-            SessionState::Aborted(r) => return Ok(ProtocolStep::Aborted(format!("session aborted: {r}"))),
-        }
-        if message.session_id != *session_id || message.key_id != s.key_id || message.key_epoch != s.key_epoch {
-            return Err(OicError::scope("peer message session/key/epoch does not match the session"));
-        }
-        if message.protocol_version != PROTOCOL_VERSION {
-            return Err(OicError::invalid_request(format!("protocol_version must be {PROTOCOL_VERSION}")));
-        }
-        if message.from == self.participant {
-            return Err(OicError::scope("peer message claims to be from this participant"));
-        }
-        let sender = s.index_of(&message.from).ok_or_else(|| OicError::scope(format!("{} is not in this signing set", message.from)))?;
-        if message.round == wire::ROUND_4 {
-            return Err(OicError::invalid_request("round-4 partial signatures are combined by aggregate, not fed to the protocol"));
-        }
-        let p2p = wire::is_p2p_round(message.round);
-        match (&message.to, p2p) {
-            (Some(to), true) if *to == self.participant => {}
-            (None, false) => {}
-            _ => return Err(OicError::scope(format!("round {} message has the wrong addressing for this participant", message.round))),
-        }
-        let floor = s.roster.get(&message.from).copied().unwrap_or_default();
-        if message.from_generation < floor {
-            return Err(OicError::scope(format!("message from {} has stale generation {} below roster generation {floor}", message.from, message.from_generation)));
-        }
-        if let Some(last) = s.last_sequence.get(&message.from) {
-            if message.sequence <= *last {
-                return Err(OicError::resource_conflict(format!("non-monotonic sequence {} from {} (last {last})", message.sequence, message.from)));
-            }
-        }
-        if s.seen.contains(&(message.from.clone(), message.round)) {
-            return Err(OicError::resource_conflict(format!("duplicate round-{} message from {}", message.round, message.from)));
-        }
-        let msg: SigningMsg = wire::decode(message.payload.as_slice())?;
-        if wire::signing_round(&msg) != message.round {
-            return Err(OicError::invalid_request(format!("payload is a round-{} message, not round {}", wire::signing_round(&msg), message.round)));
-        }
-        s.seen.insert((message.from.clone(), message.round));
-        s.last_sequence.insert(message.from.clone(), message.sequence);
-
-        // §6.3: durable consumption precedes the input that yields the share.
-        if message.round == wire::ROUND_3 && !s.consumed {
-            if let Err(e) = ledger.consume(&s.record_id, sha256(s.payload.message_or_digest.as_slice())) {
-                s.abort(format!("one-time record consume failed: {}", e.detail));
-                return Err(e);
-            }
-            s.consumed = true;
-        }
-        let id = s.next_incoming_id;
-        s.next_incoming_id += 1;
-        let msg_type = if p2p { MessageType::P2P } else { MessageType::Broadcast };
-        let Some(worker) = s.worker.as_mut() else {
-            s.abort("protocol thread missing".into());
-            return Err(OicError::internal("session protocol thread missing"));
-        };
-        let progress = worker.feed(Incoming { id, sender, msg_type, msg });
-        self.step(session_id, s, progress)
+        self.table.advance(&self.participant, session_id, message, ledger)
     }
 
     /// Combine the session's partial signatures into a 65-byte
@@ -992,61 +1177,7 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// failure ends the session here, so retry aggregation on another signer
     /// or sign again in a new session.
     fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
-        let mut sessions = self.sessions.lock();
-        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
-        if s.state != SessionState::ShareReleased {
-            return Err(OicError::invalid_request(format!("session is {:?}; only a session that released its share here can aggregate", s.state)));
-        }
-        let own = s.own_partial.ok_or_else(|| OicError::internal("released session without its partial"))?;
-        let mut by_sender: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
-        for (p, bytes) in shares {
-            let j = s.index_of(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
-            let sigma: [u8; 32] = bytes.as_slice().try_into().map_err(|_| OicError::invalid_signature(format!("share from {p} is not 32 bytes")))?;
-            if by_sender.insert(j, sigma).is_some() {
-                return Err(OicError::invalid_request(format!("duplicate share from {p}")));
-            }
-        }
-        if by_sender.len() != s.participants.len() {
-            return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", s.participants.len(), by_sender.len())));
-        }
-        let me = s.index_of(&self.participant).ok_or_else(|| OicError::internal("this participant left the session"))?;
-        if by_sender.get(&me) != Some(&own) {
-            return Err(OicError::invalid_signature("the share given for this participant is not the one it produced"));
-        }
-        let mut partials = Vec::new();
-        for (j, sigma) in by_sender.iter().filter(|(j, _)| **j != me) {
-            let sigma = Scalar::from_be_bytes(sigma).map_err(|_| OicError::invalid_signature(format!("share from {} is not a canonical scalar", s.participants[usize::from(*j)])))?;
-            partials.push((*j, sigma));
-        }
-        let Some(mut worker) = s.worker.take() else {
-            return Err(OicError::invalid_request("this session's protocol thread was evicted; aggregate on another signing participant"));
-        };
-        let mut output = None;
-        for (j, sigma) in partials {
-            let id = s.next_incoming_id;
-            s.next_incoming_id += 1;
-            let msg = SignMsg::Round4(MsgRound4 { partial_sig: PartialSignature { sigma } });
-            let p = worker.feed(Incoming { id, sender: j, msg_type: MessageType::Broadcast, msg });
-            if p.output.is_some() {
-                output = p.output;
-                break;
-            }
-        }
-        let sig = match output {
-            Some(Ok(sig)) => sig,
-            other => {
-                let reason = match other {
-                    Some(Err(e)) => format!("partial signatures do not combine into a valid signature ({e}); no signature produced"),
-                    _ => "cggmp24 did not finish after every partial signature".into(),
-                };
-                s.abort(reason.clone());
-                return Err(OicError::invalid_signature(reason));
-            }
-        };
-        s.state = SessionState::Aggregated;
-        let out = native_signature(&s.public_key, s.payload.message_or_digest.as_slice(), &sig)?;
-        verify_native(&s.public_key, s.payload.message_or_digest.as_slice(), &out)?;
-        Ok(out)
+        self.table.aggregate(&self.participant, session_id, shares)
     }
 
     /// Verify a 65-byte `r ‖ s ‖ recid` signature over the payload's 32-byte

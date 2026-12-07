@@ -4604,14 +4604,20 @@ dependencies = [
 name = "oic-crypto-provider-cggmp24-secp256k1"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
  "cggmp24",
  "chacha20poly1305 0.10.1",
  "generic-ec-zkp",
+ "hex",
  "k256 0.13.4",
+ "oic-adapter-bitcoin",
+ "oic-adapter-evm",
  "oic-canonical-encoding",
  "oic-crypto-provider",
  "oic-domain-types",
  "oic-one-time-state-ledger",
+ "oic-user-share",
  "parking_lot",
  "rand 0.8.8",
  "rand_chacha 0.3.1",

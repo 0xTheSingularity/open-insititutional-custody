@@ -18,7 +18,7 @@
 //!   execution id from the network.
 
 use oic_canonical_encoding::domain_hash;
-use oic_crypto_provider::KeygenCeremony;
+use oic_crypto_provider::{KeygenCeremony, RootId, UserParty};
 use oic_domain_types::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -175,4 +175,82 @@ struct CeremonyContext<'a> {
 /// failed must be retried with a new `key_id` or `key_epoch`.
 pub fn ceremony_execution_id(phase: CeremonyPhase, ceremony: &KeygenCeremony) -> OicResult<Hash32> {
     domain_hash(EXECUTION_ID_DOMAIN, &CeremonyContext { purpose: phase, backend_id: crate::BACKEND_ID, ceremony })
+}
+
+#[derive(Serialize)]
+struct UserSigningContext<'a> {
+    purpose: &'static str,
+    backend_id: &'static str,
+    session_id: &'a SigningSessionId,
+    network_key_id: &'a KeyId,
+    key_epoch: Epoch,
+    user: &'a UserParty,
+    address_key: &'a Bytes,
+    participants: &'a [ParticipantId],
+    message: &'a Bytes,
+}
+
+/// cggmp24 execution id of one super wallet user session:
+/// `SHA256("OIC/CGGMP24_EXECUTION_ID/v1" || CanonicalEncode({purpose:
+/// "user_sign", backend_id, session_id, network_key_id, key_epoch, user,
+/// address_key, participants, message}))`.
+///
+/// `user` carries the user key, the native nonce slot and the operation;
+/// `address_key` is `X_u`; `participants` is the ordered signing set with
+/// the user party in it. A party given any other value computes another
+/// execution id, so its peers' proofs fail at round 1, before any ledger
+/// change ([`crate::user_share`]).
+pub fn user_signing_execution_id(
+    session_id: &SigningSessionId,
+    network_key_id: &KeyId,
+    key_epoch: Epoch,
+    user: &UserParty,
+    address_key: &Bytes,
+    participants: &[ParticipantId],
+    message: &Bytes,
+) -> OicResult<Hash32> {
+    let context = UserSigningContext {
+        purpose: "user_sign",
+        backend_id: crate::BACKEND_ID,
+        session_id,
+        network_key_id,
+        key_epoch,
+        user,
+        address_key,
+        participants,
+        message,
+    };
+    domain_hash(EXECUTION_ID_DOMAIN, &context)
+}
+
+#[derive(Serialize)]
+struct UserAuxContext<'a> {
+    purpose: &'static str,
+    backend_id: &'static str,
+    scheme: SchemeId,
+    network_key_id: &'a KeyId,
+    key_epoch: Epoch,
+    root_id: &'a RootId,
+    parties: &'a [ParticipantId],
+    attempt: u32,
+}
+
+/// cggmp24 execution id of one user auxiliary-info run:
+/// `SHA256("OIC/CGGMP24_EXECUTION_ID/v1" || CanonicalEncode({purpose:
+/// "user_aux", backend_id, scheme, network_key_id, key_epoch, root_id,
+/// parties, attempt}))`.
+///
+/// `parties` is the run's party order: the user, then the committee in
+/// key-generation order. An execution id must never repeat, so a failed run
+/// is retried with a higher `attempt`.
+pub fn user_aux_execution_id(
+    scheme: SchemeId,
+    network_key_id: &KeyId,
+    key_epoch: Epoch,
+    root_id: &RootId,
+    parties: &[ParticipantId],
+    attempt: u32,
+) -> OicResult<Hash32> {
+    let context = UserAuxContext { purpose: "user_aux", backend_id: crate::BACKEND_ID, scheme, network_key_id, key_epoch, root_id, parties, attempt };
+    domain_hash(EXECUTION_ID_DOMAIN, &context)
 }

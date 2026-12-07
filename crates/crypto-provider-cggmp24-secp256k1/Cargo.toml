@@ -9,7 +9,9 @@ description = "Threshold secp256k1 ECDSA (EVM) crypto provider over LFDT-Locknes
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-crypto-provider = { workspace = true }
+oic-user-share = { workspace = true }
 cggmp24 = { workspace = true }
+generic-ec-zkp = { workspace = true }
 k256 = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }
@@ -20,6 +22,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-generic-ec-zkp = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
+oic-adapter-evm = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+hex = { workspace = true }
 rand = { workspace = true }

@@ -133,6 +133,13 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
   signature verdicts, and `reference.py` checks them independently. Not
   audited.
+- Super wallet: `oic-crypto-provider-cggmp24-secp256k1` signs under a user's
+  `X_u` with the user and any `t` or more validators (module `user_share`):
+  user registration, one auxiliary-info run per user, and
+  `start_user_signing_session` with the user's `Cggmp24UserSigner`.
+  Validators refuse a session without the user. Not audited: the ad-hoc
+  key share composition is new usage of cggmp24 and needs specialist
+  review.
 
 ## v0.1.3 — 2026-10-22
 

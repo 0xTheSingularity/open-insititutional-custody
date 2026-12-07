@@ -203,12 +203,28 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
 
 ## Still open
 
-* **ECDSA user share in the provider.** The user's share `a_u`, the point
-  `A_u` and its registration proof exist in `oic_user_share::secp256k1`,
-  which links no signing backend. A user-party signing session (the
-  FROST work's `CryptoProvider::start_user_signing_session` and `UserParty`)
-  is not implemented for cggmp24. The ECDSA version also needs the per-user
-  aux run of section 2, which FROST does not have.
+* **ECDSA user share in the provider: implemented, not reviewed.** The
+  module `user_share` of `crates/crypto-provider-cggmp24-secp256k1` uses the
+  composition of section 1 and the aux pattern of section 2.
+  `register_user` checks the user's registration proof. One aux run per
+  user covers the user and all n validators. Each session composes its key
+  shares from public points, and the session's parties run
+  `CryptoProvider::start_user_signing_session` and
+  `Cggmp24UserSigner::start_session`. Its tests sign with the user and
+  5 or 6 of 7 validators, and `k256` accepts each signature under `X_u`.
+  They also show these results:
+  * Validators without the user are refused, and what they can sign alone
+    verifies under `X_net`, not under `X_u`.
+  * Signatures have low `s`, and the high-`s` twin is refused.
+  * An EIP-155 transaction recovers to `X_u`'s address.
+  * Bitcoin Core 28.1 accepts a P2WPKH spend in regtest.
+  * A party given another operation or digest fails before any nonce
+    claim.
+
+  User records and aux records are in memory only. Prime reuse across users
+  (section 2) stays open. The tests use public test primes: no party reuses
+  a set within one network key, and the Bitcoin key reuses the EVM key's
+  sets.
 * **Identifiable abort.** cggmp24 does not implement it: a bad partial
   signature fails aggregation without naming the sender.
 * **Review** of the ad-hoc composition (section 1), validator prime reuse
