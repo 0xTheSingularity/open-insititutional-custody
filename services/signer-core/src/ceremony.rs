@@ -89,7 +89,7 @@ use chacha20poly1305::{aead::Aead, aead::Payload, ChaCha20Poly1305, KeyInit};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
-use oic_crypto_provider::{is_user_participant, PeerMessage};
+use oic_crypto_provider::{is_user_participant, CryptoProvider, PeerMessage};
 use oic_crypto_provider_frost_ed25519::{FrostEd25519Provider, RepairContribution};
 use oic_domain_types::*;
 use oic_membership::CommitteeKind;
@@ -183,24 +183,41 @@ fn round_allowed(open: &CeremonyOpen, me: &ParticipantId, sender: &ParticipantId
 
 /// Write a completed ceremony's share, then its descriptor (whose presence
 /// marks a complete key), under [`ceremony_key_paths`].
+///
+/// Both files are written into a private staging directory in `key_store`
+/// that is renamed into place only after both writes succeed, so a failed
+/// write leaves nothing that blocks a retry (the staging directory is
+/// removed). The rename refuses a directory that already holds files, so an
+/// already published key is never overwritten.
 fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
-    // Private like the key store itself: only this core may read the share.
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(dir)
-        .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-    write_private(&share_path, sealed.as_slice())?;
-    write_private(&descriptor_path, &canonical_bytes(descriptor)?)?;
+    // Private like the key store itself (tempfile creates it mode 0700):
+    // only this core may read the share.
+    let staging = tempfile::Builder::new().prefix(".staging-").tempdir_in(key_store).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+    let descriptor_bytes = canonical_bytes(descriptor)?;
+    for (path, bytes) in [(&share_path, sealed.as_slice()), (&descriptor_path, descriptor_bytes.as_slice())] {
+        let name = path.file_name().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
+        write_private(&staging.path().join(name), bytes)?;
+    }
+    std::fs::rename(staging.path(), dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+    let _ = staging.keep();
     // Persist the new directory entry too, before a refresh erases the old
     // epoch; otherwise a power cut can leave neither epoch loadable.
-    std::fs::File::open(key_store).and_then(|f| f.sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))
+    sync_dir(key_store)
+}
+
+fn sync_dir(dir: &Path) -> OicResult<()> {
+    std::fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))
 }
 
 /// Erase the stored copy of a share a refresh retired: the descriptor
 /// first (so a restart never loads a half-erased key), then the share, then
-/// the directory. Missing files are fine. Unlinking does not scrub the
-/// disk or backups; the operator destroys those (RFC 0001 §6.3).
+/// the directory. Missing files are fine. The removals are synced (the
+/// directory if it remains, then the key store) before this returns, so a
+/// power cut after `Complete` does not bring the retired share back.
+/// Unlinking does not scrub the disk or backups; the operator destroys
+/// those (RFC 0001 §6.3).
 fn erase_stored_key(key_store: &Path, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, key_id, epoch);
     for path in [&descriptor_path, &share_path] {
@@ -211,9 +228,11 @@ fn erase_stored_key(key_store: &Path, key_id: &KeyId, epoch: Epoch) -> OicResult
         }
     }
     if let Some(dir) = descriptor_path.parent() {
-        let _ = std::fs::remove_dir(dir);
+        if std::fs::remove_dir(dir).is_err() && dir.exists() {
+            sync_dir(dir)?;
+        }
     }
-    Ok(())
+    sync_dir(key_store)
 }
 
 /// Where a completed ceremony stores its output under `key_store`:
@@ -527,8 +546,11 @@ impl SignerCore {
         let (broadcast, dealings) = match &open.procedure {
             CeremonyProcedure::Dkg => (Some(keys.provider.dkg_part1(c)?), BTreeMap::new()),
             CeremonyProcedure::Refresh => {
-                retired_epoch = Some(keys.provider.key_descriptor(&c.key_id)?.key_epoch);
-                (Some(keys.provider.refresh_part1(c)?), BTreeMap::new())
+                let round1 = keys.provider.refresh_part1(c)?;
+                // The epoch round 1 checked is the one round 3 re-shares (it
+                // refuses any other), so it is the stored copy to erase.
+                retired_epoch = keys.provider.refresh_source_epoch(&c.key_id);
+                (Some(round1), BTreeMap::new())
             }
             CeremonyProcedure::Repair { helpers, target } if helper => (None, keys.provider.repair_part1(c, helpers, target)?),
             CeremonyProcedure::Repair { .. } => {
@@ -698,6 +720,11 @@ impl SignerCore {
         if let Some(sealed) = &sealed {
             store_key(&keys.key_store, descriptor, sealed)?;
             self.signer.load_key(descriptor, sealed)?;
+            // The ceremony provider may be a second instance with the same
+            // participant and sealing key: load it there too, so it holds the
+            // new epoch (and leaves the refresh freeze). Reloading the same
+            // epoch into the same instance changes nothing.
+            keys.provider.load_share(descriptor, me, sealed)?;
         }
         if let Some(epoch) = ceremony.retired_epoch.filter(|epoch| *epoch != descriptor.key_epoch) {
             erase_stored_key(&keys.key_store, &descriptor.key_id, epoch)?;
@@ -790,6 +817,44 @@ impl SignerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How to: check that a ceremony share is published whole or not at all.
+    /// An epoch directory left without files (as an interrupted write left it
+    /// before staging) no longer blocks storing the key; a published key is
+    /// never overwritten; no staging directory is left behind.
+    #[test]
+    fn store_key_publishes_whole_and_retries_over_an_empty_epoch_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = tempfile::tempdir().unwrap();
+        let descriptor = KeyDescriptor {
+            key_id: KeyId::unchecked("key-sol"),
+            key_epoch: Epoch(2),
+            scheme: SchemeId::Ed25519Pure,
+            public_key: PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(vec![7; 32]) },
+            backend_id: "frost".into(),
+            backend_commit: "pinned".into(),
+            participants: vec![ParticipantId::unchecked("v1"), ParticipantId::unchecked("v2")],
+            threshold: 2,
+            institution_id: InstitutionId::unchecked("inst"),
+            environment_id: EnvironmentId::unchecked("dev"),
+            networks: vec![],
+            recovery_profile: "dkg".into(),
+        };
+        let (descriptor_path, share_path) = ceremony_key_paths(store.path(), &descriptor.key_id, descriptor.key_epoch);
+        std::fs::create_dir(descriptor_path.parent().unwrap()).unwrap();
+        store_key(store.path(), &descriptor, &Bytes(b"sealed".to_vec())).unwrap();
+        assert_eq!(std::fs::read(&share_path).unwrap(), b"sealed");
+        let stored: KeyDescriptor = from_canonical_bytes(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+        assert_eq!(stored, descriptor);
+        assert_eq!(std::fs::metadata(descriptor_path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        // A second store of a published key is refused and changes nothing.
+        assert!(store_key(store.path(), &descriptor, &Bytes(b"other".to_vec())).is_err());
+        assert_eq!(std::fs::read(&share_path).unwrap(), b"sealed");
+        assert_eq!(std::fs::read_dir(store.path()).unwrap().count(), 1, "no staging directory is left behind");
+        // Erasing removes the epoch directory.
+        erase_stored_key(store.path(), &descriptor.key_id, descriptor.key_epoch).unwrap();
+        assert_eq!(std::fs::read_dir(store.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn dealings_open_only_for_their_recipient_and_binding() {

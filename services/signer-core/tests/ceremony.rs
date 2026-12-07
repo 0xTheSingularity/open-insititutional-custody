@@ -381,3 +381,36 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     signs(&replacement.provider, &members[0].provider, &new, "repaired-1", b"after repair").unwrap();
     signs(&members[2].provider, &replacement.provider, &new, "repaired-3", b"after repair").unwrap();
 }
+
+/// How to: run a refresh where a core's ceremony provider is a second
+/// instance of its participant (same sealing key) rather than the signer's
+/// own. Both instances must hold the new epoch when the core reports
+/// `Complete`; before, the ceremony instance stayed on epoch 1 with user
+/// deals frozen.
+#[test]
+fn refresh_installs_the_new_epoch_on_a_separate_ceremony_provider() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let key_id = sol.chain.key.key_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let second = Arc::new(FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap());
+    second.load_share(&sol.chain.key, &pid(1), share(0)).unwrap();
+    let split = Member { provider: second.clone(), signer: members[0].signer.clone(), keys: members[0].keys.clone() };
+    let cores: Vec<Core> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, if i == 0 { &split } else { m }, "split"))
+        .collect();
+    let refresh = open(&sol, "refresh-split", 2, CeremonyProcedure::Refresh);
+    cores[0].core.open_ceremony(refresh.clone()).unwrap();
+    let statuses = run(&cores.iter().collect::<Vec<_>>(), &refresh.ceremony_id);
+    assert!(statuses.iter().all(|s| matches!(s, Some(CeremonyStatus::Complete(_)))), "{statuses:?}");
+    assert_eq!(second.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
+    assert_eq!(members[0].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
+    assert_eq!(second.network_public_package(&key_id).unwrap(), members[1].provider.network_public_package(&key_id).unwrap());
+    signs(&second, &members[1].provider, &second.key_descriptor(&key_id).unwrap(), "split", b"after refresh").unwrap();
+}
