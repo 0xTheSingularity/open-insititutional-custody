@@ -49,6 +49,9 @@ Bitcoin exit (owner ruling): `exit_sweep_is_valid_only_after_the_24h_lock_time` 
 ## Open items (not covered by a passing test)
 
 - ECDSA (cggmp24) user side: its own aux info lives in memory only, and in networked signing its point-to-point messages pass through the coordinator, which can read them (cggmp24 asks for encrypted point-to-point channels). Signer-net does not run the per-user aux generation or reshare; the networked test enrolls offline. See `docs/super-wallet-ecdsa-user-share.md`, "What is still open".
+- ECDSA user sessions have no passkey approval and no co-sign record (`CoSignRecord`); backup and escrow recovery (AC31, AC35) and agent capabilities are FROST only.
+- ECDSA AC5 and AC20 tests use an EVM key, except `validators_alone_cannot_produce_a_valid_p2wpkh_witness` (ECDSA, AC5 at the crate level). No Bitcoin P2WPKH user session goes through the coordinator or signer-net, and no AC20 test seals a Bitcoin (`EcdsaSecp256k1Sha256dPrehashed`) user's state.
+- cggmp24 per-user validator state is sealed with `oic-at-rest` and an external high-water mark; no HSM or SoftHSM test covers the cggmp24 provider.
 - D2 refuses user keys on purpose: its sessions open only after a finalized Release, so a user's passkey approval would come after the point of possible issuance (see `docs/signer-network.md`, "Super wallet user keys in D2"). Supporting them needs the approval ordered into the finalized reservation.
 - The `oic-node` topology runs three signers, so user + 5-of-7 over real processes runs in the signer-net harness (NET-7), not in `oic-node`. `oic-node register-user` needs the signers stopped.
 - The API relays the user side to the device by polling and keeps pending steps in memory; they do not survive an API restart. The API exposes enrollment, the passkey and signing only, not rotation, escrow, backup or agent changes.
