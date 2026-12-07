@@ -72,11 +72,39 @@ all fail. Bech32 parsing accepts only lowercase BIP-173 with the profile's prefi
   also be either committed-and-failed or absent with its sequence consumed or its `timeout_height`
   passed. Every other case is `Unknown`.
 
+## The exit (module `exit`, outside the adapter)
+
+**Not audited; never use with real funds.** The `exit` module builds the
+pre-signed user exit of a super wallet on a Cosmos SDK chain. It is a
+separate API, not an adapter operation, so the rejections above still hold
+for every candidate.
+
+| Transaction | Signer | Messages | `timeout_height` |
+|---|---|---|---|
+| `ExitGrant` | the wallet key | authz `MsgGrant` of `GenericAuthorization{MsgSend}` to the exit address, then a `MsgSend` fee float to that address | none |
+| `ExitSweep` | the user's exit key | authz `MsgExec` of one `MsgSend` from the wallet | the user's choice |
+
+* `ExitGrant::check_sign_doc` is the check a signer runs before it signs:
+  the bytes must be the exit grant of the given parameters, byte for byte.
+* `read_exit_grant` is the check the user runs on the opened bytes: shape,
+  no `timeout_height`, and the wallet key's signature.
+* A later transaction of the wallet at the same sequence cancels the exit
+  grant. The time lock, the order of re-signing and keep-alive transactions
+  are the caller's work.
+* `Grant.expiration`: leave it unset on Cosmos SDK 0.46 and later. On SDK
+  0.45 an unset value reads as expired, so set one far ahead there.
+
 ## Tests
 
 ```text
 cargo test -p oic-adapter-cosmos
 ```
+
+* `tests/exit.rs`: the exit grant and the sweep match `cosmos-sdk-proto`
+  byte for byte, the grant has no timeout, the adapter still refuses it
+  (A27), `check_sign_doc` refuses every other grantee, sequence, chain, fee,
+  float, expiration, message or field, and the signatures must be low-s and
+  from the right key.
 
 * `tests/adapter.rs`:
   * `a27_unknown_message_or_authz_hidden_in_batch_rejects_whole_candidate`

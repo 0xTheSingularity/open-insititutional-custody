@@ -6,6 +6,13 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Cosmos exit transactions (`oic-adapter-cosmos`, module `exit`; not
+audited).** `ExitGrant` builds the pre-signed exit of a super wallet: an
+authz `MsgGrant` of `MsgSend` to the user's exit address with no
+`timeout_height`, plus a fee float to that address. `ExitSweep` builds the
+`MsgExec` sweep that the exit key signs. The adapter's `ChainAdapter` path
+still refuses every authz message (A27).
+
 **Compatibility break.** The authorization envelope moved to
 `OIC/AUTHORIZATION/v2`: it now commits to the enrolled asset, wallet, vault,
 and key descriptor by hash, and signers verify those commitments (see
