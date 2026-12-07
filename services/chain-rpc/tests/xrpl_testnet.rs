@@ -175,6 +175,19 @@ fn xrpl_ledger_effects_match_the_simulator_source() {
         "the charged fee only; the empty AMM account adds nothing and does not stall the ledger"
     );
 
+    // A threading-only AccountRoot modification (no PreviousFields, no
+    // FinalFields) in an unrelated transaction changes nothing and does not
+    // fail the ledger.
+    let threading = json!({
+        "hash": "56".repeat(32),
+        "tx_json": { "TransactionType": "OfferCreate", "Account": encode_classic(&maker), "Fee": "10" },
+        "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [
+            { "ModifiedNode": { "LedgerEntryType": "AccountRoot", "LedgerIndex": "78".repeat(32), "PreviousTxnID": "9A".repeat(32), "PreviousTxnLgrSeq": 5 } },
+            account_root(&maker, 42_999_990, 42_999_980),
+        ] },
+    });
+    assert_eq!(ledger_effects(&[threading]).unwrap().iter().map(|e| (e.kind.clone(), e.amount.0)).collect::<Vec<_>>(), vec![(EffectKind::Fee, 10)]);
+
     // Every account's legs sum to its AccountRoot change.
     let net = |a: &[u8; 20]| effects.iter().filter(|e| e.address.as_slice() == a).map(|e| if e.direction == MovementDirection::Inbound { e.amount.0 as i128 } else { -(e.amount.0 as i128) }).sum::<i128>();
     assert_eq!((net(&me), net(&other), net(&maker)), (-10, 7_000_000, -7_000_000));
@@ -391,7 +404,7 @@ fn xrpl_testnet_live_frost_2_of_3_payment_broadcast_confirmation_deposit_detecti
     let dir = tempfile::tempdir().unwrap();
     let r = Reconciler::open(Arc::new(OperationsStore::open(dir.path().join("ops.json")).unwrap()), inst(), env(), KeyId::unchecked("reconciler"), SigningKey::from_bytes(&[44; 32])).unwrap();
     enroll_wallet(&r, &t);
-    r.start_at(client.as_ref(), BlockSource::head(client.as_ref()).height).unwrap();
+    r.start_at(client.as_ref(), BlockSource::finalized(client.as_ref()).height).unwrap();
     let funding = faucet(&custody);
     eprintln!("faucet deposit https://testnet.xrpl.org/transactions/{funding}");
     let deposit = retry(120, || Ok(Some(client.validated_balance(&custody)?).filter(|b| *b > 0)));

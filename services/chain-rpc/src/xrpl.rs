@@ -628,12 +628,18 @@ fn xrp_deltas(meta: &Value) -> OicResult<Vec<([u8; 20], i128)>> {
         // rippled omits default-valued fields from `NewFields`, so a created
         // AccountRoot holding no XRP (an AMM of two issued currencies) has
         // no `Balance`: that is zero, not malformed metadata.
+        // A modified or deleted AccountRoot whose balance did not change has
+        // no `PreviousFields.Balance`; a threading-only modification may
+        // carry neither `PreviousFields` nor `FinalFields`. Skip those before
+        // reading anything else (rippled#3420).
         let (fields, previous, now) = match kind.as_str() {
-            "CreatedNode" => (&body["NewFields"], Some(0), native_drops(&body["NewFields"]["Balance"])?.unwrap_or(0)),
-            "ModifiedNode" | "DeletedNode" => (&body["FinalFields"], native_drops(&body["PreviousFields"]["Balance"])?, drops_field(&body["FinalFields"], "Balance")?),
+            "CreatedNode" => (&body["NewFields"], 0, native_drops(&body["NewFields"]["Balance"])?.unwrap_or(0)),
+            "ModifiedNode" | "DeletedNode" => {
+                let Some(previous) = native_drops(&body["PreviousFields"]["Balance"])? else { continue };
+                (&body["FinalFields"], previous, drops_field(&body["FinalFields"], "Balance")?)
+            }
             other => return Err(OicError::stale_evidence(format!("unknown affected node kind `{other}`"))),
         };
-        let Some(previous) = previous else { continue };
         let account = decode_classic(str_field(fields, "Account")?)?;
         let delta = i128::from(now) - i128::from(previous);
         if delta != 0 {

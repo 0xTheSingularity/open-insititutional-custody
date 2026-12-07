@@ -333,16 +333,21 @@ impl Reconciler {
     /// `height + 1`. Effects at or below `height` are never discovered, so
     /// anchor before the wallet's first deposit.
     ///
+    /// The anchor must be at or below the source's finalized height: a
+    /// closed but unfinalized block can be replaced (XRPL allows competing
+    /// closed ledgers), and a replaced anchor would send the fork handling
+    /// back to genesis. Pass `source.finalized().height`.
+    ///
     /// Enroll every address first: enrolling another address later makes
     /// `sync` rescan from genesis, which a pruned public node refuses. Refused
     /// (`InvalidRequest`) once the profile has scanned blocks, or above the
-    /// source head. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
+    /// source's finalized height. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
     /// in `tests/bitcoin_xrpl.rs`.
     ///
     /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl xrpl_sync_starts_at_an_anchor`
     pub fn start_at(&self, source: &dyn BlockSource, height: u64) -> OicResult<IndexCursor> {
-        if height > source.head().height {
-            return Err(OicError::invalid_request("anchor is above the source head"));
+        if height > source.finalized().height {
+            return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
         }
         let profile = source.profile();
         let block = source.block(height)?;

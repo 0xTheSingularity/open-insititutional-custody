@@ -395,11 +395,13 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     let source = MovingHead { inner: XrplBlocks(sim.clone()), armed: std::sync::atomic::AtomicBool::new(false) };
     let r = reconciler();
     let (wallet, asset) = enroll(&r, &source, &account, "xrpl-anchored");
-    let anchor = sim.head().height;
+    // A closed but unvalidated ledger can still be replaced: not an anchor.
+    assert!(sim.head().height > sim.finalized().height);
+    assert_eq!(r.start_at(&source, sim.head().height).unwrap_err().code, ErrorCode::InvalidRequest, "anchor must be final");
+    let anchor = sim.finalized().height;
     let cursor = r.start_at(&source, anchor).unwrap();
     assert_eq!(cursor.last_scanned_height, Some(anchor));
     assert_eq!(r.start_at(&source, anchor).unwrap_err().code, ErrorCode::InvalidRequest, "anchor only a fresh profile");
-    assert_eq!(r.start_at(&source, anchor + 10).unwrap_err().code, ErrorCode::InvalidRequest);
 
     let deposit = sim.fund(account, 50_000_000).unwrap();
     sim.close_ledgers(2).unwrap();
