@@ -444,9 +444,9 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
-          <p className="flex items-center gap-3 rounded-2xl border border-warning-border bg-warning-surface px-4 py-2.5 text-sm">
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
             <AuditNotice />
-            <span className="hidden text-muted-foreground md:inline">
+            <span className="text-muted-foreground">
               {demo
                 ? "Sample data only."
                 : connection?.network === "mainnet"

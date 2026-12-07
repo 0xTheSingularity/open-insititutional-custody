@@ -368,6 +368,8 @@ export type LocalStatus = {
     body: {
       checkpoint_id: string;
       chain_profile_id: string;
+      /** Live stacks name the network; simulator checkpoints may not. */
+      network_id?: string;
       /** Unix seconds the reconciler took this checkpoint. */
       at: number;
       state: State;

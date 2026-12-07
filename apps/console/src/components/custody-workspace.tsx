@@ -105,6 +105,13 @@ const toneClass = {
   danger: "border-destructive/40 bg-destructive/10 text-destructive",
   neutral: "",
 } as const;
+/** Text colour for a checkpoint state; plain text, not a pill. */
+const toneText = {
+  success: "text-success",
+  attention: "text-warning",
+  danger: "text-destructive",
+  neutral: "text-muted-foreground",
+} as const;
 function StateBadge({ state }: { state: string }) {
   const display = lifecycleDisplay[state as keyof typeof lifecycleDisplay];
   return (
@@ -755,16 +762,14 @@ export function CustodyWorkspace({
                 const body = checkpoint.body;
                 const view = checkpointView(body, nowSeconds, data.freshness);
                 return (
-                  <div
-                    className="space-y-2 border-l-2 pl-4"
-                    key={body.checkpoint_id}
-                  >
-                    <p className="text-sm font-medium">
-                      {body.chain_profile_id}
+                  <div className="min-w-0 space-y-1.5" key={body.checkpoint_id}>
+                    <p className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                      <span className="font-medium">
+                        {publicNetworks[body.network_id ?? ""]?.name ??
+                          body.chain_profile_id}
+                      </span>
+                      <span className={toneText[view.tone]}>{view.label}</span>
                     </p>
-                    <Badge variant="outline" className={toneClass[view.tone]}>
-                      {view.label}
-                    </Badge>
                     <p className="text-xs text-muted-foreground">
                       Taken {view.ageSeconds}s before this read · checkpoint{" "}
                       {body.checkpoint_id} · journal sequence{" "}
