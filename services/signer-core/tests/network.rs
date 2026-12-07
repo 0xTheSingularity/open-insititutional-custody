@@ -46,6 +46,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust) {
             address: format!("127.0.0.1:{}", 31000 + i).parse().unwrap(),
             peer_class: PeerClass::Primary,
             participant_keys: BTreeMap::from([(n.id.clone(), public(80 + i as u8))]),
+            required_attestation: None,
             approved_build_hashes: vec![chain.adapter.manifest().verifier_build_hash],
             signer_instance_generation: n.signer.generation(),
         })
@@ -61,6 +62,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust) {
             address: format!("127.0.0.1:{}", 31000 + n).parse().unwrap(),
             peer_class: if role == Role::Witness { PeerClass::Secondary } else { PeerClass::Primary },
             participant_keys: BTreeMap::new(),
+            required_attestation: None,
             approved_build_hashes: vec![],
             signer_instance_generation: Epoch(0),
         });

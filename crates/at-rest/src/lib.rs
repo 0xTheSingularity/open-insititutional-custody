@@ -19,10 +19,15 @@
 //! is XChaCha20-Poly1305 with a random 24-byte nonce per record. The key is
 //! not a signing key and is distinct from every other node key (R10).
 //!
-//! Shown by the example below and by the unit tests in this file:
-//! `sealed_records_hide_plaintext_and_refuse_tampering_wrong_key_and_wrong_purpose`
-//! (seal/open/tamper/wrong key/wrong purpose) and
-//! `key_files_are_private_never_overwritten_and_round_trip` (key files).
+//! To keep the key inside a hardware token instead of a file, wrap a
+//! [`KeyProtection`] backend (such as `oic_key_protection_pkcs11`, which
+//! seals with AES-256-GCM inside a PKCS#11 token) with
+//! [`AtRestKey::protected`]. Stores take the resulting `AtRestKey` unchanged;
+//! [`seal`] then writes [`PROTECTED_MAGIC`] followed by the backend's output,
+//! and the key bytes never enter this process. A record sealed by one kind
+//! of key does not open with the other kind (`RecoveryRequired`).
+//!
+//! Not audited; never use with real funds.
 //!
 //! ```
 //! let key = oic_at_rest::AtRestKey::from_bytes([7; 32]);
@@ -41,36 +46,78 @@ use rand::RngCore as _;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
-/// Leading bytes of every sealed record. Use [`is_sealed`] rather than
-/// comparing against this directly; a matching prefix alone does not mean the
-/// record opens.
+/// Leading bytes of every record sealed under a software [`AtRestKey`].
 pub const MAGIC: &[u8; 12] = b"OIC/SEALED\x00\x01";
+/// Leading bytes of every record sealed under [`AtRestKey::protected`]; the
+/// rest is the [`KeyProtection`] backend's own output.
+pub const PROTECTED_MAGIC: &[u8; 12] = b"OIC/SEALED\x00\x02";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
-/// A 32-byte at-rest encryption key. `Debug` is redacted and the bytes are
-/// wiped on drop.
+/// A backend that seals and opens bytes with a key it never hands out, such
+/// as an AES key inside a PKCS#11 token.
 ///
-/// Get one with [`AtRestKey::create`] (new node), [`AtRestKey::load`]
-/// (restart), or [`AtRestKey::from_bytes`] (tests and callers that already
-/// hold key bytes), then pass it to [`seal`] and [`open`].
+/// How to implement it: `seal` must encrypt and authenticate `plaintext`
+/// together with `aad`, using fresh randomness per call, and return bytes
+/// that `open` with the same `aad` turns back into `plaintext`. `open` must
+/// refuse (`RecoveryRequired`) any other `aad`, any modified byte, and output
+/// of a different key; it never returns unauthenticated plaintext.
+///
+/// How to use it: pass an `Arc<dyn KeyProtection>` to
+/// [`AtRestKey::protected`] for Class C stores, or to a crypto provider's
+/// `with_key_protection` constructor for share sealing.
+pub trait KeyProtection: Send + Sync {
+    /// A public description of the backend and key, such as
+    /// `pkcs11:token=node-0/key=share-sealing`, for errors and logs. Never
+    /// contains secret material.
+    fn describe(&self) -> String;
+    /// Encrypt and authenticate `plaintext`, binding `aad`.
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>>;
+    /// Reverse [`KeyProtection::seal`] for the same `aad`; refuse anything else.
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<Vec<u8>>>;
+}
+
+/// An at-rest encryption key: either 32 bytes in this process (wiped on
+/// drop) or a handle to a [`KeyProtection`] backend that keeps its key
+/// elsewhere. `Debug` is redacted.
 #[derive(Clone)]
-pub struct AtRestKey(Zeroizing<[u8; 32]>);
+pub struct AtRestKey(Inner);
+
+#[derive(Clone)]
+enum Inner {
+    Software(Zeroizing<[u8; 32]>),
+    Protected(Arc<dyn KeyProtection>),
+}
 
 impl std::fmt::Debug for AtRestKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AtRestKey([REDACTED])")
+        match &self.0 {
+            Inner::Software(_) => f.write_str("AtRestKey([REDACTED])"),
+            Inner::Protected(backend) => write!(f, "AtRestKey(protected: {})", backend.describe()),
+        }
     }
 }
 
 impl AtRestKey {
-    /// Wrap key bytes the caller already holds, such as a fixed test key.
-    /// Never fails and does not touch the filesystem; production nodes use
-    /// [`AtRestKey::create`] and [`AtRestKey::load`] instead.
+    /// A software key from 32 bytes, for tests and for keys read from files.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(Inner::Software(Zeroizing::new(bytes)))
+    }
+
+    /// A key that lives in `backend`: [`seal`] and [`open`] call the backend,
+    /// so the key bytes never enter this process. Use it where a store takes
+    /// an `AtRestKey`, for example
+    /// `AtRestKey::protected(Arc::new(Pkcs11KeyProtection::open(&config)?))`.
+    pub fn protected(backend: Arc<dyn KeyProtection>) -> Self {
+        Self(Inner::Protected(backend))
+    }
+
+    /// Whether this key is a [`KeyProtection`] backend rather than bytes in memory.
+    pub fn is_protected(&self) -> bool {
+        matches!(self.0, Inner::Protected(_))
     }
 
     /// Generate a fresh random key and write it to `path` with mode 0600.
@@ -89,7 +136,7 @@ impl AtRestKey {
         file.write_all(bytes.as_ref())
             .and_then(|_| file.sync_all())
             .map_err(|e| OicError::internal(format!("at-rest key write failed: {}", e.kind())))?;
-        Ok(Self(bytes))
+        Ok(Self(Inner::Software(bytes)))
     }
 
     /// Load a key written by [`AtRestKey::create`]. Refuses a file that is
@@ -108,49 +155,88 @@ impl AtRestKey {
     }
 }
 
-/// Whether `bytes` starts like a sealed record (it may still fail [`open`]).
-/// A store calls this on read to tell sealed data from legacy plaintext, and
-/// refuses sealed data when it has no key.
+/// Whether `bytes` starts like a sealed record of either kind (it may still
+/// fail [`open`]).
 pub fn is_sealed(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC)
+    bytes.starts_with(MAGIC) || bytes.starts_with(PROTECTED_MAGIC)
 }
 
-/// Encrypt and authenticate `plaintext` under `key`, binding `purpose`.
-/// Output: `MAGIC || nonce(24) || ciphertext || tag(16)`.
-///
-/// Use one fixed `purpose` per store (for example
-/// `"OIC/AT_REST/authority-snapshot/v1"`); the same label must be passed to
-/// [`open`]. Each call draws a fresh random nonce, so sealing the same
-/// plaintext twice gives different bytes. Returns `Internal` only if the
-/// cipher fails.
-pub fn seal(key: &AtRestKey, purpose: &str, plaintext: &[u8]) -> OicResult<Vec<u8>> {
+/// Software sealing used by a software [`AtRestKey`], also through its
+/// [`KeyProtection`] implementation: `nonce(24) || ciphertext || tag(16)`.
+fn software_seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let cipher = XChaCha20Poly1305::new(key.0.as_ref().into());
-    let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: purpose.as_bytes() })
+    let ciphertext = XChaCha20Poly1305::new(key.into())
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
         .map_err(|_| OicError::internal("at-rest encryption failed"))?;
-    let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
-    out.extend_from_slice(MAGIC);
+    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-/// Decrypt a record written by [`seal`] with the same key and purpose.
-/// Any mismatch or modification returns `RecoveryRequired`, as does input
-/// that is not sealed or is shorter than a header plus tag. It never returns
-/// unauthenticated plaintext. See the crate example and
-/// `sealed_records_hide_plaintext_and_refuse_tampering_wrong_key_and_wrong_purpose`.
-pub fn open(key: &AtRestKey, purpose: &str, sealed: &[u8]) -> OicResult<Vec<u8>> {
-    let failed = || OicError::new(ErrorCode::RecoveryRequired, "sealed record does not open with this key and purpose");
-    if !is_sealed(sealed) || sealed.len() < MAGIC.len() + NONCE_LEN + TAG_LEN {
-        return Err(failed());
+fn software_open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<Vec<u8>>> {
+    if sealed.len() < NONCE_LEN + TAG_LEN {
+        return Err(not_opened());
     }
-    let (nonce, ciphertext) = sealed[MAGIC.len()..].split_at(NONCE_LEN);
-    XChaCha20Poly1305::new(key.0.as_ref().into())
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ciphertext, aad: purpose.as_bytes() })
-        .map_err(|_| failed())
+    let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: ciphertext, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| not_opened())
+}
+
+fn not_opened() -> OicError {
+    OicError::new(ErrorCode::RecoveryRequired, "sealed record does not open with this key and purpose")
+}
+
+/// A software `AtRestKey` is itself a [`KeyProtection`] backend (XChaCha20-
+/// Poly1305, output without [`MAGIC`]); a protected one forwards to its
+/// backend. This lets a crypto provider take one `Arc<dyn KeyProtection>`
+/// whether the key lives in a file or in a token.
+impl KeyProtection for AtRestKey {
+    fn describe(&self) -> String {
+        match &self.0 {
+            Inner::Software(_) => "software:xchacha20poly1305".into(),
+            Inner::Protected(backend) => backend.describe(),
+        }
+    }
+
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+        match &self.0 {
+            Inner::Software(key) => software_seal(key, aad, plaintext),
+            Inner::Protected(backend) => backend.seal(aad, plaintext),
+        }
+    }
+
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<Vec<u8>>> {
+        match &self.0 {
+            Inner::Software(key) => software_open(key, aad, sealed),
+            Inner::Protected(backend) => backend.open(aad, sealed),
+        }
+    }
+}
+
+/// Encrypt and authenticate `plaintext` under `key`, binding `purpose`.
+/// Output for a software key: `MAGIC || nonce(24) || ciphertext || tag(16)`;
+/// for a protected key: `PROTECTED_MAGIC || backend output`.
+pub fn seal(key: &AtRestKey, purpose: &str, plaintext: &[u8]) -> OicResult<Vec<u8>> {
+    let magic: &[u8] = if key.is_protected() { PROTECTED_MAGIC } else { MAGIC };
+    let sealed = KeyProtection::seal(key, purpose.as_bytes(), plaintext)?;
+    let mut out = Vec::with_capacity(magic.len() + sealed.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Decrypt a record written by [`seal`] with the same key and purpose.
+/// Any mismatch or modification, or a record sealed by the other kind of
+/// key, returns `RecoveryRequired`.
+pub fn open(key: &AtRestKey, purpose: &str, sealed: &[u8]) -> OicResult<Vec<u8>> {
+    let magic: &[u8] = if key.is_protected() { PROTECTED_MAGIC } else { MAGIC };
+    let rest = sealed.strip_prefix(magic).ok_or_else(not_opened)?;
+    let plaintext = KeyProtection::open(key, purpose.as_bytes(), rest).map_err(|_| not_opened())?;
+    Ok(plaintext.to_vec())
 }
 
 #[cfg(test)]
@@ -174,6 +260,36 @@ mod tests {
         assert!(open(&key, "OIC/AT_REST/other/v1", &sealed).is_err());
         assert!(open(&key, "OIC/AT_REST/test/v1", &sealed[..MAGIC.len() + NONCE_LEN]).is_err());
         assert!(!is_sealed(plaintext));
+    }
+
+    #[test]
+    fn software_records_keep_the_v1_layout() {
+        // A record laid out by hand as v1 wrote it: MAGIC || nonce || XChaCha20-Poly1305(purpose as AAD).
+        let nonce = [9u8; NONCE_LEN];
+        let ciphertext = XChaCha20Poly1305::new((&[5u8; 32]).into())
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: b"v1 record", aad: b"OIC/AT_REST/test/v1" })
+            .unwrap();
+        let record = [MAGIC.as_slice(), &nonce, &ciphertext].concat();
+        assert_eq!(open(&AtRestKey::from_bytes([5; 32]), "OIC/AT_REST/test/v1", &record).unwrap(), b"v1 record");
+    }
+
+    #[test]
+    fn protected_keys_seal_through_their_backend_and_never_open_the_other_kind() {
+        let backend = AtRestKey::from_bytes([7; 32]);
+        let protected = AtRestKey::protected(Arc::new(backend.clone()));
+        assert!(protected.is_protected() && !backend.is_protected());
+        assert_eq!(format!("{protected:?}"), "AtRestKey(protected: software:xchacha20poly1305)");
+        let sealed = seal(&protected, "OIC/AT_REST/test/v1", b"grant").unwrap();
+        assert!(sealed.starts_with(PROTECTED_MAGIC) && is_sealed(&sealed));
+        assert_eq!(open(&protected, "OIC/AT_REST/test/v1", &sealed).unwrap(), b"grant");
+        assert_eq!(open(&protected, "OIC/AT_REST/other/v1", &sealed).unwrap_err().code, ErrorCode::RecoveryRequired);
+        // Same key bytes, other kind: refused both ways.
+        assert_eq!(open(&backend, "OIC/AT_REST/test/v1", &sealed).unwrap_err().code, ErrorCode::RecoveryRequired);
+        let software = seal(&backend, "OIC/AT_REST/test/v1", b"grant").unwrap();
+        assert_eq!(open(&protected, "OIC/AT_REST/test/v1", &software).unwrap_err().code, ErrorCode::RecoveryRequired);
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(open(&protected, "OIC/AT_REST/test/v1", &tampered).unwrap_err().code, ErrorCode::RecoveryRequired);
     }
 
     #[test]

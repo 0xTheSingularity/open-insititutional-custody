@@ -54,6 +54,7 @@ fn roster(world: &World) -> (SignedRoster, AdminTrust) {
             address: TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(),
             peer_class: PeerClass::Primary,
             participant_keys: BTreeMap::new(),
+            required_attestation: None,
             approved_build_hashes: if role == Role::Verifier { vec![build] } else { vec![] },
             signer_instance_generation: Epoch(0),
         })

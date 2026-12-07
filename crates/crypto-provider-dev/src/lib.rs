@@ -123,13 +123,26 @@ impl DevSingleKeyProvider {
     /// `Ed25519Pure`) with a 32-byte share-sealing key and an injectable RNG
     /// (used for key generation and sealing nonces).
     pub fn new(scheme: SchemeId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(scheme, SealingKey::new(sealing_key), rng)
+    }
+
+    /// [`Self::new`] with keys sealed by a key-protection backend, such as
+    /// `oic_key_protection_pkcs11`'s token key, so the sealing key never
+    /// enters this process. Keys it seals start with `OICSEAL2` and open only
+    /// through the same backend. The signing key itself is still whole in
+    /// this process while loaded: this is a development provider.
+    pub fn with_key_protection(scheme: SchemeId, sealing: std::sync::Arc<dyn oic_at_rest::KeyProtection>, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(scheme, SealingKey::protected(sealing), rng)
+    }
+
+    fn build(scheme: SchemeId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
         match scheme {
             SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure => {}
             other => return Err(OicError::unsupported(format!("{BACKEND_ID} does not support scheme {other:?}"))),
         }
         Ok(DevSingleKeyProvider {
             scheme,
-            sealing: SealingKey::new(sealing_key),
+            sealing,
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),

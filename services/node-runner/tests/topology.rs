@@ -4,10 +4,17 @@
 //! profile, from nothing but the files `provision` wrote. The chain key is
 //! generated among the running signers with `oic-node ceremony`.
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// The topologies share 127.0.0.1, whose per-IP handshake quota would make
+/// two concurrent runs throttle each other; they run one at a time.
+static ONE_TOPOLOGY: Mutex<()> = Mutex::new(());
 
 fn oic_node() -> Command {
     Command::new(env!("CARGO_BIN_EXE_oic-node"))
@@ -35,7 +42,11 @@ fn spawn(dir: &Path, name: &'static str) -> Node {
 }
 
 fn spawn_with(dir: &Path, name: &'static str, extra: &[&str]) -> Node {
-    let mut command = oic_node();
+    spawn_in(oic_node(), dir, name, extra)
+}
+
+/// [`spawn_with`] from a prepared command, such as one carrying `SOFTHSM2_CONF`.
+fn spawn_in(mut command: Command, dir: &Path, name: &'static str, extra: &[&str]) -> Node {
     command.args(["run", "--dir"]).arg(dir).args(extra);
     if name.contains("signer") {
         // Signers read the halt issuer's floor from beside the node dirs.
@@ -91,6 +102,7 @@ fn copy_store(from: &Path, to: &Path) {
 #[test]
 #[ignore = "minutes-long; CI runs it in the dedicated topology job (cargo test ... -- --ignored)"]
 fn provisioned_topology_converges_across_real_processes() {
+    let _one = ONE_TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
     let out = tempfile::tempdir().unwrap();
     let base = out.path().join("topology");
 
@@ -282,6 +294,77 @@ fn provisioned_topology_converges_across_real_processes() {
             assert!(Instant::now() < deadline, "{} missed the shutdown deadline", node.name);
             std::thread::sleep(Duration::from_millis(100));
         };
+        assert!(status.success(), "{} exited uncleanly: {status}", node.name);
+    }
+}
+
+/// The opt-in hardware profiles across real processes: every sealing key in
+/// a SoftHSM2 token, and AWS Nitro-format attestation (test CA) required of
+/// every signer. The networked key ceremony first checks each signer's
+/// attestation with the root its operator pins and refuses when the
+/// documents do not chain to it; with the right root it generates the key,
+/// and each signer core seals its share inside the token.
+#[test]
+#[ignore = "minutes-long; CI runs it in the dedicated topology job (cargo test ... -- --ignored)"]
+fn token_sealed_and_attested_topology_generates_its_key() {
+    let _one = ONE_TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
+    let out = tempfile::tempdir().unwrap();
+    let hsm = common::SoftHsm::new(out.path());
+    let (pki, root) = common::test_ca(out.path(), 3);
+    let base = out.path().join("topology");
+    let listeners: Vec<_> = (0..6).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let addresses: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
+    drop(listeners);
+    let status = hsm
+        .command()
+        .args(["provision", "--out"])
+        .arg(&base)
+        .arg("--address")
+        .args(&addresses)
+        .args(hsm.provision_args())
+        .args(["--tee-measurement", &common::measurement_hex(), "--tee-max-age", "3600", "--tee-root-certificate"])
+        .arg(&root)
+        .status()
+        .expect("run provision");
+    assert!(status.success(), "provision failed");
+    for index in 0..3 {
+        let dir = base.join(format!("node-{index}"));
+        common::place(&dir, &common::document(&pki, &common::binding(&dir)));
+    }
+
+    let started = Instant::now();
+    let mut nodes: Vec<Node> = (0..3).map(|i| spawn_in(hsm.command(), &base.join(format!("node-{i}")), "signer", &[])).collect();
+    nodes.push(spawn_in(hsm.command(), &base.join("node-4"), "authority", &[]));
+    nodes.push(spawn(&base.join("node-5"), "witness"));
+    let check = hsm.command().args(["run", "--check", "--check-budget", "600", "--dir"]).arg(base.join("node-3")).status().expect("run the gateway check");
+    assert!(check.success(), "the token-sealed, attested topology did not converge");
+    println!("token-sealed, attested topology converged in {}ms", started.elapsed().as_millis());
+
+    // The ceremony pins the AWS root by default: test-CA documents do not
+    // chain to it, so it refuses before any share exists.
+    let refused = hsm.command().args(["ceremony", "--base"]).arg(&base).output().expect("run the key ceremony");
+    assert!(!refused.status.success(), "a ceremony accepted signers whose attestation does not chain to its root");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("does not verify"), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!((0..3).all(|index| std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().count() == 0));
+
+    let ceremony = hsm.command().args(["ceremony", "--base"]).arg(&base).arg("--tee-root-certificate").arg(&root).output().expect("run the key ceremony");
+    assert!(ceremony.status.success(), "the attested ceremony failed: {}", String::from_utf8_lossy(&ceremony.stderr));
+    let printed = String::from_utf8_lossy(&ceremony.stdout);
+    assert_eq!(printed.matches("attests approved build").count(), 3, "{printed}");
+    let descriptor = stored_descriptor(&base, 0);
+    for index in 0..3 {
+        assert_eq!(stored_descriptor(&base, index), descriptor);
+        let keys: Vec<_> = std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().map(|e| e.unwrap().path()).collect();
+        let sealed = std::fs::read(keys[0].join("share.sealed")).unwrap();
+        // Sealed by the provider's key-protection path, inside the token.
+        assert_eq!(&sealed[..8], b"OICSEAL2", "node-{index}'s share was not sealed by the token");
+        assert_eq!(&sealed[8..16], oic_key_protection_pkcs11::MAGIC);
+    }
+    for node in &mut nodes {
+        unsafe { libc_kill(node.child.id() as i32) };
+    }
+    for node in &mut nodes {
+        let status = node.child.wait().unwrap();
         assert!(status.success(), "{} exited uncleanly: {status}", node.name);
     }
 }

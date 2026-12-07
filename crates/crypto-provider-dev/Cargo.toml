@@ -9,6 +9,7 @@ description = "Single-key development/conformance crypto provider (NO threshold 
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-crypto-provider = { workspace = true }
+oic-at-rest = { workspace = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 rand_core = { workspace = true }
