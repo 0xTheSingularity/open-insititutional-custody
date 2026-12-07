@@ -29,7 +29,9 @@ use oic_domain_types::*;
 use oic_one_time_state_ledger::ExternalHighWater;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -262,6 +264,16 @@ impl UserStateFile {
     }
 }
 
+/// Per-user state needs a private (0600) file, so off Unix (for example
+/// wasm32, where the super wallet device links this crate but never stores
+/// state) the write refuses instead of creating a readable file.
+/// Verify: cargo build -p oic-super-wallet-device --target wasm32-unknown-unknown
+#[cfg(not(unix))]
+fn write_atomically(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "per-user state files need a Unix file system"))
+}
+
+#[cfg(unix)]
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");

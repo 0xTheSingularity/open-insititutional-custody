@@ -43,7 +43,9 @@ use chacha20poly1305::{
 };
 use oic_domain_types::{ErrorCode, OicError, OicResult};
 use rand::RngCore as _;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -125,6 +127,14 @@ impl AtRestKey {
     /// key is never overwritten. Write or `fsync` failures return
     /// `Internal`. See `key_files_are_private_never_overwritten_and_round_trip`.
     pub fn create(path: impl AsRef<Path>) -> OicResult<Self> {
+        #[cfg(not(unix))]
+        return Err(unix_only(path.as_ref()));
+        #[cfg(unix)]
+        Self::create_file(path.as_ref())
+    }
+
+    #[cfg(unix)]
+    fn create_file(path: &Path) -> OicResult<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
         let mut file = std::fs::OpenOptions::new()
@@ -144,7 +154,14 @@ impl AtRestKey {
     /// a missing or unreadable file returns `RecoveryRequired`. See
     /// `key_files_are_private_never_overwritten_and_round_trip`.
     pub fn load(path: impl AsRef<Path>) -> OicResult<Self> {
-        let path = path.as_ref();
+        #[cfg(not(unix))]
+        return Err(unix_only(path.as_ref()));
+        #[cfg(unix)]
+        Self::load_file(path.as_ref())
+    }
+
+    #[cfg(unix)]
+    fn load_file(path: &Path) -> OicResult<Self> {
         let metadata = std::fs::metadata(path).map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("at-rest key unreadable: {}", e.kind())))?;
         if metadata.permissions().mode() & 0o077 != 0 {
             return Err(OicError::invalid_request("at-rest key file must not be readable by group or other"));
@@ -153,6 +170,17 @@ impl AtRestKey {
         let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| OicError::invalid_request("at-rest key must be 32 bytes"))?;
         Ok(Self::from_bytes(key))
     }
+}
+
+/// How key files behave off Unix: they need Unix permissions (mode 0600,
+/// and a load refuses a file group or other can read), so on other targets,
+/// such as wasm32 for the super wallet device, [`AtRestKey::create`] and
+/// [`AtRestKey::load`] refuse (`UnsupportedCapability`) instead of skipping
+/// the permission check. Sealing with an in-memory key works everywhere.
+/// Verify: cargo build -p oic-super-wallet-device --target wasm32-unknown-unknown
+#[cfg(not(unix))]
+fn unix_only(path: &Path) -> OicError {
+    OicError::unsupported(format!("at-rest key file {} needs a Unix file system", path.display()))
 }
 
 /// Whether `bytes` starts like a sealed record of either kind (it may still
