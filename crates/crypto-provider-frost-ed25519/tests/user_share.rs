@@ -2374,3 +2374,193 @@ fn a33_backup_and_held_rotation_wait_for_a_refresh() {
     vs[0].complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap();
     vs[1].complete_user_rotation(&net(), &root(), T0 + DAY).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Sealed deal delivery (SW/seal/v1). Not audited; never use with real funds.
+// ---------------------------------------------------------------------------
+
+/// Independent opening of a sealed share with validator `v{i}`'s identity
+/// seed (`[100 + i - 1; 32]` from [`network`]): `v` is the clamped
+/// SHA-512 expansion of the seed, `S = v*E`,
+/// `key = SHA-256(lp("SW/seal/v1", "ed25519", E, V, S, context))`,
+/// ChaCha20-Poly1305 with a zero nonce and the context as AAD.
+fn open_independently(seed: u8, recipient: &str, root: &RootId, kind: &str, commitment: &Bytes, sealed: &[u8]) -> Option<[u8; 32]> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let h = Sha512::digest([seed; 32]);
+    let mut v: [u8; 32] = h[..32].try_into().unwrap();
+    v[0] &= 248;
+    v[31] &= 127;
+    v[31] |= 64;
+    let v = Scalar::from_bytes_mod_order(v);
+    let identity = EdwardsPoint::mul_base(&v).compress().to_bytes();
+    let shared = (point(&sealed[..32]) * v).compress().to_bytes();
+    let context = lp(&[recipient.as_bytes(), root.as_bytes(), kind.as_bytes(), commitment.as_slice()]);
+    let key = Sha256::digest(lp(&[b"SW/seal/v1", b"ed25519", &sealed[..32], &identity, &shared, &context]));
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).unwrap();
+    let plain = cipher.decrypt(&[0u8; 12].into(), Payload { msg: &sealed[32..], aad: &context }).ok()?;
+    plain.try_into().ok()
+}
+
+/// A rotation and a backup + escrow enrollment delivered only as sealed
+/// deals complete, and the rotated and recovered shares sign for the same
+/// `X_u` (not audited; never use with real funds).
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[test]
+fn sealed_deals_enroll_rotate_and_recover_for_the_same_address() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let ids = identities(&all);
+    let exit = ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: WEEK };
+    let backup = prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &exit, &root(), &committee(&vs), 2, &mut rng(30)).unwrap();
+    let escrow = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 2, &mut rng(31)).unwrap();
+    let sealed_backup = backup.seal(&ids, &mut rng(32)).unwrap();
+    let sealed_escrow = escrow.seal(&ids, &mut rng(33)).unwrap();
+    // Each sealed share is 80 bytes and opens, independently of the code
+    // under test, to exactly the dealt share, under its own kind only.
+    for (i, v) in vs.iter().enumerate() {
+        let p = v.participant().as_str();
+        let b = &sealed_backup.sealed_shares[v.participant()];
+        assert_eq!(b.as_slice().len(), 80);
+        assert_eq!(open_independently(100 + i as u8, p, &root(), "backup", &backup.public.commitment, b.as_slice()), Some(*backup.shares[v.participant()]));
+        assert_eq!(open_independently(100 + i as u8, p, &root(), "escrow", &backup.public.commitment, b.as_slice()), None);
+        let e = &sealed_escrow.sealed_shares[v.participant()];
+        assert_eq!(open_independently(100 + i as u8, p, &root(), "escrow", &escrow.public.commitment, e.as_slice()), Some(*escrow.shares[v.participant()]));
+    }
+    let reg = prf_key(1).register(&root(), &mut rng(7)).unwrap();
+    let view = agreed(all.iter().map(|v| v.register_user_with_sealed_recovery(&net(), &reg, Some(&sealed_escrow), Some(&sealed_backup)).unwrap()).collect());
+    assert!(view.backup.is_some() && view.escrow.is_some());
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(prf_key(1), &view, 1)), "enrolled", b"enrolled", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"enrolled", &out.signature));
+
+    // Rotation delivered sealed: the new share signs for the same X_u.
+    let rotation = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(34)).unwrap().seal(&ids, &mut rng(35)).unwrap();
+    let rotated = agreed(all.iter().map(|v| v.accept_sealed_user_deal_at(&net(), &rotation, T0).unwrap()).collect());
+    assert_eq!((rotated.address_key.clone(), rotated.user_point.as_slice()), (view.address_key.clone(), prf_key(2).user_point().as_slice()));
+    let out = sign(&all[1..], Some(&signer(prf_key(2), &rotated, 2)), "rotated", b"rotated", &slot(1), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"rotated", &out.signature));
+
+    // The backup dealt sealed at enrollment recovers, and signs for the same X_u.
+    let request = backup_key().sign_backup_request(&rotated, &mut rng(36)).unwrap();
+    for v in &all {
+        v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    }
+    let mask = backup_key().backup_unseal_mask(&rotated).unwrap();
+    let recovered = agreed(all.iter().map(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect());
+    let out = sign(&all[..2], Some(&signer(backup_key(), &recovered, 3)), "recovered", b"recovered", &slot(2), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"recovered", &out.signature));
+}
+
+/// A sealed share opens only for its validator, root id and deal kind, and
+/// not after any byte of its ciphertext changes; a small-order identity key
+/// is refused at seal time (not audited; never use with real funds).
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[test]
+fn a_sealed_share_is_refused_for_another_validator_root_kind_or_byte() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let ids = identities(&all);
+    let view = enroll(&all, &prf_key(1));
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap().seal(&ids, &mut rng(6)).unwrap();
+    let (v1, v2) = (vs[0].participant(), vs[1].participant());
+    let refused = |d: &SealedUserDeal| vs[0].accept_sealed_user_deal_at(&net(), d, T0).unwrap_err();
+    let sealed_refusal = |e: OicError| assert!(e.code == ErrorCode::InvalidSignature && e.detail.contains("sealed share"), "{e:?}");
+
+    // v2's sealed share handed to v1.
+    let mut other = deal.clone();
+    other.sealed_shares.insert(v1.clone(), deal.sealed_shares[v2].clone());
+    sealed_refusal(refused(&other));
+    // One flipped ciphertext byte, then one flipped tag byte.
+    for at in [40, 79] {
+        let mut flipped = deal.clone();
+        flipped.sealed_shares.get_mut(v1).unwrap().0[at] ^= 1;
+        sealed_refusal(refused(&flipped));
+    }
+    // The same commitment relabelled as another kind.
+    let mut relabelled = deal.clone();
+    relabelled.public.kind = UserDealKind::NetworkDelegation;
+    sealed_refusal(refused(&relabelled));
+    // A small-order ephemeral point, and no share for v1 at all.
+    let mut small = deal.clone();
+    small.sealed_shares.get_mut(v1).unwrap().0[..32].copy_from_slice(curve25519_dalek::constants::EIGHT_TORSION[1].compress().as_bytes());
+    assert_eq!(refused(&small).code, ErrorCode::InvalidRequest);
+    let mut missing = deal.clone();
+    missing.sealed_shares.remove(v1);
+    assert_eq!(refused(&missing).code, ErrorCode::InvalidRequest);
+    assert_eq!(vs[0].user_view(&net(), &root()).unwrap(), view, "no refusal changed the user");
+
+    // Replayed under another root: a valid deal for a second user carrying
+    // the first user's sealed shares.
+    let root2 = RootId::from_canonical_address("0x2222222222222222222222222222222222222222").unwrap();
+    let key2 = UserShareKey::derive(&root2, &ShareSecret::from_prf_output([1; 32])).unwrap();
+    let reg2 = key2.register(&root2, &mut rng(8)).unwrap();
+    let view2 = agreed(all.iter().map(|v| v.register_user(&net(), &reg2).unwrap()).collect());
+    let mut replayed = key2.rotation_deal(&UserShareKey::derive(&root2, &ShareSecret::from_prf_output([2; 32])).unwrap(), &view2, &mut rng(9)).unwrap().seal(&ids, &mut rng(10)).unwrap();
+    replayed.public.commitment = deal.public.commitment.clone();
+    replayed.sealed_shares = deal.sealed_shares.clone();
+    sealed_refusal(refused(&replayed));
+
+    // Seal time: a missing identity and a small-order identity key are refused.
+    let plain = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(11)).unwrap();
+    let mut partial = ids.clone();
+    partial.remove(v2);
+    assert_eq!(plain.seal(&partial, &mut rng(12)).unwrap_err().code, ErrorCode::InvalidRequest);
+    for bad in [curve25519_dalek::constants::EIGHT_TORSION[1].compress().to_bytes(), [0u8; 32], {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        identity
+    }] {
+        let mut wrong = ids.clone();
+        wrong.insert(v2.clone(), bad);
+        assert_eq!(plain.seal(&wrong, &mut rng(13)).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+
+    // The untouched sealed deal is accepted by every validator.
+    let rotated = agreed(all.iter().map(|v| v.accept_sealed_user_deal_at(&net(), &deal, T0).unwrap()).collect());
+    assert_eq!(rotated.user_point.as_slice(), prf_key(2).user_point().as_slice());
+}
+
+/// A held primary rotation is cancelled only by the current user share and
+/// only for the rotation its signature names; after a cancel, completion
+/// refuses (not audited; never use with real funds).
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share rotation_cancel`
+#[test]
+fn rotation_cancel_drops_the_held_rotation_for_the_current_share_only() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let exit = ExitAuthority { primary_delay_seconds: DAY, backup_delay_seconds: WEEK };
+    let (view, _) = enroll_with_backup(&all, &prf_key(1), exit, 2);
+    let hold = |view: &UserKeyView, seed: u64, now: u64| {
+        let deal = prf_key(1).rotation_deal(&prf_key(2), view, &mut rng(seed)).unwrap();
+        agreed(all.iter().map(|v| v.accept_user_deal_at(&net(), &deal.public, &deal.shares[v.participant()], now).unwrap()).collect())
+    };
+    let held = hold(&view, 50, T0);
+    let new_point = Bytes(prf_key(2).user_point().to_vec());
+    assert_eq!(held.pending_rotation, Some(PendingRotationView { new_user_point: new_point.clone(), ready_at: T0 + DAY }));
+
+    // Independent statement: lp(context, curve, root, network key, A_u, new A_u, u64be(ready_at)).
+    let earlier = prf_key(1).sign_rotation_cancel(&held, &mut rng(51)).unwrap();
+    let statement = lp(&[b"SW/rotation-cancel/v1", b"ed25519", root().as_bytes(), NET.as_bytes(), held.user_point.as_slice(), new_point.as_slice(), &(T0 + DAY).to_be_bytes()]);
+    assert!(dalek_verify(held.user_point.as_slice(), &statement, &SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: earlier.clone() }));
+
+    // The share the rotation moves to cannot cancel it.
+    let by_new = prf_key(2).sign_rotation_cancel(&held, &mut rng(52)).unwrap();
+    assert_eq!(vs[0].cancel_user_rotation(&net(), &root(), &by_new).unwrap_err().code, ErrorCode::InvalidSignature);
+    // The current share cancels on every validator; completion then refuses.
+    let cancel = prf_key(1).sign_rotation_cancel(&held, &mut rng(53)).unwrap();
+    let cancelled = agreed(all.iter().map(|v| v.cancel_user_rotation(&net(), &root(), &cancel).unwrap()).collect());
+    assert_eq!((cancelled.pending_rotation.clone(), cancelled.user_point.clone()), (None, view.user_point.clone()));
+    assert_eq!(vs[0].complete_user_rotation(&net(), &root(), T0 + DAY).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(vs[0].cancel_user_rotation(&net(), &root(), &cancel).unwrap_err().code, ErrorCode::NotFound);
+
+    // A later rotation to the same point, held from another time, is not
+    // cancelled by the signature over the earlier one, and still completes.
+    let later = hold(&cancelled, 54, T0 + 10);
+    assert_eq!(later.pending_rotation.as_ref().map(|p| p.ready_at), Some(T0 + 10 + DAY));
+    assert_eq!(vs[0].cancel_user_rotation(&net(), &root(), &earlier).unwrap_err().code, ErrorCode::InvalidSignature);
+    let done = agreed(all.iter().map(|v| v.complete_user_rotation(&net(), &root(), T0 + 10 + DAY).unwrap()).collect());
+    assert_eq!(done.user_point, new_point);
+}
