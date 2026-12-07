@@ -210,6 +210,38 @@ still hold confidential candidates and grants in plaintext and need an encrypted
 volume, and the coordinator's `FileOperationStore` holds only identifiers and
 hashes.
 
+## Super wallet user keys in D2
+
+Not audited; never use with real funds. Sign super wallet user keys
+(`sw-user-key/<scheme>/<root>`, see `docs/super-wallet-user-share.md`)
+through D1 only. A D2 signer-core refuses them on purpose:
+
+- `OpenFinalized` carries no user round-1 commitment, so signer-core refuses
+  it for a user key (`ScopeMismatch`), before the committee lookup and
+  before any signer check. Accepting it would let `t` validators start a
+  session for the user's address without the user side (ETO AC5).
+- `OpenUser`, the open that does carry the user's commitment, is refused in
+  D2 mode (`SessionRejected`).
+
+The reason is the order of release and user approval. In D1 the
+coordinator opens the user party before the authority's Release: the user
+re-verifies the envelope and approves that exact session with its passkey,
+and a user who declines aborts the job before issuance, so the reservation
+is returned. D2 cores open sessions only after the Release is finalized,
+and from that point D2 treats the operation as possibly issued
+(`IssuanceUncertain`, exposure retained). A D2 user open would put the
+user's approval after the point of possible issuance, so a user who
+declines or is offline would leave a finalized release whose exposure stays
+reserved until it expires. To support user keys in D2, the user's approval
+and round-1 commitment must be ordered into the finalized reservation
+first. That is a protocol change, and it has not been made.
+
+`oic_signer::Signer::open_finalized_session` itself starts user sessions;
+the refusal is in signer-core and in `FinalizedCoordinator`, which has no
+user party.
+
+Verify: `cargo test -p oic-service-signer-core --test finalized d2_refuses`
+
 ## Settle D2 reservations from chain observations
 
 Not audited; never use with real funds. D2 replicas cannot read a chain, so they

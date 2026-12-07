@@ -197,6 +197,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     store: Arc<dyn OperationStore>,
     attestation: Option<Arc<dyn AttestationGate>>,
     identities: BTreeMap<ParticipantId, [u8; 32]>,
+    users: Option<Arc<dyn UserEndpoints>>,
 }
 
 /// Fields shared by every transition of one job.
@@ -309,7 +310,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new() })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new(), users: None })
+    }
+
+    /// Look up user parties that have no endpoint from [`Self::new`] in
+    /// `users` (see [`UserEndpoints`]); an endpoint from `new` always wins.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+    pub fn with_user_endpoints(mut self, users: Arc<dyn UserEndpoints>) -> Self {
+        self.users = Some(users);
+        self
     }
 
     /// Give the coordinator every participant's Ed25519 identity public key
@@ -502,7 +512,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             let endpoints = job
                 .participant_set
                 .iter()
-                .map(|p| self.signers.get(p).cloned().map(|e| (p.clone(), e)).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no signer endpoint for participant {p}"))))
+                .map(|p| self.signers.get(p).cloned().or_else(|| self.users.as_ref().and_then(|u| u.user_endpoint(p))).map(|e| (p.clone(), e)).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no signer endpoint for participant {p}"))))
                 .collect::<OicResult<Vec<_>>>()?;
             // A user key's user party is always local to the coordinator;
             // only the validators may exchange rounds over the network.
