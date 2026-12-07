@@ -192,9 +192,12 @@ fn round_allowed(open: &CeremonyOpen, me: &ParticipantId, sender: &ParticipantId
 fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
-    // Private like the key store itself (tempfile creates it mode 0700):
-    // only this core may read the share.
-    let staging = tempfile::Builder::new().prefix(".staging-").tempdir_in(key_store).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+    // Private like the key store itself: only this core may read the share.
+    let staging = tempfile::Builder::new()
+        .prefix(".staging-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(key_store)
+        .map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
     let descriptor_bytes = canonical_bytes(descriptor)?;
     for (path, bytes) in [(&share_path, sealed.as_slice()), (&descriptor_path, descriptor_bytes.as_slice())] {
         let name = path.file_name().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
