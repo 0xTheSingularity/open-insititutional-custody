@@ -100,8 +100,11 @@ pub enum Command {
     ///
     /// How to build it: read the family's [`ObservationLog::applied`] from
     /// finalized state and set `sequence` to one more, so each observation
-    /// applies exactly once however often it is resubmitted. Every replica
-    /// then checks:
+    /// applies exactly once however often it is resubmitted. Another gateway
+    /// may take the same sequence first: after the sequence is finalized,
+    /// check that [`ObservationLog::entries`] holds this observation's
+    /// [`observation_identity`], and resubmit with the next sequence if not.
+    /// Every replica then checks:
     /// - `sequence` is exactly the next one (`Conflict` otherwise: a
     ///   resubmitted copy of an applied observation, or a stale one);
     /// - an observation naming a transaction names the one
@@ -109,10 +112,14 @@ pub enum Command {
     ///   signature is ordered, `ScopeMismatch` for another transaction);
     /// - `Finalized` and `DefinitivelyInvalidated` carry `attestations` from
     ///   at least the pinned [`crate::SettlementTrust`] threshold of distinct
-    ///   observers, each signing exactly this observation
-    ///   (`Unsupported` with no observers pinned, `Unverifiable` below the
-    ///   threshold), and a `Finalized` state uses the chain profile's
-    ///   finality commitment.
+    ///   observers, each signing this observation
+    ///   ([`crate::same_settlement`]; `Unsupported` with no observers pinned,
+    ///   `Unverifiable` below the threshold), and a `Finalized` state uses
+    ///   the chain profile's finality commitment;
+    /// - `DefinitivelyInvalidated` targets a candidate whose signature was
+    ///   ordered (`Conflict` otherwise: its signed bytes are unknown to the
+    ///   replicas), and every attestation's `proven_transactions` contains
+    ///   that ordered signed-transaction hash (`ScopeMismatch` otherwise).
     ///
     /// `Submitted`, `Included`, `Reorged` and `Conflict` only move the
     /// lifecycle or quarantine the family and never release or settle
@@ -138,13 +145,30 @@ pub enum Command {
     ReportObserverEquivocation(Box<crate::ObserverEquivocation>),
 }
 
+impl ObservationLog {
+    /// How many observations applied; the next one must carry `applied() + 1`.
+    pub fn applied(&self) -> u64 {
+        self.entries.len() as u64
+    }
+}
+
+/// What a `Command::RecordObservation` records per sequence:
+/// `domain_hash("OIC/D2_OBSERVATION_ENTRY/v1", (candidate_id, observation))`.
+/// Attestations are not part of it, so two gateways ordering the same
+/// observation produce the same identity.
+pub fn observation_identity(candidate_id: &CandidateId, observation: &ChainObservation) -> OicResult<Hash32> {
+    domain_hash("OIC/D2_OBSERVATION_ENTRY/v1", &(candidate_id, observation))
+}
+
 /// Per-family record of D2 chain observations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationLog {
-    /// How many `Command::RecordObservation`s applied to this family; the
-    /// next one must carry `applied + 1`.
-    pub applied: u64,
+    /// The [`observation_identity`] of each applied
+    /// `Command::RecordObservation`, in order: entry `i` is sequence `i + 1`.
+    /// A gateway reads it to learn whether its observation, or another one,
+    /// took a sequence.
+    pub entries: Vec<Hash32>,
     /// The attestations every applied settling observation carried.
     pub settlements: Vec<crate::ObservationAttestation>,
 }
@@ -245,8 +269,9 @@ impl Executor {
                 },
                 Command::RecordObservation { family_id, candidate_id, sequence, observation, attestations } => {
                     self.verify_observation(&state, family_id, candidate_id, *sequence, observation, attestations)?;
+                    let identity = observation_identity(candidate_id, observation)?;
                     let log = state.observations.entry(family_id.clone()).or_default();
-                    log.applied = *sequence;
+                    log.entries.push(identity);
                     if crate::needs_quorum(observation) {
                         log.settlements.extend(attestations.iter().cloned());
                     }
@@ -306,7 +331,7 @@ impl Executor {
         observation: &ChainObservation,
         attestations: &[crate::ObservationAttestation],
     ) -> OicResult<()> {
-        let applied = state.observations.get(family_id).map_or(0, |log| log.applied);
+        let applied = state.observations.get(family_id).map_or(0, ObservationLog::applied);
         if Some(sequence) != applied.checked_add(1) {
             return Err(OicError::new(ErrorCode::Conflict, "observation sequence is not the next one for this family"));
         }
@@ -333,6 +358,15 @@ impl Executor {
         }
         let trust = self.registry.settlement.as_ref().ok_or_else(|| OicError::unsupported("no settlement observers pinned"))?;
         trust.verify_quorum(attestations, &self.authority.institution_id, &self.authority.environment_id, family_id, candidate_id, observation)?;
+        if let ChainObservation::DefinitivelyInvalidated { .. } = observation {
+            let target = record
+                .observed_signature
+                .as_ref()
+                .ok_or_else(|| OicError::new(ErrorCode::Conflict, "order RecordSignature before proving its invalidation"))?;
+            if attestations.iter().any(|a| !a.body.proven_transactions.contains(&target.signed_transaction_hash)) {
+                return Err(OicError::scope("an invalidation attestation does not prove the target candidate's signed transaction"));
+            }
+        }
         if let ChainObservation::Finalized { state: reference, .. } = observation {
             let proof = state.reservations.get(rid).ok_or_else(|| OicError::unverifiable("reservation lacks native proof"))?;
             let profile = self
