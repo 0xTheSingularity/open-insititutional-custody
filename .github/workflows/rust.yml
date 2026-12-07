@@ -32,7 +32,9 @@ jobs:
   # criteria on a 5-of-7 committee reshared to 5-of-9. The tests are
   # #[ignore]d in the build job because every per-user aux run proves
   # Paillier parameters to 8 to 10 parties: about 40 minutes even though
-  # the bignum and cggmp24 crates are optimized in every profile.
+  # the bignum and cggmp24 crates are optimized in every profile. The
+  # networked test runs a key generation, a per-user aux run and three
+  # signer-core processes, so it is #[ignore]d in the build job too.
   ecdsa-user-share:
     name: ECDSA user-share acceptance
     runs-on: ubuntu-latest
@@ -42,6 +44,8 @@ jobs:
     - uses: dtolnay/rust-toolchain@1.95.0
     - name: Acceptance tests (release build)
       run: cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2
+    - name: User plus two signer-core processes sign for the user's EVM address (release build)
+      run: cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa
 
   topology:
     name: Topology qualification

@@ -173,9 +173,10 @@ pub enum SessionControl {
     /// `frost-ed25519-user/1`), which the core feeds to its own signer and
     /// counts toward the signing package. The core answers
     /// `SessionResult::Round1` with its own round-1 payload for the user.
-    /// Every user-key session opens this way; a core refuses `Open` and
-    /// `OpenFinalized` for a user key, so no control reaches signing for a
-    /// user key without the user side. Sent by
+    /// Every FROST user-key session opens this way (cggmp24 ones open with
+    /// `OpenUserRelay`); a core refuses `Open` and `OpenFinalized` for a
+    /// user key, so no control reaches signing for a user key without the
+    /// user side. Sent by
     /// `oic_service_signer_core::remote::RemoteSigner::open_user_session`.
     OpenUser {
         request_id: u64,
@@ -183,6 +184,51 @@ pub enum SessionControl {
         materials: MaterialRefs,
         user_commitment: Bytes,
     },
+    /// Open a threshold ECDSA (cggmp24) super wallet user-key session (not
+    /// audited; never use with real funds). Like `Open`, plus the user
+    /// party's first messages for this core (protocol
+    /// `cggmp24-secp256k1-user/1`), which the core feeds to its own signer.
+    /// The cores exchange their own rounds over peer frames; every message
+    /// to or from the user travels through the coordinator in these controls
+    /// and in `SessionResult::ToUser`. A core refuses a cggmp24 user key
+    /// through any other open control. Sent by
+    /// `oic_service_signer_core::remote::RemoteSigner` (`open_user_relay`).
+    OpenUserRelay {
+        request_id: u64,
+        envelope: AuthorizationEnvelope,
+        materials: MaterialRefs,
+        user_messages: Vec<RelayedMessage>,
+    },
+    /// Hand the user party's next messages for this core to an open
+    /// `OpenUserRelay` session (an empty list only collects the core's
+    /// messages for the user). Answered with `SessionResult::ToUser`.
+    UserRelay {
+        request_id: u64,
+        session_id: SigningSessionId,
+        user_messages: Vec<RelayedMessage>,
+    },
+}
+
+/// One cggmp24 user-session message relayed between the user party and a
+/// core in `SessionControl::OpenUserRelay`, `SessionControl::UserRelay` and
+/// `SessionResult::ToUser` (not audited; never use with real funds).
+///
+/// The session, key, protocol and sender are not carried: the receiver
+/// fills them in from the session it holds (the user party for messages to
+/// a core, that core for messages to the user). Every payload carries its
+/// sender's identity signature over the full round header, so a relay that
+/// changes any field makes the receiver drop it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayedMessage {
+    /// The wire round (`oic_crypto_provider_cggmp24_secp256k1::wire::ROUND_*`).
+    pub round: u16,
+    /// The sender's per-session sequence number.
+    pub sequence: u64,
+    /// The recipient of a point-to-point round; `None` for a broadcast.
+    pub to: Option<ParticipantId>,
+    /// The identity-signed round payload.
+    pub payload: Bytes,
 }
 
 /// Class C replies. A core may expose Share/Complete only after its release gate
@@ -214,6 +260,12 @@ pub enum SessionResult {
     /// payload (FROST commitment and identity-key co-sign attestation) for
     /// the user party.
     Round1(Bytes),
+    /// Reply to `SessionControl::OpenUserRelay` and `UserRelay`: this
+    /// core's messages for the user party queued since the last reply (in
+    /// emission order, bounded per reply), and whether the core is prepared:
+    /// it holds every other party's share-round message, has sent its own,
+    /// and has nothing left queued for the user.
+    ToUser { messages: Vec<RelayedMessage>, prepared: bool },
 }
 
 // Even Class C controls/results are not safe for logs or crash reports.
@@ -227,4 +279,4 @@ macro_rules! redacted_debug {
     )+ };
 }
 
-redacted_debug!(SessionControl, SessionReply, SessionResult, ContentMessage);
+redacted_debug!(SessionControl, SessionReply, SessionResult, ContentMessage, RelayedMessage);

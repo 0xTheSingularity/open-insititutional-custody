@@ -52,6 +52,30 @@ pub trait SignerEndpoint: Send + Sync {
         Err(OicError::unsupported("endpoint cannot open a user session with a relayed user round-1 message"))
     }
 
+    /// Open a threshold ECDSA (cggmp24) super wallet user session at a core
+    /// that exchanges MPC rounds with its peers itself
+    /// ([`Self::exchanges_peer_messages`]), handing it `user_messages`: the
+    /// user party's first messages for this core. Returns the core's
+    /// messages for the user queued so far and whether the core is prepared
+    /// (it holds every other party's share-round message and has nothing
+    /// more for the user). Call [`Self::user_relay`] until it is.
+    ///
+    /// Only the coordinator calls it, for cggmp24 user-key jobs whose
+    /// validators are networked. The default refuses
+    /// (`UnsupportedCapability`); `oic_service_signer_core::remote::RemoteSigner`
+    /// implements it over `SessionControl::OpenUserRelay`.
+    fn open_user_relay(&self, _envelope: &AuthorizationEnvelope, _materials: &SigningMaterials, _now: UnixSeconds, _user_messages: &[PeerMessage]) -> OicResult<(Vec<PeerMessage>, bool)> {
+        Err(OicError::unsupported("endpoint cannot open a relayed user session"))
+    }
+
+    /// Hand the user party's next messages for this core to a session
+    /// opened with [`Self::open_user_relay`] for user key `key` (none to
+    /// only collect); returns what [`Self::open_user_relay`] returns. The
+    /// default refuses; see `SessionControl::UserRelay`.
+    fn user_relay(&self, _session_id: &SigningSessionId, _key: &KeyDescriptor, _user_messages: &[PeerMessage]) -> OicResult<(Vec<PeerMessage>, bool)> {
+        Err(OicError::unsupported("endpoint cannot relay user messages"))
+    }
+
     /// Deliver one peer or coordinator message.
     fn receive(&self, session_id: &SigningSessionId, message: &PeerMessage) -> OicResult<ProtocolStep>;
 
