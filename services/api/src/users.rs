@@ -278,6 +278,10 @@ struct Slot {
     vault: VaultId,
     step: UserStep,
     reply: Option<UserReply>,
+    /// Set when the device answers `step`, and cleared only when a new step
+    /// is installed: the coordinator takes `reply` while it works on, so the
+    /// answered step must neither be listed again nor accept a second answer.
+    answered: bool,
     buffered: Vec<PeerMessage>,
 }
 
@@ -317,7 +321,7 @@ impl UserDesk {
             .slots
             .lock()
             .iter()
-            .filter(|(_, s)| s.root == *root && s.reply.is_none())
+            .filter(|(_, s)| s.root == *root && !s.answered)
             .map(|(id, s)| (s.vault.clone(), PendingUserStep { session_id: id.clone(), step: s.step.clone() }))
             .collect()
     }
@@ -332,13 +336,14 @@ impl UserDesk {
                 | (UserStep::Release { .. }, UserReply::Released { .. } | UserReply::Refused { .. })
                 | (UserStep::Abort, UserReply::Aborted)
         );
-        if slot.reply.is_some() || !fits {
+        if slot.answered || !fits {
             return Err(OicError::new(ErrorCode::Conflict, "the reply does not answer the session's pending step"));
         }
         if matches!(reply, UserReply::Aborted) {
             slots.remove(session);
         } else {
             slot.reply = Some(reply);
+            slot.answered = true;
         }
         self.inbox.changed.notify_all();
         Ok(())
@@ -376,6 +381,7 @@ impl RelayedUser {
             let slot = slots.get_mut(session).ok_or_else(|| missing("user session"))?;
             slot.step = step;
             slot.reply = None;
+            slot.answered = false;
         }
         self.inbox.changed.notify_all();
         let deadline = Instant::now() + self.timeout;
@@ -419,7 +425,7 @@ impl RelayedUser {
                 return Err(OicError::new(ErrorCode::Conflict, format!("session {session} was already opened")));
             }
             let step = UserStep::Open { envelope: envelope.clone(), materials: materials.clone(), now, statement };
-            slots.insert(session.clone(), Slot { root: self.user.root_id, vault: body.vault_id.clone(), step, reply: None, buffered: Vec::new() });
+            slots.insert(session.clone(), Slot { root: self.user.root_id, vault: body.vault_id.clone(), step, reply: None, answered: false, buffered: Vec::new() });
         }
         let reply = self.exchange(session, None);
         let checked = (|| match reply? {
@@ -487,6 +493,7 @@ impl SignerEndpoint for RelayedUser {
         if let Some(slot) = self.inbox.slots.lock().get_mut(session_id) {
             slot.step = UserStep::Abort;
             slot.reply = None;
+            slot.answered = false;
             slot.buffered.clear();
         }
         self.inbox.changed.notify_all();

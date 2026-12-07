@@ -1119,12 +1119,18 @@ fn spawn_device(
 ) -> tokio::task::JoinHandle<()> {
     use oic_service_coordinator::SignerEndpoint as _;
     tokio::spawn(async move {
+        // An answered `open` must never be listed again, even while the
+        // coordinator works on before installing the `release` step.
+        let mut opened = std::collections::BTreeSet::new();
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
             let (status, pending) = call(&app, "GET", &format!("/v1/users/{root}/sessions"), "proposer", None).await;
             assert_eq!(status, StatusCode::OK, "{pending}");
             for p in serde_json::from_value::<Vec<PendingUserStep>>(pending).unwrap() {
                 let reply = match p.step {
-                    UserStep::Open { envelope, materials, now, statement } => match endpoint.open_session(&envelope, &materials, now) {
+                    UserStep::Open { envelope, materials, now, statement } => match {
+                        assert!(opened.insert(p.session_id.clone()), "the answered open step of {} was listed again", p.session_id);
+                        endpoint.open_session(&envelope, &materials, now)
+                    } {
                         Ok(oic_crypto_provider::ProtocolStep::Send(messages)) if messages.len() == 1 => {
                             let assertion = match *approval.lock().unwrap() {
                                 Approval::Valid => Some(passkey_assertion(&statement)),
@@ -1158,7 +1164,7 @@ fn spawn_device(
                 let (status, body) = call(&app, "POST", &path, "proposer", Some(serde_json::to_value(&reply).unwrap())).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
     })
 }
@@ -1195,7 +1201,9 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
         a.coordinator = Arc::new(coordinator(&world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new())).with_user_endpoints(desk.clone()));
         a.users = Some(desk);
         a.catalog.keys.insert(u.network.key_id.clone(), u.network.clone());
-        a.catalog.participants.insert(c.key.key_id.clone(), vec![pid(1), pid(2), user_pid.clone()]);
+        // No catalog participant set: the API picks t validators and then
+        // the user party for an enrolled user key.
+        a.catalog.participants.remove(&c.key.key_id);
         a.credentials.push(ApiCredential {
             token_hash: sha256(b"admin"),
             credential_id: CredentialId::unchecked("admin-1"),

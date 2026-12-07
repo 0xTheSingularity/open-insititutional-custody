@@ -18,7 +18,8 @@
 //!
 //! Signers must be stopped: a running core owns its `user-state` file, so
 //! `register-user` refuses while `<node dir>/core.sock` answers. Repeating
-//! the same registration returns the stored view without a change. Like the
+//! the same registration returns the stored view; if an earlier run stopped
+//! before every signer's roots enrolled the user key, it enrolls it. Like the
 //! ceremony, this opens each signer's sealing key on this machine, which is
 //! only acceptable because the development topology lives on one machine.
 //!
@@ -71,9 +72,16 @@ pub fn register(base: &Path, registration: &UserRegistration) -> OicResult<UserK
         return Err(OicError::internal("signers returned different user views"));
     }
     let user = user_key_descriptor(&network, &UserKeyId::new(registration.root_id, SchemeId::Ed25519Pure), view.address_public_key())?;
-    let roots: files::ProvisionedRoots = files::read_canonical(&base.join("node-0"), "roots.bin")?;
-    if !roots.material_enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&user)?) {
-        crate::ceremony::enroll(base, &user)?;
+    // `ceremony::enroll` rewrites the signers' roots one by one, so an
+    // interrupted run can leave some without the key: check every signer,
+    // not only node-0, before treating the enrollment as done.
+    let hash = oic_policy_kernel::key_descriptor_hash(&user)?;
+    for index in 0..crate::provision::SIGNERS {
+        let roots: files::ProvisionedRoots = files::read_canonical(&base.join(format!("node-{index}")), "roots.bin")?;
+        if !roots.material_enrollment.keys.contains(&hash) {
+            crate::ceremony::enroll(base, &user)?;
+            break;
+        }
     }
     Ok(view)
 }
@@ -143,10 +151,19 @@ mod tests {
         let mut forged = good.clone();
         forged.proof.0[0] ^= 1;
         assert_eq!(register(&base, &forged).unwrap_err().code, ErrorCode::InvalidSignature);
+        let before = std::fs::read(base.join("node-1/roots.bin")).unwrap();
         let view = register(&base, &good).unwrap();
         assert_eq!(register(&base, &good).unwrap(), view, "a repeated registration changes nothing");
         let user = UserKeyId::new(root, SchemeId::Ed25519Pure);
         let expected = user_key_descriptor(&network, &user, view.address_public_key()).unwrap();
+        // An enrollment interrupted after node-0: retrying repairs node-1.
+        std::fs::write(base.join("node-1/roots.bin"), before).unwrap();
+        assert_eq!(register(&base, &good).unwrap(), view);
+        let hash = oic_policy_kernel::key_descriptor_hash(&expected).unwrap();
+        for index in 0..3 {
+            let roots: files::ProvisionedRoots = files::read_canonical(&base.join(format!("node-{index}")), "roots.bin").unwrap();
+            assert!(roots.material_enrollment.keys.contains(&hash), "node-{index} enrolls the user key");
+        }
         let roster: SignedRoster = files::read_canonical(&base.join("node-0"), "roster.bin").unwrap();
         for index in 0..3 {
             let dir = base.join(format!("node-{index}"));
