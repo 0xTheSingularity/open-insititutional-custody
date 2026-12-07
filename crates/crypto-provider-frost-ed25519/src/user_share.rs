@@ -2361,6 +2361,16 @@ impl FrostEd25519Provider {
         self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.public_view()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))
     }
 
+    /// The root ids of every user registered under network key `key_id`,
+    /// in order. A node calls it at start, after
+    /// [`Self::with_user_state`] reloaded the sealed state and the network
+    /// key is loaded, to call `oic_signer::Signer::load_user_key` for each.
+    ///
+    /// Verify: `cargo test -p oic-service-node-runner users`
+    pub fn registered_users(&self, key_id: &KeyId) -> Vec<RootId> {
+        self.users.lock().keys().filter(|(k, _)| k == key_id).map(|(_, root)| *root).collect()
+    }
+
     /// Put a user under agent delegation: from now on this validator
     /// co-signs for the user only on `capability.networks` and at most
     /// `capability.max_sessions` times. `signature` comes from
