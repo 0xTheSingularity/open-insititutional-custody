@@ -972,7 +972,7 @@ fn passkey_assertion(statement: &Hash32) -> Bytes {
 
 /// The device's own envelope verifier, from what a client can read: the
 /// handoff's trust.json, the catalog's authority key, the approver's public
-/// key and the material enrollment `POST /local/v1/users/{root}/materials`
+/// key and the material enrollment `POST /local/v1/users/{root}/wallet`
 /// returned.
 fn device_verifier(install: &Installation, catalog: &Value, enrollment: &MaterialEnrollment) -> oic_signer::PolicyVerifier {
     let t: Value = serde_json::from_slice(&fs::read(install.handoff.join("trust.json")).unwrap()).unwrap();
@@ -1130,30 +1130,41 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     use oic_service_api::{EnrolledUser, PasskeyRegistration, UserNetwork};
     let install = Installation::new();
     let s = Server::start(&install, false).await;
-    let admin = install.token("administrator");
-    let catalog = s.ok("GET", "/local/v1/catalog", &install.token("reader"), None).await;
+    // Every user step below runs with the console's bearer only.
+    let console = install.token("console");
+    let handoff: Value = serde_json::from_slice(&fs::read(install.handoff.join("console.json")).unwrap()).unwrap();
+    assert_eq!(handoff["scopes"], json!(["read", "propose", "submit", "manage_users"]));
+    let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
     let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
     let profile: ChainProfile = serde_json::from_value(catalog["profiles"][1].clone()).unwrap();
     let root = user_root();
 
     // 1. The network's validators and their identity keys.
-    let user_network: UserNetwork = serde_json::from_value(s.ok("GET", &format!("/v1/user-networks/{}", network.key_id), &install.token("reader"), None).await).unwrap();
+    let user_network: UserNetwork = serde_json::from_value(s.ok("GET", &format!("/v1/user-networks/{}", network.key_id), &console, None).await).unwrap();
     assert_eq!((user_network.committee.len(), user_network.validator_identities.len(), user_network.threshold), (3, 3, 2));
-    // 2. Enroll the user (administrator only).
+    // 2. Enroll the user (manage_users; a read-only bearer is refused).
     let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
     let body = json!({ "network_key_id": network.key_id, "registration": registration });
-    assert_eq!(s.call("POST", "/v1/users", &install.token("console"), Some(body.clone())).await.0, StatusCode::FORBIDDEN);
-    let enrolled: EnrolledUser = serde_json::from_value(s.ok("POST", "/v1/users", &admin, Some(body)).await).unwrap();
+    assert_eq!(s.call("POST", "/v1/users", &install.token("reader"), Some(body.clone())).await.0, StatusCode::FORBIDDEN);
+    let enrolled: EnrolledUser = serde_json::from_value(s.ok("POST", "/v1/users", &console, Some(body)).await).unwrap();
     // 3. Register the passkey.
     let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
     let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] };
-    s.ok("POST", &format!("/v1/users/{root}/passkeys"), &admin, Some(serde_json::to_value(passkey).unwrap())).await;
-    // 4-5. Enroll the wallet at X_u and activate it with the development admins.
+    s.ok("POST", &format!("/v1/users/{root}/passkeys"), &console, Some(serde_json::to_value(passkey).unwrap())).await;
+    // 4. One call enrolls and activates the wallet at X_u and adds it and
+    // the user key to every signer's material enrollment; a repeat returns
+    // the same wallet.
+    let path = format!("/local/v1/users/{root}/wallet");
+    assert_eq!(s.call("POST", &path, &install.token("reader"), None).await.0, StatusCode::FORBIDDEN);
+    let reply = s.ok("POST", &path, &console, None).await;
+    assert_eq!(reply.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["material_enrollment", "wallet"]);
+    let wallet: ChainWallet = serde_json::from_value(reply["wallet"].clone()).unwrap();
+    let enrollment: MaterialEnrollment = serde_json::from_value(reply["material_enrollment"].clone()).unwrap();
     let key = enrolled.key.clone();
     let (address, address_display) = oic_adapter_solana::SolanaAdapter.derive_address(&key.public_key).unwrap();
     assert_eq!(address.as_slice(), enrolled.view.address_key.as_slice(), "the Solana address is X_u");
-    let wallet = ChainWallet {
-        chain_wallet_id: ChainWalletId::unchecked("wallet-sol-user"),
+    let expected = ChainWallet {
+        chain_wallet_id: ChainWalletId::unchecked(format!("sw-user-wallet-{}", root.to_hex())),
         vault_id: VaultId::unchecked("operating"),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
@@ -1161,20 +1172,13 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
         key_epoch: key.key_epoch,
         address,
         address_display,
-        active: false,
+        active: true,
     };
-    let proposal = s.ok("POST", "/v1/vaults/operating/wallets", &admin, Some(json!({ "wallet": wallet, "key": key }))).await;
-    let id = proposal["proposal_id"].as_str().unwrap();
-    for who in ["local-admin-1", "local-admin-2"] {
-        s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": who }))).await;
-    }
-    let wallet = ChainWallet { active: true, ..wallet };
-    assert_eq!(serde_json::from_value::<ChainWallet>(s.ok("GET", "/v1/wallets/wallet-sol-user", &install.token("reader"), None).await).unwrap(), wallet);
-    // 6. The signers' material enrollment lists the user key and its wallet.
-    assert_eq!(s.call("POST", &format!("/local/v1/users/{root}/materials"), &install.token("console"), None).await.0, StatusCode::FORBIDDEN);
-    let enrollment: MaterialEnrollment = serde_json::from_value(s.ok("POST", &format!("/local/v1/users/{root}/materials"), &admin, None).await).unwrap();
+    assert_eq!(wallet, expected);
+    assert_eq!(serde_json::from_value::<ChainWallet>(s.ok("GET", &format!("/v1/wallets/{}", wallet.chain_wallet_id), &console, None).await).unwrap(), wallet);
     assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&key).unwrap()));
     assert!(enrollment.wallets.contains(&oic_policy_kernel::chain_wallet_hash(&wallet).unwrap()));
+    assert_eq!(s.ok("POST", &path, &console, None).await, reply, "repeating the call changes nothing");
     // 7. Fund X_u.
     let to = format!("0x{}", hex::encode(wallet.address.as_slice()));
     s.ok("POST", "/local/v1/controls", &install.token("operator"), Some(json!({"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":to}))).await;
@@ -1191,7 +1195,7 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
             None,
         ))
     };
-    let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &install.token("reader"), None).await).unwrap();
+    let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &console, None).await).unwrap();
     assert_eq!(live.validator_identities, user_network.validator_identities);
     let issued = pay_from_user_wallet(&install, &s, &wallet, device(live.view.clone()), "user-pay-1").await;
     verify_native(&issued, "solana");

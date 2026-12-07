@@ -323,10 +323,10 @@ async fn webhook<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers)?;
     blocking(move || api.webhook(&p, &id)).await
 }
-/// `POST /v1/users` (administer on every vault): enroll a super wallet
+/// `POST /v1/users` (manage_users or administer on every vault): enroll a super wallet
 /// user share; the body's proof of knowledge is checked first.
 async fn enroll_user<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<EnrolledUser>, HttpError> {
-    post_body(api, headers, body, Scope::Administer, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
+    post_body(api, headers, body, Scope::ManageUsers, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
 }
 /// `GET /v1/users/{root}` (read on every vault).
 async fn enrolled_user<S: AuthorityStore + 'static>(
@@ -337,14 +337,14 @@ async fn enrolled_user<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers)?;
     blocking(move || api.enrolled_user(&p, &id)).await
 }
-/// `POST /v1/users/{root}/passkeys` (administer on every vault): register the approval passkey.
+/// `POST /v1/users/{root}/passkeys` (manage_users or administer on every vault): register the approval passkey.
 async fn register_passkey<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: JsonBody,
 ) -> Result<Json<EnrolledUser>, HttpError> {
-    post_body(api, headers, body, Scope::Administer, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
+    post_body(api, headers, body, Scope::ManageUsers, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
 }
 /// `GET /v1/users/{root}/sessions` (submit): steps waiting for the user's device.
 async fn user_sessions<S: AuthorityStore + 'static>(
@@ -365,8 +365,11 @@ async fn answer_user_session<S: AuthorityStore + 'static>(
 ) -> Result<Json<()>, HttpError> {
     post_body(api, headers, body, Scope::Submit, "user session reply", move |a, p, r| a.answer_user_session(p, &id, &session, r)).await
 }
-/// `GET /v1/user-networks/{network_key_id}` (read on every vault): committee,
-/// threshold and validator identity keys for dealing before enrollment.
+/// `GET /v1/user-networks/{network_key_id}` (read, manage_users or
+/// administer on every vault): committee, threshold and validator identity
+/// keys for dealing before enrollment.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
 async fn user_network<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
     headers: HeaderMap,
@@ -376,7 +379,7 @@ async fn user_network<S: AuthorityStore + 'static>(
     blocking(move || api.user_network(&p, &id)).await
 }
 
-/// One `POST /v1/users/{root}/...` lifecycle route: administer on every
+/// One `POST /v1/users/{root}/...` lifecycle route: manage_users or administer on every
 /// vault, a JSON body, the validators' common `UserKeyView` as the reply.
 macro_rules! user_lifecycle_route {
     ($(#[$doc:meta])* $name:ident, $what:literal) => {
@@ -387,7 +390,7 @@ macro_rules! user_lifecycle_route {
             Path(id): Path<String>,
             body: JsonBody,
         ) -> Result<Json<oic_crypto_provider_frost_ed25519::user_share::UserKeyView>, HttpError> {
-            post_body(api, headers, body, Scope::Administer, $what, move |a, p, r| a.$name(p, &id, r)).await
+            post_body(api, headers, body, Scope::ManageUsers, $what, move |a, p, r| a.$name(p, &id, r)).await
         }
     };
 }

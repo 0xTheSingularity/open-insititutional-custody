@@ -1250,7 +1250,7 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
     }
     assert!(u.registry.validators.iter().all(|(p, _)| p.user_view(&u.network.key_id, &root).is_err()));
     let (status, error) = call(&app, "POST", "/v1/users", "proposer", Some(enroll(u.registration.clone()))).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "only administer enrolls users: {error}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "only manage_users or administer enrolls users: {error}");
     let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(enroll(u.registration.clone()))).await;
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let enrolled: EnrolledUser = serde_json::from_value(enrolled).unwrap();
@@ -1415,6 +1415,51 @@ async fn user_events(app: &Router) -> Vec<(String, Option<u64>, u64)> {
 
 fn identity_keys(user: &EnrolledUser) -> BTreeMap<ParticipantId, [u8; 32]> {
     user.validator_identities.iter().map(|(p, k)| (p.clone(), k.as_slice().try_into().unwrap())).collect()
+}
+
+/// How to manage super wallet users without an administrator token: give
+/// the bearer `manage_users` on every vault.
+///
+/// Shows: a `read`+`propose`+`submit` bearer gets 403 on `POST /v1/users`,
+/// on `POST /v1/users/{root}/passkeys` and on a lifecycle write, and the
+/// validators register nothing; a `read`+`manage_users` bearer enrolls the
+/// user, registers the passkey and reads `GET /v1/user-networks/{key}`.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
+#[tokio::test]
+async fn user_routes_need_manage_users_not_submit() {
+    let world = World::new();
+    enroll_approvers(&world);
+    let u = user_api_chain(&world);
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = user_api(&world, &u, &dir.path().join("api.sqlite"));
+    Arc::get_mut(&mut api).unwrap().credentials.push(ApiCredential {
+        token_hash: sha256(b"users"),
+        credential_id: CredentialId::unchecked("users-1"),
+        vaults: vec![vault_id()],
+        scopes: vec![Scope::Read, Scope::ManageUsers],
+    });
+    let app = router(api.clone());
+    let root = u.registration.root_id;
+    let body = serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration: u.registration.clone(), backup: None, escrow: None }).unwrap();
+    let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let passkey = serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] }).unwrap();
+    let passkeys = format!("/v1/users/{root}/passkeys");
+    let complete = format!("/v1/users/{root}/rotations/complete");
+
+    let (status, error) = call(&app, "POST", "/v1/users", "proposer", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert!(u.registry.validators.iter().all(|(p, _)| p.user_view(&u.network.key_id, &root).is_err()));
+    let (status, enrolled) = call(&app, "POST", "/v1/users", "users", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    for (path, body) in [(&passkeys, Some(passkey.clone())), (&complete, Some(serde_json::json!({})))] {
+        let (status, error) = call(&app, "POST", path, "proposer", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {error}");
+    }
+    let (status, stored) = call(&app, "POST", &passkeys, "users", Some(passkey)).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let (status, network) = call(&app, "GET", &format!("/v1/user-networks/{}", u.network.key_id), "users", None).await;
+    assert_eq!(status, StatusCode::OK, "{network}");
 }
 
 /// `POST /v1/users/{root}/rotations` with a rotation deal sealed to the

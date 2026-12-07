@@ -51,10 +51,17 @@ pub enum Action {
 /// One simulator control, posted as JSON to `/local/v1/controls` with the
 /// operator bearer, for example
 /// `{"id":"fund-1","chain":"evm","action":"receive","amount":"1000"}`.
+/// To fund a super wallet user's wallet, name its address in `to`:
+/// `{"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":"0x<X_u hex>"}`
+/// (`X_u` is the `address` of `POST /local/v1/users/{root}/wallet`'s
+/// `wallet`). A console asks its operator to post it; the console bearer
+/// holds no simulator control.
 ///
 /// Controls are journaled durably and replayed on restart. Reusing an `id`
 /// with the same contents returns the recorded [`Outcome`]; reusing it with
 /// different contents is `Conflict`.
+///
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Control {
     /// Caller-chosen idempotency id.

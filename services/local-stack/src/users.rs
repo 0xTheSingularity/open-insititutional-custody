@@ -10,31 +10,27 @@
 //! routes run over [`LocalUsers`], and the coordinator relays the user party
 //! to the user's device through the same `UserDesk`.
 //!
-//! How a client enrolls a user and pays from the user's wallet, in order:
+//! How a client enrolls a user and pays from the user's wallet, in order.
+//! The handoff's `console.json` bearer (read, propose, submit,
+//! manage_users) does every step except funding and approval:
 //!
-//! 1. `GET /v1/user-networks/<solana key id>` (read): committee, threshold
-//!    and validator identity keys, if the device deals a backup or escrow.
-//! 2. `POST /v1/users` (administrator bearer) with
-//!    `{network_key_id, registration[, backup, escrow]}`. The development
-//!    admins also enroll the user key descriptor in every signer's material
-//!    enrollment.
-//! 3. `POST /v1/users/{root}/passkeys` (administrator) with the passkey.
-//! 4. `POST /v1/vaults/operating/wallets` (administrator) with
-//!    `{wallet, key}`: `key` is the reply's `key`, `wallet` a Solana
-//!    `ChainWallet` in vault `operating` at the adapter's address for it.
-//! 5. `POST /local/v1/configuration-proposals/{proposal}/approve` with
-//!    `{"credential_id":"local-admin-1"}`, then `local-admin-2`
-//!    (administrator): the wallet activates (the local policy has no
-//!    expansion delay).
-//! 6. `POST /local/v1/users/{root}/materials` (administrator): the
-//!    development admins sign a material enrollment one epoch higher that
-//!    also lists every active wallet at the user's key, and every signer
-//!    takes it at once (`Signer::advance_material_enrollment`). The reply is
-//!    that enrollment; a device verifies envelopes against it.
-//! 7. Fund the wallet: `POST /local/v1/controls` (operator) with
-//!    `{"id":..,"chain":"solana","action":"receive","amount":..,"to":"0x<X_u>"}`.
-//! 8. Intents from the wallet as usual; while submit runs, the device answers
-//!    `GET /v1/users/{root}/sessions` (console bearer, which holds submit).
+//! 1. `GET /v1/user-networks/<solana key id>`: committee, threshold and
+//!    validator identity keys, if the device deals a backup or escrow.
+//! 2. `POST /v1/users` with `{network_key_id, registration[, backup, escrow]}`.
+//!    The development admins also enroll the user key descriptor in every
+//!    signer's material enrollment.
+//! 3. `POST /v1/users/{root}/passkeys` with the passkey.
+//! 4. `POST /local/v1/users/{root}/wallet` (no body): enrolls and activates
+//!    the Solana wallet `sw-user-wallet-<root hex>` at `X_u` in vault
+//!    `operating` with both development admins, and every signer takes a
+//!    material enrollment that lists it. Replies `{wallet,
+//!    material_enrollment}`; a device verifies envelopes against the
+//!    enrollment. Repeating it returns the same wallet.
+//! 5. Fund the wallet with the simulator operator bearer (not the
+//!    console's): `POST /local/v1/controls` with
+//!    `{"id":..,"chain":"solana","action":"receive","amount":"..","to":"0x<X_u hex>"}`.
+//! 6. Intents from the wallet as usual (the approver still approves); while
+//!    submit runs, the device answers `GET /v1/users/{root}/sessions`.
 //!
 //! Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
 use crate::{storage::*, AuthorityLedgerMark, Stack};
@@ -242,30 +238,86 @@ impl UserRegistry for LocalUsers {
     }
 }
 
-/// `POST /local/v1/users/{root}/materials` (administer on every vault):
-/// the development admins enroll the user key and every active wallet at it
-/// in the signers' material enrollment (step 6 of the module docs). Replies
-/// with the enrollment in force. 401 without a valid bearer, 403 without
-/// administer, 404 for a user the validators do not hold.
+/// Reply of `POST /local/v1/users/{root}/wallet`: the user's active
+/// Solana wallet at `X_u` and the material enrollment every signer now
+/// holds (a device's envelope verifier needs it).
 ///
 /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
-pub(crate) async fn enroll_materials(State(s): State<Arc<Stack>>, h: HeaderMap, UrlPath(root): UrlPath<String>) -> Response {
+#[derive(serde::Serialize)]
+pub(crate) struct UserWallet {
+    wallet: ChainWallet,
+    material_enrollment: MaterialEnrollment,
+}
+
+/// The wallet id of `root`'s Solana wallet: `sw-user-wallet-<root hex>`.
+fn wallet_id(root: &RootId) -> ChainWalletId {
+    ChainWalletId::unchecked(format!("sw-user-wallet-{}", root.to_hex()))
+}
+
+/// Enroll and activate `root`'s Solana wallet at `X_u` in vault `operating`
+/// as the local administrator credential and the two development admins,
+/// then add the user key and the wallet to every signer's material
+/// enrollment. Each step is idempotent.
+fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
+    let keys = s.dev_admin.as_ref().ok_or_else(|| {
+        OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to enroll super wallet users' wallets")
+    })?;
+    let admin = s.api.credentials.iter().find(|c| c.credential_id == crate::provision::administrator()).cloned().ok_or_else(|| {
+        OicError::new(ErrorCode::Conflict, "this install has no administrator credential; bootstrap a new install to enroll super wallet users' wallets")
+    })?;
+    let key = s.users.user_key(root)?;
+    let profile = &s.provisioned.profiles[1];
+    let adapter = s.api.catalog.adapters.get(&profile.adapter_id).ok_or_else(|| OicError::internal("no Solana adapter"))?;
+    let (address, address_display) = adapter.derive_address(&key.public_key)?;
+    let wallet = ChainWallet {
+        chain_wallet_id: wallet_id(root),
+        vault_id: crate::provision::vault_id(),
+        chain_profile_id: profile.chain_profile_id.clone(),
+        network_id: profile.network_id.clone(),
+        key_id: key.key_id.clone(),
+        key_epoch: key.key_epoch,
+        address,
+        address_display,
+        active: false,
+    };
+    let proposal = s.api.enroll_wallet(&admin, &wallet.vault_id, wallet.clone(), key.clone())?;
+    for signature in keys.quorum_sign(&proposal.signed_hash)? {
+        s.api.approve_configuration(&admin, &proposal.proposal_id, signature)?;
+    }
+    let (wallet, _) = s.api.wallet(&wallet.chain_wallet_id)?;
+    if !wallet.active {
+        return Err(OicError::policy_denied("the wallet enrollment is scheduled by the policy's privilege expansion delay; call again once it activates"));
+    }
+    let material_enrollment = s.users.enroll(&[key], std::slice::from_ref(&wallet))?;
+    Ok(UserWallet { wallet, material_enrollment })
+}
+
+/// `POST /local/v1/users/{root}/wallet` (`manage_users` or `administer` on
+/// every vault; DEVELOPMENT ONLY): enroll the user's Solana wallet at `X_u`
+/// in vault `operating` (id `sw-user-wallet-<root hex>`), approve the
+/// configuration proposal with both development admins, and add the user
+/// key and the wallet to the material enrollment of every running signer.
+/// Replies `{wallet, material_enrollment}`; calling it again returns the
+/// same wallet. 401 without a valid bearer, 403 without the scope, 404 for
+/// a user the validators do not hold, 409 for an install without
+/// `development-admin-keys.json` or a scheduled (not yet active) wallet.
+///
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+pub(crate) async fn enroll_wallet(State(s): State<Arc<Stack>>, h: HeaderMap, UrlPath(root): UrlPath<String>) -> Response {
     let token = h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_string);
     let result = tokio::task::spawn_blocking(move || {
         let p = s.api.authenticate(token.as_deref().unwrap_or_default()).map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
         let run = || {
-            s.api.authorize_institution(&p, Scope::Administer)?;
+            s.api.authorize_institution(&p, Scope::ManageUsers)?;
             let root = Hash32::from_hex(&root).map(RootId).ok_or_else(|| OicError::invalid_request("root id must be 64 hex characters"))?;
-            let key = s.users.user_key(&root)?;
-            let wallets: Vec<ChainWallet> = s.api.wallets()?.into_iter().filter(|w| w.key_id == key.key_id && w.key_epoch == key.key_epoch && w.active).collect();
-            s.users.enroll(&[key], &wallets)
+            enroll_user_wallet(&s, &root)
         };
         run().map_err(|e| {
             let status = match e.code {
                 ErrorCode::ScopeMismatch | ErrorCode::InvalidSignature => StatusCode::FORBIDDEN,
                 ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
                 ErrorCode::NotFound => StatusCode::NOT_FOUND,
-                ErrorCode::Conflict | ErrorCode::ResourceConflict => StatusCode::CONFLICT,
+                ErrorCode::Conflict | ErrorCode::ResourceConflict | ErrorCode::PolicyDenied => StatusCode::CONFLICT,
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             };
             (status, e)
@@ -273,7 +325,7 @@ pub(crate) async fn enroll_materials(State(s): State<Arc<Stack>>, h: HeaderMap, 
     })
     .await;
     match result {
-        Ok(Ok(enrollment)) => Json(enrollment).into_response(),
+        Ok(Ok(reply)) => Json(reply).into_response(),
         Ok(Err((status, e))) => (status, Json(e)).into_response(),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(OicError::internal("worker stopped"))).into_response(),
     }

@@ -7,7 +7,7 @@
 //!    forwards a registration to every validator of the network key. Give
 //!    the same `Arc` to the coordinator
 //!    (`SigningCoordinator::with_user_endpoints`) and to [`Api::users`].
-//! 2. `POST /v1/users` ([`Api::enroll_user`], administer on every vault)
+//! 2. `POST /v1/users` ([`Api::enroll_user`], manage_users or administer on every vault)
 //!    with `{ network_key_id, registration }`: the user's `A_u` and its
 //!    Schnorr proof of knowledge bound to `root_id`
 //!    (`UserShareKey::register`). The proof is checked before any validator
@@ -17,7 +17,7 @@
 //!    `sw-user:<root>` in the key's participant set after at least `t`
 //!    validators.
 //! 3. `POST /v1/users/{root}/passkeys` ([`Api::register_passkey`],
-//!    administer on every vault) with the user's P-256 passkey (SEC1 key, RP
+//!    manage_users or administer on every vault) with the user's P-256 passkey (SEC1 key, RP
 //!    id, exact origins), checked with `oic-webauthn`. It cannot be replaced.
 //! 4. Submit the intent as usual (`POST /v1/intents/{id}/submit`). The API
 //!    never holds `a_u`: the user party is relayed to the user's device. While
@@ -42,7 +42,7 @@
 //! (`ApprovalRequired`). Validators aggregate user sessions, so list them
 //! before the user party.
 //!
-//! The rest of the lifecycle (administer on every vault; each returns the
+//! The rest of the lifecycle (manage_users or administer on every vault; each returns the
 //! validators' common `UserKeyView`, forwarded with [`UserRegistry::call`]
 //! and timed by the API clock): deals travel sealed to each validator's
 //! identity key (`UserDeal::seal`; the keys are `validator_identities` in
@@ -231,7 +231,7 @@ impl UserCall {
     }
 }
 
-/// Body of `POST /v1/users`: send it with an administer bearer after the
+/// Body of `POST /v1/users`: send it with a `manage_users` (or administer) bearer after the
 /// user ran `UserShareKey::register`.
 ///
 /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -797,7 +797,7 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn enroll_user(&self, principal: &ApiCredential, request: UserEnrollmentRequest) -> OicResult<EnrolledUser> {
-        self.authorize_institution(principal, Scope::Administer)?;
+        self.authorize_institution(principal, Scope::ManageUsers)?;
         let desk = self.desk()?;
         let UserEnrollmentRequest { network_key_id, registration, backup, escrow } = request;
         registration.verify()?;
@@ -850,7 +850,7 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn register_passkey(&self, principal: &ApiCredential, root: &str, passkey: PasskeyRegistration) -> OicResult<EnrolledUser> {
-        self.authorize_institution(principal, Scope::Administer)?;
+        self.authorize_institution(principal, Scope::ManageUsers)?;
         let desk = self.desk()?;
         let root = parse_root(root)?;
         let old = desk.user(&root)?.ok_or_else(|| missing("user"))?;
@@ -882,14 +882,15 @@ impl<S: AuthorityStore> Api<S> {
         Ok(EnrolledUser { view, validator_identities, ..user })
     }
 
-    /// `GET /v1/user-networks/{network_key_id}` (read on every vault): the
+    /// `GET /v1/user-networks/{network_key_id}` (read, manage_users or
+    /// manage_users or administer on every vault): the
     /// committee, threshold and validator identity keys a device needs to
     /// deal and seal a backup or escrow before `POST /v1/users`. Refuses a
     /// key the catalog lacks (`NotFound`).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn user_network(&self, principal: &ApiCredential, network_key_id: &str) -> OicResult<UserNetwork> {
-        self.authorize_institution(principal, Scope::Read)?;
+        self.authorize_institution(principal, Scope::Read).or_else(|_| self.authorize_institution(principal, Scope::ManageUsers))?;
         let desk = self.desk()?;
         let key = self.catalog.keys.get(&KeyId::unchecked(network_key_id)).ok_or_else(|| missing("network key"))?;
         Ok(UserNetwork {
@@ -902,11 +903,11 @@ impl<S: AuthorityStore> Api<S> {
 
     /// Forward one lifecycle step to every validator and return their common
     /// view; `build` gets the root id and the API clock (Unix seconds).
-    /// Needs `administer` on every vault. Stores the new view in the user's
+    /// Needs `manage_users` (or `administer`) on every vault. Stores the new view in the user's
     /// record (a later write wins; `GET /v1/users/{root}` reads the
     /// validators live).
     fn user_write(&self, principal: &ApiCredential, root: &str, build: impl FnOnce(RootId, u64) -> OicResult<UserCall>) -> OicResult<UserKeyView> {
-        self.authorize_institution(principal, Scope::Administer)?;
+        self.authorize_institution(principal, Scope::ManageUsers)?;
         let desk = self.desk()?;
         let root = parse_root(root)?;
         let user = desk.user(&root)?.ok_or_else(|| missing("user"))?;
@@ -944,7 +945,7 @@ impl<S: AuthorityStore> Api<S> {
         Ok(view)
     }
 
-    /// `POST /v1/users/{root}/rotations` (administer on every vault): a
+    /// `POST /v1/users/{root}/rotations` (manage_users or administer on every vault): a
     /// rotation deal sealed to the validators. It applies at once, or waits
     /// for the primary delay of an enrolled backup's exit authority (then
     /// `pending_rotation` shows it; complete it with
@@ -960,8 +961,8 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |_, now| Ok(UserCall::AcceptDeal { deal: request.deal, now }))
     }
 
-    /// `POST /v1/users/{root}/rotations/complete` (administer on every
-    /// vault): apply the pending rotation once its primary delay passed
+    /// `POST /v1/users/{root}/rotations/complete` (manage_users or administer on
+    /// every vault): apply the pending rotation once its primary delay passed
     /// (`PolicyDenied` before; `NotFound` with none pending).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -969,7 +970,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, now| Ok(UserCall::CompleteRotation { root_id, now }))
     }
 
-    /// `POST /v1/users/{root}/rotations/cancel` (administer on every vault):
+    /// `POST /v1/users/{root}/rotations/cancel` (manage_users or administer on every vault):
     /// the current share cancels the held rotation
     /// (`UserShareKey::sign_rotation_cancel`); `NotFound` with none held,
     /// `InvalidSignature` for any other signer or another held rotation.
@@ -979,8 +980,8 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, _| Ok(UserCall::CancelRotation { root_id, signature: request.signature }))
     }
 
-    /// `POST /v1/users/{root}/network-delegation` (administer on every
-    /// vault): the opt-in network delegation deal, sealed. It cannot be
+    /// `POST /v1/users/{root}/network-delegation` (manage_users or administer on
+    /// every vault): the opt-in network delegation deal, sealed. It cannot be
     /// undone. Refuses another deal kind (`InvalidRequest`).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -991,7 +992,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |_, now| Ok(UserCall::AcceptDeal { deal: request.deal, now }))
     }
 
-    /// `POST /v1/users/{root}/recoveries` (administer on every vault): the
+    /// `POST /v1/users/{root}/recoveries` (manage_users or administer on every vault): the
     /// backup factor requests a recovery; the backup delay starts.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -999,8 +1000,8 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, now| Ok(UserCall::RequestBackupRecovery { root_id, proof: request.proof, now }))
     }
 
-    /// `POST /v1/users/{root}/recoveries/cancel` (administer on every
-    /// vault): the current share cancels a pending backup recovery
+    /// `POST /v1/users/{root}/recoveries/cancel` (manage_users or administer on
+    /// every vault): the current share cancels a pending backup recovery
     /// (`InvalidSignature` for any other signer).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1008,8 +1009,8 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, _| Ok(UserCall::CancelBackupRecovery { root_id, signature: request.signature }))
     }
 
-    /// `POST /v1/users/{root}/recoveries/complete` (administer on every
-    /// vault): after the backup delay, the mask unseals the backup deal and
+    /// `POST /v1/users/{root}/recoveries/complete` (manage_users or administer on
+    /// every vault): after the backup delay, the mask unseals the backup deal and
     /// the backup factor becomes the user share (same address).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1017,7 +1018,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, now| Ok(UserCall::CompleteBackupRecovery { root_id, mask: request.mask, now }))
     }
 
-    /// `POST /v1/users/{root}/escrow/requests` (administer on every vault):
+    /// `POST /v1/users/{root}/escrow/requests` (manage_users or administer on every vault):
     /// the escrow holder's request; the escrow delay starts.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1025,15 +1026,15 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, now| Ok(UserCall::RequestEscrowRecovery { root_id, signature: request.signature, now }))
     }
 
-    /// `POST /v1/users/{root}/escrow/requests/cancel` (administer on every
-    /// vault): the current share cancels a pending escrow recovery.
+    /// `POST /v1/users/{root}/escrow/requests/cancel` (manage_users or administer on
+    /// every vault): the current share cancels a pending escrow recovery.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn cancel_user_escrow(&self, principal: &ApiCredential, root: &str, request: UserSignatureRequest) -> OicResult<UserKeyView> {
         self.user_write(principal, root, |root_id, _| Ok(UserCall::CancelEscrowRecovery { root_id, signature: request.signature }))
     }
 
-    /// `POST /v1/users/{root}/escrow/requests/complete` (administer on
+    /// `POST /v1/users/{root}/escrow/requests/complete` (manage_users or administer on
     /// every vault): complete a pending escrow recovery after its delay.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1041,7 +1042,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, now| Ok(UserCall::CompleteEscrowRecovery { root_id, now }))
     }
 
-    /// `POST /v1/users/{root}/escrow/withdraw` (administer on every vault):
+    /// `POST /v1/users/{root}/escrow/withdraw` (manage_users or administer on every vault):
     /// the current share withdraws the escrow consent for good.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1049,7 +1050,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, _| Ok(UserCall::WithdrawEscrow { root_id, signature: request.signature }))
     }
 
-    /// `POST /v1/users/{root}/agent` (administer on every vault): put the
+    /// `POST /v1/users/{root}/agent` (manage_users or administer on every vault): put the
     /// user under an agent capability signed by the current share.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
@@ -1057,7 +1058,7 @@ impl<S: AuthorityStore> Api<S> {
         self.user_write(principal, root, |root_id, _| Ok(UserCall::GrantAgent { root_id, capability: request.capability, signature: request.signature }))
     }
 
-    /// `POST /v1/users/{root}/agent/change` (administer on every vault):
+    /// `POST /v1/users/{root}/agent/change` (manage_users or administer on every vault):
     /// lower or revoke the agent capability with the backup factor.
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`

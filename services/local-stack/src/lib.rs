@@ -380,7 +380,8 @@ impl Stack {
             (
                 &secrets.console,
                 proposer(),
-                vec![Scope::Read, Scope::Propose, Scope::Submit],
+                // The console's server bridge also enrolls super wallet users.
+                vec![Scope::Read, Scope::Propose, Scope::Submit, Scope::ManageUsers],
             ),
             (
                 &secrets.reader,

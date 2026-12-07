@@ -212,7 +212,7 @@ Not audited; never use with real funds.
    `SigningCoordinator::with_user_endpoints`. `registry` is your
    `UserRegistry`: it calls `register_user` on every validator of the
    network key and then `Signer::load_user_key`.
-2. `POST /v1/users` (administer on every vault) with
+2. `POST /v1/users` (`manage_users` or `administer` on every vault) with
    `{ network_key_id, registration }`, where `registration` comes from
    `key.register(&root_id, rng)`. The API checks the proof of knowledge
    first and refuses a missing or wrong proof, or a rogue point under a
@@ -241,8 +241,12 @@ Verify: `cargo test -p oic-service-api --test http_flow user_key`
 
 #### Lifecycle over the API (not audited; never use with real funds)
 
-Every write needs `administer` on every vault, is forwarded to every
-validator (`UserRegistry::call`), and returns their common `UserKeyView`.
+Every write (and `GET /v1/user-networks/{key}`) needs the `manage_users`
+scope (`Scope::ManageUsers`) or `administer` on every vault; reads keep
+`read`, and the session relay keeps `submit` on the wallet's vault. Give a
+console bearer `manage_users` rather than an administrator token. Each
+write is forwarded to every validator (`UserRegistry::call`) and returns
+their common `UserKeyView`.
 Deals never reach the API in plaintext: the device seals each validator's
 share to that validator's Ed25519 identity key (`UserDeal::seal`,
 `BackupDeal::seal`, `EscrowDeal::seal`; ECIES on Edwards25519 with
@@ -251,7 +255,7 @@ commitment). Read the identities from `GET /v1/users/{root}`
 (`validator_identities`), or before enrollment from
 `GET /v1/user-networks/{key}`.
 
-| Step | Route | Body |
+| Step | Route (scope `manage_users` or `administer`) | Body |
 |---|---|---|
 | Enroll with backup or escrow | `POST /v1/users` | `{network_key_id, registration, backup?, escrow?}` (sealed deals) |
 | Rotate | `POST /v1/users/{root}/rotations`, `.../rotations/complete`, `.../rotations/cancel` | `{deal}`, `{}`, `{signature}` (`sign_rotation_cancel`, current share) |
@@ -259,6 +263,7 @@ commitment). Read the identities from `GET /v1/users/{root}`
 | Backup recovery | `POST /v1/users/{root}/recoveries`, `/cancel`, `/complete` | `{proof}`, `{signature}`, `{mask}` |
 | Escrow recovery | `POST /v1/users/{root}/escrow/requests`, `/cancel`, `/complete`; `.../escrow/withdraw` | `{signature}`, `{signature}`, `{}`; `{signature}` |
 | Agent | `POST /v1/users/{root}/agent`, `.../agent/change` | `{capability, signature}`, `{change, signature}` |
+| Wallet at `X_u` (local stack only) | `POST /local/v1/users/{root}/wallet` | none; replies `{wallet, material_enrollment}` |
 
 Delays use the API's clock. A held rotation, a backup or escrow recovery
 request, and the cancel or completion that ends each, append a signed
@@ -272,6 +277,25 @@ answers session steps, signs the lifecycle statements and seals deals.
 `apps/super-wallet-device/build-web.sh <out dir>`.
 
 Verify: `cargo test --locked -p oic-service-api --test http_flow user_key && cargo test --locked -p oic-super-wallet-device`
+
+#### On the local stack (development only; not audited, never use with real funds)
+
+The handoff's `console.json` bearer holds `read`, `propose`, `submit` and
+`manage_users`, so a console drives a user end to end with it:
+`GET /v1/user-networks/<solana key id>`, `POST /v1/users`,
+`POST /v1/users/{root}/passkeys`, then one call,
+`POST /local/v1/users/{root}/wallet` (no body). That call enrolls the
+Solana wallet `sw-user-wallet-<root hex>` at `X_u` in vault `operating`,
+approves the configuration proposal with both development admins, adds the
+user key and the wallet to every running signer's material enrollment, and
+replies `{wallet, material_enrollment}`; calling it again returns the same
+wallet. It answers 409 on an install without `development-admin-keys.json`.
+Fund `X_u` with the simulator operator bearer (`POST /local/v1/controls`
+with `"to": "0x<X_u hex>"`; the console has no simulator control), then
+create intents from the wallet as usual while the device answers
+`GET /v1/users/{root}/sessions`.
+
+Verify: `cargo test --locked -p oic-service-local-stack --test money_loop super_wallet`
 
 ### On `oic-node` (development topology)
 
@@ -565,7 +589,7 @@ a wrong mask then fails the unsealed-share check with the same error.
     the job ends `ISSUANCE_UNCERTAIN` naming the user, rather than being
     refused before release.
   - The local stack signs material enrollments for user keys and wallets
-    with its own development admin keys (`POST /local/v1/users/{root}/materials`);
+    with its own development admin keys (`POST /local/v1/users/{root}/wallet`);
     installs without `development-admin-keys.json` get 409.
   - The WASM device (`apps/super-wallet-device`) keeps its replay-slot
     ledger in memory per `DeviceSession`, so it only guards one page's
