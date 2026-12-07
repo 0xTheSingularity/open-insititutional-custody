@@ -151,6 +151,14 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   followed by the family as info. Delegates and network key shares never
   carry `s`. `tests/vectors/exit_keys.json` pins 9 keys, and `reference.py`
   checks them independently. Not audited.
+- Super wallet (cggmp24): the provider now takes the user share, the
+  public tweak and the registration proof from `oic_user_share::secp256k1`.
+  **This changes every ECDSA user key from the earlier unreleased format:**
+  the curve id is `secp256k1` for both schemes (it was
+  `secp256k1/keccak256` and `secp256k1/sha256d`), so a user has one share
+  and one point, and the proof is 64 bytes `c || s` under
+  `SW/pok/secp256k1/v1` (it was 65 bytes `R || s`). ETO's registration
+  checks pin this format. Not audited.
 - **Security fix, secp256k1 super wallet keys.** The public tweak is now
   `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, with the
   `A_u` of the first registration. With the earlier tweak (root id only), a

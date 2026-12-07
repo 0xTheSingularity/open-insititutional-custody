@@ -158,13 +158,13 @@ fn schnorr_by(y: Scalar, a: &[u8], statement: &[u8]) -> Vec<u8> {
     let k = Scalar::from(777u64);
     let r = (ProjectivePoint::GENERATOR * k).to_affine().to_encoded_point(true).as_bytes().to_vec();
     let mut buf = Vec::new();
-    for f in [b"SW/schnorr/secp256k1/v1".as_slice(), &r, a, statement] {
+    for f in [b"SW/pok/secp256k1/v1".as_slice(), &r, a, statement] {
         buf.extend_from_slice(&(f.len() as u32).to_be_bytes());
         buf.extend_from_slice(f);
     }
     let c = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(&Sha256::digest(&buf));
     let s = k + c * y;
-    [r, s.to_bytes().to_vec()].concat()
+    [c.to_bytes().to_vec(), s.to_bytes().to_vec()].concat()
 }
 
 #[test]
@@ -191,11 +191,25 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     // An honest proof replayed for another root id or scheme is refused.
     let other = UserRegistration { root_id: RootId::from_canonical_address("0x0000000000000000000000000000000000000001").unwrap(), ..honest.clone() };
     assert_eq!(v.register_user(&net(), &other).unwrap_err().code, ErrorCode::InvalidSignature);
+    // The proof does not name the scheme: the user has one share and one
+    // proof for both ECDSA schemes, the registration ETO records. Each
+    // instance still takes only its own scheme's registration.
     let btc = UserRegistration { scheme: BTC, ..honest.clone() };
-    assert_eq!(btc.verify().unwrap_err().code, ErrorCode::InvalidSignature);
+    btc.verify().unwrap();
     assert_eq!(v.register_user(&net(), &btc).unwrap_err().code, ErrorCode::UnsupportedCapability, "an EVM instance refuses a Bitcoin registration");
     // Garbage proof, identity or malformed point.
-    assert!(v.register_user(&net(), &UserRegistration { proof: Bytes(vec![0; 65]), ..honest.clone() }).is_err());
+    for len in [0, 63, 64, 65] {
+        let err = v.register_user(&net(), &UserRegistration { proof: Bytes(vec![0; len]), ..honest.clone() }).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSignature, "{len}-byte zero proof");
+    }
+    // The 65-byte `R || s` form of an honest proof is not a second encoding.
+    let (c, s) = honest.proof.as_slice().split_at(32);
+    let c = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(k256::FieldBytes::from_slice(c));
+    let s = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(k256::FieldBytes::from_slice(s));
+    let a_point = k256::PublicKey::from_sec1_bytes(honest.user_point.as_slice()).unwrap().to_projective();
+    let r = (ProjectivePoint::GENERATOR * s - a_point * c).to_affine().to_encoded_point(true).as_bytes().to_vec();
+    let r_s = UserRegistration { proof: Bytes([r, s.to_bytes().to_vec()].concat()), ..honest.clone() };
+    assert_eq!(v.register_user(&net(), &r_s).unwrap_err().code, ErrorCode::InvalidSignature);
     let mut identity = vec![0u8; 33];
     identity[0] = 2;
     assert_eq!(v.register_user(&net(), &UserRegistration { user_point: Bytes(identity), ..honest.clone() }).unwrap_err().code, ErrorCode::InvalidRequest);
@@ -292,8 +306,9 @@ fn each_scheme_has_its_own_network_key_and_user_share() {
     let f = fx();
     let btc = Net::new(BTC, "net-btc", &names("v", 3), 2, validator_primes(), 200);
     let btc_view = enroll(&btc.refs(), &btc.key_id, &share_key(BTC, 1));
-    // One share secret, two schemes: different user shares, tweaks, network keys and addresses.
-    assert_ne!(share_key(BTC, 1).user_point(), share_key(EVM, 1).user_point());
+    // One share secret, two schemes: one user share and point, but
+    // different network keys and so different addresses.
+    assert_eq!(share_key(BTC, 1).user_point(), share_key(EVM, 1).user_point());
     assert_ne!(btc.dkg.descriptor.public_key, f.net.dkg.descriptor.public_key);
     assert_ne!(btc_view.address_key, f.view.address_key);
     assert_eq!(btc_view.address_key.as_slice(), expected_address(BTC, 1, btc.dkg.descriptor.public_key.bytes.as_slice()).as_slice());

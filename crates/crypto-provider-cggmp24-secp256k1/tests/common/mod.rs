@@ -275,12 +275,10 @@ pub fn h_c(tag: &str, c: &str, fields: &[&[u8]]) -> Scalar {
     <Scalar as Reduce<U512>>::reduce(U512::from_be_slice(&wide))
 }
 
-pub fn curve_tag(scheme: SchemeId) -> &'static str {
-    if scheme == EVM {
-        "secp256k1/keccak256"
-    } else {
-        "secp256k1/sha256d"
-    }
+/// The curve id of the share, the tweak and the registration statement:
+/// `secp256k1` for both ECDSA schemes (`oic_user_share::secp256k1::CURVE_ID`).
+pub fn curve_tag(_scheme: SchemeId) -> &'static str {
+    "secp256k1"
 }
 
 /// Independent `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`

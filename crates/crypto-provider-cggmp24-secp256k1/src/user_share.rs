@@ -11,22 +11,24 @@
 //! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH) is
 //! `X_u = A_u + X_net + tau_u*G`:
 //!
-//! * `a_u = H_c("SW/share/v1" || c || root_id || s)`, held only by the user
-//!   ([`UserShareKey::derive`]); `A_u = a_u*G`.
+//! * `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`, held only by
+//!   the user ([`UserShareKey::derive`]); `A_u = a_u*G`.
 //! * `x_net`, shared t-of-n among the validators by the cggmp24 key
 //!   ceremony ([`crate::run_dkg`]); one network key per scheme.
-//! * `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, public
-//!   ([`oic_user_share::secp256k1::public_tweak`]), with the `A_u` of the
-//!   first registration ([`UserKeyView::first_user_point`]). A rotation does
-//!   not change it. The tweak hashes `A_u` so that a registrant cannot
-//!   choose `a_u + tau_u`; `docs/super-wallet-ecdsa-findings.md` section 5
-//!   says why that matters under ECDSA.
+//! * `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, public,
+//!   with the `A_u` of the first registration
+//!   ([`UserKeyView::first_user_point`]). A rotation does not change it.
+//!   The tweak hashes `A_u` so that a registrant cannot choose
+//!   `a_u + tau_u`; `docs/super-wallet-ecdsa-findings.md` section 5 says
+//!   why that matters under ECDSA.
 //!
-//! `H_c` is SHA-512 over `lp(tag) || lp(c) || lp(field)...`
-//! ([`oic_crypto_provider::length_prefixed`]) reduced mod the group order,
-//! and `c` is [`curve_id`] of the scheme (`secp256k1/keccak256` or
-//! `secp256k1/sha256d`), so the two ECDSA schemes get different user shares
-//! and tweaks from the same share secret.
+//! The share, the tweak and the registration proof are those of
+//! [`oic_user_share::secp256k1`], which links no signing backend. A verifier
+//! outside OIC, such as ETO's registration checks, uses that crate and
+//! accepts exactly the registrations that [`Cggmp24Secp256k1Provider::register_user`]
+//! accepts. The curve id is `secp256k1` for both ECDSA schemes: a user has
+//! one share `a_u`, one point `A_u` and one proof. Each scheme has its own
+//! network key, so the user still has one `X_u` per scheme.
 //!
 //! ## Signing: cggmp24 n-of-n signing over an ad-hoc additive set
 //!
@@ -117,7 +119,7 @@ use parking_lot::Mutex;
 use rand_chacha::ChaCha20Rng;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -137,8 +139,11 @@ type P = Point<Curve>;
 // Scalar and point helpers (public data travels as SEC1 / big-endian bytes)
 // ---------------------------------------------------------------------------
 
-/// The curve id `c` of the derivations for one secp256k1 scheme:
-/// `secp256k1/keccak256` (EVM) or `secp256k1/sha256d` (Bitcoin P2WPKH).
+/// The label of one secp256k1 scheme in a rotation authorization:
+/// `secp256k1/keccak256` (EVM) or `secp256k1/sha256d` (Bitcoin P2WPKH), so
+/// an authorization for one scheme's deal is not valid for the other's.
+/// The share, the tweak and the registration proof do not use it: their
+/// curve id is [`oic_user_share::secp256k1::CURVE_ID`] for both schemes.
 /// Any other scheme is refused with `UnsupportedCapability`.
 pub fn curve_id(scheme: SchemeId) -> OicResult<&'static str> {
     match scheme {
@@ -146,16 +151,6 @@ pub fn curve_id(scheme: SchemeId) -> OicResult<&'static str> {
         SchemeId::EcdsaSecp256k1Sha256dPrehashed => Ok("secp256k1/sha256d"),
         other => Err(OicError::unsupported(format!("{} has no user share for {other:?}", crate::BACKEND_ID))),
     }
-}
-
-fn hash_to_scalar(tag: &str, c: &str, fields: &[&[u8]]) -> S {
-    let mut all: Vec<&[u8]> = vec![tag.as_bytes(), c.as_bytes()];
-    all.extend_from_slice(fields);
-    let input = Zeroizing::new(length_prefixed(&all));
-    let mut wide: [u8; 64] = Sha512::digest(input.as_slice()).into();
-    let s = S::from_be_bytes_mod_order(wide);
-    wide.zeroize();
-    s
 }
 
 fn point_bytes(p: &P) -> Bytes {
@@ -341,6 +336,9 @@ fn reshare_point(k: usize) -> S {
 pub struct UserShareKey {
     scheme: SchemeId,
     a: S,
+    /// The same share in the backend-free crate, which makes the
+    /// registration proof. Zeroized on its own drop.
+    pure: oic_user_share::secp256k1::UserShareKey,
 }
 
 impl Drop for UserShareKey {
@@ -356,15 +354,16 @@ impl fmt::Debug for UserShareKey {
 }
 
 impl UserShareKey {
-    /// `a_u = H_c("SW/share/v1" || c || root_id || s)` with `c = curve_id(scheme)`.
-    /// The same secret always gives the same share, so the same address.
-    /// Refuses a scheme other than the two secp256k1 ECDSA schemes and a zero result.
+    /// `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`
+    /// ([`oic_user_share::secp256k1::UserShareKey::derive`]). The same secret
+    /// always gives the same share, so the same address, and the same share
+    /// for both ECDSA schemes. Refuses a scheme other than the two secp256k1
+    /// ECDSA schemes and a zero result.
     pub fn derive(scheme: SchemeId, root_id: &RootId, secret: &ShareSecret) -> OicResult<UserShareKey> {
-        let a = hash_to_scalar(SHARE_TAG, curve_id(scheme)?, &[root_id.as_bytes(), secret.as_bytes()]);
-        if a.is_zero() {
-            return Err(OicError::invalid_request("derived user share is zero"));
-        }
-        Ok(UserShareKey { scheme, a })
+        curve_id(scheme)?;
+        let pure = oic_user_share::secp256k1::UserShareKey::derive(root_id, secret)?;
+        let a = scalar_from_bytes(pure.expose_secret().as_slice())?;
+        Ok(UserShareKey { scheme, a, pure })
     }
 
     /// The scheme this share signs for.
@@ -377,14 +376,18 @@ impl UserShareKey {
         point_bytes(&(P::generator() * self.a))
     }
 
-    /// The registration: `A_u` plus a Schnorr proof of knowledge of `a_u`
-    /// over `lp("SW/register/v1") || lp(c) || lp(root_id) || lp(A_u)`. The
-    /// proof stops a rogue point such as `A_u = Y - X_net - tau_u*G`, whose
-    /// discrete log the registrant does not know.
+    /// The registration: `A_u` plus the 64-byte Schnorr proof of knowledge
+    /// `c || s` of `a_u` over
+    /// `lp("SW/register/v1") || lp("secp256k1") || lp(root_id) || lp(A_u)`
+    /// ([`oic_user_share::secp256k1::UserShareKey::register`]). The proof
+    /// stops a rogue point such as `A_u = Y - X_net - tau_u*G`, whose
+    /// discrete log the registrant does not know. A registrant who knows
+    /// `a_u` and chose it from an earlier signature is stopped by the
+    /// tweak, which hashes `A_u`: see `docs/super-wallet-ecdsa-findings.md`,
+    /// section 5.
     pub fn register<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, rng: &mut R) -> OicResult<UserRegistration> {
-        let point = self.user_point();
-        let proof = schnorr_sign(&self.a, &registration_statement(self.scheme, root_id, &point)?, rng);
-        Ok(UserRegistration { scheme: self.scheme, root_id: *root_id, user_point: point, proof })
+        let reg = self.pure.register(root_id, rng)?;
+        Ok(UserRegistration { scheme: self.scheme, root_id: reg.root_id, user_point: reg.user_point, proof: reg.proof })
     }
 
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
@@ -418,10 +421,6 @@ impl UserShareKey {
     }
 }
 
-fn registration_statement(scheme: SchemeId, root_id: &RootId, point: &Bytes) -> OicResult<Vec<u8>> {
-    Ok(length_prefixed(&[REGISTER_CONTEXT.as_bytes(), curve_id(scheme)?.as_bytes(), root_id.as_bytes(), point.as_slice()]))
-}
-
 fn rotation_statement(scheme: SchemeId, root_id: &RootId, new_point: &Bytes, commitment: &[Bytes]) -> Vec<u8> {
     let c = curve_id(scheme).unwrap_or("unsupported");
     let mut fields: Vec<&[u8]> = vec![ROTATE_CONTEXT.as_bytes(), c.as_bytes(), root_id.as_bytes(), new_point.as_slice()];
@@ -438,16 +437,21 @@ pub struct UserRegistration {
     pub root_id: RootId,
     /// `A_u`, 33-byte compressed SEC1.
     pub user_point: Bytes,
-    /// Schnorr proof of knowledge of `a_u`, 65 bytes.
+    /// Schnorr proof of knowledge of `a_u`: `c || s`, 64 bytes.
     pub proof: Bytes,
 }
 
 impl UserRegistration {
-    /// Check the proof of knowledge. Refuses (`InvalidRequest`) a point that
-    /// does not decode or is the identity, and (`InvalidSignature`) a proof
-    /// that does not verify for this scheme, root id and point.
+    /// Check the proof of knowledge with
+    /// [`oic_user_share::secp256k1::verify_proof_of_knowledge`]. Refuses
+    /// (`UnsupportedCapability`) a scheme other than the two secp256k1 ECDSA
+    /// schemes, (`InvalidRequest`) a point that is not a 33-byte compressed
+    /// SEC1 point on the curve, and (`InvalidSignature`) a proof that does
+    /// not verify for this root id and point. The proof does not name the
+    /// scheme, so one registration is valid for both schemes.
     pub fn verify(&self) -> OicResult<()> {
-        schnorr_verify(self.user_point.as_slice(), &registration_statement(self.scheme, &self.root_id, &self.user_point)?, self.proof.as_slice())
+        curve_id(self.scheme)?;
+        oic_user_share::secp256k1::verify_proof_of_knowledge(&self.root_id, self.user_point.as_slice(), self.proof.as_slice())
     }
 }
 

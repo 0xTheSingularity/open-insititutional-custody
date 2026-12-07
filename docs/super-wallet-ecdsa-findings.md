@@ -289,16 +289,15 @@ a network key with registered users still signs. The ignored test
   the per-user aux run of section 2, rotation and resharing. See
   [the ECDSA user share](super-wallet-ecdsa-user-share.md) for how to use
   it, its tests, and what still differs from FROST.
-* **Two registration formats, to be made one.** `oic_user_share::secp256k1`
-  links no signing backend. It holds the share `a_u`, the point `A_u` and
-  the proof of knowledge in the format that ETO's consensus checks pin: the
-  curve id `secp256k1` for both ECDSA schemes, and a 64-byte proof
-  `c || s` under the tag `SW/pok/secp256k1/v1`. The provider's registration
-  (`Cggmp24Secp256k1Provider::register_user`) uses one curve id for each
-  scheme and a 65-byte proof `R || s` under the tag
-  `SW/schnorr/secp256k1/v1`. Each verifier refuses a registration made for
-  the other, so a wallet registered at ETO cannot yet be registered with
-  the provider.
+* **One registration format.** The provider takes the share `a_u`, the
+  public tweak and the proof of knowledge from `oic_user_share::secp256k1`,
+  which links no signing backend: the curve id `secp256k1` for both ECDSA
+  schemes, and a 64-byte proof `c || s` under the tag
+  `SW/pok/secp256k1/v1`. This is the format that ETO's consensus checks
+  pin, so a registration that ETO records is the one that
+  `Cggmp24Secp256k1Provider::register_user` accepts. A user has one share
+  and one point for both schemes. Before this change the provider used one
+  curve id for each scheme and a 65-byte proof `R || s`.
 * **Related keys (section 5).** The tweak now commits to the registered
   point, which stops the forgery of section 5.1. This fix has had no
   specialist review. Still open: the provider lets validators alone sign a
