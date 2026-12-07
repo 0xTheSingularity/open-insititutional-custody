@@ -115,6 +115,7 @@ impl Stack {
         fail_after_release: bool,
     ) -> OicResult<Arc<Self>> {
         private_directory(state)?;
+        // Stores every provisioned installation must have (checked below).
         const PERSISTED: [&str; 7] = [
             "ready.json",
             "authority.json",
@@ -129,8 +130,20 @@ impl Stack {
             // a directory that lost provisioned.json but kept journals or
             // secrets is an incomplete installation to restore, not a
             // never-provisioned one to discard.
-            let residue = PERSISTED.iter().any(|n| state.join(n).exists())
-                || state.join("secrets.json").exists();
+            // Anything besides the key ceremony, its scan anchors, the
+            // process lock and set-aside bootstraps is a store (journals,
+            // ledgers, generations, simulator chains, secrets), so a store
+            // added later can never be missed here.
+            let mut residue = false;
+            for entry in state.read_dir().map_err(io)? {
+                let name = entry.map_err(io)?.file_name();
+                let name = name.to_string_lossy();
+                if !["key-ceremony.json", "scan-anchors.json", "process.lock"].contains(&name.as_ref())
+                    && !name.starts_with("incomplete-bootstrap-")
+                {
+                    residue = true;
+                }
+            }
             let ceremony = ["key-ceremony.json", "scan-anchors.json"].iter().any(|n| state.join(n).exists());
             if ceremony && !residue {
                 return Err(io(format!(
@@ -755,7 +768,10 @@ impl Stack {
                     "caught_up": caught_up,
                     "wallet_balance": observed.as_ref().ok(),
                     "holdings": holdings.as_ref().ok(),
-                    "error": error.clone().or_else(|| observed.err().map(|e| e.to_string())).or_else(|| holdings.err().map(|e| e.to_string())),
+                    // Kept apart so a scan or balance error never hides a
+                    // holdings refusal such as RecoveryRequired.
+                    "error": error.clone().or_else(|| observed.err().map(|e| e.to_string())),
+                    "holdings_error": holdings.err().map(|e| e.to_string()),
                 }));
             }
         }
