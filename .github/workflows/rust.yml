@@ -101,3 +101,16 @@ jobs:
           echo "::error::a real-node test skipped itself although the binaries are installed"
           exit 1
         fi
+
+  # Public test networks over the internet: Bitcoin signet and testnet4
+  # through mempool.space. Read-only plus a broadcast the node must reject,
+  # so no funded key is needed. Mainnet is refused by the clients unless
+  # mainnet_enabled is set, which nothing in CI does.
+  public-testnets:
+    name: Public testnets (live)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.95.0
+    - name: Bitcoin signet and testnet4 (Esplora)
+      run: cargo test -p oic-service-chain-rpc --test bitcoin_esplora --locked -- --include-ignored --test-threads 1

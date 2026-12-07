@@ -67,6 +67,9 @@ pub struct EvmRpcConfig {
     /// degrade loudly - when tracing is on, a node that refuses or garbles
     /// the call fails `block()` instead of returning partial effects.
     pub trace_internal_transfers: bool,
+    /// Must be `true` to connect to a chain id outside
+    /// [`crate::network::EVM_TEST_CHAIN_IDS`]. Off by default.
+    pub mainnet_enabled: bool,
 }
 
 impl EvmRpcConfig {
@@ -81,6 +84,7 @@ impl EvmRpcConfig {
             finality_depth: 1,
             fee_model: EvmFeeModel::L1,
             trace_internal_transfers: false,
+            mainnet_enabled: false,
         }
     }
 }
@@ -105,10 +109,12 @@ impl EvmRpcClient {
     /// network (a fork or a local chain reusing the chain id) fails closed
     /// with `ScopeMismatch`. Enroll the profile only after checking the
     /// genesis hash against a source you trust. Fails with `StaleEvidence`
-    /// when the node does not answer or has no block 0.
+    /// when the node does not answer or has no block 0, and with
+    /// `InvalidRequest` for a mainnet chain id while `mainnet_enabled` is off.
     pub fn connect(cfg: EvmRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let chain_id = quantity_u64(&rpc.call_value("eth_chainId", json!([]))?, "eth_chainId")?;
+        crate::network::require_enabled(crate::network::evm_network_class(chain_id), cfg.mainnet_enabled, &format!("EVM chain id {chain_id}"))?;
         let genesis = rpc.call_value("eth_getBlockByNumber", json!(["0x0", false]))?;
         if genesis.is_null() {
             return Err(OicError::stale_evidence("the node has no block 0"));
