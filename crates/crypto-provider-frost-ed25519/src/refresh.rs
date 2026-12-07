@@ -219,7 +219,7 @@ impl FrostEd25519Provider {
     fn refuse_per_user_secrets(users: &BTreeMap<(KeyId, RootId), UserRecord>, key_id: &KeyId) -> OicResult<()> {
         if users.iter().any(|((k, _), rec)| k == key_id && rec.holds_secret_share()) {
             return Err(OicError::unsupported(format!(
-                "key {key_id} has users with per-user validator shares (rotation addend or escrow); refresh does not re-deal them, use a committee change (reshare_deal / reshare_receive)"
+                "key {key_id} has users with per-user validator shares (rotation addend, escrow, backup or held rotation); refresh does not re-deal them, use a committee change (reshare_deal / reshare_receive)"
             )));
         }
         Ok(())

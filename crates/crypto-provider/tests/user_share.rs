@@ -231,3 +231,74 @@ fn default_trait_methods_refuse_user_parties() {
     let slot = NativeNonceSlot { network: NetworkId::unchecked("n"), account: "a".into(), nonce: 0 };
     assert_eq!(NoNonces.claim_native_nonce(&slot, &OperationFamilyId::unchecked("op")).unwrap_err().code, ErrorCode::UnsupportedCapability);
 }
+
+fn lp(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for f in fields {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+#[test]
+fn ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup() {
+    // Owner-delegated defaults: W after 24 h, the backup after 7 days.
+    assert_eq!(ExitAuthority::default(), ExitAuthority { primary_delay_seconds: 86_400, backup_delay_seconds: 604_800 });
+    ExitAuthority::default().check().unwrap();
+    ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: 1 }.check().unwrap();
+    for (p, b) in [(0, 0), (86_400, 86_400), (86_401, 86_400), (u64::MAX, u64::MAX)] {
+        let exit = ExitAuthority { primary_delay_seconds: p, backup_delay_seconds: b };
+        assert_eq!(exit.check().unwrap_err().code, ErrorCode::InvalidRequest, "{p} / {b}");
+    }
+    // Only user-held factors are backups; the name each statement binds is stable.
+    assert_eq!(RecoveryFactor::SecondWallet.as_str(), "second_wallet");
+    assert_eq!(RecoveryFactor::PasskeyPrf.as_str(), "passkey_prf");
+    assert_eq!(RECOVER_CONTEXT, "SW/recover/v1");
+}
+
+/// No ETO acceptance criterion was assigned to agent capability lowering;
+/// this test is named by behavior.
+#[test]
+fn agent_capability_can_only_be_lowered_and_each_change_binds_the_current_cap() {
+    let n = |s: &str| NetworkId::unchecked(s);
+    let cap = AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 5 };
+    for ok in [
+        AgentCapability { networks: vec![n("dev")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 4 },
+        AgentCapability { networks: vec![n("main"), n("dev")], max_sessions: 0 },
+        AgentCapability { networks: vec![], max_sessions: 5 },
+    ] {
+        cap.check_lowering(&ok).unwrap();
+    }
+    for wider in [
+        AgentCapability { networks: vec![n("dev"), n("main")], max_sessions: 6 },
+        AgentCapability { networks: vec![n("dev"), n("other")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("other")], max_sessions: 1 },
+    ] {
+        assert_eq!(cap.check_lowering(&wider).unwrap_err().code, ErrorCode::PolicyDenied, "{wider:?}");
+    }
+    for same in [
+        AgentCapability { networks: vec![n("main"), n("dev")], max_sessions: 5 },
+        AgentCapability { networks: vec![n("dev"), n("main"), n("dev")], max_sessions: 5 },
+    ] {
+        assert_eq!(cap.check_lowering(&same).unwrap_err().code, ErrorCode::InvalidRequest, "{same:?}");
+    }
+
+    // Statement: independent encoding, and every field changes it.
+    let lower = AgentCapability { networks: vec![n("dev")], max_sessions: 1 };
+    let revoke = AgentCapabilityChange::Revoke.statement(&root(), &[1; 32], &cap);
+    assert_eq!(revoke, lp(&[b"SW/agent-capability-change/v1", root().as_bytes(), &[1; 32], &cap.statement(&root()), b"revoke", b""]));
+    let base = AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[1; 32], &cap);
+    assert_eq!(base, lp(&[b"SW/agent-capability-change/v1", root().as_bytes(), &[1; 32], &cap.statement(&root()), b"lower", &lower.statement(&root())]));
+    let other_root = RootId::from_canonical_address("other-wallet").unwrap();
+    for other in [
+        revoke,
+        AgentCapabilityChange::Lower(AgentCapability { max_sessions: 2, ..lower.clone() }).statement(&root(), &[1; 32], &cap),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[2; 32], &cap),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&root(), &[1; 32], &AgentCapability { max_sessions: 4, ..cap.clone() }),
+        AgentCapabilityChange::Lower(lower.clone()).statement(&other_root, &[1; 32], &cap),
+    ] {
+        assert_ne!(base, other);
+    }
+}

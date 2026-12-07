@@ -206,6 +206,22 @@
           "note": "Still open: (1) cggmp24 round 3: a delta_j or S_j inconsistent with j's secrets aborts with 'Delta != G * delta' and names nobody; attributing it needs the extra proofs of the CGGMP paper, which cggmp24 0.7.0 does not implement. (2) Rounds 1-3 blame relies on parsing cggmp24's private error Debug text; a cggmp24 upgrade must recheck it. (3) The coordinator re-verifies FROST culprits only through the aggregator's report (it holds no public key package); it records that the report was not independently checked. (4) Networked endpoints (signer-core over signer-net) exchange MPC rounds directly, so the coordinator has no transcript to recheck, and signer-core's journal records the abort reason but not culprits as a field; signer-core does not yet set cggmp24 identity keys (it runs FROST only). (5) Retrying without the culprits is the caller's decision; nothing excludes them automatically. (6) A transport that drops or delays messages is not attributed (no robustness)."
         },
         {
+          "id": "0001-16",
+          "section": "§7.4, I9 (super wallet user share; design input is ETO's unapproved draft, owner rulings recorded in docs/super-wallet-user-share.md)",
+          "status": "partial",
+          "severity": "high",
+          "summary": "Narrowed: recovery after losing the user's factor no longer needs company escrow. FROST Ed25519 only, not audited; never use with real funds. At enrollment the user may enroll a backup factor (second wallet or passkey PRF): the client pre-deals a_u - a_backup + m_b t-of-n with VSS commitments, sealed by a mask m_b only the backup can recompute, so t validators (or the company plus the quorum, for escrow users) learn only the masked value. Exit authority order (owner ruling): W primary, acting at once or after its delay (default 24 h); the backup acts only after a strictly longer delay (default 7 days) after a fresh proof of knowledge over SW/recover/v1 bound to root_id, the network key, the current user point and the attempt, and W can cancel during that delay; completion reveals m_b, unseals the shares, retires the old point and keeps the address. The backup factor also lowers or revokes an agent capability (the share the agent holds never can), and the user's share withdraws escrow consent. Open: Naman's specialist cryptography review; ECDSA (cggmp24) user share and its recovery; a backup can be added only at enrollment, is single-use, and cannot be replaced or withdrawn; a pending primary rotation is dropped by a committee change; validator clocks and agreement on deals are not specified; departed validators' old shares stay valid for X_net unless erased; a stolen backup can lower or revoke an agent capability at once, and after a revocation the agent's (= W's) share can no longer veto the backup recovery, so for users who run an agent the backup is effectively a 7-day takeover key.",
+          "evidence": [
+            "crates/crypto-provider/src/user_share.rs (ExitAuthority, AgentCapabilityChange, RECOVER_CONTEXT, BACKUP_MASK_TAG)",
+            "crates/crypto-provider-frost-ed25519/src/user_share.rs (UserShareKey::backup_deal, register_user_with_recovery, request_/cancel_/complete_backup_recovery, accept_user_deal_at, complete_user_rotation, change_agent_capability, withdraw_escrow_consent)",
+            "crates/crypto-provider-frost-ed25519/src/user_state.rs (sealed per-user state format v2: backup, pending_rotation with its dealt share, agent revoked)",
+            "crates/crypto-provider-frost-ed25519/tests/user_share.rs (ac31_*, ac35_*, agent_capability_is_lowered_or_revoked_only_with_the_backup_factor, ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart)",
+            "crates/crypto-provider/tests/user_share.rs (ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup)",
+            "docs/super-wallet-user-share.md"
+          ],
+          "note": "Validation: cargo test -p oic-crypto-provider --test user_share && cargo test -p oic-crypto-provider-frost-ed25519 --test user_share. supports_recover_or_replace in 0001-04 is about validator shares and is unchanged."
+        },
+        {
           "id": "0001-17",
           "section": "§6 (super wallet user share, ETO draft §1)",
           "status": "partial",

@@ -1,9 +1,10 @@
 # Super wallet user share (FROST Ed25519)
 
 > **Not audited; never use with real funds.** The ad-hoc FROST key packages
-> used here are new usage of FROST, outside the RFC 9591 analysis. A
-> specialist cryptography review of this code, and of the exact
-> `frost-ed25519` release, comes before any funded use.
+> used here are new usage of FROST, outside the RFC 9591 analysis, and the
+> sealed backup deal is a new construction. A specialist cryptography review
+> by Naman, the named reviewer, of this code and of the exact
+> `frost-ed25519` release comes before any funded use.
 
 ## What it is for
 
@@ -112,29 +113,89 @@ The full flow runs in
       old user share is refused.
    7. The holder hands the user a new share with an ordinary
       `rotation_deal`.
+   8. The user can withdraw the consent at any time with the current share:
+      `key.sign_escrow_withdrawal(&view, rng)` and
+      `withdraw_escrow_consent(net, &root_id, &sig)`. The escrow dealing is
+      erased, a pending recovery ends, and the holder leaves the record.
+      Withdrawal is refused while an agent capability is in force, because
+      the agent then holds the share.
 
    Users who did not opt in keep the hard rule: no factor exists that lets
    the company plus the quorum rebuild `a_u`.
+9. **Backup factor recovery, without company escrow (opt-in at enrollment
+   only).** Exit authority order (owner ruling): the wallet `W`'s key (the
+   current share) is primary; the backup is secondary.
+   1. The user derives the backup share with the same derivation and root
+      id as step 2: `backup = UserShareKey::derive(&root_id, &backup_secret)`,
+      where `backup_secret` comes from a second wallet's two signatures of
+      its own `M(W2)`, or from a second passkey's PRF output.
+   2. At enrollment the user calls
+      `key.backup_deal(&backup, RecoveryFactor::SecondWallet /* or PasskeyPrf */, &ExitAuthority::default(), &root_id, &committee, t, rng)`.
+      `ExitAuthority::default()` is the owner-delegated 24 h for `W` and
+      7 days for the backup; the backup delay must be strictly longer. The
+      deal is `a_u - a_backup + m_b`, where the mask
+      `m_b = H_c("SW/backup-mask/v1" || "ed25519" || root_id || a_backup)`
+      seals it: any `t` validators pooling their shares learn only the
+      masked value. Then the device forgets `backup`.
+   3. Every validator calls
+      `register_user_with_recovery(net, &registration, escrow /* None or Some */, Some((&deal.public, &deal.shares[me])))`.
+      The view's `backup` section shows the factor, the exit authority and
+      any pending recovery. `key_holders` names both holders: the user
+      (`Rotate`, `CancelRecovery`, ...) and `backup factor (<kind>) of sw-user:<root>`
+      (`Recover`, `RestrictAgent`).
+   4. While a backup is enrolled, `W`'s rotation waits the primary delay:
+      `accept_user_deal_at(net, &deal.public, &share, now)` holds it, and
+      `complete_user_rotation(net, &root_id, now)` applies it after the
+      delay. `accept_user_deal` refuses it. The first rotation accepted
+      wins; a second one is refused while it is pending and after it
+      commits.
+   5. After losing `W`, rebuild `backup` from the backup factor and sign
+      `backup.sign_backup_request(&view, rng)`: a fresh proof of knowledge
+      over `SW/recover/v1`, the root id, the network key, the current user
+      point, the sealed deal's commitment and the attempt number. Each
+      validator calls `request_backup_recovery(net, &root_id, &proof, now)`,
+      which starts the backup delay.
+   6. Until `ready_at`, `W` can cancel with
+      `key.sign_backup_cancel(&view, rng)` and
+      `cancel_backup_recovery(net, &root_id, &sig)`. The backup cannot
+      cancel, and a cancelled request cannot be replayed.
+   7. After the delay, send `backup.backup_unseal_mask(&view)` to every
+      validator's `complete_backup_recovery(net, &root_id, &mask, now)`.
+      Each checks `m_b*G == M_b`, unseals its share, retires the old point
+      and makes `A_backup` the user point. The address stays the same, the
+      lost share is refused, the backup is used up, and any agent
+      capability ends. Then build a `FrostEd25519UserSigner` from `backup`.
+10. **Lowering or revoking an agent capability.** The agent holds the user
+    share, so only the backup factor can sign
+    `backup.sign_agent_change(&view, &AgentCapabilityChange::Lower(cap) /* or Revoke */, rng)`
+    for `change_agent_capability(net, &root_id, &change, &sig)`. Lowering
+    must narrow (no new network, no more sessions). Revoking makes
+    validators refuse every session of the current share, also after it
+    rotates; it also removes that share's power to cancel a recovery, so
+    the revoked agent cannot veto the backup recovery that ends it. The
+    change applies at once; it does not wait for the backup delay.
 
 ## What landed, requirement by requirement
 
 | # | Requirement | Where | Shown by test |
 |---|---|---|---|
-| 1 | Share secret: wallet signature asked twice, or passkey PRF with salt `H("SW/prf/v1" \|\| root_id)` | `oic_crypto_provider::{ShareSecret, prf_salt, enrollment_message}`, `user_share::share_secret_from_ed25519_wallet` | `share_secret_sources_and_derivation`, `wallet_share_secret_refuses_differing_or_empty_signatures`, `enrollment_message_is_deterministic_eip4361_and_refuses_injection` |
-| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `root_id_and_prf_salt_match_an_independent_sha256` |
-| 3 | Registration with a Schnorr proof of knowledge bound to `root_id`, the curve, and `SW/register/v1` | `UserShareKey::register`, `UserRegistration::verify` | `registration_refuses_rogue_points_and_foreign_proofs` (refuses the rogue point `Y - X_net - tau*G`) |
-| 4 | Ad-hoc FROST, with `s'_j = w_j * (lambda'_j)^-1`, run by user + any t validators; neither side signs alone | `user_share::build_adhoc`, `FrostEd25519UserSigner` | all ten 3-of-5 subsets in `user_plus_any_three_of_five_validators_sign_for_the_user_address`; `validators_alone_cannot_sign_for_the_user`; `user_alone_cannot_sign` |
+| 1 | Share secret: wallet signature asked twice, or passkey PRF with salt `H("SW/prf/v1" \|\| root_id)`; a hedged or threshold wallet is refused and offered PRF or delegation | `oic_crypto_provider::{ShareSecret, prf_salt, enrollment_message}`, `user_share::share_secret_from_ed25519_wallet` | `share_secret_sources_and_derivation`, `ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered`, `wallet_share_secret_refuses_differing_or_empty_signatures`, `enrollment_message_is_deterministic_eip4361_and_refuses_injection` |
+| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `ac1_same_share_secret_yields_an_identical_solana_address`, `root_id_and_prf_salt_match_an_independent_sha256` |
+| 3 | Registration with a Schnorr proof of knowledge bound to `root_id`, the curve, and `SW/register/v1` | `UserShareKey::register`, `UserRegistration::verify` | `ac3_registration_without_a_proof_of_knowledge_is_rejected` (refuses a missing proof and the rogue point `Y - X_net - tau*G`) |
+| 4 | Ad-hoc FROST, with `s'_j = w_j * (lambda'_j)^-1`, run by user + any t validators; neither side signs alone | `user_share::build_adhoc`, `FrostEd25519UserSigner` | all ten 3-of-5 subsets in `user_plus_any_three_of_five_validators_sign_for_the_user_address`; `ac4_user_plus_5_of_7_committee_sign_and_verify_strict_accepts`; `validators_alone_cannot_sign_for_the_user`; `user_alone_cannot_sign` |
 | 5 | `CryptoProvider` accepts a user party and a per-user key id; nonce records keyed by `(chain, account, nonce)`, also on the user side. Owner decision: bind once at the operation level, so fee bumps are allowed | trait change below; `NativeNonceSlot`, `UserParty::operation`; `InMemoryLedger`/`FileLedger::claim_native_nonce` | `fee_bump_of_the_same_operation_at_the_same_nonce_is_accepted_on_both_sides`, `the_same_operation_at_a_second_nonce_is_refused_on_both_sides`, `a_different_operation_at_a_claimed_nonce_is_refused_on_both_sides`, `native_nonce_slot_binds_one_operation_and_survives_reopen` |
-| 6 | Rotation `d = a_old - a_new`, shared t-of-n with commitments; old point refused; per-user state reshared when the committee changes | `UserShareKey::rotation_deal`, `accept_user_deal`, `reshare_deal`/`reshare_receive`, `erase_key` | `rotation_keeps_the_address_and_refuses_the_old_share`, `a_tampered_deal_share_or_commitment_is_refused`, `committee_change_reshares_network_and_per_user_state` |
-| 7 | Recovery never lets the quorum rebuild `a_u`. Owner decision: company escrow is opt-in at enrollment, runs only after a delay the user can cancel, and the wallet record names the holder; users who did not opt in keep the hard rule | `check_recovery_factor(factor, consent)`; validator ceremonies and resharing refuse `sw-user:` participants; `EscrowConsent`, `UserShareKey::escrow_deal`, `register_user_with_escrow`, `request_/cancel_/complete_escrow_recovery`, `UserKeyView::{escrow, key_holders}` | `recovery_never_lets_the_quorum_rebuild_the_user_share`, `recovery_factors_the_quorum_could_rebuild_are_refused`, `escrow_recovery_is_refused_for_users_who_did_not_opt_in`, `escrow_recovery_waits_for_the_delay_and_the_user_can_cancel` |
+| 6 | Rotation `d = a_old - a_new`, shared t-of-n with commitments; old point refused; per-user state reshared when the committee changes | `UserShareKey::rotation_deal`, `accept_user_deal`, `reshare_deal`/`reshare_receive`, `erase_key` | `rotation_keeps_the_address_and_refuses_the_old_share`, `ac7_after_rotation_the_old_user_share_and_the_quorum_cannot_sign`, `a_tampered_deal_share_or_commitment_is_refused`, `committee_change_reshares_network_and_per_user_state`, `ac6_ac26_reshare_to_5_of_9_keeps_addresses_and_old_shares_no_longer_sign` |
+| 7 | Recovery never lets the quorum rebuild `a_u`. Owner decision: company escrow is opt-in at enrollment, runs only after a delay the user can cancel, and the wallet record names the holder; users who did not opt in keep the hard rule | `check_recovery_factor(factor, consent)`; validator ceremonies and resharing refuse `sw-user:` participants; `EscrowConsent`, `UserShareKey::escrow_deal`, `register_user_with_escrow`, `request_/cancel_/complete_escrow_recovery`, `UserKeyView::{escrow, key_holders}` | `recovery_never_lets_the_quorum_rebuild_the_user_share`, `recovery_factors_the_quorum_could_rebuild_are_refused`, `ac35_escrow_recovery_is_refused_for_users_who_did_not_opt_in`, `ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel`, `ac35_escrow_consent_is_withdrawn_only_with_the_user_share` |
 | 8 | Attributable co-signing: each validator signs its own commitment | round-1 attestation with an Ed25519 identity key; `CoSignRecord` | `co_sign_record_names_each_validator_and_refuses_forgery` |
-| 9 | Delegation: capped agent capability; network delegation only by opt-in | `AgentCapability`, `grant_agent_capability`, `UserShareKey::network_delegation_deal` | `agent_capability_caps_sessions_and_networks`, `network_delegation_is_opt_in` |
+| 9 | Delegation: capped agent capability, lowered or revoked only with a factor the agent does not hold (the backup); network delegation only by opt-in | `AgentCapability`, `AgentCapabilityChange`, `grant_agent_capability`, `change_agent_capability`, `UserShareKey::network_delegation_deal` | `agent_capability_caps_sessions_and_networks`, `agent_capability_is_lowered_or_revoked_only_with_the_backup_factor`, `agent_capability_can_only_be_lowered_and_each_change_binds_the_current_cap`, `network_delegation_is_opt_in` |
 | 10 | Passkey approval of the user-side session, checked with `oic-webauthn` | `PasskeyApprover`, `user_session_approval_hash` | `passkey_assertion_approves_the_user_side_session` (real P-256 assertions) |
-| 11 | Signer, coordinator and signer-net call `start_user_signing_session` for user keys (`sw-user-key/<scheme>/<root>`, user party `sw-user:<root>`) | `user_key_descriptor`, `Signer::load_user_key`, `oic_signer::user_party`, `FrostEd25519UserDriver`, `UserSignerEndpoint`, `SessionControl::OpenUser` | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`, `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` |
-| 12 | No route signs a user key without the user side and its passkey approval | user check in `Signer` step 1, `FrostEd25519UserDriver::check_participants`, `UserSignerEndpoint` + `PasskeyPrompt`, signer-core refuses `Open`/`OpenFinalized` for user keys | the four `ac05_*` tests below |
-| 13 | `CoSignRecord` attestations recorded per issuance | `Issuance::co_sign` (`UserCoSign`) | both `ac04_*` tests verify it against the identity keys |
-| 14 | Per-user validator state sealed at rest, reloaded on restart, resharded on a committee change, fenced against rollback | `FrostEd25519Provider::with_user_state` (oic-at-rest, `ExternalHighWater`) | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_restored_older_user_state_is_refused`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart`, `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` |
-| 15 | Golden vectors for `root_id`, PRF salt, `a_u`, `tau_u` (and `A_u`, `tau_u*G`, `X_u`) | `tests/golden-vectors/vectors/super-wallet.json` | `super_wallet_vectors_match_an_independent_derivation` |
+| 11 | Recovery after losing the user's factor, without escrow: a backup (second wallet or passkey PRF) enrolled at enrollment; `a_u - a_backup` pre-dealt t-of-n with commitments, sealed so the quorum (or the company plus the quorum) cannot use it; activated only by a fresh proof from the backup bound to `root_id` and `SW/recover/v1`; the old point is refused and the address kept | `UserShareKey::{backup_deal, sign_backup_request, backup_unseal_mask}`, `register_user_with_recovery`, `request_/complete_backup_recovery`, `recover_statement`, `UserKeyView::backup` | `ac31_backup_recovery_waits_for_the_longer_delay_and_keeps_the_address`, `ac31_backup_recovery_is_refused_without_the_backup_factors_proof` |
+| 12 | Exit authority order (owner ruling): `W` primary, at once or after its delay; the backup only after a strictly longer delay, cancellable by `W`; the record names both holders; defaults 24 h and 7 days | `ExitAuthority` (`Default`, `check`), `accept_user_deal_at`, `complete_user_rotation`, `cancel_backup_recovery`, `UserKeyView::pending_rotation` | `ac31_first_committed_rotation_wins_and_a_concurrent_second_is_refused`, `ac31_w_cancels_a_pending_backup_recovery_during_the_veto_delay`, `ac31_backup_delay_must_be_strictly_longer_than_the_primary_delay`, `ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup` |
+| 13 | Signer, coordinator and signer-net call `start_user_signing_session` for user keys (`sw-user-key/<scheme>/<root>`, user party `sw-user:<root>`) | `user_key_descriptor`, `Signer::load_user_key`, `oic_signer::user_party`, `FrostEd25519UserDriver`, `UserSignerEndpoint`, `SessionControl::OpenUser` | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`, `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` |
+| 14 | No route signs a user key without the user side and its passkey approval | user check in `Signer` step 1, `FrostEd25519UserDriver::check_participants`, `UserSignerEndpoint` + `PasskeyPrompt`, signer-core refuses `Open`/`OpenFinalized` for user keys | the four `ac05_*` tests below |
+| 15 | `CoSignRecord` attestations recorded per issuance | `Issuance::co_sign` (`UserCoSign`) | both `ac04_*` tests verify it against the identity keys |
+| 16 | Per-user validator state sealed at rest, reloaded on restart, resharded on a committee change, fenced against rollback | `FrostEd25519Provider::with_user_state` (oic-at-rest, `ExternalHighWater`) | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart`, `ac20_restored_older_user_state_is_refused`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart`, `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` |
+| 17 | Golden vectors for `root_id`, PRF salt, `a_u`, `tau_u` (and `A_u`, `tau_u*G`, `X_u`) | `tests/golden-vectors/vectors/super-wallet.json` | `super_wallet_vectors_match_an_independent_derivation` |
 
 ## How the user share is wired into signing
 
@@ -170,9 +231,12 @@ Not audited; never use with real funds.
    refuses `Open` and `OpenFinalized` for a user key.
 5. **State.** `FrostEd25519Provider::with_user_state(path, AtRestKey,
    high_water)` seals the per-user state (addend shares, retired points,
-   agent caps and their used sessions, escrow shares, pending escrow
-   recoveries) after every change, reloads it at start, and refuses a copy
-   older than the external high-water mark.
+   agent caps with their used sessions and revocation, escrow shares,
+   pending escrow recoveries, sealed backup shares, pending backup
+   recoveries, and primary rotations held for their delay with their dealt
+   share; format `oic-frost-ed25519-user-state/v2`) after every change,
+   reloads it at start, and refuses a copy older than the external
+   high-water mark.
 
 ## Acceptance criteria (ETO) covered here
 
@@ -184,7 +248,7 @@ Not audited; never use with real funds.
 | AC5 (coordinator) | `ac05_coordinator_refuses_a_user_key_job_without_the_user_party`, `ac05_user_key_job_without_the_passkey_approval_aborts_before_issuance` | `cargo test -p oic-service-coordinator --test user_share` |
 | AC5 (signer) | `ac05_signer_refuses_a_reserved_user_key_envelope_without_the_user_party` | same |
 | AC5 (signer-core over signer-net) | refusal of `Open` inside `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
-| AC20 | `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback`; `ac20_per_user_state_survives_a_restart_sealed_at_rest`; `ac20_restored_older_user_state_is_refused` | `cargo test -p oic-service-coordinator --test user_share`; `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share` |
+| AC20 | `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback`; `ac20_per_user_state_survives_a_restart_sealed_at_rest`; `ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart`; `ac20_restored_older_user_state_is_refused` | `cargo test -p oic-service-coordinator --test user_share`; `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share` |
 
 ## The trait change (exact, additive)
 
@@ -223,19 +287,21 @@ user participant id is `sw-user:<root hex>`.
 ```sh
 source ~/.cargo/env
 cargo test -p oic-crypto-provider -p oic-one-time-state-ledger -p oic-crypto-provider-frost-ed25519
-cargo test -p oic-crypto-provider-frost-ed25519 --test user_share   # about 90 s unoptimized
+cargo test -p oic-crypto-provider-frost-ed25519 --test user_share   # about 165 s unoptimized (5-of-7 and 5-of-9 tests)
 cargo clippy -p oic-crypto-provider -p oic-one-time-state-ledger -p oic-crypto-provider-frost-ed25519 --all-targets
 ```
 
 The tests are:
 
-- `crates/crypto-provider/tests/user_share.rs`: 9 tests plus 2 doctests.
+- `crates/crypto-provider/tests/user_share.rs`: 11 tests plus 5 doctests.
 - `crates/one-time-state-ledger/tests/ledger.rs`:
   `native_nonce_slot_binds_one_operation_and_survives_reopen`. It checks
   the in-memory ledger and the file ledger, including after a reopen.
-- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 21 end-to-end
-  tests, including the sealed-state restart, rollback and committee-change
-  tests.
+- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 36 end-to-end
+  tests. Names starting `acNN_` trace ETO acceptance criteria; AC4, AC6/AC26
+  and AC7 run at the real committee sizes 5-of-7 and 5-of-9. They include
+  the sealed-state restart (also for backup, pending rotation and revoked
+  agent state), rollback and committee-change tests.
 - `services/coordinator/tests/user_share.rs`: 6 tests through the
   coordinator and the `Signer` boundary (AC4 5-of-7, AC5, AC20, the
   operation-level slot binding against a forked authority).
@@ -261,11 +327,31 @@ Seven mutations of the code were each caught by a test:
 - Skipping the escrow delay check.
 - Dropping the escrow during a committee change.
 
+For backup recovery, the exit authority order, agent changes and escrow
+withdrawal, 13 more mutations were run (script kept outside the
+repository; each applied alone, then reverted). 12 were caught:
+
+- Skipping the backup's recovery proof check.
+- Skipping the backup delay check, and using the primary delay for the backup.
+- Allowing a backup delay equal to the primary delay.
+- Dealing `a_u - a_backup` unsealed (no mask).
+- Checking `W`'s cancel under the backup's point.
+- Applying a primary rotation without its delay.
+- Checking an agent change under the user's point (the agent's share).
+- Not checking that a change only lowers the cap.
+- Not enforcing a revoked agent.
+- Dropping the backup during a committee change.
+- Allowing escrow withdrawal under an agent capability.
+
+One survived and is equivalent: skipping the `m_b*G == M_b` check, because
+a wrong mask then fails the unsealed-share check with the same error.
+
 ## What is still open
 
-- **Specialist cryptography review**, before any funded use. It must cover
-  the ad-hoc packages, resharing of per-user addends, and `frost-ed25519`
-  2.2.0.
+- **Specialist cryptography review by Naman**, before any funded use. It
+  must cover the ad-hoc packages, resharing of per-user addends, the sealed
+  backup deal (`a_u - a_backup + m_b` with a hash-derived mask, and its
+  resharing), and `frost-ed25519` 2.2.0.
 - **FROST version.** This uses `frost-ed25519` 2.2.0, which OIC pins. ETO's
   draft targets FROST 3.0. Only public 2.x APIs are used: `KeyPackage::new`,
   the two-argument `PublicKeyPackage::new`, `PublicKeyPackage::from_commitment`,
@@ -273,19 +359,32 @@ Seven mutations of the code were each caught by a test:
 - **ETO spike.** ETO's spike crate was a stub with no results and no report,
   so none of its evidence is reused. The byte encodings follow its design:
   length-prefixed `H_c` over SHA-512, and `root_id` with no length prefix.
-- **Recovery after a lost factor, without escrow.** Users who opted in to
-  company escrow can recover after losing their share. For everyone else,
-  recovery is still a rotation to a backup share, which needs the current
-  share. A user-held backup that is dealt in advance at enrollment (a second
-  wallet or a passkey PRF) and activated by a proof from that factor is not
-  built.
+- **Backup factor recovery (step 9), what it does not do.**
+  - A backup can be enrolled at enrollment only, and is used up by one
+    recovery. It cannot be added later, replaced, or withdrawn, and a new
+    one is not dealt after a recovery.
+  - The mask `m_b` is a hash of `a_backup`. Its secrecy against the quorum
+    rests on `a_backup` staying secret; Naman's review must check this
+    construction. `m_b` is revealed at completion, after which the
+    validators hold `a_u(enrollment) - a_backup`; `a_u` is retired by then.
+  - A committee change drops a pending primary rotation; the user deals it
+    again. Pending backup recoveries are kept, with the latest `ready_at`.
+  - Validators' clocks: as for escrow below, each validator passes its own
+    `now`.
+  - Backup recovery of a network-delegated user is refused.
+  - A stolen backup factor cannot take the wallet while `W` watches and
+    cancels, but it can lower or revoke an agent capability at once. After
+    a revocation, the agent's share can no longer cancel a backup recovery,
+    so the thief could then complete it after the backup delay. Users who
+    run an agent should treat the backup as a key with that power.
 - **Escrow details.**
   - The delay is measured with the `now` that each validator passes in from
     its own clock. A trusted time source, and limits on clock skew, are
     open. After a committee change the latest `ready_at` is kept.
   - Notifying `W` of a pending recovery is the wallet's job. The view
     exposes the pending recovery.
-  - A user cannot withdraw escrow consent after enrollment.
+  - Withdrawal (step 8.8) is final; a user cannot opt in again. It is
+    refused while an agent capability is in force.
   - Escrow recovery of a network-delegated user is refused.
 - **Per-user state rollback needs the mark kept apart.** `with_user_state`
   detects a restored older copy only when the `ExternalHighWater` mark lives
@@ -293,10 +392,10 @@ Seven mutations of the code were each caught by a test:
   Rolling back the file and its mark together is not detected locally.
   `oic-node` does not yet configure `with_user_state` for its cores; the
   signer-net test harness and the coordinator tests do.
-- **Agent capability lifecycle.** A capability cannot be replaced, so the
-  agent cannot raise its own cap. Revoking or lowering it needs a factor the
-  agent does not hold, and that is not built. The cap persists across
-  rotation.
+- **Agent capability lifecycle.** Lowering and revoking need the backup
+  factor, so a user with no backup still cannot change an agent's cap. A
+  cap persists across rotation; only a backup recovery clears it. A lowered
+  cap keeps each validator's session count.
 - **Network delegation** cannot be undone, and rotating a delegated user is
   refused.
 - **Operation ids.** The caller must give every candidate of one operation
@@ -321,6 +420,9 @@ Seven mutations of the code were each caught by a test:
   helper.
 - **Departed validators.** `erase_key` clears memory. Sealed copies and
   former committees remain a risk, as ETO's draft states.
+- **ECDSA.** Backup recovery, the exit authority order, agent changes and
+  escrow withdrawal exist for FROST Ed25519 only. The cggmp24 backend has
+  no user share yet (see `docs/super-wallet-ecdsa-findings.md`).
 - **Wiring limits.**
   - The HTTP API (`services/api`) has no user endpoint and no route that
     carries a passkey assertion, so it refuses every user-key submit (test
@@ -338,5 +440,7 @@ Seven mutations of the code were each caught by a test:
     inputs) are refused for user keys.
   - The user party does not check the release receipt; the validators do,
     and its share alone signs nothing.
+  - No API route exposes the backup, exit authority or agent change
+    calls.
 - **Share-to-stake mapping** and the record format for ETO attestations are
   ETO open question 6.
