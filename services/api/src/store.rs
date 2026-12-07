@@ -197,6 +197,28 @@ impl ApiStore {
         Ok(())
     }
 
+    /// In one SQLite transaction: compare-and-swap `swap = (kind, id, old,
+    /// new)` and insert `insert = (kind, id, value)`, which must not exist
+    /// yet. Returns `Conflict` and writes nothing when either check fails, so
+    /// two records that only make sense together are never split by a
+    /// concurrent writer or a crash.
+    pub(crate) fn replace_and_insert<A: serde::Serialize, B: serde::Serialize>(&self, swap: (&str, &str, &A, &A), insert: (&str, &str, &B)) -> OicResult<()> {
+        let ((kind, id, old, new), (insert_kind, insert_id, value)) = (swap, insert);
+        let old_body = serde_json::to_string(old).map_err(storage)?;
+        let new_body = serde_json::to_string(new).map_err(storage)?;
+        let insert_body = serde_json::to_string(value).map_err(storage)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        let swapped = tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3 AND body=?4", params![new_body, kind, id, old_body]).map_err(storage)?;
+        let inserted = tx
+            .execute("INSERT INTO api_records (kind,id,body) VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO NOTHING", params![insert_kind, insert_id, insert_body])
+            .map_err(storage)?;
+        if swapped != 1 || inserted != 1 {
+            return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} or {insert_kind} {insert_id} changed concurrently; read their current state")));
+        }
+        tx.commit().map_err(storage)
+    }
+
     /// Record that `credential` also covers `vault` (see `Api::provision_vault`).
     pub(crate) fn grant_vault(&self, credential: &CredentialId, vault: &VaultId) -> OicResult<()> {
         self.db

@@ -118,8 +118,10 @@ impl<S: AuthorityStore> Api<S> {
     /// are never trusted) and refuses a watch-only token (Token-2022,
     /// `Nonstandard`), a token already enrolled or proposed, an id in use,
     /// a network no chain profile serves, and a token without a symbol when
-    /// none was typed. The change always widens, so it waits for the active
-    /// policy's `privilege_expansion_delay_seconds` after the quorum signs.
+    /// none was typed, and (on a mainnet network) a token the active policy
+    /// would cover below the mainnet floor. The change always widens, so it
+    /// waits for the active policy's `privilege_expansion_delay_seconds`
+    /// after the quorum signs.
     pub fn propose_asset(&self, principal: &ApiCredential, request: TokenAddress) -> OicResult<ConfigurationProposal> {
         self.authorize_institution(principal, Scope::Administer)?;
         if !self.catalog.profiles.values().any(|p| p.network_id == request.network_id) {
@@ -143,6 +145,9 @@ impl<S: AuthorityStore> Api<S> {
         }
         if self.asset_entries()?.iter().any(|e| e.asset.asset_id == asset_id || (e.asset.network_id == asset.network_id && e.asset.asset == asset.asset)) {
             return Err(OicError::new(ErrorCode::Conflict, "an asset with this id or chain identity is enrolled or proposed"));
+        }
+        if let Some(active) = self.coordinator.authority().active_policy()? {
+            self.check_mainnet_floor(&active, Some(&asset))?;
         }
         let mut next = self.material_enrollment()?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
@@ -223,28 +228,64 @@ impl<S: AuthorityStore> Api<S> {
         Ok(serde_json::json!({ "chain_wallet_id": wallet.chain_wallet_id, "network_id": wallet.network_id, "balances": balances }))
     }
 
-    /// Put an activated asset proposal in force: check its enrollment still
-    /// extends the stored one, store the signed enrollment and the asset,
-    /// and have the reconciler journal the asset. The caller persists the
+    /// Put an activated asset proposal in force. In one store transaction it
+    /// extends the stored enrollment to this proposal's signed one and
+    /// records the asset, so the signers' asset set and the registry never
+    /// disagree; then the reconciler journals the asset. A repeat after a
+    /// lost acknowledgement finds the asset recorded by this proposal and
+    /// completes; a proposal built on an enrollment that has since moved is
+    /// rejected (propose the asset again), as is one whose asset the active
+    /// policy would cover below the mainnet floor. The caller persists the
     /// returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
-        let current = self.material_enrollment()?;
-        let done: Option<EnrolledAsset> = self.store.record("asset", asset.asset_id.as_str())?;
-        if done.as_ref().is_none_or(|d| d.proposal_id != proposal.proposal_id) {
-            if done.is_some() {
-                return Ok(ProposalState::Rejected { reason: "another proposal enrolled this asset id".into() });
+        let record = EnrolledAsset { asset: asset.clone(), proposal_id: proposal.proposal_id.clone() };
+        loop {
+            match self.store.record::<EnrolledAsset>("asset", asset.asset_id.as_str())? {
+                Some(done) if done == record => break,
+                Some(_) => return Ok(ProposalState::Rejected { reason: "another proposal enrolled this asset id".into() }),
+                None => {}
             }
-            // Another enrollment change landed first; propose again on top of it.
+            let current = self.material_enrollment()?;
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || !current.assets.is_subset(&enrollment.assets) {
                 return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose the asset again", current.enrollment_epoch.0) });
             }
-            self.install_material_enrollment(&signed)?;
-            self.store.insert_record("asset", asset.asset_id.as_str(), &EnrolledAsset { asset: asset.clone(), proposal_id: proposal.proposal_id.clone() })?;
+            if let Some(active) = self.coordinator.authority().active_policy()? {
+                if let Err(e) = self.check_mainnet_floor(&active, Some(asset)) {
+                    return Ok(ProposalState::Rejected { reason: e.detail });
+                }
+            }
+            match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("asset", asset.asset_id.as_str(), &record)) {
+                Ok(()) => break,
+                // A concurrent writer moved one of them: look again.
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                Err(e) => return Err(e),
+            }
         }
         self.reconciler.support_asset(asset)?;
         Ok(ProposalState::Active { at: now, commit_sequence: None })
+    }
+
+    /// Refuse (`PolicyDenied`) `bundle` when it is weaker than the mainnet
+    /// floor for this deployment's mainnet assets, plus `adding` when it is
+    /// on a mainnet network. While any mainnet network is configured, an
+    /// asset id a rule names that this deployment does not know counts as a
+    /// mainnet asset, so a weak rule cannot wait for its token to be enrolled.
+    pub(crate) fn check_mainnet_floor(&self, bundle: &PolicyBundle, adding: Option<&Asset>) -> OicResult<()> {
+        if self.catalog.mainnet_networks.is_empty() {
+            return Ok(());
+        }
+        let entries = self.asset_entries()?;
+        let mut mainnet: Vec<AssetId> = entries.iter().filter(|e| self.catalog.mainnet_networks.contains(&e.asset.network_id)).map(|e| e.asset.asset_id.clone()).collect();
+        mainnet.extend(adding.filter(|a| self.catalog.mainnet_networks.contains(&a.network_id)).map(|a| a.asset_id.clone()));
+        mainnet.extend(bundle.rules.iter().flat_map(|r| &r.assets).filter(|id| !entries.iter().any(|e| &e.asset.asset_id == *id) && adding.is_none_or(|a| &a.asset_id != *id)).cloned());
+        let weaker = oic_policy_kernel::mainnet_floor_violations(bundle, &mainnet);
+        if weaker.is_empty() {
+            Ok(())
+        } else {
+            Err(OicError::policy_denied(format!("policy is weaker than the mainnet floor: {}", weaker.join("; "))))
+        }
     }
 
     fn directory(&self, network: &NetworkId) -> OicResult<Arc<dyn TokenDirectory>> {

@@ -443,11 +443,7 @@ impl<S: AuthorityStore> Api<S> {
         if bundle.policy_epoch <= authority.current_policy()?.0 {
             return Err(OicError::new(ErrorCode::StalePolicy, "policy epoch is not newer than the active policy"));
         }
-        let mainnet: Vec<AssetId> = self.asset_entries()?.into_iter().filter(|e| self.catalog.mainnet_networks.contains(&e.asset.network_id)).map(|e| e.asset.asset_id).collect();
-        let weaker = oic_policy_kernel::mainnet_floor_violations(&bundle, &mainnet);
-        if !weaker.is_empty() {
-            return Err(OicError::policy_denied(format!("policy is weaker than the mainnet floor: {}", weaker.join("; "))));
-        }
+        self.check_mainnet_floor(&bundle, None)?;
         let diff = policy_diff(active.as_ref(), &bundle);
         let hash = policy_hash(&bundle)?;
         self.new_proposal(principal, ConfigurationChange::Policy { bundle }, hash, diff)
@@ -653,6 +649,10 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 match &proposal.change {
                     ConfigurationChange::Policy { bundle } => {
+                        // Mainnet tokens enrolled since the proposal count too.
+                        if let Err(e) = self.check_mainnet_floor(bundle, None) {
+                            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
+                        }
                         let mut signed = bundle.clone();
                         signed.administrative_signatures = proposal.signatures.clone();
                         match authority.propose_policy(&signed) {
@@ -695,8 +695,13 @@ impl<S: AuthorityStore> Api<S> {
             },
             _ => return Ok(proposal),
         };
+        self.settle(proposal, next)
+    }
+
+    /// Persist `proposal` moved to `state`.
+    fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
         let mut new = proposal.clone();
-        new.state = next;
+        new.state = state;
         self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
         Ok(new)
     }

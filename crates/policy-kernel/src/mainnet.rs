@@ -76,7 +76,8 @@ pub fn mainnet_floor_violations(bundle: &PolicyBundle, mainnet_assets: &[AssetId
         if rule.destinations.is_empty() {
             out.push(format!("{id}: mainnet transfers go only to listed destinations"));
         }
-        if !rule.rolling_limits.iter().any(|l| l.window_seconds <= 86_400) {
+        // A zero window never counts settled transfers, so it limits nothing.
+        if !rule.rolling_limits.iter().any(|l| l.window_seconds > 0 && l.window_seconds <= 86_400) {
             out.push(format!("{id}: mainnet needs a rolling limit over at most 24 hours"));
         }
         let tenth = Amount(rule.max_amount_per_operation.0 / 10);
@@ -139,11 +140,12 @@ mod tests {
         let ids = [a.asset_id.clone()];
         let base = mainnet_default_rule(&a, VaultId::unchecked("v"), vec![DestinationId::unchecked("d")], Amount(1)).unwrap();
         type Weaken = fn(&mut PolicyRule);
-        let cases: [(&str, Weaken); 5] = [
+        let cases: [(&str, Weaken); 6] = [
             ("2 approvers", |r| r.required_approvals = 1),
             ("proposer", |r| r.exclude_proposer = false),
             ("listed destinations", |r| r.destinations.clear()),
             ("rolling limit", |r| r.rolling_limits.clear()),
+            ("rolling limit", |r| r.rolling_limits[0].window_seconds = 0),
             ("third approver", |r| r.approval_tiers.clear()),
         ];
         for (needle, weaken) in cases {

@@ -665,8 +665,20 @@ async fn mainnet_policy_is_held_to_the_stricter_floor() {
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert!(error["detail"].as_str().unwrap().contains("at least 2 approvers"), "{error}");
 
+    // The active (provisioned) policy is weak, so a token on this mainnet
+    // network cannot be enrolled under it.
+    let api = api_with(&world, c, &dir.path().join("api-2.sqlite"), true);
+    let (status, error) = call(&router(api), "POST", "/v1/assets/proposals", "admin", Some(json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
     let mut strict = policy(2, vec![oic_policy_kernel::mainnet_default_rule(&c.asset, vault_id(), vec![c.destination.destination_id.clone()], Amount(10u128.pow(17))).unwrap()]);
     strict.privilege_expansion_delay_seconds = oic_policy_kernel::MAINNET_MIN_EXPANSION_DELAY_SECONDS;
+    // A weak rule for a token not enrolled yet counts as mainnet: it cannot
+    // wait in the policy for its token to arrive.
+    let mut waiting = strict.clone();
+    waiting.rules.push(PolicyRule { rule_id: "later".into(), ..rule(&AssetId::unchecked("future-token"), 1, 10_000_000) });
+    let (status, error) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&waiting).unwrap())).await;
+    assert!(status == StatusCode::CONFLICT && error["detail"].as_str().unwrap().contains("later:"), "{error}");
     let (status, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&strict).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
 
