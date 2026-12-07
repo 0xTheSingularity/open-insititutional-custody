@@ -348,6 +348,16 @@ async fn evm_http_approval_native_signature_execution_and_restart() {
         &path,
     );
     let signed = transfer(&world, c, &api).await;
+    // The approver client's package URL: the stored ApprovalPackage, read scope.
+    let preview = format!("/v1/intents/{}/preview", signed.intent.intent_id);
+    let (status, package) = call(&router(api.clone()), "GET", &preview, "reader", None).await;
+    assert_eq!(status, StatusCode::OK, "{package}");
+    assert_eq!(package, serde_json::to_value(&signed.built.package).unwrap());
+    let (status, _) = call(&router(api.clone()), "GET", &preview, "unknown-token", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let unknown = "/v1/intents/intent-unknown/preview";
+    let (status, _) = call(&router(api.clone()), "GET", unknown, "reader", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let approvals = world
         .authority
         .recorded_approvals(&signed.intent.intent_id)
