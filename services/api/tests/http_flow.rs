@@ -1002,7 +1002,7 @@ async fn proposer_is_the_credential_unless_it_proposes_for_members() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let api = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &dir.path().join("api.sqlite"));
-    let app = router(api);
+    let app = router(api.clone());
     let mut intent = c.intent("member-proposal", 1_000, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
     intent.proposer_credential_id = CredentialId::unchecked("user-alice");
     let body = serde_json::to_value(&intent).unwrap();
@@ -1011,4 +1011,13 @@ async fn proposer_is_the_credential_unless_it_proposes_for_members() {
     let (status, error) = call(&app, "POST", "/v1/intents", "console", Some(body)).await;
     assert!(status.is_success(), "{status} {error}");
     assert_eq!(error["intent"]["proposer_credential_id"], "user-alice", "{error}");
+
+    // A retained principal that claims the scope, while the active roster
+    // entry lacks it, still may not name another proposer.
+    let mut retained = api.credentials.iter().find(|c| c.credential_id.as_str() == "proposer-1").unwrap().clone();
+    retained.scopes.push(Scope::ProposeForMembers);
+    let mut other = c.intent("member-proposal-2", 1_000, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+    other.proposer_credential_id = CredentialId::unchecked("user-alice");
+    let error = api.create(&retained, other, "member-proposal-2").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
 }
