@@ -28,6 +28,9 @@ let pkg = null;
 let intent = "";
 let deadline = 0;
 let timer = 0;
+// Bumped by every review, so a signature started for one review is
+// abandoned if another intent is loaded before it is posted.
+let reviewSeq = 0;
 
 function status(text, kind = "") {
   $("status").textContent = text;
@@ -73,6 +76,7 @@ function tick() {
 }
 
 async function review(id) {
+  reviewSeq += 1;
   intent = id;
   $("review").hidden = true;
   $("done").hidden = true;
@@ -119,15 +123,23 @@ async function review(id) {
 async function sign(event) {
   event.preventDefault();
   const pass = $("passphrase");
+  // Sign exactly what the operator confirmed: capture it before any await.
+  const confirmed = { seq: reviewSeq, intent, pkg, trust, passphrase: pass.value };
+  pass.value = "";
+  const changed = () => {
+    if (reviewSeq !== confirmed.seq) throw new Error("The review changed while signing; nothing was approved. Check the new card and approve again.");
+  };
   $("approve").disabled = true;
+  $("load").disabled = true;
   status("Unlocking the key and signing…");
   let session = null;
   try {
     const key = await bytes("/install/key.json");
-    session = new ApproverSession(key, pass.value);
-    pass.value = "";
-    const grant = session.sign(trust, pkg, BigInt(now()), `grant-${intent}-${now()}`);
-    const r = await fetch(`/api/intents/${encodeURIComponent(intent)}/approvals`, {
+    changed();
+    session = new ApproverSession(key, confirmed.passphrase);
+    const grant = session.sign(confirmed.trust, confirmed.pkg, BigInt(now()), `grant-${confirmed.intent}-${now()}`);
+    changed();
+    const r = await fetch(`/api/intents/${encodeURIComponent(confirmed.intent)}/approvals`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: grant,
@@ -141,14 +153,15 @@ async function sign(event) {
     }
     clearInterval(timer);
     $("review").hidden = true;
-    $("done-text").textContent = `Intent ${intent} is approved by ${session.credentialId}.`;
+    $("done-text").textContent = `Intent ${confirmed.intent} is approved by ${session.credentialId}.`;
     $("done").hidden = false;
     status("Approval sent.", "ok");
   } catch (e) {
     status(String(e.message ?? e), "bad");
     $("approve").disabled = deadline - now() <= 0;
   } finally {
-    pass.value = "";
+    confirmed.passphrase = "";
+    $("load").disabled = false;
     session?.free();
   }
 }
