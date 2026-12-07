@@ -54,6 +54,10 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2
     - name: Real OS processes sharing one address
       run: cargo test -p oic-service-node-runner --test topology --locked -- --ignored --nocapture
+    # AC4 at ETO's committee size (not audited; never use with real funds):
+    # a super wallet user plus 5 of 7 signer-core processes over real sockets.
+    - name: Super wallet user + 5-of-7 signer-core processes
+      run: cargo test -p oic-service-signer-net --test network --locked ac04_user_plus_five_of_seven -- --ignored --nocapture
     - name: One container and one address per node
       run: ./deploy/docker/qualify.sh
 
