@@ -136,10 +136,22 @@ fn module(path: &Path) -> OicResult<Pkcs11> {
 /// and log in as its user.
 fn login(config: &Pkcs11Config) -> OicResult<Session> {
     let module = module(&config.module)?;
+    // How to cope with a file-backed token (SoftHSM) that another process is
+    // writing: the slot scan can briefly miss it, so scan again for up to
+    // about 5 s before answering NotFound. A real HSM matches on the first
+    // scan. Verify: cargo test -p oic-service-node-runner --test topology -- --ignored
     let mut matching = Vec::new();
-    for slot in module.get_slots_with_initialized_token().map_err(p11("C_GetSlotList"))? {
-        if module.get_token_info(slot).map_err(p11("C_GetTokenInfo"))?.label() == config.token_label {
-            matching.push(slot);
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        for slot in module.get_slots_with_initialized_token().map_err(p11("C_GetSlotList"))? {
+            if module.get_token_info(slot).map_err(p11("C_GetTokenInfo"))?.label() == config.token_label {
+                matching.push(slot);
+            }
+        }
+        if !matching.is_empty() {
+            break;
         }
     }
     let slot = match matching.as_slice() {
