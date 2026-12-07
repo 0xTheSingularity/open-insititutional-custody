@@ -118,6 +118,8 @@ async fn blocking<T: Serialize + Send + 'static>(
 
 /// All routes are authenticated. No CORS wildcard or unauthenticated signing,
 /// enrollment, key import, administrative update, or arbitrary-tx endpoint.
+/// The `/v1/users` routes never accept a user share: they take `A_u` with its
+/// proof, a passkey, and the device's public round messages and share.
 pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
     Router::new()
         .route("/v1/intents", post(create::<S>))
@@ -149,6 +151,11 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/reconciliation/corrections", post(correct_journal::<S>))
         .route("/v1/webhooks", post(subscribe_webhook::<S>))
         .route("/v1/webhooks/{id}", get(webhook::<S>))
+        .route("/v1/users", post(enroll_user::<S>))
+        .route("/v1/users/{id}", get(enrolled_user::<S>))
+        .route("/v1/users/{id}/passkeys", post(register_passkey::<S>))
+        .route("/v1/users/{id}/sessions", get(user_sessions::<S>))
+        .route("/v1/users/{id}/sessions/{session}", post(answer_user_session::<S>))
         .layer(DefaultBodyLimit::max(1_048_576))
         .with_state(api)
 }
@@ -311,6 +318,48 @@ async fn webhook<S: AuthorityStore + 'static>(
 ) -> Result<Json<WebhookSubscription>, HttpError> {
     let p = principal(&api, &headers)?;
     blocking(move || api.webhook(&p, &id)).await
+}
+/// `POST /v1/users` (administer on every vault): enroll a super wallet
+/// user share; the body's proof of knowledge is checked first.
+async fn enroll_user<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<EnrolledUser>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
+}
+/// `GET /v1/users/{root}` (read on every vault).
+async fn enrolled_user<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<EnrolledUser>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.enrolled_user(&p, &id)).await
+}
+/// `POST /v1/users/{root}/passkeys` (administer on every vault): register the approval passkey.
+async fn register_passkey<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<EnrolledUser>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
+}
+/// `GET /v1/users/{root}/sessions` (submit): steps waiting for the user's device.
+async fn user_sessions<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<PendingUserStep>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Submit)?;
+    blocking(move || api.user_sessions(&p, &id)).await
+}
+/// `POST /v1/users/{root}/sessions/{session}` (submit on the wallet's vault): the device's answer.
+async fn answer_user_session<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path((id, session)): Path<(String, String)>,
+    body: JsonBody,
+) -> Result<Json<()>, HttpError> {
+    post_body(api, headers, body, Scope::Submit, "user session reply", move |a, p, r| a.answer_user_session(p, &id, &session, r)).await
 }
 /// `GET /v1/wallets/{id}` (read on the wallet's vault): the wallet, including
 /// an API enrollment that is not yet active (`active: false`).

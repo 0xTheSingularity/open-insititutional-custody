@@ -88,6 +88,7 @@ fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuth
         credentials: credentials(),
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
+        users: None,
     })
 }
 
@@ -162,6 +163,9 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
         ("/v1/webhooks", Scope::Audit),
+        ("/v1/users", Scope::Administer),
+        ("/v1/users/x/passkeys", Scope::Administer),
+        ("/v1/users/x/sessions/s", Scope::Submit),
     ];
     for credential in credentials().iter().filter(|c| c.scopes.len() == 1) {
         let held = credential.scopes[0];
@@ -194,7 +198,7 @@ async fn openapi_documents_every_routed_operation() {
     for (path, item) in spec["paths"].as_object().unwrap() {
         for method in ["get", "post"].into_iter().filter(|m| item.get(*m).is_some()) {
             documented += 1;
-            let req = Request::builder().method(method.to_uppercase().as_str()).uri(path.replace("{id}", "x")).body(Body::empty()).unwrap();
+            let req = Request::builder().method(method.to_uppercase().as_str()).uri(path.replace("{id}", "x").replace("{session}", "s")).body(Body::empty()).unwrap();
             let status = app.clone().oneshot(req).await.unwrap().status();
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path} is documented but not routed");
         }

@@ -268,12 +268,20 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// The signing participants for a key: the catalog's enrolled set, else
-    /// the first `threshold` participants of an API-enrolled key.
+    /// the first `threshold` participants of an API-enrolled key. For a
+    /// super wallet user key (`POST /v1/users`) the user party
+    /// `sw-user:<root>` follows the validators, so a newly enrolled user
+    /// signs without a catalog entry.
+    /// Verify: cargo test -p oic-service-api --test http_flow user_key
     pub(crate) fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
         if let Some(p) = self.catalog.participants.get(&key.key_id) {
             return Ok(p.clone());
         }
-        Ok(key.participants.iter().take(usize::from(key.threshold)).cloned().collect())
+        let mut participants: Vec<ParticipantId> = key.participants.iter().take(usize::from(key.threshold)).cloned().collect();
+        if oic_crypto_provider::user_key_network(key).is_some() {
+            participants.push(oic_crypto_provider::user_participant_id(&oic_crypto_provider::UserKeyId::parse(&key.key_id)?.root_id));
+        }
+        Ok(participants)
     }
 
     /// Require `scope` on every vault this deployment knows, for
