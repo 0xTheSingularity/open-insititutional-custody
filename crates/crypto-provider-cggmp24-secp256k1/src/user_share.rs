@@ -751,13 +751,17 @@ pub(crate) struct AuxSlot {
 }
 
 impl AuxSlot {
+    /// Start a run at `aux_epoch`. An unfinished run at a lower aux epoch
+    /// is superseded: it is dropped first, which closes its worker's inbox,
+    /// so the thread exits and drops its primes and partial state.
     fn start(&mut self, view: &UserKeyView, me: &ParticipantId, aux_epoch: u64, primes: Primes, rng: ChaCha20Rng) -> OicResult<Vec<UserAuxMessage>> {
-        if self.run.is_some() {
-            return Err(OicError::resource_conflict("a per-user aux run is already in progress"));
+        if self.run.as_ref().is_some_and(|r| r.aux_epoch >= aux_epoch) {
+            return Err(OicError::resource_conflict("a per-user aux run at this or a higher aux epoch is already in progress"));
         }
         if self.done.as_ref().is_some_and(|(e, _)| *e >= aux_epoch) {
             return Err(OicError::resource_conflict("aux epoch must be higher than the last completed one"));
         }
+        self.run = None;
         let (run, out) = AuxRun::start(view, me, aux_epoch, primes, rng)?;
         self.run = Some(run);
         self.finish();
@@ -1005,9 +1009,10 @@ impl Cggmp24UserSigner {
     }
 
     /// Start the user's part of the per-user aux generation with its own
-    /// pregenerated primes; returns the first messages. Refuses
-    /// (`ResourceConflict`) a run already in progress or an `aux_epoch` not
-    /// above the last completed one.
+    /// pregenerated primes; returns the first messages. A stalled run at a
+    /// lower aux epoch is dropped and replaced (its worker stops); messages
+    /// of the old run then get `ScopeMismatch`. Refuses (`ResourceConflict`)
+    /// an `aux_epoch` not above a run in progress or the last completed one.
     pub fn aux_start(&self, aux_epoch: u64, primes: Primes) -> OicResult<Vec<UserAuxMessage>> {
         let rng = fresh_rng(&self.rng);
         self.aux.lock().start(&self.view, &self.participant, aux_epoch, primes, rng)
@@ -1316,8 +1321,10 @@ impl Cggmp24Secp256k1Provider {
 
     /// Start this validator's part of a user's per-user aux generation with
     /// its own pregenerated primes for this run; returns the first messages.
-    /// Refuses an unregistered user (`NotFound`), a run in progress or an
-    /// aux epoch not above the last completed one (`ResourceConflict`).
+    /// A stalled run at a lower aux epoch (say a party restarted and lost
+    /// its state) is dropped and replaced, and its worker stops. Refuses an
+    /// unregistered user (`NotFound`) and an aux epoch not above a run in
+    /// progress or the last completed one (`ResourceConflict`).
     pub fn user_aux_start(&self, key_id: &KeyId, root_id: &RootId, aux_epoch: u64, primes: Primes) -> OicResult<Vec<UserAuxMessage>> {
         let rng = fresh_rng(&self.rng);
         let mut users = self.users.lock();
@@ -1342,9 +1349,14 @@ impl Cggmp24Secp256k1Provider {
     /// constant term is `A_old - A_new`; this share matches the commitment at
     /// this validator's evaluation point. Then adds the share to this
     /// validator's per-user addend and retires the old point, so a session
-    /// with the old share fails. The address key is unchanged. Returns the
+    /// with the old share fails. Every running session of this user under
+    /// `key_id` is aborted in the same step: it started with the old share,
+    /// and one already past its round-3 gate would otherwise still release
+    /// a partial signature. The address key is unchanged. Returns the
     /// updated view.
     pub fn accept_user_deal(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<UserKeyView> {
+        // Lock order: sessions, then users (as in `advance_protocol`).
+        let mut sessions = self.sessions.lock();
         let mut users = self.users.lock();
         let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
         let view = &rec.view;
@@ -1382,6 +1394,11 @@ impl Cggmp24Secp256k1Provider {
         rec.retired.insert(rec.view.user_point.clone());
         rec.view.addend_commitment = new_commitment;
         rec.view.user_point = reg.user_point.clone();
+        for s in sessions.values_mut() {
+            if s.key_id == *key_id && s.state == crate::SessionState::Running && s.user.as_ref().is_some_and(|c| c.party.key.root_id == deal.root_id) {
+                s.abort("the user rotated their share".into());
+            }
+        }
         Ok(rec.view.clone())
     }
 

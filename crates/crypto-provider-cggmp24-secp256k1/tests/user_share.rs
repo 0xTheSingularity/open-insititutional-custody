@@ -346,3 +346,123 @@ fn a_bad_partial_signature_in_a_user_session_names_exactly_its_sender() {
         assert!(k256_verify(f.view.address_key.as_slice(), &d, &sig));
     }
 }
+
+/// A rotation aborts the user's running sessions, including those past
+/// their round-3 gate. Each validator is paused right after its first
+/// round-3 message (one-time record consumed, user point checked), then
+/// every validator accepts the rotation and the held messages arrive. No
+/// validator releases a partial signature, so the old share gets no
+/// signature. Its own network key, so the shared fixture is not rotated.
+#[test]
+fn a_rotation_aborts_sessions_already_past_their_round_3_gate() {
+    use oic_crypto_provider_cggmp24_secp256k1::wire;
+    use std::collections::VecDeque;
+    let n = Net::new(EVM, "net-evm-rotate", &names("v", 3), 2, validator_primes(), 300);
+    let view = enroll(&n.refs(), &n.key_id, &share_key(EVM, 1));
+    let old_user = user_with_aux(&n.refs(), share_key(EVM, 1), &view, 1, validator_primes(), more_primes().swap_remove(13));
+    let vs = n.by_name(&["v1", "v2"]);
+    let sid = SigningSessionId::unchecked("rotate-mid-session");
+    let d = digest("old share during rotation");
+    let pty = evm_party(0, "op-rotate");
+    let participants = [pid("v1"), old_user.participant().clone(), pid("v2")];
+    let mut ledgers = Ledgers::default();
+    let mut queue: VecDeque<PeerMessage> = VecDeque::new();
+    let mut shares: Vec<(ParticipantId, Bytes)> = Vec::new();
+    let mut aborted = Vec::new();
+    let mut absorb = |who: &ParticipantId, step: ProtocolStep, queue: &mut VecDeque<PeerMessage>| match step {
+        ProtocolStep::Send(m) => queue.extend(m),
+        ProtocolStep::Waiting => {}
+        ProtocolStep::Share(s) => shares.push((who.clone(), s)),
+        ProtocolStep::Aborted(r) => aborted.push((who.clone(), r)),
+        ProtocolStep::Complete(_) => panic!("cggmp24 never completes alone"),
+    };
+    for v in &vs {
+        let step = v.start_user_signing_session(&sid, &n.key_id, &payload(EVM, d), &participants, &pty, ledgers.of(v.participant()), Epoch(1)).unwrap();
+        absorb(v.participant(), step, &mut queue);
+    }
+    let step = old_user.start_session(&sid, &payload(EVM, d), &participants, &pty.nonce_slot, &pty.operation).unwrap();
+    absorb(old_user.participant(), step, &mut queue);
+
+    let mut paused = [false; 2];
+    let mut held: Vec<(usize, PeerMessage)> = Vec::new();
+    let mut rotated = false;
+    loop {
+        while let Some(m) = queue.pop_front() {
+            for (k, v) in vs.iter().enumerate().filter(|(_, v)| *v.participant() != m.from && m.to.as_ref().is_none_or(|to| to == v.participant())) {
+                if paused[k] && !rotated {
+                    held.push((k, m.clone()));
+                    continue;
+                }
+                let step = v.advance_protocol(&sid, &m, ledgers.of(v.participant())).unwrap();
+                absorb(v.participant(), step, &mut queue);
+                if m.round == wire::ROUND_3 {
+                    paused[k] = true;
+                }
+            }
+            if *old_user.participant() != m.from && m.to.as_ref().is_none_or(|to| to == old_user.participant()) {
+                let step = old_user.advance(&sid, &m, &ledgers.user).unwrap();
+                absorb(old_user.participant(), step, &mut queue);
+            }
+        }
+        if rotated {
+            break;
+        }
+        assert_eq!(paused, [true, true], "both validators passed their round-3 gate");
+        assert!(held.iter().any(|(k, _)| *k == 0) && held.iter().any(|(k, _)| *k == 1), "each validator still has round-3 messages to receive");
+        // The user rotates W -> W2; every validator accepts.
+        let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(301)).unwrap();
+        for v in n.refs() {
+            v.accept_user_deal(&n.key_id, &deal.public, &deal.shares[v.participant()]).unwrap();
+        }
+        rotated = true;
+        for (k, m) in held.drain(..) {
+            let step = vs[k].advance_protocol(&sid, &m, ledgers.of(vs[k].participant())).unwrap();
+            absorb(vs[k].participant(), step, &mut queue);
+        }
+    }
+    let validator_shares: Vec<&ParticipantId> = shares.iter().map(|(p, _)| p).filter(|p| *p != old_user.participant()).collect();
+    assert!(validator_shares.is_empty(), "validators released a partial with the old share after the rotation: {validator_shares:?}");
+    for v in &vs {
+        let reason = aborted.iter().find(|(p, _)| p == v.participant()).map(|(_, r)| r.clone()).expect("every validator reports the abort");
+        assert!(reason.contains("rotated"), "{reason}");
+    }
+    for v in &vs {
+        assert!(v.aggregate(&sid, &shares).is_err());
+    }
+    assert!(old_user.aggregate(&sid, &shares).is_err(), "the old user signer gets no signature");
+}
+
+/// A stalled per-user aux run (a party restarted and lost its state) is
+/// replaced by a run at a higher aux epoch on every party, without a new
+/// validator instance; the same epoch is still refused, a stale run's
+/// messages get `ScopeMismatch`, and the replacement run signs.
+#[test]
+fn a_higher_aux_epoch_replaces_a_stalled_per_user_aux_run() {
+    let n = Net::new(EVM, "net-evm-aux-restart", &names("v", 3), 2, validator_primes(), 400);
+    let view = enroll(&n.refs(), &n.key_id, &share_key(EVM, 1));
+    let user = Cggmp24UserSigner::new(share_key(EVM, 1), view.clone(), Box::new(rng(401))).unwrap();
+    user.set_identity_key(identity_seed(user.participant().as_str()));
+    introduce(&n.refs(), Some(&user));
+    let user_primes = || more_primes().swap_remove(12);
+
+    // Aux epoch 1 starts on every party and stalls: nothing is delivered.
+    let mut stale = user.aux_start(1, user_primes()).unwrap();
+    for (v, p) in n.refs().into_iter().zip(validator_primes()) {
+        stale.extend(v.user_aux_start(&n.key_id, &root(), 1, p).unwrap());
+    }
+    assert_eq!(user.aux_start(1, user_primes()).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert_eq!(n.vs[0].user_aux_start(&n.key_id, &root(), 1, validator_primes().swap_remove(0)).unwrap_err().code, ErrorCode::ResourceConflict);
+
+    // Aux epoch 2 replaces it at the user; epoch-1 messages no longer reach the run.
+    user.aux_start(2, user_primes()).unwrap();
+    let to_user = stale.iter().find(|m| m.from != *user.participant() && m.to.as_ref().is_none_or(|t| t == user.participant())).unwrap();
+    assert_eq!(user.aux_receive(to_user).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(user.aux_start(1, user_primes()).unwrap_err().code, ErrorCode::ResourceConflict, "a lower epoch does not replace a run");
+
+    // Aux epoch 3 replaces the runs on every party and completes.
+    run_user_aux(&n.refs(), &user, 3, validator_primes(), user_primes()).unwrap();
+    assert_eq!(user.aux_epoch(), Some(3));
+    let d = digest("after aux restart");
+    let sig = sign(&n.key_id, &n.by_name(&["v1", "v3"]), Some(&user), "aux-restart", &payload(EVM, d), &evm_party(0, "op-aux"), &mut Ledgers::default()).unwrap();
+    assert!(k256_verify(view.address_key.as_slice(), &d, &sig));
+}
