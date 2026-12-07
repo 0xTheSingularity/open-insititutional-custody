@@ -15,7 +15,9 @@ It covers both secp256k1 schemes in
 
 - EVM: `EcdsaSecp256k1Keccak256Prehashed`.
 - Bitcoin segwit v0: `EcdsaSecp256k1Sha256dPrehashed`, P2WPKH with the
-  BIP-143 sighash. Taproot is deferred.
+  BIP-143 sighash. Taproot (P2TR) is not in this backend: it runs on the
+  separate BIP340 network key in `crates/crypto-provider-frost-secp256k1-tr`
+  (see [the FROST user share, BIP340](super-wallet-user-share.md#bip340-bitcoin-taproot)).
 
 A user's key for one scheme is
 
