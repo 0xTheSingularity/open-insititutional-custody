@@ -304,3 +304,179 @@ fn user_deals_are_frozen_until_the_refresh_installs() {
     vs[0].load_share(&share.descriptor, vs[0].participant(), &share.sealed_share).unwrap();
     accept(&vs[0]).unwrap();
 }
+
+type Inbox = BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>>;
+
+/// Refresh rounds 1 and 2 on `vs` for `c`: the round-1 packages and each
+/// member's round-2 inbox.
+fn rounds_1_and_2(vs: &[&FrostEd25519Provider], c: &KeygenCeremony) -> (BTreeMap<ParticipantId, Bytes>, Inbox) {
+    let mut round1 = BTreeMap::new();
+    for v in vs {
+        round1.insert(v.participant().clone(), v.refresh_part1(c).unwrap());
+    }
+    let mut inbox: Inbox = BTreeMap::new();
+    for v in vs {
+        for (to, pkg) in v.refresh_part2(&c.key_id, &others(&round1, v.participant())).unwrap() {
+            inbox.entry(to).or_default().insert(v.participant().clone(), pkg);
+        }
+    }
+    (round1, inbox)
+}
+
+fn others(round1: &BTreeMap<ParticipantId, Bytes>, me: &ParticipantId) -> BTreeMap<ParticipantId, Bytes> {
+    round1.iter().filter(|(k, _)| *k != me).map(|(k, b)| (k.clone(), b.clone())).collect()
+}
+
+/// Refresh `dkg` to epoch 2 on a second set of instances (same sealing
+/// keys), so the result's sealed shares load into the first set.
+fn refreshed_elsewhere(dkg: &DistributedKeyResult) -> DistributedKeyResult {
+    let ws: Vec<FrostEd25519Provider> = ["v1", "v2", "v3"].iter().enumerate().map(|(i, n)| instance(n, 50 + i as u64)).collect();
+    for w in &ws {
+        w.load_share(&dkg.descriptor, w.participant(), sealed(dkg, w.participant().as_str())).unwrap();
+    }
+    run_refresh(&ws.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap()
+}
+
+/// How to: check that a refresh output waiting for its install blocks a new
+/// refresh of the key, and that aborting it (or loading it) releases it.
+#[test]
+fn a33_new_refresh_waits_for_the_pending_output() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2));
+    vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap();
+    let next = ceremony(&["v1", "v2", "v3"], 2, 3);
+    assert_eq!(vs[0].refresh_part1(&next).unwrap_err().code, ErrorCode::ResourceConflict, "epoch 2 awaits its install");
+    vs[0].dkg_abort(&key);
+    vs[0].refresh_part1(&next).unwrap();
+}
+
+/// How to: check that `dkg_abort` racing refresh round 3 never leaves a
+/// pending marker behind. The abort fires as soon as round 3 has taken its
+/// round state (the window where it used to slip in before the marker was
+/// published); afterwards user deals and a new refresh must be admitted.
+#[test]
+fn a33_abort_racing_round_3_never_leaves_deals_frozen() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]);
+        });
+        s.spawn(|| {
+            while vs[0].refresh_source_epoch(&key).is_some() {
+                std::hint::spin_loop();
+            }
+            vs[0].dkg_abort(&key);
+        });
+    });
+    vs[0].refresh_part1(&ceremony(&["v1", "v2", "v3"], 2, 3)).unwrap();
+}
+
+/// How to: check that round 3 re-shares only the epoch round 1 checked. A
+/// refresh to epoch 3 starts on epoch 1; epoch 2 loads in between; round 3
+/// must refuse rather than refresh the epoch-2 share.
+#[test]
+fn a33_round_3_refuses_a_source_epoch_loaded_after_round_1() {
+    let (vs, dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let epoch2 = refreshed_elsewhere(&dkg);
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 3));
+    assert_eq!(vs[0].refresh_source_epoch(&key), Some(Epoch(1)));
+    vs[0].load_share(&epoch2.descriptor, &pid("v1"), sealed(&epoch2, "v1")).unwrap();
+    let err = vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    // An unchanged source still completes.
+    vs[1].refresh_part3(&key, &others(&round1, vs[1].participant()), &inbox[vs[1].participant()]).unwrap();
+}
+
+/// How to: check that a failed `run_refresh` releases the members whose
+/// round 1 it started and leaves another run's state alone.
+#[test]
+fn a33_failed_run_refresh_releases_the_members_it_started() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    vs[1].refresh_part1(&c).unwrap(); // another run's state on v2
+    let err = run_refresh(&vs.iter().collect::<Vec<_>>(), &c).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    assert_eq!(vs[0].refresh_source_epoch(&key), None, "v1's round 1 was aborted");
+    assert_eq!(vs[1].refresh_source_epoch(&key), Some(Epoch(1)), "v2's own run is untouched");
+    vs[0].refresh_part1(&c).unwrap();
+}
+
+/// How to: check that an install racing session starts and user
+/// registrations leaves nothing on the retired epoch: every epoch-1
+/// session is aborted before round 2 can consume its record, and every
+/// registered user's view names epoch 2.
+#[test]
+fn a33_installs_racing_sessions_and_registrations_leave_nothing_on_the_retired_epoch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (vs, dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let epoch2 = refreshed_elsewhere(&dkg);
+    let mut rng = StdRng::seed_from_u64(9);
+    let registrations: Vec<_> = (0..40)
+        .map(|i| {
+            let root = RootId::from_canonical_address(&format!("race-{i}")).unwrap();
+            UserShareKey::derive(&root, &ShareSecret::from_prf_output([i as u8 + 1; 32])).unwrap().register(&root, &mut rng).unwrap()
+        })
+        .collect();
+    let ledger = InMemoryLedger::new();
+    let started = AtomicUsize::new(0);
+    let (sessions, registered) = std::thread::scope(|s| {
+        let sessions = s.spawn(|| {
+            let mut out = Vec::new();
+            for i in 0..120 {
+                let id = SigningSessionId::unchecked(format!("race-{i}"));
+                if let Ok(ProtocolStep::Send(m)) = vs[0].start_signing_session(&id, &key, &payload(b"m"), &[pid("v1"), pid("v2")], &ledger, Epoch(1)) {
+                    out.push((id, m[0].key_epoch));
+                }
+                started.fetch_add(1, Ordering::SeqCst);
+            }
+            out
+        });
+        let registered = s.spawn(|| {
+            registrations.iter().filter(|r| vs[0].register_user(&key, r).is_ok()).map(|r| r.root_id).collect::<Vec<_>>()
+        });
+        while started.load(Ordering::SeqCst) < 20 {
+            std::hint::spin_loop();
+        }
+        vs[0].load_share(&epoch2.descriptor, &pid("v1"), sealed(&epoch2, "v1")).unwrap();
+        (sessions.join().unwrap(), registered.join().unwrap())
+    });
+    assert!(sessions.iter().any(|(_, e)| *e == Epoch(1)));
+    for (id, epoch) in &sessions {
+        if *epoch == Epoch(1) {
+            let step = vs[0].advance_protocol(id, &round2(id, &pid("v1"), Epoch(1), &Bytes(vec![])), &ledger).unwrap();
+            assert!(matches!(step, ProtocolStep::Aborted(_)), "{id} stayed live on the retired epoch");
+        }
+    }
+    for root in registered {
+        assert_eq!(vs[0].user_view(&key, &root).unwrap().key_epoch, Epoch(2), "{root} kept an epoch-1 view");
+    }
+}
+
+/// How to: check that refresh round 1 and a committee-change deal on one
+/// instance take the `users` and `rng` locks in the same order. They used
+/// to take them in opposite orders and could deadlock; this test then hangs.
+#[test]
+fn a33_refresh_round_1_and_reshare_deal_do_not_deadlock() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..150 {
+                vs[0].reshare_deal(&key, &[pid("v1"), pid("v2")], &[pid("v1"), pid("v2"), pid("v3")], 2).unwrap();
+            }
+        });
+        s.spawn(|| {
+            for _ in 0..150 {
+                vs[0].refresh_part1(&c).unwrap();
+                vs[0].dkg_abort(&key);
+            }
+        });
+    });
+}

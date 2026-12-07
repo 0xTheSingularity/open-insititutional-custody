@@ -1311,8 +1311,13 @@ impl UserRecord {
     }
 
     /// Point the public view at a newly installed share set of the network
-    /// key (a refresh keeps `X_net`, so the address key is unchanged).
+    /// key (a refresh keeps `X_net`, so the address key is unchanged). An
+    /// older epoch than the view's is ignored: two installs that race keep
+    /// the newer one's view.
     pub(crate) fn move_to_epoch(&mut self, descriptor: &KeyDescriptor, network_public_package: &Bytes) {
+        if descriptor.key_epoch < self.view.key_epoch {
+            return;
+        }
         self.view.key_epoch = descriptor.key_epoch;
         self.view.committee = descriptor.participants.clone();
         self.view.threshold = descriptor.threshold;
@@ -1632,6 +1637,12 @@ impl FrostEd25519Provider {
         if escrow.is_some() {
             self.refuse_during_refresh(key_id)?;
         }
+        // `install` swaps the key before it takes `users` to move every view,
+        // so a view built from the loaded epoch is either moved by it or
+        // refused here; retry the registration on `ResourceConflict`.
+        if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(desc.key_epoch) {
+            return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", desc.key_epoch)));
+        }
         let slot = (key_id.clone(), registration.root_id);
         if users.contains_key(&slot) {
             return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
@@ -1840,6 +1851,8 @@ impl FrostEd25519Provider {
             return Err(OicError::scope("a user party can never join a network committee"));
         }
         let lam = lagrange_at_zero(&t_set, &self.identifier)?;
+        // `users` before `rng`, the order `refresh_part1` takes them in.
+        let records = self.users.lock();
         let mut rng = self.rng.lock();
         let mut secret = lam * x;
         x.zeroize();
@@ -1849,7 +1862,7 @@ impl FrostEd25519Provider {
         let mut user_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut escrow_shares: BTreeMap<RootId, DealtShares> = BTreeMap::new();
         let mut users_public = Vec::new();
-        for ((k, root), rec) in self.users.lock().iter() {
+        for ((k, root), rec) in records.iter() {
             if k != key_id {
                 continue;
             }
@@ -2202,6 +2215,7 @@ impl FrostEd25519Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.check_current_epoch(key_id, key_epoch)?;
         let rec = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let (nonces, commitments) = {
             let mut guard = self.rng.lock();

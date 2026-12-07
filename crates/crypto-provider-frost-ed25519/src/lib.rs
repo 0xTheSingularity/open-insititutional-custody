@@ -259,23 +259,24 @@ struct DkgRound2 {
 
 /// One running ceremony per key and instance: a DKG, a refresh (same
 /// round shapes, zero-constant polynomial) or a repair helper's state.
+/// A refresh also carries the key epoch round 1 validated (its source).
 enum DkgState {
     Round1(DkgRound1),
     Round2(DkgRound2),
-    RefreshRound1(DkgRound1),
-    RefreshRound2(DkgRound2),
+    RefreshRound1(DkgRound1, Epoch),
+    RefreshRound2(DkgRound2, Epoch),
     Repair(refresh::RepairHelper),
 }
 
 impl Drop for DkgState {
     fn drop(&mut self) {
         match self {
-            DkgState::Round1(r) | DkgState::RefreshRound1(r) => {
+            DkgState::Round1(r) | DkgState::RefreshRound1(r, _) => {
                 if let Some(s) = r.secret.as_mut() {
                     s.zeroize();
                 }
             }
-            DkgState::Round2(r) | DkgState::RefreshRound2(r) => r.secret.zeroize(),
+            DkgState::Round2(r) | DkgState::RefreshRound2(r, _) => r.secret.zeroize(),
             // The helper's own delta is `Zeroizing`.
             DkgState::Repair(_) => {}
         }
@@ -457,7 +458,10 @@ impl FrostEd25519Provider {
             self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
         }
         // A newer epoch retires the old share: its open sessions abort, and
-        // registered users' public views move to the new share set.
+        // registered users' public views move to the new share set. A
+        // session start re-checks the epoch under the sessions lock, so none
+        // lands after this sweep; `move_to_epoch` never moves a view back, so
+        // a slower older install cannot overwrite a newer one's views.
         for s in self.sessions.lock().values_mut().filter(|s| s.key_id == descriptor.key_id && s.key_epoch < descriptor.key_epoch) {
             s.abort(format!("key {} moved to epoch {}", descriptor.key_id, descriptor.key_epoch));
         }
@@ -577,9 +581,27 @@ impl FrostEd25519Provider {
     /// deadline, an equivocating peer or a disagreeing result). Returns
     /// whether a DKG was in progress; never fails. A completed DKG has no
     /// state left here and is unaffected: its share stays installed.
+    ///
+    /// Takes the `users` lock, which `refresh_part3` holds from taking its
+    /// round state to publishing its pending marker, so a concurrent round 3
+    /// either finds no state or has its marker removed here: once this
+    /// returns, no marker of the aborted run freezes user deals.
     pub fn dkg_abort(&self, key_id: &KeyId) -> bool {
+        let _users = self.users.lock();
         self.refresh_pending.lock().remove(key_id);
         self.dkg.lock().remove(key_id).is_some()
+    }
+
+    /// Refuse a session whose key epoch is no longer the loaded one
+    /// (`ResourceConflict`; retry on the new epoch). Call it with the
+    /// `sessions` lock held: `install` swaps the key before it takes that
+    /// lock to abort older sessions, so a session that passes here is either
+    /// current or still visible to that sweep.
+    fn check_current_epoch(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
+        match self.keys.lock().get(key_id) {
+            Some(k) if k.descriptor.key_epoch == key_epoch => Ok(()),
+            _ => Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {key_epoch}; start a new session"))),
+        }
     }
 
     fn check_peer(&self, ceremony: &KeygenCeremony, p: &ParticipantId) -> OicResult<()> {
@@ -766,6 +788,7 @@ impl CryptoProvider for FrostEd25519Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.check_current_epoch(key_id, key_epoch)?;
         let record = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let (nonces, commitments) = {
             let mut guard = self.rng.lock();
@@ -904,6 +927,11 @@ impl CryptoProvider for FrostEd25519Provider {
                 }
                 s.last_sequence.insert(message.from.clone(), message.sequence);
 
+                // A session of a retired epoch never consumes its record.
+                if let Err(e) = self.check_current_epoch(&s.key_id, s.key_epoch) {
+                    s.abort(e.detail.clone());
+                    return Err(e);
+                }
                 if let Some(ctx) = &s.user {
                     if let Err(e) = self.spend_user_session(&s.key_id, ctx, ledger) {
                         s.abort(format!("user session refused: {}", e.detail));
@@ -926,8 +954,10 @@ impl CryptoProvider for FrostEd25519Provider {
                     None => {
                         let keys = self.keys.lock();
                         match keys.get(&s.key_id) {
-                            Some(k) => frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e)),
-                            None => Err(not_found("share unloaded during session")),
+                            Some(k) if k.descriptor.key_epoch == s.key_epoch => {
+                                frost::round2::sign(&pkg, &nonces, &k.key_package).map_err(|e| frost_err("round2 sign", e))
+                            }
+                            _ => Err(not_found("share unloaded or replaced during session")),
                         }
                     }
                 };

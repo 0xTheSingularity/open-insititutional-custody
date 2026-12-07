@@ -207,7 +207,7 @@ impl FrostEd25519Provider {
     /// Call it with the `users` lock held. Retry after the refresh loads or
     /// aborts. Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test refresh user_deals_are_frozen_until_the_refresh_installs`.
     pub(crate) fn refuse_during_refresh(&self, key_id: &KeyId) -> OicResult<()> {
-        let running = matches!(self.dkg.lock().get(key_id), Some(DkgState::RefreshRound1(_) | DkgState::RefreshRound2(_)));
+        let running = matches!(self.dkg.lock().get(key_id), Some(DkgState::RefreshRound1(..) | DkgState::RefreshRound2(..)));
         if running || self.refresh_pending.lock().contains_key(key_id) {
             return Err(OicError::resource_conflict(format!("a refresh of key {key_id} is in progress; retry once it installs or aborts")));
         }
@@ -229,7 +229,12 @@ impl FrostEd25519Provider {
     /// no loaded key → `NotFound`; a lower epoch, another threshold or new
     /// members → `InvalidRequest`/`ScopeMismatch`; per-user secret shares
     /// for the key → `UnsupportedCapability`; a ceremony already running for
-    /// the key → `ResourceConflict`.
+    /// the key, or an earlier refresh output not yet loaded or aborted →
+    /// `ResourceConflict`.
+    ///
+    /// The loaded epoch checked here is the refresh's source: round 3 refuses
+    /// if another epoch was loaded in between, and
+    /// [`Self::refresh_source_epoch`] reports it.
     pub fn refresh_part1(&self, ceremony: &KeygenCeremony) -> OicResult<Bytes> {
         self.validate_ceremony(ceremony)?;
         if !ceremony.participants.contains(&self.participant) {
@@ -255,8 +260,8 @@ impl FrostEd25519Provider {
         let users = self.users.lock();
         Self::refuse_per_user_secrets(&users, &ceremony.key_id)?;
         let mut states = self.dkg.lock();
-        if states.contains_key(&ceremony.key_id) {
-            return Err(OicError::resource_conflict(format!("a ceremony for {} is already in progress", ceremony.key_id)));
+        if states.contains_key(&ceremony.key_id) || self.refresh_pending.lock().contains_key(&ceremony.key_id) {
+            return Err(OicError::resource_conflict(format!("a ceremony for {} is already in progress or awaits its install", ceremony.key_id)));
         }
         let n = ceremony.participants.len() as u16;
         let (secret, package) = {
@@ -264,8 +269,19 @@ impl FrostEd25519Provider {
             frost::keys::refresh::refresh_dkg_part1(self.identifier, n, ceremony.threshold, &mut **rng).map_err(|e| frost_err("refresh part1", e))?
         };
         let bytes = package.serialize().map_err(|e| frost_err("refresh round1 package", e))?;
-        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }));
+        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }, current.key_epoch));
         Ok(Bytes(bytes))
+    }
+
+    /// The key epoch a running refresh of `key_id` started from (the one
+    /// [`Self::refresh_part1`] checked and round 3 re-shares), or `None` if
+    /// no refresh is at round 1 or 2. Signer-core reads it right after
+    /// round 1 to know which stored epoch the refresh retires.
+    pub fn refresh_source_epoch(&self, key_id: &KeyId) -> Option<Epoch> {
+        match self.dkg.lock().get(key_id) {
+            Some(DkgState::RefreshRound1(_, source) | DkgState::RefreshRound2(_, source)) => Some(*source),
+            _ => None,
+        }
     }
 
     /// Refresh round 2: given every other member's round-1 package, returns
@@ -273,9 +289,9 @@ impl FrostEd25519Provider {
     /// to its recipient, encrypted). Any failure ends this refresh run.
     pub fn refresh_part2(&self, key_id: &KeyId, round1_packages: &BTreeMap<ParticipantId, Bytes>) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
         let mut states = self.dkg.lock();
-        let (ceremony, secret) = match states.get_mut(key_id) {
-            Some(DkgState::RefreshRound1(r)) => {
-                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?)
+        let (ceremony, secret, source) = match states.get_mut(key_id) {
+            Some(DkgState::RefreshRound1(r, source)) => {
+                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, *source)
             }
             _ => return Err(not_found(format!("no refresh round 1 in progress for {key_id}"))),
         };
@@ -291,7 +307,7 @@ impl FrostEd25519Provider {
         })();
         match result {
             Ok((secret2, msgs)) => {
-                states.insert(key_id.clone(), DkgState::RefreshRound2(DkgRound2 { ceremony, secret: secret2 }));
+                states.insert(key_id.clone(), DkgState::RefreshRound2(DkgRound2 { ceremony, secret: secret2 }, source));
                 Ok(msgs)
             }
             Err(e) => {
@@ -310,7 +326,7 @@ impl FrostEd25519Provider {
     /// The new share is **not** installed: once every member reports the
     /// same public key package, load it with `load_share`. Refuses if the
     /// refreshed group key differs from the loaded one (`ScopeMismatch`) or
-    /// the loaded key changed since round 1 (`ResourceConflict`).
+    /// the loaded epoch is not the one round 1 checked (`ResourceConflict`).
     pub fn refresh_part3(
         &self,
         key_id: &KeyId,
@@ -323,13 +339,13 @@ impl FrostEd25519Provider {
         let state = {
             let mut states = self.dkg.lock();
             let st = states.remove(key_id).ok_or_else(|| not_found(format!("no refresh in progress for {key_id}")))?;
-            if !matches!(st, DkgState::RefreshRound2(_)) {
+            if !matches!(st, DkgState::RefreshRound2(..)) {
                 states.insert(key_id.clone(), st);
                 return Err(OicError::invalid_request(format!("no refresh at round 3 for {key_id}")));
             }
             st
         };
-        let DkgState::RefreshRound2(state) = &state else {
+        let DkgState::RefreshRound2(state, source) = &state else {
             return Err(OicError::internal("unreachable refresh state"));
         };
         let ceremony = &state.ceremony;
@@ -346,7 +362,7 @@ impl FrostEd25519Provider {
             let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
             (k.key_package.clone(), k.public_key_package.clone(), k.descriptor.key_epoch, k.descriptor.public_key.clone())
         };
-        if old_epoch >= ceremony.key_epoch {
+        if old_epoch != *source {
             return Err(OicError::resource_conflict("the loaded key changed during the refresh"));
         }
         let refreshed = frost::keys::refresh::refresh_dkg_shares(&state.secret, &r1, &r2, old_pkp, old_kp);
@@ -560,14 +576,35 @@ impl FrostEd25519Provider {
 /// `ceremony` keep their old share until they erase it, and it no longer
 /// combines with the new ones. In production signer-core runs the same
 /// per-participant calls as a ceremony over `mpc.ceremony`.
+///
+/// On an error it calls `dkg_abort` on every instance whose round 1 this
+/// call started, so none stays frozen or refuses a retry; instances that
+/// refused round 1 (for example, another run's state) are left alone. It
+/// does not roll back: an instance that already loaded the new epoch keeps it.
 pub fn run_refresh(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
     let mine: BTreeSet<&ParticipantId> = providers.iter().map(|p| &p.participant).collect();
     if mine != ceremony.participants.iter().collect() || providers.len() != ceremony.participants.len() {
         return Err(OicError::invalid_request("run_refresh needs exactly one provider per member of the refreshed committee"));
     }
+    let mut started: Vec<&FrostEd25519Provider> = Vec::new();
+    let result = refresh_rounds(providers, ceremony, &mut started);
+    if result.is_err() {
+        for p in started {
+            p.dkg_abort(&ceremony.key_id);
+        }
+    }
+    result
+}
+
+fn refresh_rounds<'a>(
+    providers: &[&'a FrostEd25519Provider],
+    ceremony: &KeygenCeremony,
+    started: &mut Vec<&'a FrostEd25519Provider>,
+) -> OicResult<DistributedKeyResult> {
     let mut round1 = BTreeMap::new();
     for p in providers {
         round1.insert(p.participant.clone(), p.refresh_part1(ceremony)?);
+        started.push(p);
     }
     let others = |me: &ParticipantId| -> BTreeMap<ParticipantId, Bytes> { round1.iter().filter(|(k, _)| *k != me).map(|(k, v)| (k.clone(), v.clone())).collect() };
     let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
