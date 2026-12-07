@@ -104,17 +104,32 @@ fn live(network: BitcoinNetwork) -> BitcoinRpcClient {
     BitcoinRpcClient::connect(BitcoinRpcConfig::public(network)).expect("public Esplora endpoint answers")
 }
 
+/// A test-side Esplora read. The tip moves and public endpoints rate-limit,
+/// so a non-success answer is retried a few times before the test fails.
 fn esplora(network: BitcoinNetwork, path: &str) -> Value {
-    let body = reqwest::blocking::get(format!("{}{path}", network.public_url())).unwrap().text().unwrap();
-    serde_json::from_str(&body).unwrap_or(Value::String(body))
+    let url = format!("{}{path}", network.public_url());
+    let mut last = String::new();
+    for _ in 0..5 {
+        let response = reqwest::blocking::get(&url).unwrap();
+        let ok = response.status().is_success();
+        let body = response.text().unwrap();
+        if ok {
+            return serde_json::from_str(&body).unwrap_or(Value::String(body));
+        }
+        last = body;
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    panic!("GET {url} kept failing: {last}");
 }
 
-/// A confirmed transaction at about `depth` blocks below the tip.
-fn tx_at_depth(network: BitcoinNetwork, client: &BitcoinRpcClient, depth: u64) -> ChainTxId {
-    let tip = ChainClient::head(client).height;
-    let hash = esplora(network, &format!("/block-height/{}", tip - depth));
-    let ids = esplora(network, &format!("/block/{}/txids", hash.as_str().unwrap()));
-    ChainTxId::unchecked(ids[0].as_str().unwrap())
+/// A confirmed transaction about `depth` blocks below the tip, with its
+/// block height and hash (display order).
+fn tx_at_depth(network: BitcoinNetwork, client: &BitcoinRpcClient, depth: u64) -> (ChainTxId, u64, String) {
+    let height = ChainClient::head(client).height - depth;
+    let hash = esplora(network, &format!("/block-height/{height}"));
+    let hash = hash.as_str().unwrap_or_else(|| panic!("block-height answered {hash}")).to_string();
+    let ids = esplora(network, &format!("/block/{hash}/txids"));
+    (ChainTxId::unchecked(ids[0].as_str().unwrap_or_else(|| panic!("txids answered {ids}"))), height, hash)
 }
 
 fn check_finality(network: BitcoinNetwork) {
@@ -125,14 +140,20 @@ fn check_finality(network: BitcoinNetwork) {
         let ev = client.evidence_for_tx(&source, tx, c).unwrap();
         BitcoinAdapter.observe(tx, &profile, &ev).unwrap()
     };
-    let deep = tx_at_depth(network, &client, 20);
+    let (deep, _, _) = tx_at_depth(network, &client, 20);
     assert!(matches!(observe(&deep, Commitment::Latest), ChainObservation::Finalized { .. }));
     assert!(matches!(observe(&deep, Commitment::Finalized), ChainObservation::Finalized { .. }));
-    let fresh = tx_at_depth(network, &client, 0);
+    // Two blocks deep: included, not yet final. testnet4 reorganises its
+    // tip often; if that block was replaced meanwhile, the client must say
+    // not included, and the chain must show a different block there.
+    let (fresh, height, hash) = tx_at_depth(network, &client, 2);
     match observe(&fresh, Commitment::Latest) {
-        // A block found between the two reads can add a confirmation, never six.
-        ChainObservation::Included { state, .. } => assert!(state.height >= ChainClient::head(&client).height - 1),
-        other => panic!("fresh transaction should be Included, got {other:?}"),
+        ChainObservation::Included { state, .. } => assert_eq!(state.height, height),
+        ChainObservation::Submitted { .. } => {
+            let now = esplora(network, &format!("/block-height/{height}"));
+            assert_ne!(now.as_str(), Some(hash.as_str()), "block {hash} is still canonical but its transaction was reported not included");
+        }
+        other => panic!("a transaction two blocks deep should be Included, got {other:?}"),
     }
     let unknown = ChainTxId::unchecked("11".repeat(32));
     assert!(matches!(observe(&unknown, Commitment::Latest), ChainObservation::Submitted { .. }));
@@ -189,6 +210,10 @@ fn bitcoin_signet_live_deposit_detection_utxos_and_balance() {
         let hash = esplora(network, &format!("/block-height/{}", tip - depth));
         let txs = esplora(network, &format!("/block/{}/txs", hash.as_str().unwrap()));
         for tx in txs.as_array().unwrap() {
+            // A fresh coinbase is not spendable yet, so build evidence rightly leaves it out.
+            if tx["vin"][0]["is_coinbase"].as_bool() == Some(true) {
+                continue;
+            }
             for out in tx["vout"].as_array().unwrap() {
                 if out["scriptpubkey_type"] != "v0_p2wpkh" {
                     continue;
