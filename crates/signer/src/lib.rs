@@ -95,6 +95,25 @@
 //!   backend refuses `from == self`). Their content is verified by the
 //!   backend, so attribution carries no authority.
 //!
+//! ## Super wallet user keys (not audited; never use with real funds)
+//!
+//! A user key (`sw-user-key/<scheme>/<root>`, descriptor built by
+//! `oic_crypto_provider::user_key_descriptor`) is co-signed by the user
+//! party `sw-user:<root>` and at least `t` validators of the network key it
+//! names. Load it with [`Signer::load_user_key`] after the network key.
+//! Step 1 then requires exactly that user party in the participant set,
+//! besides at least `threshold` key members; a validator-only set is refused
+//! here even for a user who opted in to network delegation. The signer
+//! derives the [`UserParty`] itself with [`user_party`] (the replay slot
+//! from its own adapter's resource claims, the operation from the envelope)
+//! and opens the session with
+//! [`CryptoProvider::start_user_signing_session`]; the backend claims the
+//! `(slot, operation)` pair in this signer's ledger before its share
+//! leaves, so a second payload for one operation at another slot, or
+//! another operation at this slot, is refused (`ResourceConflict`). Peer
+//! messages of a user session carry the network key id, and its one-time
+//! record is allocated under the network key.
+//!
 //! ## Destination authentication
 //!
 //! The [`CounterpartyDestination`] is an administrative-quorum-signed object
@@ -139,7 +158,10 @@ use ed25519_dalek::VerifyingKey;
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_approval_verifier::ApproverCredential;
 use oic_canonical_encoding::{domain_hash, sha256};
-use oic_crypto_provider::{check_topology, BackendDescriptor, CryptoProvider, OneTimeStateLedger, OneTimeStateRecord, PeerMessage, ProtocolStep};
+use oic_crypto_provider::{
+    check_topology, user_key_descriptor, user_key_network, BackendDescriptor, CryptoProvider, NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord,
+    PeerMessage, ProtocolStep, UserKeyId, UserParty,
+};
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use parking_lot::Mutex;
@@ -236,6 +258,39 @@ fn ratchet_floor(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, g
 fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
     let h = domain_hash(domains::SIGNER_FENCE, participant)?;
     KeyId::new(format!("oic-signer-fence/{}", &h.to_hex()[..32])).ok_or_else(|| OicError::internal("fence key id"))
+}
+
+/// The network key and [`UserParty`] of a session for a super wallet user
+/// key, or `None` when `key` is not a user key descriptor.
+///
+/// Use: every party that takes part in or records a user session derives
+/// the party this way from data it verified itself, never from a value a
+/// coordinator supplies: the signer from its own adapter's
+/// `VerifiedOperation`, the coordinator and the user endpoint from the
+/// candidate they built or re-verified. The user key comes from
+/// `body.key_id`, the replay slot from `verified.claims.resources`
+/// ([`NativeNonceSlot::from_resources`]) and the operation from
+/// `body.operation_family_id`. Refuses (`ScopeMismatch`) a body for another
+/// key than `key`, and (`UnsupportedCapability`) a transaction that claims
+/// other than exactly one replay resource.
+///
+/// ```
+/// # use oic_domain_types::*;
+/// # fn demo(body: &AuthorizationEnvelopeBody, key: &KeyDescriptor, verified: &VerifiedOperation) -> OicResult<()> {
+/// if let Some((network_key_id, party)) = oic_signer::user_party(body, key, verified)? {
+///     assert_eq!(party.key.key_id(), body.key_id);
+///     let _ = network_key_id;
+/// }
+/// # Ok(()) }
+/// ```
+pub fn user_party(body: &AuthorizationEnvelopeBody, key: &KeyDescriptor, verified: &VerifiedOperation) -> OicResult<Option<(KeyId, UserParty)>> {
+    let Some(network) = user_key_network(key) else { return Ok(None) };
+    if body.key_id != key.key_id {
+        return Err(OicError::scope("envelope key id differs from the user key descriptor"));
+    }
+    let user = UserKeyId::parse(&key.key_id)?;
+    let slot = NativeNonceSlot::from_resources(&verified.claims.resources)?;
+    Ok(Some((network, UserParty::new(user, slot, body.operation_family_id.clone()))))
 }
 
 /// Who this signer instance is: its participant id and the institution and
@@ -685,6 +740,47 @@ impl Signer {
         Ok(())
     }
 
+    /// Load the super wallet user key of `user` under the already loaded
+    /// network key `network_key_id`, and return its descriptor.
+    ///
+    /// Use: call [`Signer::load_key`] for the network key first; register
+    /// the user with the backend (FROST Ed25519:
+    /// `FrostEd25519Provider::register_user`, or reload its sealed per-user
+    /// state with `with_user_state`); then call this. The descriptor is
+    /// `oic_crypto_provider::user_key_descriptor(network, user, X_u)` with
+    /// `X_u` from [`CryptoProvider::user_address_key`], so the
+    /// administrative quorum enrolls exactly what this returns, and the
+    /// chain wallet's address is derived from it. From then on envelopes for
+    /// `user.key_id()` verify against it (see the crate docs, "Super wallet
+    /// user keys"). Refuses: a network key that is not loaded (`NotFound`)
+    /// or is itself a user key (`ScopeMismatch`); a user the backend does
+    /// not hold (`NotFound`, or `UnsupportedCapability` for a backend without
+    /// user shares); a scheme other than the network key's (`ScopeMismatch`);
+    /// a different descriptor for the same user key already loaded at the
+    /// same or a newer epoch (`Conflict`), as after a rotation that changed
+    /// nothing visible here is impossible, because `X_u` never changes.
+    pub fn load_user_key(&self, network_key_id: &KeyId, user: &UserKeyId) -> OicResult<KeyDescriptor> {
+        let network = self
+            .keys
+            .lock()
+            .get(network_key_id)
+            .cloned()
+            .ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("load the network key {network_key_id} before its user keys")))?;
+        if user_key_network(&network).is_some() {
+            return Err(OicError::scope("a user key cannot be the network key of another user key"));
+        }
+        let address = self.provider.user_address_key(network_key_id, user)?;
+        let descriptor = user_key_descriptor(&network, user, address)?;
+        let mut keys = self.keys.lock();
+        if let Some(existing) = keys.get(&descriptor.key_id) {
+            if existing.key_epoch > descriptor.key_epoch || (existing.key_epoch == descriptor.key_epoch && *existing != descriptor) {
+                return Err(OicError::new(ErrorCode::Conflict, "a different or newer descriptor for this user key is already loaded"));
+            }
+        }
+        keys.insert(descriptor.key_id.clone(), descriptor.clone());
+        Ok(descriptor)
+    }
+
     /// Independently verify an envelope against the referenced objects. See
     /// the crate docs for the check order.
     pub fn verify_envelope(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<VerifiedEnvelope> {
@@ -720,12 +816,21 @@ impl Signer {
         let session_id = &b.signer_session_id;
         let mut events = Vec::new();
         let result = (|| {
+            // A user key's session runs under its network key: the one-time
+            // record is allocated there and peer messages name it.
+            let user = user_party(b, &m.key, &v.verified)?;
+            let protocol_key = user.as_ref().map_or_else(|| b.key_id.clone(), |(network, _)| network.clone());
             let mut sessions = self.sessions.lock();
             if sessions.contains_key(session_id) {
                 return Err(OicError::new(ErrorCode::Conflict, format!("session {session_id} was already opened; a retry needs a fresh session")));
             }
             let capture = CapturingLedger { inner: &*self.ledger, allocated: Mutex::new(Vec::new()) };
-            let started = self.provider.start_signing_session(session_id, &b.key_id, &v.payload, &b.participant_set, &capture, self.generation);
+            let started = match &user {
+                None => self.provider.start_signing_session(session_id, &b.key_id, &v.payload, &b.participant_set, &capture, self.generation),
+                Some((network, party)) => {
+                    self.provider.start_user_signing_session(session_id, network, &v.payload, &b.participant_set, party, &capture, self.generation)
+                }
+            };
             let allocated = capture.allocated.into_inner();
             let step = match started {
                 Ok(s) => s,
@@ -740,7 +845,7 @@ impl Signer {
                 (false, []) => None,
                 (true, [r])
                     if r.session_id.as_ref() == Some(session_id)
-                        && r.key_id == b.key_id
+                        && r.key_id == protocol_key
                         && r.key_epoch == b.key_epoch
                         && r.signer_generation == self.generation
                         && !r.consumed =>
@@ -759,7 +864,7 @@ impl Signer {
             let mut rec = SessionRecord {
                 envelope_body_hash: v.envelope_body_hash,
                 authorization,
-                key_id: b.key_id.clone(),
+                key_id: protocol_key,
                 key_epoch: b.key_epoch,
                 public_key: m.key.public_key.clone(),
                 payload_hash: sha256(v.payload.message_or_digest.as_slice()),

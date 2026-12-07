@@ -12,7 +12,11 @@ use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
 use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
 use oic_policy_kernel::intent_hash;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::{CryptoProvider, KeygenCeremony, OneTimeStateRecord, PeerMessage, ProtocolStep};
+use oic_crypto_provider::{
+    CryptoProvider, KeygenCeremony, OneTimeStateRecord, PeerMessage, ProtocolStep, RootId, ShareSecret, UserKeyId, user_key_descriptor,
+    user_participant_id,
+};
+use oic_crypto_provider_frost_ed25519::user_share::UserRegistration;
 use oic_crypto_provider_frost_ed25519::{FrostEd25519Provider, PROTOCOL_VERSION, build_signing_package};
 use oic_domain_types::*;
 use oic_membership::{
@@ -170,9 +174,18 @@ struct ChildFixture {
     index: usize,
     roster: SignedRoster,
     admins: (u16, BTreeMap<CredentialId, PublicKey>),
+    /// The key whose share `sealed` holds (for a user-share run, the network key).
     key: KeyDescriptor,
     sealed: Bytes,
     roots: PublicRoots,
+    /// A super wallet user registered under `key`: the core seals its
+    /// per-user state, sets its identity key and loads the user key.
+    user: Option<UserRegistration>,
+}
+
+/// Seed of signer `index`'s identity key (co-sign attestations).
+fn identity_seed(index: usize) -> [u8; 32] {
+    [0x70 + index as u8; 32]
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,13 +214,23 @@ fn signer_core_process() {
     let fixture: ChildFixture =
         from_canonical_bytes(&fs::read(dir.join("fixture")).unwrap()).unwrap();
     let clock = Arc::new(ManualClock::new(NOW)); // Local core clock, never gateway time.
-    let provider = Arc::new(
-        FrostEd25519Provider::with_os_rng(
-            pid(fixture.index as u8 + 1),
-            [0x50 + fixture.index as u8; 32],
-        )
-        .unwrap(),
-    );
+    let mut provider = FrostEd25519Provider::with_os_rng(
+        pid(fixture.index as u8 + 1),
+        [0x50 + fixture.index as u8; 32],
+    )
+    .unwrap();
+    if fixture.user.is_some() {
+        let marks = dir.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        provider = provider
+            .with_user_state(
+                dir.join("user-state"),
+                oic_at_rest::AtRestKey::from_bytes([0x33; 32]),
+                Arc::new(oic_one_time_state_ledger::FileHighWater::new(marks.join("user-state.hwm"))),
+            )
+            .unwrap();
+    }
+    let provider = Arc::new(provider);
     let keys = dir.join("keys");
     fs::create_dir(&keys).unwrap();
     fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
@@ -232,6 +255,21 @@ fn signer_core_process() {
         .with_event_sink(Arc::new(move |event| sink.lock().unwrap().push(event))),
     );
     signer.load_key(&fixture.key, &fixture.sealed).unwrap();
+    if let Some(registration) = &fixture.user {
+        // Per-user state sealed at rest and fenced by a mark kept apart
+        // from it; the registration is applied once and reloaded after.
+        provider.set_identity_key(identity_seed(fixture.index));
+        for peer in 0..3 {
+            if peer != fixture.index {
+                let public = SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes();
+                provider.set_peer_identity(&pid(peer as u8 + 1), public).unwrap();
+            }
+        }
+        if provider.user_view(&fixture.key.key_id, &registration.root_id).is_err() {
+            provider.register_user(&fixture.key.key_id, registration).unwrap();
+        }
+        signer.load_user_key(&fixture.key.key_id, &UserKeyId::new(registration.root_id, SchemeId::Ed25519Pure)).unwrap();
+    }
     let audit = Arc::new(
         FileAuditLog::open(
             dir.join("audit"),
@@ -422,6 +460,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
             } else {
                 BTreeMap::new()
             },
+            required_attestation: None,
             approved_build_hashes: if i < 3 {
                 vec![chain.adapter.manifest().verifier_build_hash]
             } else {
@@ -459,7 +498,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
             Committee {
                 committee_id: CommitteeId::unchecked("chain-key"),
                 kind: CommitteeKind::Key {
-                    key_id: chain.key.key_id.clone(),
+                    key_id: oic_crypto_provider::user_key_network(&chain.key).unwrap_or_else(|| chain.key.key_id.clone()),
                     key_epoch: chain.key.key_epoch,
                     participants: chain.key.participants.clone(),
                     backend: chain.nodes[0].signer.backend().clone(),
@@ -867,6 +906,19 @@ impl Harness {
         sealed: Vec<(ParticipantId, Bytes)>,
         fault: Fault,
     ) -> Self {
+        let network = sol.chain.key.clone();
+        Self::start_with(world, sol, sealed, fault, network, None)
+    }
+    /// `network` is the key the cores hold shares of; for a user-share run
+    /// `sol.chain.key` is the user key under it and `user` its registration.
+    fn start_with(
+        world: &World,
+        sol: &mut SolChain,
+        sealed: Vec<(ParticipantId, Bytes)>,
+        fault: Fault,
+        network: KeyDescriptor,
+        user: Option<UserRegistration>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let (roster, admins, placeholders) = roster(world, &sol.chain);
@@ -884,9 +936,10 @@ impl Harness {
                         index,
                         roster: roster.clone(),
                         admins: (admins.threshold, admins.credentials.clone()),
-                        key: sol.chain.key.clone(),
+                        key: network.clone(),
                         sealed,
                         roots: PublicRoots::from(roots.clone()),
+                        user: user.clone(),
                     },
                 )
             })
@@ -933,6 +986,16 @@ impl Harness {
         chain: &Chain,
         store: Arc<InMemoryOperationStore>,
     ) -> SigningCoordinator<dyn AuthorityEndpoint> {
+        self.coordinator_with(world, chain, store, None)
+    }
+    /// [`Self::coordinator`] with an extra local endpoint (the user party).
+    fn coordinator_with(
+        &self,
+        world: &World,
+        chain: &Chain,
+        store: Arc<InMemoryOperationStore>,
+        user: Option<Arc<dyn SignerEndpoint>>,
+    ) -> SigningCoordinator<dyn AuthorityEndpoint> {
         let authority: Arc<dyn AuthorityEndpoint> = Arc::new(
             AuthorityRpcClient::new(
                 self.network.gateway.clone(),
@@ -951,6 +1014,7 @@ impl Harness {
                     Duration::from_secs(5),
                 )) as Arc<dyn SignerEndpoint>
             })
+            .chain(user)
             .collect();
         SigningCoordinator::new(
             authority,
@@ -1023,11 +1087,13 @@ impl Harness {
                 .unwrap();
                 assert_eq!(report.audit[0].body.action, "node.roster_applied");
                 // Details never carry Class C content: only the fixed
-                // session-abort reasons (RFC 0003 §9) may appear.
+                // session-abort reasons (RFC 0003 §9) and a refused open's
+                // sender, code and count may appear.
                 assert!(
                     report.audit.iter().all(|event| event.body.detail.is_empty()
                         || (event.body.action == "signer.session_aborted"
-                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))),
+                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))
+                        || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))),
                     "{:?}",
                     report.audit.iter().map(|event| (&event.body.action, &event.body.detail)).collect::<Vec<_>>()
                 );
@@ -1631,3 +1697,125 @@ fn verifier_disagreement_quarantines_before_reservation() {
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [0, 0, 0]);
 }
 
+
+/// The user's passkey in the networked test: answers each prompt with an
+/// assertion over exactly the statement it is shown.
+struct TestPasskey(p256::ecdsa::SigningKey);
+
+const PASSKEY_RP: &str = "wallet.singularity.example";
+const PASSKEY_ORIGIN: &str = "https://wallet.singularity.example";
+
+impl oic_service_coordinator::PasskeyPrompt for TestPasskey {
+    fn approve(&self, request: &oic_service_coordinator::UserApprovalRequest) -> OicResult<Bytes> {
+        use base64::Engine as _;
+        use p256::ecdsa::signature::Signer as _;
+        use sha2::Digest as _;
+        let mut auth = sha2::Sha256::digest(PASSKEY_RP.as_bytes()).to_vec();
+        auth.push(0x05); // UP + UV
+        auth.extend_from_slice(&1u32.to_be_bytes());
+        let client = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(request.statement.0),
+            "origin": PASSKEY_ORIGIN,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let mut signed = auth.clone();
+        signed.extend_from_slice(&sha2::Sha256::digest(&client));
+        let signature: p256::ecdsa::Signature = self.0.sign(&signed);
+        let der = signature.to_der();
+        let assertion = oic_webauthn::Assertion { authenticator_data: &auth, client_data_json: &client, signature: der.as_bytes() };
+        Ok(Bytes(oic_webauthn::encode_assertion(assertion).unwrap()))
+    }
+}
+
+/// AC4 (networked) and AC5 (signer-core route), not audited; never use
+/// with real funds: a super wallet user plus two of three separate
+/// signer-core processes, over real sockets and private IPC, sign a native
+/// Solana transfer from the user's address `X_u`. The cores seal their
+/// per-user state at rest, the user approves the session with a passkey,
+/// the Solana adapter verifies the signed transaction, `verify_strict`
+/// accepts it under `X_u`, the simulator executes it, and the co-sign
+/// record names the two cores. A plain `Open` for the user key, which
+/// carries no user commitment, is refused by signer-core. The harness runs
+/// three signer cores, so this is 2-of-3; the 5-of-7 run is in process
+/// (`ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`
+/// in `oic-service-coordinator`).
+#[test]
+fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
+    use oic_crypto_provider_frost_ed25519::user_share::{FrostEd25519UserSigner, PasskeyApprover, UserShareKey};
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let network = sol.chain.key.clone();
+
+    // Offline enrollment: the user registers A_u; one validator's view
+    // gives X_u, the address of the user's Solana wallet.
+    let root = RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+    let share = || UserShareKey::derive(&root, &ShareSecret::from_prf_output([9; 32])).unwrap();
+    let registration = share().register(&root, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7)).unwrap();
+    let view = {
+        let offline = FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap();
+        offline.load_share(&network, &pid(1), &sealed[0].1).unwrap();
+        offline.register_user(&network.key_id, &registration).unwrap()
+    };
+    let user = UserKeyId::new(root, SchemeId::Ed25519Pure);
+    let key = user_key_descriptor(&network, &user, view.address_public_key()).unwrap();
+    let wallet = wallet_for(sol.chain.adapter.as_ref(), &sol.chain.profile, &key, "wallet-sol-user");
+    let wallet_pk: [u8; 32] = wallet.address.as_slice().try_into().unwrap();
+    assert_eq!(wallet_pk.as_slice(), view.address_key.as_slice());
+    sol.sim.airdrop(&wallet_pk, 10 * SOL).unwrap();
+    sol.sim.advance_slot().unwrap();
+    sol.chain.key = key;
+    sol.chain.wallet = wallet;
+
+    let harness = Harness::start_with(&world, &mut sol, sealed, Fault::None, network.clone(), Some(registration));
+    let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
+    roots.enrolled_materials = Some(world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination));
+    let adapters = BTreeMap::from([(sol.chain.adapter.manifest().adapter_id, sol.chain.adapter.clone())]);
+    let passkey = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let approver = PasskeyApprover::new(passkey.verifying_key().to_encoded_point(true).as_bytes().to_vec(), PASSKEY_RP, vec![PASSKEY_ORIGIN.into()]).unwrap();
+    let user_signer = FrostEd25519UserSigner::new(share(), view.clone(), Box::new(<rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(11)))
+        .unwrap()
+        .with_passkey(approver);
+    let endpoint: Arc<dyn SignerEndpoint> = Arc::new(oic_service_coordinator::UserSignerEndpoint::new(
+        user_signer,
+        PolicyVerifier::new(inst(), env_id(), roots, adapters).unwrap(),
+        Arc::new(InMemoryLedger::new()),
+        Some(Arc::new(TestPasskey(passkey))),
+    ));
+
+    let store = Arc::new(InMemoryOperationStore::new());
+    let mut job = signing_job(&world, &sol.chain, "user-share-network");
+    job.participant_set = vec![pid(1), pid(2), user_participant_id(&root)];
+    let family = job.built.candidate.operation_family_id.clone();
+    let materials = oic_service_builder::signing_materials(&job.built.package);
+    let issued = harness.coordinator_with(&world, &sol.chain, store.clone(), Some(endpoint)).execute(job).unwrap();
+
+    let message = issued.envelope.body.native_signing_payloads[0].message_or_digest.clone();
+    let signature = ed25519_dalek::Signature::from_slice(&issued.signed.signed.signed_bytes.as_slice()[1..65]).unwrap();
+    let x_u = VerifyingKey::from_bytes(&wallet_pk).unwrap();
+    x_u.verify_strict(message.as_slice(), &signature).unwrap();
+    let x_net = VerifyingKey::from_bytes(network.public_key.bytes.as_slice().try_into().unwrap()).unwrap();
+    assert!(x_net.verify_strict(message.as_slice(), &signature).is_err());
+    sol.sim.submit(issued.signed.signed.signed_bytes.as_slice()).unwrap();
+    sol.sim.advance_slot().unwrap();
+    assert_eq!(sol.sim.lamports(&sol_dest_owner()), SOL / 3);
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
+    let co_sign = issued.co_sign.clone().expect("co-sign record");
+    let identities: BTreeMap<ParticipantId, [u8; 32]> =
+        (0..3).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
+    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), [pid(1), pid(2)]);
+
+    // AC5: an Open (no user commitment) for the user key is refused by the core.
+    let reply = harness
+        .network
+        .gateway
+        .signer(node_id(2))
+        .request(SessionControl::Open { request_id: 77, envelope: issued.envelope.clone(), materials: MaterialRefs::of(&materials).unwrap() }, Some(&materials))
+        .unwrap();
+    assert_eq!(reply.result.unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
+}

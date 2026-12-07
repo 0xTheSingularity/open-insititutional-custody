@@ -23,6 +23,8 @@ hex = { workspace = true }
 
 [dev-dependencies]
 oic-crypto-provider = { workspace = true }
+oic-crypto-provider-frost-ed25519 = { workspace = true }
+curve25519-dalek = { workspace = true }
 oic-crypto-provider-dev = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
 oic-adapter-evm = { workspace = true }

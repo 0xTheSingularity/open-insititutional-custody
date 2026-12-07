@@ -108,6 +108,9 @@
 pub mod refresh;
 mod seal;
 pub mod user_share;
+mod user_state;
+
+pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
 
 pub use refresh::{run_refresh, run_repair, CeremonyRun, NewShare, RepairContribution};
 
@@ -310,17 +313,32 @@ pub struct FrostEd25519Provider {
     refresh_pending: Mutex<BTreeMap<KeyId, (Epoch, CeremonyRun)>>,
     /// Source of [`CeremonyRun`] tokens: one per refresh round 1 or repair step 1.
     next_run: std::sync::atomic::AtomicU64,
+    /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
+    user_store: Mutex<Option<user_state::UserStateFile>>,
 }
 
 impl FrostEd25519Provider {
     /// Create the instance for `participant` with a 32-byte share-sealing key
     /// and an injectable CSPRNG (nonces, DKG polynomials, sealing nonces).
     pub fn new(participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(participant, SealingKey::new(sealing_key), rng)
+    }
+
+    /// Create the instance for `participant` with shares sealed by a
+    /// key-protection backend, such as `oic_key_protection_pkcs11`'s token
+    /// key, so the sealing key never enters this process. Shares it seals
+    /// start with `OICSEAL2` and open only through the same backend; shares
+    /// sealed by [`Self::new`] do not load here, and the reverse.
+    pub fn with_key_protection(participant: ParticipantId, sealing: std::sync::Arc<dyn oic_at_rest::KeyProtection>, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
+        Self::build(participant, SealingKey::protected(sealing), rng)
+    }
+
+    fn build(participant: ParticipantId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
         let identifier = participant_identifier(&participant)?;
         Ok(FrostEd25519Provider {
             participant,
             identifier,
-            sealing: SealingKey::new(sealing_key),
+            sealing,
             rng: Mutex::new(rng),
             keys: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
@@ -332,6 +350,7 @@ impl FrostEd25519Provider {
             key_floor: Mutex::new(BTreeMap::new()),
             refresh_pending: Mutex::new(BTreeMap::new()),
             next_run: std::sync::atomic::AtomicU64::new(1),
+            user_store: Mutex::new(None),
         })
     }
 
@@ -480,6 +499,9 @@ impl FrostEd25519Provider {
             s.abort(format!("key {} moved to epoch {}", descriptor.key_id, descriptor.key_epoch));
         }
         drop(sessions);
+        // In memory only, not through `update_users`: the views follow from
+        // the loaded key, every install (including the one after a restart)
+        // moves them again, and the next sealed user-state write stores them.
         for ((k, _), rec) in self.users.lock().iter_mut() {
             if *k == descriptor.key_id {
                 rec.move_to_epoch(descriptor, &pkp_bytes);
@@ -935,6 +957,13 @@ impl CryptoProvider for FrostEd25519Provider {
         signer_generation: Epoch,
     ) -> OicResult<ProtocolStep> {
         self.start_user_session(session_id, key_id, payload, participants, user, ledger, signer_generation)
+    }
+
+    /// `X_u` of a user registered with [`FrostEd25519Provider::register_user`]
+    /// under `network_key_id`; `NotFound` otherwise, `UnsupportedCapability`
+    /// for a scheme other than `Ed25519Pure`.
+    fn user_address_key(&self, network_key_id: &KeyId, user: &UserKeyId) -> OicResult<PublicKey> {
+        self.registered_address_key(network_key_id, user)
     }
 
     fn advance_protocol(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {

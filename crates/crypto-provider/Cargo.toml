@@ -11,3 +11,4 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
+bs58 = { workspace = true }

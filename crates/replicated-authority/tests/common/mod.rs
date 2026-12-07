@@ -476,6 +476,7 @@ impl Committee {
                 address: format!("127.0.0.1:{}", 18000 + i).parse().unwrap(),
                 peer_class: PeerClass::Primary,
                 participant_keys: BTreeMap::new(),
+                required_attestation: None,
                 approved_build_hashes: vec![],
                 signer_instance_generation: Epoch(0),
             })

@@ -12,6 +12,16 @@
 //! directory. A signer core loads the key from its store at every later
 //! start and verifies the new enrollment when it next opens.
 //!
+//! When the roster requires attestation of a signer (`provision
+//! --tee-measurement`), the ceremony first checks that signer's attestation
+//! document with the root its operator pins (`--tee-root-certificate`,
+//! default the AWS Nitro Enclaves Root-G1 certificate), independently of the
+//! root the signer's own `node.json` names, and refuses to open the ceremony
+//! when any signer fails: an unapproved or debug image is dealt no share
+//! (RFC 0001 A38). In this development topology it reads each document from
+//! the signer's directory on the same machine; across real domains it would
+//! fetch it from the node.
+//!
 //! Development honesty: the admin keys come from `admin-ceremony/` only
 //! because `provision` generated this topology on one machine. In production
 //! each administrator signs the enrollment with their own credential.
@@ -53,9 +63,14 @@ pub fn chain_key_epoch(roster: &SignedRoster) -> OicResult<Epoch> {
 /// ceremony (an equivocating peer, a dealing that does not decrypt, or
 /// disagreeing results), the `budget` passes, or the cores report different
 /// descriptors. `roots.bin` is replaced only after every core completed.
-/// The real-process test `provisioned_topology_converges_across_real_processes`
-/// runs it between first convergence and the loss drills.
-pub fn generate(base: &Path, now: UnixSeconds, budget: Duration) -> OicResult<KeyDescriptor> {
+/// Before anything else, every signer the roster requires attestation of
+/// must pass `files::check_attestation` with `verifier` (`PeerNotAdmitted`
+/// otherwise). The real-process test
+/// `provisioned_topology_converges_across_real_processes` runs it between
+/// first convergence and the loss drills;
+/// `token_sealed_and_attested_topology_generates_its_key` runs it with
+/// token-sealed shares and attestation.
+pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn oic_tee_attestation::AttestationVerifier) -> OicResult<KeyDescriptor> {
     let signers: Vec<std::path::PathBuf> = (0..crate::provision::SIGNERS).map(|i| base.join(format!("node-{i}"))).collect();
     for dir in &signers {
         if files::read_config(dir)?.role != Role::Signer {
@@ -63,6 +78,26 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration) -> OicResult<Ke
         }
     }
     let roster: SignedRoster = files::read_canonical(&signers[0], "roster.bin")?;
+    // Check the administrators' signatures before trusting the roster's
+    // attestation requirements, exactly as `corerun` does before opening a
+    // core: an edited roster.bin cannot switch the attestation gate off.
+    let previous: Option<SignedRoster> =
+        signers[0].join("roster-previous.bin").exists().then(|| files::read_canonical(&signers[0], "roster-previous.bin")).transpose()?;
+    let (threshold, credentials): (u16, std::collections::BTreeMap<CredentialId, PublicKey>) = files::read_canonical(&signers[0], "admins.bin")?;
+    oic_membership::validate_roster(
+        &roster,
+        &oic_membership::AdminTrust { threshold, credentials },
+        &files::institution(),
+        &files::environment(),
+        previous.as_ref(),
+        now,
+        oic_membership::roster_hash(&roster.body)?,
+    )?;
+    for (index, dir) in signers.iter().enumerate() {
+        if let Some(attested) = files::check_attestation(dir, &files::read_config(dir)?, &roster, &files::node_id(index), verifier, now)? {
+            println!("node-{index} attests approved build {}", attested.build_hash.to_hex());
+        }
+    }
     let committee = roster
         .body
         .committees

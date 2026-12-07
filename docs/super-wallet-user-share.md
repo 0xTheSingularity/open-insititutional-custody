@@ -130,6 +130,61 @@ The full flow runs in
 | 8 | Attributable co-signing: each validator signs its own commitment | round-1 attestation with an Ed25519 identity key; `CoSignRecord` | `co_sign_record_names_each_validator_and_refuses_forgery` |
 | 9 | Delegation: capped agent capability; network delegation only by opt-in | `AgentCapability`, `grant_agent_capability`, `UserShareKey::network_delegation_deal` | `agent_capability_caps_sessions_and_networks`, `network_delegation_is_opt_in` |
 | 10 | Passkey approval of the user-side session, checked with `oic-webauthn` | `PasskeyApprover`, `user_session_approval_hash` | `passkey_assertion_approves_the_user_side_session` (real P-256 assertions) |
+| 11 | Signer, coordinator and signer-net call `start_user_signing_session` for user keys (`sw-user-key/<scheme>/<root>`, user party `sw-user:<root>`) | `user_key_descriptor`, `Signer::load_user_key`, `oic_signer::user_party`, `FrostEd25519UserDriver`, `UserSignerEndpoint`, `SessionControl::OpenUser` | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`, `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` |
+| 12 | No route signs a user key without the user side and its passkey approval | user check in `Signer` step 1, `FrostEd25519UserDriver::check_participants`, `UserSignerEndpoint` + `PasskeyPrompt`, signer-core refuses `Open`/`OpenFinalized` for user keys | the four `ac05_*` tests below |
+| 13 | `CoSignRecord` attestations recorded per issuance | `Issuance::co_sign` (`UserCoSign`) | both `ac04_*` tests verify it against the identity keys |
+| 14 | Per-user validator state sealed at rest, reloaded on restart, resharded on a committee change, fenced against rollback | `FrostEd25519Provider::with_user_state` (oic-at-rest, `ExternalHighWater`) | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_restored_older_user_state_is_refused`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart`, `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` |
+| 15 | Golden vectors for `root_id`, PRF salt, `a_u`, `tau_u` (and `A_u`, `tau_u*G`, `X_u`) | `tests/golden-vectors/vectors/super-wallet.json` | `super_wallet_vectors_match_an_independent_derivation` |
+
+## How the user share is wired into signing
+
+Not audited; never use with real funds.
+
+1. **Key.** A validator loads the network key as before, then
+   `Signer::load_user_key(network_key_id, &UserKeyId)`. The descriptor is
+   `oic_crypto_provider::user_key_descriptor(network, user, X_u)`: key id
+   `sw-user-key/<scheme>/<root>`, public key `X_u`, the network key's
+   committee and threshold, and `recovery_profile`
+   `sw-user-share/v1;network-key=<id>`. The administrative quorum enrolls
+   that descriptor and the wallet at `X_u`.
+2. **Signer.** For a user key, step 1 requires the user party
+   `sw-user:<root>` in the participant set besides at least `threshold`
+   validators. The signer derives the `UserParty` itself
+   (`oic_signer::user_party`): the replay slot from its own adapter's
+   resource claims (`NativeNonceSlot::from_resources`), the operation from
+   the envelope's `operation_family_id`. It then calls
+   `start_user_signing_session`; the one-time record and peer messages use
+   the network key id.
+3. **Coordinator.** `driver_for` picks `FrostEd25519UserDriver` for a user
+   key; it refuses a set without the user party before reservation. The
+   user party is a `UserSignerEndpoint`: it re-runs the policy checks with
+   its own `PolicyVerifier`, asks a `PasskeyPrompt` for an assertion over
+   `user_session_approval_hash` of exactly that session, and claims
+   `(slot, operation)` in the user's own ledger before its share leaves.
+   `Issuance::co_sign` holds the `CoSignRecord` and the signing package.
+4. **Signer network.** The user's public round-1 message reaches each
+   signer-core in `SessionControl::OpenUser`; the core answers with its own
+   round-1 message (`SessionResult::Round1`), which the coordinator passes
+   to the user. Cores exchange round 1 and the signing package among
+   themselves as before, over protocol `frost-ed25519-user/1`. A core
+   refuses `Open` and `OpenFinalized` for a user key.
+5. **State.** `FrostEd25519Provider::with_user_state(path, AtRestKey,
+   high_water)` seals the per-user state (addend shares, retired points,
+   agent caps and their used sessions, escrow shares, pending escrow
+   recoveries) after every change, reloads it at start, and refuses a copy
+   older than the external high-water mark.
+
+## Acceptance criteria (ETO) covered here
+
+| AC | Test | Command |
+|---|---|---|
+| AC4 (in process, 5-of-7) | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process` | `cargo test -p oic-service-coordinator --test user_share` |
+| AC4 (networked, 2-of-3: the harness runs three signer cores) | `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
+| AC5 (api) | `ac05_api_submit_never_signs_a_user_key_without_the_user_side` | `cargo test -p oic-service-api --test http_flow ac05` |
+| AC5 (coordinator) | `ac05_coordinator_refuses_a_user_key_job_without_the_user_party`, `ac05_user_key_job_without_the_passkey_approval_aborts_before_issuance` | `cargo test -p oic-service-coordinator --test user_share` |
+| AC5 (signer) | `ac05_signer_refuses_a_reserved_user_key_envelope_without_the_user_party` | same |
+| AC5 (signer-core over signer-net) | refusal of `Open` inside `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
+| AC20 | `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback`; `ac20_per_user_state_survives_a_restart_sealed_at_rest`; `ac20_restored_older_user_state_is_refused` | `cargo test -p oic-service-coordinator --test user_share`; `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share` |
 
 ## The trait change (exact, additive)
 
@@ -178,8 +233,18 @@ The tests are:
 - `crates/one-time-state-ledger/tests/ledger.rs`:
   `native_nonce_slot_binds_one_operation_and_survives_reopen`. It checks
   the in-memory ledger and the file ledger, including after a reopen.
-- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 18 end-to-end
-  tests. Each nonce rule is shown on each side separately: once with a user
+- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 21 end-to-end
+  tests, including the sealed-state restart, rollback and committee-change
+  tests.
+- `services/coordinator/tests/user_share.rs`: 6 tests through the
+  coordinator and the `Signer` boundary (AC4 5-of-7, AC5, AC20, the
+  operation-level slot binding against a forked authority).
+- `services/signer-net/tests/network.rs`:
+  `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address`.
+- `services/api/tests/http_flow.rs`:
+  `ac05_api_submit_never_signs_a_user_key_without_the_user_side`.
+- `tests/golden-vectors`: `super-wallet.json` and
+  `super_wallet_vectors_match_an_independent_derivation`. Each nonce rule is shown on each side separately: once with a user
   client that lost its records, and once with validators that lost theirs.
 
 They check signatures with `ed25519-dalek` `verify_strict`. They recompute
@@ -222,10 +287,12 @@ Seven mutations of the code were each caught by a test:
     exposes the pending recovery.
   - A user cannot withdraw escrow consent after enrollment.
   - Escrow recovery of a network-delegated user is refused.
-- **Persistence of per-user validator state.** The addend share, retired
-  points, agent caps, and escrow shares live in memory only. The network share is sealed
-  as before. A restarted validator loses rotated or delegated users until
-  their state is sealed and reloaded.
+- **Per-user state rollback needs the mark kept apart.** `with_user_state`
+  detects a restored older copy only when the `ExternalHighWater` mark lives
+  outside the storage that is rolled back (as for the fenced ledger).
+  Rolling back the file and its mark together is not detected locally.
+  `oic-node` does not yet configure `with_user_state` for its cores; the
+  signer-net test harness and the coordinator tests do.
 - **Agent capability lifecycle.** A capability cannot be replaced, so the
   agent cannot raise its own cap. Revoking or lowering it needs a factor the
   agent does not hold, and that is not built. The cap persists across
@@ -254,8 +321,22 @@ Seven mutations of the code were each caught by a test:
   helper.
 - **Departed validators.** `erase_key` clears memory. Sealed copies and
   former committees remain a risk, as ETO's draft states.
-- **Not wired in.** `crates/signer`, `services/coordinator`, and
-  `services/signer-net` do not call `start_user_signing_session` yet. There
-  are no golden vectors for the derivations in `tests/golden-vectors`.
+- **Wiring limits.**
+  - The HTTP API (`services/api`) has no user endpoint and no route that
+    carries a passkey assertion, so it refuses every user-key submit (test
+    `ac05_api_submit_never_signs_a_user_key_without_the_user_side`). User-key
+    signing runs through a coordinator built with a `UserSignerEndpoint`.
+  - The networked test runs user + 2-of-3, because the signer-net harness
+    has three signer cores; 5-of-7 runs in process only.
+  - The D2 (finalized) path refuses user keys at signer-core; a finalized
+    `OpenUser` is not built.
+  - `user_key_descriptor` and the registration are enrolled by the
+    administrative quorum outside these tests; `oic-node` does not yet
+    register users or call `load_user_key`.
+  - A user session's replay slot comes from exactly one adapter resource;
+    transactions that claim several resources (for example several Bitcoin
+    inputs) are refused for user keys.
+  - The user party does not check the release receipt; the validators do,
+    and its share alone signs nothing.
 - **Share-to-stake mapping** and the record format for ETO attestations are
   ETO open question 6.

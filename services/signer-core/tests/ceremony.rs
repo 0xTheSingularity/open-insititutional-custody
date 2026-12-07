@@ -85,6 +85,7 @@ fn roster_with(world: &World, sol: &SolChain, members: &[Member], epoch2: &[Part
             participant_keys: BTreeMap::from([(pid(i as u8 + 1), public(80 + i as u8))]),
             approved_build_hashes: vec![sol.chain.adapter.manifest().verifier_build_hash],
             signer_instance_generation: m.signer.generation(),
+            required_attestation: None,
         })
         .collect();
     nodes.push(Node {
@@ -99,6 +100,7 @@ fn roster_with(world: &World, sol: &SolChain, members: &[Member], epoch2: &[Part
         participant_keys: BTreeMap::new(),
         approved_build_hashes: vec![],
         signer_instance_generation: Epoch(0),
+        required_attestation: None,
     });
     let key_committee = |epoch: u64| Committee {
         committee_id: CommitteeId::unchecked(format!("chain-key-{epoch}")),

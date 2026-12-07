@@ -17,6 +17,7 @@ oic-crypto-provider = { workspace = true }
 # presignature, which is the misuse that feature name warns about.
 cggmp24 = { workspace = true, features = ["insecure-assume-preimage-known"] }
 ed25519-dalek = { workspace = true }
+oic-at-rest = { workspace = true }
 k256 = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }

@@ -66,6 +66,7 @@ fn roster() -> SignedRoster {
             address: format!("127.0.0.1:{}", 9010 + i).parse().unwrap(),
             peer_class: if role == Role::Witness { PeerClass::Secondary } else { PeerClass::Primary },
             participant_keys: BTreeMap::new(),
+            required_attestation: None,
             approved_build_hashes: vec![],
             signer_instance_generation: Epoch(0),
         })

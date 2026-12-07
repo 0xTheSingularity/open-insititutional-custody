@@ -67,6 +67,7 @@ pub fn trust() -> WitnessTrust {
                 PeerClass::Primary
             },
             participant_keys: BTreeMap::new(),
+            required_attestation: None,
             approved_build_hashes: vec![Hash32([42; 32])],
             signer_instance_generation: Epoch(1),
         }

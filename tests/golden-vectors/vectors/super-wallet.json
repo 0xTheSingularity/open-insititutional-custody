@@ -1,0 +1,44 @@
+[
+  {
+    "name": "evm-passkey-prf",
+    "canonical_address": "0x1111111111111111111111111111111111111111",
+    "share_source": "passkey-prf",
+    "share_secret_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+    "root_id_hex": "4c9b299ddf4659432dd77c2877a08c3c4e5f4de101e2e3a337134fce0b4318cc",
+    "prf_salt_hex": "4eb0aefc6f194b43bcc603ec2af05fe07ac663b085e5afef5d56d8e4f1238121",
+    "a_u_hex": "6ab4b6b4722098d9097359c5aef4196d185806277409fd363007a05577721d08",
+    "user_point_hex": "9acd96bb3341546d7d6a1d4e66eab121e8f56b68d95fc78dce22c6eb74229fc6",
+    "tau_u_hex": "b0edde1dbf63e957105b48b73b22f0f8baa81fc6489d3015d565218e7e85e907",
+    "tau_point_hex": "7d4ddaefa1b6e9e2801cab7e3dee9117548ebdd8d8bc38b8f4621f4c35ca68f5",
+    "network_key_hex": "b862409fb5c4c4123df2abf7462b88f041ad36dd6864ce872fd5472be363c5b1",
+    "address_key_hex": "d1cf9a5982289cf07228f079da963058f4530fe0485979ff7bec5133e66e203f"
+  },
+  {
+    "name": "solana-wallet-signature",
+    "canonical_address": "FMUEmtxhU46GzhKF4FW9MLJdQWiLgjiXP9TYRWSrqTpV",
+    "share_source": "wallet-signature",
+    "share_secret_hex": "78a35086244d37d9ad20b145557eb8a756ffdd827eae849ea146e65be6c896b4c4e2be8c038990da8547b80ae8b094dedd8cbb8dd241f74f16f0d3f2d2c49d08",
+    "root_id_hex": "9cf216a210e2463e1edc2d5b0a4db0f0a6eb745dc4df88ebc86780ee733adc2c",
+    "prf_salt_hex": "8bc7451d4b6791ce8cfd301c27a8170c5a5b157271e42c7d0e27ce49bdbbf949",
+    "a_u_hex": "eb41e258c2c24d9bb5ff45d7ac00e2532826b717e0a90a7fa72b13ac1746390f",
+    "user_point_hex": "3963fa71efb2cdf3e10ce3f6ae95d42f68cd6b6ec4b5ab752a6ec9e38e016863",
+    "tau_u_hex": "36d5997f7811c5065b4ecd400defb77307e7461324193b76f769761c50b4d803",
+    "tau_point_hex": "e5a1db52f960369690a2afbe799559108c263a72ed0c52d7d3a28143780ae42c",
+    "network_key_hex": "b862409fb5c4c4123df2abf7462b88f041ad36dd6864ce872fd5472be363c5b1",
+    "address_key_hex": "a88e45f333919fa4ad7073dd09078b8c14db6b5bce7b5335ca870ec04d92a8ed"
+  },
+  {
+    "name": "evm-passkey-prf-2",
+    "canonical_address": "0x52908400098527886e0f7030069857d2e4169ee7",
+    "share_source": "passkey-prf",
+    "share_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "root_id_hex": "f127f02391831e8a764508ae26d8643f0c9092897996cbe8d849797135bfa64e",
+    "prf_salt_hex": "2dab78616bb54bf6c4ea5f2e19e021982f5bfae425fe3fde0a3fdae5e919f4dd",
+    "a_u_hex": "1ea0c92496475dfa2dc5fc04eedeeaa1790d664985f97a9d88757ed436f14d09",
+    "user_point_hex": "b9dc1f2df1c83c6e3810ebc408c87d46cc333cc7e6694f73a428f7e58e4fd2c5",
+    "tau_u_hex": "5e59298096677a62284eb69e1ebf54833da85d9496247105eb943ead50d32507",
+    "tau_point_hex": "7784506f7f6d88146f13e2fc2738b3aa178b5ac5cef2e0101c2a14b195722f97",
+    "network_key_hex": "b862409fb5c4c4123df2abf7462b88f041ad36dd6864ce872fd5472be363c5b1",
+    "address_key_hex": "42aed4a90319edb7b6f9dfc7afa7d12ff1394cb0d1f47a3ce9a54b0c538954ee"
+  }
+]

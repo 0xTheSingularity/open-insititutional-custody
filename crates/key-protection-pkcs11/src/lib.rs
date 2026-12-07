@@ -1,0 +1,279 @@
+//! PKCS#11 key protection (RFC 0001 §7.1: "an HSM may protect wrapping
+//! keys"). A [`Pkcs11KeyProtection`] seals and opens bytes with an AES-256
+//! key that lives in a PKCS#11 token and never leaves it: encryption and
+//! decryption run inside the token (`CKM_AES_GCM`), and the key is generated
+//! there with `CKA_SENSITIVE = true` and `CKA_EXTRACTABLE = false`.
+//!
+//! **Not audited; never use with real funds.** It is tested against SoftHSM2,
+//! a software token that keeps its keys in files on the same machine. SoftHSM2
+//! proves that the code drives a real PKCS#11 module correctly; it gives none
+//! of a hardware token's protection. No hardware HSM has been exercised.
+//!
+//! # How to use it
+//!
+//! 1. Initialize a token with your HSM's own tools (for SoftHSM2:
+//!    `softhsm2-util --init-token --free --label node-0 --so-pin … --pin …`).
+//!    Put the user PIN in a file only its owner can read (mode 0600).
+//! 2. Describe the key with [`Pkcs11Config::with_pin_file`]: the module path
+//!    (for SoftHSM2 on Debian, `/usr/lib/softhsm/libsofthsm2.so`), the token
+//!    label, a key label, and the PIN file.
+//! 3. Once, at provisioning: [`Pkcs11KeyProtection::generate`] creates the
+//!    key in the token. It refuses (`Conflict`) a label that already exists.
+//! 4. At every start: [`Pkcs11KeyProtection::open`] finds the key and
+//!    refuses one that is, or ever was, extractable or not sensitive
+//!    (`CKA_NEVER_EXTRACTABLE`, `CKA_ALWAYS_SENSITIVE`), so a key imported in
+//!    the clear or exported before is not accepted.
+//! 5. Use it as an [`oic_at_rest::KeyProtection`]:
+//!    - Class C stores: `oic_at_rest::AtRestKey::protected(Arc::new(p))`.
+//!    - Signer shares: `FrostEd25519Provider::with_key_protection(participant, Arc::new(p), rng)`
+//!      (and the same constructor on the cggmp24 and development providers).
+//!
+//! Sealed format: `"OICP11G1" ‖ IV (12 bytes, random) ‖ ciphertext ‖ tag (16 bytes)`,
+//! with the caller's AAD authenticated by GCM. IVs are random, so one key
+//! must seal fewer than 2^32 records (NIST SP 800-38D §8.3).
+//!
+//! The module is loaded and `C_Initialize`d once per process and path, and
+//! never finalized, so several handles in one process share it.
+
+use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+use cryptoki::error::{Error as P11Error, RvError};
+use cryptoki::mechanism::aead::GcmParams;
+use cryptoki::mechanism::Mechanism;
+use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
+use cryptoki::session::{Session, UserType};
+use cryptoki::types::AuthPin;
+use oic_at_rest::KeyProtection;
+use oic_domain_types::{ErrorCode, OicError, OicResult};
+use parking_lot::Mutex;
+use rand::RngCore as _;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use zeroize::Zeroizing;
+
+/// Leading bytes of every record a [`Pkcs11KeyProtection`] seals.
+pub const MAGIC: &[u8; 8] = b"OICP11G1";
+const IV_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const KEY_BYTES: u64 = 32;
+
+/// Where a token key is and how to log in to its token.
+///
+/// Build it with [`Pkcs11Config::with_pin_file`] (production) or fill the
+/// fields directly (tests). `Debug` never prints the PIN.
+#[derive(Clone)]
+pub struct Pkcs11Config {
+    /// Path of the token's PKCS#11 module, such as `/usr/lib/softhsm/libsofthsm2.so`.
+    pub module: PathBuf,
+    /// `CKA_LABEL` of the token (`CK_TOKEN_INFO.label`), unique among the module's slots.
+    pub token_label: String,
+    /// `CKA_LABEL` of the AES key inside the token.
+    pub key_label: String,
+    /// The token's user PIN, wiped on drop.
+    pub user_pin: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Pkcs11Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkcs11Config")
+            .field("module", &self.module)
+            .field("token_label", &self.token_label)
+            .field("key_label", &self.key_label)
+            .field("user_pin", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Pkcs11Config {
+    /// A configuration whose user PIN is the content of `pin_file` (one
+    /// trailing newline is ignored). Refuses (`InvalidRequest`) a PIN file
+    /// that group or other may access, or one that is empty.
+    pub fn with_pin_file(module: impl Into<PathBuf>, token_label: impl Into<String>, key_label: impl Into<String>, pin_file: &Path) -> OicResult<Self> {
+        let metadata = std::fs::metadata(pin_file).map_err(|e| OicError::invalid_request(format!("PKCS#11 PIN file unreadable: {}", e.kind())))?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(OicError::invalid_request("PKCS#11 PIN file must not be readable by group or other"));
+        }
+        let bytes = Zeroizing::new(std::fs::read(pin_file).map_err(|e| OicError::invalid_request(format!("PKCS#11 PIN file unreadable: {}", e.kind())))?);
+        let text = std::str::from_utf8(&bytes).map_err(|_| OicError::invalid_request("PKCS#11 PIN file is not UTF-8"))?;
+        let pin = text.strip_suffix('\n').unwrap_or(text);
+        if pin.is_empty() {
+            return Err(OicError::invalid_request("PKCS#11 PIN file is empty"));
+        }
+        Ok(Self { module: module.into(), token_label: token_label.into(), key_label: key_label.into(), user_pin: Zeroizing::new(pin.to_owned()) })
+    }
+}
+
+/// An AES-256-GCM key inside a PKCS#11 token, used through one logged-in
+/// session. Implements [`oic_at_rest::KeyProtection`]; see the crate docs.
+pub struct Pkcs11KeyProtection {
+    session: Mutex<Session>,
+    key: ObjectHandle,
+    description: String,
+}
+
+fn p11(what: &str) -> impl Fn(P11Error) -> OicError + '_ {
+    move |e| OicError::internal(format!("PKCS#11 {what} failed: {e}"))
+}
+
+/// The module at `path`, loaded and initialized once per process.
+fn module(path: &Path) -> OicResult<Pkcs11> {
+    static MODULES: OnceLock<Mutex<BTreeMap<PathBuf, Pkcs11>>> = OnceLock::new();
+    let mut modules = MODULES.get_or_init(Default::default).lock();
+    if let Some(module) = modules.get(path) {
+        return Ok(module.clone());
+    }
+    let module = Pkcs11::new(path).map_err(|e| OicError::invalid_request(format!("PKCS#11 module {} did not load: {e}", path.display())))?;
+    match module.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+        Ok(()) | Err(P11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+        Err(e) => return Err(p11("C_Initialize")(e)),
+    }
+    modules.insert(path.to_path_buf(), module.clone());
+    Ok(module)
+}
+
+/// Open a read-write session on the one token labelled `config.token_label`
+/// and log in as its user.
+fn login(config: &Pkcs11Config) -> OicResult<Session> {
+    let module = module(&config.module)?;
+    let mut matching = Vec::new();
+    for slot in module.get_slots_with_initialized_token().map_err(p11("C_GetSlotList"))? {
+        if module.get_token_info(slot).map_err(p11("C_GetTokenInfo"))?.label() == config.token_label {
+            matching.push(slot);
+        }
+    }
+    let slot = match matching.as_slice() {
+        [slot] => *slot,
+        [] => return Err(OicError::new(ErrorCode::NotFound, format!("no PKCS#11 token labelled {:?}", config.token_label))),
+        _ => return Err(OicError::invalid_request(format!("more than one PKCS#11 token labelled {:?}", config.token_label))),
+    };
+    let session = module.open_rw_session(slot).map_err(p11("C_OpenSession"))?;
+    let pin = AuthPin::from(config.user_pin.as_str().to_owned());
+    match session.login(UserType::User, Some(&pin)) {
+        // The login state is shared by every session of this process on the token.
+        Ok(()) | Err(P11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Ok(session),
+        Err(P11Error::Pkcs11(RvError::PinIncorrect | RvError::PinInvalid | RvError::PinLenRange, _)) => {
+            Err(OicError::invalid_request(format!("PKCS#11 login to token {:?} refused the PIN", config.token_label)))
+        }
+        Err(e) => Err(p11("C_Login")(e)),
+    }
+}
+
+fn key_template(label: &str) -> Vec<Attribute> {
+    vec![Attribute::Class(ObjectClass::SECRET_KEY), Attribute::KeyType(KeyType::AES), Attribute::Label(label.as_bytes().to_vec()), Attribute::Token(true)]
+}
+
+fn description(config: &Pkcs11Config) -> String {
+    format!("pkcs11:token={};key={}", config.token_label, config.key_label)
+}
+
+impl Pkcs11KeyProtection {
+    /// Generate a new AES-256 key labelled `config.key_label` inside the
+    /// token, then open it. The key is persistent (`CKA_TOKEN`), private,
+    /// sensitive, not extractable, and usable only to encrypt and decrypt.
+    /// Refuses (`Conflict`) when the token already holds a key with that label.
+    pub fn generate(config: &Pkcs11Config) -> OicResult<Self> {
+        let session = login(config)?;
+        if !session.find_objects(&key_template(&config.key_label)).map_err(p11("C_FindObjects"))?.is_empty() {
+            return Err(OicError::new(ErrorCode::Conflict, format!("token {:?} already holds a key labelled {:?}", config.token_label, config.key_label)));
+        }
+        let mut template = key_template(&config.key_label);
+        template.extend([
+            Attribute::ValueLen(KEY_BYTES.into()),
+            Attribute::Private(true),
+            Attribute::Sensitive(true),
+            Attribute::Extractable(false),
+            Attribute::Encrypt(true),
+            Attribute::Decrypt(true),
+            Attribute::Wrap(false),
+            Attribute::Unwrap(false),
+            Attribute::Sign(false),
+            Attribute::Verify(false),
+            Attribute::Derive(false),
+        ]);
+        session.generate_key(&Mechanism::AesKeyGen, &template).map_err(p11("C_GenerateKey"))?;
+        drop(session);
+        Self::open(config)
+    }
+
+    /// Find the key labelled `config.key_label` and check that it can never
+    /// have left the token: AES, 32 bytes, `CKA_SENSITIVE` and
+    /// `CKA_ALWAYS_SENSITIVE` true, `CKA_EXTRACTABLE` false and
+    /// `CKA_NEVER_EXTRACTABLE` true, and allowed to encrypt and decrypt.
+    /// Errors: `NotFound` (no token or key), `InvalidRequest` (PIN refused,
+    /// several keys with the label, or a key that fails the checks).
+    pub fn open(config: &Pkcs11Config) -> OicResult<Self> {
+        let session = login(config)?;
+        let key = match session.find_objects(&key_template(&config.key_label)).map_err(p11("C_FindObjects"))?.as_slice() {
+            [key] => *key,
+            [] => return Err(OicError::new(ErrorCode::NotFound, format!("token {:?} holds no AES key labelled {:?}", config.token_label, config.key_label))),
+            _ => return Err(OicError::invalid_request(format!("token {:?} holds several keys labelled {:?}", config.token_label, config.key_label))),
+        };
+        let wanted = [
+            AttributeType::Sensitive,
+            AttributeType::AlwaysSensitive,
+            AttributeType::Extractable,
+            AttributeType::NeverExtractable,
+            AttributeType::Encrypt,
+            AttributeType::Decrypt,
+            AttributeType::ValueLen,
+        ];
+        let mut ok = BTreeMap::new();
+        for attribute in session.get_attributes(key, &wanted).map_err(p11("C_GetAttributeValue"))? {
+            let (name, good) = match attribute {
+                Attribute::Sensitive(v) => ("CKA_SENSITIVE", v),
+                Attribute::AlwaysSensitive(v) => ("CKA_ALWAYS_SENSITIVE", v),
+                Attribute::Extractable(v) => ("CKA_EXTRACTABLE", !v),
+                Attribute::NeverExtractable(v) => ("CKA_NEVER_EXTRACTABLE", v),
+                Attribute::Encrypt(v) => ("CKA_ENCRYPT", v),
+                Attribute::Decrypt(v) => ("CKA_DECRYPT", v),
+                Attribute::ValueLen(v) => ("CKA_VALUE_LEN", u64::from(v) == KEY_BYTES),
+                _ => continue,
+            };
+            ok.insert(name, good);
+        }
+        let failed: Vec<&str> = ["CKA_SENSITIVE", "CKA_ALWAYS_SENSITIVE", "CKA_EXTRACTABLE", "CKA_NEVER_EXTRACTABLE", "CKA_ENCRYPT", "CKA_DECRYPT", "CKA_VALUE_LEN"]
+            .into_iter()
+            .filter(|name| ok.get(name) != Some(&true))
+            .collect();
+        if !failed.is_empty() {
+            return Err(OicError::invalid_request(format!(
+                "key {:?} in token {:?} could leave the token or is not an AES-256 encryption key (failed: {})",
+                config.key_label,
+                config.token_label,
+                failed.join(", ")
+            )));
+        }
+        Ok(Self { session: Mutex::new(session), key, description: description(config) })
+    }
+}
+
+impl KeyProtection for Pkcs11KeyProtection {
+    fn describe(&self) -> String {
+        self.description.clone()
+    }
+
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+        let mut iv = [0u8; IV_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut iv);
+        let mut params_iv = iv;
+        let params = GcmParams::new(&mut params_iv, aad, (TAG_LEN as u64 * 8).into()).map_err(p11("GCM parameters"))?;
+        let ciphertext = self.session.lock().encrypt(&Mechanism::AesGcm(params), self.key, plaintext).map_err(p11("C_Encrypt"))?;
+        if ciphertext.len() != plaintext.len() + TAG_LEN {
+            return Err(OicError::internal("PKCS#11 C_Encrypt returned an unexpected AES-GCM length"));
+        }
+        Ok([MAGIC.as_slice(), &iv, &ciphertext].concat())
+    }
+
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<Vec<u8>>> {
+        let refused = || OicError::new(ErrorCode::RecoveryRequired, format!("record does not open with {} and this context", self.description));
+        let rest = sealed.strip_prefix(MAGIC.as_slice()).ok_or_else(refused)?;
+        if rest.len() < IV_LEN + TAG_LEN {
+            return Err(refused());
+        }
+        let (iv, ciphertext) = rest.split_at(IV_LEN);
+        let mut iv: [u8; IV_LEN] = iv.try_into().map_err(|_| refused())?;
+        let params = GcmParams::new(&mut iv, aad, (TAG_LEN as u64 * 8).into()).map_err(p11("GCM parameters"))?;
+        self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext).map(Zeroizing::new).map_err(|_| refused())
+    }
+}
