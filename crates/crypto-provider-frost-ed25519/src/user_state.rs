@@ -3,9 +3,11 @@
 //! **Not audited; never use with real funds.**
 //!
 //! A validator's super wallet state for each registered user (its share of
-//! the per-user addend, retired user points, the agent capability and how
-//! many sessions it has used, the escrow share and any pending escrow
-//! recovery) is as important as the network share: losing it loses rotated
+//! the per-user addend, retired user points, the agent capability, how
+//! many sessions it has used and whether the backup factor revoked it, the
+//! escrow share and any pending escrow recovery, the sealed backup share and
+//! any pending backup recovery, and a primary rotation held for its delay
+//! with its dealt share) is as important as the network share: losing it loses rotated
 //! users, and an old copy re-enables a retired user share. Turn persistence
 //! on with [`FrostEd25519Provider::with_user_state`]; from then on every
 //! change to that state is written to one sealed file before the call that
@@ -19,7 +21,7 @@
 //! (`oic_one_time_state_ledger::ExternalHighWater`) to its sequence, and a
 //! load below the mark is refused, so restoring an older copy is detected.
 
-use crate::user_share::{EscrowState, UserRecord};
+use crate::user_share::{AgentState, BackupState, EscrowState, PendingRotation, UserRecord};
 use crate::{FrostEd25519Provider, frost_err};
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_crypto_provider::*;
@@ -36,7 +38,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// Purpose label authenticated with every sealed per-user state file.
 pub const USER_STATE_PURPOSE: &str = "OIC/AT_REST/frost-ed25519-user-state/v1";
 /// Format tag inside the sealed per-user state plaintext.
-pub const USER_STATE_FORMAT: &str = "oic-frost-ed25519-user-state/v1";
+pub const USER_STATE_FORMAT: &str = "oic-frost-ed25519-user-state/v2";
 
 pub(crate) type Users = BTreeMap<(KeyId, RootId), UserRecord>;
 
@@ -55,8 +57,36 @@ struct StoredUser {
     view: crate::user_share::UserKeyView,
     addend: Option<Bytes>,
     retired: Vec<Bytes>,
-    agent: Option<(AgentCapability, u32)>,
+    agent: Option<StoredAgent>,
     escrow: Option<StoredEscrow>,
+    backup: Option<StoredBackup>,
+    pending_rotation: Option<StoredRotation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredAgent {
+    capability: AgentCapability,
+    used: u32,
+    revoked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredBackup {
+    factor: RecoveryFactor,
+    exit: ExitAuthority,
+    next_attempt: u64,
+    pending: Option<crate::user_share::PendingRecovery>,
+    point: Bytes,
+    mask_point: Bytes,
+    commitment: Bytes,
+    share: Bytes,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRotation {
+    deal: crate::user_share::UserDealPublic,
+    share: Bytes,
+    ready_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +106,12 @@ impl Drop for StoredUser {
         }
         if let Some(e) = self.escrow.as_mut() {
             e.share.0.zeroize();
+        }
+        if let Some(b) = self.backup.as_mut() {
+            b.share.0.zeroize();
+        }
+        if let Some(p) = self.pending_rotation.as_mut() {
+            p.share.0.zeroize();
         }
     }
 }
@@ -140,12 +176,31 @@ impl UserStateFile {
                     pending: e.pending,
                 }),
             };
+            let backup = match &u.backup {
+                None => None,
+                Some(b) => Some(BackupState {
+                    factor: b.factor,
+                    exit: b.exit,
+                    next_attempt: b.next_attempt,
+                    pending: b.pending,
+                    point: b.point.clone(),
+                    mask_point: b.mask_point.clone(),
+                    commitment: b.commitment.clone(),
+                    share: share32(&b.share)?,
+                }),
+            };
+            let pending_rotation = match &u.pending_rotation {
+                None => None,
+                Some(p) => Some(PendingRotation { deal: p.deal.clone(), share: share32(&p.share)?, ready_at: p.ready_at }),
+            };
             let record = UserRecord {
                 view: u.view.clone(),
                 addend: u.addend.as_ref().map(share32).transpose()?,
                 retired,
-                agent: u.agent.clone(),
+                agent: u.agent.as_ref().map(|a| AgentState { capability: a.capability.clone(), used: a.used, revoked: a.revoked }),
                 escrow,
+                backup,
+                pending_rotation,
             };
             if users.insert((u.network_key_id.clone(), u.view.root_id), record).is_some() {
                 return Err(recovery("duplicate user record"));
@@ -168,7 +223,7 @@ impl UserStateFile {
                     view: r.view.clone(),
                     addend: r.addend.as_ref().map(|a| Bytes(a.to_vec())),
                     retired: r.retired.iter().map(|p| Bytes(p.to_vec())).collect(),
-                    agent: r.agent.clone(),
+                    agent: r.agent.as_ref().map(|a| StoredAgent { capability: a.capability.clone(), used: a.used, revoked: a.revoked }),
                     escrow: r.escrow.as_ref().map(|e| StoredEscrow {
                         consent: e.consent.clone(),
                         point: e.point.clone(),
@@ -177,6 +232,17 @@ impl UserStateFile {
                         next_attempt: e.next_attempt,
                         pending: e.pending,
                     }),
+                    backup: r.backup.as_ref().map(|b| StoredBackup {
+                        factor: b.factor,
+                        exit: b.exit,
+                        next_attempt: b.next_attempt,
+                        pending: b.pending,
+                        point: b.point.clone(),
+                        mask_point: b.mask_point.clone(),
+                        commitment: b.commitment.clone(),
+                        share: Bytes(b.share.to_vec()),
+                    }),
+                    pending_rotation: r.pending_rotation.as_ref().map(|p| StoredRotation { deal: p.deal.clone(), share: Bytes(p.share.to_vec()), ready_at: p.ready_at }),
                 })
                 .collect(),
         };
@@ -222,9 +288,12 @@ impl FrostEd25519Provider {
     /// keep `high_water` outside the storage that holds `path` (for example
     /// `oic_one_time_state_ledger::FileHighWater` on separate storage, or the
     /// authority-backed mark), exactly as for a fenced one-time-state
-    /// ledger. From then on registrations, rotation and delegation deals,
-    /// agent capabilities and their session counts, escrow enrollments,
-    /// requests, cancellations and completions, committee changes
+    /// ledger. From then on registrations, rotation and delegation deals
+    /// (including primary rotations held for their delay and their
+    /// completion), agent capabilities, their session counts, lowering and
+    /// revocation, escrow enrollments, withdrawals, requests, cancellations
+    /// and completions, backup enrollments, requests, cancellations and
+    /// completions, committee changes
     /// ([`FrostEd25519Provider::reshare_receive`]) and
     /// [`FrostEd25519Provider::erase_key`] are written before they return,
     /// each at a sequence one higher than the last, and the mark is raised
