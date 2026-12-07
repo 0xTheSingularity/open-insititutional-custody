@@ -165,7 +165,7 @@ export default function Console() {
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [search, setSearch] = useState("");
-  const [custodyConnected, setCustodyConnected] = useState(false);
+  const [, setCustodyConnected] = useState(false);
   const [custodyRefresh, setCustodyRefresh] = useState(0);
   const demo = data?.mode === "demo";
   const operator = [
@@ -341,13 +341,6 @@ export default function Console() {
               <LockKeyhole className="size-3.5" aria-hidden="true" />
               No signing authority
             </p>
-            <p className="leading-relaxed">
-              {demo
-                ? "Read-only examples. No saving, approvals or fund movement."
-                : custodyConnected
-                  ? "Local test-money proposals and submission. Independent approval stays outside the console."
-                  : "Setup metadata and optional local simulator connection. No approval authority."}
-            </p>
           </div>
         </div>
       </aside>
@@ -464,17 +457,17 @@ export default function Console() {
                   "/search",
                 ].includes(current.href)
                   ? demo
-                    ? "Historical treasury examples. Balances, approvals and chain outcomes are unverified."
-                    : "Local simulator records require the private server handoff. Watch-only imports remain separate from custody enrollment."
+                    ? "Fixed sample records. Nothing here is live."
+                    : "Vaults, transfers and evidence from your local custody stack."
                   : pathname === "/inventory"
                     ? demo
-                      ? "Sample public identifiers. Balances and ownership are not verified."
-                      : "Read-only inventory. Your current custodian keeps control."
+                      ? "Sample public addresses."
+                      : "Public addresses you watch. Your current custodian keeps control."
                     : pathname === "/readiness"
-                      ? "Setup progress is not production permission. Every missing control stays visible."
+                      ? "What must be verified before real funds."
                       : demo
-                        ? "Sample setup and administration requirements. No custody service is connected."
-                        : "A local test workspace today. Independently verified custody before real funds."}
+                        ? "Sample setup and administration."
+                        : "Name the workspace, import addresses, send a test transfer."}
               </p>
             </div>
             <Button
@@ -484,7 +477,7 @@ export default function Console() {
               disabled={busy}
             >
               <RotateCw aria-hidden="true" />
-              {demo ? "Reload sample data" : "Reload saved state"}
+              Reload
             </Button>
           </div>
           {demo && (
@@ -523,7 +516,7 @@ export default function Console() {
               <LockKeyhole aria-hidden="true" />
               <AlertTitle>Last-known state; actions are paused.</AlertTitle>
               <AlertDescription>
-                {demo ? "Reload sample data" : "Reload saved state"} to
+                Reload to
                 establish the latest outcome. Unsaved CSV content is not stored.
               </AlertDescription>
             </Alert>
@@ -685,10 +678,7 @@ export default function Console() {
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                  <span className="flex items-center gap-2">
-                    <ShieldCheck className="size-4" aria-hidden="true" />
-                    No private keys. No implicit approval authority.
-                  </span>
+                  <span>No private keys or approval authority in this console.</span>
                 </span>
                 <span>
                   {demo
