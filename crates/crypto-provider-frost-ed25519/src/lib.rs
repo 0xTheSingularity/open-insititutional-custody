@@ -265,13 +265,13 @@ struct DkgRound2 {
 
 /// One running ceremony per key and instance: a DKG, a refresh (same
 /// round shapes, zero-constant polynomial) or a repair helper's state.
-/// A refresh also carries the key epoch round 1 validated (its source)
-/// and the token of the run that started it.
+/// A refresh also carries the loaded share set round 1 validated (its
+/// source) and the token of the run that started it.
 enum DkgState {
     Round1(DkgRound1),
     Round2(DkgRound2),
-    RefreshRound1(DkgRound1, Epoch, CeremonyRun),
-    RefreshRound2(DkgRound2, Epoch, CeremonyRun),
+    RefreshRound1(DkgRound1, RefreshSource, CeremonyRun),
+    RefreshRound2(DkgRound2, RefreshSource, CeremonyRun),
     Repair(refresh::RepairHelper),
 }
 
@@ -290,13 +290,24 @@ impl Drop for DkgState {
     }
 }
 
+/// The loaded share set a refresh re-shares: its epoch and public key
+/// package. Round 3 and the install refuse any other share set, even at
+/// the same epoch (an erased, unbound DKG output replaced by another).
+#[derive(Clone)]
+struct RefreshSource {
+    epoch: Epoch,
+    package: PublicKeyPackage,
+}
+
 /// A refresh output waiting to load: its new epoch, the loaded epoch it
 /// re-shared (`None` when only signer-core's staged copy is known, after a
-/// restart), and the run that produced it.
-#[derive(Clone, Copy)]
+/// restart) and that epoch's public key package, and the run that
+/// produced it.
+#[derive(Clone)]
 struct PendingRefresh {
     epoch: Epoch,
     source: Option<Epoch>,
+    source_package: Option<PublicKeyPackage>,
     run: CeremonyRun,
 }
 
@@ -314,8 +325,11 @@ pub struct FrostEd25519Provider {
     identity: Mutex<Option<ed25519_dalek::SigningKey>>,
     peer_identities: Mutex<BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>>,
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
-    /// Highest key epoch ever installed per key: an older epoch (a share a
-    /// refresh retired) is never installed again, even after `erase_key`.
+    /// Highest key epoch ever loaded per key with `load_share` (or received
+    /// in a committee change): an older epoch (a share a refresh retired) is
+    /// never installed again, even after `erase_key`. A DKG output does not
+    /// raise it until a signer loads it, so an aborted DKG never retires
+    /// the confirmed epoch.
     key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
     /// Descriptor and public key package last installed at the floor epoch,
     /// kept after `erase_key` like the floor: a reload at that epoch must
@@ -521,8 +535,8 @@ impl FrostEd25519Provider {
         }
         {
             let mut floor = self.key_floor.lock();
-            let current = floor.entry(descriptor.key_id.clone()).or_default();
-            if descriptor.key_epoch < *current {
+            let current = floor.get(&descriptor.key_id).copied().unwrap_or_default();
+            if descriptor.key_epoch < current {
                 return Err(OicError::resource_conflict(format!(
                     "epoch {} of key {} was retired by epoch {current}; an older share is never loaded again",
                     descriptor.key_epoch, descriptor.key_id
@@ -531,17 +545,9 @@ impl FrostEd25519Provider {
             // `refresh_pending` stays held across the key swap, so a deal
             // that checks the freeze sees either the marker or the new key.
             let mut pending = self.refresh_pending.lock();
-            if let Some(p) = pending.get(&descriptor.key_id) {
-                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != *current) {
-                    return Err(OicError::resource_conflict(format!(
-                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {current} was loaded since; abort it and refresh again",
-                        p.epoch, p.source
-                    )));
-                }
-            }
             // The floor epoch keeps its share set even after `erase_key`.
             let mut material = self.floor_material.lock();
-            if descriptor.key_epoch == *current {
+            if descriptor.key_epoch == current {
                 if let Some((d, p)) = material.get(&descriptor.key_id).filter(|(d, _)| d.key_epoch == descriptor.key_epoch) {
                     if d != descriptor || *p != pkp_bytes {
                         return Err(OicError::resource_conflict(format!(
@@ -552,6 +558,33 @@ impl FrostEd25519Provider {
                 }
             }
             let mut keys = self.keys.lock();
+            // The epoch a refresh output would replace: the loaded one, or
+            // the floor once the key was erased.
+            let loaded = keys.get(&descriptor.key_id).map_or(current, |k| k.descriptor.key_epoch);
+            if let Some(p) = pending.get(&descriptor.key_id) {
+                if p.epoch == descriptor.key_epoch && p.source.is_some_and(|s| s != loaded) {
+                    return Err(OicError::resource_conflict(format!(
+                        "the refresh to epoch {} re-shared epoch {:?}, but epoch {loaded} is loaded now; abort it and refresh again",
+                        p.epoch, p.source
+                    )));
+                }
+            }
+            // A DKG output never replaces a loaded share: an aborted DKG
+            // must leave the confirmed epoch (and its floor) usable. Erase
+            // the key first, or refresh it instead.
+            if !bind && keys.get(&descriptor.key_id).is_some_and(|k| k.descriptor.key_epoch != descriptor.key_epoch) {
+                return Err(OicError::resource_conflict(format!("key {} is already loaded; a DKG never replaces it", descriptor.key_id)));
+            }
+            // A refresh output installs only over the share set it re-shared.
+            let source_package = pending.get(&descriptor.key_id).filter(|p| p.epoch == descriptor.key_epoch).and_then(|p| p.source_package.as_ref());
+            if let (Some(source), Some(k)) = (source_package, keys.get(&descriptor.key_id)) {
+                if k.descriptor.key_epoch < descriptor.key_epoch && k.public_key_package != *source {
+                    return Err(OicError::resource_conflict(format!(
+                        "the refresh to epoch {} re-shared another share set of key {} than the loaded one; abort it and refresh again",
+                        descriptor.key_epoch, descriptor.key_id
+                    )));
+                }
+            }
             // One share set per installed epoch: an exact reload is fine,
             // other material at the same epoch (a second refresh's output)
             // would split this validator from its peers.
@@ -563,8 +596,8 @@ impl FrostEd25519Provider {
                     )));
                 }
             }
-            *current = descriptor.key_epoch;
             if bind {
+                floor.insert(descriptor.key_id.clone(), descriptor.key_epoch);
                 material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
             }
             keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
@@ -601,6 +634,9 @@ impl FrostEd25519Provider {
         self.validate_ceremony(ceremony)?;
         if !ceremony.participants.contains(&self.participant) {
             return Err(OicError::scope("this participant is not in the ceremony"));
+        }
+        if self.keys.lock().contains_key(&ceremony.key_id) {
+            return Err(OicError::resource_conflict(format!("key {} is already loaded; erase it before a new DKG, or refresh it", ceremony.key_id)));
         }
         let mut dkg_states = self.dkg.lock();
         if dkg_states.contains_key(&ceremony.key_id) {
@@ -707,6 +743,19 @@ impl FrostEd25519Provider {
         let _users = self.users.lock();
         self.refresh_pending.lock().remove(key_id);
         self.dkg.lock().remove(key_id).is_some()
+    }
+
+    /// Drop this participant's in-progress DKG for `key_id` and nothing
+    /// else: a refresh's round state, its pending output and a staged
+    /// refresh's deal freeze stay. Use it to clean up a DKG run (signer-core
+    /// does on a DKG abort); returns whether a DKG round state was removed.
+    pub fn abort_keygen(&self, key_id: &KeyId) -> bool {
+        let mut states = self.dkg.lock();
+        let ours = matches!(states.get(key_id), Some(DkgState::Round1(_) | DkgState::Round2(_)));
+        if ours {
+            states.remove(key_id);
+        }
+        ours
     }
 
     /// Refuse a session whose key epoch is no longer the loaded one

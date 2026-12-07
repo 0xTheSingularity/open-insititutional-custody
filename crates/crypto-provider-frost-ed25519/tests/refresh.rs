@@ -693,3 +693,30 @@ fn erased_dkg_output_does_not_block_a_new_dkg_at_the_same_epoch() {
     }
     run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 1)).unwrap();
 }
+
+/// How to: check that a DKG never starts over a loaded key, so an aborted
+/// DKG cannot retire the epoch the signer serves. Erase the key first.
+#[test]
+fn a33_dkg_refuses_a_loaded_key() {
+    let (vs, dkg) = network();
+    vs[0].load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).unwrap();
+    let err = vs[0].dkg_part1(&ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+    vs[0].load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).unwrap();
+}
+
+/// How to: check that refresh round 3 re-shares only the share set round 1
+/// checked: if that unbound DKG output is erased and another share set of
+/// the same epoch loads, round 3 refuses.
+#[test]
+fn a33_refresh_is_bound_to_its_source_share_set() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let ws: Vec<FrostEd25519Provider> = ["v1", "v2", "v3"].iter().enumerate().map(|(i, n)| instance(n, 90 + i as u64)).collect();
+    let other = run_dkg(&ws.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 1)).unwrap();
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2));
+    vs[0].erase_key(&key).unwrap();
+    vs[0].load_share(&other.descriptor, &pid("v1"), sealed(&other, "v1")).unwrap();
+    let err = vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict);
+}

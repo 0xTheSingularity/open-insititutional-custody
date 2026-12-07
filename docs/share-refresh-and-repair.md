@@ -37,9 +37,17 @@ commitment. A refreshed member:
   share would still load into a fresh instance (see "What is still open");
 - keeps its newest epoch bound to the share set it loaded with
   `load_share`, also after `erase_key`: other share material at that epoch →
-  `ResourceConflict`, an exact reload is accepted. A DKG output that no core
-  stored does not bind its epoch: signer-core erases it when the DKG aborts,
-  so the DKG can be run again at the same epoch;
+  `ResourceConflict`, an exact reload is accepted. A DKG output that was
+  neither stored nor loaded (with `load_share` or `Signer::load_key`) does
+  not bind its epoch: signer-core erases it when the DKG aborts, so the DKG
+  can be run again at the same epoch. A DKG never starts while a key is
+  loaded (`ResourceConflict`; erase it first, or refresh it), and a DKG
+  output raises the retirement floor only once a signer loads it, so an
+  aborted DKG never retires the epoch the signer serves, also after
+  `erase_key`;
+- re-shares only the share set refresh round 1 checked: if another share
+  set of that epoch loads before round 3 or before the install, the refresh
+  is refused (`ResourceConflict`);
 - aborts its open sessions on the old epoch;
 - refuses a removed member as a signing peer, and a stolen old share does
   not combine with new ones (aggregation names the culprit and returns no
@@ -173,24 +181,37 @@ cargo test -p oic-service-signer-core --test ceremony
   share and keeps per-user deals frozen on that core; a restarted core
   re-freezes them when `with_ceremonies` finds a `.staged` directory.
   To recover:
-  1. Find out where every member stands. A member has moved to the new
-     epoch if it reports `Complete`, or if it published that epoch under
-     its key store or loaded it (its completion journal can fail after
-     both, so `Aborted` alone does not mean it stayed behind).
-  2. On each member that has not moved, wait until its own ceremony is no
+  1. Find out where every member stands. Publishing and loading are two
+     steps, so check both:
+     - *moved*: its signer serves the new epoch (it reports `Complete`, or
+       `Signer::loaded_key` returns the new descriptor). Its completion
+       journal can fail after that, so `Aborted` alone does not mean it
+       stayed behind.
+     - *published, not loaded*: the new epoch directory exists under its key
+       store but its signer still serves the old epoch (`Signer::load_key`
+       failed, or it crashed in between). Treat it as not moved in step 2
+       and resume it in step 3; it counts as moved for step 4, so never
+       discard on any member while one is in this state.
+     - *staged*: only `<epoch dir>.staged` exists.
+  2. On each member whose signer has not loaded the new epoch, wait until its own ceremony is no
      longer `Running` (it aborts at the deadline; `resume_refresh` returns
      `Conflict` until then). After a restart, load the old epoch with
      `Signer::load_key` from its stored descriptor and share *before*
      calling `with_ceremonies`, as `oic-node` does: its startup scan keeps
      deals frozen for a published newer epoch only when it can read the
      loaded key.
-  3. If any member moved, call `SignerCore::resume_refresh(key_id, epoch)`
-     there. It refuses (`UnsupportedCapability`) if per-user secret shares
+  3. If any member moved or published, call
+     `SignerCore::resume_refresh(key_id, epoch)` on every member whose signer
+     has not loaded the new epoch (staged or published). It refuses (`UnsupportedCapability`) if per-user secret shares
      exist, publishes and loads the staged share, erases the replaced epoch
      and journals `signer.refresh_resumed`. If it fails after publishing,
-     calling it again finishes from the published copy. Test:
+     calling it again finishes from the published copy. If the provider
+     refuses the share itself (for example a same-group epoch loaded since
+     the refresh started, so it re-shared another epoch), the call moves it
+     back to staged, so step 4 can still discard it. Tests:
+     `a33_refused_resume_leaves_the_share_staged`,
      `a33_refresh_core_that_misses_the_last_result_resumes`.
-  4. Only when every member has stopped and none moved, call
+  4. Only when every member has stopped and none moved or published, call
      `SignerCore::discard_staged_refresh(key_id, epoch)` on each member to
      delete its staged share and lift its freeze. If it fails on the
      directory sync after deleting, call it again: it syncs and lifts the

@@ -140,6 +140,7 @@ fn roster_with(world: &World, sol: &SolChain, members: &[Member], epoch2: &[Part
         committees: vec![
             key_committee(1),
             key_committee(2),
+            key_committee(3),
             Committee { committee_id: CommitteeId::unchecked("authority"), kind: CommitteeKind::AuthorityD1, members: vec![node_id(4)], threshold: 1 },
         ],
         channel_acl: vec![ChannelSpec {
@@ -327,7 +328,7 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     let refresh = open(&sol, "refresh-1", 2, CeremonyProcedure::Refresh);
     // The new epoch must be a roster committee, exactly as listed.
     let mut unlisted = refresh.clone();
-    unlisted.ceremony.key_epoch = Epoch(3);
+    unlisted.ceremony.key_epoch = Epoch(4);
     assert_eq!(cores[0].core.open_ceremony(unlisted).unwrap_err().code, ErrorCode::PeerNotAdmitted);
     cores[0].core.open_ceremony(refresh.clone()).unwrap();
     let statuses = run(&cores.iter().collect::<Vec<_>>(), &refresh.ceremony_id);
@@ -630,4 +631,123 @@ fn dkg_aborted_after_round_3_can_be_retried_at_the_same_epoch() {
     cores[0].core.open_ceremony(again.clone()).unwrap();
     let statuses = run(&cores.iter().collect::<Vec<_>>(), &again.ceremony_id);
     assert!(statuses.iter().all(|s| matches!(s, Some(CeremonyStatus::Complete(_)))), "{statuses:?}");
+}
+
+/// How to: check that a staged refresh whose source epoch was replaced
+/// stays discardable. node-0 misses every result of a refresh 1 → 3 and
+/// keeps its staged epoch-3 share; a same-group epoch 2 then loads there.
+/// `resume_refresh` must refuse (epoch 3 re-shared epoch 1) and leave the
+/// share staged, so `discard_staged_refresh` removes it.
+#[test]
+fn a33_refused_resume_leaves_the_share_staged() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let key_id = sol.chain.key.key_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "stale")).collect();
+    let refresh = open(&sol, "refresh-to-3", 3, CeremonyProcedure::Refresh);
+    cores[0].core.open_ceremony(refresh.clone()).unwrap();
+    for _ in 0..20 {
+        for from in 0..3 {
+            let mut offset = 0;
+            while let Some(m) = cores[from].core.outbound_at(offset) {
+                offset += 1;
+                let round = SignedPeerMessage::decode_point_to_point(&m.frame, 0, FrameKind::MpcCeremony, MAX_BODY_LEN).unwrap().round();
+                let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+                if !(to == 0 && round == CEREMONY_RESULT) {
+                    let _ = cores[to].core.deliver_ceremony(&node_id(from), &m.frame);
+                }
+            }
+        }
+    }
+    world.clock.advance(400);
+    assert_eq!(cores[0].core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+    // A same-group epoch 2 from a refresh run elsewhere (same sealing keys).
+    let others: Vec<FrostEd25519Provider> =
+        (0..3).map(|i| FrostEd25519Provider::with_os_rng(pid(i as u8 + 1), [0x50 + i as u8; 32]).unwrap()).collect();
+    for (i, o) in others.iter().enumerate() {
+        o.load_share(&sol.chain.key, &pid(i as u8 + 1), share(i)).unwrap();
+    }
+    let mut to2 = open(&sol, "elsewhere", 2, CeremonyProcedure::Refresh).ceremony;
+    to2.participants = sol.chain.key.participants.clone();
+    let epoch2 = oic_crypto_provider_frost_ed25519::run_refresh(&others.iter().collect::<Vec<_>>(), &to2).unwrap();
+    let sealed2 = &epoch2.sealed_shares.iter().find(|(p, _)| *p == pid(1)).unwrap().1;
+    members[0].signer.load_key(&epoch2.descriptor, sealed2).unwrap();
+    assert!(cores[0].core.resume_refresh(&key_id, Epoch(3)).is_err());
+    let (published, _) = ceremony_key_paths(&members[0].keys, &key_id, Epoch(3));
+    assert!(!published.parent().unwrap().exists(), "the refused share is not left published");
+    cores[0].core.discard_staged_refresh(&key_id, Epoch(3)).unwrap();
+}
+
+/// How to: check that a DKG abort keeps a staged refresh's deal freeze. A
+/// restarted core with nothing loaded finds a staged epoch-2 share and
+/// freezes the key; a DKG for the key then times out; the freeze is still
+/// held (lifting it for epoch 2 succeeds only once).
+#[test]
+fn a33_dkg_abort_keeps_a_staged_refresh_frozen() {
+    let world = World::new();
+    let (sol, _) = sol_chain_with_sealed_shares(&world, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, None)).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let mut ahead = sol.chain.key.clone();
+    ahead.key_epoch = Epoch(2);
+    let (published, _) = ceremony_key_paths(&members[0].keys, &ahead.key_id, Epoch(2));
+    let mut staged = published.parent().unwrap().as_os_str().to_owned();
+    staged.push(".staged");
+    std::fs::DirBuilder::new().mode(0o700).create(&staged).unwrap();
+    std::fs::write(PathBuf::from(&staged).join("descriptor.bin"), canonical_bytes(&ahead).unwrap()).unwrap();
+    let c = core(dir.path(), &world, &roster, &admins, 0, &members[0], "dkg-abort");
+    let dkg = open(&sol, "dkg-times-out", 1, CeremonyProcedure::Dkg);
+    c.core.open_ceremony(dkg.clone()).unwrap();
+    world.clock.advance(400);
+    assert_eq!(c.core.ceremony_status(&dkg.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+    assert!(members[0].provider.lift_refresh_freeze(&ahead.key_id, Epoch(2)), "the staged refresh's freeze survived the DKG abort");
+}
+
+/// How to: check that an aborted DKG never retires the confirmed epoch in
+/// the erase-first case. Every core loads epoch 1, its provider share is
+/// erased (the signer keeps its descriptor), a DKG at epoch 2 derives its
+/// shares but loses every result and aborts; epoch 1 then reloads.
+#[test]
+fn aborted_dkg_after_erase_key_leaves_the_confirmed_epoch_loadable() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let key_id = sol.chain.key.key_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let share = |i: usize| &sealed.iter().find(|(p, _)| *p == pid(i as u8 + 1)).unwrap().1;
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(share(i)))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "erase-dkg")).collect();
+    for m in &members {
+        m.provider.erase_key(&key_id).unwrap();
+    }
+    let dkg = open(&sol, "dkg-after-erase", 2, CeremonyProcedure::Dkg);
+    cores[0].core.open_ceremony(dkg.clone()).unwrap();
+    for _ in 0..20 {
+        for from in 0..3 {
+            let mut offset = 0;
+            while let Some(m) = cores[from].core.outbound_at(offset) {
+                offset += 1;
+                let round = SignedPeerMessage::decode_point_to_point(&m.frame, 0, FrameKind::MpcCeremony, MAX_BODY_LEN).unwrap().round();
+                let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+                if round != CEREMONY_RESULT {
+                    let _ = cores[to].core.deliver_ceremony(&node_id(from), &m.frame);
+                }
+            }
+        }
+    }
+    assert!(members.iter().all(|m| m.provider.key_descriptor(&key_id).is_ok_and(|d| d.key_epoch == Epoch(2))), "round 3 ran everywhere");
+    world.clock.advance(400);
+    for (i, (c, m)) in cores.iter().zip(&members).enumerate() {
+        assert_eq!(c.core.ceremony_status(&dkg.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+        m.signer.load_key(&sol.chain.key, share(i)).unwrap();
+        assert_eq!(m.provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
+    }
 }

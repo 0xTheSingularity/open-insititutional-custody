@@ -515,7 +515,19 @@ impl SignerCore {
         } else {
             publish_staged(&keys.key_store, key_id, key_epoch)?;
         }
-        self.signer.load_key(&descriptor, &sealed)?;
+        if let Err(error) = self.signer.load_key(&descriptor, &sealed) {
+            // The provider refused the share (for example its refresh
+            // re-shared another epoch than the loaded one): move it back to
+            // staged, so `discard_staged_refresh` can still remove it and
+            // lift its freeze. A share the provider took stays published
+            // for the exact-reload retry.
+            if keys.provider.key_descriptor(key_id).ok().as_ref() != Some(&descriptor) {
+                let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
+                std::fs::rename(dir, staged_key_dir(&keys.key_store, key_id, key_epoch)).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                sync_dir(&keys.key_store)?;
+            }
+            return Err(error);
+        }
         erase_stored_key(&keys.key_store, key_id, loaded)?;
         self.journal(
             "signer.refresh_resumed",
@@ -982,7 +994,8 @@ impl SignerCore {
         let key_id = &ceremony.open.ceremony.key_id;
         match (&ceremony.open.procedure, ceremony.run) {
             (CeremonyProcedure::Dkg, _) => {
-                keys.provider.dkg_abort(key_id);
+                // DKG state only: a staged refresh's freeze stays.
+                keys.provider.abort_keygen(key_id);
                 if let Some(derived) = &ceremony.derived {
                     let descriptor = &derived.result.descriptor;
                     let stored = ceremony_key_paths(&keys.key_store, key_id, descriptor.key_epoch).0.exists();
