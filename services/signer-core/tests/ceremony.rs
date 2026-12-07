@@ -527,15 +527,19 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     assert_eq!(still.code, ErrorCode::ResourceConflict, "a repair abort keeps the staged refresh's freeze");
     // A core with nothing staged has nothing to resume.
     assert_eq!(cores[0].core.resume_refresh(&key_id, Epoch(2)).unwrap_err().code, ErrorCode::NotFound);
-    // node-1's provider takes epoch 2 but its signer does not (as when
-    // `Signer::load_key` fails after `load_share`): the resume still
-    // finishes, as an exact reload.
+    // node-1 published epoch 2 and its provider took it, but its signer did
+    // not (as when `Signer::load_key` fails after `load_share`). The install
+    // lifted the freeze, so a user deal lands on epoch 2 before the retry;
+    // the resume still finishes from the published copy, as an exact reload.
     let (descriptor_path, share_path) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
     let mut staged = descriptor_path.parent().unwrap().as_os_str().to_owned();
     staged.push(".staged");
-    let staged = std::path::PathBuf::from(staged);
-    let staged_share = Bytes(std::fs::read(staged.join(share_path.file_name().unwrap())).unwrap());
-    members[1].provider.load_share(&new, &pid(2), &staged_share).unwrap();
+    std::fs::rename(&staged, descriptor_path.parent().unwrap()).unwrap();
+    let published_share = Bytes(std::fs::read(&share_path).unwrap());
+    members[1].provider.load_share(&new, &pid(2), &published_share).unwrap();
+    let moved = members[1].provider.user_view(&key_id, &root).unwrap();
+    let late = user.rotation_deal(&next, &moved, &mut rng).unwrap();
+    members[1].provider.accept_user_deal(&key_id, &late.public, &late.shares[&pid(2)]).unwrap();
     assert_eq!(cores[1].core.resume_refresh(&key_id, Epoch(2)).unwrap(), new);
     assert_eq!(members[1].signer.loaded_key(&key_id).unwrap().key_epoch, Epoch(2));
     assert_eq!(members[1].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
@@ -585,4 +589,45 @@ fn a33_startup_scan_ignores_leftover_staging_directories() {
     std::fs::rename(&stray, &staged).unwrap();
     let _again = core(dir.path(), &world, &roster, &admins, 0, &members[0], "scan-2");
     assert_eq!(members[0].provider.refresh_part1(&refresh).unwrap_err().code, ErrorCode::ResourceConflict);
+}
+
+/// How to: check that a DKG whose cores derived their shares but never
+/// stored them (every result lost, so all abort at the deadline) can be run
+/// again at the same epoch: the abort erases the unconfirmed share and the
+/// provider keeps no epoch binding for it.
+#[test]
+fn dkg_aborted_after_round_3_can_be_retried_at_the_same_epoch() {
+    let world = World::new();
+    let (sol, _) = sol_chain_with_sealed_shares(&world, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, None)).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "dkg-retry")).collect();
+    let first = open(&sol, "dkg-lost-results", 1, CeremonyProcedure::Dkg);
+    cores[0].core.open_ceremony(first.clone()).unwrap();
+    for _ in 0..20 {
+        for from in 0..3 {
+            let mut offset = 0;
+            while let Some(m) = cores[from].core.outbound_at(offset) {
+                offset += 1;
+                let round = SignedPeerMessage::decode_point_to_point(&m.frame, 0, FrameKind::MpcCeremony, MAX_BODY_LEN).unwrap().round();
+                let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+                if round != CEREMONY_RESULT {
+                    let _ = cores[to].core.deliver_ceremony(&node_id(from), &m.frame);
+                }
+            }
+        }
+    }
+    let key_id = &sol.chain.key.key_id;
+    assert!(members.iter().all(|m| m.provider.key_descriptor(key_id).is_ok()), "round 3 ran everywhere");
+    world.clock.advance(400);
+    for c in &cores {
+        assert_eq!(c.core.ceremony_status(&first.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+    }
+    let mut again = open(&sol, "dkg-retry", 1, CeremonyProcedure::Dkg);
+    again.deadline = UnixSeconds(NOW + 700);
+    cores[0].core.open_ceremony(again.clone()).unwrap();
+    let statuses = run(&cores.iter().collect::<Vec<_>>(), &again.ceremony_id);
+    assert!(statuses.iter().all(|s| matches!(s, Some(CeremonyStatus::Complete(_)))), "{statuses:?}");
 }

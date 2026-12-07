@@ -3002,7 +3002,7 @@ impl FrostEd25519Provider {
 
         let descriptor = Self::descriptor_for(ceremony, &pkp)?;
         let sealed = self.seal_share(&ceremony.key_id, ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp, false)?;
+        self.install(&descriptor, kp, pkp, false, true)?;
         self.update_users(|users| {
             users.retain(|(k, _), _| *k != ceremony.key_id);
             for (root, rec) in records {

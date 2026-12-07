@@ -680,3 +680,16 @@ fn a33_stale_run_cannot_advance_a_new_run() {
     assert_eq!(vs[0].refresh_source_epoch(&key), Some(Epoch(1)), "run B is untouched");
     assert!(vs[0].abort_refresh(&key, b));
 }
+
+/// How to: check that a DKG output that was never loaded through
+/// `load_share` does not bind its epoch: after `erase_key` a new DKG at the
+/// same epoch installs. A share loaded through `load_share` stays bound
+/// (`a33_installed_epoch_refuses_other_share_material`).
+#[test]
+fn erased_dkg_output_does_not_block_a_new_dkg_at_the_same_epoch() {
+    let (vs, _first) = network();
+    for v in &vs {
+        v.erase_key(&KeyId::unchecked("key-sol")).unwrap();
+    }
+    run_dkg(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 1)).unwrap();
+}

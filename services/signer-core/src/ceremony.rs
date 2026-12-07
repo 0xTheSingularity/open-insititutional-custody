@@ -500,8 +500,14 @@ impl SignerCore {
         }
         let sealed = Bytes(sealed);
         // Deals were frozen since this core staged; refuse if per-user
-        // secrets exist anyway (the refresh did not re-deal them).
-        keys.provider.check_refresh_install(key_id)?;
+        // secrets exist anyway (the refresh did not re-deal them). Skip it
+        // when the provider already holds exactly this epoch (a `load_key`
+        // that failed after `load_share`): that install passed the check
+        // and lifted the freeze, deals since were made for this epoch, and
+        // the retry is an exact reload.
+        if current != descriptor {
+            keys.provider.check_refresh_install(key_id)?;
+        }
         if published {
             // An earlier call may have failed on this very sync: make the
             // new directory entry durable before the old share is retired.
@@ -799,7 +805,7 @@ impl SignerCore {
             self.journal("signer.ceremony_opened", BTreeMap::from([("ceremony".into(), domain_hash("OIC/CEREMONY_OPEN/v1", &ceremony.open)?)]), Epoch(0))
         })();
         if let Err(error) = queued {
-            Self::abort_provider_state(keys, &ceremony);
+            self.abort_provider_state(keys, &ceremony);
             return Err(error);
         }
         state.ceremonies.insert(ceremony.open.ceremony_id.clone(), ceremony);
@@ -968,12 +974,24 @@ impl SignerCore {
     /// Drop only this ceremony's provider state: a DKG by key id, a refresh
     /// or a repair helper by its run token, a repair target none (it holds
     /// no round state). So aborting a repair never lifts the deal freeze a
-    /// staged refresh of the same key holds.
-    fn abort_provider_state(keys: &CeremonyKeys, ceremony: &Ceremony) {
+    /// staged refresh of the same key holds. A DKG that derived its share
+    /// (round 3 installed it in the provider) but neither stored nor loaded
+    /// it into the signer also erases that unconfirmed share, so a new DKG
+    /// for the same epoch can run.
+    fn abort_provider_state(&self, keys: &CeremonyKeys, ceremony: &Ceremony) {
         let key_id = &ceremony.open.ceremony.key_id;
         match (&ceremony.open.procedure, ceremony.run) {
             (CeremonyProcedure::Dkg, _) => {
                 keys.provider.dkg_abort(key_id);
+                if let Some(derived) = &ceremony.derived {
+                    let descriptor = &derived.result.descriptor;
+                    let stored = ceremony_key_paths(&keys.key_store, key_id, descriptor.key_epoch).0.exists();
+                    let unconfirmed = keys.provider.key_descriptor(key_id).is_ok_and(|d| d == *descriptor)
+                        && self.signer.loaded_key(key_id).is_none_or(|d| d.key_epoch < descriptor.key_epoch);
+                    if !stored && unconfirmed {
+                        let _ = keys.provider.erase_key(key_id);
+                    }
+                }
             }
             (CeremonyProcedure::Refresh, Some(run)) => {
                 keys.provider.abort_refresh(key_id, run);
@@ -992,7 +1010,7 @@ impl SignerCore {
             // install it. `discard_staged_refresh` lifts it.
             let staged = ceremony.open.procedure == CeremonyProcedure::Refresh && ceremony.derived.is_some();
             if !staged {
-                Self::abort_provider_state(keys, ceremony);
+                self.abort_provider_state(keys, ceremony);
             }
             ceremony.status = CeremonyStatus::Aborted;
         }

@@ -468,7 +468,19 @@ impl FrostEd25519Provider {
     /// the key, which only a committee change re-deals (so `load_share`
     /// passes `true`, `reshare_receive` `false`): an aborted refresh's
     /// output then never installs over deals made after the abort.
-    fn install(&self, descriptor: &KeyDescriptor, key_package: KeyPackage, public_key_package: PublicKeyPackage, check_users: bool) -> OicResult<()> {
+    ///
+    /// `bind`: record this share set as the floor epoch's material, which
+    /// survives `erase_key`. `load_share` binds (the share is stored or
+    /// loaded by a signer); `dkg_part3` does not, so a DKG output that no
+    /// core stored can be erased and the DKG retried at the same epoch.
+    fn install(
+        &self,
+        descriptor: &KeyDescriptor,
+        key_package: KeyPackage,
+        public_key_package: PublicKeyPackage,
+        check_users: bool,
+        bind: bool,
+    ) -> OicResult<()> {
         if *key_package.identifier() != self.identifier {
             return Err(OicError::scope("key package identifier is not this participant"));
         }
@@ -530,7 +542,7 @@ impl FrostEd25519Provider {
             // The floor epoch keeps its share set even after `erase_key`.
             let mut material = self.floor_material.lock();
             if descriptor.key_epoch == *current {
-                if let Some((d, p)) = material.get(&descriptor.key_id) {
+                if let Some((d, p)) = material.get(&descriptor.key_id).filter(|(d, _)| d.key_epoch == descriptor.key_epoch) {
                     if d != descriptor || *p != pkp_bytes {
                         return Err(OicError::resource_conflict(format!(
                             "epoch {} of key {} was installed with other share material",
@@ -552,7 +564,9 @@ impl FrostEd25519Provider {
                 }
             }
             *current = descriptor.key_epoch;
-            material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
+            if bind {
+                material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
+            }
             keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
             pending.retain(|k, p| !(k == &descriptor.key_id && p.epoch <= descriptor.key_epoch));
         }
@@ -670,7 +684,7 @@ impl FrostEd25519Provider {
         let (kp, pkp) = dkg::part3(&r.secret, &r1, &r2).map_err(|e| frost_err("dkg part3", e))?;
         let descriptor = Self::descriptor_for(&r.ceremony, &pkp)?;
         let sealed = self.seal_share(key_id, r.ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp, true)?;
+        self.install(&descriptor, kp, pkp, true, false)?;
         Ok((descriptor, sealed))
     }
 
@@ -915,7 +929,7 @@ impl CryptoProvider for FrostEd25519Provider {
         }
         let kp = KeyPackage::deserialize(share.key_package.as_slice()).map_err(|e| frost_err("key package", e))?;
         let pkp = PublicKeyPackage::deserialize(share.public_key_package.as_slice()).map_err(|e| frost_err("public key package", e))?;
-        self.install(descriptor, kp, pkp, true)
+        self.install(descriptor, kp, pkp, true, true)
     }
 
     fn start_signing_session(

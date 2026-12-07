@@ -35,9 +35,11 @@ commitment. A refreshed member:
   old-epoch copy once the refresh completes, so a restart loads only the
   new share. The epoch floor lives in memory: a restored backup of the old
   share would still load into a fresh instance (see "What is still open");
-- keeps its newest epoch bound to the share set it installed, also after
-  `erase_key`: other share material at that epoch → `ResourceConflict`, an
-  exact reload is accepted;
+- keeps its newest epoch bound to the share set it loaded with
+  `load_share`, also after `erase_key`: other share material at that epoch →
+  `ResourceConflict`, an exact reload is accepted. A DKG output that no core
+  stored does not bind its epoch: signer-core erases it when the DKG aborts,
+  so the DKG can be run again at the same epoch;
 - aborts its open sessions on the old epoch;
 - refuses a removed member as a signing peer, and a stolen old share does
   not combine with new ones (aggregation names the culprit and returns no
@@ -199,7 +201,9 @@ cargo test -p oic-service-signer-core --test ceremony
   has no command for them). Not audited; never use with real funds.
 - **Retirement after a failed resume.** If `resume_refresh` fails inside
   `Signer::load_key` after the provider took the share, a retry finishes the
-  load. If it loads the new epoch but then fails to erase the replaced
+  load, even if a per-user deal landed on the new epoch in between (the
+  provider already holds that epoch, so the retry is an exact reload). If it
+  loads the new epoch but then fails to erase the replaced
   epoch's stored copy or to journal, a retry returns `NotFound` (the signer
   serves the new epoch); remove the old epoch directory and record the step
   by hand.
