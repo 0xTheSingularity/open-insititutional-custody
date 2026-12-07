@@ -703,6 +703,14 @@ impl Signer {
         &self.identity
     }
 
+    /// The descriptor of `key_id` this signer loaded last, if any. Use it
+    /// to see which epoch the signer itself serves: it can trail the
+    /// provider's when [`Signer::load_key`] failed after the provider took
+    /// the share (retry `load_key` with the same descriptor to catch up).
+    pub fn loaded_key(&self, key_id: &KeyId) -> Option<KeyDescriptor> {
+        self.keys.lock().get(key_id).cloned()
+    }
+
     /// Load this participant's sealed share for a key and tombstone every
     /// unconsumed one-time record of older generations for it.
     pub fn load_key(&self, descriptor: &KeyDescriptor, sealed_share: &Bytes) -> OicResult<()> {

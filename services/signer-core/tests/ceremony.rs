@@ -516,9 +516,28 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     let deal0 = user.rotation_deal(&next, &view0, &mut rng).unwrap();
     let frozen0 = restarted.provider.accept_user_deal(&key_id, &deal0.public, &deal0.shares[&pid(1)]).unwrap_err();
     assert_eq!(frozen0.code, ErrorCode::ResourceConflict, "a published, unloaded epoch keeps deals frozen after a restart");
+    // A repair of epoch 1 that node-1 helps with and that aborts drops only
+    // its own run: the staged refresh keeps deals frozen.
+    let mut repair = open(&sol, "repair-while-staged", 1, CeremonyProcedure::Repair { helpers: vec![pid(2), pid(3)], target: pid(1) });
+    repair.deadline = UnixSeconds(NOW + 1000);
+    cores[1].core.open_ceremony(repair.clone()).unwrap();
+    world.clock.advance(1000);
+    assert_eq!(cores[1].core.ceremony_status(&repair.ceremony_id).unwrap(), CeremonyStatus::Aborted);
+    let still = members[1].provider.accept_user_deal(&key_id, &deal.public, &deal.shares[&pid(2)]).unwrap_err();
+    assert_eq!(still.code, ErrorCode::ResourceConflict, "a repair abort keeps the staged refresh's freeze");
     // A core with nothing staged has nothing to resume.
     assert_eq!(cores[0].core.resume_refresh(&key_id, Epoch(2)).unwrap_err().code, ErrorCode::NotFound);
+    // node-1's provider takes epoch 2 but its signer does not (as when
+    // `Signer::load_key` fails after `load_share`): the resume still
+    // finishes, as an exact reload.
+    let (descriptor_path, share_path) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
+    let mut staged = descriptor_path.parent().unwrap().as_os_str().to_owned();
+    staged.push(".staged");
+    let staged = std::path::PathBuf::from(staged);
+    let staged_share = Bytes(std::fs::read(staged.join(share_path.file_name().unwrap())).unwrap());
+    members[1].provider.load_share(&new, &pid(2), &staged_share).unwrap();
     assert_eq!(cores[1].core.resume_refresh(&key_id, Epoch(2)).unwrap(), new);
+    assert_eq!(members[1].signer.loaded_key(&key_id).unwrap().key_epoch, Epoch(2));
     assert_eq!(members[1].provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(2));
     let (new_descriptor, _) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
     assert!(new_descriptor.exists());

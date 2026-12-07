@@ -3002,7 +3002,7 @@ impl FrostEd25519Provider {
 
         let descriptor = Self::descriptor_for(ceremony, &pkp)?;
         let sealed = self.seal_share(&ceremony.key_id, ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp)?;
+        self.install(&descriptor, kp, pkp, false)?;
         self.update_users(|users| {
             users.retain(|(k, _), _| *k != ceremony.key_id);
             for (root, rec) in records {
@@ -3071,6 +3071,12 @@ impl FrostEd25519Provider {
         let result = (|| {
             let identity = identity?;
             let (view, addend, agent) = record.ok_or_else(|| not_found(format!("root {} is not registered under {key_id}", user.key.root_id)))?;
+            // The share and the view were read under separate locks: an
+            // install in between leaves them at different epochs. Report it
+            // as the epoch check does, so the caller starts a new session.
+            if view.key_epoch != key_epoch {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {key_epoch}; start a new session")));
+            }
             if let Some(a) = &agent {
                 a.check(&user.nonce_slot.network)?;
             }

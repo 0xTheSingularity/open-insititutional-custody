@@ -357,6 +357,20 @@ impl FrostEd25519Provider {
         self.refresh_pending.lock().entry(key_id.clone()).or_insert(crate::PendingRefresh { epoch, source: None, run });
     }
 
+    /// Lift the per-user deal freeze for `key_id` only if it waits for
+    /// `epoch`; returns whether it did. Signer-core calls it when it
+    /// discards the staged share of `epoch`, so a freeze for another epoch
+    /// (or a running refresh) stays in place.
+    pub fn lift_refresh_freeze(&self, key_id: &KeyId, epoch: Epoch) -> bool {
+        let _users = self.users.lock();
+        let mut pending = self.refresh_pending.lock();
+        let ours = pending.get(key_id).is_some_and(|p| p.epoch == epoch);
+        if ours {
+            pending.remove(key_id);
+        }
+        ours
+    }
+
     /// Refuse (`UnsupportedCapability`) installing a refreshed share of
     /// `key_id` when validators now hold per-user secret shares for it,
     /// which the refresh did not re-deal. Signer-core calls it before it

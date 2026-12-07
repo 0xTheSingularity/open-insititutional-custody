@@ -414,9 +414,10 @@ a wrong mask then fails the unsealed-share check with the same error.
   its peers.
 - **Share refresh (A33).** A refresh of the network key
   (`docs/share-refresh-and-repair.md`) keeps every user's address and moves
-  the views to the new epoch, but a validator holding a rotation addend or
-  an escrow share for the key refuses it; such keys move with the committee
-  change. Lost-share repair refuses `sw-user:` participants as target or
+  the views to the new epoch, but a validator holding a rotation addend, an
+  escrow share, a backup share or a held pending-rotation share for the key
+  refuses it; move such keys with the committee change (`reshare_deal` /
+  `reshare_receive`) instead. Lost-share repair refuses `sw-user:` participants as target or
   helper.
 - **Departed validators.** `erase_key` clears memory. Sealed copies and
   former committees remain a risk, as ETO's draft states.

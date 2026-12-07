@@ -35,6 +35,9 @@ commitment. A refreshed member:
   old-epoch copy once the refresh completes, so a restart loads only the
   new share. The epoch floor lives in memory: a restored backup of the old
   share would still load into a fresh instance (see "What is still open");
+- keeps its newest epoch bound to the share set it installed, also after
+  `erase_key`: other share material at that epoch → `ResourceConflict`, an
+  exact reload is accepted;
 - aborts its open sessions on the old epoch;
 - refuses a removed member as a signing peer, and a stolen old share does
   not combine with new ones (aggregation names the culprit and returns no
@@ -42,10 +45,11 @@ commitment. A refreshed member:
 
 Registered super-wallet users keep their address; their `UserKeyView`
 moves to the new epoch and public key package. A validator that holds a
-per-user secret share for the key (a rotation addend or a company-escrow
-share) refuses the refresh, because refresh would leave those shares with a
-removed validator. Move such a key with the committee change
-(`reshare_deal` / `reshare_receive`), which re-deals them.
+per-user secret share for the key (a rotation addend, a company-escrow
+share, a backup share or a held pending-rotation share) refuses the
+refresh, because refresh would leave those shares with a removed validator.
+Move such a key with the committee change (`reshare_deal` /
+`reshare_receive`) instead, which re-deals them.
 
 **Repair** uses the repairable threshold scheme: each helper splits its
 Lagrange-weighted share into random deltas for the other helpers, each
@@ -63,7 +67,14 @@ holds `a_u`; see `docs/super-wallet-user-share.md`.
 ## How to run it
 
 As a signer-core ceremony (production path), after
-`SignerCore::with_ceremonies(provider, key_store)` on every core:
+`SignerCore::with_ceremonies(provider, key_store)` on every core, with two
+prerequisites: grant channel 21 (`mpc.ceremony`) between the signers in the
+roster ACL, and run a relay on every core (the signer-net bridge, or your
+own loop) that sends what `outbound_at` returns and hands received frames
+to `deliver_ceremony`. `open_ceremony` only queues frames and
+`ceremony_status` does not deliver them, so without the relay a ceremony
+never completes. See "Networked key generation" in
+[`docs/signer-network.md`](signer-network.md) for the setup.
 
 1. **Refresh.** Have the administrative quorum publish a roster with a
    `CommitteeKind::Key` committee for the new epoch (the old participants,
@@ -148,8 +159,9 @@ cargo test -p oic-service-signer-core --test ceremony
   runs in-process cores, not real sockets.
 - **Repair blame.** A bad contribution aborts the repair without naming the
   helper; retry with another helper set.
-- **Per-user state.** Keys whose validators hold rotation addends or escrow
-  shares refuse refresh; use the committee change.
+- **Per-user state.** Keys whose validators hold rotation addends, escrow
+  shares, backup shares or held pending-rotation shares refuse refresh; move
+  them with the committee change (`reshare_deal` / `reshare_receive`).
 - **cggmp24 (EVM)** has neither refresh nor repair.
 - **Partial completion across cores.** A refresh is not atomic across
   cores: a core erases its old epoch once it holds every result, while a
@@ -165,9 +177,11 @@ cargo test -p oic-service-signer-core --test ceremony
      both, so `Aborted` alone does not mean it stayed behind).
   2. On each member that has not moved, wait until its own ceremony is no
      longer `Running` (it aborts at the deadline; `resume_refresh` returns
-     `Conflict` until then). After a restart, first load the old epoch with
-     `Signer::load_key` from its stored descriptor and share, as at any
-     start.
+     `Conflict` until then). After a restart, load the old epoch with
+     `Signer::load_key` from its stored descriptor and share *before*
+     calling `with_ceremonies`, as `oic-node` does: its startup scan keeps
+     deals frozen for a published newer epoch only when it can read the
+     loaded key.
   3. If any member moved, call `SignerCore::resume_refresh(key_id, epoch)`
      there. It refuses (`UnsupportedCapability`) if per-user secret shares
      exist, publishes and loads the staged share, erases the replaced epoch
@@ -176,15 +190,19 @@ cargo test -p oic-service-signer-core --test ceremony
      `a33_refresh_core_that_misses_the_last_result_resumes`.
   4. Only when every member has stopped and none moved, call
      `SignerCore::discard_staged_refresh(key_id, epoch)` on each member to
-     delete its staged share and lift its freeze. When the outcome is
-     unknown, keep the staged share.
+     delete its staged share and lift its freeze. If it fails on the
+     directory sync after deleting, call it again: it syncs and lifts the
+     freeze for that epoch only. When the outcome is unknown, keep the
+     staged share.
 
   Still manual: nothing detects the split or runs these steps (`oic-node`
   has no command for them). Not audited; never use with real funds.
-- **Retirement after a failed resume.** If `resume_refresh` loads the new
-  epoch but then fails to erase the replaced epoch's stored copy or to
-  journal, a retry returns `NotFound` (the new epoch is loaded); remove the
-  old epoch directory and record the step by hand.
+- **Retirement after a failed resume.** If `resume_refresh` fails inside
+  `Signer::load_key` after the provider took the share, a retry finishes the
+  load. If it loads the new epoch but then fails to erase the replaced
+  epoch's stored copy or to journal, a retry returns `NotFound` (the signer
+  serves the new epoch); remove the old epoch directory and record the step
+  by hand.
 - **Completion journal failure on a core that installed.** A core that
   installed the new epoch and erased the old one, then failed to journal
   `signer.refresh_completed`, reports `Aborted` and drops its queued

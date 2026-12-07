@@ -481,7 +481,12 @@ impl SignerCore {
         };
         let descriptor: KeyDescriptor = from_canonical_bytes(&descriptor_bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
         let current = keys.provider.key_descriptor(key_id)?;
-        if published && current.key_epoch >= key_epoch {
+        // The signer's epoch, not the provider's, says what is left to do:
+        // a `load_key` that failed after the provider took the share leaves
+        // the provider at `key_epoch` and the signer behind, and a retry
+        // finishes it (an exact reload).
+        let loaded = self.signer.loaded_key(key_id).map(|d| d.key_epoch).ok_or_else(|| rejected(ErrorCode::NotFound))?;
+        if published && loaded >= key_epoch {
             return Err(rejected(ErrorCode::NotFound));
         }
         let listed = self.config.roster.body.committees.iter().any(|committee| {
@@ -489,18 +494,23 @@ impl SignerCore {
                 && matches!(&committee.kind, CommitteeKind::Key { key_id: k, key_epoch: e, participants, backend }
                     if k == key_id && *e == key_epoch && *participants == descriptor.participants && backend == self.signer.backend())
         });
-        if descriptor.key_id != *key_id || descriptor.key_epoch != key_epoch || descriptor.public_key != current.public_key || current.key_epoch >= key_epoch || !listed {
+        let provider_ahead = current.key_epoch > key_epoch || (current.key_epoch == key_epoch && current != descriptor);
+        if descriptor.key_id != *key_id || descriptor.key_epoch != key_epoch || descriptor.public_key != current.public_key || loaded >= key_epoch || provider_ahead || !listed {
             return Err(rejected(ErrorCode::ScopeMismatch));
         }
         let sealed = Bytes(sealed);
         // Deals were frozen since this core staged; refuse if per-user
         // secrets exist anyway (the refresh did not re-deal them).
         keys.provider.check_refresh_install(key_id)?;
-        if !published {
+        if published {
+            // An earlier call may have failed on this very sync: make the
+            // new directory entry durable before the old share is retired.
+            sync_dir(&keys.key_store)?;
+        } else {
             publish_staged(&keys.key_store, key_id, key_epoch)?;
         }
         self.signer.load_key(&descriptor, &sealed)?;
-        erase_stored_key(&keys.key_store, key_id, current.key_epoch)?;
+        erase_stored_key(&keys.key_store, key_id, loaded)?;
         self.journal(
             "signer.refresh_resumed",
             BTreeMap::from([
@@ -525,12 +535,18 @@ impl SignerCore {
             return Err(rejected(ErrorCode::Conflict));
         }
         let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
-        if !staged.exists() {
+        let removed = staged.exists();
+        if removed {
+            std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        } else if ceremony_key_paths(&keys.key_store, key_id, key_epoch).0.parent().is_some_and(Path::exists) {
             return Err(rejected(ErrorCode::NotFound));
         }
-        std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        // A retry after a failed sync finds the copy gone and the freeze for
+        // this epoch still held: sync again and lift only that freeze.
         sync_dir(&keys.key_store)?;
-        keys.provider.dkg_abort(key_id);
+        if !keys.provider.lift_refresh_freeze(key_id, key_epoch) && !removed {
+            return Err(rejected(ErrorCode::NotFound));
+        }
         Ok(())
     }
 
@@ -783,7 +799,7 @@ impl SignerCore {
             self.journal("signer.ceremony_opened", BTreeMap::from([("ceremony".into(), domain_hash("OIC/CEREMONY_OPEN/v1", &ceremony.open)?)]), Epoch(0))
         })();
         if let Err(error) = queued {
-            keys.provider.dkg_abort(&ceremony.open.ceremony.key_id);
+            Self::abort_provider_state(keys, &ceremony);
             return Err(error);
         }
         state.ceremonies.insert(ceremony.open.ceremony_id.clone(), ceremony);
@@ -949,6 +965,26 @@ impl SignerCore {
         Ok(())
     }
 
+    /// Drop only this ceremony's provider state: a DKG by key id, a refresh
+    /// or a repair helper by its run token, a repair target none (it holds
+    /// no round state). So aborting a repair never lifts the deal freeze a
+    /// staged refresh of the same key holds.
+    fn abort_provider_state(keys: &CeremonyKeys, ceremony: &Ceremony) {
+        let key_id = &ceremony.open.ceremony.key_id;
+        match (&ceremony.open.procedure, ceremony.run) {
+            (CeremonyProcedure::Dkg, _) => {
+                keys.provider.dkg_abort(key_id);
+            }
+            (CeremonyProcedure::Refresh, Some(run)) => {
+                keys.provider.abort_refresh(key_id, run);
+            }
+            (CeremonyProcedure::Repair { .. }, Some(run)) => {
+                keys.provider.abort_repair(key_id, run);
+            }
+            (_, None) => {}
+        }
+    }
+
     pub(crate) fn abort_ceremony(&self, keys: &CeremonyKeys, ceremony: &mut Ceremony) {
         if ceremony.status == CeremonyStatus::Running {
             // A refresh that staged its share (and may have sent its result)
@@ -956,7 +992,7 @@ impl SignerCore {
             // install it. `discard_staged_refresh` lifts it.
             let staged = ceremony.open.procedure == CeremonyProcedure::Refresh && ceremony.derived.is_some();
             if !staged {
-                keys.provider.dkg_abort(&ceremony.open.ceremony.key_id);
+                Self::abort_provider_state(keys, ceremony);
             }
             ceremony.status = CeremonyStatus::Aborted;
         }

@@ -632,6 +632,36 @@ fn a33_installed_epoch_refuses_other_share_material() {
     let err = vs[0].load_share(&second.descriptor, &pid("v1"), sealed(&second, "v1")).unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceConflict);
     vs[0].load_share(&first.descriptor, &pid("v1"), sealed(&first, "v1")).unwrap();
+    // `erase_key` keeps the binding: after it only the same share set loads.
+    vs[0].erase_key(&KeyId::unchecked("key-sol")).unwrap();
+    let err = vs[0].load_share(&second.descriptor, &pid("v1"), sealed(&second, "v1")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict, "other material after erase_key");
+    vs[0].load_share(&first.descriptor, &pid("v1"), sealed(&first, "v1")).unwrap();
+}
+
+/// How to: check that a refresh output whose run was aborted never installs
+/// over a per-user deal accepted after the abort (the refresh did not
+/// re-deal it), and that the key keeps signing on its old epoch.
+#[test]
+fn a33_aborted_refresh_output_does_not_install_over_new_user_shares() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let root = RootId::from_canonical_address("refresh-abort-deal").unwrap();
+    let old = UserShareKey::derive(&root, &ShareSecret::from_prf_output([1; 32])).unwrap();
+    let new = UserShareKey::derive(&root, &ShareSecret::from_prf_output([2; 32])).unwrap();
+    let mut rng = StdRng::seed_from_u64(9);
+    let reg = old.register(&root, &mut rng).unwrap();
+    for v in &vs {
+        v.register_user(&key, &reg).unwrap();
+    }
+    let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2));
+    let share = vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap();
+    vs[0].dkg_abort(&key);
+    let deal = old.rotation_deal(&new, &vs[0].user_view(&key, &root).unwrap(), &mut rng).unwrap();
+    vs[0].accept_user_deal(&key, &deal.public, &deal.shares[vs[0].participant()]).unwrap();
+    let err = vs[0].load_share(&share.descriptor, vs[0].participant(), &share.sealed_share).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedCapability);
+    assert_eq!(vs[0].user_view(&key, &root).unwrap().key_epoch, Epoch(1), "the views stay on epoch 1");
 }
 
 /// How to: check that a later round of an aborted run cannot touch the

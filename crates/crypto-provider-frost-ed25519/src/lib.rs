@@ -317,6 +317,10 @@ pub struct FrostEd25519Provider {
     /// Highest key epoch ever installed per key: an older epoch (a share a
     /// refresh retired) is never installed again, even after `erase_key`.
     key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
+    /// Descriptor and public key package last installed at the floor epoch,
+    /// kept after `erase_key` like the floor: a reload at that epoch must
+    /// bring exactly this share set. Taken under `key_floor`.
+    floor_material: Mutex<BTreeMap<KeyId, (KeyDescriptor, Bytes)>>,
     /// Refreshes past round 3 whose new epoch is not loaded yet, with the
     /// new epoch and the run that produced it; per-user deals stay frozen
     /// until it loads (or the ceremony aborts).
@@ -358,6 +362,7 @@ impl FrostEd25519Provider {
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
             key_floor: Mutex::new(BTreeMap::new()),
+            floor_material: Mutex::new(BTreeMap::new()),
             refresh_pending: Mutex::new(BTreeMap::new()),
             next_run: std::sync::atomic::AtomicU64::new(1),
             user_store: Mutex::new(None),
@@ -458,7 +463,12 @@ impl FrostEd25519Provider {
     }
 
     /// Validate key material against a descriptor and install it in memory.
-    fn install(&self, descriptor: &KeyDescriptor, key_package: KeyPackage, public_key_package: PublicKeyPackage) -> OicResult<()> {
+    /// `check_users`: refuse (`UnsupportedCapability`) a share newer than
+    /// the users' views while validators hold per-user secret shares for
+    /// the key, which only a committee change re-deals (so `load_share`
+    /// passes `true`, `reshare_receive` `false`): an aborted refresh's
+    /// output then never installs over deals made after the abort.
+    fn install(&self, descriptor: &KeyDescriptor, key_package: KeyPackage, public_key_package: PublicKeyPackage, check_users: bool) -> OicResult<()> {
         if *key_package.identifier() != self.identifier {
             return Err(OicError::scope("key package identifier is not this participant"));
         }
@@ -484,9 +494,19 @@ impl FrostEd25519Provider {
         // Publish the key with `sessions` held: round 2 of a signing session
         // holds `sessions` from its epoch check through consuming its record
         // and signing, so a new epoch never lands inside that window. Order:
-        // `sessions`, then `key_floor`, `refresh_pending`, `keys`; `users`
-        // only after `sessions` is released.
+        // `sessions`, `users`, then `key_floor`, `refresh_pending`, `keys`.
+        // `users` stays held from the per-user check through the view move,
+        // so no deal lands between them.
         let mut sessions = self.sessions.lock();
+        let mut users = self.users.lock();
+        if check_users
+            && users.iter().any(|((k, _), rec)| *k == descriptor.key_id && rec.holds_secret_share() && rec.view.key_epoch < descriptor.key_epoch)
+        {
+            return Err(OicError::unsupported(format!(
+                "key {} has users with per-user validator shares that epoch {} was not dealt for; use a committee change (reshare_deal / reshare_receive)",
+                descriptor.key_id, descriptor.key_epoch
+            )));
+        }
         {
             let mut floor = self.key_floor.lock();
             let current = floor.entry(descriptor.key_id.clone()).or_default();
@@ -507,6 +527,18 @@ impl FrostEd25519Provider {
                     )));
                 }
             }
+            // The floor epoch keeps its share set even after `erase_key`.
+            let mut material = self.floor_material.lock();
+            if descriptor.key_epoch == *current {
+                if let Some((d, p)) = material.get(&descriptor.key_id) {
+                    if d != descriptor || *p != pkp_bytes {
+                        return Err(OicError::resource_conflict(format!(
+                            "epoch {} of key {} was installed with other share material",
+                            descriptor.key_epoch, descriptor.key_id
+                        )));
+                    }
+                }
+            }
             let mut keys = self.keys.lock();
             // One share set per installed epoch: an exact reload is fine,
             // other material at the same epoch (a second refresh's output)
@@ -520,6 +552,7 @@ impl FrostEd25519Provider {
                 }
             }
             *current = descriptor.key_epoch;
+            material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
             keys.insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
             pending.retain(|k, p| !(k == &descriptor.key_id && p.epoch <= descriptor.key_epoch));
         }
@@ -535,7 +568,7 @@ impl FrostEd25519Provider {
         // In memory only, not through `update_users`: the views follow from
         // the loaded key, every install (including the one after a restart)
         // moves them again, and the next sealed user-state write stores them.
-        for ((k, _), rec) in self.users.lock().iter_mut() {
+        for ((k, _), rec) in users.iter_mut() {
             if *k == descriptor.key_id {
                 rec.move_to_epoch(descriptor, &pkp_bytes);
             }
@@ -637,7 +670,7 @@ impl FrostEd25519Provider {
         let (kp, pkp) = dkg::part3(&r.secret, &r1, &r2).map_err(|e| frost_err("dkg part3", e))?;
         let descriptor = Self::descriptor_for(&r.ceremony, &pkp)?;
         let sealed = self.seal_share(key_id, r.ceremony.key_epoch, &self.participant, &kp, &pkp)?;
-        self.install(&descriptor, kp, pkp)?;
+        self.install(&descriptor, kp, pkp, true)?;
         Ok((descriptor, sealed))
     }
 
@@ -882,7 +915,7 @@ impl CryptoProvider for FrostEd25519Provider {
         }
         let kp = KeyPackage::deserialize(share.key_package.as_slice()).map_err(|e| frost_err("key package", e))?;
         let pkp = PublicKeyPackage::deserialize(share.public_key_package.as_slice()).map_err(|e| frost_err("public key package", e))?;
-        self.install(descriptor, kp, pkp)
+        self.install(descriptor, kp, pkp, true)
     }
 
     fn start_signing_session(
