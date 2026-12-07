@@ -236,3 +236,37 @@ pub fn addresses(record: &KeyCeremonyRecord) -> OicResult<TestnetAddresses> {
     )?;
     Ok(TestnetAddresses { evm, solana, bitcoin })
 }
+
+/// File in the state directory that holds the scan anchors.
+pub const ANCHORS_FILE: &str = "scan-anchors.json";
+
+/// One chain profile's scan anchor: reconciliation starts after this block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanAnchor {
+    pub chain_profile_id: ChainProfileId,
+    pub height: u64,
+    pub hash: Bytes,
+}
+
+/// Load `state/scan-anchors.json`, or record each chain's finalized block
+/// now and write it. Call it right after [`key_ceremony`], before anyone
+/// funds the addresses: deposits at or below an anchor are never observed.
+/// Refuses (`StaleEvidence`) when an endpoint does not answer.
+pub fn scan_anchors(state: &Path, chains: &crate::live::LiveChains) -> OicResult<Vec<ScanAnchor>> {
+    use oic_service_reconciler::BlockSource;
+    let path = state.join(ANCHORS_FILE);
+    if path.exists() {
+        return read(&path);
+    }
+    let sources: [&dyn BlockSource; 3] = [chains.evm.as_ref(), chains.solana.as_ref(), chains.bitcoin.as_ref()];
+    let mut anchors = Vec::new();
+    for source in sources {
+        let f = source.finalized();
+        if f.hash.0.is_empty() {
+            return Err(OicError::stale_evidence(format!("{} did not report a finalized block", source.profile().display_name)));
+        }
+        anchors.push(ScanAnchor { chain_profile_id: source.profile().chain_profile_id, height: f.height, hash: f.hash });
+    }
+    write_new(&path, &anchors)?;
+    Ok(anchors)
+}

@@ -73,6 +73,47 @@ pub(crate) struct Provisioned {
     /// Admin-quorum-signed enrollment of the assets, wallets, vault, and keys
     /// above; every signer pins exactly this set.
     pub material_enrollment: MaterialEnrollment,
+    /// `dev` for the simulator profile, `testnet` for live testnets.
+    /// Absent (and `dev`) in installs provisioned before live profiles.
+    #[serde(default = "environment")]
+    pub environment_id: EnvironmentId,
+    /// Which chains the install runs against.
+    #[serde(default)]
+    pub network: NetworkKind,
+    /// Live profiles only: the block each profile's reconciliation starts
+    /// after, recorded when the keys were generated (`Reconciler::anchor`).
+    #[serde(default)]
+    pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
+}
+
+/// The chains an install runs against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkKind {
+    /// Durable local EVM and Solana simulators (CI and offline tests).
+    #[default]
+    Simulator,
+    /// Ethereum Sepolia, Solana devnet and Bitcoin signet over public RPC.
+    Testnet,
+    /// Ethereum, Solana and Bitcoin mainnets. Refused unless the compiled
+    /// gate (`crate::network`) is enabled with a recorded sign-off.
+    Mainnet,
+}
+
+/// What a chain profile contributes to provisioning: everything that
+/// differs between the simulator and the live testnets.
+pub(crate) struct ChainSetup {
+    pub environment_id: EnvironmentId,
+    pub network: NetworkKind,
+    pub genesis: UnixSeconds,
+    pub simulator_seeds: ([u8; 32], [u8; 32]),
+    pub keys: Vec<KeyDescriptor>,
+    pub sealed: Vec<Vec<(ParticipantId, Bytes)>>,
+    pub wallets: Vec<ChainWallet>,
+    pub assets: Vec<Asset>,
+    pub destinations: Vec<CounterpartyDestination>,
+    pub profiles: Vec<oic_adapter_api::ChainProfile>,
+    pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
 }
 
 pub(crate) fn admins(p: &Provisioned) -> OicResult<Vec<(CredentialId, VerifyingKey)>> {
@@ -125,13 +166,17 @@ pub(crate) fn builds() -> BTreeMap<AdapterId, Vec<Hash32>> {
             AdapterId::unchecked("solana"),
             vec![oic_adapter_solana::verifier_build_hash()],
         ),
+        (
+            AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+            vec![oic_adapter_bitcoin::verifier_build_hash()],
+        ),
     ])
 }
-pub(crate) fn vault() -> Vault {
+pub(crate) fn vault_in(environment_id: &EnvironmentId) -> Vault {
     Vault {
         vault_id: vault_id(),
         institution_id: inst(),
-        environment_id: environment(),
+        environment_id: environment_id.clone(),
         tier: VaultTier::Operating,
         policy_id: PolicyId::unchecked("local-policy"),
         display_name: "DEVELOPMENT operating vault".into(),
@@ -160,23 +205,10 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         ));
     }
     let secrets = Secrets {
-        authority: seed(),
-        events: seed(),
         sealing: (0..4).map(|_| seed()).collect(),
-        console: bearer(),
-        reader: bearer(),
-        approval: bearer(),
-        operator: bearer(),
-        administrator: Some(bearer()),
+        ..new_secrets()
     };
-    let admin_keys: Vec<_> = (1..=3)
-        .map(|i| {
-            (
-                CredentialId::unchecked(format!("local-admin-{i}")),
-                SigningKey::from_bytes(&seed()),
-            )
-        })
-        .collect();
+    let admin_keys = new_admin_keys();
     let genesis = oic_authorization_state::SystemClock.now();
     let simulator_seeds = (seed(), seed());
     let evm = oic_chain_simulator::evm::EvmSimulator::new(
@@ -280,19 +312,99 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             signatures(&admin_keys, destination_hash(&destination)?);
         destinations.push(destination);
     }
+    finish(
+        state,
+        handoff,
+        &secrets,
+        &admin_keys,
+        approval_public_key,
+        ChainSetup {
+            environment_id: environment(),
+            network: NetworkKind::Simulator,
+            genesis,
+            simulator_seeds,
+            keys,
+            sealed: vec![evm_key.sealed_shares, sol_key.sealed_shares],
+            wallets,
+            assets,
+            destinations,
+            profiles,
+            anchors: Vec::new(),
+        },
+    )
+}
+
+/// Fresh bearers and service keys; `sealing` is empty (live profiles keep
+/// their share sealing keys in the key-ceremony record).
+pub(crate) fn new_secrets() -> Secrets {
+    Secrets {
+        authority: seed(),
+        events: seed(),
+        sealing: Vec::new(),
+        console: bearer(),
+        reader: bearer(),
+        approval: bearer(),
+        operator: bearer(),
+        administrator: Some(bearer()),
+    }
+}
+
+/// The three local administrators (quorum 2).
+pub(crate) fn new_admin_keys() -> Vec<(CredentialId, SigningKey)> {
+    (1..=3)
+        .map(|i| {
+            (
+                CredentialId::unchecked(format!("local-admin-{i}")),
+                SigningKey::from_bytes(&seed()),
+            )
+        })
+        .collect()
+}
+
+/// The highest native network fee one operation may reserve, per adapter.
+fn max_native_fee(adapter: &AdapterId, network: NetworkKind) -> Amount {
+    match (network, adapter.as_str()) {
+        (NetworkKind::Simulator, _) => Amount(10u128.pow(17)),
+        (_, "evm") => Amount(10u128.pow(16)),
+        (_, "solana") => Amount(10u128.pow(7)),
+        _ => Amount(50_000),
+    }
+}
+
+/// Policy, governance, signed enrollment, persisted stores and scoped
+/// handoff credentials: the provisioning steps every network shares.
+pub(crate) fn finish(
+    state: &Path,
+    handoff: &Path,
+    secrets: &Secrets,
+    admin_keys: &[(CredentialId, SigningKey)],
+    approval_public_key: [u8; 32],
+    chain: ChainSetup,
+) -> OicResult<()> {
+    let ChainSetup { environment_id, network, genesis, simulator_seeds, keys, sealed, wallets, assets, destinations, profiles, anchors } = chain;
+    let adapter_of = |network_id: &NetworkId| {
+        profiles.iter().find(|p| &p.network_id == network_id).map(|p| p.adapter_id.clone())
+    };
     let rules = assets
         .iter()
-        .map(|a| PolicyRule {
+        .map(|a| -> OicResult<PolicyRule> {
+            let adapter = adapter_of(&a.network_id).ok_or_else(|| io(format!("asset {} has no chain profile", a.asset_id)))?;
+            let unit = 10u128.pow(u32::from(a.decimals));
+            let (per_operation, rolling) = match network {
+                NetworkKind::Simulator => (Amount(10u128.pow(19)), Amount(10u128.pow(20))),
+                NetworkKind::Testnet | NetworkKind::Mainnet => (Amount(unit.saturating_mul(10)), Amount(unit.saturating_mul(100))),
+            };
+            Ok(PolicyRule {
             rule_id: format!("local-{}", a.asset_id),
             vaults: vec![vault_id()],
             assets: vec![a.asset_id.clone()],
             destinations: vec![],
             purposes: vec![OperationPurpose::Settlement],
-            max_amount_per_operation: Amount(10u128.pow(19)),
-            max_native_fee_per_operation: Amount(10u128.pow(17)),
+            max_amount_per_operation: per_operation,
+            max_native_fee_per_operation: max_native_fee(&adapter, network),
             rolling_limits: vec![ExposureLimit {
                 window_seconds: 86_400,
-                max_outflow_base_units: Amount(10u128.pow(20)),
+                max_outflow_base_units: rolling,
             }],
             required_approvals: 1,
             approval_roles: vec![ApprovalRole::TreasuryApprover],
@@ -302,12 +414,13 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             rolling_native_fee_limits: vec![],
             allowed_authenticator_aaguids: vec![],
         })
-        .collect();
+        })
+        .collect::<OicResult<Vec<_>>>()?;
     let mut policy = PolicyBundle {
         policy_id: PolicyId::unchecked("local-policy"),
         policy_epoch: Epoch(1),
         institution_id: inst(),
-        environment_id: environment(),
+        environment_id: environment_id.clone(),
         rules,
         denied_destinations: vec![],
         denied_assets: vec![],
@@ -317,9 +430,9 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
     };
-    policy.administrative_signatures = signatures(&admin_keys, policy_hash(&policy)?);
-    let mut material_enrollment = material_enrollment(inst(), environment(), Epoch(1), &assets, &wallets, [&vault()], &keys, &destinations)?;
-    material_enrollment.administrative_signatures = signatures(&admin_keys, material_enrollment_hash(&material_enrollment)?);
+    policy.administrative_signatures = signatures(admin_keys, policy_hash(&policy)?);
+    let mut material_enrollment = material_enrollment(inst(), environment_id.clone(), Epoch(1), &assets, &wallets, [&vault_in(&environment_id)], &keys, &destinations)?;
+    material_enrollment.administrative_signatures = signatures(admin_keys, material_enrollment_hash(&material_enrollment)?);
     let p = Provisioned {
         schema_version: 2,
         genesis,
@@ -330,25 +443,28 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             .collect(),
         approver_public_key: Bytes(approval_public_key.to_vec()),
         keys,
-        sealed: vec![evm_key.sealed_shares, sol_key.sealed_shares],
+        sealed,
         wallets,
         assets,
         destinations,
         profiles,
         policy,
         material_enrollment,
+        environment_id: environment_id.clone(),
+        network,
+        anchors,
     };
     write_new(&state.join("provisioned.json"), &p)?;
-    write_new(&state.join("secrets.json"), &secrets)?;
+    write_new(&state.join("secrets.json"), secrets)?;
     // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the
     // local stack can finish governance flows (see dev_admin.rs).
-    write_new(&state.join(crate::dev_admin::FILE), &crate::dev_admin::DevelopmentAdminKeys::generate(&admin_keys))?;
+    write_new(&state.join(crate::dev_admin::FILE), &crate::dev_admin::DevelopmentAdminKeys::generate(admin_keys))?;
     let stack = Stack::open_inner(state, true, false)?;
     stack.api.coordinator.authority().set_policy(&p.policy)?;
     let credential = approver_credentials(&p)?.remove(0);
     let change = oic_authorization_state::CredentialChange {
         institution_id: inst(),
-        environment_id: environment(),
+        environment_id: environment_id.clone(),
         credential_id: approver(),
         previous_change: 0,
         credential: Some(credential),
@@ -358,7 +474,10 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         .api
         .coordinator
         .authority()
-        .change_credential(change, signatures(&admin_keys, hash))?;
+        .change_credential(change, signatures(admin_keys, hash))?;
+    for (profile, height, hash) in &p.anchors {
+        stack.api.reconciler.anchor(profile, *height, hash.clone())?;
+    }
     stack.enroll()?;
     write_new(
         &handoff.join("console.json"),
@@ -398,7 +517,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     write_new(&handoff.join("catalog.json"), &stack.catalog())?;
     write_new(
         &state.join("ready.json"),
-        &json!({"schema_version":1,"profile":PROFILE}),
+        &json!({"schema_version":1,"profile":crate::profile_label(p.network)}),
     )?;
     protect_files(state)?;
     Ok(())
@@ -409,4 +528,207 @@ pub(crate) fn adapters() -> Vec<Arc<dyn oic_adapter_api::ChainAdapter>> {
         Arc::new(oic_adapter_evm::EvmAdapter),
         Arc::new(oic_adapter_solana::SolanaAdapter),
     ]
+}
+
+/// Sepolia USDC (Circle's test token), 6 decimals.
+pub const SEPOLIA_USDC: &str = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
+/// Solana devnet USDC mint (Circle's test token), 6 decimals.
+pub const DEVNET_USDC_MINT: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+
+/// One token a live install registers beside the native coins: an ERC-20
+/// on the EVM network (`address` is the contract) or a classic SPL token on
+/// Solana (`address` is the mint).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSpec {
+    /// `evm` or `solana`.
+    pub chain: String,
+    pub symbol: String,
+    pub decimals: u8,
+    pub address: String,
+}
+
+/// Tokens from `OIC_TESTNET_TOKENS` (a JSON array of [`TokenSpec`]), or
+/// test USDC on Sepolia and Solana devnet when unset.
+pub fn tokens_from_env() -> OicResult<Vec<TokenSpec>> {
+    match std::env::var("OIC_TESTNET_TOKENS").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => serde_json::from_str(&v).map_err(|e| OicError::invalid_request(format!("OIC_TESTNET_TOKENS: {e}"))),
+        None => Ok(vec![
+            TokenSpec { chain: "evm".into(), symbol: "USDC".into(), decimals: 6, address: SEPOLIA_USDC.into() },
+            TokenSpec { chain: "solana".into(), symbol: "USDC".into(), decimals: 6, address: DEVNET_USDC_MINT.into() },
+        ]),
+    }
+}
+
+/// Beneficiary addresses from `OIC_TESTNET_DESTINATIONS`
+/// (`{"evm":"0x…","solana":"…","bitcoin":"tb1q…"}`); a chain left out gets a
+/// fresh address whose key nobody keeps, so test coins sent there are spent.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DestinationSpec {
+    evm: Option<String>,
+    solana: Option<String>,
+    bitcoin: Option<String>,
+}
+
+fn live_destination(chain: &str, spec: Option<&String>) -> OicResult<(Vec<u8>, String)> {
+    use oic_adapter_bitcoin::address::{address_to_script, AddressNetwork};
+    match (chain, spec) {
+        ("evm", Some(a)) => {
+            let bytes = hex::decode(a.trim_start_matches("0x")).map_err(io)?;
+            let addr: [u8; 20] = bytes.as_slice().try_into().map_err(|_| OicError::invalid_request("EVM destination must be 20 bytes"))?;
+            Ok((bytes, oic_adapter_evm::address::eip55(&addr)))
+        }
+        ("evm", None) => {
+            let mut addr = [0u8; 20];
+            OsRng.fill_bytes(&mut addr);
+            Ok((addr.to_vec(), oic_adapter_evm::address::eip55(&addr)))
+        }
+        ("solana", Some(a)) => Ok((oic_adapter_solana::address::from_base58(a)?.to_vec(), a.clone())),
+        ("solana", None) => {
+            let k = SigningKey::from_bytes(&seed()).verifying_key().to_bytes();
+            Ok((k.to_vec(), oic_adapter_solana::address::to_base58(&k)))
+        }
+        ("bitcoin", Some(a)) => Ok((address_to_script(a, AddressNetwork::Testnet)?, a.clone())),
+        ("bitcoin", None) => {
+            let sk = k256::ecdsa::SigningKey::from_bytes(&seed().into()).map_err(io)?;
+            let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+            let script = oic_adapter_bitcoin::descriptor::WalletDescriptor::from_public_key(&pk)?.script_pubkey();
+            Ok((script.clone(), oic_adapter_bitcoin::address::script_to_address(&script, AddressNetwork::Testnet)?))
+        }
+        _ => Err(OicError::invalid_request(format!("unknown chain {chain}"))),
+    }
+}
+
+/// Provision a live testnet install from the key ceremony and scan anchors
+/// that `oic-local-stack keys` wrote into `state`. The ceremony's keys and
+/// sealed shares become the wallets; Sepolia ETH, devnet SOL, signet BTC
+/// and the [`tokens_from_env`] tokens become assets; every network gets one
+/// admin-quorum-signed beneficiary. `kind` must be `Testnet`; `Mainnet` is
+/// refused unless the compiled gate is enabled (`crate::network`).
+///
+/// Not audited; never use with real funds.
+pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32], kind: NetworkKind) -> OicResult<()> {
+    use crate::testnet;
+    VerifyingKey::from_bytes(&approval_public_key).map_err(io)?;
+    if kind == NetworkKind::Simulator {
+        return Err(OicError::invalid_request("use bootstrap for the simulator profile"));
+    }
+    let mainnet_enabled = crate::network::mainnet_enabled(state, kind)?;
+    private_directory(state)?;
+    private_directory(handoff)?;
+    let (state_real, handoff_real) = (state.canonicalize().map_err(io)?, handoff.canonicalize().map_err(io)?);
+    if handoff_real.starts_with(&state_real) || state_real.starts_with(&handoff_real) {
+        return Err(OicError::invalid_request("handoff and server-state directories must be disjoint"));
+    }
+    if state.join("provisioned.json").exists() || handoff.read_dir().map_err(io)?.next().is_some() {
+        return Err(OicError::invalid_request("bootstrap never reruns on an existing installation"));
+    }
+    let ceremony: testnet::KeyCeremonyRecord = read(&state.join(testnet::CEREMONY_FILE))
+        .map_err(|_| OicError::invalid_request("run `oic-local-stack keys --state <dir>` first: it generates the keys and records the scan anchors"))?;
+    let anchors: Vec<testnet::ScanAnchor> = read(&state.join(testnet::ANCHORS_FILE))?;
+    let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled))?;
+    let profiles = vec![chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()];
+    for (p, a) in profiles.iter().zip(&anchors) {
+        if p.chain_profile_id != a.chain_profile_id {
+            return Err(io("scan-anchors.json does not match the live chain profiles"));
+        }
+    }
+    let environment_id = ceremony.environment_id.clone();
+    let names = ["evm", "solana", "bitcoin"];
+    let destination_spec: DestinationSpec = match std::env::var("OIC_TESTNET_DESTINATIONS").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => serde_json::from_str(&v).map_err(|e| OicError::invalid_request(format!("OIC_TESTNET_DESTINATIONS: {e}")))?,
+        None => DestinationSpec::default(),
+    };
+    let admin_keys = new_admin_keys();
+    let (mut keys, mut sealed, mut wallets, mut assets, mut destinations) = (vec![], vec![], vec![], vec![], vec![]);
+    for (i, adapter) in adapters_for(kind).iter().enumerate() {
+        let k = ceremony.key(names[i])?;
+        if k.descriptor.networks.iter().all(|n| n != &profiles[i].network_id) {
+            return Err(io(format!("the {} key was not generated for {}", names[i], profiles[i].network_id)));
+        }
+        keys.push(k.descriptor.clone());
+        sealed.push(k.shares.iter().map(|s| (s.participant_id.clone(), s.sealed_share.clone())).collect::<Vec<_>>());
+        let (address, display) = adapter.derive_address(&k.descriptor.public_key)?;
+        wallets.push(ChainWallet {
+            chain_wallet_id: ChainWalletId::unchecked(format!("wallet-{}", names[i])),
+            vault_id: vault_id(),
+            chain_profile_id: profiles[i].chain_profile_id.clone(),
+            network_id: profiles[i].network_id.clone(),
+            key_id: k.descriptor.key_id.clone(),
+            key_epoch: k.descriptor.key_epoch,
+            address,
+            address_display: display,
+            active: true,
+        });
+        let (symbol, decimals) = [("ETH", 18), ("SOL", 9), ("BTC", 8)][i];
+        let native = AssetId::unchecked(format!("native-{}", names[i]));
+        assets.push(Asset {
+            asset_id: native.clone(),
+            network_id: profiles[i].network_id.clone(),
+            asset: AssetKind::Native,
+            decimals,
+            symbol: symbol.into(),
+            behavior: AssetBehaviorProfile::Standard,
+        });
+        let mut allowed = vec![native];
+        for t in tokens_from_env()?.into_iter().filter(|t| t.chain == names[i]) {
+            let asset = match names[i] {
+                "evm" => AssetKind::Erc20 { contract: Bytes(hex::decode(t.address.trim_start_matches("0x")).map_err(io)?) },
+                "solana" => AssetKind::SplToken {
+                    mint: Bytes(oic_adapter_solana::address::from_base58(&t.address)?.to_vec()),
+                    token_program: Bytes(oic_adapter_solana::address::TOKEN_PROGRAM_ID.to_vec()),
+                },
+                _ => return Err(OicError::invalid_request("Bitcoin has no tokens")),
+            };
+            let id = AssetId::unchecked(format!("{}-{}", names[i], t.symbol.to_ascii_lowercase()));
+            allowed.push(id.clone());
+            assets.push(Asset { asset_id: id, network_id: profiles[i].network_id.clone(), asset, decimals: t.decimals, symbol: t.symbol, behavior: AssetBehaviorProfile::Standard });
+        }
+        let spec = [&destination_spec.evm, &destination_spec.solana, &destination_spec.bitcoin][i].as_ref();
+        let (address, display) = live_destination(names[i], spec)?;
+        let mut destination = CounterpartyDestination {
+            destination_id: DestinationId::unchecked(format!("beneficiary-{}", names[i])),
+            version: 1,
+            network_id: profiles[i].network_id.clone(),
+            address: Bytes(address),
+            address_display: display,
+            display_name: format!("{} test beneficiary", profiles[i].display_name),
+            allowed_assets: allowed,
+            verification_evidence: "Testnet beneficiary chosen at bootstrap; not a real counterparty enrollment".into(),
+            activation_epoch: Epoch(1),
+            administrative_signatures: vec![],
+        };
+        destination.administrative_signatures = signatures(&admin_keys, destination_hash(&destination)?);
+        destinations.push(destination);
+    }
+    finish(
+        state,
+        handoff,
+        &new_secrets(),
+        &admin_keys,
+        approval_public_key,
+        ChainSetup {
+            environment_id,
+            network: kind,
+            genesis: oic_authorization_state::SystemClock.now(),
+            simulator_seeds: ([0; 32], [0; 32]),
+            keys,
+            sealed,
+            wallets,
+            assets,
+            destinations,
+            profiles,
+            anchors: anchors.into_iter().map(|a| (a.chain_profile_id, a.height, a.hash)).collect(),
+        },
+    )
+}
+
+/// The pinned adapters, in wallet order, for an install of `kind`.
+pub(crate) fn adapters_for(kind: NetworkKind) -> Vec<Arc<dyn oic_adapter_api::ChainAdapter>> {
+    let mut list = adapters();
+    if kind != NetworkKind::Simulator {
+        list.push(Arc::new(oic_adapter_bitcoin::BitcoinAdapter));
+    }
+    list
 }

@@ -1,0 +1,584 @@
+//! Live public-testnet chains for the testnet stack profile.
+//!
+//! **Not audited; never use with real funds.** Testnet coins only.
+//!
+//! How to use it:
+//!
+//! 1. [`LiveConfig::from_env`] reads the RPC endpoints. Each defaults to a
+//!    public testnet endpoint; set `OIC_SEPOLIA_RPC_URL`,
+//!    `OIC_SOLANA_DEVNET_RPC_URL` or `OIC_BITCOIN_SIGNET_ESPLORA_URL` to use
+//!    a provider URL that carries an API key. Keys stay in the environment;
+//!    clients redact them from errors and nothing writes them to disk.
+//! 2. [`LiveChains::connect`] connects all three clients. Each client's own
+//!    `mainnet_enabled` check (`oic_service_chain_rpc::network`) refuses a
+//!    mainnet endpoint, and [`LiveChains::connect`] also refuses any network
+//!    other than the one each profile names, so a mainnet URL fails closed.
+//! 3. Register the clients with the broadcaster (they are `ChainClient`s),
+//!    the builder (through [`EvmRpcEvidence`], [`SolanaRpcEvidence`] and
+//!    [`BitcoinRpcEvidence`]) and the reconciler (through [`Paced`] block
+//!    sources; Solana through [`SolanaWatchedBlocks`] as well).
+//!
+//! Verify: `cargo test -p oic-service-local-stack --test testnet_live -- --ignored`
+//! (reads the live public testnets; needs network access).
+use oic_adapter_solana::address::{associated_token_address, from_base58, to_base58, to_pubkey, Pubkey};
+use oic_chain_simulator::evm::EvmGasCall;
+use crate::provision::NetworkKind;
+use oic_domain_types::*;
+use oic_service_broadcaster::Commitment;
+use oic_service_builder::{EvidenceCommitment, EvidenceRequest, EvidenceSource};
+use oic_service_chain_rpc::bitcoin::{BitcoinNetwork, BitcoinRpcClient, BitcoinRpcConfig};
+use oic_service_chain_rpc::evm::{EvmRpcClient, EvmRpcConfig};
+use oic_service_chain_rpc::jsonrpc::Endpoint;
+use oic_service_chain_rpc::solana::{SolanaRpcClient, SolanaRpcConfig};
+use oic_service_reconciler::{BlockSource, IndexedBlock, Reconciler};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Public Ethereum Sepolia JSON-RPC endpoint used when `OIC_SEPOLIA_RPC_URL` is unset.
+pub const DEFAULT_SEPOLIA_RPC: &str = "https://ethereum-sepolia-rpc.publicnode.com";
+/// Public Solana devnet JSON-RPC endpoint used when `OIC_SOLANA_DEVNET_RPC_URL` is unset.
+pub const DEFAULT_SOLANA_DEVNET_RPC: &str = "https://api.devnet.solana.com";
+
+/// The networks a live install expects each endpoint to serve.
+#[derive(Clone, Copy, Debug)]
+pub struct Expected {
+    pub evm_chain_id: u64,
+    pub evm_name: &'static str,
+    pub solana_genesis: &'static str,
+    pub solana_name: &'static str,
+    pub bitcoin: BitcoinNetwork,
+    pub bitcoin_name: &'static str,
+}
+
+impl Expected {
+    /// Sepolia, Solana devnet and Bitcoin signet for [`NetworkKind::Testnet`];
+    /// Ethereum, Solana mainnet-beta and Bitcoin for [`NetworkKind::Mainnet`].
+    pub fn for_kind(kind: NetworkKind) -> OicResult<Self> {
+        match kind {
+            NetworkKind::Testnet => Ok(Expected {
+                evm_chain_id: 11_155_111,
+                evm_name: "Ethereum Sepolia (testnet)",
+                solana_genesis: crate::testnet::SOLANA_DEVNET_GENESIS,
+                solana_name: "Solana devnet (testnet)",
+                bitcoin: BitcoinNetwork::Signet,
+                bitcoin_name: "Bitcoin signet (testnet)",
+            }),
+            NetworkKind::Mainnet => Ok(Expected {
+                evm_chain_id: 1,
+                evm_name: "Ethereum mainnet (REAL FUNDS)",
+                solana_genesis: oic_service_chain_rpc::network::SOLANA_MAINNET_GENESIS,
+                solana_name: "Solana mainnet-beta (REAL FUNDS)",
+                bitcoin: BitcoinNetwork::Mainnet,
+                bitcoin_name: "Bitcoin mainnet (REAL FUNDS)",
+            }),
+            NetworkKind::Simulator => Err(OicError::invalid_request("the simulator profile has no live endpoints")),
+        }
+    }
+}
+
+/// RPC endpoints of a live profile. Never serialized: a URL may embed a
+/// provider key.
+#[derive(Clone)]
+pub struct LiveConfig {
+    pub kind: NetworkKind,
+    pub sepolia_rpc: String,
+    pub solana_devnet_rpc: String,
+    pub bitcoin_signet_esplora: String,
+    /// Passed to every client's own mainnet refusal; `true` only through the
+    /// compiled, reviewed gate (`crate::network`).
+    pub mainnet_enabled: bool,
+}
+
+impl LiveConfig {
+    /// Endpoints from the environment, defaulting to public RPCs. Testnet
+    /// reads `OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL` and
+    /// `OIC_BITCOIN_SIGNET_ESPLORA_URL`; mainnet reads `OIC_ETHEREUM_RPC_URL`,
+    /// `OIC_SOLANA_MAINNET_RPC_URL` and `OIC_BITCOIN_ESPLORA_URL`.
+    pub fn from_env(kind: NetworkKind, mainnet_enabled: bool) -> Self {
+        let var = |name: &str, default: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string());
+        let (evm, sol, btc) = if kind == NetworkKind::Mainnet {
+            (
+                var("OIC_ETHEREUM_RPC_URL", "https://ethereum-rpc.publicnode.com"),
+                var("OIC_SOLANA_MAINNET_RPC_URL", "https://api.mainnet-beta.solana.com"),
+                var("OIC_BITCOIN_ESPLORA_URL", BitcoinNetwork::Mainnet.public_url()),
+            )
+        } else {
+            (
+                var("OIC_SEPOLIA_RPC_URL", DEFAULT_SEPOLIA_RPC),
+                var("OIC_SOLANA_DEVNET_RPC_URL", DEFAULT_SOLANA_DEVNET_RPC),
+                var("OIC_BITCOIN_SIGNET_ESPLORA_URL", BitcoinNetwork::Signet.public_url()),
+            )
+        };
+        LiveConfig { kind, sepolia_rpc: evm, solana_devnet_rpc: sol, bitcoin_signet_esplora: btc, mainnet_enabled }
+    }
+}
+
+/// The connected live clients.
+pub struct LiveChains {
+    pub evm: Arc<EvmRpcClient>,
+    pub solana: Arc<SolanaRpcClient>,
+    pub bitcoin: Arc<BitcoinRpcClient>,
+    pub config: LiveConfig,
+}
+
+impl LiveChains {
+    /// Connect the three clients and refuse (`ScopeMismatch`) an endpoint
+    /// that serves any network other than [`Expected::for_kind`] names, so a
+    /// mainnet or wrong-cluster URL in a testnet install never reaches a
+    /// signer.
+    pub fn connect(config: LiveConfig) -> OicResult<Self> {
+        let want = Expected::for_kind(config.kind)?;
+        let mut evm = EvmRpcConfig::development(config.sepolia_rpc.clone());
+        evm.display_name = want.evm_name.into();
+        evm.source_id = EvidenceSourceId::unchecked("evm-rpc");
+        evm.finality_depth = 2;
+        evm.timeout = Duration::from_secs(20);
+        evm.mainnet_enabled = config.mainnet_enabled;
+        let evm = EvmRpcClient::connect(evm)?;
+        if evm.chain_id() != want.evm_chain_id {
+            return Err(OicError::scope(format!("the EVM endpoint serves chain id {}, not {} ({})", evm.chain_id(), want.evm_chain_id, want.evm_name)));
+        }
+        let mut solana = SolanaRpcConfig::development(config.solana_devnet_rpc.clone());
+        solana.display_name = want.solana_name.into();
+        solana.source_id = EvidenceSourceId::unchecked("solana-rpc");
+        solana.timeout = Duration::from_secs(20);
+        solana.mainnet_enabled = config.mainnet_enabled;
+        let solana = SolanaRpcClient::connect(solana)?;
+        if to_base58(&solana.genesis_hash()) != want.solana_genesis {
+            return Err(OicError::scope(format!("the Solana endpoint does not serve {}", want.solana_name)));
+        }
+        let mut bitcoin = BitcoinRpcConfig::public(want.bitcoin);
+        bitcoin.url = config.bitcoin_signet_esplora.clone();
+        bitcoin.display_name = want.bitcoin_name.into();
+        bitcoin.mainnet_enabled = config.mainnet_enabled;
+        bitcoin.finality_depth = 3;
+        let bitcoin = BitcoinRpcClient::connect(bitcoin)?;
+        Ok(LiveChains { evm: Arc::new(evm), solana: Arc::new(solana), bitcoin: Arc::new(bitcoin), config })
+    }
+}
+
+fn evm_address(b: &Bytes, what: &str) -> OicResult<[u8; 20]> {
+    b.as_slice().try_into().map_err(|_| OicError::scope(format!("{what} must be a 20-byte EVM address")))
+}
+
+fn commitment(c: EvidenceCommitment) -> Commitment {
+    match c {
+        EvidenceCommitment::Latest => Commitment::Latest,
+        EvidenceCommitment::Finalized => Commitment::Finalized,
+    }
+}
+
+fn check_profile(req: &EvidenceRequest, served: &oic_adapter_api::ChainProfile) -> OicResult<()> {
+    if req.profile.hash()? != served.hash()? || req.wallet.chain_profile_id != served.chain_profile_id {
+        return Err(OicError::scope("evidence requested for another chain profile"));
+    }
+    if req.asset.network_id != served.network_id || req.destination.network_id != served.network_id {
+        return Err(OicError::scope("asset or destination is registered on another network"));
+    }
+    Ok(())
+}
+
+/// Sepolia evidence: the client's bundle for the exact transfer call, plus
+/// the sender's ERC-20 allowance inventory from the reconciler, synced past
+/// the evidence block first (the adapter refuses an older inventory).
+pub struct EvmRpcEvidence {
+    pub client: Arc<EvmRpcClient>,
+    pub blocks: Arc<Paced>,
+    pub reconciler: Arc<Reconciler>,
+}
+
+impl EvidenceSource for EvmRpcEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_profile(req, &self.client.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::invalid_request("EVM evidence has no address lookup tables"));
+        }
+        let sender = evm_address(&req.wallet.address, "wallet address")?;
+        let recipient = evm_address(&req.destination.address, "destination address")?;
+        let mut contracts = Vec::new();
+        if let AssetKind::Erc20 { contract } = &req.asset.asset {
+            contracts.push(evm_address(contract, "ERC-20 contract")?);
+        }
+        let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
+        let gas = EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data };
+        let mut bundle = self.client.build_evidence(&[sender], &contracts, Some(&gas), commitment(req.commitment))?;
+        // Catch the reconciler up to (at least) the evidence block.
+        for _ in 0..64 {
+            self.blocks.scan(&self.reconciler)?;
+            let inventory = self.reconciler.allowance_inventory(&req.wallet.chain_profile_id, &sender)?;
+            if inventory.as_of_height >= bundle.state.height {
+                bundle.items.insert(
+                    oic_adapter_evm::evidence::allowances_key(&sender),
+                    Bytes(oic_canonical_encoding::canonical_bytes(&inventory)?),
+                );
+                return Ok(bundle);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err(OicError::stale_evidence("the reconciler has not scanned the evidence block yet; retry"))
+    }
+}
+
+/// Solana devnet evidence: blockhash, fees and rent, plus for SPL the
+/// wallet's token account, the destination's token account when it exists
+/// (otherwise the adapter adds a strictly checked ATA creation) and the mint.
+pub struct SolanaRpcEvidence {
+    pub client: Arc<SolanaRpcClient>,
+    pub rpc: Endpoint,
+}
+
+impl SolanaRpcEvidence {
+    fn exists(&self, account: &Pubkey) -> OicResult<bool> {
+        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "confirmed" }]))?;
+        Ok(!v["value"].is_null())
+    }
+}
+
+impl EvidenceSource for SolanaRpcEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_profile(req, &self.client.profile())?;
+        if !req.lookup_tables.is_empty() {
+            return Err(OicError::unsupported("the testnet profile builds legacy messages without lookup tables"));
+        }
+        let (mut accounts, mut mints) = (Vec::new(), Vec::new());
+        match &req.asset.asset {
+            AssetKind::Native => {}
+            AssetKind::SplToken { mint, token_program } => {
+                let wallet = to_pubkey(req.wallet.address.as_slice(), "wallet address")?;
+                let owner = to_pubkey(req.destination.address.as_slice(), "destination address")?;
+                let mint = to_pubkey(mint.as_slice(), "asset mint")?;
+                let program = to_pubkey(token_program.as_slice(), "asset token program")?;
+                accounts.push(associated_token_address(&wallet, &mint, &program)?);
+                let destination = associated_token_address(&owner, &mint, &program)?;
+                if self.exists(&destination)? {
+                    accounts.push(destination);
+                }
+                mints.push(mint);
+            }
+            other => return Err(OicError::unsupported(format!("asset kind {other:?} is not a Solana asset"))),
+        }
+        self.client.build_evidence(&accounts, &mints, commitment(req.commitment))
+    }
+}
+
+/// Bitcoin signet evidence: genesis, fee rate and the wallet script's
+/// confirmed unspent outputs.
+pub struct BitcoinRpcEvidence {
+    pub client: Arc<BitcoinRpcClient>,
+}
+
+impl EvidenceSource for BitcoinRpcEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_profile(req, &self.client.profile())?;
+        if !req.lookup_tables.is_empty() || req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported("Bitcoin transfers are native BTC without lookup tables"));
+        }
+        self.client.build_evidence(std::slice::from_ref(&req.wallet.address.0), commitment(req.commitment))
+    }
+}
+
+/// A block source whose head and finality stay fixed between
+/// [`Paced::refresh`] calls, and whose head is optionally capped.
+///
+/// What it is for: `Reconciler::sync` scans every height up to the head in
+/// one commit and then refuses if the source's head moved meanwhile. A live
+/// chain moves every few seconds, so syncing it directly never commits once
+/// it falls behind. Call [`Paced::refresh`] before each sync; it reads the
+/// inner head and finality once and holds them.
+pub struct Paced {
+    inner: Arc<dyn BlockSource>,
+    view: Mutex<Option<(oic_domain_types::StateReference, oic_domain_types::StateReference)>>,
+    /// Serializes [`Paced::scan`] and records the last committed height.
+    scanned: Mutex<Option<u64>>,
+    step: u64,
+}
+
+/// Most blocks one [`Paced::scan`] commits, so a long backlog persists
+/// progress in bounded steps.
+pub const SCAN_STEP: u64 = 64;
+
+impl Paced {
+    pub fn new(inner: Arc<dyn BlockSource>) -> Self {
+        Paced { inner, view: Mutex::new(None), scanned: Mutex::new(None), step: SCAN_STEP }
+    }
+
+    /// Commit at most `step` blocks per [`Paced::scan`] instead of
+    /// [`SCAN_STEP`]; use a large step for a source whose empty blocks cost
+    /// no RPC call, such as [`SolanaWatchedBlocks`].
+    pub fn with_step(mut self, step: u64) -> Self {
+        self.step = step.max(1);
+        self
+    }
+
+    /// Continue from `height`, the last height the reconciler committed for
+    /// this profile (its cursor, or the anchor of a new install).
+    pub fn resume_from(self, height: u64) -> Self {
+        *self.scanned.lock().expect("fresh lock") = Some(height);
+        self
+    }
+
+    /// Sync `reconciler` at most `step` blocks past the last height
+    /// this source committed; returns `true` once it reached the chain head.
+    /// Concurrent callers take turns, so one never moves the other's view.
+    pub fn scan(&self, reconciler: &Reconciler) -> OicResult<bool> {
+        let mut scanned = self.scanned.lock().map_err(|_| OicError::internal("paced scan lock"))?;
+        let tip = self.inner.head();
+        let cap = scanned.map(|h| h + self.step).filter(|c| *c < tip.height);
+        self.refresh(cap)?;
+        let cursor = reconciler.sync(self)?;
+        *scanned = cursor.last_scanned_height;
+        Ok(cap.is_none())
+    }
+
+    /// Read the inner head and finality and hold them; with `cap`, hold the
+    /// block at `cap` as the head when the chain is further ahead, so one
+    /// sync scans a bounded range.
+    pub fn refresh(&self, cap: Option<u64>) -> OicResult<()> {
+        let mut head = self.inner.head();
+        if head.hash.0.is_empty() {
+            return Err(OicError::stale_evidence("the chain endpoint did not answer"));
+        }
+        if let Some(cap) = cap.filter(|c| *c < head.height) {
+            head = self.inner.block(cap)?.state;
+        }
+        let finalized = self.inner.finalized();
+        // Tiers are read separately; a finalized block above the head read
+        // just before it is still canonical, so scan up to it.
+        if finalized.height > head.height && cap.is_none() {
+            head = self.inner.block(finalized.height)?.state;
+        }
+        *self.view.lock().map_err(|_| OicError::internal("paced view lock"))? = Some((head, finalized));
+        Ok(())
+    }
+
+    fn view(&self) -> (oic_domain_types::StateReference, oic_domain_types::StateReference) {
+        self.view.lock().ok().and_then(|v| v.clone()).unwrap_or_else(|| (self.inner.head(), self.inner.finalized()))
+    }
+}
+
+impl BlockSource for Paced {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.inner.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        self.inner.source_id()
+    }
+    fn now(&self) -> UnixSeconds {
+        self.inner.now()
+    }
+    fn head(&self) -> oic_domain_types::StateReference {
+        self.view().0
+    }
+    fn finalized(&self) -> oic_domain_types::StateReference {
+        self.view().1
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        self.inner.block(height)
+    }
+    fn balance(&self, state: &oic_domain_types::StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.inner.balance(state, address, asset)
+    }
+}
+
+/// Solana block source that reads only slots touching watched accounts.
+///
+/// What it is for: devnet produces 2.5 slots a second, many of them skipped,
+/// and a full `getBlock` per slot exceeds public RPC limits. This source
+/// lists the watched accounts' signatures (`getSignaturesForAddress`) after
+/// the anchor slot and fetches full blocks only at those slots. Every other
+/// slot is an empty block that carries the previous relevant block's hash,
+/// so the reconciler's contiguity check still links each fetched block to
+/// the previous fetched block (or the anchor).
+///
+/// Limits: reorg detection covers slots with watched activity only, and
+/// the head is the `confirmed` tier. Watch the wallet and every associated
+/// token account of a registered mint; an account not watched is not seen.
+pub struct SolanaWatchedBlocks {
+    client: Arc<SolanaRpcClient>,
+    rpc: Endpoint,
+    watched: Vec<Pubkey>,
+    anchor: (u64, Bytes),
+    state: Mutex<WatchState>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    newest: BTreeMap<Pubkey, String>,
+    slots: BTreeSet<u64>,
+    blocks: BTreeMap<u64, IndexedBlock>,
+    head: Option<oic_domain_types::StateReference>,
+}
+
+impl SolanaWatchedBlocks {
+    pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, watched: Vec<Pubkey>, anchor: (u64, Bytes)) -> Self {
+        SolanaWatchedBlocks { client, rpc, watched, anchor, state: Mutex::new(WatchState::default()) }
+    }
+
+    fn account_exists(&self, account: &Pubkey) -> OicResult<bool> {
+        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "confirmed" }]))?;
+        Ok(!v["value"].is_null())
+    }
+
+    fn lock(&self) -> OicResult<std::sync::MutexGuard<'_, WatchState>> {
+        self.state.lock().map_err(|_| OicError::internal("solana watch lock"))
+    }
+
+    /// List new signatures of every watched account and record their slots.
+    fn refresh_slots(&self, s: &mut WatchState) -> OicResult<()> {
+        for account in &self.watched {
+            let mut before: Option<String> = None;
+            let until = s.newest.get(account).cloned();
+            let mut newest = None;
+            loop {
+                let mut opts = json!({ "commitment": "confirmed", "limit": 1000 });
+                if let Some(u) = &until {
+                    opts["until"] = json!(u);
+                }
+                if let Some(b) = &before {
+                    opts["before"] = json!(b);
+                }
+                let page = self.rpc.call_value("getSignaturesForAddress", json!([to_base58(account), opts]))?;
+                let page = page.as_array().ok_or_else(|| OicError::stale_evidence("getSignaturesForAddress did not return a list"))?;
+                for entry in page {
+                    let slot = entry["slot"].as_u64().ok_or_else(|| OicError::stale_evidence("signature without slot"))?;
+                    let sig = entry["signature"].as_str().ok_or_else(|| OicError::stale_evidence("signature entry without signature"))?;
+                    newest.get_or_insert_with(|| sig.to_string());
+                    if slot > self.anchor.0 {
+                        s.slots.insert(slot);
+                    }
+                }
+                let reached_anchor = page.last().and_then(|e| e["slot"].as_u64()).is_some_and(|slot| slot <= self.anchor.0);
+                if page.len() < 1000 || reached_anchor {
+                    break;
+                }
+                before = page.last().and_then(|e| e["signature"].as_str()).map(str::to_string);
+            }
+            if let Some(n) = newest {
+                s.newest.insert(*account, n);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hash of the last relevant block strictly below `height`, or the anchor's.
+    fn carried(&self, s: &mut WatchState, height: u64) -> OicResult<Bytes> {
+        match s.slots.range(self.anchor.0 + 1..height).next_back().copied() {
+            Some(slot) => Ok(self.fetch(s, slot)?.state.hash),
+            None => Ok(self.anchor.1.clone()),
+        }
+    }
+
+    fn fetch(&self, s: &mut WatchState, slot: u64) -> OicResult<IndexedBlock> {
+        if let Some(b) = s.blocks.get(&slot) {
+            return Ok(b.clone());
+        }
+        let block = BlockSource::block(self.client.as_ref(), slot)?;
+        s.blocks.insert(slot, block.clone());
+        Ok(block)
+    }
+}
+
+impl BlockSource for SolanaWatchedBlocks {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.client.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        BlockSource::source_id(self.client.as_ref())
+    }
+    fn now(&self) -> UnixSeconds {
+        BlockSource::now(self.client.as_ref())
+    }
+    /// Reads new signatures, then reports the confirmed slot with the
+    /// carried hash. Wrap in [`Paced`] so one sync sees one head.
+    fn head(&self) -> oic_domain_types::StateReference {
+        let tip = BlockSource::head(self.client.as_ref());
+        let Ok(mut s) = self.lock() else { return tip };
+        if tip.hash.0.is_empty() || self.refresh_slots(&mut s).is_err() {
+            return s.head.clone().unwrap_or(tip);
+        }
+        let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or(tip) };
+        let head = oic_domain_types::StateReference { height: tip.height, hash, commitment: tip.commitment };
+        s.head = Some(head.clone());
+        head
+    }
+    /// The finalized slot, named by the hash this source reports for it
+    /// (the carried hash of the last watched block at or below it), so the
+    /// reconciler can match it against the block it scanned.
+    fn finalized(&self) -> oic_domain_types::StateReference {
+        let f = BlockSource::finalized(self.client.as_ref());
+        let Ok(mut s) = self.lock() else { return f };
+        if f.hash.0.is_empty() || f.height < self.anchor.0 {
+            return f;
+        }
+        match self.carried(&mut s, f.height + 1) {
+            Ok(hash) => oic_domain_types::StateReference { height: f.height, hash, commitment: f.commitment },
+            Err(_) => f,
+        }
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        let mut s = self.lock()?;
+        if height < self.anchor.0 {
+            return Err(OicError::stale_evidence("slot is below the scan anchor"));
+        }
+        let parent = if height == self.anchor.0 { self.anchor.1.clone() } else { self.carried(&mut s, height)? };
+        if s.slots.contains(&height) {
+            let mut block = self.fetch(&mut s, height)?;
+            block.parent_hash = parent;
+            return Ok(block);
+        }
+        Ok(IndexedBlock {
+            state: oic_domain_types::StateReference { height, hash: parent.clone(), commitment: "confirmed".into() },
+            parent_hash: parent,
+            effects: Vec::new(),
+            approvals: Vec::new(),
+        })
+    }
+    /// Reads the current `confirmed` balance: a public RPC answers only at
+    /// its newest slot, never at a past one, so the reconciler's comparison
+    /// can trail the scanned head by a few slots.
+    fn balance(&self, state: &oic_domain_types::StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        let _ = state;
+        let owner = to_pubkey(address.as_slice(), "address")?;
+        match asset {
+            AssetKind::Native => {
+                let v = self.rpc.call_value("getBalance", json!([to_base58(&owner), { "commitment": "confirmed" }]))?;
+                Ok(Amount(u128::from(v["value"].as_u64().ok_or_else(|| OicError::stale_evidence("getBalance without value"))?)))
+            }
+            AssetKind::SplToken { mint, token_program } => {
+                let ata = associated_token_address(&owner, &to_pubkey(mint.as_slice(), "mint")?, &to_pubkey(token_program.as_slice(), "token program")?)?;
+                let v = self.rpc.call_value("getTokenAccountBalance", json!([to_base58(&ata), { "commitment": "confirmed" }]));
+                match v {
+                    Ok(v) => v["value"]["amount"]
+                        .as_str()
+                        .and_then(|a| a.parse::<u128>().ok())
+                        .map(Amount)
+                        .ok_or_else(|| OicError::stale_evidence("getTokenAccountBalance without amount")),
+                    // No token account yet means nothing was received.
+                    Err(_) if !self.account_exists(&ata)? => Ok(Amount::ZERO),
+                    Err(e) => Err(e),
+                }
+            }
+            other => Err(OicError::unsupported(format!("asset kind {other:?} is not a Solana asset"))),
+        }
+    }
+}
+
+/// The accounts to watch for a Solana wallet: the wallet itself and its
+/// associated token account for each SPL asset.
+pub fn solana_watch_list(wallet: &[u8], assets: &[Asset]) -> OicResult<Vec<Pubkey>> {
+    let wallet = to_pubkey(wallet, "wallet address")?;
+    let mut out = vec![wallet];
+    for a in assets {
+        if let AssetKind::SplToken { mint, token_program } = &a.asset {
+            out.push(associated_token_address(&wallet, &to_pubkey(mint.as_slice(), "mint")?, &to_pubkey(token_program.as_slice(), "token program")?)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a base58 Solana address into its 32 bytes.
+pub fn solana_pubkey(s: &str) -> OicResult<Pubkey> {
+    from_base58(s)
+}
