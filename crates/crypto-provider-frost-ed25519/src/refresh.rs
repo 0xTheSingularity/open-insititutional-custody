@@ -288,6 +288,13 @@ impl FrostEd25519Provider {
         if ceremony.participants.iter().any(|p| !current.participants.contains(p)) {
             return Err(OicError::scope("a refresh can keep or remove members only; add members with a committee change"));
         }
+        // The source share set: the one checked above, read again under one lock.
+        let source = {
+            let keys = self.keys.lock();
+            let k = keys.get(&ceremony.key_id).filter(|k| k.descriptor == current);
+            let k = k.ok_or_else(|| OicError::resource_conflict("the loaded key changed during refresh round 1; retry"))?;
+            crate::RefreshSource { epoch: current.key_epoch, package: k.public_key_package.clone() }
+        };
         let users = self.users.lock();
         Self::refuse_per_user_secrets(&users, &ceremony.key_id)?;
         let mut states = self.dkg.lock();
@@ -301,7 +308,7 @@ impl FrostEd25519Provider {
         };
         let bytes = package.serialize().map_err(|e| frost_err("refresh round1 package", e))?;
         let run = self.new_run();
-        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }, current.key_epoch, run));
+        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }, source, run));
         Ok((Bytes(bytes), run))
     }
 
@@ -354,7 +361,7 @@ impl FrostEd25519Provider {
     pub fn hold_refresh_freeze(&self, key_id: &KeyId, epoch: Epoch) {
         let _users = self.users.lock();
         let run = self.new_run();
-        self.refresh_pending.lock().entry(key_id.clone()).or_insert(crate::PendingRefresh { epoch, source: None, run });
+        self.refresh_pending.lock().entry(key_id.clone()).or_insert(crate::PendingRefresh { epoch, source: None, source_package: None, run });
     }
 
     /// Lift the per-user deal freeze for `key_id` only if it waits for
@@ -385,7 +392,7 @@ impl FrostEd25519Provider {
     /// round 1 to know which stored epoch the refresh retires.
     pub fn refresh_source_epoch(&self, key_id: &KeyId) -> Option<Epoch> {
         match self.dkg.lock().get(key_id) {
-            Some(DkgState::RefreshRound1(_, source, _) | DkgState::RefreshRound2(_, source, _)) => Some(*source),
+            Some(DkgState::RefreshRound1(_, source, _) | DkgState::RefreshRound2(_, source, _)) => Some(source.epoch),
             _ => None,
         }
     }
@@ -409,7 +416,7 @@ impl FrostEd25519Provider {
         check_run(states.get(key_id), expected)?;
         let (ceremony, secret, source, run) = match states.get_mut(key_id) {
             Some(DkgState::RefreshRound1(r, source, run)) => {
-                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, *source, *run)
+                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, source.clone(), *run)
             }
             _ => return Err(not_found(format!("no refresh round 1 in progress for {key_id}"))),
         };
@@ -502,7 +509,7 @@ impl FrostEd25519Provider {
             let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
             (k.key_package.clone(), k.public_key_package.clone(), k.descriptor.key_epoch, k.descriptor.public_key.clone())
         };
-        if old_epoch != *source {
+        if old_epoch != source.epoch || old_pkp != source.package {
             return Err(OicError::resource_conflict("the loaded key changed during the refresh"));
         }
         let refreshed = frost::keys::refresh::refresh_dkg_shares(&state.secret, &r1, &r2, old_pkp, old_kp);
@@ -526,10 +533,11 @@ impl FrostEd25519Provider {
             // `key_floor` as `install` holds it: an install that superseded
             // the source since must not leave a marker it never clears.
             let floor = self.key_floor.lock();
-            if floor.get(key_id) != Some(source) {
+            if floor.get(key_id) != Some(&source.epoch) {
                 result = Err(OicError::resource_conflict("the loaded key changed during the refresh"));
             } else {
-                self.refresh_pending.lock().insert(key_id.clone(), crate::PendingRefresh { epoch: ceremony.key_epoch, source: Some(*source), run: *run });
+                let marker = crate::PendingRefresh { epoch: ceremony.key_epoch, source: Some(source.epoch), source_package: Some(source.package.clone()), run: *run };
+                self.refresh_pending.lock().insert(key_id.clone(), marker);
             }
         }
         drop(users);
