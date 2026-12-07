@@ -385,31 +385,57 @@ fn dkg3() -> (Vec<FrostEd25519Provider>, DistributedKeyResult) {
     (ps, res)
 }
 
+/// `share + 1` as a scalar: still a canonical encoding, but no longer the
+/// share the participant's verifying share and commitment commit to.
+fn tweak(share: &Bytes) -> Bytes {
+    let s = curve25519_dalek::Scalar::from_canonical_bytes(share.as_slice().try_into().unwrap()).unwrap();
+    Bytes((s + curve25519_dalek::Scalar::ONE).to_bytes().to_vec())
+}
+
 #[test]
-fn malicious_share_is_detected_and_no_signature() {
-    let (ps, _res) = dkg3();
-    // bob is malicious: he answers the real session with a share he produced
-    // for a different message in another session.
+fn malicious_share_is_attributed_to_exactly_its_sender() {
+    let (ps, res) = dkg3();
+    // bob's bogus share: one he produced for a different message in another session.
     let other = Run::start(vec![&ps[0], &ps[1]], "other", b"something else");
     let other_shares = other.shares(&other.package(b"something else"));
     let bogus = other_shares[1].1.clone();
 
-    let run = Run::start(vec![&ps[0], &ps[1]], "real", b"authorized");
+    // All three sign, so a wrong attribution (first signer, last signer,
+    // everyone) differs from the right one.
+    let run = Run::start(vec![&ps[0], &ps[1], &ps[2]], "real", b"authorized");
     let pkg = run.package(b"authorized");
     let honest = run.shares(&pkg);
+    assert_eq!(honest.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["alice", "bob", "carol"]);
+
     let mut shares = honest.clone();
     shares[1].1 = bogus;
-    let err = ps[0].aggregate(&run.session, &shares).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidSignature);
-    assert!(err.detail.contains("bob"), "culprit named: {}", err.detail);
+    for aggregator in [&ps[0], &ps[2]] {
+        let err = aggregator.aggregate(&run.session, &shares).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
+        assert_eq!(err.culprits, vec![pid("bob")], "{}", err.detail);
+    }
 
-    // Garbage bytes are rejected too.
-    shares[1].1 = Bytes(vec![0xff; 32]);
-    assert_eq!(ps[0].aggregate(&run.session, &shares).unwrap_err().code, ErrorCode::InvalidSignature);
-    // Missing share, duplicate share, outsider share.
-    assert!(ps[0].aggregate(&run.session, &shares[..1]).is_err());
-    assert!(ps[0].aggregate(&run.session, &[honest[0].clone(), honest[0].clone()]).is_err());
-    assert!(ps[0].aggregate(&run.session, &[honest[0].clone(), (pid("carol"), honest[0].1.clone())]).is_err());
+    // Two cheaters are both named, not only the first one frost finds.
+    shares[2].1 = tweak(&honest[2].1);
+    let err = ps[0].aggregate(&run.session, &shares).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(err.culprits, vec![pid("bob"), pid("carol")]);
+
+    // Bytes that are not a share at all count against their sender too.
+    let mut garbage = honest.clone();
+    garbage[2].1 = Bytes(vec![0xff; 32]);
+    let err = ps[0].aggregate(&run.session, &garbage).unwrap_err();
+    assert_eq!((err.code, err.culprits), (ErrorCode::MisbehavingParticipant, vec![pid("carol")]));
+
+    // Missing, duplicate and outsider shares are refused without blame.
+    let err = ps[0].aggregate(&run.session, &shares[..2]).unwrap_err();
+    assert!(err.culprits.is_empty() && err.code == ErrorCode::InvalidRequest);
+    assert!(ps[0].aggregate(&run.session, &[honest[0].clone(), honest[0].clone(), honest[2].clone()]).unwrap_err().culprits.is_empty());
+    assert!(ps[0].aggregate(&run.session, &[honest[0].clone(), honest[1].clone(), (pid("dave"), honest[2].1.clone())]).unwrap_err().culprits.is_empty());
+
+    // The honest shares still aggregate to a valid signature.
+    let sig = ps[0].aggregate(&run.session, &honest).unwrap();
+    dalek_verify(&res.descriptor.public_key, b"authorized", &sig);
 }
 
 #[test]

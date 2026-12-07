@@ -96,6 +96,30 @@ pub trait BackendDriver: Send + Sync {
     fn relay_reply(&self, _ctx: &SessionContext<'_>, from: &ParticipantId, _messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
         Err(OicError::internal(format!("{from} answered a pre-release message with Send; backend {} has no reply rounds", self.backend_id())))
     }
+
+    /// Recompute, from public data the coordinator itself relayed, which
+    /// participants' shares are bad (identifiable abort), so the coordinator
+    /// does not have to take the aggregating signer's word for it.
+    ///
+    /// `transcript` is every pre-release message the coordinator delivered,
+    /// `shares` the `(participant, share)` pairs it collected after release,
+    /// and `identities` the participants' Ed25519 identity public keys
+    /// configured with [`crate::SigningCoordinator::with_participant_identities`].
+    /// Returns the sorted culprits (empty: every share is consistent).
+    ///
+    /// The default refuses with `UnsupportedCapability`: the coordinator
+    /// then records the aggregator's report as such. The cggmp24 driver
+    /// implements it with
+    /// `oic_crypto_provider_cggmp24_secp256k1::attribution::partial_signature_culprits`.
+    fn attribute(
+        &self,
+        _ctx: &SessionContext<'_>,
+        _transcript: &[PeerMessage],
+        _shares: &[(ParticipantId, Bytes)],
+        _identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    ) -> OicResult<Vec<ParticipantId>> {
+        Err(OicError::unsupported(format!("backend {} has no coordinator-side attribution", self.backend_id())))
+    }
 }
 
 fn distinct_members(key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
@@ -336,6 +360,27 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
 
     fn relay_reply(&self, ctx: &SessionContext<'_>, from: &ParticipantId, messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
         Self::route(ctx, from, &messages)
+    }
+
+    /// Checks every partial signature against its sender's signed round-3
+    /// values in the relayed transcript (every message is signed by its
+    /// sender's identity key), so the result is the same one any auditor
+    /// with the transcript computes. Not audited; never use with real funds.
+    fn attribute(
+        &self,
+        ctx: &SessionContext<'_>,
+        transcript: &[PeerMessage],
+        shares: &[(ParticipantId, Bytes)],
+        identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    ) -> OicResult<Vec<ParticipantId>> {
+        let session = cggmp24_backend::attribution::SigningSession {
+            session_id: ctx.session_id,
+            key_id: &ctx.key.key_id,
+            key_epoch: ctx.key.key_epoch,
+            participants: ctx.participants,
+            digest: ctx.payload.message_or_digest.as_slice(),
+        };
+        cggmp24_backend::attribution::partial_signature_culprits(&session, identities, transcript, shares)
     }
 }
 

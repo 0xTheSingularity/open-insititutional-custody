@@ -14,10 +14,13 @@
 //! * **Native compatibility:** aggregated signatures are standard 64-byte
 //!   Ed25519 (RFC 8032, pure) and are verified in [`CryptoProvider::verify_result`] with
 //!   `ed25519-dalek` (`verify_strict`), not with frost.
-//! * **Safety against a malicious participant (A05/A06):** `aggregate`
-//!   verifies every signature share against the signer's public verification
-//!   share (frost cheater detection); a bogus share yields an error naming the
-//!   culprit and no signature.
+//! * **Identifiable abort (A05/A06):** when aggregation fails, `aggregate`
+//!   verifies every signature share on its own against the signer's public
+//!   verification share and round-1 commitment (frost-core cheater
+//!   detection, `verify_signature_share`) and returns
+//!   `ErrorCode::MisbehavingParticipant` with `OicError::culprits` naming
+//!   every participant whose share fails, and no signature. User-share
+//!   sessions do the same against their ad-hoc package.
 //! * **Message binding:** before producing a share a participant checks that
 //!   the coordinator's `SigningPackage` signs exactly the authorized session
 //!   payload, contains exactly the session's participant set, and carries this
@@ -667,6 +670,76 @@ pub fn run_dkg(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremony) -
     Ok(DistributedKeyResult { descriptor, sealed_shares })
 }
 
+/// Aggregate FROST signature shares with identifiable abort, shared by
+/// validator sessions and user-share (ad-hoc package) sessions.
+///
+/// `ids` is the session's signing set, `public` the public key package the
+/// shares must verify against (the network package, or the ad-hoc package of
+/// a user session), and `shares` one serialized `SignatureShare` per
+/// participant in `ids`. Returns the aggregated signature, which frost has
+/// already verified under `public`'s group key.
+///
+/// Refuses (`ScopeMismatch`) a share from outside `ids`, (`InvalidRequest`)
+/// a duplicate or a missing share. When aggregation fails because of the
+/// shares, every share is checked on its own with frost-core's
+/// `verify_signature_share` against the sender's verifying share and the
+/// round-1 commitments in `pkg`, and the error is
+/// [`ErrorCode::MisbehavingParticipant`] with [`OicError::culprits`] naming
+/// every participant whose share is undecodable or fails, not only the
+/// first one frost reports. The attribution trusts the `(participant,
+/// share)` labels: the caller must take each share from that participant's
+/// authenticated channel. Not audited; never use with real funds.
+pub(crate) fn aggregate_attributed(
+    pkg: &SigningPackage,
+    ids: &BTreeMap<ParticipantId, Identifier>,
+    public: &PublicKeyPackage,
+    shares: &[(ParticipantId, Bytes)],
+) -> OicResult<frost::Signature> {
+    let mut map = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut culprits = Vec::new();
+    for (p, bytes) in shares {
+        let id = ids.get(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
+        if !seen.insert(p) {
+            return Err(OicError::invalid_request(format!("duplicate share from {p}")));
+        }
+        match SignatureShare::deserialize(bytes.as_slice()) {
+            Ok(share) => {
+                map.insert(*id, share);
+            }
+            Err(_) => culprits.push(p.clone()),
+        }
+    }
+    if seen.len() != ids.len() {
+        return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", ids.len(), seen.len())));
+    }
+    if culprits.is_empty() {
+        match frost::aggregate(pkg, &map, public) {
+            Ok(sig) => return Ok(sig),
+            Err(e) if e.culprit().is_none() => return Err(OicError::invalid_signature(format!("aggregation failed: {e}"))),
+            Err(_) => {}
+        }
+    }
+    for (p, id) in ids {
+        let Some(share) = map.get(id) else { continue };
+        let verifies = public
+            .verifying_shares()
+            .get(id)
+            .is_some_and(|vs| frost_core::verify_signature_share(*id, vs, share, pkg, public.verifying_key()).is_ok());
+        if !verifies {
+            culprits.push(p.clone());
+        }
+    }
+    if culprits.is_empty() {
+        return Err(OicError::invalid_signature("aggregation failed but every share verifies on its own"));
+    }
+    let names: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
+    Err(OicError::misbehaving(
+        culprits.clone(),
+        format!("invalid signature share from {}; each fails verification against its verifying share and round-1 commitment; no signature produced", names.join(", ")),
+    ))
+}
+
 fn ed25519_verify(public_key: &PublicKey, message: &[u8], signature: &SignatureBytes) -> OicResult<()> {
     if public_key.scheme != SchemeId::Ed25519Pure || signature.scheme != SchemeId::Ed25519Pure {
         return Err(OicError::unsupported("FROST-Ed25519 verifies only Ed25519Pure keys and signatures"));
@@ -978,6 +1051,18 @@ impl CryptoProvider for FrostEd25519Provider {
         }
     }
 
+    /// Combine one serialized signature share per session signer into a
+    /// standard Ed25519 signature, verified with `verify_strict`.
+    ///
+    /// Call it on a participant that released its own share in the session,
+    /// with every signer's `ProtocolStep::Share` bytes labelled by the
+    /// participant whose authenticated channel delivered them. When a share
+    /// is bad the error is `MisbehavingParticipant` and `culprits` names every
+    /// participant whose share fails frost-core's per-share check (see
+    /// [`aggregate_attributed`]); the test
+    /// `malicious_share_is_attributed_to_exactly_its_sender` shows one and two
+    /// culprits. FROST is not robust: sign again in a new session without
+    /// them.
     fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
         let (pkg, ids, key_id, message) = {
             let sessions = self.sessions.lock();
@@ -996,25 +1081,7 @@ impl CryptoProvider for FrostEd25519Provider {
             let k = keys.get(&key_id).ok_or_else(|| not_found(format!("key {key_id} not loaded")))?;
             (k.public_key_package.clone(), k.descriptor.public_key.clone())
         };
-        let by_id: BTreeMap<Identifier, &ParticipantId> = ids.iter().map(|(p, i)| (*i, p)).collect();
-        let mut map = BTreeMap::new();
-        for (p, bytes) in shares {
-            let id = ids.get(p).ok_or_else(|| OicError::scope(format!("share from {p}, who is not in the signing set")))?;
-            let share = SignatureShare::deserialize(bytes.as_slice()).map_err(|e| OicError::invalid_signature(format!("share from {p}: {e}")))?;
-            if map.insert(*id, share).is_some() {
-                return Err(OicError::invalid_request(format!("duplicate share from {p}")));
-            }
-        }
-        if map.len() != ids.len() {
-            return Err(OicError::invalid_request(format!("need shares from all {} session signers, got {}", ids.len(), map.len())));
-        }
-        let sig = frost::aggregate(&pkg, &map, &pkp).map_err(|e| match e.culprit() {
-            Some(c) => OicError::invalid_signature(format!(
-                "invalid signature share from {}; no signature produced",
-                by_id.get(&c).map(|p| p.as_str()).unwrap_or("unknown")
-            )),
-            None => OicError::invalid_signature(format!("aggregation failed: {e}")),
-        })?;
+        let sig = aggregate_attributed(&pkg, &ids, &pkp, shares)?;
         let bytes = sig.serialize().map_err(|e| frost_err("signature", e))?;
         let out = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(bytes) };
         ed25519_verify(&public_key, message.as_slice(), &out)?;

@@ -35,7 +35,29 @@ fn sealing(i: usize) -> [u8; 32] {
 }
 
 fn provider(i: usize) -> Cggmp24Secp256k1Provider {
-    Cggmp24Secp256k1Provider::new(pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(7000 + i as u64)))
+    let p = Cggmp24Secp256k1Provider::new(pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(7000 + i as u64)));
+    p.set_identity_key(identity_seed(i));
+    p
+}
+
+/// Seed of participant `i`'s Ed25519 identity key, which signs its round messages.
+fn identity_seed(i: usize) -> [u8; 32] {
+    [0x50 + i as u8; 32]
+}
+
+fn identity(i: usize) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&identity_seed(i))
+}
+
+/// Pin every instance's identity public key at every other instance.
+fn introduce(ps: &[&Cggmp24Secp256k1Provider]) {
+    for a in ps {
+        for b in ps {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
 }
 
 fn ceremony(epoch: u64) -> KeygenCeremony {
@@ -68,13 +90,15 @@ fn fixture() -> &'static DistributedKeyResult {
 /// Fresh instances with the fixture's shares loaded.
 fn loaded() -> Vec<Cggmp24Secp256k1Provider> {
     let dkg = fixture();
-    (0..3)
+    let ps: Vec<Cggmp24Secp256k1Provider> = (0..3)
         .map(|i| {
             let p = provider(i);
             p.load_share(&dkg.descriptor, &pid(NAMES[i]), &dkg.sealed_shares[i].1).expect("load share");
             p
         })
-        .collect()
+        .collect();
+    introduce(&ps.iter().collect::<Vec<_>>());
+    ps
 }
 
 fn digest(tag: &str) -> [u8; 32] {
@@ -95,15 +119,29 @@ fn payload(d: [u8; 32]) -> NativeSigningPayload {
 struct Run {
     shares: BTreeMap<ParticipantId, Bytes>,
     aborted: Vec<String>,
+    /// Errors `advance_protocol` returned, with the participant that returned them.
+    errors: Vec<(ParticipantId, OicError)>,
 }
 
 /// Start a session on each `signers` instance with its own payload and
 /// route every message (broadcasts to the other signers, p2p to `to`)
 /// until nothing is left to deliver.
 fn run_session(ps: &[&Cggmp24Secp256k1Provider], ledgers: &[&InMemoryLedger], session: &str, payloads: &[NativeSigningPayload]) -> Run {
+    run_session_with(ps, ledgers, session, payloads, &|_| {})
+}
+
+/// [`run_session`] with `tamper` applied to every message before delivery,
+/// to play a cheating sender or a corrupting relay.
+fn run_session_with(
+    ps: &[&Cggmp24Secp256k1Provider],
+    ledgers: &[&InMemoryLedger],
+    session: &str,
+    payloads: &[NativeSigningPayload],
+    tamper: &dyn Fn(&mut PeerMessage),
+) -> Run {
     let set: Vec<ParticipantId> = ps.iter().map(|p| p.participant().clone()).collect();
     let mut queue = VecDeque::new();
-    let mut run = Run { shares: BTreeMap::new(), aborted: Vec::new() };
+    let mut run = Run { shares: BTreeMap::new(), aborted: Vec::new(), errors: Vec::new() };
     let absorb = |who: &ParticipantId, step: ProtocolStep, queue: &mut VecDeque<PeerMessage>, run: &mut Run| match step {
         ProtocolStep::Send(m) => queue.extend(m),
         ProtocolStep::Waiting => {}
@@ -117,11 +155,15 @@ fn run_session(ps: &[&Cggmp24Secp256k1Provider], ledgers: &[&InMemoryLedger], se
         let step = p.start_signing_session(&sid(session), &payloads[i].required_key_id, &payloads[i], &set, ledgers[i], Epoch(1)).expect("start");
         absorb(p.participant(), step, &mut queue, &mut run);
     }
-    while let Some(m) = queue.pop_front() {
+    while let Some(mut m) = queue.pop_front() {
+        tamper(&mut m);
         for (i, p) in ps.iter().enumerate().filter(|(_, p)| *p.participant() != m.from && m.to.as_ref().is_none_or(|to| to == p.participant())) {
             match p.advance_protocol(&sid(session), &m, ledgers[i]) {
                 Ok(step) => absorb(p.participant(), step, &mut queue, &mut run),
-                Err(e) => run.aborted.push(format!("{}: {:?} {}", p.participant(), e.code, e.detail)),
+                Err(e) => {
+                    run.aborted.push(format!("{}: {:?} {}", p.participant(), e.code, e.detail));
+                    run.errors.push((p.participant().clone(), e));
+                }
             }
         }
     }
@@ -253,15 +295,20 @@ fn a_session_signs_once_and_aggregation_rejects_a_bad_partial() {
     };
     assert!(matches!(ps[0].advance_protocol(&sid("once"), &probe, &ledgers[0]).unwrap(), ProtocolStep::Aborted(_)));
 
-    // Carol's partial altered by one bit: no signature, and the session is spent.
+    // Carol's signed partial altered by one bit on the way: her identity
+    // signature no longer verifies, so nobody is blamed and the session
+    // survives the forgery.
     let mut bad = good.clone();
     let carol = bad.iter_mut().find(|(p, _)| p.as_str() == "carol").unwrap();
-    carol.1 .0[31] ^= 1;
-    assert_eq!(ps[0].aggregate(&sid("once"), &bad).unwrap_err().code, ErrorCode::InvalidSignature);
-    assert_eq!(ps[0].aggregate(&sid("once"), &good).unwrap_err().code, ErrorCode::InvalidRequest);
-    // Carol still holds her run and combines the honest shares.
-    let sig = ps[2].aggregate(&sid("once"), &good).unwrap();
+    let last = carol.1 .0.len() - 1;
+    carol.1 .0[last] ^= 1;
+    let e = ps[0].aggregate(&sid("once"), &bad).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidSignature, "{}", e.detail);
+    assert!(e.culprits.is_empty());
+    let sig = ps[0].aggregate(&sid("once"), &good).unwrap();
     verify_k256(&fixture().descriptor.public_key, &d, &sig);
+    // Carol still holds her run and combines the honest shares to the same signature.
+    assert_eq!(ps[2].aggregate(&sid("once"), &good).unwrap(), sig);
     // A session aggregates at most once.
     assert_eq!(ps[2].aggregate(&sid("once"), &good).unwrap_err().code, ErrorCode::InvalidRequest);
 }
@@ -314,10 +361,13 @@ fn bitcoin_sha256d_key_signs_and_stays_separate() {
         Some(ErrorCode::UnsupportedCapability)
     );
     let btc = |i: usize| {
-        Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(9000 + i as u64))).unwrap()
+        let p = Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(9000 + i as u64))).unwrap();
+        p.set_identity_key(identity_seed(i));
+        p
     };
     let ps: Vec<_> = (0..3).map(btc).collect();
     let refs: Vec<&Cggmp24Secp256k1Provider> = ps.iter().collect();
+    introduce(&refs);
     let mut c = ceremony(1);
     c.key_id = KeyId::unchecked("btc-key-1");
     c.networks = vec![NetworkId::unchecked("bitcoin-regtest")];
@@ -354,4 +404,125 @@ fn bitcoin_sha256d_key_signs_and_stays_separate() {
     evm_payload.required_key_id = d.key_id.clone();
     let e = ps[0].start_signing_session(&sid("btc-x"), &d.key_id, &evm_payload, &[pid("alice"), pid("bob")], &InMemoryLedger::new(), Epoch(1)).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedCapability);
+}
+
+/// `cheater` re-signs its own partial signature `sigma + 1` with its own
+/// identity key, as a real cheater would.
+fn cheat_on_partial(session: &str, cheater: usize, share: &Bytes) -> Bytes {
+    use cggmp24::generic_ec::{curves::Secp256k1, Scalar};
+    let me = pid(NAMES[cheater]);
+    let header = wire::RoundHeader { session_id: &sid(session), key_id: &key(), key_epoch: Epoch(1), from: &me, to: None, round: wire::ROUND_4 };
+    let sigma = wire::open_round(&identity(cheater).verifying_key(), &header, share.as_slice()).unwrap();
+    let bad = Scalar::<Secp256k1>::from_be_bytes(sigma.as_slice()).unwrap() + Scalar::one();
+    wire::seal_round(&identity(cheater), &header, bad.to_be_bytes().as_ref()).unwrap()
+}
+
+/// Identifiable abort for round 4, which cggmp24 0.7.0 lacks: a partial
+/// signature that does not match its sender's signed round-3 values is
+/// pinned on exactly that sender, at the aggregator and by anyone holding
+/// the signed transcript and identity keys.
+#[test]
+fn a_bad_partial_signature_is_attributed_to_exactly_its_signer() {
+    let ps = loaded();
+    let identities: BTreeMap<ParticipantId, [u8; 32]> = ps.iter().map(|p| (p.participant().clone(), p.identity_public_key().unwrap())).collect();
+    // (signing set, aggregator, cheater): the cheater is at signing index 1
+    // and never the aggregator, so blaming index 0, the aggregator, or the
+    // keygen position instead of the signing position all give a wrong name.
+    for (n, (set, aggregator, cheater)) in [([1usize, 2], 1usize, 2usize), ([2, 0], 2, 0)].into_iter().enumerate() {
+        let session = format!("cheat-{n}");
+        let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+        let d = digest(&session);
+        let signers: Vec<&Cggmp24Secp256k1Provider> = set.iter().map(|i| &ps[*i]).collect();
+        let run = run_session(&signers, &[&ledgers[0], &ledgers[1]], &session, &[payload(d), payload(d)]);
+        assert!(run.aborted.is_empty(), "{:?}", run.aborted);
+        let honest: Vec<(ParticipantId, Bytes)> = run.shares.into_iter().collect();
+        let mut shares = honest.clone();
+        let slot = shares.iter_mut().find(|(p, _)| *p == pid(NAMES[cheater])).unwrap();
+        slot.1 = cheat_on_partial(&session, cheater, &slot.1);
+
+        // An auditor with the aggregator's signed transcript recomputes the
+        // same culprit, and finds none among the honest shares.
+        let transcript = ps[aggregator].session_transcript(&sid(&session)).unwrap();
+        let participants: Vec<ParticipantId> = set.iter().map(|i| pid(NAMES[*i])).collect();
+        let facts = attribution::SigningSession { session_id: &sid(&session), key_id: &key(), key_epoch: Epoch(1), participants: &participants, digest: &d };
+        assert_eq!(attribution::partial_signature_culprits(&facts, &identities, &transcript, &shares).unwrap(), vec![pid(NAMES[cheater])]);
+        assert!(attribution::partial_signature_culprits(&facts, &identities, &transcript, &honest).unwrap().is_empty());
+
+        let e = ps[aggregator].aggregate(&sid(&session), &shares).unwrap_err();
+        assert_eq!(e.code, ErrorCode::MisbehavingParticipant, "{}", e.detail);
+        assert_eq!(e.culprits, vec![pid(NAMES[cheater])]);
+        // The session is spent at the aggregator.
+        assert_eq!(ps[aggregator].aggregate(&sid(&session), &honest).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+}
+
+/// Rounds 1 to 3: every message carries its sender's identity signature,
+/// so cggmp24's own failed-proof blame names who signed the bad message.
+/// Bytes altered after signing are refused without blaming anyone.
+#[test]
+fn a_bad_round_message_is_attributed_to_its_signed_sender() {
+    use cggmp24::generic_ec::Point;
+    use cggmp24::signing::msg::Msg;
+    let ps = loaded();
+    // Signing set [carol, alice]: alice is signing index 1 but key index 0,
+    // so mapping cggmp24's index through the key's participant list names bob.
+    let signers = [&ps[2], &ps[0]];
+    let d = digest("round-cheat");
+
+    // alice signs a round-2 message whose Gamma is off by G; her proofs no longer match it.
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let cheat = |m: &mut PeerMessage| {
+        if m.from == pid("alice") && m.round == wire::ROUND_2 {
+            let resealed = {
+                let header = wire::RoundHeader::of(m);
+                let inner = wire::open_round(&identity(0).verifying_key(), &header, m.payload.as_slice()).unwrap();
+                let Msg::Round2(mut r) = wire::decode::<wire::SigningMsg>(inner.as_slice()).unwrap() else { panic!("round 2") };
+                r.Gamma += Point::generator().to_point();
+                let bytes = wire::encode(&Msg::Round2(r)).unwrap();
+                wire::seal_round(&identity(0), &header, bytes.as_slice()).unwrap()
+            };
+            m.payload = resealed;
+        }
+    };
+    let run = run_session_with(&signers, &[&ledgers[0], &ledgers[1]], "round-cheat", &[payload(d), payload(d)], &cheat);
+    assert!(run.shares.is_empty());
+    let [(at, e)] = run.errors.as_slice() else { panic!("one refusal expected: {:?}", run.aborted) };
+    assert_eq!(at, &pid("carol"));
+    assert_eq!(e.code, ErrorCode::MisbehavingParticipant, "{}", e.detail);
+    assert_eq!(e.culprits, vec![pid("alice")]);
+
+    // The same change made by a relay, without alice's key: refused, nobody blamed.
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let relay = |m: &mut PeerMessage| {
+        if m.from == pid("alice") && m.round == wire::ROUND_2 {
+            let last = m.payload.0.len() - 1;
+            m.payload.0[last] ^= 1;
+        }
+    };
+    let run = run_session_with(&signers, &[&ledgers[0], &ledgers[1]], "relay-cheat", &[payload(d), payload(d)], &relay);
+    assert!(run.shares.is_empty());
+    assert!(run.errors.iter().all(|(_, e)| e.code == ErrorCode::InvalidSignature && e.culprits.is_empty()), "{:?}", run.aborted);
+    assert!(!run.errors.is_empty());
+
+    // Honest run with the same set signs.
+    let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+    let run = run_session(&signers, &[&ledgers[0], &ledgers[1]], "round-honest", &[payload(d), payload(d)]);
+    assert!(run.aborted.is_empty(), "{:?}", run.aborted);
+    let shares: Vec<(ParticipantId, Bytes)> = run.shares.into_iter().collect();
+    verify_k256(&fixture().descriptor.public_key, &d, &ps[0].aggregate(&sid("round-honest"), &shares).unwrap());
+}
+
+#[test]
+fn signing_refuses_without_identity_keys() {
+    let dkg = fixture();
+    let bare = Cggmp24Secp256k1Provider::new(pid("alice"), sealing(0), Box::new(StdRng::seed_from_u64(1)));
+    bare.load_share(&dkg.descriptor, &pid("alice"), &dkg.sealed_shares[0].1).unwrap();
+    let ledger = InMemoryLedger::new();
+    let set = [pid("alice"), pid("bob")];
+    let e = bare.start_signing_session(&sid("no-id"), &key(), &payload(digest("x")), &set, &ledger, Epoch(1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedCapability);
+    bare.set_identity_key(identity_seed(0));
+    let e = bare.start_signing_session(&sid("no-peer"), &key(), &payload(digest("x")), &set, &ledger, Epoch(1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedCapability, "bob's identity key is not pinned");
+    assert!(ledger.snapshot().is_empty(), "nothing allocated");
 }
