@@ -30,8 +30,9 @@
 //! Limits, stated plainly:
 //!
 //! * One endpoint is one evidence source ([`EvidenceTrustLevel::SingleProvider`]).
-//! * Ledger effects cover native-XRP `Payment`s and every transaction's fee,
-//!   as the simulator does; issued-currency amounts are not reported.
+//! * Ledger effects are every transaction's fee and every XRP balance change
+//!   read from AccountRoot nodes (see [`ledger_effects`]); issued-currency
+//!   amounts are not reported.
 //! * Public test servers keep only recent history (`complete_ledgers`);
 //!   older ledgers return `StaleEvidence`.
 //!
@@ -531,43 +532,101 @@ impl BlockSource for XrplRpcClient {
 }
 
 /// Reconciler effects of a ledger's transactions (rippled `ledger` with
-/// `expand`, API v2), identical to the XRPL simulator source: per
-/// transaction, the fee charged to `Account` (index 0, `Fee`,
-/// `XrplAccountRootDelta`) whatever the result; per native-XRP `Payment`
-/// with a nonzero `delivered_amount`, an outbound sender leg (index 1) and
-/// an inbound destination leg (index 2), both `XrplDeliveredAmount`.
-/// Issued-currency payments contribute only their fee.
+/// `expand`, API v2). Every XRP leg comes from the AccountRoot balance
+/// changes in `meta.AffectedNodes`, never from `delivered_amount`: a
+/// cross-currency payment may deliver XRP while the sender spends an issued
+/// currency, so the destination's credit says nothing about the sender's
+/// XRP debit.
+///
+/// Per transaction, whatever its type or result:
+///
+/// * index 0: the fee charged to `Account` (`Fee`, `XrplAccountRootDelta`);
+/// * index 1: `Account`'s XRP change excluding the fee, outbound or inbound
+///   by its sign, counterparty `Destination` when there is one;
+/// * index 2: `Destination`'s XRP change, counterparty `Account`
+///   (`XrplDeliveredAmount` for a Payment, as the simulator labels it);
+/// * index 3 onward: every other account whose XRP balance changed (offer
+///   owners crossed on a path), in `AffectedNodes` order.
+///
+/// Zero changes emit nothing. For a plain native Payment this is exactly
+/// the simulator source's shape (`oic_service_reconciler::XrplBlocks`); a
+/// `tec` result moves only the fee. Issued-currency balances (trust lines)
+/// are not reported.
+///
+/// Verify: `cargo test -p oic-service-chain-rpc --test xrpl_testnet xrpl_ledger_effects`
 pub fn ledger_effects(txs: &[Value]) -> OicResult<Vec<ChainEffect>> {
     let mut effects = Vec::new();
     for t in txs {
         let id = tx_id(&tx_hash_from_display(str_field(t, "hash")?)?);
         let tx = &t["tx_json"];
         let account = decode_classic(str_field(tx, "Account")?)?;
-        let mut push = |index, address: [u8; 20], counterparty: [u8; 20], direction, amount: u64, mechanism, kind| {
-            if amount > 0 {
+        let fee = drops_field(tx, "Fee")?;
+        let destination = match tx.get("Destination").and_then(Value::as_str) {
+            Some(d) => Some(decode_classic(d)?),
+            None => None,
+        };
+        let is_payment = tx["TransactionType"].as_str() == Some("Payment");
+        let mut deltas = xrp_deltas(&t["meta"])?;
+        let mut take = |a: &[u8; 20]| deltas.iter().position(|(x, _)| x == a).map(|i| deltas.remove(i).1).unwrap_or(0);
+        let account_delta = take(&account).checked_add(i128::from(fee)).ok_or_else(|| OicError::unverifiable("XRP arithmetic overflow"))?;
+        let dest_delta = match &destination {
+            Some(d) if *d != account => take(d),
+            _ => 0,
+        };
+        let mut push = |index: u32, address: [u8; 20], counterparty: [u8; 20], delta: i128, mechanism, kind| {
+            if delta != 0 {
                 effects.push(ChainEffect {
                     tx_id: id.clone(),
                     index,
                     address: Bytes(address.to_vec()),
                     counterparty: Bytes(counterparty.to_vec()),
-                    direction,
+                    direction: if delta < 0 { MovementDirection::Outbound } else { MovementDirection::Inbound },
                     asset: AssetKind::Native,
-                    amount: Amount(u128::from(amount)),
+                    amount: Amount(delta.unsigned_abs()),
                     mechanism,
                     kind,
                 });
             }
         };
-        push(0, account, [0; 20], MovementDirection::Outbound, drops_field(tx, "Fee")?, DiscoveryMechanism::XrplAccountRootDelta, EffectKind::Fee);
-        if tx["TransactionType"].as_str() != Some("Payment") {
-            continue;
+        let none = [0u8; 20];
+        push(0, account, none, -i128::from(fee), DiscoveryMechanism::XrplAccountRootDelta, EffectKind::Fee);
+        let delivered_mechanism = if is_payment { DiscoveryMechanism::XrplDeliveredAmount } else { DiscoveryMechanism::XrplAccountRootDelta };
+        push(1, account, destination.unwrap_or(none), account_delta, delivered_mechanism, EffectKind::Transfer);
+        if let Some(d) = destination {
+            push(2, d, account, dest_delta, delivered_mechanism, EffectKind::Transfer);
         }
-        let Some(delivered) = native_drops(&t["meta"]["delivered_amount"])? else { continue };
-        let destination = decode_classic(str_field(tx, "Destination")?)?;
-        push(1, account, destination, MovementDirection::Outbound, delivered, DiscoveryMechanism::XrplDeliveredAmount, EffectKind::Transfer);
-        push(2, destination, account, MovementDirection::Inbound, delivered, DiscoveryMechanism::XrplDeliveredAmount, EffectKind::Transfer);
+        for (i, (other, delta)) in deltas.into_iter().enumerate() {
+            let index = u32::try_from(i + 3).map_err(|_| OicError::unverifiable("too many accounts"))?;
+            push(index, other, none, delta, DiscoveryMechanism::XrplAccountRootDelta, EffectKind::Transfer);
+        }
     }
     Ok(effects)
+}
+
+/// `(account, final - previous)` drops for every AccountRoot in
+/// `meta.AffectedNodes` whose balance changed, in node order. A created
+/// account starts from 0; a deleted one ends at its final balance.
+fn xrp_deltas(meta: &Value) -> OicResult<Vec<([u8; 20], i128)>> {
+    let nodes = meta["AffectedNodes"].as_array().ok_or_else(|| OicError::stale_evidence("transaction meta has no AffectedNodes"))?;
+    let mut out = Vec::new();
+    for node in nodes {
+        let (kind, body) = node.as_object().and_then(|o| o.iter().next()).ok_or_else(|| OicError::stale_evidence("affected node is not an object"))?;
+        if body["LedgerEntryType"].as_str() != Some("AccountRoot") {
+            continue;
+        }
+        let (fields, previous) = match kind.as_str() {
+            "CreatedNode" => (&body["NewFields"], Some(0)),
+            "ModifiedNode" | "DeletedNode" => (&body["FinalFields"], native_drops(&body["PreviousFields"]["Balance"])?),
+            other => return Err(OicError::stale_evidence(format!("unknown affected node kind `{other}`"))),
+        };
+        let Some(previous) = previous else { continue };
+        let account = decode_classic(str_field(fields, "Account")?)?;
+        let delta = i128::from(drops_field(fields, "Balance")?) - i128::from(previous);
+        if delta != 0 {
+            out.push((account, delta));
+        }
+    }
+    Ok(out)
 }
 
 /// A native amount (a decimal drops string) as drops; `None` for an

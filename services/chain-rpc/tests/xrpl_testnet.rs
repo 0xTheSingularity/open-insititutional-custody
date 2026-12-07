@@ -43,12 +43,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// creating the destination account needs.
 const PAY_DROPS: u128 = 2_000_000;
 
-/// rippled's `ledger` JSON (API v2, `expand`) for one simulator transaction.
+/// An AccountRoot ModifiedNode moving `account` from `before` to `after` drops.
+fn account_root(account: &[u8; 20], before: u64, after: u64) -> Value {
+    json!({ "ModifiedNode": { "LedgerEntryType": "AccountRoot", "FinalFields": { "Account": encode_classic(account), "Balance": after.to_string() }, "PreviousFields": { "Balance": before.to_string() } } })
+}
+
+/// rippled's `ledger` JSON (API v2, `expand`) for one simulator payment,
+/// with the AccountRoot changes rippled would report (balances before the
+/// payment are arbitrary; only the differences matter).
 fn rippled_json(t: &sim::XrplIncludedTx) -> Value {
     let p = &t.payment;
-    let mut meta = json!({ "TransactionResult": t.result });
+    let mut meta = json!({ "TransactionResult": t.result, "AffectedNodes": [account_root(&p.account, 900_000_000, 900_000_000 - p.fee_drops - t.delivered)] });
     if t.delivered > 0 {
         meta["delivered_amount"] = json!(t.delivered.to_string());
+        meta["AffectedNodes"].as_array_mut().unwrap().push(json!({ "CreatedNode": { "LedgerEntryType": "AccountRoot", "NewFields": { "Account": encode_classic(&p.destination), "Balance": t.delivered.to_string() } } }));
     }
     json!({
         "hash": tx_hash_display(&t.hash),
@@ -104,15 +112,48 @@ fn xrpl_ledger_effects_match_the_simulator_source() {
     }
     assert_eq!(compared, 3, "faucet payment, success and tec");
 
-    // Other transaction types and issued-currency payments move only the fee.
-    let trust_set = json!({ "hash": "AB".repeat(32), "tx_json": { "TransactionType": "TrustSet", "Account": encode_classic(&me), "Fee": "12" }, "meta": { "TransactionResult": "tesSUCCESS" } });
-    let iou = json!({
-        "hash": "CD".repeat(32),
-        "tx_json": { "TransactionType": "Payment", "Account": encode_classic(&me), "Destination": encode_classic(&other), "Fee": "10", "DeliverMax": { "currency": "USD", "issuer": encode_classic(&other), "value": "5" } },
-        "meta": { "TransactionResult": "tesSUCCESS", "delivered_amount": { "currency": "USD", "issuer": encode_classic(&other), "value": "5" } },
+    // A TrustSet and an issued-currency payment change no XRP beyond the fee.
+    let iou = |n: &str| json!({ "currency": "USD", "issuer": encode_classic(&other), "value": n });
+    let trust_set = json!({
+        "hash": "AB".repeat(32),
+        "tx_json": { "TransactionType": "TrustSet", "Account": encode_classic(&me), "Fee": "12" },
+        "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [account_root(&me, 100, 88)] },
     });
-    let effects = ledger_effects(&[trust_set, iou]).unwrap();
+    let iou_payment = json!({
+        "hash": "CD".repeat(32),
+        "tx_json": { "TransactionType": "Payment", "Account": encode_classic(&me), "Destination": encode_classic(&other), "Fee": "10", "DeliverMax": iou("5") },
+        "meta": { "TransactionResult": "tesSUCCESS", "delivered_amount": iou("5"), "AffectedNodes": [account_root(&me, 88, 78)] },
+    });
+    let effects = ledger_effects(&[trust_set, iou_payment]).unwrap();
     assert_eq!(effects.iter().map(|e| (e.kind.clone(), e.amount.0)).collect::<Vec<_>>(), vec![(EffectKind::Fee, 12), (EffectKind::Fee, 10)]);
+
+    // Cross-currency: `me` spends USD, an offer owner sells XRP, `other`
+    // receives 7 XRP. `me` loses only the fee in XRP; the 7 XRP the
+    // destination gains come out of the offer owner's account.
+    let maker = sim::account_of(&SigningKey::from_bytes(&[0x43; 32]));
+    let cross = json!({
+        "hash": "EF".repeat(32),
+        "tx_json": { "TransactionType": "Payment", "Account": encode_classic(&me), "Destination": encode_classic(&other), "Fee": "10", "DeliverMax": "7000000", "SendMax": iou("8") },
+        "meta": {
+            "TransactionResult": "tesSUCCESS",
+            "delivered_amount": "7000000",
+            "AffectedNodes": [account_root(&maker, 50_000_000, 43_000_000), account_root(&me, 78, 68), account_root(&other, 1_000_000, 8_000_000)],
+        },
+    });
+    let effects = ledger_effects(&[cross]).unwrap();
+    let legs: Vec<_> = effects.iter().map(|e| (e.index, e.address.as_slice().to_vec(), e.direction, e.amount.0)).collect();
+    assert_eq!(
+        legs,
+        vec![
+            (0, me.to_vec(), MovementDirection::Outbound, 10),
+            (2, other.to_vec(), MovementDirection::Inbound, 7_000_000),
+            (3, maker.to_vec(), MovementDirection::Outbound, 7_000_000),
+        ],
+        "no fictitious XRP debit against the sender"
+    );
+    // Every account's legs sum to its AccountRoot change.
+    let net = |a: &[u8; 20]| effects.iter().filter(|e| e.address.as_slice() == a).map(|e| if e.direction == MovementDirection::Inbound { e.amount.0 as i128 } else { -(e.amount.0 as i128) }).sum::<i128>();
+    assert_eq!((net(&me), net(&other), net(&maker)), (-10, 7_000_000, -7_000_000));
 }
 
 #[test]
