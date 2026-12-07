@@ -25,7 +25,7 @@ use oic_adapter_bitcoin::BitcoinAdapter;
 use oic_chain_simulator::{bitcoin as sim, SimClock};
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment};
-use oic_service_chain_rpc::bitcoin::{block_effects, BitcoinNetwork, BitcoinRpcClient, BitcoinRpcConfig, EsploraTx};
+use oic_service_chain_rpc::bitcoin::{block_effects, coinbase_spendable, BitcoinNetwork, BitcoinRpcClient, BitcoinRpcConfig, EsploraTx, COINBASE_MATURITY};
 use oic_service_reconciler::{BitcoinBlocks, BlockSource};
 use serde_json::Value;
 use std::sync::Arc;
@@ -75,6 +75,13 @@ fn bitcoin_esplora_block_effects_match_the_simulator_source() {
     // Change nets out: the wallet shows a fee leg and one outbound leg, never a receipt.
     let wallet_legs: Vec<_> = ours.iter().filter(|e| e.address.as_slice() == wallet.as_slice()).map(|e| (e.direction, e.amount.0)).collect();
     assert_eq!(wallet_legs, vec![(MovementDirection::Outbound, 900), (MovementDirection::Outbound, 150_000)]);
+}
+
+#[test]
+fn bitcoin_coinbase_outputs_are_spendable_only_at_maturity() {
+    assert!(!coinbase_spendable(0));
+    assert!(!coinbase_spendable(COINBASE_MATURITY - 1));
+    assert!(coinbase_spendable(COINBASE_MATURITY));
 }
 
 #[test]
@@ -138,6 +145,9 @@ fn bitcoin_signet_live_profile_fee_and_network_binding() {
     let ev = client.build_evidence(&[], Commitment::Latest).unwrap();
     let ctx = BitcoinAdapter.identify_network(&client.profile(), &ev).unwrap();
     assert_eq!(ctx.network_id.as_str(), "bitcoin-signet");
+    // Signet and testnet4 profiles must not collide in one broadcaster.
+    assert_eq!(client.profile().chain_profile_id.as_str(), "bitcoin-esplora-signet-v1");
+    assert_ne!(BitcoinNetwork::Signet.chain_profile_id(), BitcoinNetwork::Testnet4.chain_profile_id());
     let rate = u64::from_be_bytes(ev.items[KEY_FEE_RATE].as_slice().try_into().unwrap());
     assert!((1..=100_000).contains(&rate), "fee rate {rate} sat/vB");
     // Head first: a block found between the reads can only raise the finality view.
@@ -187,7 +197,9 @@ fn bitcoin_signet_live_deposit_detection_utxos_and_balance() {
                 let stats = esplora(network, &format!("/address/{address}"));
                 let count = stats["chain_stats"]["tx_count"].as_u64().unwrap();
                 let funded = stats["chain_stats"]["funded_txo_sum"].as_u64().unwrap() > stats["chain_stats"]["spent_txo_sum"].as_u64().unwrap();
-                if count <= 40 && funded {
+                // A deposit, not change: the script must not also pay into this transaction.
+                let spends_too = tx["vin"].as_array().unwrap().iter().any(|i| i["prevout"]["scriptpubkey"] == out["scriptpubkey"]);
+                if count <= 40 && funded && !spends_too {
                     found = Some((hex::decode(out["scriptpubkey"].as_str().unwrap()).unwrap(), tip - depth, tx["txid"].as_str().unwrap().to_string()));
                     break 'search;
                 }

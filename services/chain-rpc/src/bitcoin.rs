@@ -58,8 +58,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Chain profile id for a live Esplora endpoint.
-pub const CHAIN_PROFILE_ID: &str = "bitcoin-esplora-v1";
+/// Confirmations a coinbase output needs before a transaction in the next
+/// block may spend it (consensus coinbase maturity).
+pub const COINBASE_MATURITY: u64 = 100;
 /// Version string recorded in produced evidence bundles.
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
 /// Esplora returns block and address transactions in pages of this size.
@@ -86,6 +87,17 @@ impl BitcoinNetwork {
             BitcoinNetwork::Signet => "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6",
             BitcoinNetwork::Testnet4 => "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
             BitcoinNetwork::Mainnet => "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        }
+    }
+
+    /// `chain_profile_id` of the profile and of every bundle. Each network
+    /// has its own, so one broadcaster can register signet and testnet4
+    /// side by side.
+    pub fn chain_profile_id(self) -> &'static str {
+        match self {
+            BitcoinNetwork::Signet => "bitcoin-esplora-signet-v1",
+            BitcoinNetwork::Testnet4 => "bitcoin-esplora-testnet4-v1",
+            BitcoinNetwork::Mainnet => "bitcoin-esplora-mainnet-v1",
         }
     }
 
@@ -289,7 +301,7 @@ impl BitcoinRpcClient {
     /// read at [`Self::connect`] as network binding.
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
-            chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
+            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             network_binding: network_binding_for_genesis(&self.genesis),
@@ -329,10 +341,13 @@ impl BitcoinRpcClient {
 
     /// Evidence for building or verifying a transfer from `scripts` (the
     /// wallet's P2WPKH scriptPubKeys): `genesis_hash`, `fee_rate`, and one
-    /// `utxo:` item per confirmed output paying a script, at the view.
+    /// `utxo:` item per spendable confirmed output paying a script, at the
+    /// view. A coinbase output is left out until [`coinbase_spendable`]
+    /// says a transaction in the next block may spend it.
     pub fn build_evidence(&self, scripts: &[Vec<u8>], commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.view(commitment)?;
         let mut items = self.base_items()?;
+        let mut coinbase: BTreeMap<String, bool> = BTreeMap::new();
         for script in scripts {
             let address = script_to_address(script, self.cfg.network.address_network())?;
             let utxos = self.rest.json(&format!("/address/{address}/utxo"))?;
@@ -345,8 +360,22 @@ impl BitcoinRpcClient {
                 if height > view.height {
                     continue;
                 }
-                let o = OutPoint { txid: txid_from_display(str_field(u, "txid")?)?, vout: u32_field(u, "vout")? };
-                let e = UtxoEvidence { value: u64_field(u, "value")?, script_pubkey: Bytes(script.clone()), height, confirmations: view.height - height + 1 };
+                let txid = str_field(u, "txid")?;
+                let confirmations = view.height - height + 1;
+                let is_coinbase = match coinbase.get(txid) {
+                    Some(c) => *c,
+                    None => {
+                        let tx = self.rest.json(&format!("/tx/{txid}"))?;
+                        let c = tx["vin"][0]["is_coinbase"].as_bool().ok_or_else(|| OicError::stale_evidence("Esplora field `is_coinbase` is missing"))?;
+                        coinbase.insert(txid.to_string(), c);
+                        c
+                    }
+                };
+                if is_coinbase && !coinbase_spendable(confirmations) {
+                    continue;
+                }
+                let o = OutPoint { txid: txid_from_display(txid)?, vout: u32_field(u, "vout")? };
+                let e = UtxoEvidence { value: u64_field(u, "value")?, script_pubkey: Bytes(script.clone()), height, confirmations };
                 items.insert(utxo_key(&o), canon(&e)?);
             }
         }
@@ -386,9 +415,15 @@ impl BitcoinRpcClient {
         Ok(items)
     }
 
+    /// Every bundle is checked last against the chain: if the view block is
+    /// no longer canonical at its height (a reorg between the reads), items
+    /// may mix two branches, so the bundle fails with `StaleEvidence`.
     fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
+        if self.hash_at(view.height)? != view.hash {
+            return Err(OicError::stale_evidence("the view block was reorged out while evidence was read; read again"));
+        }
         Ok(EvidenceBundle {
-            chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
+            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: view.height, hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).to_string() },
             sources: vec![self.cfg.source_id.clone()],
@@ -654,6 +689,13 @@ impl BlockSource for BitcoinRpcClient {
         }
         Err(OicError::stale_evidence("address history exceeds the page bound"))
     }
+}
+
+/// Whether a coinbase output with `confirmations` may be spent by a
+/// transaction in the next block: it needs [`COINBASE_MATURITY`]
+/// confirmations at the view.
+pub fn coinbase_spendable(confirmations: u64) -> bool {
+    confirmations >= COINBASE_MATURITY
 }
 
 /// One transaction as Esplora reports it, reduced to what effects need.
