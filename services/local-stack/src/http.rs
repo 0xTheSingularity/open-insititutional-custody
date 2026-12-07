@@ -222,7 +222,7 @@ fn freeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminK
 fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope) -> OicResult<u64> {
     let authority = s.api.coordinator.authority();
     let record = authority.freeze_record(&scope)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "scope is not frozen"))?;
-    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), environment(), scope.clone(), record.at_commit_sequence).hash()?;
+    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence).hash()?;
     s.api.unfreeze(p, scope, keys.quorum_sign(&hash)?)
 }
 

@@ -231,7 +231,7 @@ pub struct SolanaRpcEvidence {
 
 impl SolanaRpcEvidence {
     fn exists(&self, account: &Pubkey) -> OicResult<bool> {
-        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "confirmed" }]))?;
+        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "finalized" }]))?;
         Ok(!v["value"].is_null())
     }
 }
@@ -392,9 +392,11 @@ impl BlockSource for Paced {
 /// so the reconciler's contiguity check still links each fetched block to
 /// the previous fetched block (or the anchor).
 ///
-/// Limits: reorg detection covers slots with watched activity only, and
-/// the head is the `confirmed` tier. Watch the wallet and every associated
-/// token account of a registered mint; an account not watched is not seen.
+/// It reads only `finalized` history: signatures are listed at finalized
+/// commitment and the head is the finalized slot, so no cached block can be
+/// orphaned later. Deposits show up about 13 s after they confirm. Watch the
+/// wallet and every associated token account of a registered mint; an
+/// account not watched is not seen.
 pub struct SolanaWatchedBlocks {
     client: Arc<SolanaRpcClient>,
     rpc: Endpoint,
@@ -417,7 +419,7 @@ impl SolanaWatchedBlocks {
     }
 
     fn account_exists(&self, account: &Pubkey) -> OicResult<bool> {
-        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "confirmed" }]))?;
+        let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "finalized" }]))?;
         Ok(!v["value"].is_null())
     }
 
@@ -432,7 +434,7 @@ impl SolanaWatchedBlocks {
             let until = s.newest.get(account).cloned();
             let mut newest = None;
             loop {
-                let mut opts = json!({ "commitment": "confirmed", "limit": 1000 });
+                let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
                 if let Some(u) = &until {
                     opts["until"] = json!(u);
                 }
@@ -470,6 +472,18 @@ impl SolanaWatchedBlocks {
         }
     }
 
+    /// Refuse a balance read answered at `answered` when a watched account
+    /// changed after the checkpoint slot `at`: the value would not be the
+    /// balance at `at`. The next sync retries at a newer checkpoint.
+    fn unchanged_since(&self, at: u64, answered: u64) -> OicResult<()> {
+        let mut s = self.lock()?;
+        self.refresh_slots(&mut s)?;
+        if answered < at || s.slots.range(at + 1..=answered).next().is_some() {
+            return Err(OicError::stale_evidence("a watched Solana account changed after the checkpoint slot; retry at the next sync"));
+        }
+        Ok(())
+    }
+
     fn fetch(&self, s: &mut WatchState, slot: u64) -> OicResult<IndexedBlock> {
         if let Some(b) = s.blocks.get(&slot) {
             return Ok(b.clone());
@@ -490,10 +504,10 @@ impl BlockSource for SolanaWatchedBlocks {
     fn now(&self) -> UnixSeconds {
         BlockSource::now(self.client.as_ref())
     }
-    /// Reads new signatures, then reports the confirmed slot with the
-    /// carried hash. Wrap in [`Paced`] so one sync sees one head.
+    /// Reads new finalized signatures, then reports the finalized slot with
+    /// the carried hash. Wrap in [`Paced`] so one sync sees one head.
     fn head(&self) -> oic_domain_types::StateReference {
-        let tip = BlockSource::head(self.client.as_ref());
+        let tip = BlockSource::finalized(self.client.as_ref());
         let Ok(mut s) = self.lock() else { return tip };
         if tip.hash.0.is_empty() || self.refresh_slots(&mut s).is_err() {
             return s.head.clone().unwrap_or(tip);
@@ -529,34 +543,48 @@ impl BlockSource for SolanaWatchedBlocks {
             return Ok(block);
         }
         Ok(IndexedBlock {
-            state: oic_domain_types::StateReference { height, hash: parent.clone(), commitment: "confirmed".into() },
+            state: oic_domain_types::StateReference { height, hash: parent.clone(), commitment: "finalized".into() },
             parent_hash: parent,
             effects: Vec::new(),
             approvals: Vec::new(),
         })
     }
-    /// Reads the current `confirmed` balance: a public RPC answers only at
-    /// its newest slot, never at a past one, so the reconciler's comparison
-    /// can trail the scanned head by a few slots.
+    /// Reads the `finalized` balance. A public RPC answers only at its newest
+    /// finalized slot, so the read is refused (and retried next sync) when a
+    /// watched account changed between `state` and that slot; otherwise the
+    /// value equals the balance at `state`.
     fn balance(&self, state: &oic_domain_types::StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
-        let _ = state;
         let owner = to_pubkey(address.as_slice(), "address")?;
+        let opts = json!({ "commitment": "finalized", "minContextSlot": state.height });
+        let answered = |v: &serde_json::Value| -> OicResult<()> {
+            let slot = v["context"]["slot"].as_u64().ok_or_else(|| OicError::stale_evidence("balance reply without context slot"))?;
+            self.unchanged_since(state.height, slot)
+        };
         match asset {
             AssetKind::Native => {
-                let v = self.rpc.call_value("getBalance", json!([to_base58(&owner), { "commitment": "confirmed" }]))?;
+                let v = self.rpc.call_value("getBalance", json!([to_base58(&owner), opts]))?;
+                answered(&v)?;
                 Ok(Amount(u128::from(v["value"].as_u64().ok_or_else(|| OicError::stale_evidence("getBalance without value"))?)))
             }
             AssetKind::SplToken { mint, token_program } => {
                 let ata = associated_token_address(&owner, &to_pubkey(mint.as_slice(), "mint")?, &to_pubkey(token_program.as_slice(), "token program")?)?;
-                let v = self.rpc.call_value("getTokenAccountBalance", json!([to_base58(&ata), { "commitment": "confirmed" }]));
-                match v {
-                    Ok(v) => v["value"]["amount"]
-                        .as_str()
-                        .and_then(|a| a.parse::<u128>().ok())
-                        .map(Amount)
-                        .ok_or_else(|| OicError::stale_evidence("getTokenAccountBalance without amount")),
-                    // No token account yet means nothing was received.
-                    Err(_) if !self.account_exists(&ata)? => Ok(Amount::ZERO),
+                match self.rpc.call_value("getTokenAccountBalance", json!([to_base58(&ata), opts])) {
+                    Ok(v) => {
+                        answered(&v)?;
+                        v["value"]["amount"]
+                            .as_str()
+                            .and_then(|a| a.parse::<u128>().ok())
+                            .map(Amount)
+                            .ok_or_else(|| OicError::stale_evidence("getTokenAccountBalance without amount"))
+                    }
+                    // No token account at finalized means nothing was
+                    // received; the ATA is watched, so its creation after
+                    // `state` would also be refused here.
+                    Err(_) if !self.account_exists(&ata)? => {
+                        let slot = self.rpc.call_value("getSlot", json!([{ "commitment": "finalized" }]))?.as_u64().unwrap_or(0);
+                        self.unchanged_since(state.height, slot)?;
+                        Ok(Amount::ZERO)
+                    }
                     Err(e) => Err(e),
                 }
             }

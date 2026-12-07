@@ -1512,9 +1512,7 @@ pub fn outstanding_reservations<S: AuthorityStore>(
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
             let claims = &r.reservation.claims;
-            let wallet = wallets
-                .iter()
-                .find(|w| {
+            let mut matches = wallets.iter().filter(|w| {
                     claims.resources.iter().any(|resource| match resource {
                         NativeResource::EvmNonce {
                             network_id, sender, ..
@@ -1524,15 +1522,23 @@ pub fn outstanding_reservations<S: AuthorityStore>(
                             fee_payer,
                             ..
                         } => network_id == &w.network_id && fee_payer == &w.address,
-                        // A UTXO names no owner: attribute it by network,
-                        // which is exact while each network has one wallet.
-                        NativeResource::BitcoinUtxo { network_id, .. } => network_id == &w.network_id,
+                        // A UTXO names no owner: attribute it to the
+                        // reservation's vault wallet on that network, and
+                        // refuse below if more than one wallet matches.
+                        NativeResource::BitcoinUtxo { network_id, .. } => {
+                            network_id == &w.network_id && r.reservation.vault_id == w.vault_id
+                        }
                         _ => false,
                     })
-                })
-                .ok_or_else(|| {
-                    OicError::scope("active reservation has no enrolled source wallet")
-                })?;
+                });
+            let wallet = matches.next().ok_or_else(|| {
+                OicError::scope("active reservation has no enrolled source wallet")
+            })?;
+            if matches.next().is_some() {
+                return Err(OicError::scope(
+                    "active reservation matches more than one enrolled source wallet",
+                ));
+            }
             for outflow in &claims.asset_outflows {
                 let total = totals
                     .entry((wallet.chain_wallet_id.clone(), outflow.asset_id.clone()))

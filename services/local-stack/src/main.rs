@@ -53,7 +53,7 @@ enum Command {
     Intent {
         #[arg(long)]
         catalog: PathBuf,
-        #[arg(long, value_parser = ["evm", "solana"])]
+        #[arg(long, value_parser = ["evm", "solana", "bitcoin"])]
         chain: String,
         #[arg(long)]
         id: String,
@@ -135,11 +135,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             out,
         } => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(catalog)?)?;
-            let i = if chain == "evm" { 0 } else { 1 };
-            let wallet: ChainWallet = serde_json::from_value(c["wallets"][i].clone())?;
-            let asset: Asset = serde_json::from_value(c["assets"][i].clone())?;
-            let destination: CounterpartyDestination =
-                serde_json::from_value(c["destinations"][i].clone())?;
+            // Select by network, not position: the catalog lists each
+            // chain's tokens right after its native asset.
+            let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+            let networks: Vec<_> = list("profiles")
+                .into_iter()
+                .filter(|p| p["adapter_id"] == chain.as_str())
+                .map(|p| p["network_id"].clone())
+                .collect();
+            let wallet = list("wallets")
+                .into_iter()
+                .find(|w| networks.contains(&w["network_id"]))
+                .ok_or("catalog has no wallet on that chain")?;
+            let network = wallet["network_id"].clone();
+            let wallet: ChainWallet = serde_json::from_value(wallet)?;
+            let asset: Asset = serde_json::from_value(
+                list("assets")
+                    .into_iter()
+                    .find(|a| a["network_id"] == network && a["asset"] == "native")
+                    .ok_or("catalog has no native asset on that chain")?,
+            )?;
+            let destination: CounterpartyDestination = serde_json::from_value(
+                list("destinations")
+                    .into_iter()
+                    .find(|d| d["network_id"] == network)
+                    .ok_or("catalog has no destination on that chain")?,
+            )?;
             let intent = Intent {
                 schema_version: 1,
                 intent_id: IntentId::new(id).ok_or("invalid intent ID")?,
