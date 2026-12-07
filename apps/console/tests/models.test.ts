@@ -62,6 +62,21 @@ test("policy drafts: schema and semantic errors are reported, not silently accep
   assert.deepEqual(validateDraft({ ...active, rules: [rule("a", { required_approvals: 0, approval_roles: ["automated"] })] }, ctx), []);
 });
 
+test("token transfer over limit needs extra approvers: drafts keep approval tiers and the diff flags lowering them", () => {
+  const tiered = (tiers: unknown) => ({ ...active, rules: [rule("evm", { approval_tiers: tiers })] }) as PolicyContent;
+  // The base rule needs 2 approvals; the tier asks for 5 above 1,000,000 units.
+  const five = [{ above_base_units: "1000000", required_approvals: 5 }];
+  assert.deepEqual(validateDraft(tiered(five), ctx), []);
+  assert.ok(validateDraft(tiered([{ above_base_units: "1e6", required_approvals: 2 }]), ctx).some((e) => e.includes("approval_tiers")));
+  assert.ok(validateDraft(tiered([{ above_base_units: "5", required_approvals: 0 }]), ctx).some((e) => e.includes("approval_tiers")));
+  const change = (before: PolicyContent, after: PolicyContent) =>
+    diffPolicies(before, after).find((c) => c.field === "approval_tiers");
+  assert.equal(change(tiered(five), tiered([]))?.expands, true, "dropping the tier lets large transfers pass with fewer approvers");
+  assert.equal(change(tiered(five), tiered([{ above_base_units: "2000000", required_approvals: 5 }]))?.expands, true, "a higher threshold widens");
+  assert.equal(change(tiered(five), tiered([{ above_base_units: "500000", required_approvals: 5 }]))?.expands, false, "a lower threshold narrows");
+  assert.equal(change(tiered([]), tiered(five))?.expands, false);
+});
+
 test("policy diff marks privilege expansion and not narrowing", () => {
   const draft: PolicyContent = structuredClone(active);
   draft.rules[0].max_amount_per_operation = "999"; // narrower

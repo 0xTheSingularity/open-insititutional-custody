@@ -48,12 +48,17 @@ function consoleCall(directory: string) {
   };
 }
 
-/** Register a new software passkey to the signed-in person behind `cookie`. */
-async function addPasskey(call: ReturnType<typeof consoleCall>, cookie: string) {
+/** Register a new software passkey to the signed-in person behind `cookie`,
+ * proving it with `existing` (a passkey they hold) or, for a first key, the
+ * test password from `tests/session.ts`. */
+async function addPasskey(call: ReturnType<typeof consoleCall>, cookie: string, existing?: SoftPasskey) {
   const key = new SoftPasskey();
   const options = await call("passkeys/options", "POST", {}, cookie);
   assert.equal(options.status, 200, JSON.stringify(options.body));
-  const added = await call("passkeys", "POST", { credential: key.create(options.body.challenge as string) }, cookie);
+  const proof = options.body.proof as { kind: string; options?: { challenge: string } };
+  const evidence =
+    proof.kind === "passkey" ? { assertion: existing!.get(proof.options!.challenge) } : { password: "person-password-1" };
+  const added = await call("passkeys", "POST", { credential: key.create(options.body.challenge as string), ...evidence }, cookie);
   assert.equal(added.status, 201, JSON.stringify(added.body));
   return key;
 }
@@ -292,4 +297,52 @@ test("mainnet stays off until an admin quorum turns it on, and turning it off ap
   assert.equal((await call("settings", "GET", undefined, naman)).body.mainnet_enabled, false);
   const actions = ((await call("audit?action=admin_change", "GET", undefined, naman)).body.records as { action: string }[]).map((r) => r.action);
   assert.deepEqual(actions.reverse(), ["admin_change.propose", "admin_change.approve", "admin_change.apply", "admin_change.propose", "admin_change.apply"]);
+});
+
+test("adding a passkey needs proof: a stolen session alone cannot register a key", async (t) => {
+  const directory = state(t);
+  const member = signIn(directory, ["business_approver"]);
+  const call = consoleCall(directory);
+  const attacker = new SoftPasskey();
+  const first = await call("passkeys/options", "POST", {}, member);
+  assert.equal((first.body.proof as { kind: string }).kind, "password");
+  const noPassword = await call("passkeys", "POST", { credential: attacker.create(first.body.challenge as string) }, member);
+  assert.equal(noPassword.status, 403);
+  const own = await addPasskey(call, member);
+
+  // With a passkey on file, the password no longer suffices: only an
+  // assertion from that passkey does.
+  const second = await call("passkeys/options", "POST", {}, member);
+  assert.equal((second.body.proof as { kind: string }).kind, "passkey");
+  const byPassword = await call(
+    "passkeys",
+    "POST",
+    { credential: attacker.create(second.body.challenge as string), password: "person-password-1" },
+    member,
+  );
+  assert.equal(byPassword.status, 403);
+  await addPasskey(call, member, own);
+});
+
+test("admin change needs quorum: an offboarded admin's earlier vote no longer counts", async (t) => {
+  const directory = state(t);
+  const naman = signIn(directory, ["security_admin"]);
+  const priya = signIn(directory, ["security_admin"]);
+  const lena = signIn(directory, ["security_admin"]);
+  signIn(directory, ["viewer"]);
+  const call = consoleCall(directory);
+  const lenaKey = await addPasskey(call, lena);
+  const everyone = await people(call, naman);
+  const viewerId = everyone.find((p) => p.roles.includes("viewer"))!.user_id;
+  const namanId = ((await call("session", "GET", undefined, naman)).body.principal as { user_id: string }).user_id;
+  const proposed = await call("admin-changes", "POST", { kind: "role", user_id: viewerId, roles: ["security_admin"], vaults: ["*"] }, naman);
+  assert.equal(proposed.body.status, "pending");
+  const id = proposed.body.change_id as string;
+  // Priya offboards Naman, the proposer, after he voted.
+  assert.equal((await call(`people/${namanId}/disable`, "POST", {}, priya)).status, 200);
+  const challenge = await call(`admin-changes/${id}/challenge`, "POST", {}, lena);
+  const approved = await call(`admin-changes/${id}/approve`, "POST", { credential: lenaKey.get(challenge.body.challenge as string) }, lena);
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.status, "pending", "Naman's vote no longer counts, so one more admin must approve");
+  assert.ok(!(await people(call, priya)).find((p) => p.user_id === viewerId)!.roles.includes("security_admin"));
 });

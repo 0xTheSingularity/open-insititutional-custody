@@ -576,23 +576,37 @@ function AdminChanges({
 /** The signed-in person's sign-in passkeys, with Add a passkey. */
 function YourPasskeys({ count, onAdded }: { count: number; onAdded: () => void }) {
   const action = useAction();
+  const [password, setPassword] = useState("");
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-base">Your passkeys: {count}</CardTitle>
         <CardDescription>
           Sign in and approve admin changes with a passkey. Add one on each device you use.
+          {count > 0
+            ? " Adding another asks for one you already have."
+            : " Your first passkey needs your password."}
         </CardDescription>
         <CardAction>
           <Button
             size="sm"
             variant="outline"
-            disabled={action.busy}
+            disabled={action.busy || (count === 0 && !password)}
             onClick={() =>
               void action.run(async () => {
-                const options = await consoleApi<CreateOptions>("passkeys/options", "POST");
+                const options = await consoleApi<CreateOptions & { proof: { kind: "passkey"; options: GetOptions } | { kind: "password" } }>(
+                  "passkeys/options",
+                  "POST",
+                );
+                // Prove it is you before the new key: an existing passkey, or
+                // your password when this is your first passkey.
+                const proof =
+                  options.proof.kind === "passkey"
+                    ? { assertion: await getPasskey(options.proof.options) }
+                    : { password };
                 const credential = await createPasskey(options);
-                await consoleApi("passkeys", "POST", { credential, label: "Passkey" });
+                await consoleApi("passkeys", "POST", { credential, label: "Passkey", ...proof });
+                setPassword("");
                 onAdded();
                 return "Passkey added. Use it next time you sign in.";
               })
@@ -602,7 +616,21 @@ function YourPasskeys({ count, onAdded }: { count: number; onAdded: () => void }
           </Button>
         </CardAction>
       </CardHeader>
-      <CardContent className="empty:hidden">{action.status}</CardContent>
+      <CardContent className="empty:hidden space-y-3">
+        {count === 0 && (
+          <div className="grid max-w-sm gap-2">
+            <Label htmlFor="passkey-password">Your password</Label>
+            <Input
+              id="passkey-password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+        )}
+        {action.status}
+      </CardContent>
     </Card>
   );
 }

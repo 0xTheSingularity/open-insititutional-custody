@@ -363,6 +363,15 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     requiredApprovals(withRules([rule(["other-vault"], 5), rule([], 2), rule([], 3)])),
     2,
   );
+  // Approval tiers: a rule with no base approvals still queues a transfer
+  // whose amount is above a tier, and only strictly above it.
+  const amountOf = BigInt(record.intent.operation.asset_transfer.amount_base_units);
+  const tiered = (above: bigint) =>
+    withRules([{ ...rule([], 0), approval_tiers: [{ above_base_units: String(above), required_approvals: 2 }] }]);
+  assert.equal(requiredApprovals(tiered(amountOf - 1n)), 2);
+  assert.equal(needsApproval(tiered(amountOf - 1n), "AWAITING_APPROVAL"), true);
+  assert.equal(requiredApprovals(tiered(amountOf)), 0, "at the threshold the base count applies");
+  assert.equal(needsApproval(tiered(amountOf), "AWAITING_APPROVAL"), false);
   // Approval queue: before dispatch, unissued, and a rule that requires
   // approvals. The local grant count is shown, never used to hide a transfer.
   const two = withRules([rule([], 2)]);

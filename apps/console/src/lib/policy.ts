@@ -23,10 +23,21 @@ export type PolicyRule = {
   max_native_fee_per_operation: string;
   rolling_limits: { window_seconds: number; max_outflow_base_units: string }[];
   required_approvals: number;
+  /** More approvals above each amount in base units; absent when none. */
+  approval_tiers?: { above_base_units: string; required_approvals: number }[];
   approval_roles: string[];
   exclude_proposer: boolean;
   operating_window: [number, number] | null;
 };
+
+/** Approvals a rule needs for `amount`: the largest of the base count and
+ * every tier the amount is strictly above, as the kernel's
+ * `required_approvals_for`. */
+export function approvalsFor(rule: Pick<PolicyRule, "required_approvals" | "approval_tiers">, amount: bigint): number {
+  return (rule.approval_tiers ?? [])
+    .filter((tier) => amount > BigInt(tier.above_base_units))
+    .reduce((most, tier) => Math.max(most, tier.required_approvals), rule.required_approvals);
+}
 
 /** The editable part of a `PolicyBundle`; identity and signatures stay with the active version. */
 export type PolicyContent = {
@@ -137,7 +148,25 @@ export function validateDraft(
       "operating_window",
     ];
     for (const key of Object.keys(rule))
-      if (!ruleKeys.includes(key)) errors.push(`${at}: unknown field ${key}.`);
+      if (!ruleKeys.includes(key) && key !== "approval_tiers") errors.push(`${at}: unknown field ${key}.`);
+    if (
+      "approval_tiers" in rule &&
+      (!Array.isArray(rule.approval_tiers) ||
+        rule.approval_tiers.length > 8 ||
+        !rule.approval_tiers.every((tier) => {
+          const t = tier as Record<string, unknown>;
+          return (
+            t &&
+            typeof t === "object" &&
+            Object.keys(t).length === 2 &&
+            isAmount(t.above_base_units) &&
+            Number.isSafeInteger(t.required_approvals) &&
+            (t.required_approvals as number) >= 1 &&
+            (t.required_approvals as number) <= 255
+          );
+        }))
+    )
+      errors.push(`${at}.approval_tiers must be up to 8 {above_base_units, required_approvals 1 to 255}.`);
     for (const key of ruleKeys)
       if (!(key in rule)) errors.push(`${at}: missing field ${key}.`);
     if (typeof rule.rule_id !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(rule.rule_id))
@@ -307,6 +336,17 @@ export function diffPolicies(
     for (const key of ["max_amount_per_operation", "max_native_fee_per_operation"] as const)
       push(scope, key, old[key], rule[key], BigInt(rule[key]) > BigInt(old[key]));
     push(scope, "required_approvals", old.required_approvals, rule.required_approvals, rule.required_approvals < old.required_approvals);
+    // Tiers widen when any amount needs fewer approvals afterwards; the
+    // requirement only steps up just above a threshold, so checking zero and
+    // one unit above each old or new threshold covers every amount.
+    const points = [0n, ...[...(old.approval_tiers ?? []), ...(rule.approval_tiers ?? [])].map((t) => BigInt(t.above_base_units) + 1n)];
+    push(
+      scope,
+      "approval_tiers",
+      old.approval_tiers ?? [],
+      rule.approval_tiers ?? [],
+      points.some((amount) => approvalsFor(rule, amount) < approvalsFor(old, amount)),
+    );
     push(scope, "approval_roles", old.approval_roles, rule.approval_roles, rule.approval_roles.some((r) => !old.approval_roles.includes(r)));
     push(scope, "exclude_proposer", old.exclude_proposer, rule.exclude_proposer, old.exclude_proposer && !rule.exclude_proposer);
     push(scope, "operating_window", old.operating_window, rule.operating_window, old.operating_window !== null && rule.operating_window === null);

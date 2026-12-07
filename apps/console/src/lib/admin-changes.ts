@@ -84,6 +84,16 @@ function voters(db: DatabaseSync, action: AdminChangeAction): string[] {
     .filter((id) => action.kind !== "role" || id !== action.user_id);
 }
 
+/**
+ * Approvals that still count: only from people who are eligible voters now.
+ * An admin who was offboarded or lost Admin after voting no longer counts
+ * toward the quorum.
+ */
+function liveApprovals(db: DatabaseSync, change: AdminChange): number {
+  const eligible = new Set(voters(db, change.action));
+  return change.approvals.filter((a) => eligible.has(a.user_id)).length;
+}
+
 /** The `mainnet_enabled` setting; off until an admin quorum turns it on. */
 export function mainnetEnabled(db: DatabaseSync): boolean {
   return getRecord<boolean>(db, "setting", "mainnet_enabled")?.value === true;
@@ -159,7 +169,7 @@ export function proposeAdminChange(db: DatabaseSync, actor: Principal, body: Rec
   save(db, change);
   audit(db, actor.username, "admin_change.propose", change.change_id, `${summary}; needs ${change.required} of ${eligible.length} admins`);
   const narrowing = action.kind === "setting" && !action.value;
-  return change.approvals.length >= change.required || narrowing ? apply(db, actor, change) : change;
+  return liveApprovals(db, change) >= change.required || narrowing ? apply(db, actor, change) : change;
 }
 
 /**
@@ -190,8 +200,9 @@ export function approveAdminChange(
   stepUp(db, actor, `admin-change:${id}`, credential, env);
   const approved = { ...change, approvals: [...change.approvals, { user_id: actor.user_id, at: now() }] };
   save(db, approved);
-  audit(db, actor.username, "admin_change.approve", id, `${approved.approvals.length} of ${approved.required}`);
-  return approved.approvals.length >= approved.required ? apply(db, actor, approved) : approved;
+  const counted = liveApprovals(db, approved);
+  audit(db, actor.username, "admin_change.approve", id, `${counted} of ${approved.required}`);
+  return counted >= approved.required ? apply(db, actor, approved) : approved;
 }
 
 /** Reject a pending admin change. Requires `people.manage`; any admin may reject. */

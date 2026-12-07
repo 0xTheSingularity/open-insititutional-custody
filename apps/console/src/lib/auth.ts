@@ -572,14 +572,34 @@ export function passkeyEnroll(db: DatabaseSync, body: Record<string, unknown>, e
   return { session: startSession(db, invited.user_id) };
 }
 
-/** Add a passkey to your own account, step 1: `create` options. */
+/**
+ * Add a passkey to your own account, step 1: `create` options plus the proof
+ * step 2 needs. A person who already has a passkey must sign `proof.options`
+ * with one of them; a person without one (the bootstrap admin) must type
+ * their password. A stolen session alone cannot add a key.
+ */
 export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Readonly<Record<string, string | undefined>> = process.env) {
-  return registrationOptions(db, `register:${actor.user_id}`, actor, env);
+  const proof = (passkeyCounts(db).get(actor.user_id) ?? 0) > 0
+    ? { kind: "passkey" as const, options: stepUpOptions(db, actor, "passkey-add", env) }
+    : { kind: "password" as const };
+  return { ...registrationOptions(db, `register:${actor.user_id}`, actor, env), proof };
 }
 
-/** Add a passkey to your own account, step 2: register it. */
+/**
+ * Add a passkey to your own account, step 2: check the proof (`assertion`
+ * from an existing passkey, or `password` when there is none), then
+ * register `credential`. Refuses (403) a missing or wrong proof.
+ */
 export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
   const label = typeof body.label === "string" && body.label.trim() ? checkDisplayName(body.label) : "Passkey";
+  if ((passkeyCounts(db).get(actor.user_id) ?? 0) > 0) {
+    if (!body.assertion) throw new AuthError(403, "Confirm with one of your passkeys before adding another.");
+    stepUp(db, actor, "passkey-add", body.assertion, env);
+  } else {
+    const row = db.prepare("SELECT password_hash FROM users WHERE user_id = ?").get(actor.user_id) as { password_hash: string | null } | undefined;
+    if (typeof body.password !== "string" || !passwordMatches(body.password, row?.password_hash ?? null))
+      throw new AuthError(403, "Confirm with your password before adding your first passkey.");
+  }
   try {
     const result = registerPasskey(db, actor.user_id, `register:${actor.user_id}`, (body.credential ?? {}) as Record<string, unknown>, label, env);
     audit(db, actor.username, "identity.passkey_add", actor.user_id, label);
