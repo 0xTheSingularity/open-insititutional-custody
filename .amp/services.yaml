@@ -1,0 +1,35 @@
+# How to run the local custody stack in an Amp orb: `amp orb services ensure`.
+# Not audited; never use with real funds.
+#
+# oic-stack builds, bootstraps once and serves the custody API on
+# 127.0.0.1:8787 plus the browser approver on 8788 (its own origin, behind
+# its own portal). oic-console serves the console on 4174. Both accept their
+# portal origin through $PUBLIC_URL (see scripts/oic-up.sh).
+#
+# First run in a new orb needs the approver passphrase as the secret
+# OIC_APPROVAL_PASSPHRASE (12+ characters; Amp settings, then
+# `amp orb restart-processes`). Set OIC_NETWORK=simulator in the project
+# environment for local chains instead of the public testnets.
+#
+# Verify: `amp orb services ensure` prints the "Custody console" and
+# "Approver" portal URLs, and the console opens on its setup checklist.
+services:
+  oic-stack:
+    command: OIC_APPROVER_PUBLIC_ORIGIN="$PUBLIC_URL" bash scripts/oic-up.sh stack
+    port: 8788
+    health: /
+    # The approver page holds the decrypted key in memory: no injected scripts.
+    review: false
+    portal:
+      title: Approver
+      description: Separate origin from the console. Unlock with the approver passphrase; the key never leaves the page.
+  oic-console:
+    command: OIC_CONSOLE_PUBLIC_ORIGIN="$PUBLIC_URL" bash scripts/oic-up.sh console
+    port: 4174
+    health: /setup
+    env:
+      OIC_CONSOLE_APPROVER_ORIGIN: ${services.oic-stack.publicURL}
+    portal:
+      url: /setup
+      title: Custody console
+      description: Not audited; never use with real funds. First sign-in uses the one-time code in the install's console/bootstrap-code file.
