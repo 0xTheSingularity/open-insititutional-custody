@@ -3,7 +3,7 @@
 //! testnet and Monad testnet. Every test is `#[ignore]`d because it needs
 //! the internet; none needs a funded key.
 //!
-//! For each chain the macro below generates five tests, named for the
+//! For each chain the macro below generates six tests, named for the
 //! feature and the chain:
 //! - `network_binding_<chain>`: `EvmRpcConfig::named` connects, binds the
 //!   pinned genesis hash (even where the public node refuses block 0) and
@@ -17,6 +17,8 @@
 //! - `block_effects_<chain>`: the reconciler's `block()` reads a recent
 //!   finalized block, including L2 system transactions (OP Stack deposits,
 //!   Arbitrum internal transactions), and links it to its parent.
+//! - `wrong_endpoint_refused_<chain>`: the chain's named config pointed at
+//!   another testnet's endpoint fails with `ScopeMismatch`.
 //! - `mainnet_refused_<chain>`: the matching mainnet endpoint is refused
 //!   while `mainnet_enabled` is off.
 //!
@@ -134,6 +136,12 @@ fn block_effects(chain_id: u64, url: &str) {
     assert_eq!(block.state.height, height);
 }
 
+/// A named config pointed at another network's endpoint is refused.
+fn wrong_endpoint_refused(chain_id: u64, other_url: &str) {
+    let err = EvmRpcClient::connect(EvmRpcConfig::named(chain_id, other_url).unwrap()).err().expect("another network is refused");
+    assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+}
+
 fn mainnet_refused(chain_id: u64, url: &str) {
     let err = EvmRpcClient::connect(EvmRpcConfig::named(chain_id, url).unwrap()).err().expect("mainnet is refused");
     assert_eq!(err.code, ErrorCode::InvalidRequest, "{}", err.detail);
@@ -169,6 +177,14 @@ macro_rules! chain_tests {
             #[ignore = "talks to a public testnet"]
             fn block_effects() {
                 super::block_effects($id, &url());
+            }
+
+            #[test]
+            #[ignore = "talks to a public testnet"]
+            fn wrong_endpoint_refused() {
+                // Base Sepolia's endpoint for every other chain; OP Sepolia's for Base Sepolia.
+                let other = if $id == 84_532 { "https://optimism-sepolia-rpc.publicnode.com" } else { "https://sepolia.base.org" };
+                super::wrong_endpoint_refused($id, other);
             }
 
             #[test]

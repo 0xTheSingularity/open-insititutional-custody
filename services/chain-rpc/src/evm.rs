@@ -208,6 +208,17 @@ fn check_anchors(chain: &EvmChain, block_hash: impl Fn(u64) -> OicResult<Option<
     Ok(chain.anchors[0].1)
 }
 
+/// Refuse a node whose `eth_chainId` is not the configured one
+/// (`ScopeMismatch`); `None` accepts any.
+fn check_expected_chain_id(expected: Option<u64>, reported: u64) -> OicResult<()> {
+    match expected {
+        Some(id) if id != reported => Err(OicError::scope(format!(
+            "the endpoint reports EVM chain id {reported}, configured {id}: it serves a different network"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Configuration for [`EvmRpcClient::connect`].
 ///
 /// Start from [`EvmRpcConfig::development`] for a local node or
@@ -241,6 +252,13 @@ pub struct EvmRpcConfig {
     /// Must be `true` to connect to a chain id outside
     /// [`crate::network::EVM_TEST_CHAIN_IDS`]. Off by default.
     pub mainnet_enabled: bool,
+    /// The chain id the endpoint must report. [`EvmRpcConfig::named`] sets
+    /// it; `connect` refuses any other `eth_chainId` with `ScopeMismatch`,
+    /// so a Base Sepolia config pointed at an OP Sepolia URL fails instead
+    /// of binding OP Sepolia under the Base Sepolia name. `None` (the
+    /// [`EvmRpcConfig::development`] default) accepts whatever the node
+    /// reports.
+    pub expected_chain_id: Option<u64>,
 }
 
 impl EvmRpcConfig {
@@ -256,19 +274,21 @@ impl EvmRpcConfig {
             fee_model: EvmFeeModel::L1,
             trace_internal_transfers: false,
             mainnet_enabled: false,
+            expected_chain_id: None,
         }
     }
 
     /// Single-provider profile for the public network `chain_id` in
     /// [`EVM_CHAINS`], with that network's name and fee model. `connect`
-    /// checks the node against the network's pinned blocks. Fails with
+    /// refuses an endpoint that reports another chain id, then checks the
+    /// node against the network's pinned blocks. Fails with
     /// `InvalidRequest` for a chain id the table does not have. A mainnet
     /// entry still needs `mainnet_enabled`, which stays off.
     ///
     /// Verify: `cargo test -p oic-service-chain-rpc --lib evm::tests`.
     pub fn named(chain_id: u64, url: impl Into<String>) -> OicResult<Self> {
         let chain = evm_chain(chain_id).ok_or_else(|| OicError::invalid_request(format!("EVM chain id {chain_id} has no named profile")))?;
-        Ok(EvmRpcConfig { display_name: chain.name.into(), fee_model: chain.fee_model, ..EvmRpcConfig::development(url) })
+        Ok(EvmRpcConfig { display_name: chain.name.into(), fee_model: chain.fee_model, expected_chain_id: Some(chain_id), ..EvmRpcConfig::development(url) })
     }
 }
 
@@ -306,6 +326,7 @@ impl EvmRpcClient {
     pub fn connect(cfg: EvmRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let chain_id = quantity_u64(&rpc.call_value("eth_chainId", json!([]))?, "eth_chainId")?;
+        check_expected_chain_id(cfg.expected_chain_id, chain_id)?;
         crate::network::require_enabled(crate::network::evm_network_class(chain_id), cfg.mainnet_enabled, &format!("EVM chain id {chain_id}"))?;
         let block_hash = |height: u64| -> OicResult<Option<[u8; 32]>> {
             let block = rpc.call_value("eth_getBlockByNumber", json!([format!("0x{height:x}"), false]))?;
@@ -1022,5 +1043,19 @@ mod tests {
             assert_eq!(EvmRpcConfig::named(c.chain_id, "http://x").unwrap().fee_model, c.fee_model);
         }
         assert_eq!(EvmRpcConfig::named(31_337, "http://x").err().map(|e| e.code), Some(ErrorCode::InvalidRequest));
+    }
+
+    /// A named Base Sepolia config pointed at an endpoint that reports OP
+    /// Sepolia (same fee model) is refused, not bound under the wrong name.
+    ///
+    /// Verify: `cargo test -p oic-service-chain-rpc --lib network_binding_named_config_refuses_another_chain_id`.
+    #[test]
+    fn network_binding_named_config_refuses_another_chain_id() {
+        let cfg = EvmRpcConfig::named(84_532, "http://x").unwrap();
+        assert_eq!(cfg.expected_chain_id, Some(84_532));
+        let err = check_expected_chain_id(cfg.expected_chain_id, 11_155_420).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        check_expected_chain_id(cfg.expected_chain_id, 84_532).unwrap();
+        check_expected_chain_id(EvmRpcConfig::development("http://x").expected_chain_id, 11_155_420).unwrap();
     }
 }
