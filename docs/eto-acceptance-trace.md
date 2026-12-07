@@ -1,0 +1,51 @@
+# ETO acceptance-criteria trace (wallet criteria)
+
+How to trace an ETO wallet acceptance criterion (AC) to the OIC test that
+checks it: find the AC below, run its command from the repository root, and
+look for the named test in the output. Test names start with `acNN_` so
+`cargo test <prefix>` selects them.
+
+Not audited; never use with real funds. A specialist cryptography review
+(Naman) comes before any funded use. Nothing here is a security claim: a
+passing test shows the behaviour on the inputs the test uses, nothing more.
+
+Verify: run each command below; every listed test reports `ok`.
+
+## Commands
+
+| Key | Command |
+|---|---|
+| FROST | `cargo test --locked -p oic-crypto-provider-frost-ed25519 --test user_share` |
+| ECDSA | `cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2` (about 35 minutes; CI job "ECDSA user-share acceptance") |
+| ECDSA-unit | `cargo test --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share` |
+| TRAIT | `cargo test --locked -p oic-crypto-provider --test user_share` |
+| COORD | `cargo test --locked -p oic-service-coordinator --test user_share` |
+| API | `cargo test --locked -p oic-service-api --test http_flow ac05` |
+| NET | `cargo test --locked -p oic-service-signer-net --test network ac04` |
+
+## Trace
+
+| AC | What ETO asks | Test (command) | Result |
+|---|---|---|---|
+| AC1 | Same share secret gives identical EVM, Solana and P2WPKH addresses (P2TR dropped) | `ac1_same_share_secret_yields_an_identical_solana_address` (FROST); `ac01_same_share_secret_gives_identical_evm_and_p2wpkh_addresses` (ECDSA) | pass |
+| AC2 | Hedged wallet signer refused; PRF or delegation offered | `ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered` (FROST) | pass |
+| AC3 | Registration without a proof of knowledge rejected | `ac3_registration_without_a_proof_of_knowledge_is_rejected` (FROST) | pass |
+| AC4 | User + 5-of-7 sign; Ed25519 `verify_strict` accepts | `ac4_user_plus_5_of_7_committee_sign_and_verify_strict_accepts` (FROST); `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process` (COORD); `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` (NET, user + 2-of-3 over real processes) | pass |
+| AC28 | User + 5-of-7 sign a low-s EIP-155 tx recovering to the super wallet; a P2WPKH spend passes script verification | `ac28_user_plus_5_of_7_sign_an_eip155_transaction_recovering_to_the_super_wallet_address`, `ac28_user_plus_5_of_7_sign_a_p2wpkh_spend_that_passes_script_verification`, `validators_alone_cannot_produce_a_valid_p2wpkh_witness` (ECDSA) | pass |
+| AC5 | No path signs without the user side | `validators_alone_cannot_sign_for_the_user` (FROST, ECDSA-unit); `ac05_coordinator_refuses_a_user_key_job_without_the_user_party`, `ac05_user_key_job_without_the_passkey_approval_aborts_before_issuance`, `ac05_signer_refuses_a_reserved_user_key_envelope_without_the_user_party` (COORD); `ac05_api_submit_never_signs_a_user_key_without_the_user_side` (API) | pass |
+| AC6 / AC26 | Reshare to 5-of-9 keeps addresses; old t shares + user share no longer sign; rotation offsets reshared | `ac6_ac26_reshare_to_5_of_9_keeps_addresses_and_old_shares_no_longer_sign`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart` (FROST); `ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares` (ECDSA) | pass |
+| AC7 | After rotation, old user share + quorum cannot sign | `ac7_after_rotation_the_old_user_share_and_the_quorum_cannot_sign` (FROST); `ac07_old_user_share_plus_quorum_cannot_sign_after_rotation`, `rotation_keeps_x_u_and_the_p2wpkh_address_byte_identical` (ECDSA) | pass |
+| AC31 | First committed rotation wins; backup recovery canceled by the current user during the veto delay | `ac31_first_committed_rotation_wins_and_a_concurrent_second_is_refused`, `ac31_w_cancels_a_pending_backup_recovery_during_the_veto_delay`, `ac31_backup_recovery_waits_for_the_longer_delay_and_keeps_the_address`, `ac31_backup_delay_must_be_strictly_longer_than_the_primary_delay`, `ac31_backup_recovery_is_refused_without_the_backup_factors_proof` (FROST); `ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup` (TRAIT) | pass |
+| AC35 | Escrow recovery only after a cancelable delay; holder named in the wallet row | `ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel`, `ac35_escrow_recovery_is_refused_for_users_who_did_not_opt_in`, `ac35_escrow_consent_is_withdrawn_only_with_the_user_share`, `ac35_escrow_recovery_drops_a_rotation_the_retired_share_queued` (FROST) | pass |
+| AC20 | Signing-nonce record single-use; crash, restore or snapshot rollback never resurrects it | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_restored_older_user_state_is_refused`, `ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart` (FROST); `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` (COORD) | pass (FROST path only; see open items) |
+
+Bitcoin exit (owner ruling): `exit_sweep_is_valid_only_after_the_24h_lock_time` (ECDSA) checks the pre-signed nLockTime sweep keeps P2WPKH.
+
+## Open items (not covered by a passing test)
+
+- ECDSA (cggmp24) per-user state lives in memory only and is not wired into the coordinator or signer-net, so AC5 and AC20 are traced on the FROST path only for now.
+- Networked runs use user + 2-of-3, not 5-of-7; 5-of-7 runs in process.
+- The API has no user or passkey enrollment endpoint; D2 refuses user keys; `oic-node` does not load user keys.
+- No real HSM or Nitro hardware has been tested (SoftHSM only).
+- A33 manual-recovery items: see `docs/share-refresh-and-repair.md`, "What is still open".
+- Specialist review (Naman) pending, including the cggmp24 `insecure-assume-preimage-known` feature.
