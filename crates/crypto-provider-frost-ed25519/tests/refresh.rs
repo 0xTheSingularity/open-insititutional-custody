@@ -142,19 +142,20 @@ fn a33_refresh_keeps_the_group_key_and_old_shares_no_longer_combine() {
     assert_eq!(err.code, ErrorCode::ResourceConflict);
 
     // A stolen old share (v3's, loaded into another instance) produces a
-    // well-formed share, but it does not combine with a new one: the
-    // aggregate fails the group-key check on either side, and no signature
+    // well-formed share, but it does not combine with a new one: each side
+    // checks every share against its own epoch's verifying shares, names
+    // the share from the other epoch as the culprit, and no signature
     // comes out.
     let stolen = instance("v3", 99);
     stolen.load_share(&dkg.descriptor, &pid("v3"), sealed(&dkg, "v3")).unwrap();
     let session = SigningSessionId::unchecked("mixed");
     let mixed = shares(&[(&vs[0], Epoch(2)), (&stolen, Epoch(1))], &session, b"mixed epochs", false);
     let at_new = vs[0].aggregate(&session, &mixed).unwrap_err();
-    assert_eq!(at_new.code, ErrorCode::InvalidSignature);
-    assert!(at_new.detail.contains("v3"), "{}", at_new.detail);
+    assert_eq!(at_new.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(at_new.culprits, vec![pid("v3")], "{}", at_new.detail);
     let at_old = stolen.aggregate(&session, &mixed).unwrap_err();
-    assert_eq!(at_old.code, ErrorCode::InvalidSignature);
-    assert!(at_old.detail.contains("v1"), "{}", at_old.detail);
+    assert_eq!(at_old.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(at_old.culprits, vec![pid("v1")], "{}", at_old.detail);
     // With round 1 delivered the epochs are refused before any share exists.
     let mut msgs = match vs[0]
         .start_signing_session(&SigningSessionId::unchecked("mixed-2"), &KeyId::unchecked("key-sol"), &payload(b"x"), &[pid("v1"), pid("v3")], &InMemoryLedger::new(), Epoch(1))
