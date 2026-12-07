@@ -379,6 +379,16 @@ fn anchored_scan_skips_history_and_refuses_a_foreign_anchor() {
     let foreign = reconciler();
     foreign.anchor(&profile, head.height, Bytes(vec![7; 32])).unwrap();
     assert_eq!(foreign.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    // A foreign anchor at the source's own head height is refused too, and
+    // stays refused: the first sync must not prune it and commit.
+    let tip = source.head();
+    let at_tip = reconciler();
+    at_tip.anchor(&profile, tip.height, Bytes(vec![6; 32])).unwrap();
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    let matching = reconciler();
+    matching.anchor(&profile, tip.height, tip.hash.clone()).unwrap();
+    matching.sync(&source).unwrap();
     let late = reconciler();
     late.sync(&source).unwrap();
     assert_eq!(late.anchor(&profile, head.height, head.hash).unwrap_err().code, ErrorCode::ResourceConflict);

@@ -34,6 +34,9 @@ impl Endpoint {
         let http = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
+            // Never follow a redirect: it could carry a provider key in
+            // the URL (and Referer) to another origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| OicError::internal(format!("building the RPC HTTP client failed: {e}")))?;
         Ok(Endpoint { url, redacted, http, next_id: AtomicU64::new(1) })

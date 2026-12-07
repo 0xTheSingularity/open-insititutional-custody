@@ -131,6 +131,13 @@ impl Stack {
             // never-provisioned one to discard.
             let residue = PERSISTED.iter().any(|n| state.join(n).exists())
                 || state.join("secrets.json").exists();
+            let ceremony = ["key-ceremony.json", "scan-anchors.json"].iter().any(|n| state.join(n).exists());
+            if ceremony && !residue {
+                return Err(io(format!(
+                    "{} holds the testnet key ceremony but was never provisioned. fix: keep this directory (its key-ceremony.json holds the wallet signing shares; back it up) and rerun bootstrap --network testnet with the same --state; never delete it",
+                    state.display()
+                )));
+            }
             if residue {
                 return Err(io(format!(
                     "{} has persisted stores but no provisioned.json; this is an incomplete installation. fix: restore the complete state directory from your copy; do not delete stores or bootstrap again — payment state may be unresolved",
@@ -139,6 +146,12 @@ impl Stack {
             }
             return Err(io(format!(
                 "{} was never provisioned (no provisioned.json and no persisted stores). fix: run scripts/local-stack/bootstrap.sh first; if an earlier bootstrap failed before completing, delete this directory and bootstrap again. Never delete a provisioned installation to resolve payment uncertainty",
+                state.display()
+            )));
+        }
+        if !initial && !state.join("ready.json").is_file() {
+            return Err(io(format!(
+                "{} has provisioned.json but no ready.json: bootstrap did not finish and this installation never served. fix: for a testnet install rerun bootstrap --network testnet with the same --state and an empty --handoff (it moves the unfinished files aside and keeps key-ceremony.json); for a simulator install, bootstrap a new directory",
                 state.display()
             )));
         }
@@ -613,7 +626,8 @@ impl Stack {
             Chains::Live(live) => self.sync_live(live),
         }
     }
-    /// Poll every submitted operation's chain status.
+    /// Poll every submitted operation's chain status. A failing family does
+    /// not stop the others; the first error is returned after all ran.
     fn poll_submissions(&self) -> OicResult<()> {
         let families = self
             .api
@@ -621,12 +635,18 @@ impl Stack {
             .authority()
             .store()
             .read(|s| s.families.keys().cloned().collect::<Vec<_>>())?;
+        let mut first = None;
         for family in families {
-            if self.api.broadcaster.record(&family)?.is_some() {
-                self.api.broadcaster.poll(&family)?;
+            let polled = match self.api.broadcaster.record(&family) {
+                Ok(Some(_)) => self.api.broadcaster.poll(&family).map(|_| ()),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = polled {
+                first.get_or_insert(e);
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
     fn reservations(&self) -> OicResult<BTreeMap<(ChainWalletId, AssetId), Amount>> {
         let native = self
@@ -710,6 +730,9 @@ impl Stack {
             for asset in p.assets.iter().filter(|a| a.network_id == wallet.network_id) {
                 let reserved = *reservations.get(&(wallet.chain_wallet_id.clone(), asset.asset_id.clone())).unwrap_or(&Amount::ZERO);
                 let observed = source.balance(&head, &wallet.address, &asset.asset);
+                // A holdings refusal (such as RecoveryRequired for a
+                // shortfall) is reported on its row; other chains go on.
+                let holdings = self.api.reconciler.holdings(&wallet.chain_wallet_id, &asset.asset_id, reserved);
                 balances.push(json!({
                     "chain": chain,
                     "network_id": wallet.network_id,
@@ -719,8 +742,8 @@ impl Stack {
                     "head": head,
                     "caught_up": caught_up,
                     "wallet_balance": observed.as_ref().ok(),
-                    "holdings": self.api.reconciler.holdings(&wallet.chain_wallet_id, &asset.asset_id, reserved)?,
-                    "error": error.clone().or_else(|| observed.err().map(|e| e.to_string())),
+                    "holdings": holdings.as_ref().ok(),
+                    "error": error.clone().or_else(|| observed.err().map(|e| e.to_string())).or_else(|| holdings.err().map(|e| e.to_string())),
                 }));
             }
         }

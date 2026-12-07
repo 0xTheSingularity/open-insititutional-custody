@@ -389,10 +389,19 @@ pub(crate) fn finish(
         .iter()
         .map(|a| -> OicResult<PolicyRule> {
             let adapter = adapter_of(&a.network_id).ok_or_else(|| io(format!("asset {} has no chain profile", a.asset_id)))?;
-            let unit = 10u128.pow(u32::from(a.decimals));
             let (per_operation, rolling) = match network {
                 NetworkKind::Simulator => (Amount(10u128.pow(19)), Amount(10u128.pow(20))),
-                NetworkKind::Testnet | NetworkKind::Mainnet => (Amount(unit.saturating_mul(10)), Amount(unit.saturating_mul(100))),
+                NetworkKind::Testnet | NetworkKind::Mainnet => {
+                    // Refuse, before any state is written, a token whose
+                    // 10-unit and 100-unit limits do not fit in base units.
+                    let limit = |units: u128| {
+                        10u128.checked_pow(u32::from(a.decimals)).and_then(|unit| unit.checked_mul(units)).map(Amount)
+                    };
+                    match (limit(10), limit(100)) {
+                        (Some(op), Some(day)) => (op, day),
+                        _ => return Err(io(format!("asset {} has {} decimals; its policy limits do not fit in base units", a.asset_id, a.decimals))),
+                    }
+                }
             };
             Ok(PolicyRule {
             rule_id: format!("local-{}", a.asset_id),
@@ -608,6 +617,32 @@ fn live_destination(chain: &str, spec: Option<&String>) -> OicResult<(Vec<u8>, S
 /// refused unless the compiled gate is enabled (`crate::network`).
 ///
 /// Not audited; never use with real funds.
+/// Move an unfinished live bootstrap's files into
+/// `state/incomplete-bootstrap-<unix seconds>/` (state files, and the
+/// handoff files under `handoff/`), leaving only the key ceremony, the scan
+/// anchors and the process lock in place.
+fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
+    use crate::testnet::{ANCHORS_FILE, CEREMONY_FILE};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io)?.as_secs();
+    let aside = state.join(format!("incomplete-bootstrap-{now}"));
+    private_directory(&aside)?;
+    private_directory(&aside.join("handoff"))?;
+    for entry in state.read_dir().map_err(io)? {
+        let name = entry.map_err(io)?.file_name();
+        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock"].iter().any(|k| name == *k)
+            || name.to_string_lossy().starts_with("incomplete-bootstrap-");
+        if !keep {
+            std::fs::rename(state.join(&name), aside.join(&name)).map_err(io)?;
+        }
+    }
+    for entry in handoff.read_dir().map_err(io)? {
+        let name = entry.map_err(io)?.file_name();
+        std::fs::rename(handoff.join(&name), aside.join("handoff").join(&name)).map_err(io)?;
+    }
+    eprintln!("Moved an unfinished bootstrap aside to {}; the key ceremony and scan anchors stay in place.", aside.display());
+    Ok(())
+}
+
 pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32], kind: NetworkKind) -> OicResult<()> {
     use crate::testnet;
     VerifyingKey::from_bytes(&approval_public_key).map_err(io)?;
@@ -621,18 +656,35 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     if handoff_real.starts_with(&state_real) || state_real.starts_with(&handoff_real) {
         return Err(OicError::invalid_request("handoff and server-state directories must be disjoint"));
     }
-    if state.join("provisioned.json").exists() || handoff.read_dir().map_err(io)?.next().is_some() {
+    if state.join("ready.json").exists() {
         return Err(OicError::invalid_request("bootstrap never reruns on an existing installation"));
+    }
+    // A bootstrap that stopped after provisioned.json but before ready.json
+    // never served or signed: move its files aside, keep the key ceremony
+    // and scan anchors, and provision again.
+    if state.join("provisioned.json").exists() {
+        set_aside_incomplete(state, handoff)?;
+    }
+    if handoff.read_dir().map_err(io)?.next().is_some() {
+        return Err(OicError::invalid_request("bootstrap needs an empty handoff directory"));
     }
     let ceremony: testnet::KeyCeremonyRecord = read(&state.join(testnet::CEREMONY_FILE))
         .map_err(|_| OicError::invalid_request("run `oic-local-stack keys --state <dir>` first: it generates the keys and records the scan anchors"))?;
-    let anchors: Vec<testnet::ScanAnchor> = read(&state.join(testnet::ANCHORS_FILE))?;
+    let mut anchors: Vec<testnet::ScanAnchor> = read(&state.join(testnet::ANCHORS_FILE))?;
     let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled))?;
     let profiles = vec![chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()];
-    for (p, a) in profiles.iter().zip(&anchors) {
-        if p.chain_profile_id != a.chain_profile_id {
-            return Err(io("scan-anchors.json does not match the live chain profiles"));
+    // An anchor is valid when the live chain has its block, whatever profile
+    // label it was recorded under (profile ids were renamed per network);
+    // the reconciler checks the same hash again on every sync.
+    let sources: [&dyn oic_service_reconciler::BlockSource; 3] = [chains.evm.as_ref(), chains.solana.as_ref(), chains.bitcoin.as_ref()];
+    if anchors.len() != sources.len() {
+        return Err(io("scan-anchors.json must hold one anchor per chain: EVM, Solana, Bitcoin"));
+    }
+    for ((a, source), p) in anchors.iter_mut().zip(sources).zip(&profiles) {
+        if source.block(a.height)?.state.hash != a.hash {
+            return Err(OicError::scope(format!("the {} block at the recorded scan anchor height has a different hash; these keys were anchored on another network", p.display_name)));
         }
+        a.chain_profile_id = p.chain_profile_id.clone();
     }
     let environment_id = ceremony.environment_id.clone();
     let names = ["evm", "solana", "bitcoin"];

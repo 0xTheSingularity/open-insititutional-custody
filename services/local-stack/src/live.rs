@@ -411,7 +411,20 @@ struct WatchState {
     slots: BTreeSet<u64>,
     blocks: BTreeMap<u64, IndexedBlock>,
     head: Option<oic_domain_types::StateReference>,
+    /// Highest finalized slot whose signatures a successful refresh listed:
+    /// the slot was read before the refresh, so every watched signature at
+    /// or below it is in `slots`. Blocks above it are refused.
+    covered: u64,
+    /// Whether the endpoint's block at the anchor slot has the stored hash.
+    anchor_checked: bool,
+    /// The last successful [`SolanaWatchedBlocks::refresh_to_finalized`],
+    /// reused for [`REFRESH_REUSE`] so one sync does not repeat it.
+    refreshed: Option<(std::time::Instant, oic_domain_types::StateReference)>,
 }
+
+/// How long a finalized-history refresh is reused. Public devnet answers
+/// HTTP 429 when every head, finality and balance read lists signatures.
+const REFRESH_REUSE: Duration = Duration::from_secs(5);
 
 impl SolanaWatchedBlocks {
     pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, watched: Vec<Pubkey>, anchor: (u64, Bytes)) -> Self {
@@ -464,6 +477,37 @@ impl SolanaWatchedBlocks {
         Ok(())
     }
 
+    /// Read the finalized slot, then list signatures up to it, and record it
+    /// as covered. Returns the finalized reference the refresh covers.
+    fn refresh_to_finalized(&self, s: &mut WatchState) -> OicResult<oic_domain_types::StateReference> {
+        if let Some((at, f)) = &s.refreshed {
+            if at.elapsed() < REFRESH_REUSE {
+                return Ok(f.clone());
+            }
+        }
+        let f = BlockSource::finalized(self.client.as_ref());
+        if f.hash.0.is_empty() {
+            return Err(OicError::stale_evidence("Solana endpoint reported no finalized slot"));
+        }
+        self.refresh_slots(s)?;
+        s.covered = s.covered.max(f.height);
+        s.refreshed = Some((std::time::Instant::now(), f.clone()));
+        Ok(f)
+    }
+
+    /// Refuse to scan from an anchor the endpoint does not agree with.
+    fn check_anchor(&self, s: &mut WatchState) -> OicResult<()> {
+        if s.anchor_checked {
+            return Ok(());
+        }
+        let real = BlockSource::block(self.client.as_ref(), self.anchor.0)?;
+        if real.state.hash != self.anchor.1 {
+            return Err(OicError::scope("the Solana endpoint's block at the scan anchor slot has a different hash; this installation was anchored on another cluster"));
+        }
+        s.anchor_checked = true;
+        Ok(())
+    }
+
     /// Hash of the last relevant block strictly below `height`, or the anchor's.
     fn carried(&self, s: &mut WatchState, height: u64) -> OicResult<Bytes> {
         match s.slots.range(self.anchor.0 + 1..height).next_back().copied() {
@@ -477,8 +521,14 @@ impl SolanaWatchedBlocks {
     /// balance at `at`. The next sync retries at a newer checkpoint.
     fn unchanged_since(&self, at: u64, answered: u64) -> OicResult<()> {
         let mut s = self.lock()?;
-        self.refresh_slots(&mut s)?;
-        if answered < at || s.slots.range(at + 1..=answered).next().is_some() {
+        // The index lists every watched signature up to `covered`; list
+        // again only when the reply is newer than that.
+        if answered > s.covered {
+            self.refresh_slots(&mut s)?;
+            s.covered = s.covered.max(answered);
+        }
+        let changed = answered > at && s.slots.range(at + 1..=answered).next().is_some();
+        if answered < at || changed {
             return Err(OicError::stale_evidence("a watched Solana account changed after the checkpoint slot; retry at the next sync"));
         }
         Ok(())
@@ -507,34 +557,42 @@ impl BlockSource for SolanaWatchedBlocks {
     /// Reads new finalized signatures, then reports the finalized slot with
     /// the carried hash. Wrap in [`Paced`] so one sync sees one head.
     fn head(&self) -> oic_domain_types::StateReference {
-        let tip = BlockSource::finalized(self.client.as_ref());
-        let Ok(mut s) = self.lock() else { return tip };
-        if tip.hash.0.is_empty() || self.refresh_slots(&mut s).is_err() {
-            return s.head.clone().unwrap_or(tip);
-        }
-        let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or(tip) };
+        let unknown = || oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
+        let Ok(mut s) = self.lock() else { return unknown() };
+        let Ok(tip) = self.refresh_to_finalized(&mut s) else { return s.head.clone().unwrap_or_else(unknown) };
+        let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or_else(unknown) };
         let head = oic_domain_types::StateReference { height: tip.height, hash, commitment: tip.commitment };
         s.head = Some(head.clone());
         head
     }
     /// The finalized slot, named by the hash this source reports for it
     /// (the carried hash of the last watched block at or below it), so the
-    /// reconciler can match it against the block it scanned.
+    /// reconciler can match it against the block it scanned. It refreshes
+    /// the signature index first; if that fails it reports the last covered
+    /// slot, never a slot the index has not listed.
     fn finalized(&self) -> oic_domain_types::StateReference {
-        let f = BlockSource::finalized(self.client.as_ref());
-        let Ok(mut s) = self.lock() else { return f };
-        if f.hash.0.is_empty() || f.height < self.anchor.0 {
-            return f;
+        let anchor = || oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
+        let Ok(mut s) = self.lock() else { return anchor() };
+        let height = match self.refresh_to_finalized(&mut s) {
+            Ok(f) => f.height,
+            Err(_) => s.covered,
+        };
+        if height <= self.anchor.0 {
+            return anchor();
         }
-        match self.carried(&mut s, f.height + 1) {
-            Ok(hash) => oic_domain_types::StateReference { height: f.height, hash, commitment: f.commitment },
-            Err(_) => f,
+        match self.carried(&mut s, height + 1) {
+            Ok(hash) => oic_domain_types::StateReference { height, hash, commitment: "finalized".into() },
+            Err(_) => anchor(),
         }
     }
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         let mut s = self.lock()?;
         if height < self.anchor.0 {
             return Err(OicError::stale_evidence("slot is below the scan anchor"));
+        }
+        self.check_anchor(&mut s)?;
+        if height > s.covered.max(self.anchor.0) {
+            return Err(OicError::stale_evidence("slot is past the indexed finalized history; retry at the next sync"));
         }
         let parent = if height == self.anchor.0 { self.anchor.1.clone() } else { self.carried(&mut s, height)? };
         if s.slots.contains(&height) {

@@ -265,7 +265,7 @@ impl SolanaRpcClient {
         // seen merely at `processed` is not yet evidence.
         let v = self
             .rpc
-            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0, "encoding": "json" }]))?;
+            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1, "encoding": "json" }]))?;
         if v.is_null() {
             return Ok(None);
         }
@@ -283,7 +283,7 @@ impl SolanaRpcClient {
         // The inclusion block's blockhash anchors the observation.
         let block = self
             .rpc
-            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0 }]))?;
+            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1 }]))?;
         let blockhash = from_base58(
             block["blockhash"]
                 .as_str()
@@ -438,10 +438,15 @@ impl BlockSource for SolanaRpcClient {
     /// Discover lamport and classic-token deltas, separating fees and newly
     /// funded token-account rent from transfers — the simulator source's
     /// semantics applied to `getBlock` metadata.
+    ///
+    /// Requests transaction version 1: public clusters already carry v1
+    /// transactions, and a lower limit makes the RPC refuse the whole block.
+    /// The parser reads only fields every version has (account keys, loaded
+    /// addresses, balances).
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         let block = self.rpc.call_value(
             "getBlock",
-            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0 }]),
+            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1 }]),
         );
         let block = match block {
             Ok(v) if !v.is_null() => v,

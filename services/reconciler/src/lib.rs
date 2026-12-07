@@ -368,6 +368,16 @@ impl Reconciler {
         let finality = source.finalized();
         let now = source.now();
         self.store.transact(|s| {
+            // Check the source against the durable anchor before fork
+            // cleanup can prune it: a source below the anchor, or one that
+            // disagrees at the anchor height, changes nothing.
+            if let Some((height, hash)) = s.anchors.get(&profile.chain_profile_id) {
+                if head.height < *height || source.block(*height)?.state.hash != *hash {
+                    return Err(OicError::stale_evidence(
+                        "the source does not contain this profile's scan anchor",
+                    ));
+                }
+            }
             let previous = s
                 .scanned_blocks
                 .get(&profile.chain_profile_id)
