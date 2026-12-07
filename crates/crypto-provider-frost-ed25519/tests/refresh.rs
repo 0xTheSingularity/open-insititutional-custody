@@ -482,28 +482,47 @@ fn a33_refresh_round_1_and_reshare_deal_do_not_deadlock() {
     });
 }
 
-/// How to: check that `abort_refresh` drops only the run it names. Another
-/// ceremony for the key (here a refresh of a smaller committee) keeps its
-/// round state, and another run's pending output keeps deals frozen.
+/// How to: check that `abort_refresh` drops only the run whose token it
+/// gets, even against a new run of an identical ceremony: run A fails in
+/// round 2 (which removes its state), run B of the same ceremony starts,
+/// and A's late cleanup must leave B's round state and, after round 3, B's
+/// pending output (the deal freeze) in place.
 #[test]
-fn a33_abort_refresh_leaves_another_ceremony_running() {
+fn a33_abort_refresh_removes_only_its_own_run() {
     let (vs, _dkg) = network();
     let key = KeyId::unchecked("key-sol");
     let c = ceremony(&["v1", "v2", "v3"], 2, 2);
-    let other = ceremony(&["v1", "v2"], 2, 2);
-    vs[0].refresh_part1(&other).unwrap();
-    assert!(!vs[0].abort_refresh(&c), "a run that is not ours is left alone");
+    let (_, a) = vs[0].refresh_part1_run(&c).unwrap();
+    assert!(vs[0].refresh_part2(&key, &BTreeMap::new()).is_err(), "run A fails in round 2");
+    let (_, b) = vs[0].refresh_part1_run(&c).unwrap();
+    assert_ne!(a, b);
+    assert!(!vs[0].abort_refresh(&key, a), "A's cleanup leaves B's round state");
     assert_eq!(vs[0].refresh_source_epoch(&key), Some(Epoch(1)));
-    assert!(vs[0].abort_refresh(&other));
+    assert!(vs[0].abort_refresh(&key, b));
     assert_eq!(vs[0].refresh_source_epoch(&key), None);
-    // The same for a pending output after round 3.
+    // The same for the pending output of an identical run past round 3.
     let (round1, inbox) = rounds_1_and_2(&vs.iter().collect::<Vec<_>>(), &c);
     vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap();
     let next = ceremony(&["v1", "v2", "v3"], 2, 3);
-    assert!(!vs[0].abort_refresh(&other));
+    assert!(!vs[0].abort_refresh(&key, a) && !vs[0].abort_refresh(&key, b), "stale tokens leave the freeze");
     assert_eq!(vs[0].refresh_part1(&next).unwrap_err().code, ErrorCode::ResourceConflict);
-    assert!(vs[0].abort_refresh(&c));
-    vs[0].refresh_part1(&next).unwrap();
+}
+
+/// How to: check that `abort_repair` drops only the run whose token it gets,
+/// even against a new run of an identical repair on the same helper.
+#[test]
+fn a33_abort_repair_removes_only_its_own_run() {
+    let (vs, _dkg) = network();
+    let key = KeyId::unchecked("key-sol");
+    let c = ceremony(&["v1", "v2", "v3"], 2, 1);
+    let helpers = [pid("v1"), pid("v3")];
+    let (_, a) = vs[0].repair_part1_run(&c, &helpers, &pid("v2")).unwrap();
+    assert!(vs[0].repair_part2(&key, &BTreeMap::new()).is_err(), "run A fails in step 2");
+    let (_, b) = vs[0].repair_part1_run(&c, &helpers, &pid("v2")).unwrap();
+    assert!(!vs[0].abort_repair(&key, a), "A's cleanup leaves B's helper state");
+    assert_eq!(vs[0].repair_part1(&c, &helpers, &pid("v2")).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert!(vs[0].abort_repair(&key, b));
+    vs[0].repair_part1(&c, &helpers, &pid("v2")).unwrap();
 }
 
 /// How to: check that a failed `run_repair` drops the helper state it

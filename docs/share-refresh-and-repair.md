@@ -110,7 +110,8 @@ cargo test -p oic-service-signer-core --test ceremony
   `a33_failed_run_refresh_releases_the_members_it_started`,
   `a33_installs_racing_sessions_and_registrations_leave_nothing_on_the_retired_epoch`,
   `a33_refresh_round_1_and_reshare_deal_do_not_deadlock`,
-  `a33_abort_refresh_leaves_another_ceremony_running`,
+  `a33_abort_refresh_removes_only_its_own_run`,
+  `a33_abort_repair_removes_only_its_own_run`,
   `a33_failed_run_repair_releases_the_helpers_it_started`,
   `a33_install_waits_for_round_2_to_consume_and_sign` (refresh test);
   `with_ceremonies_refuses_a_provider_other_than_the_signers_instance`

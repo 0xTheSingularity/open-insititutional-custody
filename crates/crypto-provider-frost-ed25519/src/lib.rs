@@ -109,7 +109,7 @@ pub mod refresh;
 mod seal;
 pub mod user_share;
 
-pub use refresh::{run_refresh, run_repair, NewShare, RepairContribution};
+pub use refresh::{run_refresh, run_repair, CeremonyRun, NewShare, RepairContribution};
 
 use frost_ed25519 as frost;
 use frost::keys::dkg;
@@ -262,24 +262,25 @@ struct DkgRound2 {
 
 /// One running ceremony per key and instance: a DKG, a refresh (same
 /// round shapes, zero-constant polynomial) or a repair helper's state.
-/// A refresh also carries the key epoch round 1 validated (its source).
+/// A refresh also carries the key epoch round 1 validated (its source)
+/// and the token of the run that started it.
 enum DkgState {
     Round1(DkgRound1),
     Round2(DkgRound2),
-    RefreshRound1(DkgRound1, Epoch),
-    RefreshRound2(DkgRound2, Epoch),
+    RefreshRound1(DkgRound1, Epoch, CeremonyRun),
+    RefreshRound2(DkgRound2, Epoch, CeremonyRun),
     Repair(refresh::RepairHelper),
 }
 
 impl Drop for DkgState {
     fn drop(&mut self) {
         match self {
-            DkgState::Round1(r) | DkgState::RefreshRound1(r, _) => {
+            DkgState::Round1(r) | DkgState::RefreshRound1(r, ..) => {
                 if let Some(s) = r.secret.as_mut() {
                     s.zeroize();
                 }
             }
-            DkgState::Round2(r) | DkgState::RefreshRound2(r, _) => r.secret.zeroize(),
+            DkgState::Round2(r) | DkgState::RefreshRound2(r, ..) => r.secret.zeroize(),
             // The helper's own delta is `Zeroizing`.
             DkgState::Repair(_) => {}
         }
@@ -304,9 +305,11 @@ pub struct FrostEd25519Provider {
     /// refresh retired) is never installed again, even after `erase_key`.
     key_floor: Mutex<BTreeMap<KeyId, Epoch>>,
     /// Refreshes past round 3 whose new epoch is not loaded yet, with the
-    /// ceremony that produced it; per-user deals stay frozen until it loads
-    /// (or the ceremony aborts).
-    refresh_pending: Mutex<BTreeMap<KeyId, KeygenCeremony>>,
+    /// new epoch and the run that produced it; per-user deals stay frozen
+    /// until it loads (or the ceremony aborts).
+    refresh_pending: Mutex<BTreeMap<KeyId, (Epoch, CeremonyRun)>>,
+    /// Source of [`CeremonyRun`] tokens: one per refresh round 1 or repair step 1.
+    next_run: std::sync::atomic::AtomicU64,
 }
 
 impl FrostEd25519Provider {
@@ -328,6 +331,7 @@ impl FrostEd25519Provider {
             users: Mutex::new(BTreeMap::new()),
             key_floor: Mutex::new(BTreeMap::new()),
             refresh_pending: Mutex::new(BTreeMap::new()),
+            next_run: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
@@ -464,7 +468,7 @@ impl FrostEd25519Provider {
                 )));
             }
             *current = descriptor.key_epoch;
-            self.refresh_pending.lock().retain(|k, c| !(k == &descriptor.key_id && c.key_epoch <= descriptor.key_epoch));
+            self.refresh_pending.lock().retain(|k, (e, _)| !(k == &descriptor.key_id && *e <= descriptor.key_epoch));
             self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), key_package, public_key_package });
         }
         // A newer epoch retires the old share: its open sessions abort, and

@@ -150,11 +150,20 @@ impl RepairContribution {
     }
 }
 
+/// Token of one refresh or repair run on one provider instance, unique for
+/// the instance's lifetime. [`FrostEd25519Provider::refresh_part1_run`] and
+/// [`FrostEd25519Provider::repair_part1_run`] return it; pass it to
+/// [`FrostEd25519Provider::abort_refresh`] or
+/// [`FrostEd25519Provider::abort_repair`] to abort exactly that run, even
+/// when an identical ceremony was started again since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CeremonyRun(u64);
+
 /// A helper's state between repair parts 1 and 2.
 pub(crate) struct RepairHelper {
     ceremony: KeygenCeremony,
     helpers: Vec<ParticipantId>,
-    target: ParticipantId,
+    run: CeremonyRun,
     own_delta: Zeroizing<[u8; 32]>,
 }
 
@@ -237,6 +246,13 @@ impl FrostEd25519Provider {
     /// if another epoch was loaded in between, and
     /// [`Self::refresh_source_epoch`] reports it.
     pub fn refresh_part1(&self, ceremony: &KeygenCeremony) -> OicResult<Bytes> {
+        self.refresh_part1_run(ceremony).map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::refresh_part1`], also returning the [`CeremonyRun`] token of
+    /// the run it started; keep it to abort exactly this run with
+    /// [`Self::abort_refresh`].
+    pub fn refresh_part1_run(&self, ceremony: &KeygenCeremony) -> OicResult<(Bytes, CeremonyRun)> {
         self.validate_ceremony(ceremony)?;
         if !ceremony.participants.contains(&self.participant) {
             return Err(OicError::scope("this participant is not in the refreshed committee"));
@@ -270,54 +286,49 @@ impl FrostEd25519Provider {
             frost::keys::refresh::refresh_dkg_part1(self.identifier, n, ceremony.threshold, &mut **rng).map_err(|e| frost_err("refresh part1", e))?
         };
         let bytes = package.serialize().map_err(|e| frost_err("refresh round1 package", e))?;
-        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }, current.key_epoch));
-        Ok(Bytes(bytes))
+        let run = self.new_run();
+        states.insert(ceremony.key_id.clone(), DkgState::RefreshRound1(DkgRound1 { ceremony: ceremony.clone(), secret: Some(secret) }, current.key_epoch, run));
+        Ok((Bytes(bytes), run))
     }
 
-    /// Abort the refresh `ceremony` names on this instance, and nothing
-    /// else: its round state if the stored state is a refresh of exactly
-    /// this ceremony, and its pending output if the marker is this
-    /// ceremony's. Another ceremony for the key (another epoch or
-    /// committee, a DKG, a repair) is left running. Returns whether
+    fn new_run(&self) -> CeremonyRun {
+        CeremonyRun(self.next_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Abort refresh run `run` of `key_id` on this instance, and nothing
+    /// else: its round state, or its pending output after round 3, if they
+    /// carry this run's token. Any other run for the key, including a new
+    /// run of an identical ceremony, is left alone. Returns whether
     /// anything was removed; never fails.
     ///
     /// Use it to clean up after one run when another caller may have
-    /// started a new ceremony for the key since; [`Self::dkg_abort`] drops
-    /// whatever runs for the key. Two runs of an identical ceremony cannot
-    /// be told apart. Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test refresh a33_abort_refresh_leaves_another_ceremony_running`.
-    pub fn abort_refresh(&self, ceremony: &KeygenCeremony) -> bool {
+    /// started a ceremony for the key since; [`Self::dkg_abort`] drops
+    /// whatever runs for the key. Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test refresh a33_abort_refresh_removes_only_its_own_run`.
+    pub fn abort_refresh(&self, key_id: &KeyId, run: CeremonyRun) -> bool {
         // Same order as `refresh_part1` and `refresh_part3`: `users`, `dkg`, `refresh_pending`.
         let _users = self.users.lock();
         let mut states = self.dkg.lock();
-        let ours = match states.get(&ceremony.key_id) {
-            Some(DkgState::RefreshRound1(r, _)) => r.ceremony == *ceremony,
-            Some(DkgState::RefreshRound2(r, _)) => r.ceremony == *ceremony,
-            _ => false,
-        };
+        let ours = matches!(states.get(key_id), Some(DkgState::RefreshRound1(_, _, r) | DkgState::RefreshRound2(_, _, r)) if *r == run);
         if ours {
-            states.remove(&ceremony.key_id);
+            states.remove(key_id);
         }
         let mut pending = self.refresh_pending.lock();
-        let marker = pending.get(&ceremony.key_id) == Some(ceremony);
+        let marker = matches!(pending.get(key_id), Some((_, r)) if *r == run);
         if marker {
-            pending.remove(&ceremony.key_id);
+            pending.remove(key_id);
         }
         ours || marker
     }
 
-    /// Abort the repair helper state of exactly this run (`ceremony`,
-    /// `helpers` and `target` all equal) on this instance, and nothing else.
-    /// Returns whether it was removed; never fails. [`run_repair`] uses it
-    /// to clean up after a failure without dropping a ceremony another
-    /// caller started for the key.
-    pub fn abort_repair(&self, ceremony: &KeygenCeremony, helpers: &[ParticipantId], target: &ParticipantId) -> bool {
+    /// Abort repair run `run` of `key_id` on this helper, and nothing else:
+    /// its helper state if it carries this run's token. Returns whether it
+    /// was removed; never fails. [`run_repair`] uses it to clean up after a
+    /// failure without dropping a ceremony another caller started for the key.
+    pub fn abort_repair(&self, key_id: &KeyId, run: CeremonyRun) -> bool {
         let mut states = self.dkg.lock();
-        let ours = matches!(
-            states.get(&ceremony.key_id),
-            Some(DkgState::Repair(r)) if r.ceremony == *ceremony && r.helpers == helpers && r.target == *target
-        );
+        let ours = matches!(states.get(key_id), Some(DkgState::Repair(r)) if r.run == run);
         if ours {
-            states.remove(&ceremony.key_id);
+            states.remove(key_id);
         }
         ours
     }
@@ -328,7 +339,7 @@ impl FrostEd25519Provider {
     /// round 1 to know which stored epoch the refresh retires.
     pub fn refresh_source_epoch(&self, key_id: &KeyId) -> Option<Epoch> {
         match self.dkg.lock().get(key_id) {
-            Some(DkgState::RefreshRound1(_, source) | DkgState::RefreshRound2(_, source)) => Some(*source),
+            Some(DkgState::RefreshRound1(_, source, _) | DkgState::RefreshRound2(_, source, _)) => Some(*source),
             _ => None,
         }
     }
@@ -338,9 +349,9 @@ impl FrostEd25519Provider {
     /// to its recipient, encrypted). Any failure ends this refresh run.
     pub fn refresh_part2(&self, key_id: &KeyId, round1_packages: &BTreeMap<ParticipantId, Bytes>) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
         let mut states = self.dkg.lock();
-        let (ceremony, secret, source) = match states.get_mut(key_id) {
-            Some(DkgState::RefreshRound1(r, source)) => {
-                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, *source)
+        let (ceremony, secret, source, run) = match states.get_mut(key_id) {
+            Some(DkgState::RefreshRound1(r, source, run)) => {
+                (r.ceremony.clone(), r.secret.take().ok_or_else(|| OicError::internal("refresh round-1 secret already used"))?, *source, *run)
             }
             _ => return Err(not_found(format!("no refresh round 1 in progress for {key_id}"))),
         };
@@ -356,7 +367,7 @@ impl FrostEd25519Provider {
         })();
         match result {
             Ok((secret2, msgs)) => {
-                states.insert(key_id.clone(), DkgState::RefreshRound2(DkgRound2 { ceremony, secret: secret2 }, source));
+                states.insert(key_id.clone(), DkgState::RefreshRound2(DkgRound2 { ceremony, secret: secret2 }, source, run));
                 Ok(msgs)
             }
             Err(e) => {
@@ -394,7 +405,7 @@ impl FrostEd25519Provider {
             }
             st
         };
-        let DkgState::RefreshRound2(state, source) = &state else {
+        let DkgState::RefreshRound2(state, source, run) = &state else {
             return Err(OicError::internal("unreachable refresh state"));
         };
         let ceremony = &state.ceremony;
@@ -431,7 +442,7 @@ impl FrostEd25519Provider {
         })();
         kp.zeroize();
         if result.is_ok() {
-            self.refresh_pending.lock().insert(key_id.clone(), ceremony.clone());
+            self.refresh_pending.lock().insert(key_id.clone(), (ceremony.key_epoch, *run));
         }
         drop(users);
         result
@@ -472,6 +483,18 @@ impl FrostEd25519Provider {
     /// key that differs from `ceremony` → `ScopeMismatch`; no loaded key →
     /// `NotFound`; a ceremony already running for the key → `ResourceConflict`.
     pub fn repair_part1(&self, ceremony: &KeygenCeremony, helpers: &[ParticipantId], target: &ParticipantId) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
+        self.repair_part1_run(ceremony, helpers, target).map(|(deltas, _)| deltas)
+    }
+
+    /// [`Self::repair_part1`], also returning the [`CeremonyRun`] token of
+    /// the run it started; keep it to abort exactly this run with
+    /// [`Self::abort_repair`].
+    pub fn repair_part1_run(
+        &self,
+        ceremony: &KeygenCeremony,
+        helpers: &[ParticipantId],
+        target: &ParticipantId,
+    ) -> OicResult<(BTreeMap<ParticipantId, Bytes>, CeremonyRun)> {
         self.check_repair(ceremony, helpers, target)?;
         if !helpers.contains(&self.participant) {
             return Err(OicError::scope("this participant is not a helper of the repair"));
@@ -509,8 +532,9 @@ impl FrostEd25519Provider {
             delta.zeroize();
         }
         let own_delta = own.ok_or_else(|| OicError::internal("repair produced no delta for this helper"))?;
-        states.insert(ceremony.key_id.clone(), DkgState::Repair(RepairHelper { ceremony: ceremony.clone(), helpers: helpers.to_vec(), target: target.clone(), own_delta }));
-        Ok(out)
+        let run = self.new_run();
+        states.insert(ceremony.key_id.clone(), DkgState::Repair(RepairHelper { ceremony: ceremony.clone(), helpers: helpers.to_vec(), run, own_delta }));
+        Ok((out, run))
     }
 
     /// Repair step 2, run by each helper with the delta every other helper
@@ -626,21 +650,21 @@ impl FrostEd25519Provider {
 /// combines with the new ones. In production signer-core runs the same
 /// per-participant calls as a ceremony over `mpc.ceremony`.
 ///
-/// On an error it calls `abort_refresh(ceremony)` on every instance whose
-/// round 1 this call started, so none stays frozen or refuses a retry;
-/// instances that refused round 1, and any other ceremony started for the
-/// key since, are left alone. It does not roll back: an instance that
+/// On an error it calls `abort_refresh` with this call's run token on every
+/// instance whose round 1 this call started, so none stays frozen or
+/// refuses a retry; instances that refused round 1, and any other run
+/// started for the key since (even of an identical ceremony), are left alone. It does not roll back: an instance that
 /// already loaded the new epoch keeps it.
 pub fn run_refresh(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremony) -> OicResult<DistributedKeyResult> {
     let mine: BTreeSet<&ParticipantId> = providers.iter().map(|p| &p.participant).collect();
     if mine != ceremony.participants.iter().collect() || providers.len() != ceremony.participants.len() {
         return Err(OicError::invalid_request("run_refresh needs exactly one provider per member of the refreshed committee"));
     }
-    let mut started: Vec<&FrostEd25519Provider> = Vec::new();
+    let mut started: Vec<(&FrostEd25519Provider, CeremonyRun)> = Vec::new();
     let result = refresh_rounds(providers, ceremony, &mut started);
     if result.is_err() {
-        for p in started {
-            p.abort_refresh(ceremony);
+        for (p, run) in started {
+            p.abort_refresh(&ceremony.key_id, run);
         }
     }
     result
@@ -649,12 +673,13 @@ pub fn run_refresh(providers: &[&FrostEd25519Provider], ceremony: &KeygenCeremon
 fn refresh_rounds<'a>(
     providers: &[&'a FrostEd25519Provider],
     ceremony: &KeygenCeremony,
-    started: &mut Vec<&'a FrostEd25519Provider>,
+    started: &mut Vec<(&'a FrostEd25519Provider, CeremonyRun)>,
 ) -> OicResult<DistributedKeyResult> {
     let mut round1 = BTreeMap::new();
     for p in providers {
-        round1.insert(p.participant.clone(), p.refresh_part1(ceremony)?);
-        started.push(p);
+        let (package, run) = p.refresh_part1_run(ceremony)?;
+        started.push((p, run));
+        round1.insert(p.participant.clone(), package);
     }
     let others = |me: &ParticipantId| -> BTreeMap<ParticipantId, Bytes> { round1.iter().filter(|(k, _)| *k != me).map(|(k, v)| (k.clone(), v.clone())).collect() };
     let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
@@ -688,16 +713,16 @@ fn refresh_rounds<'a>(
 /// returns the descriptor and the sealed share. In production signer-core
 /// runs the same calls as a ceremony over `mpc.ceremony`.
 ///
-/// On an error it calls `abort_repair` for this run on every helper whose
-/// step 1 this call started, so none keeps its state and refuses a retry;
-/// a ceremony another caller started for the key is left alone.
+/// On an error it calls `abort_repair` with this call's run token on every
+/// helper whose step 1 this call started, so none keeps its state and
+/// refuses a retry; any other run for the key is left alone.
 pub fn run_repair(helpers: &[&FrostEd25519Provider], target: &FrostEd25519Provider, ceremony: &KeygenCeremony) -> OicResult<(KeyDescriptor, Bytes)> {
     let ids: Vec<ParticipantId> = helpers.iter().map(|h| h.participant.clone()).collect();
-    let mut started: Vec<&FrostEd25519Provider> = Vec::new();
+    let mut started: Vec<(&FrostEd25519Provider, CeremonyRun)> = Vec::new();
     let result = repair_rounds(helpers, target, ceremony, &ids, &mut started);
     if result.is_err() {
-        for h in started {
-            h.abort_repair(ceremony, &ids, &target.participant);
+        for (h, run) in started {
+            h.abort_repair(&ceremony.key_id, run);
         }
     }
     result
@@ -708,12 +733,12 @@ fn repair_rounds<'a>(
     target: &FrostEd25519Provider,
     ceremony: &KeygenCeremony,
     ids: &[ParticipantId],
-    started: &mut Vec<&'a FrostEd25519Provider>,
+    started: &mut Vec<(&'a FrostEd25519Provider, CeremonyRun)>,
 ) -> OicResult<(KeyDescriptor, Bytes)> {
     let mut inbox: BTreeMap<ParticipantId, BTreeMap<ParticipantId, Bytes>> = BTreeMap::new();
     for h in helpers {
-        let deltas = h.repair_part1(ceremony, ids, &target.participant)?;
-        started.push(h);
+        let (deltas, run) = h.repair_part1_run(ceremony, ids, &target.participant)?;
+        started.push((h, run));
         for (to, delta) in deltas {
             inbox.entry(to).or_default().insert(h.participant.clone(), delta);
         }
