@@ -110,6 +110,7 @@ fn api(
         credentials,
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
+        users: None,
     })
 }
 
@@ -957,4 +958,357 @@ async fn ac05_api_submit_never_signs_a_user_key_without_the_user_side() {
         assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
         assert!(c.nodes.iter().all(|n| n.events().iter().all(|e| !matches!(e, oic_signer::SignerEvent::SessionOpened { .. }))));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Super wallet users over HTTP (FROST Ed25519). Not audited; never use with
+// real funds.
+// ---------------------------------------------------------------------------
+
+const PASSKEY_RP: &str = "wallet.singularity.example";
+const PASSKEY_ORIGIN: &str = "https://wallet.singularity.example";
+
+/// Forwards a registration to the in-process validators: each provider
+/// registers the user and each signer loads the user key.
+struct TestRegistry {
+    validators: Vec<(Arc<oic_crypto_provider_frost_ed25519::FrostEd25519Provider>, Arc<oic_signer::Signer>)>,
+}
+
+impl UserRegistry for TestRegistry {
+    fn register(
+        &self,
+        network_key_id: &KeyId,
+        registration: &oic_crypto_provider_frost_ed25519::user_share::UserRegistration,
+    ) -> OicResult<Vec<oic_crypto_provider_frost_ed25519::user_share::UserKeyView>> {
+        self.validators
+            .iter()
+            .map(|(provider, signer)| {
+                let view = provider.register_user(network_key_id, registration)?;
+                signer.load_user_key(network_key_id, &view.user_key_id())?;
+                Ok(view)
+            })
+            .collect()
+    }
+}
+
+/// A Solana wallet at a super wallet user's `X_u` over a FROST 2-of-3
+/// network key whose validators have not registered the user yet. `X_u` is
+/// computed offline, so the catalog can name the wallet before
+/// `POST /v1/users` registers the user with the validators.
+struct UserApiChain {
+    sol: SolChain,
+    network: KeyDescriptor,
+    registration: oic_crypto_provider_frost_ed25519::user_share::UserRegistration,
+    registry: Arc<TestRegistry>,
+}
+
+fn user_share() -> oic_crypto_provider_frost_ed25519::user_share::UserShareKey {
+    let root = oic_crypto_provider::RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+    oic_crypto_provider_frost_ed25519::user_share::UserShareKey::derive(&root, &oic_crypto_provider::ShareSecret::from_prf_output([9; 32])).unwrap()
+}
+
+/// Trust roots whose admin material enrollment names the user's wallet and key.
+fn user_roots(world: &World, chain: &Chain, key: &KeyDescriptor) -> oic_signer::TrustRoots {
+    let mut roots = world.trust_roots(vec![chain.profile.clone()]);
+    roots.enrolled_materials = Some(world.enroll(&chain.asset, &chain.wallet, key, &chain.destination));
+    roots
+}
+
+fn user_api_chain(world: &World) -> UserApiChain {
+    use oic_crypto_provider::{user_key_descriptor, CryptoProvider as _, UserKeyId};
+    use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(world, false);
+    let network = sol.chain.key.clone();
+    let root = oic_crypto_provider::RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+    let registration = user_share().register(&root, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7)).unwrap();
+    let view = {
+        let offline = FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap();
+        offline.load_share(&network, &pid(1), &sealed[0].1).unwrap();
+        offline.register_user(&network.key_id, &registration).unwrap()
+    };
+    let key = user_key_descriptor(&network, &UserKeyId::new(root, SchemeId::Ed25519Pure), view.address_public_key()).unwrap();
+    let providers: Vec<Arc<FrostEd25519Provider>> = sealed
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| {
+            let provider = FrostEd25519Provider::with_os_rng(p.clone(), [0x50 + i as u8; 32]).unwrap();
+            provider.set_identity_key([0x70 + i as u8; 32]);
+            Arc::new(provider)
+        })
+        .collect();
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
+    sol.chain.wallet = wallet_for(sol.chain.adapter.as_ref(), &sol.chain.profile, &key, "wallet-sol-user");
+    let roots = user_roots(world, &sol.chain, &key);
+    let nodes: Vec<Node> = sealed
+        .iter()
+        .zip(&providers)
+        .map(|((p, share), provider)| {
+            let node = open_node(p, roots.clone(), sol.chain.adapter.clone(), provider.clone());
+            node.signer.load_key(&network, share).unwrap();
+            node
+        })
+        .collect();
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let address: [u8; 32] = sol.chain.wallet.address.as_slice().try_into().unwrap();
+    sol.sim.airdrop(&address, 10 * SOL).unwrap();
+    sol.sim.advance_slot().unwrap();
+    sol.chain.key = key;
+    let registry = Arc::new(TestRegistry { validators: providers.into_iter().zip(nodes.iter().map(|n| n.signer.clone())).collect() });
+    sol.chain.nodes = nodes;
+    UserApiChain { sol, network, registration, registry }
+}
+
+/// How the test device answers the passkey part of an `open` step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    /// An assertion over the step's statement.
+    Valid,
+    /// No assertion at all.
+    Missing,
+    /// An assertion over another statement (a replayed approval).
+    OtherStatement,
+}
+
+fn passkey() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap()
+}
+
+fn passkey_assertion(statement: &Hash32) -> Bytes {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Signer as _;
+    use sha2::Digest as _;
+    let mut auth = sha2::Sha256::digest(PASSKEY_RP.as_bytes()).to_vec();
+    auth.push(0x05); // UP + UV
+    auth.extend_from_slice(&1u32.to_be_bytes());
+    let client = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.0),
+        "origin": PASSKEY_ORIGIN,
+        "crossOrigin": false,
+    }))
+    .unwrap();
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&sha2::Sha256::digest(&client));
+    let signature: p256::ecdsa::Signature = passkey().sign(&signed);
+    let der = signature.to_der();
+    let assertion = oic_webauthn::Assertion { authenticator_data: &auth, client_data_json: &client, signature: der.as_bytes() };
+    Bytes(oic_webauthn::encode_assertion(assertion).unwrap())
+}
+
+/// The user's device: polls `GET /v1/users/{root}/sessions` and answers each
+/// step with its own `UserSignerEndpoint` (it holds `a_u`; the API never
+/// does) until `stop` is set.
+fn spawn_device(
+    app: Router,
+    root: String,
+    endpoint: Arc<oic_service_coordinator::UserSignerEndpoint>,
+    approval: Arc<std::sync::Mutex<Approval>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    use oic_service_coordinator::SignerEndpoint as _;
+    tokio::spawn(async move {
+        // An answered `open` must never be listed again, even while the
+        // coordinator works on before installing the `release` step.
+        let mut opened = std::collections::BTreeSet::new();
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            let (status, pending) = call(&app, "GET", &format!("/v1/users/{root}/sessions"), "proposer", None).await;
+            assert_eq!(status, StatusCode::OK, "{pending}");
+            for p in serde_json::from_value::<Vec<PendingUserStep>>(pending).unwrap() {
+                let reply = match p.step {
+                    UserStep::Open { envelope, materials, now, statement } => match {
+                        assert!(opened.insert(p.session_id.clone()), "the answered open step of {} was listed again", p.session_id);
+                        endpoint.open_session(&envelope, &materials, now)
+                    } {
+                        Ok(oic_crypto_provider::ProtocolStep::Send(messages)) if messages.len() == 1 => {
+                            let assertion = match *approval.lock().unwrap() {
+                                Approval::Valid => Some(passkey_assertion(&statement)),
+                                Approval::Missing => None,
+                                Approval::OtherStatement => Some(passkey_assertion(&Hash32([0xab; 32]))),
+                            };
+                            UserReply::Opened { round1: (&messages[0]).into(), assertion }
+                        }
+                        Ok(_) => UserReply::Refused { error: OicError::internal("unexpected open step") },
+                        Err(error) => UserReply::Refused { error },
+                    },
+                    UserStep::Release { messages, release_receipt, now } => {
+                        let fed = messages.into_iter().try_for_each(|m| endpoint.receive(&p.session_id, &m.into()).map(|_| ()));
+                        match fed.and_then(|()| endpoint.release(&p.session_id, &release_receipt, now)) {
+                            Ok(steps) => match steps.into_iter().find_map(|s| match s {
+                                oic_crypto_provider::ProtocolStep::Share(share) => Some(share),
+                                _ => None,
+                            }) {
+                                Some(share) => UserReply::Released { share },
+                                None => UserReply::Refused { error: OicError::internal("no share on release") },
+                            },
+                            Err(error) => UserReply::Refused { error },
+                        }
+                    }
+                    UserStep::Abort => {
+                        let _ = endpoint.abort(&p.session_id);
+                        UserReply::Aborted
+                    }
+                };
+                let path = format!("/v1/users/{root}/sessions/{}", p.session_id);
+                let (status, body) = call(&app, "POST", &path, "proposer", Some(serde_json::to_value(&reply).unwrap())).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+}
+
+/// `POST /v1/users`, `POST /v1/users/{root}/passkeys`, and a user-key submit
+/// whose user side runs on the user's device over
+/// `/v1/users/{root}/sessions` (not audited; never use with real funds).
+///
+/// Shows: a registration whose proof of knowledge does not verify, or a
+/// rogue point under a copied proof, is refused (403) before any validator
+/// registers anything; an invalid passkey is refused (400); a submit whose
+/// device sends no passkey assertion, or one over another statement, is
+/// refused (403 `INVALID_SIGNATURE`) with nothing issued, no exposure left
+/// reserved and no validator share produced; with a valid assertion the
+/// user plus two validators sign, `verify_strict` accepts the signature
+/// under `X_u` (not `X_net`), and the simulator executes the transfer.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_key_enrollment_passkey_and_device_signing_over_http() {
+    use oic_crypto_provider::user_participant_id;
+    let world = World::new();
+    enroll_approvers(&world);
+    let u = user_api_chain(&world);
+    let c = &u.sol.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 100 * SOL as u128)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = api(&world, c, Arc::new(SolanaSimulatorClient::new(u.sol.sim.clone())), &dir.path().join("api.sqlite"));
+    let root = u.registration.root_id;
+    let user_pid = user_participant_id(&root);
+    {
+        let a = Arc::get_mut(&mut api).unwrap();
+        let desk = Arc::new(UserDesk::new(a.store.clone(), u.registry.clone(), std::time::Duration::from_secs(30)));
+        a.coordinator = Arc::new(coordinator(&world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new())).with_user_endpoints(desk.clone()));
+        a.users = Some(desk);
+        a.catalog.keys.insert(u.network.key_id.clone(), u.network.clone());
+        // No catalog participant set: the API picks t validators and then
+        // the user party for an enrolled user key.
+        a.catalog.participants.remove(&c.key.key_id);
+        a.credentials.push(ApiCredential {
+            token_hash: sha256(b"admin"),
+            credential_id: CredentialId::unchecked("admin-1"),
+            vaults: vec![vault_id()],
+            scopes: vec![Scope::Read, Scope::Administer],
+        });
+    }
+    let app = router(api.clone());
+    let enroll = |registration| serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration }).unwrap();
+
+    // Registration: a forged proof, and a rogue point under a copied proof,
+    // are refused before any validator registers anything.
+    let mut forged = u.registration.clone();
+    forged.proof.0[0] ^= 1;
+    let mut rogue = u.registration.clone();
+    rogue.user_point = Bytes(ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes().to_vec());
+    for bad in [forged, rogue] {
+        let (status, error) = call(&app, "POST", "/v1/users", "admin", Some(enroll(bad))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["code"], "INVALID_SIGNATURE", "{error}");
+    }
+    assert!(u.registry.validators.iter().all(|(p, _)| p.user_view(&u.network.key_id, &root).is_err()));
+    let (status, error) = call(&app, "POST", "/v1/users", "proposer", Some(enroll(u.registration.clone()))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only administer enrolls users: {error}");
+    let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(enroll(u.registration.clone()))).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let enrolled: EnrolledUser = serde_json::from_value(enrolled).unwrap();
+    assert_eq!(enrolled.key, c.key, "the enrolled descriptor is the wallet's key at X_u");
+    assert_eq!(enrolled.participant_id, user_pid);
+    assert!(u.registry.validators.iter().all(|(_, s)| s.loaded_key(&c.key.key_id) == Some(c.key.clone())));
+
+    // Passkey: an invalid key is refused, a P-256 key with exact origins is stored.
+    let registration = |key: Vec<u8>| {
+        serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(key), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] }).unwrap()
+    };
+    let path = format!("/v1/users/{root}/passkeys");
+    let (status, error) = call(&app, "POST", &path, "admin", Some(registration(vec![4; 65]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let (status, stored) = call(&app, "POST", &path, "admin", Some(registration(sec1))).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+
+    // The device holds a_u and runs the user side; the API relays it.
+    let view = serde_json::from_value::<EnrolledUser>(stored).unwrap().view;
+    let signer = oic_crypto_provider_frost_ed25519::user_share::FrostEd25519UserSigner::new(user_share(), view, Box::new(<rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(11))).unwrap();
+    let adapters = BTreeMap::from([(c.adapter.manifest().adapter_id, c.adapter.clone())]);
+    let verifier = oic_signer::PolicyVerifier::new(inst(), env_id(), user_roots(&world, c, &c.key), adapters).unwrap();
+    let endpoint = Arc::new(oic_service_coordinator::UserSignerEndpoint::new(signer, verifier, Arc::new(oic_one_time_state_ledger::InMemoryLedger::new()), None));
+    let approval = Arc::new(std::sync::Mutex::new(Approval::Missing));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let device = spawn_device(app.clone(), root.to_hex(), endpoint, approval.clone(), stop.clone());
+
+    let approved = |id: &'static str| {
+        let app = app.clone();
+        let intent = c.intent(id, (SOL / 10).into(), 10_000, ApprovalMode::ExactCandidate);
+        let world = &world;
+        async move {
+            // One idempotency key per intent (`call` reuses one for every request).
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/intents")
+                .header("authorization", "Bearer proposer")
+                .header("content-type", "application/json")
+                .header("idempotency-key", id)
+                .body(Body::from(serde_json::to_string(&intent).unwrap()))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let record: IntentRecord = serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
+            let grant = serde_json::to_value(world.exact_grant(&record.built, 0)).unwrap();
+            let (status, body) = call(&app, "POST", &format!("/v1/intents/{id}/approvals"), "approver", Some(grant)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            intent
+        }
+    };
+
+    // No passkey approval, then an approval of another statement: refused
+    // before release, nothing issued, nothing left reserved.
+    for (id, mode) in [("user-key-no-approval", Approval::Missing), ("user-key-replayed-approval", Approval::OtherStatement)] {
+        *approval.lock().unwrap() = mode;
+        let intent = approved(id).await;
+        let (status, error) = call(&app, "POST", &format!("/v1/intents/{id}/submit"), "proposer", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["code"], "INVALID_SIGNATURE", "{error}");
+        assert!(api.store.get(&intent.intent_id).unwrap().issuance.is_none());
+        assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+    }
+    assert!(c.nodes.iter().all(|n| n.events().iter().all(|e| !matches!(e, oic_signer::SignerEvent::ShareProduced { .. }))));
+
+    // With the passkey approval of exactly this session: user + 2-of-3 sign.
+    *approval.lock().unwrap() = Approval::Valid;
+    approved("user-key-approved").await;
+    let (status, signed) = call(&app, "POST", "/v1/intents/user-key-approved/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    device.await.unwrap();
+    let record: IntentRecord = serde_json::from_value(signed).unwrap();
+    let issuance = record.issuance.expect("issuance");
+    let message = issuance.envelope.body.native_signing_payloads[0].message_or_digest.clone();
+    let signature = ed25519_dalek::Signature::from_slice(&issuance.signed.signed.signed_bytes.as_slice()[1..65]).unwrap();
+    let x_u = ed25519_dalek::VerifyingKey::from_bytes(c.wallet.address.as_slice().try_into().unwrap()).unwrap();
+    x_u.verify_strict(message.as_slice(), &signature).unwrap();
+    let x_net = ed25519_dalek::VerifyingKey::from_bytes(u.network.public_key.bytes.as_slice().try_into().unwrap()).unwrap();
+    assert!(x_net.verify_strict(message.as_slice(), &signature).is_err());
+    assert_eq!(issuance.co_sign.expect("co-sign record").record.entries.len(), 2);
+    u.sol.sim.advance_slot().unwrap();
+    assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10);
 }

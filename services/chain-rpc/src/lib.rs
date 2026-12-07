@@ -16,17 +16,25 @@
 //! State that plainly anywhere these clients are demonstrated.
 //!
 //! How to use it: build an [`evm::EvmRpcConfig`] or [`solana::SolanaRpcConfig`]
-//! (`development(url)` for a local node), `connect`, enroll the client's
+//! (`development(url)` for a local node), or a [`bitcoin::BitcoinRpcConfig`]
+//! (`public(network)` for public signet or testnet4 over Esplora), `connect`, enroll the client's
 //! `profile()`, and pass the client to `Broadcaster::register_network` (it is
 //! a `ChainClient`) and to the reconciler (it is a `BlockSource`). Node
 //! failures surface as `StaleEvidence`, never as chain evidence.
 //!
 //! Tests: `tests/evm_anvil.rs` (anvil), `tests/evm_vault.rs` (an on-chain
 //! 2-of-3 quorum vault), `tests/evm_reconciler_live.rs` and
-//! `tests/solana_validator.rs` (`solana-test-validator`, FROST-signed). Each
-//! prints a skip notice and passes when its node binary is not installed;
-//! CI installs them and runs them for real.
+//! `tests/solana_validator.rs` (`solana-test-validator`, FROST-signed) each
+//! print a skip notice and pass when their node binary is not installed; CI
+//! installs them and runs them for real. `tests/bitcoin_esplora.rs` runs its
+//! offline checks by default; its live signet and testnet4 tests are
+//! `#[ignore]`d because they need the public internet.
+//!
+//! Verify: `cargo test -p oic-service-chain-rpc`, then
+//! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
 
+pub mod bitcoin;
 pub mod evm;
 pub mod jsonrpc;
+pub mod network;
 pub mod solana;

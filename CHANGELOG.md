@@ -44,6 +44,17 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   `#[ignore]`d in the default run and run in the new CI job "ECDSA
   user-share acceptance". See
   `docs/super-wallet-ecdsa-user-share.md`.
+- ECDSA super wallet user keys (cggmp24; not audited; never use with real
+  funds): call `Cggmp24Secp256k1Provider::with_user_state(path, key,
+  high_water)` to seal each validator's per-user state at rest; a restored
+  older copy is refused with `RecoveryRequired`. The coordinator signs
+  ECDSA user keys with `Cggmp24Secp256k1UserDriver` and
+  `Cggmp24UserSignerEndpoint` (the user plus exactly `t` validators).
+  Networked cores open them with the new `SessionControl::OpenUserRelay`,
+  and the coordinator relays the user's messages with `UserRelay` and
+  `SessionResult::ToUser`; signer-core refuses an ECDSA user key through
+  any other open. The "ECDSA user-share acceptance" CI job also runs the
+  networked test.
 - Signer network: a local emergency halt is signed by an administrator of
   the signer's own trust domain, not a separate operator key; `operator.pub`
   is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one

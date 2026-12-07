@@ -136,6 +136,47 @@ fn prepared_ipc_sessions_recheck_the_local_source_before_releasing_shares() {
     });
 }
 
+/// D2 refuses super wallet user keys at signer-core, deliberately (not
+/// audited; never use with real funds). D2 cores open sessions only after a
+/// finalized Release, which is already possible issuance, so a user's
+/// passkey approval and round-1 commitment would arrive after the point the
+/// D1 order puts them before (`pre_release`). `OpenFinalized` carries no
+/// user commitment, so a user-key open is refused (`ScopeMismatch`) even
+/// with a finalized Release in the core's own follower, and nothing is sent
+/// or released. See docs/signer-network.md, "Super wallet user keys in D2".
+///
+/// Verify: `cargo test -p oic-service-signer-core --test finalized d2_refuses`
+#[test]
+fn d2_refuses_a_super_wallet_user_key_open_even_after_a_finalized_release() {
+    use oic_crypto_provider::{user_key_descriptor, RootId, UserKeyId};
+    deterministic::Runner::default().start(|context| async move {
+        let contract = Contract::new();
+        let (_, released) = contract.logs(context.child("history")).await;
+        let (_source, receiver) = watch::channel(Some(released));
+        let harness = Harness::start(&contract, receiver, contract.pins()).unwrap();
+        let root = RootId::from_canonical_address("0x1111111111111111111111111111111111111111").unwrap();
+        let user = UserKeyId::new(root, SchemeId::Ed25519Pure);
+        // Under the roster's chain key, and under a network key the roster
+        // does not list: the user-key check runs before the committee
+        // lookup, so the second open would be PeerNotAdmitted without it.
+        for network_key_id in [None, Some(KeyId::unchecked("not-in-the-roster"))] {
+            let mut materials = oic_service_builder::signing_materials(&contract.fixture.built.package);
+            let mut network = materials.key.clone();
+            if let Some(id) = network_key_id {
+                network.key_id = id;
+            }
+            materials.key = user_key_descriptor(&network, &user, network.public_key.clone()).unwrap();
+            let mut body = contract.proof.envelope.clone();
+            body.key_id = materials.key.key_id.clone();
+            for index in 0..2 {
+                assert_eq!(harness.remote(index, "gateway").open_finalized(&body, &materials).unwrap_err().code, ErrorCode::ScopeMismatch);
+                assert!(harness.clients[index].outbound_at(0).unwrap().is_none());
+            }
+        }
+        harness.assert_no_release();
+    });
+}
+
 #[test]
 fn ipc_open_rejects_missing_source_and_wrong_pins() {
     deterministic::Runner::default().start(|context| async move {

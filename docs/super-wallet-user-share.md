@@ -184,7 +184,7 @@ The full flow runs in
 | # | Requirement | Where | Shown by test |
 |---|---|---|---|
 | 1 | Share secret: wallet signature asked twice, or passkey PRF with salt `H("SW/prf/v1" \|\| root_id)`; a hedged or threshold wallet is refused and offered PRF or delegation | `oic_crypto_provider::{ShareSecret, prf_salt, enrollment_message}`, `user_share::share_secret_from_ed25519_wallet` | `share_secret_sources_and_derivation`, `ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered`, `wallet_share_secret_refuses_differing_or_empty_signatures`, `enrollment_message_is_deterministic_eip4361_and_refuses_injection` |
-| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `ac1_same_share_secret_yields_an_identical_solana_address`, `root_id_and_prf_salt_match_an_independent_sha256` |
+| 2 | Derivation of `a_u`, `tau_u`, `root_id`, and `X_u = A_u + X_net + tau_u*G` | `RootId`, `UserShareKey::derive`, `FrostEd25519Provider::register_user` | `user_plus_any_three_of_five_validators_sign_for_the_user_address` (recomputes `X_u` independently), `ac1_same_share_secret_yields_an_identical_solana_address` (also `_aptos_`, `_sui_` and `_xrpl_address`, each against the chain adapter's `derive_address`), `root_id_and_prf_salt_match_an_independent_sha256` |
 | 3 | Registration with a Schnorr proof of knowledge bound to `root_id`, the curve, and `SW/register/v1` | `UserShareKey::register`, `UserRegistration::verify` | `ac3_registration_without_a_proof_of_knowledge_is_rejected` (refuses a missing proof and the rogue point `Y - X_net - tau*G`) |
 | 4 | Ad-hoc FROST, with `s'_j = w_j * (lambda'_j)^-1`, run by user + any t validators; neither side signs alone | `user_share::build_adhoc`, `FrostEd25519UserSigner` | all ten 3-of-5 subsets in `user_plus_any_three_of_five_validators_sign_for_the_user_address`; `ac4_user_plus_5_of_7_committee_sign_and_verify_strict_accepts`; `validators_alone_cannot_sign_for_the_user`; `user_alone_cannot_sign` |
 | 5 | `CryptoProvider` accepts a user party and a per-user key id; nonce records keyed by `(chain, account, nonce)`, also on the user side. Owner decision: bind once at the operation level, so fee bumps are allowed | trait change below; `NativeNonceSlot`, `UserParty::operation`; `InMemoryLedger`/`FileLedger::claim_native_nonce` | `fee_bump_of_the_same_operation_at_the_same_nonce_is_accepted_on_both_sides`, `the_same_operation_at_a_second_nonce_is_refused_on_both_sides`, `a_different_operation_at_a_claimed_nonce_is_refused_on_both_sides`, `native_nonce_slot_binds_one_operation_and_survives_reopen` |
@@ -196,14 +196,68 @@ The full flow runs in
 | 11 | Recovery after losing the user's factor, without escrow: a backup (second wallet or passkey PRF) enrolled at enrollment; `a_u - a_backup` pre-dealt t-of-n with commitments, sealed so the quorum (or the company plus the quorum) cannot use it; activated only by a fresh proof from the backup bound to `root_id` and `SW/recover/v1`; the old point is refused and the address kept | `UserShareKey::{backup_deal, sign_backup_request, backup_unseal_mask}`, `register_user_with_recovery`, `request_/complete_backup_recovery`, `recover_statement`, `UserKeyView::backup` | `ac31_backup_recovery_waits_for_the_longer_delay_and_keeps_the_address`, `ac31_backup_recovery_is_refused_without_the_backup_factors_proof` |
 | 12 | Exit authority order (owner ruling): `W` primary, at once or after its delay; the backup only after a strictly longer delay, cancellable by `W`; the record names both holders; defaults 24 h and 7 days | `ExitAuthority` (`Default`, `check`), `accept_user_deal_at`, `complete_user_rotation`, `cancel_backup_recovery`, `UserKeyView::pending_rotation` | `ac31_first_committed_rotation_wins_and_a_concurrent_second_is_refused`, `ac31_w_cancels_a_pending_backup_recovery_during_the_veto_delay`, `ac31_backup_delay_must_be_strictly_longer_than_the_primary_delay`, `ac31_exit_authority_orders_the_primary_before_a_strictly_slower_backup` |
 | 13 | Signer, coordinator and signer-net call `start_user_signing_session` for user keys (`sw-user-key/<scheme>/<root>`, user party `sw-user:<root>`) | `user_key_descriptor`, `Signer::load_user_key`, `oic_signer::user_party`, `FrostEd25519UserDriver`, `UserSignerEndpoint`, `SessionControl::OpenUser` | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`, `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` |
-| 14 | No route signs a user key without the user side and its passkey approval | user check in `Signer` step 1, `FrostEd25519UserDriver::check_participants`, `UserSignerEndpoint` + `PasskeyPrompt`, signer-core refuses `Open`/`OpenFinalized` for user keys | the four `ac05_*` tests below |
+| 14 | No route signs a user key without the user side and its passkey approval | user check in `Signer` step 1, `FrostEd25519UserDriver::check_participants`, `UserSignerEndpoint` + `PasskeyPrompt`, the API's `UserDesk` (verifies the device's passkey assertion with `oic-webauthn`), signer-core refuses `Open`/`OpenFinalized` for user keys | the four `ac05_*` tests below, `user_key_enrollment_passkey_and_device_signing_over_http`, `d2_refuses_a_super_wallet_user_key_open_even_after_a_finalized_release` |
 | 15 | `CoSignRecord` attestations recorded per issuance | `Issuance::co_sign` (`UserCoSign`) | both `ac04_*` tests verify it against the identity keys |
-| 16 | Per-user validator state sealed at rest, reloaded on restart, resharded on a committee change, fenced against rollback | `FrostEd25519Provider::with_user_state` (oic-at-rest, `ExternalHighWater`) | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart`, `ac20_restored_older_user_state_is_refused`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart`, `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` |
+| 16 | Per-user validator state sealed at rest, reloaded on restart, resharded on a committee change, fenced against rollback | `FrostEd25519Provider::with_user_state` (oic-at-rest, `ExternalHighWater`); `oic-node` cores (`corerun::provider`) | `ac20_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart`, `ac20_restored_older_user_state_is_refused`, `ac26_committee_change_reshares_into_sealed_state_that_survives_a_restart`, `ac20_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback`, `users_registered_offline_are_loaded_by_every_core_at_start` |
 | 17 | Golden vectors for `root_id`, PRF salt, `a_u`, `tau_u` (and `A_u`, `tau_u*G`, `X_u`) | `tests/golden-vectors/vectors/super-wallet.json` | `super_wallet_vectors_match_an_independent_derivation` |
 
 ## How the user share is wired into signing
 
 Not audited; never use with real funds.
+
+### Over the HTTP API (`services/api`)
+
+1. Give the API a `UserDesk` (`UserDesk::new(store, registry, reply_timeout)`)
+   in `Api::users`, and the same `Arc` to its coordinator with
+   `SigningCoordinator::with_user_endpoints`. `registry` is your
+   `UserRegistry`: it calls `register_user` on every validator of the
+   network key and then `Signer::load_user_key`.
+2. `POST /v1/users` (administer on every vault) with
+   `{ network_key_id, registration }`, where `registration` comes from
+   `key.register(&root_id, rng)`. The API checks the proof of knowledge
+   first and refuses a missing or wrong proof, or a rogue point under a
+   copied proof (403 `INVALID_SIGNATURE`), before any validator is called.
+   The reply holds `key`, the user key descriptor at `X_u`: enroll a wallet
+   with it (`POST /v1/vaults/{id}/wallets`) and list `sw-user:<root>` after
+   at least `t` validators in the key's participant set.
+3. `POST /v1/users/{root}/passkeys` with the passkey's SEC1 P-256 key, RP id
+   and exact origins (checked with `oic-webauthn`; 400 when invalid, 409
+   when another one is already registered).
+4. Submit the intent as usual. The API never holds `a_u`. The user's device
+   polls `GET /v1/users/{root}/sessions` (a bearer with `submit` on the
+   wallet's vault) and answers each step with
+   `POST /v1/users/{root}/sessions/{session}`:
+   - `open`: run the user side (a `UserSignerEndpoint` around the
+     `FrostEd25519UserSigner`), and answer `opened` with the round-1
+     message and a passkey assertion over the step's `statement`. The API
+     verifies the assertion itself with `oic-webauthn` and refuses a missing
+     assertion, or one over another statement, before release (403
+     `INVALID_SIGNATURE`): nothing is issued and the reservation is returned.
+   - `release`: feed the messages, release, and answer `released` with the
+     share.
+   - `abort`: answer `aborted`.
+
+Verify: `cargo test -p oic-service-api --test http_flow user_key`
+
+### On `oic-node` (development topology)
+
+1. Run `oic-node ceremony --base <dir>` to generate the network key.
+2. Stop the three signers and run
+   `oic-node register-user --base <dir> --registration <registration.json>`.
+   It refuses a registration whose proof does not verify, registers it with
+   every signer's sealed per-user state, checks that all three return the
+   same view, prints the view, and enrolls the user key descriptor.
+3. Start the signers again. Each core reloads `<node dir>/user-state` (sealed
+   with the node's at-rest key, fenced by a high-water mark kept beside the
+   ledger witness, outside the node directory), loads the network key and
+   then every registered user key before the ceremony store is scanned, and
+   serves user-key sessions over `SessionControl::OpenUser`. Its co-sign
+   identity key is its `peer.key`, so the roster's participant keys verify
+   its attestations.
+
+Verify: `cargo test -p oic-service-node-runner users`
+
+### Inside the services
 
 1. **Key.** A validator loads the network key as before, then
    `Signer::load_user_key(network_key_id, &UserKeyId)`. The descriptor is
@@ -246,9 +300,12 @@ Not audited; never use with real funds.
 
 | AC | Test | Command |
 |---|---|---|
+| AC1 (Solana, Aptos, Sui, XRPL) | `ac1_same_share_secret_yields_an_identical_solana_address`, `ac1_same_share_secret_yields_an_identical_aptos_address`, `ac1_same_share_secret_yields_an_identical_sui_address`, `ac1_same_share_secret_yields_an_identical_xrpl_address` | `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share ac1_` |
 | AC4 (in process, 5-of-7) | `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process` | `cargo test -p oic-service-coordinator --test user_share` |
-| AC4 (networked, 2-of-3: the harness runs three signer cores) | `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
-| AC5 (api) | `ac05_api_submit_never_signs_a_user_key_without_the_user_side` | `cargo test -p oic-service-api --test http_flow ac05` |
+| AC4 (networked, user + 2-of-3 core processes) | `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
+| AC4 (networked, user + 5-of-7 core processes; about 70 s, CI job "Topology qualification") | `ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04_user_plus_five_of_seven -- --ignored` |
+| AC3 (api) | `user_key_enrollment_passkey_and_device_signing_over_http` (forged proof and rogue point refused by `POST /v1/users`) | `cargo test -p oic-service-api --test http_flow user_key` |
+| AC5 (api) | `ac05_api_submit_never_signs_a_user_key_without_the_user_side`; `user_key_enrollment_passkey_and_device_signing_over_http` (no passkey assertion, or one over another statement, refused before release) | `cargo test -p oic-service-api --test http_flow user_key` |
 | AC5 (coordinator) | `ac05_coordinator_refuses_a_user_key_job_without_the_user_party`, `ac05_user_key_job_without_the_passkey_approval_aborts_before_issuance` | `cargo test -p oic-service-coordinator --test user_share` |
 | AC5 (signer) | `ac05_signer_refuses_a_reserved_user_key_envelope_without_the_user_party` | same |
 | AC5 (signer-core over signer-net) | refusal of `Open` inside `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address` | `cargo test -p oic-service-signer-net --test network ac04` |
@@ -301,8 +358,9 @@ The tests are:
 - `crates/one-time-state-ledger/tests/ledger.rs`:
   `native_nonce_slot_binds_one_operation_and_survives_reopen`. It checks
   the in-memory ledger and the file ledger, including after a reopen.
-- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 36 end-to-end
-  tests. Names starting `acNN_` trace ETO acceptance criteria; AC4, AC6/AC26
+- `crates/crypto-provider-frost-ed25519/tests/user_share.rs`: 41 end-to-end
+  tests. Names starting `acNN_` trace ETO acceptance criteria; AC1 covers
+  the Solana, Aptos, Sui and XRPL addresses of `X_u`; AC4, AC6/AC26
   and AC7 run at the real committee sizes 5-of-7 and 5-of-9. They include
   the sealed-state restart (also for backup, pending rotation and revoked
   agent state), rollback and committee-change tests.
@@ -311,8 +369,16 @@ The tests are:
   operation-level slot binding against a forked authority).
 - `services/signer-net/tests/network.rs`:
   `ac04_user_plus_two_signer_core_processes_sign_for_the_user_address`.
+- `services/signer-net/tests/network.rs`:
+  `ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address`
+  (`#[ignore]`; seven core processes).
 - `services/api/tests/http_flow.rs`:
-  `ac05_api_submit_never_signs_a_user_key_without_the_user_side`.
+  `ac05_api_submit_never_signs_a_user_key_without_the_user_side` and
+  `user_key_enrollment_passkey_and_device_signing_over_http`.
+- `services/node-runner` (unit test in `src/users.rs`):
+  `users_registered_offline_are_loaded_by_every_core_at_start`.
+- `services/signer-core/tests/finalized.rs`:
+  `d2_refuses_a_super_wallet_user_key_open_even_after_a_finalized_release`.
 - `tests/golden-vectors`: `super-wallet.json` and
   `super_wallet_vectors_match_an_independent_derivation`. Each nonce rule is shown on each side separately: once with a user
   client that lost its records, and once with validators that lost theirs.
@@ -399,8 +465,8 @@ a wrong mask then fails the unsealed-share check with the same error.
   detects a restored older copy only when the `ExternalHighWater` mark lives
   outside the storage that is rolled back (as for the fenced ledger).
   Rolling back the file and its mark together is not detected locally.
-  `oic-node` does not yet configure `with_user_state` for its cores; the
-  signer-net test harness and the coordinator tests do.
+  `oic-node` keeps the mark beside its ledger witness, outside the node
+  directory.
 - **Agent capability lifecycle.** Lowering and revoking need the backup
   factor, so a user with no backup still cannot change an agent's cap. A
   cap persists across rotation; only a backup recovery clears it. A lowered
@@ -434,23 +500,30 @@ a wrong mask then fails the unsealed-share check with the same error.
   escrow withdrawal exist for FROST Ed25519 only. The cggmp24 backend has
   no user share yet (see `docs/super-wallet-ecdsa-findings.md`).
 - **Wiring limits.**
-  - The HTTP API (`services/api`) has no user endpoint and no route that
-    carries a passkey assertion, so it refuses every user-key submit (test
-    `ac05_api_submit_never_signs_a_user_key_without_the_user_side`). User-key
-    signing runs through a coordinator built with a `UserSignerEndpoint`.
-  - The networked test runs user + 2-of-3, because the signer-net harness
-    has three signer cores; 5-of-7 runs in process only.
-  - The D2 (finalized) path refuses user keys at signer-core; a finalized
-    `OpenUser` is not built.
-  - `user_key_descriptor` and the registration are enrolled by the
-    administrative quorum outside these tests; `oic-node` does not yet
-    register users or call `load_user_key`.
+  - The API's `UserDesk` keeps pending device steps in memory. A step that
+    is not answered within `reply_timeout` refuses the job
+    (`ApprovalRequired`; at `open` nothing is issued and the reservation is
+    returned). Pending steps do not survive an API restart; the intent is
+    then left dispatching, as after any interrupted submit. The device reaches the API by bearer-authenticated polling;
+    a push channel to the device is open. `UserRegistry` is a trait: a
+    deployment supplies the transport to its validators, and the API
+    trusts its answers only when every validator returns the same view.
+  - Without a desk, `/v1/users` routes answer `UnsupportedCapability` and a
+    user-key submit is refused as before (`ac05_*`).
+  - D2 refuses user keys on purpose (`docs/signer-network.md`, "Super wallet
+    user keys in D2"): a D2 user approval would come after the finalized
+    Release. Supporting them needs the approval and commitment ordered into
+    the finalized reservation.
+  - `oic-node register-user` needs the signers stopped, and the development
+    admins enroll the user key from `admin-ceremony/`, as for the chain key.
+    The `oic-node` topology runs three signers; user + 5-of-7 over real
+    processes runs in the signer-net harness.
   - A user session's replay slot comes from exactly one adapter resource;
     transactions that claim several resources (for example several Bitcoin
     inputs) are refused for user keys.
   - The user party does not check the release receipt; the validators do,
     and its share alone signs nothing.
-  - No API route exposes the backup, exit authority or agent change
-    calls.
+  - No API route exposes rotation, escrow, backup, exit authority or agent
+    change calls; only enrollment, the passkey and signing.
 - **Share-to-stake mapping** and the record format for ETO attestations are
   ETO open question 6.
