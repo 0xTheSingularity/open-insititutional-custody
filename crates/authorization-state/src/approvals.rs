@@ -181,6 +181,8 @@ pub(crate) fn approve(
     if state.freeze.blocking(&intent.vault_id).is_some() {
         return Err(OicError::new(ErrorCode::Frozen, "approval scope is frozen"));
     }
+    // Screening runs before approvals count; a failed check is final.
+    crate::checks::require_checks(state, policy, &intent.intent_id, &intent.vault_id)?;
     let credentials: Vec<_> = approvals.credentials.values().filter_map(|r| r.credential.clone()).collect();
     let sign_count = verify_grant_counter(&grant, &credentials, now)?;
     let record = &approvals.credentials[&body.approver_credential_id];

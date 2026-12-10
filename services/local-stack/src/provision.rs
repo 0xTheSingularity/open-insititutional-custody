@@ -300,7 +300,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+            allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
         })
         .collect();
     let mut policy = PolicyBundle {
@@ -315,6 +315,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(&admin_keys, policy_hash(&policy)?);

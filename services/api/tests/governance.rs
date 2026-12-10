@@ -89,6 +89,7 @@ fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuth
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
         users: None,
+        checks: PreSignChecks::default(),
     })
 }
 

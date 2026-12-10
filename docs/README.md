@@ -14,6 +14,7 @@ Use [core concepts](concepts.md) when a custody term is unfamiliar.
 | Run the custody demo as a check in CI | [Custody check in CI](custody-check.md) |
 | Bootstrap and restart a development HTTP custody stack | [Local simulator stack](local-stack.md) |
 | Set up local approval trust and credentials | [Approval client](approval-client.md) |
+| Screen destinations before approval and require an automated co-signer (not audited) | [Screening and co-signer](screening-and-cosigner.md) |
 | Exercise D1 signing and D2 consensus over Commonware | [Signer network](signer-network.md) |
 | Keep sealing keys in a PKCS#11 token and require TEE attestation (opt-in, not audited) | [HSM key protection and TEE attestation](hsm-and-tee.md) |
 | See which RFC 0001 acceptance scenarios have tests | [Acceptance test coverage](acceptance-coverage.md) |

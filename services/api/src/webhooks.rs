@@ -96,7 +96,7 @@ pub fn event_kind_name(kind: &LifecycleEventKind) -> String {
     }
 }
 
-fn valid_url(url: &str) -> bool {
+pub(crate) fn valid_url(url: &str) -> bool {
     let rest = if let Some(r) = url.strip_prefix("https://") {
         r
     } else if let Some(r) = url.strip_prefix("http://") {

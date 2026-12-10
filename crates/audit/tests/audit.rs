@@ -407,6 +407,7 @@ fn policy(epoch: u64) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
@@ -484,6 +485,17 @@ fn authority_event_mapping_covers_every_variant() {
             },
             "authority.observed",
             vec!["candidate", "operation_family"],
+        ),
+        (
+            AuthorityEvent::CheckRecorded {
+                intent_id: IntentId::unchecked("intent-1"),
+                kind: oic_authorization_state::CheckKind::Screening,
+                outcome: oic_authorization_state::CheckOutcome::Fail,
+                detail: "deny-list".into(),
+                commit_sequence: 7,
+            },
+            "authority.check_recorded",
+            vec!["intent"],
         ),
     ];
     for (ev, action, keys) in cases {

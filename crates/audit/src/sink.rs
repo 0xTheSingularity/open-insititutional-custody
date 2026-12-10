@@ -65,7 +65,7 @@ fn abort_text(r: &AbortReason) -> &'static str {
 ///   `authority.policy_activated`, `authority.policy_scheduled`,
 ///   `authority.policy_schedule_discarded`, `authority.reserved`, `authority.released`,
 ///   `authority.frozen`, `authority.unfrozen`, `authority.aborted`,
-///   `authority.observed`).
+///   `authority.observed`, `authority.check_recorded`).
 /// * `object_commitments` always contains `authority_event` (commitment to
 ///   the full event) plus one entry per named object: `policy` (the policy
 ///   hash itself), `reservation`, `issuance`, `freeze_scope`,
@@ -137,6 +137,13 @@ pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<
             c.insert("operation_family".to_string(), object_commitment("operation_family", family_id.as_str())?);
             c.insert("candidate".to_string(), object_commitment("candidate", candidate_id.as_str())?);
             ("authority.observed", format!("commit_sequence={commit_sequence} family_id={family_id} candidate_id={candidate_id} lifecycle={lifecycle:?}"))
+        }
+        AuthorityEvent::CheckRecorded { intent_id, kind, outcome, detail, commit_sequence } => {
+            c.insert("intent".to_string(), object_commitment("intent", intent_id.as_str())?);
+            (
+                "authority.check_recorded",
+                format!("commit_sequence={commit_sequence} intent_id={intent_id} kind={kind:?} outcome={outcome:?} detail={detail:?}"),
+            )
         }
     };
     if epoch.is_none() {

@@ -415,6 +415,7 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             clock,
             users: None,
+            checks: oic_service_api::PreSignChecks::from_env()?,
         });
         protect_files(state)?;
         Ok(Arc::new(Self {
