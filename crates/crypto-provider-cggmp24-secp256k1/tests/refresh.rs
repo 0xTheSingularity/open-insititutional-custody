@@ -161,6 +161,16 @@ fn aborted_refresh_resumes_from_its_staged_share() {
     for v in n.by_name(&["v1", "v2"]) {
         v.install_refresh(&n.key_id, Epoch(2)).unwrap();
     }
+    // Review finding on #90: had v3 aborted instead, the freeze lifts and a
+    // rotation lands; resuming its older staged blob would undo that
+    // rotation, so the install refuses and the output stays staged.
+    let v3 = &n.vs[2];
+    assert!(v3.abort_refresh(&n.key_id));
+    v3.accept_user_deal(&n.key_id, &deal.public, &deal.shares[&pid("v3")]).unwrap();
+    v3.resume_refresh(&descriptor, &staged[&pid("v3")].1).unwrap();
+    assert_eq!(v3.install_refresh(&n.key_id, Epoch(2)).unwrap_err().code, ErrorCode::ResourceConflict);
+    assert_eq!(v3.staged_refresh(&n.key_id), Some(descriptor.clone()));
+
     let restarted = provider(EVM, "v3", 1_202);
     restarted.load_share(&n.dkg.descriptor, &pid("v3"), &n.dkg.sealed_shares[2].1).unwrap();
     // A blob sealed for another participant does not open here.

@@ -1366,6 +1366,10 @@ fn mine<'a>(d: &'a ReshareDeal, me: &ParticipantId) -> OicResult<&'a ReshareShar
 /// address key, retired points (sorted) and addend commitment.
 pub(crate) type UserState = (RootId, Bytes, Bytes, Vec<Bytes>, Vec<Bytes>);
 
+fn user_state(root: &RootId, r: &UserRecord) -> UserState {
+    (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone())
+}
+
 impl ReshareUser {
     fn state(&self) -> UserState {
         (self.root_id, self.user_point.clone(), self.address_key.clone(), self.retired.clone(), self.old_addend_commitment.clone())
@@ -1624,6 +1628,7 @@ impl Cggmp24Secp256k1Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.require_loaded_epoch(key_id, key_epoch)?;
         let record = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let s = Session { generation: signer_generation, roster, record_id: record.record_id, ..prepared.session };
         crate::launch(&self.participant, &self.rng, &self.live, &mut sessions, session_id, s, prepared.eid, prepared.i, prepared.indexes, prepared.share, prepared.digest)
@@ -1896,16 +1901,32 @@ impl Cggmp24Secp256k1Provider {
     /// would be undone by installing the reshared records. An instance
     /// without records for the key (a new member) has nothing to compare.
     pub(crate) fn check_user_snapshot(&self, key_id: &KeyId, snapshot: &[UserState]) -> OicResult<()> {
-        let users = self.users.lock();
-        let local: Vec<UserState> = users
-            .iter()
-            .filter(|((k, _), _)| k == key_id)
-            .map(|((_, root), r)| (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone()))
-            .collect();
+        let local = self.local_user_states(key_id);
         if !local.is_empty() && local != snapshot {
             return Err(OicError::resource_conflict("this instance's user records changed since the reshare deals; deal again"));
         }
         Ok(())
+    }
+
+    /// Before installing a staged refresh: refuse (`ResourceConflict`) when
+    /// this instance's user records under `key_id` are neither the state the
+    /// refresh re-shared (`snapshot`) nor the refreshed records themselves
+    /// (`staged`, already sealed by an install that stopped before it
+    /// loaded the share). The freeze lives in memory, so after an abort or a
+    /// restart a registration or rotation can land first, and installing
+    /// would undo it.
+    pub(crate) fn check_refresh_users(&self, key_id: &KeyId, snapshot: &[UserState], staged: &[(RootId, UserRecord)]) -> OicResult<()> {
+        let local = self.local_user_states(key_id);
+        let mut refreshed: Vec<UserState> = staged.iter().map(|(root, r)| user_state(root, r)).collect();
+        refreshed.sort_by_key(|u| u.0);
+        if local.is_empty() || local == snapshot || local == refreshed {
+            return Ok(());
+        }
+        Err(OicError::resource_conflict("this instance's user records changed since the refresh deals; abort it and refresh again"))
+    }
+
+    fn local_user_states(&self, key_id: &KeyId) -> Vec<UserState> {
+        self.users.lock().iter().filter(|((k, _), _)| k == key_id).map(|((_, root), r)| user_state(root, r)).collect()
     }
 
     /// Erase a network key's share and every per-user record for it from

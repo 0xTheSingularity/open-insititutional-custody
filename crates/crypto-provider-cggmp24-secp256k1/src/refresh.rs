@@ -75,7 +75,7 @@
 //!
 //! Verify: `cargo test --locked -p oic-crypto-provider-cggmp24-secp256k1 --test refresh`
 
-use crate::user_share::{records_from_staged, staged_users, NetworkPublic, ReshareDeal, StagedUser, UserRecord};
+use crate::user_share::{records_from_staged, staged_users, NetworkPublic, ReshareDeal, StagedUser, UserRecord, UserState};
 use crate::wire::Suite;
 use crate::{drive_ceremony_outputs, not_found, wire, CeremonyMessage, Cggmp24Secp256k1Provider, Primes};
 use cggmp24::KeyShare;
@@ -96,6 +96,9 @@ pub(crate) struct Staged {
     users: Vec<(RootId, UserRecord)>,
     /// The key epoch the refresh re-shared.
     source: Epoch,
+    /// This instance's user state the deals re-shared, checked again at
+    /// install (see [`Cggmp24Secp256k1Provider::check_refresh_users`]).
+    snapshot: Vec<UserState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +108,8 @@ struct StagedPlain {
     /// `serde_json` of the cggmp24 key share.
     key_share: Bytes,
     users: Vec<StagedUser>,
+    /// The user state the refresh re-shared (see `Staged::snapshot`).
+    source_users: Vec<UserState>,
 }
 
 impl Drop for StagedPlain {
@@ -170,14 +175,19 @@ impl Cggmp24Secp256k1Provider {
 
     /// Called by the finished step of a refresh ceremony, under the
     /// ceremonies lock: keep the output staged and return it sealed.
-    pub(crate) fn stage_output(&self, descriptor: KeyDescriptor, share: KeyShare<Suite>, users: Vec<(RootId, UserRecord)>, source: Epoch) -> OicResult<(KeyDescriptor, Bytes)> {
-        let plain = StagedPlain { format: STAGED_FORMAT.into(), source_epoch: source, key_share: wire::encode(&share)?, users: staged_users(&users) };
+    pub(crate) fn stage_output(&self, descriptor: KeyDescriptor, share: KeyShare<Suite>, users: Vec<(RootId, UserRecord)>, source: Epoch, snapshot: Vec<UserState>) -> OicResult<(KeyDescriptor, Bytes)> {
+        let plain = StagedPlain { format: STAGED_FORMAT.into(), source_epoch: source, key_share: wire::encode(&share)?, users: staged_users(&users), source_users: snapshot.clone() };
         let bytes = Zeroizing::new(canonical_bytes(&plain)?);
+        // A blob `resume_refresh` could not decode would be no recovery
+        // artifact at all: refuse to stage it.
+        if from_canonical_bytes::<StagedPlain>(&bytes).is_err() {
+            return Err(OicError::resource_conflict("the staged refresh would exceed the canonical decoder's limits; not staged"));
+        }
         let sealed = {
             let mut rng = self.rng.lock();
             Bytes(crate::seal::seal(&self.sealing, &mut **rng, &self.seal_ctx(&descriptor.key_id, descriptor.key_epoch, &self.participant), &bytes)?)
         };
-        self.staged.lock().insert(descriptor.key_id.clone(), Staged { descriptor: descriptor.clone(), share, users, source });
+        self.staged.lock().insert(descriptor.key_id.clone(), Staged { descriptor: descriptor.clone(), share, users, source, snapshot });
         Ok((descriptor, sealed))
     }
 
@@ -196,8 +206,10 @@ impl Cggmp24Secp256k1Provider {
     /// Call it only once every member reported the same descriptor. Refuses
     /// (`NotFound`) when nothing is staged at `epoch`, and
     /// (`ResourceConflict`) when the loaded epoch is not the one the refresh
-    /// re-shared (abort the refresh and run a new one); the output stays
-    /// staged in that case.
+    /// re-shared, or when this instance's user records changed since the
+    /// deals (a registration or rotation accepted after an abort or a
+    /// restart, which installing would undo): abort the refresh and run a
+    /// new one; the output stays staged in that case.
     pub fn install_refresh(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<Bytes> {
         // Lock order: ceremonies (user changes take it too), then the rest.
         let _ceremonies = self.ceremonies.lock();
@@ -214,6 +226,7 @@ impl Cggmp24Secp256k1Provider {
             }
             _ => {}
         }
+        self.check_refresh_users(key_id, &s.snapshot, &s.users)?;
         let sealed = self.seal_share(&s.descriptor, &s.share)?;
         self.check_install(&s.descriptor, &s.share)?;
         // The user records are sealed first; if that write fails, nothing
@@ -250,7 +263,7 @@ impl Cggmp24Secp256k1Provider {
         if ceremonies.contains_key(&descriptor.key_id) || pending.contains_key(&descriptor.key_id) {
             return Err(OicError::resource_conflict(format!("a ceremony or a staged refresh of {} exists here", descriptor.key_id)));
         }
-        pending.insert(descriptor.key_id.clone(), Staged { descriptor: descriptor.clone(), share, users, source: staged.source_epoch });
+        pending.insert(descriptor.key_id.clone(), Staged { descriptor: descriptor.clone(), share, users, source: staged.source_epoch, snapshot: staged.source_users.clone() });
         Ok(())
     }
 

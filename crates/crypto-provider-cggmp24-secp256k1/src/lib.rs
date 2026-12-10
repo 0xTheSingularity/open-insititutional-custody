@@ -620,6 +620,7 @@ fn launch(
 
 /// Start only the aux phase of a ceremony whose key share `core` already
 /// exists (a reshare), and register it so `dkg_receive` finishes it.
+#[allow(clippy::too_many_arguments)]
 fn start_aux_ceremony(
     provider: &Cggmp24Secp256k1Provider,
     ceremony: &KeygenCeremony,
@@ -919,11 +920,25 @@ impl Cggmp24Secp256k1Provider {
         check_epoch_floor(&floors, descriptor, &material)?;
         floors.insert(key_id.clone(), (descriptor.key_epoch, material));
         // A newer epoch retires the older one: its open sessions end here.
-        for s in self.sessions.lock().values_mut().filter(|s| s.key_id == *key_id && s.key_epoch < descriptor.key_epoch) {
+        // The key is replaced under the sessions lock, and session starts
+        // recheck the epoch under it (`require_loaded_epoch`), so no session
+        // copied before this point registers afterwards.
+        let mut sessions = self.sessions.lock();
+        for s in sessions.values_mut().filter(|s| s.key_id == *key_id && s.key_epoch < descriptor.key_epoch) {
             s.abort(format!("key {key_id} moved to epoch {}", descriptor.key_epoch.0));
         }
         self.keys.lock().insert(key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok(())
+    }
+
+    /// Refuse (`ResourceConflict`) a session start whose copied key epoch is
+    /// no longer the loaded one. Call it holding the sessions lock, which
+    /// [`Self::install`] and `erase_key` also hold while they change keys.
+    pub(crate) fn require_loaded_epoch(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        match self.keys.lock().get(key_id) {
+            Some(k) if k.descriptor.key_epoch == epoch => Ok(()),
+            _ => Err(OicError::resource_conflict(format!("key {key_id} left epoch {} while the session started", epoch.0))),
+        }
     }
 
     /// [`Self::install`]'s checks without installing, so a caller can seal
@@ -1109,7 +1124,8 @@ impl Cggmp24Secp256k1Provider {
             self.check_user_snapshot(&descriptor.key_id, snapshot)?;
         }
         if let Some(source) = c.stage {
-            return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source);
+            let snapshot = c.reshare_snapshot.take().unwrap_or_default();
+            return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source, snapshot);
         }
         let sealed = self.seal_share(&descriptor, &share)?;
         self.check_install(&descriptor, &share)?;
@@ -1368,6 +1384,7 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.require_loaded_epoch(key_id, descriptor.key_epoch)?;
         let eid = wire::signing_execution_id(session_id, key_id, descriptor.key_epoch, participants, &payload.message_or_digest)?;
         let record = ledger.allocate(key_id, descriptor.key_epoch, signer_generation, session_id)?;
         let s = Session {

@@ -214,7 +214,8 @@ Questions for the review:
 | Freeze | (automatic) | From `refresh_start` until install or abort, user registrations, rotations and reshares under the key fail with `ResourceConflict`. The old epoch keeps signing |
 | Install | `install_refresh(key, epoch)` once every member reports the same descriptor | Seals the user records to the per-user state file (when `with_user_state` is set; a failed write installs nothing and keeps the output staged), installs the share and user records, aborts open sessions of older epochs, retires the old epoch and returns the share sealed in the ordinary format |
 | Abort | `abort_refresh(key)` | Drops a running refresh or a staged output and lifts the freeze |
-| Resume | after a restart: `load_share` of the old epoch, then `resume_refresh(descriptor, staged_blob)` and `install_refresh` | A member that stopped after staging joins the members that already moved |
+| Resume | after a restart: `load_share` of the old epoch, then `resume_refresh(descriptor, staged_blob)` and `install_refresh` | A member that stopped after staging joins the members that already moved. The blob records the user state the refresh re-shared; the install refuses (`ResourceConflict`) when the member's user records have changed since (a registration or rotation after an abort or restart), so it never undoes them. A blob the decoder could not read back is refused at staging |
+| Session start | (every signing session) | Rechecks the loaded epoch under the sessions lock, which the install holds while it swaps the key, so a session started during an install never signs with the retired share |
 | Epoch binding | (every install) | Records the newest epoch and a hash of its share material: an older epoch, or other material at the newest epoch, is refused with `ResourceConflict`; an exact reload is accepted |
 
 `staged_refresh(key)` reports the staged descriptor. `run_refresh` runs the
