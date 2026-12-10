@@ -117,8 +117,8 @@ jobs:
 
   # Public test networks over the internet: Bitcoin signet and testnet4
   # through mempool.space (read-only plus a broadcast the node must reject),
-  # and the XRPL testnet, whose captcha-free faucet funds a fresh FROST
-  # wallet for a real payment on every run. Mainnet is refused by the clients unless
+  # and the XRPL testnet and Aptos devnet, whose captcha-free faucets fund a
+  # fresh FROST wallet for a real payment on every run. Mainnet is refused by the clients unless
   # mainnet_enabled is set, which nothing in CI does.
   public-testnets:
     name: Public testnets (live)
@@ -132,3 +132,5 @@ jobs:
       run: cargo test -p oic-service-chain-rpc --test public_testnets --locked -- --ignored --test-threads 1
     - name: XRPL testnet (rippled, faucet-funded FROST payment)
       run: cargo test -p oic-service-chain-rpc --test xrpl_testnet --locked -- --include-ignored --test-threads 1 --nocapture
+    - name: Aptos devnet (fullnode REST and indexer, faucet-funded FROST transfer)
+      run: cargo test -p oic-service-chain-rpc --test aptos_devnet --locked -- --include-ignored --test-threads 1 --nocapture

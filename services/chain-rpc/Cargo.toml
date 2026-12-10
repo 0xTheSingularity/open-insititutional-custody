@@ -13,6 +13,7 @@ oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-adapter-bitcoin = { workspace = true }
 oic-adapter-xrpl = { workspace = true }
+oic-adapter-aptos = { workspace = true }
 oic-chain-simulator = { workspace = true }
 oic-service-broadcaster = { workspace = true }
 oic-service-reconciler = { workspace = true }

@@ -57,6 +57,7 @@ pub struct ChainEffect {
 }
 
 /// One canonical block (or slot or ledger) as a [`BlockSource`] returns it.
+#[derive(Clone, Debug)]
 pub struct IndexedBlock {
     /// Height and hash of the block.
     pub state: StateReference,

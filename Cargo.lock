@@ -5156,6 +5156,7 @@ dependencies = [
  "hex",
  "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-aptos",
  "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",

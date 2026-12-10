@@ -32,6 +32,14 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Aptos on a public network (not audited; never use with real funds):
+  `oic_service_chain_rpc::aptos::AptosRpcClient` reads evidence from and
+  submits to an Aptos fullnode's REST API, and finds deposits through the
+  indexer GraphQL API for the addresses passed to `watch`. Mainnet (chain id
+  1) is refused unless `mainnet_enabled` is on. A FROST 2-of-3 wallet funded
+  by the devnet faucet pays a fresh account to `FinalizedSuccess` and
+  reconciles in `tests/aptos_devnet.rs`, which the "Public testnets (live)"
+  CI job runs. `IndexedBlock` now derives `Clone` and `Debug`.
 - Bitcoin Taproot (not audited; never use with real funds): a threshold
   BIP340 backend, `oic-crypto-provider-frost-secp256k1-tr`
   (`FrostTaprootProvider`, over `frost-secp256k1-tr` 2.2.0) on its own
