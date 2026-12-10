@@ -32,7 +32,9 @@ X_u = A_u + X_net + tau_u*G
   registration (`SW/tweak/v2`, findings section 5).
 
 The user plus exactly `t` validators sign. The validators alone cannot
-sign, and neither can the user alone. The design follows
+sign, and neither can the user alone. Once a user is registered under a
+network key, the validators do not sign under the network key alone either
+(findings section 5.2), so network-owned funds need a separate key. The design follows
 [the findings](super-wallet-ecdsa-findings.md).
 
 ## How to use it
@@ -140,7 +142,7 @@ The calls run end to end in
 | AC28 Bitcoin: a P2WPKH spend built by the Bitcoin adapter passes libbitcoinconsensus | `ac28_user_plus_5_of_7_sign_a_p2wpkh_spend_that_passes_script_verification` | `--test user_share_ac` |
 | AC6/AC26 (ECDSA): reshare to 5-of-9 keeps the addresses, reshares rotation offsets, and the old shares no longer sign | `ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares` | `--test user_share_ac` |
 | AC7 (ECDSA): after rotation, the old user share plus the quorum cannot sign | `ac07_old_user_share_plus_quorum_cannot_sign_after_rotation` | `--test user_share_ac` |
-| Ruling 1: validators alone produce no valid witness | `validators_alone_cannot_produce_a_valid_p2wpkh_witness` | `--test user_share_ac` |
+| Ruling 1: validators alone produce no valid witness (each refuses the validator-only session on the network key) | `validators_alone_cannot_produce_a_valid_p2wpkh_witness` | `--test user_share_ac` |
 | Ruling 2: rotation keeps `X_u` and the P2WPKH address byte-identical | `rotation_keeps_x_u_and_the_p2wpkh_address_byte_identical` | `--test user_share_ac` |
 | Exit sweep: final only after the 24 h lock time, script-valid | `exit_sweep_is_valid_only_after_the_24h_lock_time` | `--test user_share_ac` |
 | AC20 (ECDSA): validators' per-user state survives a restart sealed at rest; a restored older copy is refused | `ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_ecdsa_restored_older_user_state_is_refused` | `--test user_share` |
@@ -170,6 +172,8 @@ The other requirements are covered in `--test user_share`:
   `user_plus_any_two_of_three_validators_sign_for_the_user_address`.
 - Neither side signs alone: `validators_alone_cannot_sign_for_the_user`
   and `user_alone_cannot_sign`.
+- A network key with a registered user refuses a validator-only session:
+  `a_network_key_with_registered_users_refuses_a_validator_only_session`.
 - Rogue-key registration is refused:
   `registration_refuses_rogue_points_and_foreign_proofs`.
 - Nonce and operation rules, each shown on each side:

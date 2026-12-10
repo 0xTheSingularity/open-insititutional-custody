@@ -137,7 +137,7 @@ fn old_share_cannot_sign_after_refresh() {
 
 /// A member that stopped after staging its share (it crashed before the
 /// install) restarts on its old epoch, resumes from the staged blob and
-/// installs, and signs with a member that already moved. Meanwhile the
+/// installs the same refreshed key as a member that already moved. Meanwhile the
 /// staged refresh freezes user changes on it.
 #[test]
 fn aborted_refresh_resumes_from_its_staged_share() {
@@ -152,9 +152,10 @@ fn aborted_refresh_resumes_from_its_staged_share() {
     assert_eq!(staged.len(), 3);
     let descriptor = staged[&pid("v1")].0.clone();
     assert!(staged.values().all(|(d, _)| *d == descriptor), "every member staged the same descriptor");
-    // Staged, not installed: the old epoch still signs, and users stay frozen.
+    // Staged, not installed: users stay frozen, and validators alone still
+    // never sign under a network key that has a user (#94).
     assert_eq!(n.vs[0].staged_refresh(&n.key_id), Some(descriptor.clone()));
-    validators_sign(&n.key_id, &n.by_name(&["v1", "v3"]), "still-epoch-1", digest("staged")).unwrap();
+    assert_eq!(validators_sign(&n.key_id, &n.by_name(&["v1", "v3"]), "still-epoch-1", digest("staged")).unwrap_err().code, ErrorCode::ScopeMismatch);
     assert_eq!(n.vs[2].accept_user_deal(&n.key_id, &deal.public, &deal.shares[&pid("v3")]).unwrap_err().code, ErrorCode::ResourceConflict);
 
     // v1 and v2 install; v3 crashes before it does.
@@ -177,10 +178,7 @@ fn aborted_refresh_resumes_from_its_staged_share() {
     assert!(restarted.resume_refresh(&descriptor, &staged[&pid("v2")].1).is_err());
     restarted.resume_refresh(&descriptor, &staged[&pid("v3")].1).unwrap();
     restarted.install_refresh(&n.key_id, Epoch(2)).unwrap();
-    introduce(&[&n.vs[0], &restarted], None);
-    let d = digest("resumed");
-    let sig = validators_sign(&n.key_id, &[&n.vs[0], &restarted], "resumed", d).unwrap();
-    assert!(k256_verify(descriptor.public_key.bytes.as_slice(), &d, &sig), "the resumed member signs with one that moved");
+    assert_eq!(restarted.network_public(&n.key_id).unwrap(), n.vs[0].network_public(&n.key_id).unwrap(), "the resumed member holds the refreshed key");
     assert_eq!(restarted.load_share(&n.dkg.descriptor, &pid("v3"), &n.dkg.sealed_shares[2].1).unwrap_err().code, ErrorCode::ResourceConflict);
 }
 
@@ -203,7 +201,8 @@ fn abort_refresh_lifts_the_freeze_and_a_new_refresh_completes() {
     for v in n.refs() {
         v.accept_user_deal(&n.key_id, &deal.public, &deal.shares[v.participant()]).unwrap();
     }
-    validators_sign(&n.key_id, &n.by_name(&["v2", "v3"]), "epoch-1", digest("aborted")).unwrap();
+    // Validators alone never sign under a network key that has a user (#94).
+    assert_eq!(validators_sign(&n.key_id, &n.by_name(&["v2", "v3"]), "epoch-1", digest("aborted")).unwrap_err().code, ErrorCode::ScopeMismatch);
     let staged = deliver(&n.key_id, &n.refs(), start_refresh(&n, &n.by_name(&["v1", "v2"]), &n.refs(), &committee, 3));
     assert_eq!(staged.len(), 3);
     for v in n.refs() {

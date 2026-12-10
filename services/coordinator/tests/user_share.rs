@@ -355,6 +355,40 @@ fn ac05_signer_refuses_a_reserved_user_key_envelope_without_the_user_party() {
     }
 }
 
+/// ECDSA findings section 5.2 (signer route): once a user key is loaded under
+/// a network key, the `Signer` refuses an envelope for the network key
+/// itself, so validators alone never sign under `X_net`. Network-owned funds
+/// use a separate key. The check is in the backend-free `Signer`, so it holds
+/// for every backend, FROST included.
+#[test]
+fn signer_refuses_a_network_key_envelope_once_a_user_key_is_loaded() {
+    let world = World::new();
+    let uc = user_chain(&world, 3, 2, None);
+    let job = user_job(&world, &uc.chain, "net-only", vec![pid(1), pid(2)]);
+    let rule = job.policy.rules[0].clone();
+    let mut body = oic_service_builder::envelope_body(
+        &job.built,
+        uc.chain.adapter.as_ref(),
+        &job.profile,
+        job.grants.clone(),
+        SigningSessionId::unchecked("sess-net-only"),
+        vec![pid(1), pid(2)],
+        job.issuance_deadline,
+    )
+    .unwrap();
+    body.key_id = uc.network.key_id.clone();
+    body.key_epoch = uc.network.key_epoch;
+    let envelope = world.reserve(&job.built, &rule, body);
+    let mut materials = oic_service_builder::signing_materials(&job.built.package);
+    materials.key = uc.network.clone();
+    for node in &uc.chain.nodes[..2] {
+        let err = node.signer.open_session(&envelope, &materials, now()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        assert!(err.detail.contains("network key of a loaded user key"), "{}", err.detail);
+        assert!(node.events().iter().all(|e| !matches!(e, SignerEvent::SessionOpened { .. })));
+    }
+}
+
 /// AC5 (passkey): without the user's passkey approval of exactly this
 /// session (declined, missing, or an approval of another session), the user
 /// party never opens, the job is aborted before issuance and its exposure is

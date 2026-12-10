@@ -198,6 +198,14 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (`oic-domain-types`, `oic-canonical-encoding`, `oic-crypto-provider`,
   `oic-crypto-provider-frost-ed25519`, `oic-one-time-state-ledger`,
   `oic-webauthn`) reaches `crypto-bigint` 0.5.5 now.
+- Super wallet: a network key with a registered user no longer signs alone.
+  The cggmp24 provider refuses `start_signing_session` (`ScopeMismatch`) for
+  a key with a user registered on that instance, and the `Signer` refuses an
+  envelope for a network key whose user key it has loaded, for every
+  backend. A signature under `X_net` is one under `X_u` on a digest that the
+  user computes (ECDSA findings section 5.2). **Network-owned funds need a
+  separate DKG key.** The guard stops misrouted honest software, not `t`
+  validators that collude.
 - Super wallet: `oic_crypto_provider_frost_ed25519::user_share::point_from_bytes`
   is public. It is the Ed25519 point check for user points: 32 bytes, a
   canonical encoding, not the identity, and in the prime-order subgroup.

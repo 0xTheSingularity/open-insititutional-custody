@@ -1374,11 +1374,26 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// Returns `Send` with this participant's round-1a broadcast and round-1b
     /// point-to-point messages.
     ///
-    /// Refuses (`ScopeMismatch`) a payload for another key, a signer outside the key
-    /// or a set without this participant; (`UnsupportedCapability`) another
+    /// Refuses (`ScopeMismatch`) a payload for another key, a signer outside the key,
+    /// a set without this participant, or a key that is the network key of a
+    /// user registered on this instance; (`UnsupportedCapability`) another
     /// scheme; (`InvalidRequest`) a digest that is not 32 bytes, duplicates,
     /// or a set whose size is not exactly the threshold; (`NotFound`) an
     /// unloaded key; (`ResourceConflict`) a reused session id.
+    ///
+    /// A network key with a registered user signs only in user sessions
+    /// ([`CryptoProvider::start_user_signing_session`]). A signature under
+    /// `X_net` on `z` is one under the user's `X_u` on `z - r*w_u`, so
+    /// validators alone never sign under `X_net` once a user depends on it
+    /// (`docs/super-wallet-ecdsa-findings.md`, section 5.2). Network-owned
+    /// funds use a separate key. The check reads this instance's user
+    /// records: it stops misrouted honest software, not `t` validators that
+    /// collude. A provider with [`Cggmp24Secp256k1Provider::with_user_state`]
+    /// reloads those records when it opens, so it refuses again at once
+    /// after a restart. Without that state file the records are in memory
+    /// only, and a restarted validator does not refuse until its users are
+    /// registered again. A session that started before the first
+    /// registration runs to its end.
     fn start_signing_session(
         &self,
         session_id: &SigningSessionId,
@@ -1422,6 +1437,12 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         let mut sessions = self.sessions.lock();
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
+        }
+        // Lock order: sessions, then users.
+        if self.users.lock().keys().any(|(k, _)| k == key_id) {
+            return Err(OicError::scope(format!(
+                "{key_id} is the network key of a registered user; validators alone never sign under it (docs/super-wallet-ecdsa-findings.md, section 5.2)"
+            )));
         }
         self.require_loaded_epoch(key_id, descriptor.key_epoch)?;
         let eid = wire::signing_execution_id(session_id, key_id, descriptor.key_epoch, participants, &payload.message_or_digest)?;
