@@ -221,4 +221,4 @@ chain_tests!(op_sepolia, "OIC_OP_SEPOLIA_RPC", 11_155_420, "https://optimism-sep
 chain_tests!(arbitrum_sepolia, "OIC_ARBITRUM_SEPOLIA_RPC", 421_614, "https://sepolia-rollup.arbitrum.io/rpc", 42_161, "https://arb1.arbitrum.io/rpc");
 chain_tests!(polygon_amoy, "OIC_POLYGON_AMOY_RPC", 80_002, "https://polygon-amoy-bor-rpc.publicnode.com", 137, "https://polygon-bor-rpc.publicnode.com");
 chain_tests!(hyperevm_testnet, "OIC_HYPEREVM_TESTNET_RPC", 998, "https://rpc.hyperliquid-testnet.xyz/evm", 999, "https://rpc.hyperliquid.xyz/evm");
-chain_tests!(monad_testnet, "OIC_MONAD_TESTNET_RPC", 10_143, "https://testnet-rpc.monad.xyz", 143, "https://rpc.monad.xyz");
+chain_tests!(monad_testnet, "OIC_MONAD_TESTNET_RPC", 10_143, "https://rpc-testnet.monadinfra.com", 143, "https://rpc.monad.xyz");
