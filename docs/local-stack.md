@@ -336,17 +336,14 @@ monitor can see:
   not trace internal calls; it opens a reconciliation-difference case. ERC-20
   `Transfer` logs are indexed either way.
 - **Solana SPL tokens: send to the wallet's associated token account.**
-  Balances and monitoring cover every token account the wallet owns for a
-  registered mint, but transfers spend only from the associated token
-  account. Move tokens held in any other account into it before sending.
-- A token account the wallet owns is watched from the first refresh that
-  finds it. Credits to it before then, or to an account that is drained and
-  closed between two refreshes (about 15 s), are not indexed; the drain is
-  (the owner signs it), so the shortfall opens a reconciliation-difference
-  case instead of going unnoticed.
+  Custody holdings, monitoring and transfers all use that one account per
+  mint. Tokens in any other token account the wallet owns are not counted;
+  moving tokens out of the associated account counts as an outflow. Move
+  tokens held elsewhere into the associated account to use them.
 - Provider URLs (`OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
   `OIC_BITCOIN_SIGNET_ESPLORA_URL`) must be `https://`; plain `http://` is
-  accepted only for a node on this machine.
+  accepted only for a node on this machine (a loopback address or
+  `localhost`).
 
 Verify: `cargo test -p oic-service-local-stack --lib` (the `live::tests`
 cover the Solana watch source and the URL check).

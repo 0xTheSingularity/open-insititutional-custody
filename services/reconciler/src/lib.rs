@@ -391,13 +391,13 @@ impl Reconciler {
             let tip_changed = match previous.last_key_value() {
                 None => false,
                 Some((height, hash)) => {
-                    *height > head.height || source.block(*height)?.state.hash != *hash
+                    *height > head.height || source.block_hash(*height)? != *hash
                 }
             };
             let mut fork = None;
             if tip_changed {
                 for (height, hash) in &previous {
-                    if *height > head.height || source.block(*height)?.state.hash != *hash {
+                    if *height > head.height || source.block_hash(*height)? != *hash {
                         fork = Some(*height);
                         break;
                     }
