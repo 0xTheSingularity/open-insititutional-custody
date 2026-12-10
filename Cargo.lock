@@ -4806,6 +4806,7 @@ dependencies = [
  "bitcoin",
  "bitcoinconsensus",
  "chacha20poly1305 0.10.1",
+ "curve25519-dalek 4.1.3",
  "ed25519-dalek",
  "frost-core",
  "frost-secp256k1-tr",
@@ -5161,6 +5162,7 @@ dependencies = [
  "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
+ "oic-adapter-xrpl",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-chain-simulator",
@@ -5222,6 +5224,7 @@ name = "oic-service-local-stack"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "ed25519-dalek",
  "fs2",
@@ -5232,6 +5235,7 @@ dependencies = [
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",
  "oic-chain-simulator",
@@ -5249,10 +5253,13 @@ dependencies = [
  "oic-service-coordinator",
  "oic-service-reconciler",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -5480,6 +5487,33 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "oic-super-wallet-device"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "curve25519-dalek 4.1.3",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hex",
+ "oic-canonical-encoding",
+ "oic-crypto-provider",
+ "oic-crypto-provider-frost-ed25519",
+ "oic-domain-types",
+ "oic-one-time-state-ledger",
+ "oic-policy-kernel",
+ "oic-service-api",
+ "oic-signer",
+ "oic-webauthn",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

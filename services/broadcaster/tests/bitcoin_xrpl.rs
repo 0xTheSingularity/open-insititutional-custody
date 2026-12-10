@@ -310,6 +310,68 @@ fn xrpl_lying_source_quarantines_instead_of_finalizing() {
     assert_eq!(f.outstanding(), Amount(DROPS), "no premature release");
 }
 
+/// Delegates to the XRPL simulator client and records `note_inclusion`.
+struct NotingClient(XrplSimulatorClient, std::sync::Mutex<Vec<(ChainTxId, StateReference)>>);
+
+impl ChainClient for NotingClient {
+    fn network_id(&self) -> NetworkId {
+        self.0.network_id()
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.0.sources()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        self.0.submit(signed)
+    }
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_tx(source, tx_id, commitment)
+    }
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_candidates(source, candidates, commitment)
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+    fn note_inclusion(&self, tx_id: &ChainTxId, state: &StateReference) {
+        self.1.lock().unwrap().push((tx_id.clone(), state.clone()));
+    }
+}
+
+/// After a restart the broadcaster hands the stored inclusion to the
+/// client before polling, so an XRPL client can require its "not found" to
+/// cover that ledger instead of reporting a reorg from a short window.
+#[test]
+fn xrpl_restart_hands_the_stored_inclusion_to_the_client() {
+    let f = xrpl_fixture(4);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("submissions.jsonl");
+    let fam = f.t.family();
+    let client = || Arc::new(NotingClient(XrplSimulatorClient::new(f.sim.clone()), Default::default()));
+    let broadcaster = |c: Arc<NotingClient>| {
+        let mut b = Broadcaster::new(f.auth.clone(), Arc::new(FileSubmissionStore::open(&path).unwrap()), Arc::new(SimTime(f.clock.clone())));
+        b.register_network(f.t.profile.clone(), Arc::new(XrplAdapter), c).unwrap();
+        b
+    };
+    let included = {
+        let c = client();
+        let b = broadcaster(c.clone());
+        b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap();
+        assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Submitted);
+        assert!(c.1.lock().unwrap().is_empty(), "nothing to hand over before an inclusion");
+        f.sim.close_ledger().unwrap();
+        assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+        b.record(&fam).unwrap().unwrap().last_inclusion.expect("inclusion is stored")
+    };
+    // Restart: a new client, the same store.
+    let c = client();
+    let b = broadcaster(c.clone());
+    b.poll(&fam).unwrap();
+    assert_eq!(c.1.lock().unwrap().first(), Some(&(f.verified.signed.chain_tx_id.clone(), included)));
+}
+
 #[test]
 fn xrpl_issuance_unknown_resolves_after_last_ledger_sequence_passes() {
     let f = xrpl_fixture(3);

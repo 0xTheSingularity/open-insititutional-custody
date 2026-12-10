@@ -33,6 +33,7 @@ mod storage;
 pub mod live;
 pub mod network;
 pub mod testnet;
+mod users;
 pub use chain::{Action, Chain, Control, Outcome};
 pub use provision::{bootstrap, bootstrap_live, NetworkKind};
 
@@ -43,7 +44,6 @@ use oic_authorization_state::{
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
-use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
@@ -82,6 +82,8 @@ pub struct Stack {
     /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
     /// bootstrapped before they were kept.
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
+    /// Super wallet users on the Solana FROST key (see `users.rs`).
+    users: Arc<users::LocalUsers>,
     /// Asset hashes in the material enrollment the signers loaded at open.
     /// A token enrolled later reaches the signers only after a restart.
     signer_assets: std::collections::BTreeSet<Hash32>,
@@ -280,12 +282,10 @@ impl Stack {
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
         let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment_id.clone())?);
-        // A token enrolled through `POST /v1/assets/proposals` produced a
-        // newer admin-signed enrollment; the signers check its quorum again.
-        let enrolled = match api_store.material_enrollment()? {
-            Some(e) if e.enrollment_epoch > p.material_enrollment.enrollment_epoch => e,
-            _ => p.material_enrollment.clone(),
-        };
+        // A token enrolled through `POST /v1/assets/proposals` or a super
+        // wallet user produced a newer admin-signed enrollment; the signers
+        // check its quorum again.
+        let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
         let signer_assets = enrolled.assets.clone();
         let roots = TrustRoots {
             authority_key_id: authority_key_id(),
@@ -295,13 +295,15 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             accepted_verifier_builds: builds(),
             chain_profiles: p.profiles.clone(),
-            enrolled_materials: Some(enrolled),
+            enrolled_materials: Some(enrolled.clone()),
             max_clock_skew_seconds: 30,
         };
         let adapter_list = adapters_for(p.network);
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
         let mut identities = BTreeMap::new();
+        // The Solana FROST validators, for super wallet users (`users.rs`).
+        let mut validators = Vec::new();
         let fail = Arc::new(AtomicBool::new(fail_after_release));
         for (key_index, key) in p.keys.iter().enumerate() {
             // Build every participant's provider first: cggmp24 instances
@@ -315,10 +317,11 @@ impl Stack {
                         SchemeId::EcdsaSecp256k1Keccak256Prehashed,
                         secrets.sealing[i],
                     )?),
-                    None => Arc::new(FrostEd25519Provider::with_os_rng(
-                        participant.clone(),
-                        secrets.sealing[i],
-                    )?),
+                    None => {
+                        let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
+                        validators.push(frost.clone());
+                        frost
+                    }
                     Some(c) => {
                         let share = c
                             .keys
@@ -339,7 +342,11 @@ impl Stack {
                                 cggmp.push(provider.clone());
                                 provider
                             }
-                            None => Arc::new(FrostEd25519Provider::with_os_rng(participant.clone(), share.sealing_key)?),
+                            None => {
+                                let frost = users::provider(state, &share.sealing_key, participant, i, &authority)?;
+                                validators.push(frost.clone());
+                                frost
+                            }
                         }
                     }
                 };
@@ -392,6 +399,10 @@ impl Stack {
                 }
             }
         }
+        // Super wallet users sign with the Solana key (index 1) only.
+        let frost_signers = signers.iter().skip(p.sealed[0].len()).take(p.sealed[1].len()).cloned();
+        let users = users::LocalUsers::open(state, &p, &p.keys[1], validators.into_iter().zip(frost_signers).collect(), &signers, api_store.clone(), enrolled.clone())?;
+        let desk = users.desk(api_store.clone());
         let coordinator = Arc::new(
             Coordinator::new(
                 authority.clone(),
@@ -400,7 +411,8 @@ impl Stack {
                 clock.clone(),
                 Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
             )?
-            .with_participant_identities(identities),
+            .with_participant_identities(identities)
+            .with_user_endpoints(desk.clone()),
         );
         // A previous process may have stopped mid-session: abort what never
         // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
@@ -528,7 +540,8 @@ impl Stack {
             (
                 &secrets.console,
                 proposer(),
-                vec![Scope::Read, Scope::Propose, Scope::Submit],
+                // The console's server bridge also enrolls super wallet users.
+                vec![Scope::Read, Scope::Propose, Scope::Submit, Scope::ManageUsers],
             ),
             (
                 &secrets.reader,
@@ -565,11 +578,11 @@ impl Stack {
             credentials,
             approvers: approver_credentials(&p)?,
             clock,
-            users: None,
+            users: Some(desk),
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
         });
-        api.install_material_enrollment(&p.material_enrollment)?;
+        api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;
         let stack = Arc::new(Self {
             api,
@@ -581,6 +594,7 @@ impl Stack {
                 .verifying_key()
                 .to_bytes(),
             dev_admin,
+            users,
             signer_assets,
             _lock: lock,
         });
@@ -599,20 +613,26 @@ impl Stack {
     /// signing share, approver private key, or optimistic local custody truth.
     /// `policy` is the policy in force now: the provisioned one until an
     /// admin-quorum policy proposal activates, then that one, so a console
-    /// policy editor builds on the current rules. `signer_assets` lists the
-    /// asset IDs the running signers can sign for: the signers load the
-    /// material enrollment once at open, so a token enrolled since then is
-    /// missing until the stack restarts, and a console shows it as needing a
-    /// restart instead of offering a send.
+    /// policy editor builds on the current rules. `wallets` lists the
+    /// provisioned wallets and every API-enrolled one, such as a super
+    /// wallet user's, so the console can send from it. `signer_assets`
+    /// lists the asset IDs the running signers can sign for: the signers
+    /// load the material enrollment once at open, so a token enrolled since
+    /// then is missing until the stack restarts, and a console shows it as
+    /// needing a restart instead of offering a send.
     ///
-    /// Verify: `cargo test -p oic-service-local-stack --test money_loop both_native_chains_survive_approval_and_pending_submission_process_death`.
-    pub fn catalog(&self) -> Value {
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop`
+    pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
         let backend_limits = match p.network {
             NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
+        // Provisioned wallets first, in provisioning order (the console's
+        // default source is the first active one), then enrolled ones.
+        let mut wallets = p.wallets.clone();
+        wallets.extend(self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)));
         // Registry assets the running signers can sign for; an enrolled token
         // missing here needs a stack restart before it can be sent.
         let signer_assets: Vec<AssetId> = self
@@ -630,49 +650,61 @@ impl Stack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits})
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {
-            let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
             let assets: Vec<Asset> = self.provisioned.assets.iter().filter(|a| a.network_id == wallet.network_id).cloned().collect();
-            self.api.reconciler.enroll(
-                DepositAddress {
-                    deposit_address_id: id.clone(),
-                    institution_id: inst(),
-                    environment_id: self.provisioned.environment_id.clone(),
-                    vault_id: vault_id(),
-                    chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
-                    chain_profile_id: wallet.chain_profile_id.clone(),
-                    network_id: wallet.network_id.clone(),
-                    address: wallet.address.clone(),
-                    address_display: wallet.address_display.clone(),
-                    custody: AddressCustody::Controlled,
-                    supported_assets: assets.iter().map(|a| a.asset_id.clone()).collect(),
-                    routing_reference: None,
-                    state: DepositAddressState::Inactive,
-                    created_at: self.api.clock.now(),
-                    retired_at: None,
-                },
-                &assets,
-                Amount::ZERO,
-            )?;
-            let step = Some(ActivationStep {
-                committed_at: self.api.clock.now(),
-                commitment: oic_canonical_encoding::sha256(
-                    &serde_json::to_vec(wallet).map_err(io)?,
-                ),
-                actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony"
-                    .into(),
-            });
-            self.api.reconciler.activate(AddressActivation {
-                deposit_address_id: id,
-                public_key_agreement: step.clone(),
-                asset_network_configuration: step.clone(),
-                recovery_metadata: step.clone(),
-                monitoring_registration: step,
-            })?;
+            self.monitor(wallet, &assets)?;
         }
+        Ok(())
+    }
+    /// Enroll `wallet`'s address with the reconciler for `assets` (its
+    /// network's native coin and tokens) and
+    /// activate it, so deposits post to the journal and checkpoints include
+    /// it. Safe to repeat: an enrolled address is kept and an active one is
+    /// not activated again.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+    pub(crate) fn monitor(&self, wallet: &ChainWallet, assets: &[Asset]) -> OicResult<()> {
+        let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
+        self.api.reconciler.enroll(
+            DepositAddress {
+                deposit_address_id: id.clone(),
+                institution_id: inst(),
+                environment_id: self.provisioned.environment_id.clone(),
+                vault_id: wallet.vault_id.clone(),
+                chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
+                chain_profile_id: wallet.chain_profile_id.clone(),
+                network_id: wallet.network_id.clone(),
+                address: wallet.address.clone(),
+                address_display: wallet.address_display.clone(),
+                custody: AddressCustody::Controlled,
+                supported_assets: assets.iter().map(|a| a.asset_id.clone()).collect(),
+                routing_reference: None,
+                state: DepositAddressState::Inactive,
+                created_at: self.api.clock.now(),
+                retired_at: None,
+            },
+            assets,
+            Amount::ZERO,
+        )?;
+        let active = self.api.reconciler.export()?.enrollments.get(&id).is_some_and(|e| e.address.state == DepositAddressState::Active);
+        if active {
+            return Ok(());
+        }
+        let step = Some(ActivationStep {
+            committed_at: self.api.clock.now(),
+            commitment: oic_canonical_encoding::sha256(&serde_json::to_vec(wallet).map_err(io)?),
+            actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony".into(),
+        });
+        self.api.reconciler.activate(AddressActivation {
+            deposit_address_id: id,
+            public_key_agreement: step.clone(),
+            asset_network_configuration: step.clone(),
+            recovery_metadata: step.clone(),
+            monitoring_registration: step,
+        })?;
         Ok(())
     }
     /// What `/local/v1/status` returns. A live stack answers from the
@@ -729,7 +761,8 @@ impl Stack {
             .collect();
         outstanding_reservations(
             self.api.coordinator.authority().store().as_ref(),
-            &self.provisioned.wallets,
+            // API-enrolled wallets too, such as a super wallet user's.
+            &self.api.wallets()?,
             &native,
         )
     }
@@ -767,10 +800,22 @@ impl Stack {
             );
         }
         self.publish_operations()?;
+        let p = &self.provisioned;
+        // The provisioned wallets first (one per chain, in source order),
+        // then API-enrolled wallets such as a super wallet user's; the
+        // console finds each by `holdings.chain_wallet_id`.
+        let mut listed: Vec<(usize, ChainWallet)> = p.wallets.iter().cloned().enumerate().collect();
+        for w in self.api.wallets()? {
+            if p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id) {
+                if let Some(i) = p.wallets.iter().position(|x| x.network_id == w.network_id) {
+                    listed.push((i, w));
+                }
+            }
+        }
         let mut balances = Vec::new();
-        for (i, source) in sources.iter().enumerate() {
-            let p = &self.provisioned;
-            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"network_id":p.wallets[i].network_id,"asset_id":p.assets[i].asset_id,"head":source.head(),"wallet_balance":source.balance(&source.head(),&p.wallets[i].address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&p.wallets[i].chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(p.wallets[i].chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
+        for (i, wallet) in listed {
+            let source = &sources[i];
+            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"network_id":wallet.network_id,"asset_id":p.assets[i].asset_id,"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
     }

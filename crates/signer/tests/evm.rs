@@ -821,6 +821,55 @@ fn superseded_destination_version_is_refused() {
     assert!(c.node.signer.verify_envelope(&env, &c.setup.m, now()).is_ok());
 }
 
+/// A running signer takes a newer admin-signed material enrollment with
+/// `Signer::advance_material_enrollment`: an envelope for a key the opened
+/// enrollment omits is refused before and verifies after, without a
+/// reopen. An unsigned enrollment, a different one at an epoch already in
+/// force, and a reopen with the older enrollment are refused.
+///
+/// Verify: `cargo test -p oic-signer advance_material_enrollment`
+#[test]
+fn advance_material_enrollment_enrolls_a_key_without_reopening() {
+    let c = evm_case(0);
+    let ledger = Arc::new(InMemoryLedger::new());
+    let store = Arc::new(InMemoryGenerationStore::new());
+    let signed = |mut e: MaterialEnrollment, epoch: u64| {
+        e.enrollment_epoch = Epoch(epoch);
+        e.administrative_signatures = c.world.admin_quorum_signatures(oic_policy_kernel::material_enrollment_hash(&e).unwrap());
+        e
+    };
+    let full = c.world.enroll(&c.setup.m);
+    let mut without_key = full.clone();
+    without_key.keys.clear();
+    let mut roots = c.world.trust_roots(vec![evm_profile()]);
+    roots.enrolled_materials = Some(signed(without_key, 1));
+    let node = open_node(&pid(1), roots.clone(), c.setup.adapter.clone(), c.dev.clone(), ledger.clone(), store.clone());
+    node.signer.load_key(&c.key, &c.sealed).unwrap();
+    let verified = c.setup.verify_for(&c.setup.m);
+    let body = c.setup.body_for(&c.setup.m, &verified, vec![], "sess-advance-enrollment", vec![pid(1)], DEADLINE);
+    let env = c.setup.reserve(&c.world, body, &verified);
+    assert_eq!(code(node.signer.verify_envelope(&env, &c.setup.m, now())), ErrorCode::ScopeMismatch);
+
+    let mut unsigned = signed(full.clone(), 2);
+    unsigned.administrative_signatures.clear();
+    assert!(node.signer.advance_material_enrollment(unsigned).is_err());
+    assert_eq!(code(node.signer.advance_material_enrollment(signed(full.clone(), 1))), ErrorCode::Conflict);
+    assert_eq!(code(node.signer.verify_envelope(&env, &c.setup.m, now())), ErrorCode::ScopeMismatch, "refusals change nothing");
+
+    node.signer.advance_material_enrollment(signed(full.clone(), 2)).unwrap();
+    node.signer.advance_material_enrollment(signed(full.clone(), 2)).unwrap();
+    assert!(node.signer.verify_envelope(&env, &c.setup.m, now()).is_ok());
+
+    drop(node);
+    let mut adapters: std::collections::BTreeMap<AdapterId, Arc<dyn ChainAdapter>> = Default::default();
+    adapters.insert(c.setup.adapter.manifest().adapter_id, c.setup.adapter.clone());
+    let reopen = |roots: TrustRoots| Signer::open(identity(&pid(1)), roots, adapters.clone(), c.dev.clone(), ledger.clone(), store.clone()).map(|_| ()).map_err(|e| e.code);
+    assert_eq!(reopen(roots), Err(ErrorCode::RecoveryRequired), "the advanced epoch is a floor");
+    let mut newer = c.world.trust_roots(vec![evm_profile()]);
+    newer.enrolled_materials = Some(signed(full, 2));
+    assert_eq!(reopen(newer), Ok(()));
+}
+
 /// Codex review on #41: once a signer accepts an enrollment at some epoch, an
 /// older one (still validly signed) must not re-enroll what it revoked.
 #[test]

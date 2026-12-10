@@ -41,6 +41,7 @@ fn credentials() -> Vec<ApiCredential> {
         Scope::Audit,
         Scope::Reconcile,
         Scope::Recover,
+        Scope::ManageUsers,
     ];
     let mut out: Vec<(String, String, Vec<Scope>)> = all
         .iter()
@@ -203,9 +204,22 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
         ("/v1/webhooks", Scope::Audit),
-        ("/v1/users", Scope::Administer),
-        ("/v1/users/x/passkeys", Scope::Administer),
+        ("/v1/users", Scope::ManageUsers),
+        ("/v1/users/x/passkeys", Scope::ManageUsers),
         ("/v1/users/x/sessions/s", Scope::Submit),
+        ("/v1/users/x/rotations", Scope::ManageUsers),
+        ("/v1/users/x/rotations/complete", Scope::ManageUsers),
+        ("/v1/users/x/rotations/cancel", Scope::ManageUsers),
+        ("/v1/users/x/network-delegation", Scope::ManageUsers),
+        ("/v1/users/x/recoveries", Scope::ManageUsers),
+        ("/v1/users/x/recoveries/cancel", Scope::ManageUsers),
+        ("/v1/users/x/recoveries/complete", Scope::ManageUsers),
+        ("/v1/users/x/escrow/requests", Scope::ManageUsers),
+        ("/v1/users/x/escrow/requests/cancel", Scope::ManageUsers),
+        ("/v1/users/x/escrow/requests/complete", Scope::ManageUsers),
+        ("/v1/users/x/escrow/withdraw", Scope::ManageUsers),
+        ("/v1/users/x/agent", Scope::ManageUsers),
+        ("/v1/users/x/agent/change", Scope::ManageUsers),
     ];
     for credential in credentials().iter().filter(|c| c.scopes.len() == 1) {
         let held = credential.scopes[0];
