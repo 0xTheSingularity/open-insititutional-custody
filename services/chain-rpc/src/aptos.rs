@@ -420,6 +420,7 @@ impl AptosRpcClient {
             success: t["success"].as_bool().ok_or_else(|| OicError::stale_evidence("transaction has no success flag"))?,
             gas_used: u64_field(&t, "gas_used")?,
             gas_unit_price: u64_field(&t, "gas_unit_price")?,
+            storage_refund: storage_refund(&t)?,
         }))
     }
 
@@ -808,9 +809,11 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
             continue;
         }
         let kind = a["type"].as_str().unwrap_or("");
-        let sign = if kind.ends_with("::Deposit") || kind.ends_with("::DepositEvent") {
+        // Fungible asset events, the coin module's handle events, and its
+        // module events (`coin::CoinDeposit`, `coin::CoinWithdraw`).
+        let sign = if kind.ends_with("::Deposit") || kind.ends_with("::DepositEvent") || kind.ends_with("::CoinDeposit") {
             1
-        } else if kind.ends_with("::Withdraw") || kind.ends_with("::WithdrawEvent") {
+        } else if kind.ends_with("::Withdraw") || kind.ends_with("::WithdrawEvent") || kind.ends_with("::CoinWithdraw") {
             -1
         } else {
             continue;
@@ -838,6 +841,20 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
         effects.push(leg(2 + i as u32, *o, sender.to_vec(), net[o], DiscoveryMechanism::AptosFungibleAssetEvent, EffectKind::Transfer));
     }
     Ok(effects)
+}
+
+/// Octas of storage refunded to the fee payer of REST transaction `tx`:
+/// `storage_fee_refund_octas` of its `0x1::transaction_fee::FeeStatement`
+/// event. A transaction without that event (older than the fee statement)
+/// refunds 0 here, which overstates its fee rather than understating it.
+///
+/// Verify: `cargo test -p oic-service-chain-rpc --test aptos_devnet aptos_fee_statement`
+pub fn storage_refund(tx: &Value) -> OicResult<u64> {
+    let events = tx["events"].as_array().ok_or_else(|| OicError::stale_evidence("transaction has no events list"))?;
+    match events.iter().find(|e| e["type"].as_str() == Some("0x1::transaction_fee::FeeStatement")) {
+        Some(e) => u64_field(&e["data"], "storage_fee_refund_octas"),
+        None => Ok(0),
+    }
 }
 
 /// The list `key` of an indexer answer; `StaleEvidence` when it is missing
