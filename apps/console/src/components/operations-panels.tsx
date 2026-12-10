@@ -124,7 +124,7 @@ export function indexFreshness(data: PanelData, profile: string) {
   return freshnessOf(data.freshness, "index", profile, cursor.updated_at, data.now);
 }
 
-function QrImage({ value }: { value: string }) {
+export function QrImage({ value }: { value: string }) {
   const [src, setSrc] = useState("");
   useEffect(() => {
     let live = true;
