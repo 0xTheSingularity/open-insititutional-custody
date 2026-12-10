@@ -82,6 +82,23 @@ pub fn xrpl_network_class(network_id: Option<u32>) -> NetworkClass {
     }
 }
 
+/// Aptos chain id of mainnet. Testnet is 2 and a local node is 4; devnet
+/// takes a new id on every reset, so it cannot be listed.
+pub const APTOS_MAINNET_CHAIN_ID: u8 = 1;
+
+/// Class of the Aptos network whose ledger reports `chain_id`: only
+/// [`APTOS_MAINNET_CHAIN_ID`] is [`NetworkClass::Mainnet`]. The client also
+/// requires the id its configured network expects (2 for testnet, 1 for
+/// mainnet, anything but 1 for devnet), so a mainnet endpoint reached
+/// through a devnet config is still refused.
+pub fn aptos_network_class(chain_id: u8) -> NetworkClass {
+    if chain_id == APTOS_MAINNET_CHAIN_ID {
+        NetworkClass::Mainnet
+    } else {
+        NetworkClass::Testnet
+    }
+}
+
 /// Refuse `class == Mainnet` unless `mainnet_enabled`; `what` names the
 /// network in the error.
 pub fn require_enabled(class: NetworkClass, mainnet_enabled: bool, what: &str) -> OicResult<()> {
@@ -121,6 +138,14 @@ mod tests {
         }
         assert_eq!(xrpl_network_class(Some(1)), NetworkClass::Testnet);
         assert_eq!(xrpl_network_class(Some(2)), NetworkClass::Testnet);
+    }
+
+    #[test]
+    fn network_aptos_chain_id_1_is_mainnet() {
+        assert_eq!(aptos_network_class(1), NetworkClass::Mainnet);
+        for id in [2, 4, 228] {
+            assert_eq!(aptos_network_class(id), NetworkClass::Testnet, "chain id {id}");
+        }
     }
 
     #[test]

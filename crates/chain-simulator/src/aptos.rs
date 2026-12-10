@@ -352,7 +352,7 @@ impl Inner {
             Some(&(height, i)) if height <= view => {
                 let b = &self.blocks[height as usize];
                 let r = &b.transactions[i];
-                TxLookup::Committed(TxObservation { version: r.version, block_hash: Bytes(b.hash.to_vec()), success: r.success, gas_used: r.gas_used, gas_unit_price: r.gas_unit_price })
+                TxLookup::Committed(TxObservation { version: r.version, block_hash: Bytes(b.hash.to_vec()), success: r.success, gas_used: r.gas_used, gas_unit_price: r.gas_unit_price, storage_refund: 0 })
             }
             _ => TxLookup::NotFound,
         }
