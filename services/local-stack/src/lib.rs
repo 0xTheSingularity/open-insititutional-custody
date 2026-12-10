@@ -443,9 +443,13 @@ impl Stack {
     }
     /// Authenticated HTTP read model. It contains no bearer, sealing key,
     /// signing share, approver private key, or optimistic local custody truth.
+    /// `policy` is the policy in force now: the provisioned one until an
+    /// admin-quorum policy proposal activates, then that one, so a console
+    /// policy editor builds on the current rules.
     pub fn catalog(&self) -> Value {
         let p = &self.provisioned;
-        json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":p.policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}})
+        let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
+        json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}})
     }
     fn enroll(&self) -> OicResult<()> {
         for (i, wallet) in self.provisioned.wallets.iter().enumerate() {
