@@ -4715,6 +4715,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -5156,6 +5157,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "k256",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -5181,6 +5183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tempfile",
  "uuid",
 ]
@@ -5316,6 +5319,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5353,6 +5357,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-utils",
  "ed25519-dalek",
+ "k256",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -5364,6 +5369,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5387,6 +5393,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tempfile",
  "tokio",
  "tower",
