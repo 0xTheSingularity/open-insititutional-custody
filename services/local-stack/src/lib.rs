@@ -25,14 +25,18 @@
 //! lost submission acknowledgements, ambiguous releases, journal tampering
 //! and governance flows.
 
+pub mod approver;
 mod chain;
 mod dev_admin;
 mod http;
 mod provision;
 mod storage;
+pub mod live;
+pub mod network;
+pub mod testnet;
 mod users;
 pub use chain::{Action, Chain, Control, Outcome};
-pub use provision::bootstrap;
+pub use provision::{bootstrap, bootstrap_live, NetworkKind};
 
 use ed25519_dalek::SigningKey;
 use fs2::FileExt;
@@ -41,6 +45,7 @@ use oic_authorization_state::{
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
+use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
 use oic_service_api::{Api, ApiCredential, ApiStore, Catalog, Scope};
@@ -70,7 +75,7 @@ pub const PROFILE: &str = "DEVELOPMENT-ONLY local simulators / single D1 authori
 /// router alive only while this Arc is alive; every route retains it.
 pub struct Stack {
     api: Arc<Api<FileAuthorityStore>>,
-    chains: Arc<chain::DurableChains>,
+    chains: Chains,
     provisioned: Provisioned,
     operator_hash: Hash32,
     faults: bool,
@@ -116,50 +121,64 @@ impl Stack {
         fail_after_release: bool,
     ) -> OicResult<Arc<Self>> {
         private_directory(state)?;
-        const PERSISTED: [&str; 16] = [
+        // Stores every provisioned installation must have (checked below).
+        const PERSISTED: [&str; 7] = [
             "ready.json",
             "authority.json",
             "api.sqlite",
             "coordinator.jsonl",
             "submissions.jsonl",
             "operations.json",
-            "simulator.jsonl",
-            "simulator.floor",
             "ledger-0",
-            "ledger-1",
-            "ledger-2",
-            "ledger-3",
-            "generation-0.json",
-            "generation-1.json",
-            "generation-2.json",
-            "generation-3.json",
         ];
-        if !initial {
-            if !state.join("provisioned.json").is_file() {
-                // Deletion is only safe advice when no persisted store exists:
-                // a directory that lost provisioned.json but kept journals or
-                // secrets is an incomplete installation to restore, not a
-                // never-provisioned one to discard.
-                let residue = PERSISTED.iter().any(|n| state.join(n).exists())
-                    || state.join("secrets.json").exists();
-                if residue {
-                    return Err(io(format!(
-                        "{} has persisted stores but no provisioned.json; this is an incomplete installation. fix: restore the complete state directory from your copy; do not delete stores or bootstrap again — payment state may be unresolved",
-                        state.display()
-                    )));
+        if !initial && !state.join("provisioned.json").is_file() {
+            // Deletion is only safe advice when no persisted store exists:
+            // a directory that lost provisioned.json but kept journals or
+            // secrets is an incomplete installation to restore, not a
+            // never-provisioned one to discard.
+            // Anything besides the key ceremony, its scan anchors, the
+            // process lock and set-aside bootstraps is a store (journals,
+            // ledgers, generations, simulator chains, secrets), so a store
+            // added later can never be missed here.
+            let mut residue = false;
+            for entry in state.read_dir().map_err(io)? {
+                let name = entry.map_err(io)?.file_name();
+                let name = name.to_string_lossy();
+                if !["key-ceremony.json", "scan-anchors.json", "process.lock", provision::BOOTSTRAP_LOCK, provision::PENDING_FILE].contains(&name.as_ref())
+                    && !name.starts_with("incomplete-bootstrap-")
+                {
+                    residue = true;
                 }
+            }
+            let ceremony = ["key-ceremony.json", "scan-anchors.json"].iter().any(|n| state.join(n).exists());
+            if ceremony && !residue {
                 return Err(io(format!(
-                    "{} was never provisioned (no provisioned.json and no persisted stores). fix: run scripts/local-stack/bootstrap.sh first; if an earlier bootstrap failed before completing, delete this directory and bootstrap again. Never delete a provisioned installation to resolve payment uncertainty",
+                    "{} holds the testnet key ceremony but was never provisioned. fix: keep this directory (its key-ceremony.json holds the wallet signing shares; back it up) and rerun bootstrap --network testnet with the same --state; never delete it",
                     state.display()
                 )));
             }
-            for name in PERSISTED {
-                if !state.join(name).is_file() {
-                    return Err(io(format!(
-                        "missing persisted {name}; refusing to open a provisioned installation with incomplete stores. fix: restore the complete state directory from your copy; do not delete stores or bootstrap again — payment state may be unresolved"
-                    )));
-                }
+            if residue {
+                return Err(io(format!(
+                    "{} has persisted stores but no provisioned.json; this is an incomplete installation. fix: restore the complete state directory from your copy; do not delete stores or bootstrap again — payment state may be unresolved",
+                    state.display()
+                )));
             }
+            return Err(io(format!(
+                "{} was never provisioned (no provisioned.json and no persisted stores). fix: run scripts/local-stack/bootstrap.sh first; if an earlier bootstrap failed before completing, delete this directory and bootstrap again. Never delete a provisioned installation to resolve payment uncertainty",
+                state.display()
+            )));
+        }
+        if !initial && !state.join("ready.json").is_file() {
+            if state.join(provision::PENDING_FILE).is_file() {
+                return Err(io(format!(
+                    "{} has provisioned.json but no ready.json: a testnet bootstrap did not finish and this installation never served. fix: rerun bootstrap --network testnet with the same --state and the same --handoff it names in bootstrap-pending.json (it moves the unfinished files aside and keeps key-ceremony.json)",
+                    state.display()
+                )));
+            }
+            return Err(io(format!(
+                "{} has provisioned.json but no ready.json, and no bootstrap in progress: it may have served, or a simulator bootstrap did not finish. fix: restore ready.json (or the whole state directory) from your copy; do not bootstrap the same directory again, payment state may be unresolved. A simulator install that never started can be replaced by bootstrapping a new directory",
+                state.display()
+            )));
         }
         let lock = OpenOptions::new()
             .read(true)
@@ -189,17 +208,57 @@ impl Stack {
         let p: Provisioned = read(&state.join("provisioned.json"))?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
+        let live = p.network != NetworkKind::Simulator;
+        let chain_count = if live { 3 } else { 2 };
         if p.schema_version != 2
-            || p.keys.len() != 2
-            || p.sealed.len() != 2
-            || p.wallets.len() != 2
-            || p.assets.len() != 2
-            || p.destinations.len() != 2
-            || p.profiles.len() != 2
-            || secrets.sealing.len() != 4
+            || p.keys.len() != chain_count
+            || p.sealed.len() != chain_count
+            || p.wallets.len() != chain_count
+            || p.profiles.len() != chain_count
+            || p.destinations.len() < chain_count
+            || p.assets.len() < chain_count
+            || (!live && secrets.sealing.len() != 4)
         {
             return Err(io("invalid local provisioning format"));
         }
+        let signer_count: usize = p.sealed.iter().map(Vec::len).sum();
+        if !initial {
+            let mut required: Vec<String> = PERSISTED.iter().map(|n| n.to_string()).collect();
+            if !live {
+                required.extend(["simulator.jsonl".to_string(), "simulator.floor".to_string()]);
+            }
+            for i in 0..signer_count {
+                required.push(format!("ledger-{i}"));
+                required.push(format!("generation-{i}.json"));
+            }
+            for name in required {
+                if !state.join(&name).is_file() {
+                    return Err(io(format!(
+                        "missing persisted {name}; refusing to open a provisioned installation with incomplete stores. fix: restore the complete state directory from your copy; do not delete stores or bootstrap again — payment state may be unresolved"
+                    )));
+                }
+            }
+        }
+        let environment_id = p.environment_id.clone();
+        let ceremony: Option<testnet::KeyCeremonyRecord> = if live {
+            Some(read(&state.join(testnet::CEREMONY_FILE))?)
+        } else {
+            None
+        };
+        let live_chains = if live {
+            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?))?;
+            for (served, enrolled) in [chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()].iter().zip(&p.profiles) {
+                if served.hash()? != enrolled.hash()? {
+                    return Err(OicError::scope(format!(
+                        "the RPC endpoint for {} now serves a different chain profile than this install enrolled",
+                        enrolled.display_name
+                    )));
+                }
+            }
+            Some(chains)
+        } else {
+            None
+        };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let store = Arc::new(FileAuthorityStore::open(
             state.join("authority.json"),
@@ -211,7 +270,7 @@ impl Stack {
             fence,
             AuthorityConfig {
                 institution_id: inst(),
-                environment_id: environment(),
+                environment_id: environment_id.clone(),
                 authority_key_id: authority_key_id(),
                 admin_keys: admins(&p)?,
                 admin_quorum: 2,
@@ -223,7 +282,7 @@ impl Stack {
             clock.clone(),
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
-        let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment())?);
+        let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment_id.clone())?);
         // A token enrolled through `POST /v1/assets/proposals` or a super
         // wallet user produced a newer admin-signed enrollment; the signers
         // check its quorum again.
@@ -240,29 +299,74 @@ impl Stack {
             enrolled_materials: Some(enrolled.clone()),
             max_clock_skew_seconds: 30,
         };
-        let adapter_list = adapters();
+        let adapter_list = adapters_for(p.network);
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
+        let mut identities = BTreeMap::new();
+        // The Solana FROST validators, for super wallet users (`users.rs`).
         let mut validators = Vec::new();
         let fail = Arc::new(AtomicBool::new(fail_after_release));
         for (key_index, key) in p.keys.iter().enumerate() {
-            for (participant, sealed) in &p.sealed[key_index] {
-                let i = signers.len();
-                let provider: Arc<dyn CryptoProvider> = if key_index == 0 {
-                    Arc::new(DevSingleKeyProvider::with_os_rng(
+            // Build every participant's provider first: cggmp24 instances
+            // must know each other's identity keys before they sign.
+            let mut providers: Vec<Arc<dyn CryptoProvider>> = Vec::new();
+            let mut cggmp: Vec<Arc<Cggmp24Secp256k1Provider>> = Vec::new();
+            for (share_index, (participant, _)) in p.sealed[key_index].iter().enumerate() {
+                let i = signers.len() + share_index;
+                let provider: Arc<dyn CryptoProvider> = match &ceremony {
+                    None if key_index == 0 => Arc::new(DevSingleKeyProvider::with_os_rng(
                         SchemeId::EcdsaSecp256k1Keccak256Prehashed,
                         secrets.sealing[i],
-                    )?)
-                } else {
-                    let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
-                    validators.push(frost.clone());
-                    frost
+                    )?),
+                    None => {
+                        let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
+                        validators.push(frost.clone());
+                        frost
+                    }
+                    Some(c) => {
+                        let share = c
+                            .keys
+                            .get(key_index)
+                            .and_then(|k| k.shares.get(share_index))
+                            .filter(|s| &s.participant_id == participant)
+                            .ok_or_else(|| io("key-ceremony.json does not match the provisioned shares"))?;
+                        match share.identity_seed {
+                            Some(seed) => {
+                                let provider = Arc::new(Cggmp24Secp256k1Provider::for_scheme(
+                                    key.scheme,
+                                    participant.clone(),
+                                    share.sealing_key,
+                                    Box::new(rand::rngs::OsRng),
+                                )?);
+                                provider.set_identity_key(seed);
+                                identities.insert(participant.clone(), provider.identity_public_key()?);
+                                cggmp.push(provider.clone());
+                                provider
+                            }
+                            None => {
+                                let frost = users::provider(state, &share.sealing_key, participant, i, &authority)?;
+                                validators.push(frost.clone());
+                                frost
+                            }
+                        }
+                    }
                 };
+                providers.push(provider);
+            }
+            for a in &cggmp {
+                for b in &cggmp {
+                    if a.participant() != b.participant() {
+                        a.set_peer_identity(b.participant(), b.identity_public_key()?)?;
+                    }
+                }
+            }
+            for ((participant, sealed), provider) in p.sealed[key_index].iter().zip(providers) {
+                let i = signers.len();
                 let signer = Arc::new(Signer::open(
                     SignerIdentity {
                         participant_id: participant.clone(),
                         institution_id: inst(),
-                        environment_id: environment(),
+                        environment_id: environment_id.clone(),
                     },
                     roots.clone(),
                     BTreeMap::from([(
@@ -296,53 +400,111 @@ impl Stack {
                 }
             }
         }
-        let chains = chain::DurableChains::open(
-            &state.join("simulator.jsonl"),
-            p.genesis,
-            p.simulator_seeds,
-            (
-                p.wallets[0].address.as_slice().try_into().map_err(io)?,
-                p.wallets[1].address.as_slice().try_into().map_err(io)?,
-            ),
-        )?;
-        let (evm, solana) = chains.simulators()?;
-        let frost_signers = signers.iter().skip(p.sealed[0].len()).cloned();
+        // Super wallet users sign with the Solana key (index 1) only.
+        let frost_signers = signers.iter().skip(p.sealed[0].len()).take(p.sealed[1].len()).cloned();
         let users = users::LocalUsers::open(state, &p, &p.keys[1], validators.into_iter().zip(frost_signers).collect(), &signers, api_store.clone(), enrolled.clone())?;
         let desk = users.desk(api_store.clone());
-        let coordinator = Arc::new(Coordinator::new(
-            authority.clone(),
-            endpoints,
-            adapter_list.clone(),
-            clock.clone(),
-            Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
-        )?.with_user_endpoints(desk.clone()));
+        let coordinator = Arc::new(
+            Coordinator::new(
+                authority.clone(),
+                endpoints,
+                adapter_list.clone(),
+                clock.clone(),
+                Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
+            )?
+            .with_participant_identities(identities)
+            .with_user_endpoints(desk.clone()),
+        );
         // A previous process may have stopped mid-session: abort what never
         // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
         if let Some(e) = coordinator.recover().into_iter().find_map(|r| r.error) {
             return Err(e);
         }
+        let reconciler = Arc::new(Reconciler::open(
+            Arc::new(OperationsStore::open(state.join("operations.json"))?),
+            inst(),
+            environment_id.clone(),
+            KeyId::unchecked("local-reconciler-events"),
+            SigningKey::from_bytes(&secrets.events),
+        )?);
         let mut broadcaster = Broadcaster::new(
             authority.clone(),
             Arc::new(FileSubmissionStore::open(state.join("submissions.jsonl"))?),
             clock.clone(),
         );
-        for (i, chain) in [Chain::Evm, Chain::Solana].iter().enumerate() {
-            broadcaster.register_network(
-                p.profiles[i].clone(),
-                adapter_list[i].clone(),
-                chains.client(*chain, clock.clone())?,
-            )?;
-        }
-        broadcaster.recover()?;
-        let reconciler = Arc::new(Reconciler::open(
-            Arc::new(OperationsStore::open(state.join("operations.json"))?),
-            inst(),
-            environment(),
-            KeyId::unchecked("local-reconciler-events"),
-            SigningKey::from_bytes(&secrets.events),
-        )?);
         let mut catalog = Catalog::default();
-        catalog.vaults.insert(vault_id(), vault());
+        let chains = match &live_chains {
+            None => {
+                let durable = chain::DurableChains::open(
+                    &state.join("simulator.jsonl"),
+                    p.genesis,
+                    p.simulator_seeds,
+                    (
+                        p.wallets[0].address.as_slice().try_into().map_err(io)?,
+                        p.wallets[1].address.as_slice().try_into().map_err(io)?,
+                    ),
+                )?;
+                let (evm, solana) = durable.simulators()?;
+                for (i, chain) in [Chain::Evm, Chain::Solana].iter().enumerate() {
+                    broadcaster.register_network(
+                        p.profiles[i].clone(),
+                        adapter_list[i].clone(),
+                        durable.client(*chain, clock.clone())?,
+                    )?;
+                }
+                catalog.evidence.insert(
+                    p.profiles[0].chain_profile_id.clone(),
+                    Arc::new(oic_service_builder::EvmSimulatorEvidence(evm)),
+                );
+                catalog.evidence.insert(
+                    p.profiles[1].chain_profile_id.clone(),
+                    Arc::new(oic_service_builder::SolanaSimulatorEvidence(solana)),
+                );
+                Chains::Simulator(durable)
+            }
+            Some(c) => {
+                let clients: [Arc<dyn oic_service_broadcaster::ChainClient>; 3] =
+                    [c.evm.clone(), c.solana.clone(), c.bitcoin.clone()];
+                for (i, client) in clients.into_iter().enumerate() {
+                    broadcaster.register_network(p.profiles[i].clone(), adapter_list[i].clone(), client)?;
+                }
+                let solana_rpc = || oic_service_chain_rpc::jsonrpc::Endpoint::new(c.config.solana_devnet_rpc.clone(), std::time::Duration::from_secs(20));
+                let scanned = reconciler.export()?.scanned_blocks;
+                let resume = |i: usize| scanned.get(&p.profiles[i].chain_profile_id).and_then(|b| b.last_key_value()).map(|(h, _)| *h).unwrap_or(0);
+                let solana_anchor = p
+                    .anchors
+                    .iter()
+                    .find(|(id, _, _)| id == &p.profiles[1].chain_profile_id)
+                    .map(|(_, h, hash)| (*h, hash.clone()))
+                    .ok_or_else(|| io("testnet install has no Solana scan anchor"))?;
+                // Tokens enrolled after bootstrap join through `track` in
+                // sync_live; the file keeps the slot each one joined at.
+                let solana = Arc::new(
+                    live::SolanaWatchedBlocks::new(c.solana.clone(), solana_rpc()?, p.wallets[1].address.as_slice(), &p.assets, solana_anchor)?
+                        .with_enrolled(state.join(live::SOLANA_WATCH_FILE), resume(1))?,
+                );
+                let sources = vec![
+                    Arc::new(live::Paced::new(c.evm.clone()).resume_from(resume(0))),
+                    Arc::new(live::Paced::new(solana.clone()).with_step(5_000).resume_from(resume(1))),
+                    Arc::new(live::Paced::new(c.bitcoin.clone()).resume_from(resume(2))),
+                ];
+                catalog.evidence.insert(
+                    p.profiles[0].chain_profile_id.clone(),
+                    Arc::new(live::EvmRpcEvidence { client: c.evm.clone(), blocks: sources[0].clone(), reconciler: reconciler.clone() }),
+                );
+                catalog.evidence.insert(
+                    p.profiles[1].chain_profile_id.clone(),
+                    Arc::new(live::SolanaRpcEvidence { client: c.solana.clone(), rpc: solana_rpc()? }),
+                );
+                catalog.evidence.insert(
+                    p.profiles[2].chain_profile_id.clone(),
+                    Arc::new(live::BitcoinRpcEvidence { client: c.bitcoin.clone() }),
+                );
+                Chains::Live(LiveState { sources, solana, last: std::sync::Mutex::new(None), failed: std::sync::Mutex::new(None) })
+            }
+        };
+        broadcaster.recover()?;
+        catalog.vaults.insert(vault_id(), vault_in(&environment_id));
         for (i, adapter) in adapter_list.iter().enumerate() {
             catalog
                 .wallets
@@ -350,16 +512,6 @@ impl Stack {
             catalog
                 .keys
                 .insert(p.keys[i].key_id.clone(), p.keys[i].clone());
-            catalog
-                .assets
-                .insert(p.assets[i].asset_id.clone(), p.assets[i].clone());
-            catalog.destinations.insert(
-                (
-                    p.destinations[i].destination_id.clone(),
-                    p.destinations[i].version,
-                ),
-                p.destinations[i].clone(),
-            );
             catalog.profiles.insert(
                 p.profiles[i].chain_profile_id.clone(),
                 p.profiles[i].clone(),
@@ -376,14 +528,15 @@ impl Stack {
                     .collect(),
             );
         }
-        catalog.evidence.insert(
-            p.profiles[0].chain_profile_id.clone(),
-            Arc::new(oic_service_builder::EvmSimulatorEvidence(evm)),
-        );
-        catalog.evidence.insert(
-            p.profiles[1].chain_profile_id.clone(),
-            Arc::new(oic_service_builder::SolanaSimulatorEvidence(solana)),
-        );
+        for asset in &p.assets {
+            catalog.assets.insert(asset.asset_id.clone(), asset.clone());
+        }
+        for destination in &p.destinations {
+            catalog.destinations.insert(
+                (destination.destination_id.clone(), destination.version),
+                destination.clone(),
+            );
+        }
         let credentials = [
             (
                 &secrets.console,
@@ -432,7 +585,7 @@ impl Stack {
         });
         api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;
-        Ok(Arc::new(Self {
+        let stack = Arc::new(Self {
             api,
             chains,
             provisioned: p,
@@ -445,7 +598,11 @@ impl Stack {
             users,
             signer_assets,
             _lock: lock,
-        }))
+        });
+        if live && !initial {
+            spawn_live_scanner(&stack);
+        }
+        Ok(stack)
     }
     /// The HTTP router: the `oic-service-api` routes merged with the
     /// `/local/v1/*` extensions. Every request first advances the
@@ -468,6 +625,10 @@ impl Stack {
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop`
     pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
+        let backend_limits = match p.network {
+            NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
+            _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
+        };
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
         // Provisioned wallets first, in provisioning order (the console's
         // default source is the first active one), then enrolled ones.
@@ -490,27 +651,29 @@ impl Stack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}}))
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
-        for (wallet, asset) in self.provisioned.wallets.iter().zip(&self.provisioned.assets) {
-            self.monitor(wallet, asset)?;
+        for wallet in &self.provisioned.wallets {
+            let assets: Vec<Asset> = self.provisioned.assets.iter().filter(|a| a.network_id == wallet.network_id).cloned().collect();
+            self.monitor(wallet, &assets)?;
         }
         Ok(())
     }
-    /// Enroll `wallet`'s address with the reconciler for `asset` and
+    /// Enroll `wallet`'s address with the reconciler for `assets` (its
+    /// network's native coin and tokens) and
     /// activate it, so deposits post to the journal and checkpoints include
     /// it. Safe to repeat: an enrolled address is kept and an active one is
     /// not activated again.
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
-    pub(crate) fn monitor(&self, wallet: &ChainWallet, asset: &Asset) -> OicResult<()> {
+    pub(crate) fn monitor(&self, wallet: &ChainWallet, assets: &[Asset]) -> OicResult<()> {
         let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
         self.api.reconciler.enroll(
             DepositAddress {
                 deposit_address_id: id.clone(),
                 institution_id: inst(),
-                environment_id: environment(),
+                environment_id: self.provisioned.environment_id.clone(),
                 vault_id: wallet.vault_id.clone(),
                 chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
                 chain_profile_id: wallet.chain_profile_id.clone(),
@@ -518,13 +681,13 @@ impl Stack {
                 address: wallet.address.clone(),
                 address_display: wallet.address_display.clone(),
                 custody: AddressCustody::Controlled,
-                supported_assets: vec![asset.asset_id.clone()],
+                supported_assets: assets.iter().map(|a| a.asset_id.clone()).collect(),
                 routing_reference: None,
                 state: DepositAddressState::Inactive,
                 created_at: self.api.clock.now(),
                 retired_at: None,
             },
-            std::slice::from_ref(asset),
+            assets,
             Amount::ZERO,
         )?;
         let active = self.api.reconciler.export()?.enrollments.get(&id).is_some_and(|e| e.address.state == DepositAddressState::Active);
@@ -545,44 +708,66 @@ impl Stack {
         })?;
         Ok(())
     }
+    /// What `/local/v1/status` returns. A live stack answers from the
+    /// background scanner's last result (see `scanned_at`), so console polls
+    /// add no RPC load; it syncs here only before the first scan finished.
+    /// The simulator syncs on every call. When the newest background
+    /// refresh failed, the last good snapshot comes back with
+    /// `refresh_failed: {at, error}`, so a stale answer is never silent.
+    pub(crate) fn status(&self) -> OicResult<Value> {
+        if let Chains::Live(live) = &self.chains {
+            if let Some(mut v) = live.last.lock().map_err(|_| OicError::internal("live status lock"))?.clone() {
+                let failed = live.failed.lock().map_err(|_| OicError::internal("live status lock"))?.clone();
+                v["refresh_failed"] = failed.map_or(Value::Null, |(at, error)| json!({"at": at, "error": error}));
+                return Ok(v);
+            }
+        }
+        self.sync()
+    }
     fn sync(&self) -> OicResult<Value> {
-        let (evm, solana) = self.chains.simulators()?;
-        let sources: Vec<Box<dyn BlockSource>> = vec![
-            Box::new(EvmBlocks(evm.clone())),
-            Box::new(SolanaBlocks(solana.clone())),
-        ];
+        match &self.chains {
+            Chains::Simulator(durable) => self.sync_simulator(durable),
+            Chains::Live(live) => self.sync_live(live),
+        }
+    }
+    /// Poll every submitted operation's chain status. A failing family does
+    /// not stop the others; the first error is returned after all ran.
+    fn poll_submissions(&self) -> OicResult<()> {
         let families = self
             .api
             .coordinator
             .authority()
             .store()
             .read(|s| s.families.keys().cloned().collect::<Vec<_>>())?;
+        let mut first = None;
         for family in families {
-            if self.api.broadcaster.record(&family)?.is_some() {
-                self.api.broadcaster.poll(&family)?;
+            let polled = match self.api.broadcaster.record(&family) {
+                Ok(Some(_)) => self.api.broadcaster.poll(&family).map(|_| ()),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = polled {
+                first.get_or_insert(e);
             }
         }
+        first.map_or(Ok(()), Err)
+    }
+    fn reservations(&self) -> OicResult<BTreeMap<(ChainWalletId, AssetId), Amount>> {
         let native = self
             .provisioned
             .assets
             .iter()
+            .filter(|a| a.asset == AssetKind::Native)
             .map(|a| (a.network_id.clone(), a.asset_id.clone()))
             .collect();
-        let reservations = outstanding_reservations(
+        outstanding_reservations(
             self.api.coordinator.authority().store().as_ref(),
             // API-enrolled wallets too, such as a super wallet user's.
             &self.api.wallets()?,
             &native,
-        )?;
-        let mut checkpoints = Vec::new();
-        for source in &sources {
-            self.api.reconciler.sync(source.as_ref())?;
-            checkpoints.push(
-                self.api
-                    .reconciler
-                    .reconcile(source.as_ref(), &reservations)?,
-            );
-        }
+        )
+    }
+    fn publish_operations(&self) -> OicResult<()> {
         let ids = self
             .api
             .coordinator
@@ -596,10 +781,30 @@ impl Stack {
                 Err(e) => return Err(e),
             }
         }
+        Ok(())
+    }
+    fn sync_simulator(&self, durable: &Arc<chain::DurableChains>) -> OicResult<Value> {
+        let (evm, solana) = durable.simulators()?;
+        let sources: Vec<Box<dyn BlockSource>> = vec![
+            Box::new(EvmBlocks(evm.clone())),
+            Box::new(SolanaBlocks(solana.clone())),
+        ];
+        self.poll_submissions()?;
+        let reservations = self.reservations()?;
+        let mut checkpoints = Vec::new();
+        for source in &sources {
+            self.api.reconciler.sync(source.as_ref())?;
+            checkpoints.push(
+                self.api
+                    .reconciler
+                    .reconcile(source.as_ref(), &reservations)?,
+            );
+        }
+        self.publish_operations()?;
+        let p = &self.provisioned;
         // The provisioned wallets first (one per chain, in source order),
         // then API-enrolled wallets such as a super wallet user's; the
         // console finds each by `holdings.chain_wallet_id`.
-        let p = &self.provisioned;
         let mut listed: Vec<(usize, ChainWallet)> = p.wallets.iter().cloned().enumerate().collect();
         for w in self.api.wallets()? {
             if p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id) {
@@ -611,10 +816,157 @@ impl Stack {
         let mut balances = Vec::new();
         for (i, wallet) in listed {
             let source = &sources[i];
-            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
+            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"network_id":wallet.network_id,"asset_id":p.assets[i].asset_id,"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
     }
+    /// One bounded scan step per live chain, then reconciliation where the
+    /// index reached the chain's finalized block. A chain whose endpoint
+    /// fails reports `error` instead of failing the whole status.
+    fn sync_live(&self, live: &LiveState) -> OicResult<Value> {
+        if let Err(e) = self.poll_submissions() {
+            eprintln!("oic-local-stack: polling submissions: {e}");
+        }
+        let reservations = self.reservations()?;
+        let p = &self.provisioned;
+        // Read outside the reconciler's store lock: the assets and wallets
+        // enrolled since bootstrap, for the Solana watch set and the rows.
+        let export = self.api.reconciler.export()?;
+        let enrolled: Vec<ChainWallet> = self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)).collect();
+        let mut balances = Vec::new();
+        let mut checkpoints = Vec::new();
+        for (i, source) in live.sources.iter().enumerate() {
+            let chain = ["evm", "solana", "bitcoin"][i];
+            // Before the Solana scan, tokens and wallets enrolled since the
+            // last scan join its watch set.
+            let scanned = if i == 1 {
+                live.solana.track(&export).and_then(|()| source.scan(&self.api.reconciler))
+            } else {
+                source.scan(&self.api.reconciler)
+            };
+            let caught_up = matches!(scanned, Ok(true));
+            let error = scanned.err().map(|e| e.to_string());
+            if caught_up {
+                match self.api.reconciler.reconcile(source.as_ref(), &reservations) {
+                    Ok(c) => checkpoints.push(json!(c)),
+                    Err(e) => eprintln!("oic-local-stack: reconciling {chain}: {e}"),
+                }
+            }
+            let head = source.head();
+            for (wallet, asset) in status_rows(&p.wallets[i], &enrolled, &export.assets) {
+                let reserved = *reservations.get(&(wallet.chain_wallet_id.clone(), asset.asset_id.clone())).unwrap_or(&Amount::ZERO);
+                let observed = source.balance(&head, &wallet.address, &asset.asset);
+                // A holdings refusal (such as RecoveryRequired for a
+                // shortfall) is reported on its row; other chains go on.
+                let holdings = self.api.reconciler.holdings(&wallet.chain_wallet_id, &asset.asset_id, reserved);
+                balances.push(json!({
+                    "chain": chain,
+                    "chain_wallet_id": wallet.chain_wallet_id,
+                    "network_id": wallet.network_id,
+                    "asset_id": asset.asset_id,
+                    "symbol": asset.symbol,
+                    "decimals": asset.decimals,
+                    "head": head,
+                    "caught_up": caught_up,
+                    "wallet_balance": observed.as_ref().ok(),
+                    "holdings": holdings.as_ref().ok(),
+                    // Kept apart so a scan or balance error never hides a
+                    // holdings refusal such as RecoveryRequired.
+                    "error": error.clone().or_else(|| observed.err().map(|e| e.to_string())),
+                    "holdings_error": holdings.err().map(|e| e.to_string()),
+                }));
+            }
+        }
+        self.publish_operations()?;
+        let scanned_at = oic_authorization_state::SystemClock.now();
+        let value = json!({"balances":balances,"checkpoints":checkpoints,"scanned_at":scanned_at});
+        *live.last.lock().map_err(|_| OicError::internal("live status lock"))? = Some(value.clone());
+        Ok(value)
+    }
+
+}
+
+/// How to list the rows `/local/v1/status` reports for one live network:
+/// the provisioned wallet with every asset the reconciler knows on its
+/// network, including tokens activated after bootstrap, then each wallet
+/// enrolled later on that network, such as a super wallet user's, with the
+/// native coin it holds. Each row is found by its `chain_wallet_id`.
+///
+/// Verify: `cargo test -p oic-service-local-stack --lib status_rows`
+fn status_rows<'a>(provisioned: &'a ChainWallet, enrolled: &'a [ChainWallet], assets: &'a BTreeMap<AssetId, Asset>) -> Vec<(&'a ChainWallet, &'a Asset)> {
+    let here: Vec<&Asset> = assets.values().filter(|a| a.network_id == provisioned.network_id).collect();
+    let mut rows: Vec<_> = here.iter().map(|a| (provisioned, *a)).collect();
+    for w in enrolled.iter().filter(|w| w.network_id == provisioned.network_id) {
+        rows.extend(here.iter().filter(|a| a.asset == AssetKind::Native).map(|a| (w, *a)));
+    }
+    rows
+}
+
+/// Label every surface states: the network kind and the audit notice.
+pub fn profile_label(kind: NetworkKind) -> &'static str {
+    match kind {
+        NetworkKind::Simulator => PROFILE,
+        NetworkKind::Testnet => "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet / single D1 authority",
+        NetworkKind::Mainnet => "MAINNET (REAL FUNDS): enabled by reviewed sign-off / single D1 authority",
+    }
+}
+
+/// Shown next to every custody flow.
+pub const AUDIT_NOTICE: &str = "Not audited; never use with real funds.";
+
+/// The chains behind an open stack.
+pub(crate) enum Chains {
+    /// Durable local simulators with operator controls.
+    Simulator(Arc<chain::DurableChains>),
+    /// Live networks over RPC; no operator controls exist.
+    Live(LiveState),
+}
+
+pub(crate) struct LiveState {
+    /// EVM, Solana and Bitcoin block sources, in wallet order.
+    sources: Vec<Arc<live::Paced>>,
+    /// The Solana source inside `sources[1]`, for [`live::SolanaWatchedBlocks::track`].
+    solana: Arc<live::SolanaWatchedBlocks>,
+    /// The last status the background scanner computed.
+    last: std::sync::Mutex<Option<Value>>,
+    /// When the newest refresh failed and why; cleared by the next success.
+    failed: std::sync::Mutex<Option<(UnixSeconds, String)>>,
+}
+
+impl Chains {
+    pub(crate) fn tick(&self, now: UnixSeconds) -> OicResult<()> {
+        match self {
+            Chains::Simulator(d) => d.tick(now),
+            Chains::Live(_) => Ok(()),
+        }
+    }
+    pub(crate) fn control(&self, control: Control, at: UnixSeconds) -> OicResult<Outcome> {
+        match self {
+            Chains::Simulator(d) => d.control(control, at),
+            Chains::Live(_) => Err(OicError::invalid_request(
+                "live networks have no simulator controls: fund the wallet from a faucet and wait for confirmations",
+            )),
+        }
+    }
+}
+
+/// Keep a live stack's index current: every 15 seconds, one bounded scan
+/// step per chain and a reconciliation, until the stack is dropped.
+fn spawn_live_scanner(stack: &Arc<Stack>) {
+    let weak = Arc::downgrade(stack);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        let Some(stack) = weak.upgrade() else { return };
+        let result = stack.sync();
+        if let Err(e) = &result {
+            eprintln!("oic-local-stack: background scan: {e}");
+        }
+        if let Chains::Live(live) = &stack.chains {
+            if let Ok(mut failed) = live.failed.lock() {
+                *failed = result.err().map(|e| (oic_authorization_state::SystemClock.now(), e.to_string()));
+            }
+        }
+    });
 }
 
 /// One signer ledger's external high-water mark, kept in the local
@@ -682,5 +1034,46 @@ impl SignerEndpoint for ReleaseFault {
     }
     fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
         self.inner.abort(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wallet(id: &str, network: &str) -> ChainWallet {
+        ChainWallet {
+            chain_wallet_id: ChainWalletId::unchecked(id),
+            vault_id: VaultId::unchecked("operating"),
+            chain_profile_id: ChainProfileId::unchecked(network),
+            network_id: NetworkId::unchecked(network),
+            key_id: KeyId::unchecked(id),
+            key_epoch: Epoch(1),
+            address: Bytes(id.as_bytes().to_vec()),
+            address_display: id.into(),
+            active: true,
+        }
+    }
+
+    fn asset(id: &str, network: &str, asset: AssetKind) -> (AssetId, Asset) {
+        let a = Asset { asset_id: AssetId::unchecked(id), network_id: NetworkId::unchecked(network), asset, decimals: 6, symbol: id.into(), behavior: AssetBehaviorProfile::Standard };
+        (a.asset_id.clone(), a)
+    }
+
+    /// Codex finding on PR #83: a user wallet enrolled later and a token
+    /// activated later get status rows, so the console shows their
+    /// holdings; wallets and assets on other networks do not.
+    #[test]
+    fn status_rows_cover_wallets_and_tokens_enrolled_later() {
+        let token = AssetKind::SplToken { mint: Bytes(vec![9; 32]), token_program: Bytes(vec![6; 32]) };
+        let assets = BTreeMap::from([
+            asset("sol", "solana", AssetKind::Native),
+            asset("usdc-late", "solana", token),
+            asset("eth", "sepolia", AssetKind::Native),
+        ]);
+        let enrolled = [wallet("user-sol", "solana"), wallet("user-eth", "sepolia")];
+        let ops = wallet("ops-sol", "solana");
+        let rows: Vec<(&str, &str)> = status_rows(&ops, &enrolled, &assets).into_iter().map(|(w, a)| (w.chain_wallet_id.as_str(), a.asset_id.as_str())).collect();
+        assert_eq!(rows, [("ops-sol", "sol"), ("ops-sol", "usdc-late"), ("user-sol", "sol")]);
     }
 }

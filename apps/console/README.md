@@ -17,7 +17,9 @@ npm run build
 OIC_CONSOLE_STATE_DIR="$HOME/.local/state/oic-console" npm start
 ```
 
-Open `http://127.0.0.1:4174/setup` **on the machine running the server**. For a
+Open `http://localhost:4174/setup` **on the machine running the server**; use
+`localhost`, not `127.0.0.1`, because console passkeys belong to `localhost` and
+browsers refuse them on an IP address. For a
 remote machine, forward port 4174 over SSH rather than exposing the service on
 a public interface. `npm run dev` runs the same app in development mode; it also
 requires `OIC_CONSOLE_STATE_DIR`.

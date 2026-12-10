@@ -12,7 +12,10 @@ env:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: on the ubuntu-26.04 image behind ubuntu-latest, apt
+    # lists only the Microsoft repository, so softhsm2 is not found.
+    # Verify: the SoftHSM2 step of this job installs the package.
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v4
@@ -58,7 +61,10 @@ jobs:
 
   topology:
     name: Topology qualification
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: on the ubuntu-26.04 image behind ubuntu-latest, apt
+    # lists only the Microsoft repository, so softhsm2 is not found.
+    # Verify: the SoftHSM2 step of this job installs the package.
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v4
@@ -117,7 +123,7 @@ jobs:
 
   # Public test networks over the internet: Bitcoin signet and testnet4
   # through mempool.space (read-only plus a broadcast the node must reject),
-  # and the XRPL testnet and Aptos devnet, whose captcha-free faucets fund a
+  # and the XRPL testnet, Aptos devnet and Sui devnet, whose captcha-free faucets fund a
   # fresh FROST wallet for a real payment on every run. Mainnet is refused by the clients unless
   # mainnet_enabled is set, which nothing in CI does.
   public-testnets:
@@ -136,3 +142,5 @@ jobs:
       run: cargo test -p oic-service-chain-rpc --test xrpl_testnet --locked -- --include-ignored --test-threads 1 --nocapture
     - name: Aptos devnet (fullnode REST and indexer, faucet-funded FROST transfer)
       run: cargo test -p oic-service-chain-rpc --test aptos_devnet --locked -- --include-ignored --test-threads 1 --nocapture
+    - name: Sui devnet (GraphQL, faucet-funded FROST transfer)
+      run: cargo test -p oic-service-chain-rpc --test sui_devnet --locked -- --include-ignored --test-threads 1 --nocapture

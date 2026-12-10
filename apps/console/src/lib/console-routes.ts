@@ -22,6 +22,7 @@
  * | GET people, GET audit, GET audit/export?format=json\|csv, GET admin-changes | admin.read |
  * | POST people, PUT people/{id}, POST people/{id}/{revoke-sessions,disable} | people.manage |
  * | POST admin-changes, POST admin-changes/{id}/{challenge,approve,reject} | people.manage; approve needs a passkey step-up and another admin |
+ * | POST super-wallet/{root}/step-up/{escrow-withdraw,network-delegation} (challenge for the bridge's permanent writes) | superwallet.manage and every vault |
  * | GET settings (`mainnet_enabled`) | funds.read |
  * | GET freshness / PUT freshness | funds.read / freshness.configure |
  * | GET cases / PUT cases/{ref} | funds.read / case.assign |
@@ -67,6 +68,8 @@ import {
 } from "./admin-changes";
 import { custodyConfig, readCustody } from "./custody-server";
 import { passkeyCounts } from "./passkeys";
+import { canManageSuperWallet } from "./super-wallet";
+import { stepUpAction } from "./super-wallet-server";
 import { readCatalog, type LocalCatalog } from "./custody-model";
 import {
   defaultFreshness,
@@ -107,6 +110,7 @@ const ROUTES: [string, RegExp][] = [
   ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys)$/],
   ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options)$/],
   ["POST", /^admin-changes\/chg-[0-9a-f]{12}\/(challenge|approve|reject)$/],
+  ["POST", /^super-wallet\/[0-9a-f]{64}\/step-up\/(escrow-withdraw|network-delegation)$/],
   ["PUT", /^people\/[A-Za-z0-9-]{1,64}$/],
   ["POST", /^people\/[A-Za-z0-9-]{1,64}\/(revoke-sessions|disable)$/],
   ["PUT", /^freshness$/],
@@ -346,6 +350,14 @@ async function route(
     if (parts[2] === "approve")
       return { status: 200, body: write(db, () => approveAdminChange(db, principal, parts[1], body.credential, env)) };
     return { status: 200, body: write(db, () => rejectAdminChange(db, principal, parts[1], body)) };
+  }
+
+  if (parts[0] === "super-wallet") {
+    // The challenge for a permanent super wallet write; the custody bridge
+    // (`super-wallet-server.ts`) checks the answer before forwarding.
+    if (!canManageSuperWallet(principal) || !principal.vaults.includes("*"))
+      throw new AuthError(403, "Super wallet management needs superwallet.manage on every vault.");
+    return { status: 200, body: write(db, () => stepUpOptions(db, principal, stepUpAction(parts[1], parts[3]), env)) };
   }
 
   if (path === "freshness") {

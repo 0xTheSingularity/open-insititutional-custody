@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
+<p class="banner" role="note">Not audited; never use with real funds</p>
 <main>
   <header><span class="mark" aria-hidden="true">✓</span><div><h1>Independent custody approval</h1><p>Verify the operation. Approve with your enrolled passkey.</p></div></header>
   <p class="notice">Use only your institution’s independently installed build. This page cannot prove its own distribution is trustworthy.</p>
@@ -19,11 +20,13 @@
     <label>Enrolled approval identity <input id="credential" required autocomplete="off" spellcheck="false"></label>
     <button id="verify" type="submit" disabled>Verify finalized records</button>
   </form>
+  <p id="link-notice" role="alert" hidden></p>
   <section id="operation" hidden aria-labelledby="operation-title">
-    <h2 id="operation-title">Verified operation</h2>
+    <h2 id="operation-title">Verified operation <span id="network" class="badge"></span></h2>
     <p id="mode" class="notice"></p>
     <dl id="details"></dl>
     <p id="warnings"></p>
+    <p id="countdown" hidden></p>
     <button id="approve" disabled>Approve exact operation with passkey</button>
   </section>
   <p id="status" role="status" aria-live="polite">Loading installed verifier…</p>

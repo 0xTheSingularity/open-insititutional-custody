@@ -48,6 +48,7 @@ members = [
     "services/node-runner",
     "apps/independent-approval-client",
     "apps/approver-client",
+    "apps/approval-web",
     "apps/super-wallet-device",
     "cli/oic",
     "crates/client",
@@ -204,6 +205,11 @@ opt-level = 3
 [profile.dev.package.k256]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+# Safe-prime generation for cggmp24 key ceremonies tests primality here.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
 opt-level = 3
 # The same for Ed25519 group arithmetic: the user-share tests run hundreds of
 # FROST signing sessions, and each one takes seconds unoptimized.

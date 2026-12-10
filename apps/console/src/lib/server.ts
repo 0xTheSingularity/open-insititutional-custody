@@ -47,6 +47,24 @@ function custodyBridge(demo: boolean): Snapshot["preflight"]["custody_bridge"] {
   return process.env.OIC_CONSOLE_CUSTODY_TOKEN ? "configured" : "not_configured";
 }
 
+/**
+ * How the console links to the stack's browser approver: the origin in
+ * OIC_CONSOLE_APPROVER_ORIGIN (scripts/oic-up.sh sets it to the approver's
+ * portal URL), else http://127.0.0.1:8788. A value that is not an http(s)
+ * URL falls back to the default rather than producing a broken link.
+ *
+ * Verify: `npm test` ("the approver link follows OIC_CONSOLE_APPROVER_ORIGIN").
+ */
+function approverOrigin() {
+  const fallback = "http://127.0.0.1:8788";
+  try {
+    const url = new URL(process.env.OIC_CONSOLE_APPROVER_ORIGIN || fallback);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function snapshot(setup: Setup, demo = false): Snapshot {
   const bridge = custodyBridge(demo);
   return {
@@ -63,6 +81,7 @@ function snapshot(setup: Setup, demo = false): Snapshot {
       // Only served after openStore and BEGIN IMMEDIATE succeeded.
       durable_state: !demo,
       custody_bridge: bridge,
+      approver_origin: approverOrigin(),
       release_signature_verified: false,
     },
     production_ready: false,

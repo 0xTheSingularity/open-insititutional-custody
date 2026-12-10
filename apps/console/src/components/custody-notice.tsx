@@ -58,7 +58,7 @@ export function NetworkBadge({
       />
       {LABELS[network]}
       {detail && (
-        <span className="hidden text-muted-foreground lg:inline">
+        <span className="hidden text-muted-foreground 2xl:inline">
           · {detail}
         </span>
       )}
