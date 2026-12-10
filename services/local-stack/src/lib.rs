@@ -138,7 +138,7 @@ impl Stack {
             for entry in state.read_dir().map_err(io)? {
                 let name = entry.map_err(io)?.file_name();
                 let name = name.to_string_lossy();
-                if !["key-ceremony.json", "scan-anchors.json", "process.lock", provision::BOOTSTRAP_LOCK].contains(&name.as_ref())
+                if !["key-ceremony.json", "scan-anchors.json", "process.lock", provision::BOOTSTRAP_LOCK, provision::PENDING_FILE].contains(&name.as_ref())
                     && !name.starts_with("incomplete-bootstrap-")
                 {
                     residue = true;
@@ -163,8 +163,14 @@ impl Stack {
             )));
         }
         if !initial && !state.join("ready.json").is_file() {
+            if state.join(provision::PENDING_FILE).is_file() {
+                return Err(io(format!(
+                    "{} has provisioned.json but no ready.json: a testnet bootstrap did not finish and this installation never served. fix: rerun bootstrap --network testnet with the same --state and the same --handoff it names in bootstrap-pending.json (it moves the unfinished files aside and keeps key-ceremony.json)",
+                    state.display()
+                )));
+            }
             return Err(io(format!(
-                "{} has provisioned.json but no ready.json: bootstrap did not finish and this installation never served. fix: for a testnet install rerun bootstrap --network testnet with the same --state and an empty --handoff (it moves the unfinished files aside and keeps key-ceremony.json); for a simulator install, bootstrap a new directory",
+                "{} has provisioned.json but no ready.json, and no bootstrap in progress: it may have served, or a simulator bootstrap did not finish. fix: restore ready.json (or the whole state directory) from your copy; do not bootstrap the same directory again, payment state may be unresolved. A simulator install that never started can be replaced by bootstrapping a new directory",
                 state.display()
             )));
         }
@@ -474,7 +480,7 @@ impl Stack {
                     p.profiles[2].chain_profile_id.clone(),
                     Arc::new(live::BitcoinRpcEvidence { client: c.bitcoin.clone() }),
                 );
-                Chains::Live(LiveState { sources, last: std::sync::Mutex::new(None) })
+                Chains::Live(LiveState { sources, last: std::sync::Mutex::new(None), failed: std::sync::Mutex::new(None) })
             }
         };
         broadcaster.recover()?;
@@ -639,10 +645,14 @@ impl Stack {
     /// What `/local/v1/status` returns. A live stack answers from the
     /// background scanner's last result (see `scanned_at`), so console polls
     /// add no RPC load; it syncs here only before the first scan finished.
-    /// The simulator syncs on every call.
+    /// The simulator syncs on every call. When the newest background
+    /// refresh failed, the last good snapshot comes back with
+    /// `refresh_failed: {at, error}`, so a stale answer is never silent.
     pub(crate) fn status(&self) -> OicResult<Value> {
         if let Chains::Live(live) = &self.chains {
-            if let Some(v) = live.last.lock().map_err(|_| OicError::internal("live status lock"))?.clone() {
+            if let Some(mut v) = live.last.lock().map_err(|_| OicError::internal("live status lock"))?.clone() {
+                let failed = live.failed.lock().map_err(|_| OicError::internal("live status lock"))?.clone();
+                v["refresh_failed"] = failed.map_or(Value::Null, |(at, error)| json!({"at": at, "error": error}));
                 return Ok(v);
             }
         }
@@ -812,6 +822,8 @@ pub(crate) struct LiveState {
     sources: Vec<Arc<live::Paced>>,
     /// The last status the background scanner computed.
     last: std::sync::Mutex<Option<Value>>,
+    /// When the newest refresh failed and why; cleared by the next success.
+    failed: std::sync::Mutex<Option<(UnixSeconds, String)>>,
 }
 
 impl Chains {
@@ -838,8 +850,14 @@ fn spawn_live_scanner(stack: &Arc<Stack>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(15));
         let Some(stack) = weak.upgrade() else { return };
-        if let Err(e) = stack.sync() {
+        let result = stack.sync();
+        if let Err(e) = &result {
             eprintln!("oic-local-stack: background scan: {e}");
+        }
+        if let Chains::Live(live) = &stack.chains {
+            if let Ok(mut failed) = live.failed.lock() {
+                *failed = result.err().map(|e| (oic_authorization_state::SystemClock.now(), e.to_string()));
+            }
         }
     });
 }

@@ -572,6 +572,17 @@ impl BlockSource for SolanaRpcClient {
         Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects, approvals: Vec::new() })
     }
 
+    /// Blockhash only (`getBlock` with `transactionDetails: none`).
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        let block = self.rpc.call_value(
+            "getBlock",
+            json!([height, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]),
+        )?;
+        if block.is_null() {
+            return Err(OicError::stale_evidence("missing block; backfill required"));
+        }
+        Ok(Bytes(from_base58(block["blockhash"].as_str().unwrap_or_default())?.to_vec()))
+    }
     /// Plain RPC has no historical balances: this answers only while the node
     /// still stands at the checkpoint's slot, and otherwise reports stale
     /// evidence so the caller re-anchors the checkpoint.
