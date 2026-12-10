@@ -205,7 +205,15 @@ export class OicClient {
     for (;;) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error(`operation ${operationFamilyId} not final after ${timeoutMs} ms (last state ${state ?? "unknown"})`);
-      state = await this.refresh(operationFamilyId, AbortSignal.timeout(remaining));
+      // A referenced timer, unlike AbortSignal.timeout, keeps the event loop
+      // alive until the deadline even when nothing else is pending.
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(new Error(`operation ${operationFamilyId} not final after ${timeoutMs} ms`)), remaining);
+      try {
+        state = await this.refresh(operationFamilyId, abort.signal);
+      } finally {
+        clearTimeout(timer);
+      }
       if (FINAL_STATES.includes(state)) return state;
       await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(0, deadline - Date.now()))));
     }

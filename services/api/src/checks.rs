@@ -446,6 +446,21 @@ impl<S: AuthorityStore> Api<S> {
                 if grant.body.approver_credential_id != cosigner || grant.body.approver_role != ApprovalRole::Automated {
                     return unavailable("grant is not the co-signer's Automated grant".into());
                 }
+                // A grant for another candidate or template would be recorded
+                // at D1 and then block every corrected answer, so it is
+                // refused before recording.
+                let scope_ok = match (&grant.body.scope, &record.built.template) {
+                    (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, None) => {
+                        *candidate_id == record.built.candidate.candidate_id
+                            && *candidate_revision == record.built.candidate.candidate_revision
+                            && *preview_hash == record.built.preview_hash
+                    }
+                    (GrantScope::BoundedDirectTransfer { template }, Some(expected)) => template == expected,
+                    _ => false,
+                };
+                if !scope_ok {
+                    return unavailable("grant is not scoped to this candidate".into());
+                }
                 match self.record_grant(record.clone(), *grant) {
                     Ok(updated) => Ok(updated),
                     Err(e) => unavailable(format!("grant refused: {}", e.detail)),

@@ -140,10 +140,14 @@ pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<
         }
         AuthorityEvent::CheckRecorded { intent_id, kind, outcome, detail, commit_sequence } => {
             c.insert("intent".to_string(), object_commitment("intent", intent_id.as_str())?);
-            // A provider's free-text reason can contain a marker the log
-            // refuses (`share:`); the event commitment still binds the original.
-            let lower = detail.to_ascii_lowercase();
-            let detail = if crate::chain::REDACTION_MARKERS.iter().any(|m| lower.contains(m)) { "[redacted: secret marker]" } else { detail.as_str() };
+            // A provider's free-text reason or an intent id can contain a
+            // marker the log refuses (`share:`); the intent and event
+            // commitments still bind the originals.
+            let safe = |s: &str| -> String {
+                let lower = s.to_ascii_lowercase();
+                if crate::chain::REDACTION_MARKERS.iter().any(|m| lower.contains(m)) { "[redacted: secret marker]".into() } else { s.to_string() }
+            };
+            let (intent_id, detail) = (safe(intent_id.as_str()), safe(detail));
             (
                 "authority.check_recorded",
                 format!("commit_sequence={commit_sequence} intent_id={intent_id} kind={kind:?} outcome={outcome:?} detail={detail:?}"),

@@ -521,6 +521,25 @@ async fn http_missing_cosigner_signature_refuses() {
     t.not_signed();
     assert_eq!(t.api.store.get(&IntentId::unchecked("checks-1")).unwrap().dispatch, DispatchState::Ready);
     assert_eq!(t.checks().await, vec![(CheckKind::Cosigner, CheckOutcome::Unavailable)]);
+
+    // A grant from the enrolled key for another preview is refused before
+    // D1 records it, so a corrected answer can still be recorded later.
+    let wrong_scope = serve(|_, body| {
+        let mut req: CosignerRequest = serde_json::from_slice(body).unwrap();
+        req.preview_hash = Hash32([0xee; 32]);
+        (200, json(serde_json::json!({"decision": "approve", "grant": cosigner_grant(&req, T0)})), Duration::ZERO)
+    });
+    let mut checks = PreSignChecks::default();
+    checks.cosigners.insert(CredentialId::unchecked(COSIGNER), CheckEndpoint { url: wrong_scope, token: None });
+    let t = case("evm", None, true, checks);
+    assert_eq!(t.create().await.0, StatusCode::OK);
+    assert_eq!(t.approve().await.0, StatusCode::OK);
+    let (status, error) = t.submit().await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("APPROVAL_REQUIRED")), "wrong scope: {error}");
+    assert!(error["detail"].as_str().unwrap().contains("not scoped to this candidate"), "{error}");
+    let recorded = t.world.authority.recorded_approvals(&IntentId::unchecked("checks-1")).unwrap();
+    assert!(recorded.iter().all(|r| r.grant.body.approver_credential_id.as_str() != COSIGNER), "not recorded at D1");
+    t.not_signed();
 }
 
 /// Endpoints come only from environment variables; a non-loopback `http`
