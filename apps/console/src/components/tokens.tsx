@@ -39,6 +39,7 @@ import {
   readChainBalances,
   readTokenLookup,
   readWalletBalances,
+  signerReady,
   type AssetEntry,
   type Holdings,
   type LocalCatalog,
@@ -207,6 +208,9 @@ function TokenList({
       .map((e) => ({ wallet: w, entry: e })),
   );
   const pending = entries.filter((e) => e.state === "pending");
+  const needRestart = entries.filter(
+    (e) => e.state === "active" && !signerReady(catalog, e.asset.asset_id),
+  );
 
   return (
     <div className="space-y-6">
@@ -237,6 +241,21 @@ function TokenList({
           )}
         </div>
       </div>
+      {needRestart.length > 0 && (
+        <Alert>
+          <TriangleAlert aria-hidden="true" />
+          <AlertTitle>
+            Restart the custody stack before sending{" "}
+            {needRestart.map((e) => e.asset.symbol).join(", ")}
+          </AlertTitle>
+          <AlertDescription>
+            The stack&apos;s signers load the token list when they start, so a
+            token enrolled since then cannot be signed yet. Run{" "}
+            <code>bash scripts/local-stack/restart.sh &quot;$INSTALL&quot;</code>{" "}
+            and reload this page.
+          </AlertDescription>
+        </Alert>
+      )}
       {pending.length > 0 && (
         <Alert>
           <Coins aria-hidden="true" />
@@ -315,8 +334,12 @@ function TokenList({
                     h.chain_wallet_id === wallet.chain_wallet_id &&
                     h.asset_id === a.asset_id,
                 )?.available;
+                // The stack's signers load the token list at start: a token
+                // enrolled since needs a restart before it can be sent.
+                const restart =
+                  entry.state === "active" && !signerReady(catalog, a.asset_id);
                 const sendable =
-                  entry.state === "active" && a.behavior === "standard";
+                  entry.state === "active" && a.behavior === "standard" && !restart;
                 return (
                   <TableRow key={`${wallet.chain_wallet_id}:${a.asset_id}`}>
                     <TableCell>
@@ -328,6 +351,14 @@ function TokenList({
                         )}
                         {a.behavior === "nonstandard" && (
                           <Badge variant="outline">Watch only</Badge>
+                        )}
+                        {restart && (
+                          <Badge
+                            variant="outline"
+                            title="The custody stack's signers load the token list when they start. Run bash scripts/local-stack/restart.sh with your install directory, then send."
+                          >
+                            Restart stack to send
+                          </Badge>
                         )}
                       </div>
                       {id.address && (

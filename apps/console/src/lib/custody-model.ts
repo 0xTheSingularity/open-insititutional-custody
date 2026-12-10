@@ -119,7 +119,17 @@ export type LocalCatalog = {
   }[];
   policy: Policy;
   backend_limits: Record<string, string>;
+  /** Asset IDs the running signers can sign for. The local stack's signers
+   * load the token list once at start, so a token enrolled since is missing
+   * until the stack restarts. Absent when the backend does not report it. */
+  signer_assets?: string[];
 };
+
+/** Whether the running signers can sign `assetId` (true when the backend
+ * does not report its signers' assets). */
+export function signerReady(catalog: Pick<LocalCatalog, "signer_assets">, assetId: string): boolean {
+  return !catalog.signer_assets || catalog.signer_assets.includes(assetId);
+}
 /** A transfer intent as the custody API accepts and returns it. */
 export type CustodyIntent = {
   schema_version: 1;
@@ -658,6 +668,7 @@ export function readCatalog(value: unknown): LocalCatalog {
   });
   policy(v.policy);
   Object.values(object(v.backend_limits)).forEach(text);
+  if (v.signer_assets !== undefined) list(v.signer_assets).forEach(text);
   require(list(v.wallets).length > 0 && list(v.assets).length > 0);
   const catalog = value as LocalCatalog;
   require(

@@ -27,6 +27,7 @@ import {
   readIntentIds,
   readIntentRecord,
   readWalletBalances,
+  signerReady,
   type CustodyIntentRecord,
   type Holdings,
   type LocalCatalog,
@@ -75,10 +76,14 @@ export function LocalTransferComposer({
   );
   const wallet = catalog.wallets.find((w) => w.chain_wallet_id === walletId);
   // Sendable assets on the wallet's network, native coin first; watch-only
-  // tokens are never offered.
+  // tokens, and tokens the running signers have not loaded yet, are never
+  // offered.
   const assets = catalog.assets
     .filter(
-      (a) => a.network_id === wallet?.network_id && a.behavior === "standard",
+      (a) =>
+        a.network_id === wallet?.network_id &&
+        a.behavior === "standard" &&
+        signerReady(catalog, a.asset_id),
     )
     .sort((a, b) => Number(b.asset === "native") - Number(a.asset === "native"));
   const native = assets.find((a) => a.asset === "native");

@@ -232,6 +232,12 @@ test("token transfer: amount in token decimals, fee in the native coin, each aga
       1792550000,
       "user-member-1",
     );
+  // The stack's signers load the token list at start: until a restart puts
+  // MEME in it, MEME cannot be sent; native coins still can.
+  catalog.signer_assets = catalog.assets.filter((a) => a.asset_id !== "meme").map((a) => a.asset_id);
+  assert.throws(() => prepare(), /Select an active source/, "a token the signers have not loaded is refused");
+  assert.equal(prepare({ assetId: undefined, amount: "0.5" }).intent.operation.asset_transfer.asset_id, "sol");
+  catalog.signer_assets.push("meme");
   const sent = prepare();
   assert.equal(sent.intent.operation.asset_transfer.asset_id, "meme");
   assert.equal(sent.intent.operation.asset_transfer.amount_base_units, "2500000");

@@ -13,6 +13,7 @@
 import { parseDecimalUnits } from "./amount";
 import {
   readIntent,
+  signerReady,
   type CustodyIntent,
   type LocalCatalog,
   type Holdings,
@@ -115,7 +116,8 @@ export function prepareIntent(
         (a) =>
           a.asset_id === input.assetId &&
           a.network_id === wallet?.network_id &&
-          a.behavior === "standard",
+          a.behavior === "standard" &&
+          signerReady(catalog, a.asset_id),
       )
     : native;
   const destination = catalog.destinations.find(
