@@ -340,6 +340,13 @@ monitor can see:
   mint. Tokens in any other token account the wallet owns are not counted;
   moving tokens out of the associated account counts as an outflow. Move
   tokens held elsewhere into the associated account to use them.
+- **An SPL token enrolled later is watched from the next scan.** Once its
+  admin quorum activates it, the stack adds the token's associated account
+  to the Solana watch set and records the slot it joined at in
+  `state/solana-watch.json`. Deposits after that slot reach the journal.
+  A balance the account already held shows as a reconciliation difference
+  until a signed correction posts it, so fund a new token after enrolling
+  it.
 - Provider URLs (`OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
   `OIC_BITCOIN_SIGNET_ESPLORA_URL`) must be `https://`; plain `http://` is
   accepted only for a node on this machine (a loopback address or

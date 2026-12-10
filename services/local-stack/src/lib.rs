@@ -464,19 +464,15 @@ impl Stack {
                     .find(|(id, _, _)| id == &p.profiles[1].chain_profile_id)
                     .map(|(_, h, hash)| (*h, hash.clone()))
                     .ok_or_else(|| io("testnet install has no Solana scan anchor"))?;
+                // Tokens enrolled after bootstrap join through `track` in
+                // sync_live; the file keeps the slot each one joined at.
+                let solana = Arc::new(
+                    live::SolanaWatchedBlocks::new(c.solana.clone(), solana_rpc()?, p.wallets[1].address.as_slice(), &p.assets, solana_anchor)?
+                        .with_enrolled(state.join(live::SOLANA_WATCH_FILE), resume(1))?,
+                );
                 let sources = vec![
                     Arc::new(live::Paced::new(c.evm.clone()).resume_from(resume(0))),
-                    Arc::new(
-                        live::Paced::new(Arc::new(live::SolanaWatchedBlocks::new(
-                            c.solana.clone(),
-                            solana_rpc()?,
-                            p.wallets[1].address.as_slice(),
-                            &p.assets,
-                            solana_anchor,
-                        )?))
-                        .with_step(5_000)
-                        .resume_from(resume(1)),
-                    ),
+                    Arc::new(live::Paced::new(solana.clone()).with_step(5_000).resume_from(resume(1))),
                     Arc::new(live::Paced::new(c.bitcoin.clone()).resume_from(resume(2))),
                 ];
                 catalog.evidence.insert(
@@ -491,7 +487,7 @@ impl Stack {
                     p.profiles[2].chain_profile_id.clone(),
                     Arc::new(live::BitcoinRpcEvidence { client: c.bitcoin.clone() }),
                 );
-                Chains::Live(LiveState { sources, last: std::sync::Mutex::new(None), failed: std::sync::Mutex::new(None) })
+                Chains::Live(LiveState { sources, solana, last: std::sync::Mutex::new(None), failed: std::sync::Mutex::new(None) })
             }
         };
         broadcaster.recover()?;
@@ -792,7 +788,13 @@ impl Stack {
         for (i, source) in live.sources.iter().enumerate() {
             let chain = ["evm", "solana", "bitcoin"][i];
             let wallet = &p.wallets[i];
-            let scanned = source.scan(&self.api.reconciler);
+            // Before the Solana scan, and outside the reconciler's store
+            // lock, tokens activated since the last scan join its watch set.
+            let scanned = if i == 1 {
+                self.api.reconciler.export().and_then(|e| live.solana.track(&e.assets.into_values().collect::<Vec<_>>())).and_then(|()| source.scan(&self.api.reconciler))
+            } else {
+                source.scan(&self.api.reconciler)
+            };
             let caught_up = matches!(scanned, Ok(true));
             let error = scanned.err().map(|e| e.to_string());
             if caught_up {
@@ -857,6 +859,8 @@ pub(crate) enum Chains {
 pub(crate) struct LiveState {
     /// EVM, Solana and Bitcoin block sources, in wallet order.
     sources: Vec<Arc<live::Paced>>,
+    /// The Solana source inside `sources[1]`, for [`live::SolanaWatchedBlocks::track`].
+    solana: Arc<live::SolanaWatchedBlocks>,
     /// The last status the background scanner computed.
     last: std::sync::Mutex<Option<Value>>,
     /// When the newest refresh failed and why; cleared by the next success.

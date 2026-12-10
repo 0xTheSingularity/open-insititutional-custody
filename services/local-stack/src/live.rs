@@ -450,26 +450,42 @@ impl BlockSource for Paced {
 /// commitment and the head is the finalized slot, so no cached block can be
 /// orphaned later. Deposits show up about 13 s after they confirm.
 ///
-/// It watches a fixed set: the wallet and its associated token account
-/// (ATA) for each registered mint, the account transfers spend from. Token
-/// effects and token balances cover exactly those ATAs, so tokens moved to
-/// another account of the same wallet count as an outflow on both sides,
-/// and the set (hence every reported block hash) is the same after a
-/// restart. Tokens in other accounts the wallet owns are not custody
-/// holdings here; move them into the ATA first.
+/// It watches the wallet and its associated token account (ATA) for each
+/// registered mint, the account transfers spend from. Token effects and
+/// token balances cover exactly those ATAs, so tokens moved to another
+/// account of the same wallet count as an outflow on both sides. Tokens in
+/// other accounts the wallet owns are not custody holdings here; move them
+/// into the ATA first.
+///
+/// The set grows when a token is enrolled after bootstrap
+/// ([`SolanaWatchedBlocks::track`]). A new ATA counts only in slots after
+/// the one the source had indexed when it joined; that slot is saved in
+/// [`SOLANA_WATCH_FILE`], so every reported block hash, including those the
+/// reconciler already stored, is the same after a restart.
 pub struct SolanaWatchedBlocks {
     client: Arc<SolanaRpcClient>,
     rpc: Endpoint,
-    /// The wallet followed by its ATAs ([`solana_watch_list`]).
+    /// The wallet followed by its bootstrap ATAs ([`solana_watch_list`]).
     watched: Vec<Pubkey>,
-    /// The ATAs alone: the only token accounts whose changes count.
+    /// The bootstrap ATAs alone. With [`WatchState::added`], the only
+    /// token accounts whose changes count.
     token_accounts: BTreeSet<Pubkey>,
     anchor: (u64, Bytes),
+    /// Where ATAs added later are saved, and the slot the reconciler had
+    /// scanned when this process started ([`SolanaWatchedBlocks::with_enrolled`]).
+    enrolled: Option<(std::path::PathBuf, u64)>,
     state: Mutex<WatchState>,
 }
 
+/// File in the state directory that records each ATA added to the Solana
+/// watch set after bootstrap, with the slot after which it counts.
+pub const SOLANA_WATCH_FILE: &str = "solana-watch.json";
+
 #[derive(Default)]
 struct WatchState {
+    /// ATAs of tokens enrolled after bootstrap, each with the slot after
+    /// which its changes count.
+    added: BTreeMap<Pubkey, u64>,
     newest: BTreeMap<Pubkey, String>,
     slots: BTreeSet<u64>,
     blocks: BTreeMap<u64, IndexedBlock>,
@@ -494,7 +510,52 @@ impl SolanaWatchedBlocks {
     pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, wallet: &[u8], assets: &[Asset], anchor: (u64, Bytes)) -> OicResult<Self> {
         let watched = solana_watch_list(wallet, assets)?;
         let token_accounts = watched[1..].iter().copied().collect();
-        Ok(SolanaWatchedBlocks { client, rpc, watched, token_accounts, anchor, state: Mutex::new(WatchState::default()) })
+        Ok(SolanaWatchedBlocks { client, rpc, watched, token_accounts, anchor, enrolled: None, state: Mutex::new(WatchState::default()) })
+    }
+
+    /// How to let tokens enrolled after bootstrap join the watch set: name
+    /// the file that records them ([`SOLANA_WATCH_FILE`] in the state
+    /// directory) and the slot the reconciler has scanned up to, then call
+    /// [`Self::track`] before each scan. ATAs already in the file keep the
+    /// slot they joined at.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --lib a_token_enrolled_later`
+    pub fn with_enrolled(mut self, file: std::path::PathBuf, scanned: u64) -> OicResult<Self> {
+        if file.exists() {
+            let saved: BTreeMap<String, u64> = crate::storage::read(&file)?;
+            let added = saved.iter().map(|(k, since)| Ok((from_base58(k)?, *since))).collect::<OicResult<_>>()?;
+            self.lock()?.added = added;
+        }
+        self.enrolled = Some((file, scanned));
+        Ok(self)
+    }
+
+    /// Watch the ATA of every SPL token in `assets` on this network that is
+    /// not watched yet, counting its changes only after the slot indexed
+    /// now. Blocks at or below that slot keep the hashes the reconciler may
+    /// already hold; a balance the ATA held before it shows as a checkpoint
+    /// difference until a signed correction posts it, as for any token
+    /// enrolled later. The new set is saved before it is used. Call it
+    /// outside the reconciler's store lock: pass `Reconciler::export`'s
+    /// assets read before the scan.
+    pub fn track(&self, assets: &[Asset]) -> OicResult<()> {
+        let (file, scanned) = self.enrolled.as_ref().ok_or_else(|| OicError::internal("track needs with_enrolled"))?;
+        let network = self.client.profile().network_id;
+        let mine: Vec<Asset> = assets.iter().filter(|a| a.network_id == network).cloned().collect();
+        let mut s = self.lock()?;
+        let since = s.covered.max(*scanned).max(self.anchor.0);
+        let mut added = s.added.clone();
+        for ata in solana_watch_list(&self.watched[0], &mine)?.into_iter().skip(1) {
+            if !self.token_accounts.contains(&ata) {
+                added.entry(ata).or_insert(since);
+            }
+        }
+        if added != s.added {
+            let saved: BTreeMap<String, u64> = added.iter().map(|(k, v)| (to_base58(k), *v)).collect();
+            crate::storage::replace(file, &saved)?;
+            s.added = added;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> OicResult<std::sync::MutexGuard<'_, WatchState>> {
@@ -508,10 +569,13 @@ impl SolanaWatchedBlocks {
     /// view. Nothing is stored until every read succeeded, so a failed
     /// refresh leaves the last good index untouched.
     fn refresh_slots(&self, s: &mut WatchState, min_slot: u64) -> OicResult<()> {
-        let floor = s.covered.max(self.anchor.0);
+        let base = s.covered.max(self.anchor.0);
         let mut slots = Vec::new();
         let mut newest_by_account = Vec::new();
-        for account in &self.watched {
+        // An added ATA lists only slots after the one it joined at.
+        let accounts: Vec<(Pubkey, u64)> = self.watched.iter().map(|a| (*a, base)).chain(s.added.iter().map(|(a, since)| (*a, base.max(*since)))).collect();
+        for (account, floor) in &accounts {
+            let floor = *floor;
             let mut before: Option<String> = None;
             let until = s.newest.get(account).cloned();
             let mut newest = None;
@@ -608,7 +672,9 @@ impl SolanaWatchedBlocks {
         if let Some(b) = s.blocks.get(&slot) {
             return Ok(b.clone());
         }
-        let block = self.client.block_scoped(slot, Some(&self.token_accounts))?;
+        let mut accounts = self.token_accounts.clone();
+        accounts.extend(s.added.iter().filter(|(_, since)| **since < slot).map(|(a, _)| *a));
+        let block = self.client.block_scoped(slot, Some(&accounts))?;
         s.blocks.insert(slot, block.clone());
         Ok(block)
     }
@@ -976,6 +1042,59 @@ mod tests {
         assert_eq!(before, after);
         assert_eq!(before[5], Bytes(vec![5; 32]), "slot 105 is the watched block");
         assert!(before[6..].iter().all(|h| *h == before[5]), "later empty slots carry its hash");
+    }
+
+    /// Codex finding on PR #83: a token enrolled after bootstrap joins the
+    /// watch set. Its ATA counts only after the slot indexed when it joined
+    /// (110): the earlier change at 105 leaves every stored hash as it was,
+    /// the change at 120 is a token effect, and a restart from the saved
+    /// file reports the same hashes.
+    #[test]
+    fn a_token_enrolled_later_counts_from_the_slot_it_joined_and_after_a_restart() {
+        static TIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(110);
+        let tip = || TIP.load(std::sync::atomic::Ordering::SeqCst);
+        let url = mock_rpc(|method, params| {
+            let tip = TIP.load(std::sync::atomic::Ordering::SeqCst);
+            let ata = to_base58(&associated_token_address(&WALLET, &MINT, &TOKEN_PROGRAM_ID).unwrap());
+            match method {
+                "getGenesisHash" => json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
+                "getBlockHeight" => json!(1000),
+                "getLatestBlockhash" => json!({ "context": { "slot": tip }, "value": { "blockhash": to_base58(&[2; 32]), "lastValidBlockHeight": 1150 } }),
+                "getSignaturesForAddress" if params[0] == json!(ata) => {
+                    let late = (tip >= 120).then(|| json!({ "slot": 120, "signature": "late" }));
+                    json!(late.into_iter().chain([json!({ "slot": 105, "signature": "early" })]).collect::<Vec<_>>())
+                }
+                "getSignaturesForAddress" => json!([]),
+                "getBlock" if params[0] == json!(100) => json!({ "blockhash": to_base58(&[1; 32]) }),
+                "getBlock" => block_json(&ata),
+                other => panic!("unexpected RPC call {other}"),
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SOLANA_WATCH_FILE);
+        let hashes = |source: &SolanaWatchedBlocks| -> Vec<Bytes> {
+            source.lock().unwrap().refreshed = None;
+            assert_eq!(source.head().height, tip());
+            (100..=tip()).map(|h| source.block(h).unwrap().state.hash).collect()
+        };
+        let first = source(url.clone(), &[], 100).with_enrolled(file.clone(), 100).unwrap();
+        let before = hashes(&first);
+        // The registry's token on this network; one on another is ignored.
+        let token = Asset { network_id: first.client.profile().network_id, ..spl() };
+        first.track(&[spl()]).unwrap();
+        assert!(first.lock().unwrap().added.is_empty(), "a token on another network is not watched");
+        first.track(std::slice::from_ref(&token)).unwrap();
+        assert_eq!(hashes(&first), before, "slots up to 110 keep their hashes");
+        assert!(first.block(105).unwrap().effects.is_empty(), "the change before joining is not counted");
+        TIP.store(120, std::sync::atomic::Ordering::SeqCst);
+        let grown = hashes(&first);
+        let tokens: Vec<_> = first.block(120).unwrap().effects.into_iter().filter(|e| matches!(e.asset, AssetKind::SplToken { .. })).collect();
+        assert_eq!(tokens.len(), 1, "the change after joining counts: {tokens:?}");
+        let restarted = source(url, &[], 100).with_enrolled(file.clone(), 120).unwrap();
+        restarted.track(&[token]).unwrap();
+        assert_eq!(hashes(&restarted), grown, "a restart reports the same hashes");
+        let saved: BTreeMap<String, u64> = crate::storage::read(&file).unwrap();
+        assert_eq!(saved.into_values().collect::<Vec<_>>(), [110], "the ATA keeps the slot it joined at");
     }
 
     /// CodeRabbit follow-up on PR #76: sending SPL tokens from a wallet with
