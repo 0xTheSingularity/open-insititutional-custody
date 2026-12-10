@@ -52,7 +52,8 @@
 //!     and one per matching transaction.
 //!
 //!   The head is the newest block both indexer processors it reads have
-//!   finished: one indexer request, reused for 5 seconds.
+//!   finished: one indexer request plus one REST call that checks its
+//!   hash against the fullnode (on the bound chain), reused for 5 seconds.
 //! * Effects are native APT only (coin `AptosCoin` and fungible asset `0xa`);
 //!   see [`transaction_effects`].
 //!
@@ -490,6 +491,14 @@ impl AptosRpcClient {
             }
         }
         let (height, hash) = self.read_indexed_tip()?;
+        // The indexer must serve the bound chain: its tip is the fullnode's
+        // block at that height, and the fullnode's answer carries the bound
+        // chain id (checked in `get`). Blocks cached before were read under
+        // that same binding, and the profile is per chain id, so they stay.
+        let block = self.http.need(&format!("/blocks/by_height/{height}"))?;
+        if hash_field(&block, "block_hash")? != hash {
+            return Err(OicError::scope(format!("the indexer's tip {height} is not the fullnode's block: they serve different chains")));
+        }
         Ok(keep_newer(&mut lock(&self.tip), height, hash))
     }
 
