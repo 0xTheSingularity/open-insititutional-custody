@@ -325,7 +325,7 @@ impl Reconciler {
     /// nothing at that block. Repeating the same anchor is a no-op; another
     /// anchor, or one after scanning began, is `ResourceConflict`.
     ///
-    /// Verify: `cargo test -p oic-service-reconciler --test reconciler anchored`.
+    /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl anchored_scan_skips_history_and_refuses_a_foreign_anchor`.
     pub fn anchor(&self, chain_profile_id: &ChainProfileId, height: u64, hash: Bytes) -> OicResult<()> {
         self.store.transact(|s| {
             match s.anchors.get(chain_profile_id) {
@@ -372,7 +372,7 @@ impl Reconciler {
             // cleanup can prune it: a source below the anchor, or one that
             // disagrees at the anchor height, changes nothing.
             if let Some((height, hash)) = s.anchors.get(&profile.chain_profile_id) {
-                if head.height < *height || source.block(*height)?.state.hash != *hash {
+                if head.height < *height || source.block_hash(*height)? != *hash {
                     return Err(OicError::stale_evidence(
                         "the source does not contain this profile's scan anchor",
                     ));

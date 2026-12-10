@@ -115,6 +115,28 @@ impl LiveConfig {
     }
 }
 
+/// Refuse a provider URL that would send its API key in clear text: live
+/// endpoints must be `https://`, except a node on this machine
+/// (`127.0.0.1`, `localhost`, `[::1]`). Checked before any request, since
+/// the first request already carries the key.
+pub fn require_https(url: &str) -> OicResult<()> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    let host = lower.strip_prefix("http://").map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let host = host.map(|h| h.rsplit_once('@').map_or(h, |(_, h)| h));
+    let loopback = host.is_some_and(|h| {
+        let name = if h.starts_with('[') { h.split(']').next().map(|n| &n[1..]).unwrap_or_default() } else { h.split(':').next().unwrap_or_default() };
+        name == "127.0.0.1" || name == "localhost" || name == "::1"
+    });
+    if loopback {
+        Ok(())
+    } else {
+        Err(OicError::invalid_request("live chain endpoints must use https:// (plain http is allowed only for a node on 127.0.0.1, localhost or [::1]); the URL may carry a provider key"))
+    }
+}
+
 /// The connected live clients.
 pub struct LiveChains {
     pub evm: Arc<EvmRpcClient>,
@@ -130,6 +152,9 @@ impl LiveChains {
     /// signer.
     pub fn connect(config: LiveConfig) -> OicResult<Self> {
         let want = Expected::for_kind(config.kind)?;
+        for url in [&config.sepolia_rpc, &config.solana_devnet_rpc, &config.bitcoin_signet_esplora] {
+            require_https(url)?;
+        }
         let mut evm = EvmRpcConfig::development(config.sepolia_rpc.clone());
         evm.display_name = want.evm_name.into();
         evm.source_id = EvidenceSourceId::unchecked("evm-rpc");
@@ -325,6 +350,12 @@ impl Paced {
     pub fn scan(&self, reconciler: &Reconciler) -> OicResult<bool> {
         let mut scanned = self.scanned.lock().map_err(|_| OicError::internal("paced scan lock"))?;
         let tip = self.inner.head();
+        // A head below what this source already committed is a lagging or
+        // failing endpoint, not a fork: retry next sync instead of letting
+        // the reconciler reverse committed movements.
+        if scanned.is_some_and(|h| tip.height < h) {
+            return Err(OicError::stale_evidence("the chain endpoint reported a head below the last committed height; retry at the next sync"));
+        }
         let cap = scanned.map(|h| h + self.step).filter(|c| *c < tip.height);
         self.refresh(cap)?;
         let cursor = reconciler.sync(self)?;
@@ -376,6 +407,9 @@ impl BlockSource for Paced {
     }
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         self.inner.block(height)
+    }
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        self.inner.block_hash(height)
     }
     fn balance(&self, state: &oic_domain_types::StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
         self.inner.balance(state, address, asset)
@@ -470,20 +504,32 @@ impl SolanaWatchedBlocks {
 
     /// Find the wallet's token accounts at or above `min_slot`, then list new
     /// signatures of every watched account and record their slots.
+    ///
+    /// Every read carries `minContextSlot: min_slot`, so a node behind the
+    /// slot being marked covered refuses instead of answering from an older
+    /// view. Only slots above the covered range are added: a token account
+    /// found later can never change a block identity already reported, so
+    /// its earlier history (if any) shows up as a reconciliation difference
+    /// instead of a silent rewrite. Nothing is stored until every read
+    /// succeeded, so a failed refresh leaves the last good index untouched.
     fn refresh_slots(&self, s: &mut WatchState, min_slot: u64) -> OicResult<()> {
+        let floor = s.covered.max(self.anchor.0);
+        let mut discovered = s.discovered.clone();
         for mint in &self.mints {
             let v = self.token_accounts(mint, min_slot, json!({ "encoding": "base64", "dataSlice": { "offset": 0, "length": 0 } }))?;
             for entry in v["value"].as_array().ok_or_else(|| OicError::stale_evidence("getTokenAccountsByOwner did not return a list"))? {
-                s.discovered.insert(from_base58(entry["pubkey"].as_str().unwrap_or_default())?);
+                discovered.insert(from_base58(entry["pubkey"].as_str().unwrap_or_default())?);
             }
         }
-        let accounts: BTreeSet<Pubkey> = self.watched.iter().chain(&s.discovered).copied().collect();
+        let accounts: BTreeSet<Pubkey> = self.watched.iter().chain(&discovered).copied().collect();
+        let mut slots = Vec::new();
+        let mut newest_by_account = Vec::new();
         for account in &accounts {
             let mut before: Option<String> = None;
             let until = s.newest.get(account).cloned();
             let mut newest = None;
             loop {
-                let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
+                let mut opts = json!({ "commitment": "finalized", "limit": 1000, "minContextSlot": min_slot });
                 if let Some(u) = &until {
                     opts["until"] = json!(u);
                 }
@@ -496,20 +542,23 @@ impl SolanaWatchedBlocks {
                     let slot = entry["slot"].as_u64().ok_or_else(|| OicError::stale_evidence("signature without slot"))?;
                     let sig = entry["signature"].as_str().ok_or_else(|| OicError::stale_evidence("signature entry without signature"))?;
                     newest.get_or_insert_with(|| sig.to_string());
-                    if slot > self.anchor.0 {
-                        s.slots.insert(slot);
+                    if slot > floor {
+                        slots.push(slot);
                     }
                 }
-                let reached_anchor = page.last().and_then(|e| e["slot"].as_u64()).is_some_and(|slot| slot <= self.anchor.0);
-                if page.len() < 1000 || reached_anchor {
+                let reached_floor = page.last().and_then(|e| e["slot"].as_u64()).is_some_and(|slot| slot <= floor);
+                if page.len() < 1000 || reached_floor {
                     break;
                 }
                 before = page.last().and_then(|e| e["signature"].as_str()).map(str::to_string);
             }
             if let Some(n) = newest {
-                s.newest.insert(*account, n);
+                newest_by_account.push((*account, n));
             }
         }
+        s.discovered = discovered;
+        s.slots.extend(slots);
+        s.newest.extend(newest_by_account);
         Ok(())
     }
 
@@ -536,8 +585,7 @@ impl SolanaWatchedBlocks {
         if s.anchor_checked {
             return Ok(());
         }
-        let real = BlockSource::block(self.client.as_ref(), self.anchor.0)?;
-        if real.state.hash != self.anchor.1 {
+        if BlockSource::block_hash(self.client.as_ref(), self.anchor.0)? != self.anchor.1 {
             return Err(OicError::scope("the Solana endpoint's block at the scan anchor slot has a different hash; this installation was anchored on another cluster"));
         }
         s.anchor_checked = true;
@@ -592,11 +640,20 @@ impl BlockSource for SolanaWatchedBlocks {
     }
     /// Reads new finalized signatures, then reports the finalized slot with
     /// the carried hash. Wrap in [`Paced`] so one sync sees one head.
+    ///
+    /// When the index cannot be refreshed it reports the last head it
+    /// returned, or an empty hash (unavailable) before the first one, never
+    /// the anchor: after a restart the reconciler may already stand past it.
+    /// A lagging endpoint whose finalized slot is at or below the anchor
+    /// reports the anchor itself.
     fn head(&self) -> oic_domain_types::StateReference {
-        let unknown = || oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
-        let Ok(mut s) = self.lock() else { return unknown() };
-        let Ok(tip) = self.refresh_to_finalized(&mut s) else { return s.head.clone().unwrap_or_else(unknown) };
-        let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or_else(unknown) };
+        let unavailable = || oic_domain_types::StateReference { height: 0, hash: Bytes::default(), commitment: "finalized".into() };
+        let Ok(mut s) = self.lock() else { return unavailable() };
+        let Ok(tip) = self.refresh_to_finalized(&mut s) else { return s.head.clone().unwrap_or_else(unavailable) };
+        if tip.height <= self.anchor.0 {
+            return oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
+        }
+        let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or_else(unavailable) };
         let head = oic_domain_types::StateReference { height: tip.height, hash, commitment: tip.commitment };
         s.head = Some(head.clone());
         head
@@ -741,6 +798,82 @@ mod tests {
             }
         });
         url
+    }
+
+    /// A finalized view at slot 110 with blockhash [2; 32].
+    fn finalized_view(method: &str) -> Option<serde_json::Value> {
+        match method {
+            "getGenesisHash" => Some(json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG")),
+            "getBlockHeight" => Some(json!(1000)),
+            "getLatestBlockhash" => Some(json!({ "context": { "slot": 110 }, "value": { "blockhash": to_base58(&[2; 32]), "lastValidBlockHeight": 1150 } })),
+            _ => None,
+        }
+    }
+
+    fn source(url: String, assets: &[Asset], anchor: u64) -> SolanaWatchedBlocks {
+        let client = Arc::new(SolanaRpcClient::connect(SolanaRpcConfig::development(url.clone())).unwrap());
+        SolanaWatchedBlocks::new(client, Endpoint::new(url, Duration::from_secs(5)).unwrap(), &WALLET, assets, (anchor, Bytes(vec![1; 32]))).unwrap()
+    }
+
+    fn spl() -> Asset {
+        Asset {
+            asset_id: AssetId::unchecked("test-spl"),
+            network_id: NetworkId::unchecked("solana-test"),
+            asset: AssetKind::SplToken { mint: Bytes(MINT.to_vec()), token_program: Bytes(TOKEN_PROGRAM_ID.to_vec()) },
+            decimals: 6,
+            symbol: "TST".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        }
+    }
+
+    /// CodeRabbit finding on PR #76: an endpoint whose finalized slot is
+    /// below the anchor must not panic (and poison the watch lock); the
+    /// head is the anchor. Signature reads must carry minContextSlot.
+    #[test]
+    fn a_finalized_slot_below_the_anchor_reports_the_anchor() {
+        let url = mock_rpc(|method, params| {
+            finalized_view(method).unwrap_or_else(|| match method {
+                "getSignaturesForAddress" if params[1]["minContextSlot"] == json!(110) => json!([]),
+                "getSignaturesForAddress" => json!("minContextSlot missing"),
+                other => panic!("unexpected RPC call {other}"),
+            })
+        });
+        let source = source(url, &[], 200);
+        for _ in 0..2 {
+            let head = source.head();
+            assert_eq!((head.height, head.hash), (200, Bytes(vec![1; 32])));
+        }
+    }
+
+    /// CodeRabbit findings on PR #76: a refresh that fails partway publishes
+    /// none of what it read, and with no earlier head the source reports an
+    /// unavailable head (empty hash), never the anchor.
+    #[test]
+    fn a_failed_refresh_changes_nothing_and_reports_no_head() {
+        let url = mock_rpc(|method, params| {
+            finalized_view(method).unwrap_or_else(|| match method {
+                "getTokenAccountsByOwner" => json!({ "context": { "slot": 110 }, "value": [{ "pubkey": to_base58(&OTHER) }] }),
+                "getSignaturesForAddress" if params[0] == json!(to_base58(&WALLET)) => json!([{ "slot": 105, "signature": "w" }]),
+                "getSignaturesForAddress" if params[0] == json!(to_base58(&OTHER)) => json!("HTTP 429"),
+                "getSignaturesForAddress" => json!([]),
+                other => panic!("unexpected RPC call {other}"),
+            })
+        });
+        let source = source(url, &[spl()], 100);
+        let head = source.head();
+        assert!(head.hash.0.is_empty(), "unavailable, not the anchor: {head:?}");
+        let s = source.lock().unwrap();
+        assert!(s.slots.is_empty() && s.discovered.is_empty() && s.newest.is_empty(), "nothing from the failed refresh was kept");
+    }
+
+    #[test]
+    fn provider_urls_need_https_unless_on_this_machine() {
+        for ok in ["https://rpc.example/key", "http://127.0.0.1:8545", "http://localhost:8899/", "http://[::1]:3002", "HTTPS://Upper.example"] {
+            assert!(require_https(ok).is_ok(), "{ok}");
+        }
+        for bad in ["http://rpc.example/key", "http://127.0.0.1.evil.example/", "http://localhost@evil.example/", "http://user@evil.example", "ws://rpc.example", "rpc.example"] {
+            assert!(require_https(bad).is_err(), "{bad}");
+        }
     }
 
     const WALLET: Pubkey = [7; 32];

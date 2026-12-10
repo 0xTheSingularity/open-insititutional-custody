@@ -618,6 +618,18 @@ impl BlockSource for EvmRpcClient {
         Ok(IndexedBlock { state, parent_hash: Bytes(header.parent_hash.to_vec()), effects, approvals })
     }
 
+    /// Header-only read (`eth_getBlockByNumber` without transactions).
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        let block = self.rpc.call_value("eth_getBlockByNumber", json!([to_quantity(height), false]))?;
+        if block.is_null() {
+            return Err(OicError::stale_evidence("missing block; backfill required"));
+        }
+        let header = BlockHeader::decode(&block)?;
+        if header.height != height {
+            return Err(OicError::stale_evidence("block header height does not match the requested height"));
+        }
+        Ok(Bytes(header.hash.to_vec()))
+    }
     fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
         let address: Address = address
             .as_slice()

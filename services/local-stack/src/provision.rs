@@ -28,6 +28,9 @@ pub(crate) fn approver() -> CredentialId {
 pub(crate) fn administrator() -> CredentialId {
     CredentialId::unchecked("local-administrator")
 }
+pub(crate) fn auditor() -> CredentialId {
+    CredentialId::unchecked("local-auditor")
+}
 pub(crate) fn authority_key_id() -> KeyId {
     KeyId::unchecked("local-d1-authority")
 }
@@ -54,6 +57,11 @@ pub(crate) struct Secrets {
     /// administrator credential, never an empty token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub administrator: Option<String>,
+    /// Bearer for the read and audit API scopes (`auditor.json`): event
+    /// replay, audit export and webhook subscriptions. Absent in installs
+    /// bootstrapped before it existed; they get no auditor credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auditor: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -346,6 +354,7 @@ pub(crate) fn new_secrets() -> Secrets {
         approval: bearer(),
         operator: bearer(),
         administrator: Some(bearer()),
+        auditor: Some(bearer()),
     }
 }
 
@@ -421,7 +430,7 @@ pub(crate) fn finish(
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+            allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
         })
         })
         .collect::<OicResult<Vec<_>>>()?;
@@ -437,6 +446,7 @@ pub(crate) fn finish(
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(admin_keys, policy_hash(&policy)?);
@@ -512,6 +522,12 @@ pub(crate) fn finish(
         write_new(
             &handoff.join("administrator.json"),
             &json!({"token":token,"credential_id":administrator(),"scopes":["read","administer","recover"]}),
+        )?;
+    }
+    if let Some(token) = &secrets.auditor {
+        write_new(
+            &handoff.join("auditor.json"),
+            &json!({"token":token,"credential_id":auditor(),"scopes":["read","audit"]}),
         )?;
     }
     write_new(
@@ -646,7 +662,7 @@ fn set_aside_with(state: &Path, handoff: &Path, rename: &dyn Fn(&Path, &Path) ->
     }
     for entry in state.read_dir().map_err(io)? {
         let name = entry.map_err(io)?.file_name();
-        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", BOOTSTRAP_LOCK, "provisioned.json"].iter().any(|k| name == *k)
+        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", BOOTSTRAP_LOCK, PENDING_FILE, "provisioned.json"].iter().any(|k| name == *k)
             || name.to_string_lossy().starts_with("incomplete-bootstrap-");
         if !keep {
             rename(&state.join(&name), &aside.join(&name)).map_err(io)?;
@@ -670,6 +686,17 @@ fn bootstrap_lock(state: &Path) -> OicResult<std::fs::File> {
 
 /// The file a live bootstrap locks for its whole run.
 pub(crate) const BOOTSTRAP_LOCK: &str = "bootstrap.lock";
+
+/// Present from before `provisioned.json` until after `ready.json` of a live
+/// bootstrap; see [`PendingBootstrap`].
+pub(crate) const PENDING_FILE: &str = "bootstrap-pending.json";
+
+/// Marks a live bootstrap in progress and binds it to its handoff directory.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PendingBootstrap {
+    /// Canonical path of the handoff directory this bootstrap writes.
+    handoff: std::path::PathBuf,
+}
 
 /// Rename one file; across filesystems, copy it (keeping its mode), sync
 /// the copy, then remove the source.
@@ -705,14 +732,35 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     if state.join("ready.json").exists() {
         return Err(OicError::invalid_request("bootstrap never reruns on an existing installation"));
     }
-    // A bootstrap that stopped after provisioned.json but before ready.json
-    // never served or signed: move its files aside, keep the key ceremony
-    // and scan anchors, and provision again.
+    // `bootstrap-pending.json` exists from before provisioned.json until
+    // after ready.json, and names this bootstrap's handoff directory. Only
+    // with it is a directory an interrupted bootstrap that never served;
+    // only into that handoff may a retry write or move files.
+    let pending: Option<PendingBootstrap> = read(&state.join(PENDING_FILE)).ok();
+    if let Some(p) = &pending {
+        if p.handoff != handoff_real {
+            return Err(OicError::invalid_request(format!(
+                "this unfinished bootstrap wrote to the handoff directory {}; rerun with that --handoff, never another installation's",
+                p.handoff.display()
+            )));
+        }
+    }
     if state.join("provisioned.json").exists() {
+        if pending.is_none() {
+            return Err(OicError::invalid_request(
+                "provisioned.json without ready.json or bootstrap-pending.json: this installation may have served. Restore ready.json (or the whole state directory) from your copy; do not bootstrap again, payment state may be unresolved",
+            ));
+        }
+        // It stopped after provisioned.json but before ready.json and never
+        // served or signed: move its files aside, keep the key ceremony and
+        // scan anchors, and provision again.
         set_aside_incomplete(state, handoff)?;
     }
     if handoff.read_dir().map_err(io)?.next().is_some() {
         return Err(OicError::invalid_request("bootstrap needs an empty handoff directory"));
+    }
+    if pending.is_none() {
+        write_new(&state.join(PENDING_FILE), &PendingBootstrap { handoff: handoff_real.clone() })?;
     }
     let ceremony: testnet::KeyCeremonyRecord = read(&state.join(testnet::CEREMONY_FILE))
         .map_err(|_| OicError::invalid_request("run `oic-local-stack keys --state <dir>` first: it generates the keys and records the scan anchors"))?;
@@ -819,7 +867,8 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
             profiles,
             anchors: anchors.into_iter().map(|a| (a.chain_profile_id, a.height, a.hash)).collect(),
         },
-    )
+    )?;
+    std::fs::remove_file(state.join(PENDING_FILE)).map_err(io)
 }
 
 /// The pinned adapters, in wallet order, for an install of `kind`.
@@ -895,6 +944,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(aside.join("handoff/console.env")).unwrap(), "console.env");
     }
 
+    fn approver_key() -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()
+    }
+
+    /// CodeRabbit finding on PR #76: provisioned.json without ready.json is
+    /// an interrupted bootstrap only when bootstrap-pending.json says so; an
+    /// installation that lost ready.json after serving keeps its stores.
+    #[test]
+    fn a_retry_sets_aside_nothing_without_a_pending_bootstrap() {
+        let (_dir, state, handoff) = unfinished();
+        std::fs::remove_file(handoff.join("approval.json")).unwrap();
+        std::fs::remove_file(handoff.join("console.env")).unwrap();
+        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet).unwrap_err();
+        assert!(err.detail.contains("may have served"), "{}", err.detail);
+        assert!(state.join("authority.json").exists() && state.join("provisioned.json").exists(), "no store was moved");
+    }
+
+    /// CodeRabbit finding on PR #76: a retry pointed at another
+    /// installation's handoff directory refuses before moving its files.
+    #[test]
+    fn a_retry_refuses_a_handoff_the_bootstrap_did_not_write() {
+        let (dir, state, handoff) = unfinished();
+        let other = dir.path().join("other-handoff");
+        private_directory(&other).unwrap();
+        std::fs::write(other.join("approval.json"), "another installation").unwrap();
+        write_new(&state.join(PENDING_FILE), &PendingBootstrap { handoff: handoff.canonicalize().unwrap() }).unwrap();
+        let err = bootstrap_live(&state, &other, approver_key(), NetworkKind::Testnet).unwrap_err();
+        assert!(err.detail.contains("rerun with that --handoff"), "{}", err.detail);
+        assert_eq!(std::fs::read_to_string(other.join("approval.json")).unwrap(), "another installation");
+        assert!(state.join("authority.json").exists() && handoff.join("console.env").exists(), "nothing was moved");
+    }
+
     /// Codex finding on PR #83: while one live bootstrap runs, a second one
     /// must refuse before touching its files.
     #[test]
@@ -904,7 +985,7 @@ mod tests {
         private_directory(&state).unwrap();
         std::fs::write(state.join("provisioned.json"), "{}").unwrap();
         let running = bootstrap_lock(&state).unwrap();
-        let err = bootstrap_live(&state, &handoff, ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes(), NetworkKind::Testnet).unwrap_err();
+        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet).unwrap_err();
         assert!(err.detail.contains("another bootstrap"), "{}", err.detail);
         assert!(state.join("provisioned.json").exists(), "nothing was moved aside");
         drop(running);

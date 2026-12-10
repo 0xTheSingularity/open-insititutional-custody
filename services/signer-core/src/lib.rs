@@ -25,6 +25,16 @@
 //! `tampered_open_and_gateway_mpc_forgery_produce_no_output`, the
 //! `local_halt_*` cases, `core_refuses_to_start_on_an_unlisted_build`) and
 //! `tests/finalized.rs` for the D2 path.
+//!
+//! Super wallet user keys (not audited; never use with real funds): a FROST
+//! user session opens with `SessionControl::OpenUser`; a threshold ECDSA
+//! (cggmp24) one with `SessionControl::OpenUserRelay`, after which the core
+//! exchanges rounds with the other cores over peer frames, in each sender's
+//! round order, and with the user only through the coordinator (`UserRelay`
+//! controls in, `SessionResult::ToUser` replies out). Every other open
+//! control is refused for a user key.
+//!
+//! Verify: `cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa`
 
 pub mod ceremony;
 pub mod ipc;
@@ -37,17 +47,30 @@ use oic_audit::{AuditLog, FileAuditLog};
 use oic_authorization_state::Clock;
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
 use oic_crypto_provider::{is_user_participant, user_key_network, user_participant_id, PeerMessage, ProtocolStep, UserKeyId};
+use oic_crypto_provider_cggmp24_secp256k1::{user_share::USER_PROTOCOL_VERSION as CGGMP24_USER_PROTOCOL, wire as cggmp24_wire};
 use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, USER_PROTOCOL_VERSION};
 use oic_domain_types::*;
 use oic_membership::{roster_hash, validate_roster, AdminTrust, CommitteeKind, Role, SignedRoster};
-use oic_peer_wire::{ExpectedPeerMessage, FrameKind, MessageScope, SessionControl, SessionReply, SessionResult, SignedPeerMessage, MAX_BODY_LEN};
+use oic_peer_wire::{
+    ExpectedPeerMessage, FrameKind, MessageScope, RelayedMessage, SessionControl, SessionReply, SessionResult, SignedPeerMessage, MAX_BODY_LEN, MAX_PAYLOAD_LEN,
+};
 use oic_replicated_authority::VerifiedLog;
 use oic_signer::{Signer, SigningMaterials};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+};
 
 const MAX_SESSIONS: usize = 128;
+/// User messages one `OpenUserRelay` or `UserRelay` control may carry.
+const MAX_RELAYED_MESSAGES: usize = 16;
+/// Payload bytes one `SessionResult::ToUser` reply carries (it always
+/// carries at least one queued message), so the reply fits `MAX_BODY_LEN`.
+const MAX_TO_USER_BYTES: usize = 40 * 1024;
 const HALT_DOMAIN: &str = "OIC/NODE_HALT/v1";
 
 /// Everything [`SignerCore::open`] needs besides the signer, participant key and clock.
@@ -102,7 +125,8 @@ struct NetworkSession {
     key_id: KeyId,
     key_epoch: Epoch,
     backend: String,
-    /// `frost-ed25519/2`, or `frost-ed25519-user/1` for a user-key session.
+    /// `frost-ed25519/2`, `frost-ed25519-user/1` for a FROST user-key
+    /// session, or `cggmp24-secp256k1-user/1` for a relayed cggmp24 one.
     protocol: &'static str,
     participants: Vec<ParticipantId>,
     payload: NativeSigningPayload,
@@ -113,6 +137,24 @@ struct NetworkSession {
     buffered_package: bool,
     outcome: Option<SessionResult>,
     outbound: Vec<Outbound>,
+    /// Relayed (cggmp24 user) sessions: messages for the user party, in
+    /// emission order, drained by `SessionResult::ToUser` replies.
+    to_user: VecDeque<PeerMessage>,
+    /// Relayed sessions: verified messages waiting for their sender's
+    /// earlier rounds, keyed by sender and round.
+    held: BTreeMap<(ParticipantId, u16), PeerMessage>,
+    /// Relayed sessions: the next round fed to the signer from each sender.
+    next_round: BTreeMap<ParticipantId, u16>,
+    /// Relayed sessions: this core has emitted its share-round message.
+    sent_share_round: bool,
+}
+
+impl NetworkSession {
+    /// Whether the user's messages travel through the coordinator in
+    /// `OpenUserRelay`/`UserRelay` (cggmp24 user sessions).
+    fn relayed(&self) -> bool {
+        self.protocol == CGGMP24_USER_PROTOCOL
+    }
 }
 
 struct HaltState {
@@ -480,7 +522,7 @@ impl SignerCore {
             Some(SessionResult::Share(_)) => "share_released",
             Some(SessionResult::Complete(_)) => "complete",
             Some(SessionResult::Aborted) => "aborted",
-            Some(SessionResult::Accepted | SessionResult::Waiting | SessionResult::Round1(_)) => "prepared",
+            Some(SessionResult::Accepted | SessionResult::Waiting | SessionResult::Round1(_) | SessionResult::ToUser { .. }) => "prepared",
         };
         Some(SessionSummary {
             envelope_hash: s.envelope_hash,
@@ -498,6 +540,8 @@ impl SignerCore {
     fn abort_session(&self, id: &SigningSessionId, session: &mut NetworkSession, aborted: &mut u64, reason: &str) -> OicResult<()> {
         self.signer.abort(id)?;
         session.outbound.clear();
+        session.to_user.clear();
+        session.held.clear();
         if matches!(session.outcome, Some(SessionResult::Aborted)) {
             return Ok(());
         }
@@ -601,7 +645,9 @@ impl SignerCore {
             | SessionControl::Aggregate { request_id, .. }
             | SessionControl::Abort { request_id, .. }
             | SessionControl::Status { request_id, .. }
-            | SessionControl::OpenUser { request_id, .. } => *request_id,
+            | SessionControl::OpenUser { request_id, .. }
+            | SessionControl::OpenUserRelay { request_id, .. }
+            | SessionControl::UserRelay { request_id, .. } => *request_id,
         };
         let result = (|| {
             if !self.config.roster.allows(10, from, &self.config.node_id)
@@ -615,7 +661,11 @@ impl SignerCore {
                 return Err(rejected(ErrorCode::NodeHalted));
             }
             match control {
-                SessionControl::Open { .. } | SessionControl::OpenUser { .. } | SessionControl::Release { .. }
+                SessionControl::Open { .. }
+                | SessionControl::OpenUser { .. }
+                | SessionControl::OpenUserRelay { .. }
+                | SessionControl::UserRelay { .. }
+                | SessionControl::Release { .. }
                     if self.signer.finalized_anchor().is_some() =>
                 {
                     return Err(rejected(ErrorCode::SessionRejected));
@@ -626,8 +676,9 @@ impl SignerCore {
                 _ => {}
             }
             let requested_session = match control {
-                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } => None,
-                SessionControl::Status { session_id, .. }
+                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } | SessionControl::OpenUserRelay { .. } => None,
+                SessionControl::UserRelay { session_id, .. }
+                | SessionControl::Status { session_id, .. }
                 | SessionControl::Release { session_id, .. }
                 | SessionControl::ReleaseFinalized { session_id, .. }
                 | SessionControl::Aggregate { session_id, .. }
@@ -637,26 +688,30 @@ impl SignerCore {
                 return Err(rejected(ErrorCode::PeerNotAdmitted));
             }
             match control {
-                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } => {
-                    let (body, refs, legacy, user_commitment) = match control {
-                        SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope), None),
-                        SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None, None),
+                SessionControl::Open { .. } | SessionControl::OpenFinalized { .. } | SessionControl::OpenUser { .. } | SessionControl::OpenUserRelay { .. } => {
+                    let (body, refs, legacy, user_commitment, user_messages) = match control {
+                        SessionControl::Open { envelope, materials, .. } => (&envelope.body, materials, Some(envelope), None, None),
+                        SessionControl::OpenFinalized { body, materials, .. } => (body, materials, None, None, None),
                         SessionControl::OpenUser { envelope, materials, user_commitment, .. } => {
-                            (&envelope.body, materials, Some(envelope), Some(user_commitment))
+                            (&envelope.body, materials, Some(envelope), Some(user_commitment), None)
+                        }
+                        SessionControl::OpenUserRelay { envelope, materials, user_messages, .. } => {
+                            (&envelope.body, materials, Some(envelope), None, Some(user_messages.as_slice()))
                         }
                         _ => unreachable!(),
                     };
                     let materials = materials.ok_or_else(|| rejected(ErrorCode::ScopeMismatch))?;
                     refs.check(materials).map_err(|_| rejected(ErrorCode::ScopeMismatch))?;
                     // A super wallet user key opens only with the user's
-                    // round-1 commitment (OpenUser), never through Open or
-                    // OpenFinalized; its committee is its network key's.
+                    // first messages (OpenUser for FROST, OpenUserRelay for
+                    // cggmp24), never through Open or OpenFinalized; its
+                    // committee is its network key's.
                     let network = user_key_network(&materials.key);
-                    let user = match (&network, user_commitment) {
-                        (Some(_), Some(_)) => Some(user_participant_id(&UserKeyId::parse(&materials.key.key_id)?.root_id)),
-                        (None, None) => None,
-                        (Some(_), None) => return Err(rejected(ErrorCode::ScopeMismatch)),
-                        (None, Some(_)) => return Err(rejected(ErrorCode::InvalidRequest)),
+                    let user = match (&network, user_commitment.is_some() || user_messages.is_some()) {
+                        (Some(_), true) => Some(user_participant_id(&UserKeyId::parse(&materials.key.key_id)?.root_id)),
+                        (None, false) => None,
+                        (Some(_), false) => return Err(rejected(ErrorCode::ScopeMismatch)),
+                        (None, true) => return Err(rejected(ErrorCode::InvalidRequest)),
                     };
                     let committee_key = network.clone().unwrap_or_else(|| materials.key.key_id.clone());
                     let id = &body.signer_session_id;
@@ -692,8 +747,13 @@ impl SignerCore {
                     {
                         return Err(rejected(ErrorCode::ScopeMismatch));
                     }
-                    if backend.backend_id != oic_crypto_provider_dev::BACKEND_ID
-                        && backend.backend_id != oic_crypto_provider_frost_ed25519::BACKEND_ID
+                    // cggmp24 signs here only as a relayed user session; dev
+                    // and FROST never do.
+                    let relayed = backend.backend_id == oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID;
+                    if relayed != user_messages.is_some()
+                        || (!relayed
+                            && backend.backend_id != oic_crypto_provider_dev::BACKEND_ID
+                            && backend.backend_id != oic_crypto_provider_frost_ed25519::BACKEND_ID)
                     {
                         return Err(rejected(ErrorCode::UnsupportedCapability));
                     }
@@ -718,7 +778,13 @@ impl SignerCore {
                         key_id: committee_key.clone(),
                         key_epoch: materials.key.key_epoch,
                         backend: materials.key.backend_id.clone(),
-                        protocol: if user.is_some() { USER_PROTOCOL_VERSION } else { oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION },
+                        protocol: if relayed {
+                            CGGMP24_USER_PROTOCOL
+                        } else if user.is_some() {
+                            USER_PROTOCOL_VERSION
+                        } else {
+                            oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION
+                        },
                         participants: body.participant_set.clone(),
                         payload: verified.payload,
                         deadline: body.issuance_deadline,
@@ -728,10 +794,15 @@ impl SignerCore {
                         buffered_package: false,
                         outcome: None,
                         outbound: vec![],
+                        to_user: VecDeque::new(),
+                        held: BTreeMap::new(),
+                        next_round: BTreeMap::new(),
+                        sent_share_round: false,
                     };
                     let mut own_round1 = None;
                     let started = (|| {
                         match step {
+                            ProtocolStep::Send(messages) if relayed => self.relay_out(&mut session, messages)?,
                             ProtocolStep::Send(messages) => {
                                 for message in messages {
                                     if message.from != *me || message.round != 1 || message.sequence != 1 {
@@ -754,8 +825,12 @@ impl SignerCore {
                     })();
                     // The user's public round-1 message goes to this core's
                     // own signer, which checks it like any peer message.
-                    let started = started.and_then(|()| match (&user, user_commitment) {
-                        (Some(party), Some(payload)) => {
+                    let started = started.and_then(|()| match (&user, user_commitment, user_messages) {
+                        (Some(party), None, Some(messages)) => {
+                            self.accept_from_user(id, &mut session, party, messages, &mut state.sessions_aborted)?;
+                            Ok(Self::to_user(&mut session))
+                        }
+                        (Some(party), Some(payload), None) => {
                             let message = PeerMessage {
                                 session_id: id.clone(),
                                 key_id: session.key_id.clone(),
@@ -857,6 +932,19 @@ impl SignerCore {
                     self.abort_session(session_id, session, &mut state.sessions_aborted, "requested")?;
                     Ok(SessionResult::Aborted)
                 }
+                SessionControl::UserRelay { session_id, user_messages, .. } => {
+                    let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
+                    self.check_deadline(session_id, session, &mut state.sessions_aborted)?;
+                    if !session.relayed() {
+                        return Err(rejected(ErrorCode::InvalidRequest));
+                    }
+                    if matches!(session.outcome, Some(SessionResult::Aborted)) {
+                        return Err(rejected(ErrorCode::SessionRejected));
+                    }
+                    let party = session.participants.iter().find(|p| is_user_participant(p)).cloned().ok_or_else(|| rejected(ErrorCode::Internal))?;
+                    self.accept_from_user(session_id, session, &party, user_messages, &mut state.sessions_aborted)?;
+                    Ok(Self::to_user(session))
+                }
             }
         })();
         // RFC 0003 §9: a refused session open is journaled with its reason
@@ -865,7 +953,9 @@ impl SignerCore {
         let result = match result {
             Err(e) => {
                 let session = match control {
-                    SessionControl::Open { envelope, .. } | SessionControl::OpenUser { envelope, .. } => Some(&envelope.body.signer_session_id),
+                    SessionControl::Open { envelope, .. } | SessionControl::OpenUser { envelope, .. } | SessionControl::OpenUserRelay { envelope, .. } => {
+                        Some(&envelope.body.signer_session_id)
+                    }
                     SessionControl::OpenFinalized { body, .. } => Some(&body.signer_session_id),
                     _ => None,
                 };
@@ -918,21 +1008,144 @@ impl SignerCore {
     }
 
     fn fanout(&self, session: &mut NetworkSession, message: PeerMessage) -> OicResult<()> {
-        // The user party is not a roster node; it gets this core's round-1
-        // message through the coordinator (`SessionResult::Round1`).
-        for to in session.participants.iter().filter(|p| **p != message.from && !is_user_participant(p)) {
-            let node = self.config.roster.participant(to).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
-            if !self.config.roster.allows(20, &self.config.node_id, &node.node_id) {
-                return Err(rejected(ErrorCode::PeerNotAdmitted));
-            }
-            let mut directed = message.clone();
-            directed.to = Some(to.clone());
-            let frame = SignedPeerMessage::sign(directed, self.scope.clone(), &self.participant_key)
-                .and_then(|m| m.encode_point_to_point(FrameKind::MpcSign, MAX_BODY_LEN))
-                .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
-            session.outbound.push(Outbound { to: node.node_id.clone(), channel: 20, frame });
+        // The user party is not a roster node; it gets this core's messages
+        // through the coordinator (`SessionResult::Round1` or `ToUser`).
+        let recipients: Vec<ParticipantId> = session.participants.iter().filter(|p| **p != message.from && !is_user_participant(p)).cloned().collect();
+        for to in recipients {
+            self.send_to(session, &to, message.clone())?;
         }
         Ok(())
+    }
+
+    /// Queue `message` for the core of participant `to` only, signed with
+    /// this core's participant key and addressed to `to`.
+    fn send_to(&self, session: &mut NetworkSession, to: &ParticipantId, mut message: PeerMessage) -> OicResult<()> {
+        let node = self.config.roster.participant(to).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
+        if !self.config.roster.allows(20, &self.config.node_id, &node.node_id) {
+            return Err(rejected(ErrorCode::PeerNotAdmitted));
+        }
+        message.to = Some(to.clone());
+        let frame = SignedPeerMessage::sign(message, self.scope.clone(), &self.participant_key)
+            .and_then(|m| m.encode_point_to_point(FrameKind::MpcSign, MAX_BODY_LEN))
+            .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
+        session.outbound.push(Outbound { to: node.node_id.clone(), channel: 20, frame });
+        Ok(())
+    }
+
+    /// Send this core's own messages of a relayed (cggmp24 user) session:
+    /// a broadcast goes to the user (queued for `ToUser`) and to every other
+    /// core, a point-to-point message only to its one recipient. Only
+    /// rounds before the partial signature leave this way.
+    fn relay_out(&self, session: &mut NetworkSession, messages: Vec<PeerMessage>) -> OicResult<()> {
+        for message in messages {
+            if message.from != self.signer.identity().participant_id
+                || !(cggmp24_wire::ROUND_1A..=cggmp24_wire::ROUND_3).contains(&message.round)
+                || message.payload.0.len() > MAX_PAYLOAD_LEN
+            {
+                return Err(rejected(ErrorCode::SessionRejected));
+            }
+            session.sent_share_round |= message.round == cggmp24_wire::ROUND_3;
+            match message.to.clone() {
+                Some(to) if is_user_participant(&to) => session.to_user.push_back(message),
+                Some(to) => self.send_to(session, &to, message)?,
+                None => {
+                    session.to_user.push_back(message.clone());
+                    self.fanout(session, message)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand the user party's relayed messages to a relayed session. The
+    /// session, key, protocol and sender come from the session itself; a
+    /// point-to-point message must name this core.
+    fn accept_from_user(&self, id: &SigningSessionId, session: &mut NetworkSession, party: &ParticipantId, messages: &[RelayedMessage], aborted: &mut u64) -> OicResult<()> {
+        if messages.len() > MAX_RELAYED_MESSAGES {
+            return Err(rejected(ErrorCode::InvalidRequest));
+        }
+        let me = &self.signer.identity().participant_id;
+        for relayed in messages {
+            if relayed.to.as_ref().is_some_and(|to| to != me) {
+                return Err(rejected(ErrorCode::ScopeMismatch));
+            }
+            let message = PeerMessage {
+                session_id: id.clone(),
+                key_id: session.key_id.clone(),
+                key_epoch: session.key_epoch,
+                from: party.clone(),
+                from_generation: Epoch(0),
+                to: relayed.to.clone(),
+                round: relayed.round,
+                sequence: relayed.sequence,
+                protocol_version: CGGMP24_USER_PROTOCOL.into(),
+                payload: relayed.payload.clone(),
+            };
+            self.accept_relayed(session, message, aborted)?;
+        }
+        Ok(())
+    }
+
+    /// Feed one authenticated message of a relayed session to the signer.
+    ///
+    /// Each sender's messages reach the signer in round order (cggmp24
+    /// refuses a lower sequence after a higher one); one that arrives early
+    /// is held until its sender's earlier rounds arrive. A retransmission
+    /// is ignored; a different message for the same sender and round is
+    /// equivocation and aborts the session. Once this core has sent its
+    /// share-round message and holds every other party's, it is prepared.
+    fn accept_relayed(&self, session: &mut NetworkSession, message: PeerMessage, aborted: &mut u64) -> OicResult<()> {
+        if !(cggmp24_wire::ROUND_1A..=cggmp24_wire::ROUND_3).contains(&message.round) || cggmp24_wire::is_p2p_round(message.round) != message.to.is_some() {
+            return Err(rejected(ErrorCode::InvalidRequest));
+        }
+        let identity = (message.from.clone(), message.round);
+        let hash = sha256(message.payload.as_slice());
+        if let Some(previous) = session.received.get(&identity) {
+            if *previous == hash {
+                return Ok(());
+            }
+            let id = message.session_id.clone();
+            self.abort_session(&id, session, aborted, "equivocation")?;
+            return Err(rejected(ErrorCode::SessionRejected));
+        }
+        if session.outcome.is_some() {
+            return Ok(());
+        }
+        session.received.insert(identity.clone(), hash);
+        session.held.insert(identity, message);
+        loop {
+            let ready = session.held.keys().find(|(from, round)| *round == session.next_round.get(from).copied().unwrap_or(cggmp24_wire::ROUND_1A)).cloned();
+            let Some(key) = ready else { break };
+            let message = session.held.remove(&key).ok_or_else(|| rejected(ErrorCode::Internal))?;
+            session.next_round.insert(key.0, key.1 + 1);
+            match self.signer.receive(&message.session_id, &message)? {
+                ProtocolStep::Send(messages) => self.relay_out(session, messages)?,
+                step => Self::outcome(session, step)?,
+            }
+        }
+        let me = &self.signer.identity().participant_id;
+        let others_ready = session.participants.iter().filter(|p| *p != me).all(|p| session.next_round.get(p).is_some_and(|r| *r > cggmp24_wire::ROUND_3));
+        if session.sent_share_round && others_ready {
+            session.buffered_package = true;
+        }
+        Ok(())
+    }
+
+    /// The `ToUser` reply of a relayed session: its queued messages for the
+    /// user, in order, up to `MAX_TO_USER_BYTES` of payload (at least one),
+    /// and whether it is prepared with nothing left queued.
+    fn to_user(session: &mut NetworkSession) -> SessionResult {
+        let mut messages = Vec::new();
+        let mut bytes = 0;
+        while let Some(next) = session.to_user.front() {
+            if !messages.is_empty() && bytes + next.payload.0.len() > MAX_TO_USER_BYTES {
+                break;
+            }
+            bytes += next.payload.0.len();
+            let Some(m) = session.to_user.pop_front() else { break };
+            messages.push(RelayedMessage { round: m.round, sequence: m.sequence, to: m.to, payload: m.payload });
+        }
+        SessionResult::ToUser { messages, prepared: session.buffered_package && session.to_user.is_empty() }
     }
 
     /// The FROST commitments inside a round-1 message of `protocol`.
@@ -974,7 +1187,9 @@ impl SignerCore {
         }
         let session = state.sessions.get_mut(signed.session_id()).ok_or_else(|| rejected(ErrorCode::NotFound))?;
         self.check_deadline(signed.session_id(), session, &mut state.sessions_aborted)?;
-        if !session.participants.contains(signed.sender()) || !matches!(signed.round(), 1 | 2) {
+        let relayed = session.relayed();
+        let rounds = if relayed { cggmp24_wire::ROUND_1A..=cggmp24_wire::ROUND_3 } else { 1..=2 };
+        if !session.participants.contains(signed.sender()) || !rounds.contains(&signed.round()) {
             return Err(rejected(ErrorCode::PeerNotAdmitted));
         }
         let expected = ExpectedPeerMessage {
@@ -986,10 +1201,21 @@ impl SignerCore {
             from_generation: origin.signer_instance_generation,
             to: self.signer.identity().participant_id.clone(),
             round: signed.round(),
-            sequence: signed.round() as u64,
+            // cggmp24 numbers every message a sender emits and checks the
+            // order itself; FROST sends one message per round.
+            sequence: if relayed { signed.sequence() } else { signed.round() as u64 },
             protocol_version: session.protocol.into(),
         };
         let message = signed.verify(&expected, &key).map_err(|_| rejected(ErrorCode::InvalidSignature))?;
+        if relayed {
+            // A broadcast was signed for the network to this core alone;
+            // the sender's identity signature inside covers `to: None`.
+            let mut message = message.clone();
+            if !cggmp24_wire::is_p2p_round(message.round) {
+                message.to = None;
+            }
+            return self.accept_relayed(session, message, &mut state.sessions_aborted);
+        }
         let identity = (message.from.clone(), message.round);
         let hash = sha256(message.payload.as_slice());
         if let Some(previous) = session.received.get(&identity) {

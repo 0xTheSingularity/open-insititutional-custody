@@ -647,6 +647,10 @@ impl BlockSource for BitcoinRpcClient {
         })
     }
 
+    /// Hash-only read (`/block-height/{height}`), no transaction pages.
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        Ok(Bytes(self.hash_at(height)?.to_vec()))
+    }
     /// Native balance of the scriptPubKey `address` at `state`: outputs
     /// paying it minus outputs it spent, over its confirmed history at or
     /// below `state.height`. `state.hash` must still be the canonical block

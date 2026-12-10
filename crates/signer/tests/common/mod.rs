@@ -274,7 +274,7 @@ pub fn rule(asset: &AssetId, required_approvals: u8) -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
     }
 }
 
@@ -291,6 +291,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     }
 }

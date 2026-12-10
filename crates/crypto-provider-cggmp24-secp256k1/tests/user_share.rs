@@ -610,3 +610,193 @@ fn erase_key_during_a_reshare_does_not_let_the_ceremony_restore_the_key() {
     assert_eq!(v1.user_view(&n.key_id, &root()).unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(v1.erase_key(&n.key_id).unwrap_err().code, ErrorCode::NotFound);
 }
+
+// ---------------------------------------------------------------------------
+// AC20 / AC26: per-user validator state sealed at rest
+// (`Cggmp24Secp256k1Provider::with_user_state`).
+// ---------------------------------------------------------------------------
+
+/// The external high-water mark fencing `path` (kept next to it here; a
+/// deployment keeps it on separate storage).
+fn mark(path: &std::path::Path) -> std::sync::Arc<dyn oic_one_time_state_ledger::ExternalHighWater> {
+    let mut hwm = path.as_os_str().to_owned();
+    hwm.push(".hwm");
+    std::sync::Arc::new(oic_one_time_state_ledger::FileHighWater::new(hwm))
+}
+
+/// A validator whose per-user state is sealed at `dir/<name>.user-state`.
+fn stored(name: &str, seed: u64, dir: &std::path::Path, key: [u8; 32]) -> oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider {
+    let path = dir.join(format!("{name}.user-state"));
+    provider(EVM, name, seed).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(key), mark(&path)).unwrap()
+}
+
+fn reopen(name: &str, seed: u64, path: &std::path::Path, key: [u8; 32]) -> OicResult<oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider> {
+    provider(EVM, name, seed).with_user_state(path, oic_at_rest::AtRestKey::from_bytes(key), mark(path))
+}
+
+/// AC20 (validator side, ECDSA): registration, rotation (addend share and
+/// retired point) and the completed per-user aux info come back from the
+/// sealed file after a restart. The reloaded validators sign with the user
+/// without a new aux run, the retired share stays retired, and a signing
+/// session writes nothing to the file.
+#[test]
+fn ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x33; 32];
+    let names = names("v", 3);
+    let key_id = KeyId::unchecked("net-evm-sealed");
+    let open_all = || -> Vec<_> { names.iter().enumerate().map(|(i, n)| stored(n, 300 + i as u64, dir.path(), at_rest)).collect() };
+    let vs = open_all();
+    let refs: Vec<_> = vs.iter().collect();
+    let dkg = oic_crypto_provider_cggmp24_secp256k1::run_dkg(&refs, &ceremony(key_id.as_str(), &names, 2, 1), validator_primes()).unwrap();
+    introduce(&refs, None);
+    let view = enroll(&refs, &key_id, &share_key(EVM, 1));
+    let first = user_with_aux(&refs, share_key(EVM, 1), &view, 1, validator_primes(), more_primes().swap_remove(15));
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(301)).unwrap();
+    let rotated: Vec<UserKeyView> = refs.iter().map(|v| v.accept_user_deal(&key_id, &deal.public, &deal.shares[v.participant()]).unwrap()).collect();
+    let user = first.rotated(share_key(EVM, 2), rotated[0].clone(), Box::new(rng(302))).unwrap();
+
+    let path = dir.path().join("v1.user-state");
+    let sealed_before = std::fs::read(&path).unwrap();
+    let mut ledgers = Ledgers::default();
+    let d = digest("before restart");
+    let sig = sign(&key_id, &refs[..2], Some(&user), "before-restart", &payload(EVM, d), &evm_party(0, "op-0"), &mut ledgers).unwrap();
+    assert!(k256_verify(view.address_key.as_slice(), &d, &sig));
+    assert_eq!(std::fs::read(&path).unwrap(), sealed_before, "a signing session writes nothing to the per-user state");
+    let before: Vec<UserKeyView> = refs.iter().map(|v| v.user_view(&key_id, &root()).unwrap()).collect();
+    drop(refs);
+    drop(vs);
+
+    // The files are sealed: no root id, user point or address key in the clear.
+    for n in &names {
+        let bytes = std::fs::read(dir.path().join(format!("{n}.user-state"))).unwrap();
+        assert!(oic_at_rest::is_sealed(&bytes));
+        for needle in [root().as_bytes().to_vec(), view.user_point.0.clone(), rotated[0].user_point.0.clone(), view.address_key.0.clone(), root().to_hex().into_bytes()] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_slice()), "{n} leaks state");
+        }
+    }
+
+    // Restart: new instances reload the network share (its own sealing) and the per-user state.
+    let vs = open_all();
+    for v in &vs {
+        let sealed = &dkg.sealed_shares.iter().find(|(p, _)| p == v.participant()).unwrap().1;
+        v.load_share(&dkg.descriptor, v.participant(), sealed).unwrap();
+    }
+    let refs: Vec<_> = vs.iter().collect();
+    introduce(&refs, Some(&user));
+    let after: Vec<UserKeyView> = refs.iter().map(|v| v.user_view(&key_id, &root()).unwrap()).collect();
+    assert_eq!(after, before, "the reloaded views are the ones sealed before the restart");
+
+    // The addend share and the aux info survived: the rotated share signs
+    // for X_u with the other pair, with no new aux run.
+    let d = digest("after restart");
+    let sig = sign(&key_id, &refs[1..], Some(&user), "after-restart", &payload(EVM, d), &evm_party(1, "op-1"), &mut ledgers).unwrap();
+    assert!(k256_verify(view.address_key.as_slice(), &d, &sig));
+    // The retired point stayed retired: rotating back to the first share is refused.
+    let back = share_key(EVM, 2).rotation_deal(&share_key(EVM, 1), &after[0], &mut rng(303)).unwrap();
+    assert_eq!(vs[0].accept_user_deal(&key_id, &back.public, &back.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::ResourceConflict);
+
+    // A file opens only with its own key, for its own participant and
+    // scheme, and any changed byte is refused.
+    assert_eq!(reopen("v1", 300, &path, [0x34; 32]).err().unwrap().code, ErrorCode::RecoveryRequired);
+    assert_eq!(reopen("v2", 301, &path, at_rest).err().unwrap().code, ErrorCode::ScopeMismatch);
+    let btc = provider(BTC, "v1", 300).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(at_rest), mark(&path));
+    assert_eq!(btc.err().unwrap().code, ErrorCode::ScopeMismatch);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let tampered = dir.path().join("tampered");
+    std::fs::write(&tampered, &bytes).unwrap();
+    assert_eq!(reopen("v1", 300, &tampered, at_rest).err().unwrap().code, ErrorCode::RecoveryRequired);
+    // The refused opens changed nothing for the running instance.
+    assert_eq!(vs[0].user_view(&key_id, &root()).unwrap(), after[0]);
+}
+
+/// AC20 (validator side, ECDSA): restoring an older sealed copy of the
+/// per-user state, or deleting it, is refused at the next open, so a
+/// retired user share cannot sign again.
+#[test]
+fn ac20_ecdsa_restored_older_user_state_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x55; 32];
+    let names = names("v", 3);
+    let key_id = KeyId::unchecked("net-evm-rollback");
+    let vs: Vec<_> = names.iter().enumerate().map(|(i, n)| stored(n, 400 + i as u64, dir.path(), at_rest)).collect();
+    let refs: Vec<_> = vs.iter().collect();
+    oic_crypto_provider_cggmp24_secp256k1::run_dkg(&refs, &ceremony(key_id.as_str(), &names, 2, 1), validator_primes()).unwrap();
+    let view = enroll(&refs, &key_id, &share_key(EVM, 1));
+    let path = dir.path().join("v1.user-state");
+    let snapshot = std::fs::read(&path).unwrap();
+    // The user rotates away from share 1: share 1's point is now retired.
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(401)).unwrap();
+    for v in &refs {
+        v.accept_user_deal(&key_id, &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+    drop(refs);
+    drop(vs);
+
+    // Restoring the pre-rotation copy is refused: it would revive share 1.
+    std::fs::write(&path, &snapshot).unwrap();
+    let err = reopen("v1", 400, &path, at_rest).err().unwrap();
+    assert_eq!(err.code, ErrorCode::RecoveryRequired);
+    assert!(err.detail.contains("restored from an older copy"), "{}", err.detail);
+    // Deleting the file is refused too.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(reopen("v1", 400, &path, at_rest).err().unwrap().code, ErrorCode::RecoveryRequired);
+    // The current copy still opens, with the rotated point.
+    let v2 = stored("v2", 401, dir.path(), at_rest);
+    assert_ne!(v2.user_view(&key_id, &root()).unwrap().user_point, view.user_point);
+}
+
+/// AC26 (ECDSA) with sealed state: after a rotation (so the user has an
+/// addend), v1 and v2 reshare to {v2, v3, n1} and v1 erases the key. v1's
+/// file no longer holds the user; the user runs a per-user aux generation
+/// with the new committee; n1 restarts and still holds its reshared addend
+/// share and aux info, and signs with v3 and the user under the same `X_u`.
+#[test]
+fn ac26_ecdsa_committee_change_reshares_into_sealed_state_that_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x44; 32];
+    let names = names("v", 3);
+    let key_id = KeyId::unchecked("net-evm-reshare-sealed");
+    let vs: Vec<_> = names.iter().enumerate().map(|(i, n)| stored(n, 500 + i as u64, dir.path(), at_rest)).collect();
+    let refs: Vec<_> = vs.iter().collect();
+    oic_crypto_provider_cggmp24_secp256k1::run_dkg(&refs, &ceremony(key_id.as_str(), &names, 2, 1), validator_primes()).unwrap();
+    let view = enroll(&refs, &key_id, &share_key(EVM, 1));
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(501)).unwrap();
+    for v in &refs {
+        v.accept_user_deal(&key_id, &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+
+    let n1 = stored("n1", 510, dir.path(), at_rest);
+    let old = vs[0].network_public(&key_id).unwrap();
+    let new_names = vec!["v2".to_string(), "v3".to_string(), "n1".to_string()];
+    let c = ceremony(key_id.as_str(), &new_names, 2, 2);
+    // Each member's own primes, in `new_names` order (read from the fixtures twice).
+    let member_primes = || vec![validator_primes().swap_remove(1), validator_primes().swap_remove(2), more_primes().swap_remove(16)];
+    let result = run_reshare(&[&vs[0], &vs[1]], &[&vs[1], &vs[2], &n1], &c, &old, member_primes()).unwrap();
+    vs[0].erase_key(&key_id).unwrap();
+    let reshared = n1.user_view(&key_id, &root()).unwrap();
+    assert_eq!((reshared.key_epoch, &reshared.address_key), (Epoch(2), &view.address_key));
+
+    // The departed validator's sealed file no longer holds the user.
+    assert_eq!(reopen("v1", 500, &dir.path().join("v1.user-state"), at_rest).unwrap().user_view(&key_id, &root()).unwrap_err().code, ErrorCode::NotFound);
+
+    // The user runs the new committee's per-user aux generation.
+    let committee: Vec<_> = vec![&vs[1], &vs[2], &n1];
+    introduce(&committee, None);
+    let user = user_with_aux(&committee, share_key(EVM, 2), &reshared, 1, member_primes(), more_primes().swap_remove(17));
+
+    // n1 restarts and reloads its reshared addend share and aux info.
+    drop(committee);
+    drop(n1);
+    let n1 = stored("n1", 510, dir.path(), at_rest);
+    let sealed = &result.sealed_shares.iter().find(|(p, _)| p == n1.participant()).unwrap().1;
+    n1.load_share(&result.descriptor, n1.participant(), sealed).unwrap();
+    assert_eq!(n1.user_view(&key_id, &root()).unwrap(), reshared);
+    let signers: Vec<_> = vec![&vs[2], &n1];
+    introduce(&signers, Some(&user));
+    let d = digest("after reshare and restart");
+    let sig = sign(&key_id, &signers, Some(&user), "after-reshare-restart", &payload(EVM, d), &evm_party(0, "op-reshare"), &mut Ledgers::default()).unwrap();
+    assert!(k256_verify(view.address_key.as_slice(), &d, &sig));
+}
