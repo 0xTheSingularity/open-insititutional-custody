@@ -26,7 +26,9 @@ import {
   assetIdentity,
   readIntentIds,
   readIntentRecord,
+  readWalletBalances,
   type CustodyIntentRecord,
+  type Holdings,
   type LocalCatalog,
   type LocalStatus,
 } from "@/lib/custody-model";
@@ -82,11 +84,38 @@ export function LocalTransferComposer({
   const native = assets.find((a) => a.asset === "native");
   const [assetId, setAssetId] = useState(initialAsset ?? "");
   const asset = assets.find((a) => a.asset_id === assetId) ?? assets[0];
+  // The wallet's holdings of every enrolled asset, tokens included, from
+  // `wallets/{id}/balances`; `status` lists only the native coins. Re-read
+  // whenever the workspace refreshes status. Until the read returns, or if
+  // it fails, only the native holdings in `status` count.
+  const [walletHoldings, setWalletHoldings] = useState<Holdings[]>([]);
+  useEffect(() => {
+    let live = true;
+    setWalletHoldings([]);
+    if (walletId)
+      custodyRequest(`wallets/${encodeURIComponent(walletId)}/balances`)
+        .then((value) => {
+          if (live) setWalletHoldings(readWalletBalances(value).balances);
+        })
+        .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [walletId, status]);
+  const holdings = [
+    ...walletHoldings,
+    ...status.balances
+      .map((b) => b.holdings)
+      .filter(
+        (h) =>
+          !walletHoldings.some(
+            (w) => w.chain_wallet_id === h.chain_wallet_id && w.asset_id === h.asset_id,
+          ),
+      ),
+  ];
   const availableOf = (id: string | undefined) =>
-    status.balances.find(
-      (b) =>
-        b.holdings.chain_wallet_id === walletId && b.holdings.asset_id === id,
-    )?.holdings.available;
+    holdings.find((h) => h.chain_wallet_id === walletId && h.asset_id === id)
+      ?.available;
   const destinations = catalog.destinations.filter(
     (d) =>
       d.network_id === wallet?.network_id &&
@@ -325,7 +354,7 @@ export function LocalTransferComposer({
                   setReview(
                     prepareIntent(
                       catalog,
-                      status,
+                      holdings,
                       {
                         walletId,
                         destination: destination

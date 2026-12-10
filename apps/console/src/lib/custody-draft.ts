@@ -15,7 +15,7 @@ import {
   readIntent,
   type CustodyIntent,
   type LocalCatalog,
-  type LocalStatus,
+  type Holdings,
 } from "./custody-model";
 
 /** Prefix of the `localStorage` key (and Web Lock name) of each member's one
@@ -87,7 +87,9 @@ export function readPending(raw: string, catalog: LocalCatalog, proposer: string
  */
 export function prepareIntent(
   catalog: LocalCatalog,
-  status: LocalStatus,
+  /** The wallet's holdings from `GET wallets/{id}/balances`; token
+   * holdings are not in `GET status`. */
+  holdings: Holdings[],
   input: {
     walletId: string;
     destination: string;
@@ -148,12 +150,10 @@ export function prepareIntent(
       `Enter a positive exact amount with at most ${asset.decimals} decimals and a fee with at most ${native.decimals}, within u128. No rounding or exponents.`,
     );
   const available = (assetId: string) => {
-    const b = status.balances.find(
-      (b) =>
-        b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
-        b.holdings.asset_id === assetId,
+    const h = holdings.find(
+      (h) => h.chain_wallet_id === wallet.chain_wallet_id && h.asset_id === assetId,
     );
-    return b ? BigInt(b.holdings.available) : null;
+    return h ? BigInt(h.available) : null;
   };
   const sending = available(asset.asset_id);
   const fees = available(native.asset_id);

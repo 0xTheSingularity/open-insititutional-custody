@@ -13,9 +13,12 @@
  * development admin keys (`OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS`, default
  * `local-admin-1,local-admin-2`) sign the proposal's hash. A widening
  * change then waits for the policy's delay; once it is due, an admin posts
- * `configuration-proposals/{id}/activate` to put it in force; a change a
- * newer policy superseded comes back rejected and the console answers 409
- * with the reason instead of reporting it in force. Upstream error
+ * `configuration-proposals/{id}/activate` to put it in force. When the
+ * console change for a still-pending proposal expired or was rejected, a
+ * member with `config.request` posts `configuration-proposals/{id}/reopen`
+ * to open a new console quorum for the same proposal. Activating a change
+ * that a newer policy superseded comes back rejected, and the console
+ * answers 409 with the reason instead of reporting it in force. Upstream error
  * details are never reflected; each known code gets an explanation written
  * here. Every call is written to the console audit log before it is sent.
  *
@@ -44,7 +47,7 @@ const explain: Record<string, string> = {
   INVALID_REQUEST: "The custody service refused the request: check the network, address, id and symbol.",
   UNSUPPORTED_CAPABILITY: "The custody service cannot do this yet (no token reader for that network, or no material enrollment installed).",
   POLICY_DENIED: "Refused by policy: the token is watch only (Token-2022 or transfer fees), or the change is weaker than the mainnet floor.",
-  CONFLICT: "Already enrolled or already proposed.",
+  CONFLICT: "Already enrolled or already proposed. A proposal whose console approval expired or was rejected can be opened for approval again from its row on Tokens.",
   STALE_EVIDENCE: "The network node did not answer. Try again.",
   STALE_POLICY: "A newer policy is active; reload and edit that one.",
   SCOPE_MISMATCH: "The console's custody admin credential lacks the administer permission on every vault.",
@@ -53,7 +56,7 @@ const explain: Record<string, string> = {
   INVALID_SIGNATURE: "A custody admin signature was refused.",
 };
 
-type Route = { method: "GET" | "POST"; capability: Capability; upstream: string; kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate"; id?: string };
+type Route = { method: "GET" | "POST"; capability: Capability; upstream: string; kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen"; id?: string };
 
 function route(path: string, method: string): Route | null {
   if (method === "POST" && path === "assets/lookup") return { method, capability: "config.request", upstream: "/v1/assets/lookup", kind: "lookup" };
@@ -63,13 +66,14 @@ function route(path: string, method: string): Route | null {
   if (resource !== "configuration-proposals" || !id || !PROPOSAL.test(id)) return null;
   if (method === "GET" && action === undefined) return { method, capability: "admin.read", upstream: `/v1/configuration-proposals/${id}`, kind: "read", id };
   if (method === "POST" && action === "sign") return { method, capability: "people.manage", upstream: `/local/v1/configuration-proposals/${id}/approve`, kind: "sign", id };
+  if (method === "POST" && action === "reopen") return { method, capability: "config.request", upstream: `/v1/configuration-proposals/${id}`, kind: "reopen", id };
   if (method === "POST" && action === "activate") return { method, capability: "people.manage", upstream: `/v1/configuration-proposals/${id}/activate`, kind: "activate", id };
   return null;
 }
 
 /** Whether `path` is one of these admin routes (`custody-server.ts` hands them here). */
 export function isCustodyAdminPath(path: string): boolean {
-  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate)?)$/.test(path);
+  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?)$/.test(path);
 }
 
 /** Rebuild the upstream body from the fields each route allows. */
@@ -157,7 +161,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
       const p = authenticate(db, request);
       requireCapability(p, r.capability);
       if (r.kind !== "read" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
-      if ((r.kind === "asset" || r.kind === "policy") && custodyVoters(db) < ADMIN_QUORUM)
+      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen") && custodyVoters(db) < ADMIN_QUORUM)
         throw new AuthError(409, `Token and policy changes need ${ADMIN_QUORUM} active admins to approve them. Invite a second admin first.`);
       if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))
         throw new AuthError(409, "The console admin quorum has not approved this proposal yet. Approve it at Team & access → Pending changes.");
@@ -175,7 +179,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   }
 
   let body: Record<string, unknown> | undefined;
-  if (r.kind !== "sign" && r.kind !== "activate") {
+  if (r.kind !== "sign" && r.kind !== "activate" && r.kind !== "reopen") {
     try {
       const text = await request.text();
       if (text.length > MAX_BODY) return fail(413, "Request exceeds 256 KiB.");
@@ -203,6 +207,29 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     }
     withDb(env, (db) => audit(db, principal.username, "custody.signed", r.id!, `${signers.length} admin signatures`));
     return Response.json(last, { headers });
+  }
+
+  if (r.kind === "reopen") {
+    // The custody service keeps an asset or policy proposal pending after
+    // the console change for it expired or was rejected, and refuses a new
+    // proposal for the same token. Open a fresh console quorum for it.
+    const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
+    if (!got) return fail(502, "The custody service is unavailable.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not return this proposal.");
+    const proposal = (got.value ?? {}) as Record<string, unknown>;
+    if (proposal.state !== "pending_approvals")
+      return fail(409, "Only a custody proposal still waiting for admin signatures can be opened for approval again.");
+    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } } } | undefined;
+    if (!change?.asset && !change?.policy) return fail(409, "Only token and policy proposals are approved in the console.");
+    const summary = change.asset
+      ? summaryOf("asset", {}, proposal)
+      : summaryOf("policy", { policy_epoch: change.policy?.bundle?.policy_epoch }, proposal);
+    try {
+      const opened = withDb(env, (db) => proposeCustodyChange(db, principal, r.id!, summary));
+      return Response.json({ proposal, change: opened }, { headers });
+    } catch (e) {
+      return fail(e instanceof AuthError ? e.status : 500, e instanceof AuthError ? e.message : "The console could not record the admin change.");
+    }
   }
 
   if (r.kind === "activate") {

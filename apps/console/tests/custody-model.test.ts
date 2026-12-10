@@ -15,6 +15,7 @@ import {
   matchesQuery,
   needsApproval,
   readStatus,
+  readWalletBalances,
   requiredApprovals,
 } from "../src/lib/custody-model";
 import {
@@ -140,11 +141,11 @@ function fixture() {
     ],
     checkpoints: [],
   });
-  return { catalog, status };
+  return { catalog, status, holdings: status.balances.map((b) => b.holdings) };
 }
 
 test("local native requests preserve exact quantities, source/version binding and available exposure", () => {
-  const { catalog, status } = fixture();
+  const { catalog, status, holdings } = fixture();
   const input = {
     walletId: "evm-wallet",
     destination: "evm-payee:7",
@@ -155,7 +156,7 @@ test("local native requests preserve exact quantities, source/version binding an
   const prepare = (changes = {}) =>
     prepareIntent(
       catalog,
-      status,
+      holdings,
       { ...input, ...changes },
       [],
       "intent-42",
@@ -185,7 +186,7 @@ test("local native requests preserve exact quantities, source/version binding an
     () =>
       prepareIntent(
         catalog,
-        status,
+        holdings,
         input,
         ["invoice-42"],
         "intent-43",
@@ -214,13 +215,17 @@ test("token transfer: amount in token decimals, fee in the native coin, each aga
     { asset_id: "hooked", network_id: "sol-test", asset: { spl_token: { mint: "0x" + "4e".repeat(32), token_program: "0x" + "07".repeat(32) } }, decimals: 6, symbol: "HOOK", behavior: "nonstandard" },
   );
   catalog.destinations.find((d) => d.destination_id === "sol-payee")!.allowed_assets = ["sol", "meme"];
-  const meme = structuredClone(status.balances[1]);
-  Object.assign(meme.holdings, { asset_id: "meme", settled: "2500000", available: "2500000" });
-  status.balances.push(meme);
+  // Token holdings come from `GET wallets/{id}/balances`: the stack's
+  // `GET status` lists only its provisioned native coins.
+  const sol = status.balances[1].holdings;
+  const reply = { chain_wallet_id: "sol-wallet", balances: [sol, { ...sol, asset_id: "meme", settled: "2500000", available: "2500000" }], cursor: null };
+  const { balances: holdings } = readWalletBalances(reply);
+  assert.throws(() => readWalletBalances({ ...reply, balances: [{ ...sol, chain_wallet_id: "evm-wallet" }] }), "a holding for another wallet is refused");
+  assert.throws(() => prepareIntent(catalog, status.balances.map((b) => b.holdings), { walletId: "sol-wallet", destination: "sol-payee:2", amount: "1", fee: "0.00002", reference: "Meme-0", assetId: "meme" }, [], "intent-0", 1792550000, "user-member-1"), /available MEME/, "status alone has no token holdings");
   const prepare = (changes = {}) =>
     prepareIntent(
       catalog,
-      status,
+      holdings,
       { walletId: "sol-wallet", destination: "sol-payee:2", amount: "2.5", fee: "0.000020001", reference: "Meme-1", assetId: "meme", ...changes },
       [],
       "intent-meme",
@@ -243,10 +248,10 @@ test("token transfer: amount in token decimals, fee in the native coin, each aga
 });
 
 test("retained intent identity survives JSON reload and fails closed on changed installation or request", () => {
-  const { catalog, status } = fixture();
+  const { catalog, status, holdings } = fixture();
   const pending = prepareIntent(
     catalog,
-    status,
+    holdings,
     {
       walletId: "sol-wallet",
       destination: "sol-payee:2",
@@ -289,7 +294,7 @@ test("retained intent identity survives JSON reload and fails closed on changed 
 });
 
 test("read models reject rounded sequences, invalid holdings, unsupported lifecycles and mismatched candidate identity", () => {
-  const { catalog, status } = fixture();
+  const { catalog, status, holdings } = fixture();
   for (const value of [
     "01",
     "-1",
@@ -337,7 +342,7 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
   );
   const pending = prepareIntent(
     catalog,
-    status,
+    holdings,
     {
       walletId: "evm-wallet",
       destination: "evm-payee:7",

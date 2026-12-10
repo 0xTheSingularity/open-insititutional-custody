@@ -38,7 +38,9 @@ import {
   base58,
   readChainBalances,
   readTokenLookup,
+  readWalletBalances,
   type AssetEntry,
+  type Holdings,
   type LocalCatalog,
   type LocalStatus,
   type TokenLookup,
@@ -127,6 +129,28 @@ function TokenList({
   /** The member's vault scope; `*` is every vault. */
   vaults: string[];
 }) {
+  // A pending token whose console approval expired or was rejected stays
+  // proposed upstream, which refuses proposing it again; this opens a new
+  // console quorum for the same custody proposal (an open one is reused).
+  const [reopenNote, setReopenNote] = useState("");
+  const [reopening, setReopening] = useState(false);
+  async function reopen(entry: AssetEntry) {
+    setReopening(true);
+    setReopenNote("");
+    try {
+      await custodyRequest(
+        `configuration-proposals/${encodeURIComponent(entry.proposal_id!)}/reopen`,
+        { method: "POST" },
+      );
+      setReopenNote(
+        `${entry.asset.symbol} is waiting for a second admin at Team & access → Pending changes.`,
+      );
+    } catch (e) {
+      setReopenNote(e instanceof Error ? e.message : "The proposal could not be opened again.");
+    } finally {
+      setReopening(false);
+    }
+  }
   // Only wallets in the member's vaults; the custody bridge refuses the rest.
   const wallets = catalog.wallets.filter(
     (w) => w.active && (vaults.includes("*") || vaults.includes(w.vault_id)),
@@ -137,9 +161,20 @@ function TokenList({
   const [chain, setChain] = useState<
     Record<string, { balances: Map<string, string> } | { error: string }>
   >({});
+  // Reconciled holdings per wallet, tokens included; `status` lists only
+  // the native coins, so it is the fallback until this read returns.
+  const [journal, setJournal] = useState<Record<string, Holdings[]>>({});
   useEffect(() => {
     let live = true;
     setChain({});
+    setJournal({});
+    for (const w of wallets)
+      custodyRequest(`wallets/${encodeURIComponent(w.chain_wallet_id)}/balances`)
+        .then((value) => {
+          const { balances } = readWalletBalances(value);
+          if (live) setJournal((j) => ({ ...j, [w.chain_wallet_id]: balances }));
+        })
+        .catch(() => {});
     for (const w of wallets)
       custodyRequest(
         `wallets/${encodeURIComponent(w.chain_wallet_id)}/chain-balances`,
@@ -162,8 +197,8 @@ function TokenList({
     return () => {
       live = false;
     };
-    // Re-read when the wallet set or the registry changes.
-  }, [catalog, entries, vaults.join(",")]);
+    // Re-read when the wallet set, the registry or status changes.
+  }, [catalog, entries, status, vaults.join(",")]);
   const vaultName = (id: string) =>
     catalog.vaults.find((v) => v.vault_id === id)?.display_name ?? id;
   const rows = wallets.flatMap((w) =>
@@ -216,6 +251,31 @@ function TokenList({
             <Link className="underline underline-offset-4" href="/team/pending">
               Review pending changes
             </Link>
+            {mayAdd && (
+              <span className="mt-2 flex flex-wrap items-center gap-2">
+                <span className="text-xs">
+                  Not on Pending changes because its approval expired or was rejected?
+                </span>
+                {pending
+                  .filter((e) => e.proposal_id)
+                  .map((e) => (
+                    <Button
+                      key={e.asset.asset_id}
+                      variant="outline"
+                      size="sm"
+                      disabled={reopening}
+                      onClick={() => void reopen(e)}
+                    >
+                      Ask admins again for {e.asset.symbol}
+                    </Button>
+                  ))}
+              </span>
+            )}
+            {reopenNote && (
+              <span role="status" className="mt-2 block">
+                {reopenNote}
+              </span>
+            )}
           </AlertDescription>
         </Alert>
       )}
@@ -247,11 +307,14 @@ function TokenList({
                   read && "balances" in read
                     ? read.balances.get(a.asset_id)
                     : undefined;
-                const held = status.balances.find(
-                  (b) =>
-                    b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
-                    b.holdings.asset_id === a.asset_id,
-                )?.holdings.available;
+                const held = (
+                  journal[wallet.chain_wallet_id] ??
+                  status.balances.map((b) => b.holdings)
+                ).find(
+                  (h) =>
+                    h.chain_wallet_id === wallet.chain_wallet_id &&
+                    h.asset_id === a.asset_id,
+                )?.available;
                 const sendable =
                   entry.state === "active" && a.behavior === "standard";
                 return (

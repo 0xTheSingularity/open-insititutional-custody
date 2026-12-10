@@ -22,7 +22,7 @@ type Seen = { method: string; url: string; auth: string; body: unknown };
 async function world(t: TestContext) {
   const seen: Seen[] = [];
   // What the fake answers to activate; tests swap it to walk the outcomes.
-  const fake = { activate: { status: 403, body: { code: "POLICY_DENIED", detail: "widening change activates at 1900000000" } as unknown } };
+  const fake = { proposalState: "pending_approvals" as unknown, activate: { status: 403, body: { code: "POLICY_DENIED", detail: "widening change activates at 1900000000" } as unknown } };
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -36,6 +36,8 @@ async function world(t: TestContext) {
     if (request.url === "/local/v1/configuration-proposals/cfg-ab12cd34ef56/approve")
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", state: { active: { at: 1, commit_sequence: null } }, signatures: [body] }));
     if (request.url === "/v1/assets") return response.end("[]");
+    if (request.url === "/v1/configuration-proposals/cfg-ab12cd34ef56" && request.method === "GET")
+      return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", change: { asset: { asset: { symbol: "MEME", network_id: "solana-devnet" } } }, state: fake.proposalState, signatures: [] }));
     if (request.url === "/v1/configuration-proposals/cfg-ab12cd34ef56/activate") {
       response.statusCode = fake.activate.status;
       return response.end(JSON.stringify(fake.activate.body));
@@ -164,4 +166,35 @@ test("adding a token needs two admins: a lone admin can neither propose nor sign
   assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/sign", naman, "POST")).status, 409);
   assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", naman, "POST")).status, 409);
   assert.ok(!seen.some((s) => s.url.endsWith("/proposals") || s.url.endsWith("/approve") || s.url.endsWith("/activate")), "nothing reached custody");
+});
+
+test("a token whose console approval expired or was rejected can be opened for approval again, still needing a second admin", async (t) => {
+  const { fake, directory, custody, consoleCall } = await world(t);
+  const naman = signIn(directory, ["security_admin"]);
+  const priya = signIn(directory, ["security_admin"]);
+  const lena = signIn(directory, ["treasury_operator"]);
+  const priyaKey = await passkey(consoleCall, priya);
+  const proposed = await custody("assets/proposals", naman, "POST", { network_id: "solana-devnet", address: "MEMEmint111", asset_id: "meme-devnet" });
+  const first = proposed.body.change as { change_id: string };
+  assert.equal((await consoleCall(`admin-changes/${first.change_id}/reject`, priya, "POST", { reason: "not today" })).status, 200);
+
+  // The custody proposal is still pending upstream; the console opens a new quorum for it.
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/reopen", lena, "POST")).status, 403, "a proposer cannot reopen");
+  const reopened = await custody("configuration-proposals/cfg-ab12cd34ef56/reopen", naman, "POST");
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+  const again = reopened.body.change as { change_id: string; status: string; required: number; summary: string };
+  assert.notEqual(again.change_id, first.change_id);
+  assert.deepEqual([again.status, again.required, again.summary], ["pending", 2, "Enroll token MEME on solana-devnet"]);
+  const repeat = await custody("configuration-proposals/cfg-ab12cd34ef56/reopen", naman, "POST");
+  assert.equal((repeat.body.change as { change_id: string }).change_id, again.change_id, "an open change is reused");
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/sign", naman, "POST")).status, 409, "still needs the second admin");
+
+  const challenge = await consoleCall(`admin-changes/${again.change_id}/challenge`, priya, "POST", {});
+  const approved = await consoleCall(`admin-changes/${again.change_id}/approve`, priya, "POST", { credential: priyaKey.get(challenge.body.challenge as string) });
+  assert.equal(approved.body.status, "applied", JSON.stringify(approved.body));
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/sign", priya, "POST")).status, 200);
+
+  // A proposal no longer waiting for signatures is not reopened.
+  fake.proposalState = { active: { at: 1, commit_sequence: null } };
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/reopen", naman, "POST")).status, 409);
 });

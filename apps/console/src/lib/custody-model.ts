@@ -47,6 +47,15 @@ export type TokenLookup = {
   };
   enrolled_as: string | null;
 };
+/** Journal holdings of one asset in one wallet, after reservations. */
+export type Holdings = LocalStatus["balances"][number]["holdings"];
+/** `GET wallets/{id}/balances`: reconciled holdings of every asset enrolled
+ * on the wallet's network, tokens included. `GET status` lists only the
+ * stack's provisioned native coins, so token holdings come from here. */
+export type WalletBalances = {
+  chain_wallet_id: string;
+  balances: Holdings[];
+};
 /** `GET wallets/{id}/chain-balances`: balances read from chain now. */
 export type ChainBalances = {
   chain_wallet_id: string;
@@ -554,6 +563,30 @@ export function readTokenLookup(value: unknown): TokenLookup {
   require(v.enrolled_as === null || typeof v.enrolled_as === "string");
   return value as TokenLookup;
 }
+function holdings(value: unknown) {
+  const h = fields(value, ["chain_wallet_id", "asset_id"]);
+  ["settled", "reserved", "available", "pending_inbound"].forEach((key) =>
+    amount(h[key]),
+  );
+  integer(h.as_of_sequence);
+  require(
+    BigInt(String(h.available)) ===
+      (BigInt(String(h.settled)) > BigInt(String(h.reserved))
+        ? BigInt(String(h.settled)) - BigInt(String(h.reserved))
+        : 0n),
+  );
+}
+/** Validate a `GET wallets/{id}/balances` reply: every entry belongs to the
+ * wallet asked for. */
+export function readWalletBalances(value: unknown): WalletBalances {
+  safeNumbers(value);
+  const v = fields(value, ["chain_wallet_id"]);
+  list(v.balances).forEach((b) => {
+    holdings(b);
+    require((b as Holdings).chain_wallet_id === v.chain_wallet_id);
+  });
+  return value as WalletBalances;
+}
 /** Validate a `GET wallets/{id}/chain-balances` reply. */
 export function readChainBalances(value: unknown): ChainBalances {
   const v = fields(value, ["chain_wallet_id", "network_id"]);
@@ -659,17 +692,7 @@ export function readStatus(value: unknown): LocalStatus {
     const b = object(balance);
     require(b.chain === "evm" || b.chain === "solana");
     state(b.head);
-    const h = fields(b.holdings, ["chain_wallet_id", "asset_id"]);
-    ["settled", "reserved", "available", "pending_inbound"].forEach((key) =>
-      amount(h[key]),
-    );
-    integer(h.as_of_sequence);
-    require(
-      BigInt(String(h.available)) ===
-        (BigInt(String(h.settled)) > BigInt(String(h.reserved))
-          ? BigInt(String(h.settled)) - BigInt(String(h.reserved))
-          : 0n),
-    );
+    holdings(b.holdings);
   });
   list(v.checkpoints).forEach((checkpoint) => {
     const c = object(checkpoint);
