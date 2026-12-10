@@ -195,6 +195,9 @@ impl Rest {
         let http = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
+            // Never follow a redirect: it could carry a provider key in
+            // the URL (and Referer) to another origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| OicError::internal(format!("building the Esplora HTTP client failed: {e}")))?;
         let base = base.trim_end_matches('/').to_string();
@@ -686,6 +689,10 @@ impl BlockSource for BitcoinRpcClient {
         })
     }
 
+    /// Hash-only read (`/block-height/{height}`), no transaction pages.
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        Ok(Bytes(self.hash_at(height)?.to_vec()))
+    }
     /// Native balance of the scriptPubKey `address` at `state`: outputs
     /// paying it minus outputs it spent, over its confirmed history at or
     /// below `state.height`. `state.hash` must still be the canonical block

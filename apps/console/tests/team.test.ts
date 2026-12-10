@@ -117,6 +117,35 @@ test("passkey sign-in: an invitee enrolls with a passkey and signs in; wrong ori
   assert.equal((await login((c) => key.get(c))).status, 429);
 });
 
+test("passkey relying party follows an https public origin, such as an Amp portal", async (t) => {
+  const saved = process.env.OIC_CONSOLE_PUBLIC_ORIGIN;
+  t.after(() => {
+    if (saved === undefined) delete process.env.OIC_CONSOLE_PUBLIC_ORIGIN;
+    else process.env.OIC_CONSOLE_PUBLIC_ORIGIN = saved;
+  });
+  process.env.OIC_CONSOLE_PUBLIC_ORIGIN = "https://t-abc-p28956.onamp.dev/setup";
+  const directory = state(t);
+  const admin = signIn(directory, ["security_admin"]);
+  const call = consoleCall(directory);
+  const invited = await call("people", "POST", { username: "lena", display_name: "Lena", roles: ["treasury_operator"], vaults: ["operating"] }, admin);
+  const options = await call("session/passkey/enroll-options", "POST", { username: "lena", invite_code: invited.body.invite_code });
+  assert.equal((options.body.rp as { id: string }).id, "t-abc-p28956.onamp.dev");
+  // A passkey made for localhost belongs to another site here.
+  const local = new SoftPasskey();
+  const refused = await call("session/passkey/enroll", "POST", { username: "lena", invite_code: invited.body.invite_code, credential: local.create(options.body.challenge as string) });
+  assert.equal(refused.status, 401);
+  const portal = new SoftPasskey("https://t-abc-p28956.onamp.dev", "t-abc-p28956.onamp.dev");
+  const again = await call("session/passkey/enroll-options", "POST", { username: "lena", invite_code: invited.body.invite_code });
+  const enrolled = await call("session/passkey/enroll", "POST", { username: "lena", invite_code: invited.body.invite_code, credential: portal.create(again.body.challenge as string) });
+  assert.equal(enrolled.status, 200, JSON.stringify(enrolled.body));
+  const login = await call("session/passkey/options", "POST", { username: "lena" });
+  assert.equal((await call("session/passkey/login", "POST", { username: "lena", credential: portal.get(login.body.challenge as string) })).status, 200);
+  // A plain-http public origin cannot hold passkeys; the console stays on localhost.
+  process.env.OIC_CONSOLE_PUBLIC_ORIGIN = "http://192.168.1.5:4174";
+  const local2 = await call("session/passkey/options", "POST", { username: "lena" });
+  assert.equal(local2.body.rp_id, "localhost");
+});
+
 test("offboarded member's passkey refused", async (t) => {
   const directory = state(t);
   const admin = signIn(directory, ["security_admin"]);

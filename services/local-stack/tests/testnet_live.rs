@@ -1,0 +1,57 @@
+//! Reads the live public testnets (Sepolia, Solana devnet, Bitcoin signet)
+//! through the testnet stack's chain layer: connect, refuse a wrong network,
+//! and sync an anchored reconciler a few blocks forward through `Paced`
+//! and `SolanaWatchedBlocks`. Needs network access, so it is ignored by
+//! default.
+//!
+//! Verify: `cargo test -p oic-service-local-stack --test testnet_live -- --ignored --nocapture`
+use oic_domain_types::*;
+use oic_service_local_stack::live::*;
+use oic_service_reconciler::{BlockSource, OperationsStore, Reconciler};
+use std::sync::Arc;
+
+fn reconciler() -> Reconciler {
+    Reconciler::open(
+        Arc::new(OperationsStore::memory()),
+        InstitutionId::unchecked("local-institution"),
+        EnvironmentId::unchecked("testnet"),
+        KeyId::unchecked("events"),
+        ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "reads live public testnets"]
+fn live_testnets_connect_and_anchored_scans_advance() {
+    let chains = LiveChains::connect(LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false)).unwrap();
+    for source in [
+        Arc::new(Paced::new(chains.evm.clone())) as Arc<dyn BlockSource>,
+        Arc::new(Paced::new(chains.bitcoin.clone())),
+        Arc::new(Paced::new(Arc::new(SolanaWatchedBlocks::new(
+            chains.solana.clone(),
+            oic_service_chain_rpc::jsonrpc::Endpoint::new(chains.config.solana_devnet_rpc.clone(), std::time::Duration::from_secs(20)).unwrap(),
+            &solana_pubkey("6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62").unwrap(),
+            &[],
+            {
+                let f = chains.solana.finalized();
+                (f.height, f.hash)
+            },
+        )
+        .unwrap()))),
+    ] {
+        let paced = Paced::new(source.clone());
+        paced.refresh(None).unwrap();
+        let head = paced.head();
+        let profile = source.profile();
+        println!("{} {} head {}", profile.chain_profile_id, profile.network_id, head.height);
+        let r = reconciler();
+        let anchor = source.block(head.height.saturating_sub(2)).unwrap().state;
+        r.anchor(&profile.chain_profile_id, anchor.height, anchor.hash).unwrap();
+        let cursor = r.sync(&paced).unwrap();
+        println!("  synced to {:?}", cursor);
+    }
+    let mut wrong = LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false);
+    wrong.sepolia_rpc = wrong.solana_devnet_rpc.clone();
+    assert!(LiveChains::connect(wrong).is_err());
+}

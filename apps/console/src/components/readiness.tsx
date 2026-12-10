@@ -20,11 +20,11 @@ export function ReadinessView({ snapshot }: { snapshot: Snapshot }) {
         <LockKeyhole aria-hidden="true" />
         <AlertTitle>Not ready for production funds.</AlertTitle>
         <AlertDescription>
-          This{" "}
           {snapshot.mode === "demo"
-            ? "public sample"
-            : "local source-build console"}{" "}
-          has no authenticated institution sessions or live custody connection.
+            ? "This public sample has no institution sessions and no custody connection."
+            : snapshot.preflight.custody_bridge === "configured"
+              ? "This local console is connected to a development custody stack. Connected is not the same as ready: the evidence below has not been verified."
+              : "This local console has no custody connection yet. Set OIC_CONSOLE_CUSTODY_TOKEN on the console server to connect it."}{" "}
           A completed inventory is not a control-plane deployment.
         </AlertDescription>
       </Alert>

@@ -10,7 +10,6 @@ import {
   LockKeyhole,
   RotateCw,
   Search,
-  ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,12 +44,17 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Amount } from "@/components/amount";
 import { LocalTransferComposer } from "@/components/local-transfer-composer";
+import { ExternalLink, WalletHoldings } from "@/components/wallet-holdings";
+import { FundingView, NetworksView } from "@/components/funding-networks";
 import { TokensView } from "@/components/tokens";
 import { VaultPolicy } from "@/components/vault-policy";
+import { displayTxId, explorerTxUrl, publicNetworks } from "@/lib/networks";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  catalogNetwork,
   readAssetEntries,
   readCatalog,
+  type CustodyConnection,
   readIntentIds,
   readIntentRecord,
   readOperation,
@@ -74,13 +78,11 @@ import {
   ActivityPanel,
   CaseDetail,
   CasesList,
-  FreshnessBadge,
   MovementsTable,
   OperationTimeline,
   ReceivePanel,
   SearchResults,
   WorkflowsPanel,
-  indexFreshness,
   type PanelData,
 } from "@/components/operations-panels";
 
@@ -110,6 +112,13 @@ const toneClass = {
   attention: "border-warning-border bg-warning-surface text-warning",
   danger: "border-destructive/40 bg-destructive/10 text-destructive",
   neutral: "",
+} as const;
+/** Text colour for a checkpoint state; plain text, not a pill. */
+const toneText = {
+  success: "text-success",
+  attention: "text-warning",
+  danger: "text-destructive",
+  neutral: "text-muted-foreground",
 } as const;
 function StateBadge({ state }: { state: string }) {
   const display = lifecycleDisplay[state as keyof typeof lifecycleDisplay];
@@ -151,15 +160,20 @@ function DownloadLink({
  * the server enforces them again.
  */
 export function CustodyWorkspace({
+  approverOrigin,
   principal,
   pathname,
   refreshKey,
   onConnection,
 }: {
+  /** Where "Open in approver client" points; see `approverOrigin` in lib/server.ts. */
+  approverOrigin: string;
   principal: Principal | null;
   pathname: string;
   refreshKey: number;
-  onConnection: (connected: boolean) => void;
+  /** Called with the catalog's networks once custody state loads, and with
+   * `null` when it cannot be read. */
+  onConnection: (connection: CustodyConnection | null) => void;
 }) {
   const searchParams = useSearchParams();
   const [data, setData] = useState<Data | null>(null);
@@ -167,7 +181,11 @@ export function CustodyWorkspace({
   const [blocked, setBlocked] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  // The last action's failure. Unlike a load error it does not pause
+  // actions: the state is re-read right away and the buttons follow it.
+  const [failure, setFailure] = useState("");
   const [query, setQuery] = useState("");
+  useEffect(() => setFailure(""), [pathname]);
   const flight = useRef(false);
   const reload = useCallback(async () => {
     if (flight.current) return;
@@ -267,13 +285,18 @@ export function CustodyWorkspace({
       });
       setBlocked(false);
       setError("");
-      onConnection(true);
+      onConnection({
+        network: catalogNetwork(catalog),
+        names: catalog.profiles.map(
+          (p) => publicNetworks[p.network_id]?.name ?? p.network_id,
+        ),
+      });
     } catch (e) {
       setBlocked(true);
       setError(
         e instanceof Error ? e.message : "Custody state could not be loaded.",
       );
-      onConnection(false);
+      onConnection(null);
     } finally {
       flight.current = false;
       setBusy(false);
@@ -291,6 +314,7 @@ export function CustodyWorkspace({
     flight.current = true;
     setBusy(true);
     setError("");
+    setFailure("");
     setMessage("");
     try {
       const path =
@@ -308,12 +332,15 @@ export function CustodyWorkspace({
       flight.current = false;
       await reload();
     } catch (e) {
-      setBlocked(true);
-      setError(
+      // The outcome may be unknown, so re-read every record before anything
+      // is enabled again; each action is then gated on the state just read.
+      const reason =
         e instanceof Error
           ? e.message
-          : "Outcome unknown. Inspect existing records before acting.",
-      );
+          : "Outcome unknown. Inspect existing records before acting.";
+      flight.current = false;
+      await reload();
+      setFailure(reason);
     } finally {
       flight.current = false;
       setBusy(false);
@@ -377,6 +404,7 @@ export function CustodyWorkspace({
     ? id
     : undefined;
   const isVaults = pathname.startsWith("/vaults") && !policyVault;
+  const knownVault = catalog.vaults.some((v) => v.vault_id === id);
   const isTransfers = pathname === "/transfers" || pathname === "/approvals";
   const mayPropose = can(principal, "transfer.propose");
   const panel: PanelData = {
@@ -392,19 +420,31 @@ export function CustodyWorkspace({
 
   return (
     <div className="space-y-6" aria-busy={busy}>
-      <Alert>
-        <ShieldCheck aria-hidden="true" />
-        <AlertTitle>Connected to the local simulator stack</AlertTitle>
-        <AlertDescription>
-          {catalog.institution_id} · environment {catalog.environment_id}.
-          Test-money proposals and submission only. Approval keys and simulator
-          controls are outside this console. This is not production custody.
-        </AlertDescription>
-      </Alert>
+      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+        <span className="flex items-center gap-2 text-foreground">
+          <span className="size-2 rounded-full bg-success" aria-hidden="true" />
+          Connected
+        </span>
+        <span>
+          {catalog.institution_id} · {catalog.environment_id}
+        </span>
+        <span>
+          Read{" "}
+          <time dateTime={data.readAt}>
+            {new Date(data.readAt).toLocaleTimeString()}
+          </time>
+        </span>
+      </p>
       {error && (
         <Alert variant="destructive">
           <AlertTitle>Actions paused; last-known records below</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      {failure && (
+        <Alert variant="destructive">
+          <AlertTitle>That request failed. Records were read again.</AlertTitle>
+          <AlertDescription>{failure}</AlertDescription>
         </Alert>
       )}
       {message && (
@@ -413,26 +453,13 @@ export function CustodyWorkspace({
           <AlertDescription>{message}</AlertDescription>
         </Alert>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-        <span>
-          Last read{" "}
-          <time dateTime={data.readAt}>
-            {new Date(data.readAt).toLocaleTimeString()}
-          </time>
-          . Reload refreshes indexing and observations; it does not resubmit
-          payments.
-        </span>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={busy}
-          onClick={() => void reload()}
-        >
-          <RotateCw aria-hidden="true" />
-          Refresh custody state
-        </Button>
-      </div>
 
+      {pathname === "/funding" && (
+        <FundingView catalog={catalog} status={status} mayPropose={mayPropose} />
+      )}
+      {pathname === "/setup/networks" && (
+        <NetworksView catalog={catalog} status={status} />
+      )}
       {pathname === "/transfers/new" && !mayPropose && (
         <Alert>
           <LockKeyhole aria-hidden="true" />
@@ -489,17 +516,34 @@ export function CustodyWorkspace({
         />
       )}
 
-      {(isOverview || isVaults) && (
+      {isVaults && id && !knownVault && (
+        <Card>
+          <CardHeader>
+            <CardTitle>
+              <h2>No vault with this ID</h2>
+            </CardTitle>
+            <CardDescription className="break-all">
+              “{decodeURIComponent(id)}” is not in the enrolled catalog of{" "}
+              {catalog.institution_id}.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button asChild variant="outline">
+              <Link href="/vaults">
+                <ArrowLeft aria-hidden="true" />
+                All vaults
+              </Link>
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+      {(isOverview || (isVaults && (!id || knownVault))) && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-heading text-2xl">
                 {isVaults ? "Enrolled vault wallets" : "Reconciled holdings"}
               </h2>
-              <p className="mt-2 text-sm text-muted-foreground">
-                Settled, reserved and available are separate. Different networks
-                are never summed.
-              </p>
             </div>
             <div className="flex flex-wrap gap-2">
               {isVaults && id && (
@@ -519,100 +563,13 @@ export function CustodyWorkspace({
               )}
             </div>
           </div>
-          <div
-            className="grid gap-4 xl:grid-cols-2"
-            aria-label="Local custody holdings"
-          >
-            {catalog.wallets
-              .filter((w) => !isVaults || !id || w.vault_id === id)
-              .map((wallet) => {
-                const balance = status.balances.find(
-                  (b) => b.holdings.chain_wallet_id === wallet.chain_wallet_id,
-                );
-                const asset = catalog.assets.find(
-                  (a) => a.asset_id === balance?.holdings.asset_id,
-                );
-                const fresh = indexFreshness(panel, wallet.chain_profile_id);
-                return (
-                  <Card key={wallet.chain_wallet_id} className="min-w-0">
-                    <CardHeader>
-                      <CardTitle>
-                        <h3>{wallet.chain_wallet_id}</h3>
-                      </CardTitle>
-                      <CardDescription>
-                        {
-                          catalog.vaults.find(
-                            (v) => v.vault_id === wallet.vault_id,
-                          )?.display_name
-                        }{" "}
-                        · {wallet.network_id}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-5">
-                      <code className="block text-xs break-all">
-                        {wallet.address_display}
-                      </code>
-                      {fresh ? (
-                        <FreshnessBadge
-                          stale={fresh.stale}
-                          age={fresh.age_seconds}
-                          threshold={fresh.threshold_seconds}
-                        />
-                      ) : (
-                        <Badge
-                          variant="outline"
-                          className={toneClass.attention}
-                        >
-                          Freshness unknown: no index observation time
-                        </Badge>
-                      )}
-                      {fresh?.stale && (
-                        <p className="text-xs text-warning">
-                          Last-known values. Do not treat available as live
-                          spendable funds until the index catches up.
-                        </p>
-                      )}
-                      <dl className="grid gap-5 sm:grid-cols-2">
-                        {(
-                          [
-                            "settled",
-                            "reserved",
-                            "available",
-                            "pending_inbound",
-                          ] as const
-                        ).map((key) => (
-                          <div key={key} className="min-w-0">
-                            <dt className="text-xs text-muted-foreground capitalize">
-                              {key.replaceAll("_", " ")}
-                              {key === "available" && (!fresh || fresh.stale)
-                                ? " (last known)"
-                                : ""}
-                            </dt>
-                            <dd className="mt-2">
-                              {balance && asset ? (
-                                <Amount
-                                  units={balance.holdings[key]}
-                                  asset={asset}
-                                />
-                              ) : (
-                                "Unavailable"
-                              )}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                      <p className="border-t pt-4 text-xs text-muted-foreground">
-                        {wallet.active
-                          ? "Active in local enrollment"
-                          : "Inactive"}{" "}
-                        · Actual simulator journal, not mainnet funds or policy
-                        allowance.
-                      </p>
-                    </CardContent>
-                  </Card>
-                );
-              })}
-          </div>
+          <WalletHoldings
+            panel={panel}
+            status={status}
+            wallets={catalog.wallets.filter(
+              (w) => !isVaults || !id || w.vault_id === id,
+            )}
+          />
           {isVaults && <ReceivePanel data={panel} vault={id} />}
           {isOverview && (
             <Card>
@@ -621,8 +578,10 @@ export function CustodyWorkspace({
                   <h2>Needs attention</h2>
                 </CardTitle>
                 <CardDescription>
-                  {attention.length} persisted operations require inspection. Do
-                  not replace uncertain payments.
+                  {attention.length === 1
+                    ? "1 transfer is not finished."
+                    : `${attention.length} transfers are not finished.`}{" "}
+                  Never replace a payment whose outcome is uncertain.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -798,12 +757,14 @@ export function CustodyWorkspace({
       {detail &&
         (record ? (
           <TransferDetail
+            approverOrigin={approverOrigin}
             panel={panel}
             mayPropose={mayPropose}
             mayRefresh={can(principal, "operation.refresh")}
             record={record}
             operation={operations[record.intent.intent_id]}
             disabled={busy || blocked}
+            paused={blocked}
             onAction={(action) => void act(record, action)}
           />
         ) : (
@@ -882,26 +843,24 @@ export function CustodyWorkspace({
               <h2>Reconciliation and audit evidence</h2>
             </CardTitle>
             <CardDescription>
-              Latest chain-versus-journal checkpoints reported by the service.
-              Signatures are not independently verified in this browser.
+              Chain balance against journal balance, per network. Checkpoint
+              signatures are not verified in the browser.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             <div className="grid gap-4 lg:grid-cols-2">
               {status.checkpoints.map((checkpoint) => {
                 const body = checkpoint.body;
-                const view = checkpointView(body, nowSeconds);
+                const view = checkpointView(body, nowSeconds, data.freshness);
                 return (
-                  <div
-                    className="space-y-2 border-l-2 pl-4"
-                    key={body.checkpoint_id}
-                  >
-                    <p className="text-sm font-medium">
-                      {body.chain_profile_id}
+                  <div className="min-w-0 space-y-1.5" key={body.checkpoint_id}>
+                    <p className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                      <span className="font-medium">
+                        {publicNetworks[body.network_id ?? ""]?.name ??
+                          body.chain_profile_id}
+                      </span>
+                      <span className={toneText[view.tone]}>{view.label}</span>
                     </p>
-                    <Badge variant="outline" className={toneClass[view.tone]}>
-                      {view.label}
-                    </Badge>
                     <p className="text-xs text-muted-foreground">
                       Taken {view.ageSeconds}s before this read · checkpoint{" "}
                       {body.checkpoint_id} · journal sequence{" "}
@@ -930,11 +889,9 @@ export function CustodyWorkspace({
               </DownloadLink>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              The export contains the operational journal and authority
-              checkpoint, not a cross-store atomic backup. Download individual
-              operation evidence for reconstruction. Event replay is paginated
-              and signatures need separately pinned verification keys; this
-              browser does not claim a complete verified event stream.
+              The export is the operational journal and authority checkpoint,
+              not a full backup. Verify event signatures with pinned keys
+              outside the browser.
             </p>
           </CardContent>
         </Card>
@@ -943,21 +900,70 @@ export function CustodyWorkspace({
   );
 }
 
+/**
+ * Time left to approve and submit before the candidate's chain evidence is
+ * older than the policy allows. After that the signers refuse it and a new
+ * candidate is needed.
+ */
+function EvidenceWindow({ deadline, seconds }: { deadline: number; seconds: number }) {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = deadline - now;
+  return (
+    <p className={left > 0 ? "text-sm" : "text-sm text-warning"} role="timer" aria-live="off">
+      {left > 0 ? (
+        <>
+          <span className="font-mono tabular-nums">
+            {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+          </span>{" "}
+          <span className="text-muted-foreground">
+            left to approve and submit, counted from when this transfer was proposed. Policy accepts chain evidence up to {seconds}s old.
+          </span>
+        </>
+      ) : (
+        "The evidence window has passed. The signers may refuse this candidate; if submitting fails, propose the transfer again."
+      )}
+    </p>
+  );
+}
+
+/** The broadcast transaction id, linked to the network's explorer. */
+function TransactionLink({ networkId, txId }: { networkId: string; txId: string }) {
+  const url = explorerTxUrl(networkId, txId);
+  const chain = publicNetworks[networkId]?.chain;
+  const shown = chain ? displayTxId(chain, txId) : txId;
+  return (
+    <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+      <span className="text-muted-foreground">Transaction</span>
+      <code className="min-w-0 font-mono text-xs break-all">{shown}</code>
+      {url && <ExternalLink href={url}>View on {publicNetworks[networkId].name} explorer</ExternalLink>}
+    </p>
+  );
+}
+
 function TransferDetail({
+  approverOrigin,
   panel,
   mayPropose,
   mayRefresh,
   record,
   operation,
   disabled,
+  paused,
   onAction,
 }: {
+  approverOrigin: string;
   panel: PanelData;
   mayPropose: boolean;
   mayRefresh: boolean;
   record: CustodyIntentRecord;
   operation: CustodyOperation;
   disabled: boolean;
+  /** Custody state could not be read; every action waits for a reload. */
+  paused: boolean;
   onAction: (action: "submit" | "cancel" | "refresh") => void;
 }) {
   const { intent, built } = record;
@@ -979,6 +985,42 @@ function TransferDetail({
       "SIGNATURE_OBSERVED",
     ].includes(operation.lifecycle) || record.dispatch === "dispatching";
   const family = built.candidate.operation_family_id;
+  // Why each action is unavailable. Hiding a control is never enforcement;
+  // the API checks all of this again.
+  const notDispatchable = record.issuance
+    ? "It was already submitted."
+    : record.dispatch !== "ready"
+      ? `Dispatch is ${record.dispatch.replaceAll("_", " ")}.`
+      : `It is ${lifecycleDisplay[operation.lifecycle].label.toLowerCase()}, so it can no longer change before dispatch.`;
+  const pausedReason =
+    "Custody state could not be read. Reload the page state first.";
+  const submitReason = paused
+    ? pausedReason
+    : !mayPropose
+      ? "Submitting needs the treasury operator role."
+      : !canDispatch
+        ? notDispatchable
+        : record.approvals.length === 0
+          ? "Waiting for an approval from the approver client."
+          : null;
+  const refreshReason = paused
+    ? pausedReason
+    : !mayRefresh
+      ? "Refreshing needs the treasury operator or security administrator role."
+      : !record.issuance && !uncertain
+        ? "Nothing is on chain to observe until the transfer is submitted."
+        : null;
+  const cancelReason = paused
+    ? pausedReason
+    : !mayPropose
+      ? "Cancelling needs the treasury operator role."
+      : !canDispatch
+        ? notDispatchable
+        : null;
+  const reasons: [string, string][] = [];
+  if (submitReason) reasons.push(["Submit", submitReason]);
+  if (refreshReason) reasons.push(["Refresh", refreshReason]);
+  if (cancelReason) reasons.push(["Cancel", cancelReason]);
   return (
     <div className="space-y-6">
       <Button asChild variant="outline">
@@ -1110,14 +1152,9 @@ function TransferDetail({
               ))
             ) : (
               <p className="text-sm text-muted-foreground">
-                No signed grants recorded. Download the package and review it
-                outside this console.
+                None recorded yet.
               </p>
             )}
-            <p className="text-xs text-muted-foreground">
-              Recorded grants are not a claim of satisfied quorum. The API and
-              signers verify scope, expiry, policy and signatures.
-            </p>
           </div>
           <OperationTimeline data={panel} record={record} />
           <div className="flex flex-wrap gap-3">
@@ -1136,31 +1173,42 @@ function TransferDetail({
           </div>
           <Alert>
             <LockKeyhole aria-hidden="true" />
-            <AlertTitle>The console cannot approve this request</AlertTitle>
+            <AlertTitle>Approval happens outside the console</AlertTitle>
             <AlertDescription>
-              Use the separately trusted oic-approve client and its encrypted
-              credential. The separate approval bearer posts the signed grant
-              directly to the custody API. Then refresh this page. Never enter
-              an approval passphrase or key here.
+              Approve in the approver client or with oic-approve, then reload.
+              Never enter an approval passphrase or key here.
             </AlertDescription>
           </Alert>
+          {canDispatch && built.package.policy.max_evidence_age_seconds && (
+            <EvidenceWindow
+              deadline={intent.created_at + built.package.policy.max_evidence_age_seconds}
+              seconds={built.package.policy.max_evidence_age_seconds}
+            />
+          )}
+          {required !== null && record.approvals.length < required && canDispatch && (
+            <Button asChild>
+              <a
+                href={`${approverOrigin}/#intent=${encodeURIComponent(intent.intent_id)}`}
+                target="_blank"
+                rel="noopener"
+              >
+                Open in approver client
+                <ArrowUpRight aria-hidden="true" />
+              </a>
+            </Button>
+          )}
           <div className="flex flex-wrap gap-3">
             <Button
-              disabled={
-                disabled ||
-                !mayPropose ||
-                !canDispatch ||
-                record.approvals.length === 0
-              }
+              disabled={disabled || submitReason !== null}
+              aria-describedby={submitReason ? "transfer-action-reasons" : undefined}
               onClick={() => onAction("submit")}
             >
               Request local submission
             </Button>
             <Button
               variant="outline"
-              disabled={
-                disabled || !mayRefresh || (!record.issuance && !uncertain)
-              }
+              disabled={disabled || refreshReason !== null}
+              aria-describedby={refreshReason ? "transfer-action-reasons" : undefined}
               onClick={() => onAction("refresh")}
             >
               Refresh chain observation
@@ -1169,7 +1217,8 @@ function TransferDetail({
               <AlertDialogTrigger asChild>
                 <Button
                   variant="outline"
-                  disabled={disabled || !mayPropose || !canDispatch}
+                  disabled={disabled || cancelReason !== null}
+                  aria-describedby={cancelReason ? "transfer-action-reasons" : undefined}
                 >
                   Cancel before dispatch
                 </Button>
@@ -1194,18 +1243,24 @@ function TransferDetail({
               </AlertDialogContent>
             </AlertDialog>
           </div>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Submission success records an issuance/broadcast attempt, not
-            inclusion or finality. The console never resubmits signed or
-            uncertain operations. A new candidate may be required if evidence or
-            a Solana blockhash expires; do not bypass the independent approval
-            flow.
-          </p>
+          {reasons.length > 0 && (
+            <ul
+              id="transfer-action-reasons"
+              className="space-y-1 text-sm text-muted-foreground"
+            >
+              {reasons.map(([action, reason]) => (
+                <li key={action} className="flex gap-3">
+                  <span className="w-14 shrink-0 text-foreground">{action}</span>
+                  {reason}
+                </li>
+              ))}
+            </ul>
+          )}
           {record.issuance && (
-            <p className="text-sm break-all">
-              Native transaction ID:{" "}
-              <code>{record.issuance.signed.signed.chain_tx_id}</code>
-            </p>
+            <TransactionLink
+              networkId={built.package.wallet.network_id}
+              txId={record.issuance.signed.signed.chain_tx_id}
+            />
           )}
         </CardContent>
       </Card>

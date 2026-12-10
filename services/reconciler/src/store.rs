@@ -68,6 +68,11 @@ pub struct OperationsExport {
     pub cursors: BTreeMap<ChainProfileId, IndexCursor>,
     /// Hash of every indexed block per profile and height, for reorg checks.
     pub scanned_blocks: BTreeMap<ChainProfileId, BTreeMap<u64, Bytes>>,
+    /// Block each live profile's scan starts after (see `Reconciler::anchor`):
+    /// history at or below it is never scanned, including on rescans.
+    /// Absent in snapshots written before anchoring.
+    #[serde(default)]
+    pub anchors: BTreeMap<ChainProfileId, (u64, Bytes)>,
     pub(crate) movements: BTreeMap<MovementId, MovementRecord>,
     /// The append-only, hash-chained journal.
     pub journal: Vec<JournalEntry>,

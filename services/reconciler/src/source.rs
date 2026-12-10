@@ -94,6 +94,13 @@ pub trait BlockSource: Send + Sync {
     /// Missing history returns `StaleEvidence`; malformed discovered effects can
     /// return `UnverifiableTransaction` in the simulator sources.
     fn block(&self, height: u64) -> OicResult<IndexedBlock>;
+    /// Return only the canonical hash at a height, as [`Self::block`] names
+    /// it. The default reads the whole block; live clients override it with
+    /// a header read, so checking an old anchor never downloads its
+    /// transactions.
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        self.block(height).map(|b| b.state.hash)
+    }
     /// Read holdings in asset base units at an exact canonical checkpoint.
     /// Simulator sources reject wrong address lengths with `InvalidRequest` and
     /// propagate balance validation errors, including `StaleEvidence` for a

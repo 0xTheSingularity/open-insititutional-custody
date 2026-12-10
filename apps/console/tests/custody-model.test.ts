@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CHECKPOINT_STALE_SECONDS,
   checkpointView,
   readCatalog,
   readIntentRecord,
@@ -18,6 +17,7 @@ import {
   readWalletBalances,
   requiredApprovals,
 } from "../src/lib/custody-model";
+import { defaultFreshness } from "../src/lib/freshness";
 import {
   prepareIntent,
   readPending,
@@ -141,7 +141,7 @@ function fixture() {
     ],
     checkpoints: [],
   });
-  return { catalog, status, holdings: status.balances.map((b) => b.holdings) };
+  return { catalog, status, holdings: status.balances.flatMap((b) => (b.holdings ? [b.holdings] : [])) };
 }
 
 test("local native requests preserve exact quantities, source/version binding and available exposure", () => {
@@ -221,7 +221,7 @@ test("token transfer: amount in token decimals, fee in the native coin, each aga
   const reply = { chain_wallet_id: "sol-wallet", balances: [sol, { ...sol, asset_id: "meme", settled: "2500000", available: "2500000" }], cursor: null };
   const { balances: holdings } = readWalletBalances(reply);
   assert.throws(() => readWalletBalances({ ...reply, balances: [{ ...sol, chain_wallet_id: "evm-wallet" }] }), "a holding for another wallet is refused");
-  assert.throws(() => prepareIntent(catalog, status.balances.map((b) => b.holdings), { walletId: "sol-wallet", destination: "sol-payee:2", amount: "1", fee: "0.00002", reference: "Meme-0", assetId: "meme" }, [], "intent-0", 1792550000, "user-member-1"), /available MEME/, "status alone has no token holdings");
+  assert.throws(() => prepareIntent(catalog, status.balances.flatMap((b) => (b.holdings ? [b.holdings] : [])), { walletId: "sol-wallet", destination: "sol-payee:2", amount: "1", fee: "0.00002", reference: "Meme-0", assetId: "meme" }, [], "intent-0", 1792550000, "user-member-1"), /available MEME/, "status alone has no token holdings");
   const prepare = (changes = {}) =>
     prepareIntent(
       catalog,
@@ -308,14 +308,14 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     "340282366920938463463374607431768211456",
   ]) {
     const bad = structuredClone(status);
-    bad.balances[0].holdings.settled = value;
+    bad.balances[0].holdings!.settled = value;
     assert.throws(() => readStatus(bad));
   }
   const unsafe = structuredClone(status);
-  unsafe.balances[0].holdings.as_of_sequence = 9007199254740992;
+  unsafe.balances[0].holdings!.as_of_sequence = 9007199254740992;
   assert.throws(() => readStatus(unsafe));
   const wrongAvailable = structuredClone(status);
-  wrongAvailable.balances[0].holdings.available = "2000000000000000000";
+  wrongAvailable.balances[0].holdings!.available = "2000000000000000000";
   assert.throws(() => readStatus(wrongAvailable));
   assert.throws(() => readCatalog({ ...catalog, environment_id: "prod" }));
   assert.throws(() =>
@@ -513,9 +513,18 @@ test("reconciliation is shown as a current match only while the checkpoint is fr
   const now = 10_000;
   const fresh = status(checkpoint(now - 10)).checkpoints[0].body;
   assert.equal(checkpointView(fresh, now).tone, "success");
-  const stale = status(checkpoint(now - CHECKPOINT_STALE_SECONDS - 1)).checkpoints[0].body;
+  const stale = status(checkpoint(now - defaultFreshness.defaults.checkpoint - 1)).checkpoints[0].body;
   assert.equal(checkpointView(stale, now).tone, "attention");
   assert.match(checkpointView(stale, now).label, /stale/);
+  // The saved freshness policy sets the threshold: 300 s old is stale by
+  // default (120 s) but current under a 600 s checkpoint policy.
+  const relaxed = {
+    ...defaultFreshness,
+    defaults: { ...defaultFreshness.defaults, checkpoint: 600 },
+  };
+  const older = status(checkpoint(now - 300)).checkpoints[0].body;
+  assert.equal(checkpointView(older, now).tone, "attention");
+  assert.equal(checkpointView(older, now, relaxed).tone, "success");
   const mismatch = status(checkpoint(now - 10, "4")).checkpoints[0].body;
   assert.equal(checkpointView(mismatch, now).tone, "danger");
   // A checkpoint without its timestamp is not accepted at all.

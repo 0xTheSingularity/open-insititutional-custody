@@ -35,6 +35,7 @@ export default async function OperatorPage({
           "operations",
           "activity",
           "search",
+          "funding",
         ].includes(section) &&
           !id) ||
         (section === "cases" &&

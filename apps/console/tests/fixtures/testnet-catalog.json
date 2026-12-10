@@ -1,0 +1,493 @@
+{
+  "approver_credential_id": "independent-approver",
+  "assets": [
+    {
+      "asset": "native",
+      "asset_id": "native-evm",
+      "behavior": "standard",
+      "decimals": 18,
+      "network_id": "evm-11155111",
+      "symbol": "ETH"
+    },
+    {
+      "asset": {
+        "erc20": {
+          "contract": "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238"
+        }
+      },
+      "asset_id": "evm-usdc",
+      "behavior": "standard",
+      "decimals": 6,
+      "network_id": "evm-11155111",
+      "symbol": "USDC"
+    },
+    {
+      "asset": "native",
+      "asset_id": "native-solana",
+      "behavior": "standard",
+      "decimals": 9,
+      "network_id": "solana-EtWTRABZ",
+      "symbol": "SOL"
+    },
+    {
+      "asset": {
+        "spl_token": {
+          "mint": "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7",
+          "token_program": "0x06ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9"
+        }
+      },
+      "asset_id": "solana-usdc",
+      "behavior": "standard",
+      "decimals": 6,
+      "network_id": "solana-EtWTRABZ",
+      "symbol": "USDC"
+    },
+    {
+      "asset": "native",
+      "asset_id": "native-bitcoin",
+      "behavior": "standard",
+      "decimals": 8,
+      "network_id": "bitcoin-signet",
+      "symbol": "BTC"
+    }
+  ],
+  "audit_notice": "Not audited; never use with real funds.",
+  "authority_verifying_key": "bead4f93fc18786f53b2f90a82b659298a70b6db3427513e8ec7d2e57e151e05",
+  "backend_limits": {
+    "bitcoin": "cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process",
+    "evm": "cggmp24 2-of-3 threshold ECDSA, co-resident in one process",
+    "recovery": "local files only; no independent rollback witness",
+    "solana": "FROST Ed25519 2-of-3, co-resident in one process"
+  },
+  "destinations": [
+    {
+      "activation_epoch": 1,
+      "address": "0xe196b94ab6e43c4f4cee1a28dc824f32fbcc9a06",
+      "address_display": "0xE196b94AB6e43C4f4Cee1a28Dc824f32fBcc9A06",
+      "administrative_signatures": [
+        {
+          "credential_id": "local-admin-1",
+          "signature": {
+            "bytes": "0x0c4be6e8a3f2f31180d919a3bcdb595eb2e304d19eab72b9f941dd92ef71b6a116d95efeca0a31cdb24e36302ff3baca9bd0303d02f48b10a4d936d93e9b100a",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "local-admin-2",
+          "signature": {
+            "bytes": "0xc86aee1779f78f6d90fe0d49062640963362d33d7f05c489919a5f2cbc9ddcfdbf606780a520fc6258a39fd6f4bcd067ddbe63b4a4d60ad8d5ae5acf89b7fd06",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "allowed_assets": [
+        "native-evm",
+        "evm-usdc"
+      ],
+      "destination_id": "beneficiary-evm",
+      "display_name": "Ethereum Sepolia (testnet) test beneficiary",
+      "network_id": "evm-11155111",
+      "verification_evidence": "Testnet beneficiary chosen at bootstrap; not a real counterparty enrollment",
+      "version": 1
+    },
+    {
+      "activation_epoch": 1,
+      "address": "0xf05a3642fe449504431fdc4c9d14d7e70cb1dff64a032c8d2d2792bd086add2a",
+      "address_display": "HBEdcxGew2wTgY9Q69sCBYS7vARP5qrUPUNbfX3ABTWH",
+      "administrative_signatures": [
+        {
+          "credential_id": "local-admin-1",
+          "signature": {
+            "bytes": "0xbba87e509fe44bb9590d7b95ea84639bb567fbb30fef00145dbdff38a93a4734a63646f52ec81637ff8108d41551f287cfb686cf95763649a479ffe2c1f85706",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "local-admin-2",
+          "signature": {
+            "bytes": "0x2cadcfec74c97e3990404d6810df171e7edde7777f5ff194dd1b526482bdd528f3c9dbeaa5887370e36ba39964d229d7eeb1616d5eca16d4d0f83d998a5ba70b",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "allowed_assets": [
+        "native-solana",
+        "solana-usdc"
+      ],
+      "destination_id": "beneficiary-solana",
+      "display_name": "Solana devnet (testnet) test beneficiary",
+      "network_id": "solana-EtWTRABZ",
+      "verification_evidence": "Testnet beneficiary chosen at bootstrap; not a real counterparty enrollment",
+      "version": 1
+    },
+    {
+      "activation_epoch": 1,
+      "address": "0x0014dda36eea30decec6260335cce4dad1822041590e",
+      "address_display": "tb1qmk3ka63smm8vvfsrxhxwfkk3sgsyzkgwphuqzx",
+      "administrative_signatures": [
+        {
+          "credential_id": "local-admin-1",
+          "signature": {
+            "bytes": "0x32a7218659b63a0ec82154e05477b1fe1ae9c0dea2947f66d604c9d18316938f922ac0b0a93f6e62839824f47700bf37ccaf43b018e44f3faff701125930f800",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "local-admin-2",
+          "signature": {
+            "bytes": "0x386870cd9808860c0fc09e0d83f85463733df4f4d301ff848da93c73040d011610cb1a25c82185733941721ab6caca5f14aa1d655b3139ea31eccb6510953008",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "allowed_assets": [
+        "native-bitcoin"
+      ],
+      "destination_id": "beneficiary-bitcoin",
+      "display_name": "Bitcoin signet (testnet) test beneficiary",
+      "network_id": "bitcoin-signet",
+      "verification_evidence": "Testnet beneficiary chosen at bootstrap; not a real counterparty enrollment",
+      "version": 1
+    }
+  ],
+  "environment_id": "testnet",
+  "event_verifying_key": "324f9cf7e38470746a432552cdba02d5d82967c58d4f9823cec0db746e02f425",
+  "institution_id": "local-institution",
+  "keys": [
+    {
+      "backend_commit": "cggmp24=0.7.0;cggmp24-keygen=0.7.0;key-share=0.7.1;paillier-zk=0.7.0;fast-paillier=0.4.0;generic-ec=0.5.2;round-based=0.4.3;k256=0.13.4;chacha20poly1305=0.10.1",
+      "backend_id": "cggmp24-secp256k1",
+      "environment_id": "testnet",
+      "institution_id": "local-institution",
+      "key_epoch": 1,
+      "key_id": "testnet-evm",
+      "networks": [
+        "evm-11155111",
+        "evm-84532"
+      ],
+      "participants": [
+        "evm-1",
+        "evm-2",
+        "evm-3"
+      ],
+      "public_key": {
+        "bytes": "0x02d4da237523a3f7f9c1314274aebe5f72f77eabf7ad53776bff93bf4abdb0cdd5",
+        "scheme": "ecdsa_secp256k1_keccak256_prehashed"
+      },
+      "recovery_profile": "TESTNET co-resident 2-of-3 shares under one OS account; not audited, never real funds",
+      "scheme": "ecdsa_secp256k1_keccak256_prehashed",
+      "threshold": 2
+    },
+    {
+      "backend_commit": "frost-ed25519=2.2.0;frost-core=2.2.0;ed25519-dalek=2.2.0;chacha20poly1305=0.10.1",
+      "backend_id": "frost-ed25519",
+      "environment_id": "testnet",
+      "institution_id": "local-institution",
+      "key_epoch": 1,
+      "key_id": "testnet-solana",
+      "networks": [
+        "solana-EtWTRABZ"
+      ],
+      "participants": [
+        "sol-1",
+        "sol-2",
+        "sol-3"
+      ],
+      "public_key": {
+        "bytes": "0x5110bb425ae4cf25eadfe77946f2908f338ae1307e7b7d3f4bbc4b0cd5a020af",
+        "scheme": "ed25519_pure"
+      },
+      "recovery_profile": "TESTNET co-resident 2-of-3 shares under one OS account; not audited, never real funds",
+      "scheme": "ed25519_pure",
+      "threshold": 2
+    },
+    {
+      "backend_commit": "cggmp24=0.7.0;cggmp24-keygen=0.7.0;key-share=0.7.1;paillier-zk=0.7.0;fast-paillier=0.4.0;generic-ec=0.5.2;round-based=0.4.3;k256=0.13.4;chacha20poly1305=0.10.1",
+      "backend_id": "cggmp24-secp256k1",
+      "environment_id": "testnet",
+      "institution_id": "local-institution",
+      "key_epoch": 1,
+      "key_id": "testnet-bitcoin",
+      "networks": [
+        "bitcoin-signet"
+      ],
+      "participants": [
+        "btc-1",
+        "btc-2",
+        "btc-3"
+      ],
+      "public_key": {
+        "bytes": "0x03ebf92dd61ecad2ce642de6b807b6f4c62e0b964a29ee268d69835e782acead68",
+        "scheme": "ecdsa_secp256k1_sha256d_prehashed"
+      },
+      "recovery_profile": "TESTNET co-resident 2-of-3 shares under one OS account; not audited, never real funds",
+      "scheme": "ecdsa_secp256k1_sha256d_prehashed",
+      "threshold": 2
+    }
+  ],
+  "mainnet": false,
+  "network": "testnet",
+  "policy": {
+    "activation_epoch": 1,
+    "administrative_signatures": [
+      {
+        "credential_id": "local-admin-1",
+        "signature": {
+          "bytes": "0x5a0e041e356957b89d8d4b2f685a658f1921e278389ade66404cc47a1b6c63bf9f07e799d0bb4b118734e1c195ff2aba23e762aab5637043e71114ca6616720b",
+          "scheme": "ed25519_pure"
+        }
+      },
+      {
+        "credential_id": "local-admin-2",
+        "signature": {
+          "bytes": "0xbe70b6eae8166a6bbc0c91ed13a4e573d3f2c6a351a882627ae2b221e1bd4f7879d9cf68dbdb19df9c7094a796aa0566334d142aeb72f6b96bb226c26bbd100a",
+          "scheme": "ed25519_pure"
+        }
+      }
+    ],
+    "allowlist_version": 1,
+    "denied_assets": [],
+    "denied_destinations": [],
+    "environment_id": "testnet",
+    "institution_id": "local-institution",
+    "max_evidence_age_seconds": 120,
+    "policy_epoch": 1,
+    "policy_id": "local-policy",
+    "rules": [
+      {
+        "approval_roles": [
+          "treasury_approver"
+        ],
+        "assets": [
+          "native-evm"
+        ],
+        "destinations": [],
+        "exclude_proposer": true,
+        "max_amount_per_operation": "10000000000000000000",
+        "max_native_fee_per_operation": "10000000000000000",
+        "operating_window": null,
+        "purposes": [
+          "settlement"
+        ],
+        "required_approvals": 1,
+        "rolling_limits": [
+          {
+            "max_outflow_base_units": "100000000000000000000",
+            "window_seconds": 86400
+          }
+        ],
+        "rule_id": "local-native-evm",
+        "vaults": [
+          "operating"
+        ]
+      },
+      {
+        "approval_roles": [
+          "treasury_approver"
+        ],
+        "assets": [
+          "evm-usdc"
+        ],
+        "destinations": [],
+        "exclude_proposer": true,
+        "max_amount_per_operation": "10000000",
+        "max_native_fee_per_operation": "10000000000000000",
+        "operating_window": null,
+        "purposes": [
+          "settlement"
+        ],
+        "required_approvals": 1,
+        "rolling_limits": [
+          {
+            "max_outflow_base_units": "100000000",
+            "window_seconds": 86400
+          }
+        ],
+        "rule_id": "local-evm-usdc",
+        "vaults": [
+          "operating"
+        ]
+      },
+      {
+        "approval_roles": [
+          "treasury_approver"
+        ],
+        "assets": [
+          "native-solana"
+        ],
+        "destinations": [],
+        "exclude_proposer": true,
+        "max_amount_per_operation": "10000000000",
+        "max_native_fee_per_operation": "10000000",
+        "operating_window": null,
+        "purposes": [
+          "settlement"
+        ],
+        "required_approvals": 1,
+        "rolling_limits": [
+          {
+            "max_outflow_base_units": "100000000000",
+            "window_seconds": 86400
+          }
+        ],
+        "rule_id": "local-native-solana",
+        "vaults": [
+          "operating"
+        ]
+      },
+      {
+        "approval_roles": [
+          "treasury_approver"
+        ],
+        "assets": [
+          "solana-usdc"
+        ],
+        "destinations": [],
+        "exclude_proposer": true,
+        "max_amount_per_operation": "10000000",
+        "max_native_fee_per_operation": "10000000",
+        "operating_window": null,
+        "purposes": [
+          "settlement"
+        ],
+        "required_approvals": 1,
+        "rolling_limits": [
+          {
+            "max_outflow_base_units": "100000000",
+            "window_seconds": 86400
+          }
+        ],
+        "rule_id": "local-solana-usdc",
+        "vaults": [
+          "operating"
+        ]
+      },
+      {
+        "approval_roles": [
+          "treasury_approver"
+        ],
+        "assets": [
+          "native-bitcoin"
+        ],
+        "destinations": [],
+        "exclude_proposer": true,
+        "max_amount_per_operation": "1000000000",
+        "max_native_fee_per_operation": "50000",
+        "operating_window": null,
+        "purposes": [
+          "settlement"
+        ],
+        "required_approvals": 1,
+        "rolling_limits": [
+          {
+            "max_outflow_base_units": "10000000000",
+            "window_seconds": 86400
+          }
+        ],
+        "rule_id": "local-native-bitcoin",
+        "vaults": [
+          "operating"
+        ]
+      }
+    ]
+  },
+  "profile": "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet / single D1 authority",
+  "profiles": [
+    {
+      "accepted_trust_levels": [
+        "single_provider"
+      ],
+      "accepted_versions": [
+        "eip1559-type2"
+      ],
+      "adapter_id": "evm",
+      "chain_profile_id": "evm-rpc-v1",
+      "display_name": "Ethereum Sepolia (testnet)",
+      "finality_commitment": "finalized",
+      "finality_depth": 2,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xa368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f68617368582025a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9",
+      "network_id": "evm-11155111"
+    },
+    {
+      "accepted_trust_levels": [
+        "single_provider"
+      ],
+      "accepted_versions": [
+        "legacy",
+        "v0"
+      ],
+      "adapter_id": "solana",
+      "chain_profile_id": "solana-rpc-v1",
+      "display_name": "Solana devnet (testnet)",
+      "finality_commitment": "finalized",
+      "finality_depth": 4,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xce59db5080fc2c6d3bcf7ca90712d3c2e5e6c28f27f0dfbb9953bdb0894c03ab",
+      "network_id": "solana-EtWTRABZ"
+    },
+    {
+      "accepted_trust_levels": [
+        "single_provider"
+      ],
+      "accepted_versions": [
+        "psbt-v0-p2wpkh"
+      ],
+      "adapter_id": "bitcoin",
+      "chain_profile_id": "bitcoin-esplora-signet-v1",
+      "display_name": "Bitcoin signet (testnet)",
+      "finality_commitment": "depth-final",
+      "finality_depth": 3,
+      "max_evidence_age_seconds": 120,
+      "network_binding": "0xf61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000",
+      "network_id": "bitcoin-signet"
+    }
+  ],
+  "proposer_credential_id": "local-proposer",
+  "schema_version": 1,
+  "vaults": [
+    {
+      "display_name": "DEVELOPMENT operating vault",
+      "environment_id": "testnet",
+      "institution_id": "local-institution",
+      "policy_id": "local-policy",
+      "tier": "operating",
+      "vault_id": "operating"
+    }
+  ],
+  "wallets": [
+    {
+      "active": true,
+      "address": "0x546f0ded7dcd2489575ed2b574ef5f50ee445849",
+      "address_display": "0x546F0dED7DCd2489575eD2b574ef5F50ee445849",
+      "chain_profile_id": "evm-rpc-v1",
+      "chain_wallet_id": "wallet-evm",
+      "key_epoch": 1,
+      "key_id": "testnet-evm",
+      "network_id": "evm-11155111",
+      "vault_id": "operating"
+    },
+    {
+      "active": true,
+      "address": "0x5110bb425ae4cf25eadfe77946f2908f338ae1307e7b7d3f4bbc4b0cd5a020af",
+      "address_display": "6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62",
+      "chain_profile_id": "solana-rpc-v1",
+      "chain_wallet_id": "wallet-solana",
+      "key_epoch": 1,
+      "key_id": "testnet-solana",
+      "network_id": "solana-EtWTRABZ",
+      "vault_id": "operating"
+    },
+    {
+      "active": true,
+      "address": "0x0014e0d523225fb1f8d24461292a607bf2e2af63fbf4",
+      "address_display": "wpkh(03ebf92dd61ecad2ce642de6b807b6f4c62e0b964a29ee268d69835e782acead68)#ak3m0w0u",
+      "chain_profile_id": "bitcoin-esplora-signet-v1",
+      "chain_wallet_id": "wallet-bitcoin",
+      "key_epoch": 1,
+      "key_id": "testnet-bitcoin",
+      "network_id": "bitcoin-signet",
+      "vault_id": "operating"
+    }
+  ]
+}
