@@ -12,6 +12,39 @@ The profile's institution is `local-institution`, environment is `dev`, vault
 is `operating`, proposer is `local-proposer`, and independent approver is
 `independent-approver`. No production roots should be reused here.
 
+## Start everything with one command
+
+**Not audited; never use with real funds.** From the repository root:
+
+```bash
+scripts/oic-up.sh
+```
+
+It installs the pinned Rust toolchain, wasm-bindgen and the console's
+packages when missing, builds everything, and on the first run asks once,
+at a hidden prompt, for a new approver passphrase. It then runs the key
+ceremony and bootstrap, starts the custody API (127.0.0.1:8787), the browser
+approver on its own origin (127.0.0.1:8788) and the console
+(127.0.0.1:4174), prints the console's one-time administrator code, and
+opens `http://localhost:4174/setup` (use `localhost`, not `127.0.0.1`:
+console passkeys belong to `localhost`). Later runs skip what is done and take
+a few seconds. `scripts/oic-up.sh status` and `scripts/oic-up.sh down`
+report and stop it.
+
+- `OIC_NETWORK=testnet` (default) uses Sepolia, Solana devnet and Bitcoin
+  signet; `OIC_NETWORK=simulator` uses local chains, for CI and offline work.
+- Without a terminal (CI, Amp orbs, Codespaces), set the
+  `OIC_APPROVAL_PASSPHRASE` secret for the first run. The passphrase is
+  never stored; you type it again only in the approver page.
+- In an Amp orb, `amp orb services ensure` runs the same thing from
+  `.amp/services.yaml` and prints portal URLs for the console and the
+  approver.
+
+Verify: `scripts/oic-up.sh status` prints `custody API: up`, `approver: up`
+and `console: up`.
+
+The rest of this page is the manual recipe the script automates.
+
 ## Build, bootstrap and start
 
 Prerequisites: Linux, Rust 1.95.0, mold, Bash, curl, jq, a native C/C++ toolchain

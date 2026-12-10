@@ -23,8 +23,8 @@ workspace Rust 1.85 declaration is not a verified minimum for the locked depende
 graph. Network builds also require CMake and a native C/C++ toolchain on Linux.
 
 ```sh
-git clone https://github.com/0xTheSingularity/oss-wallet-insitutional.git
-cd oss-wallet-insitutional
+git clone https://github.com/0xTheSingularity/open-insititutional-custody.git
+cd open-insititutional-custody
 rustc --version
 cargo --version
 cargo build --workspace --locked
@@ -134,6 +134,11 @@ unauthenticated external API. They rely on surrounding verification.
 | Delivery and recovery | Recorded submission attempts, simulated chain clients, source disagreement handling, reorgs, and invalidation proofs. |
 | Durable state and audit | File-backed stores, one-time-state consumption, signer generations, signed audit events, and checkpoints. |
 | Product and networking | Runnable local D1 HTTP stack and roster-admitted Commonware libraries; fixed-committee D2 consensus and synced signing capabilities. No production launcher or committee handoff. |
+
+To run the whole local product (custody API, browser approver and console)
+with one command, run `scripts/oic-up.sh`; see
+[Start everything with one command](local-stack.md#start-everything-with-one-command).
+Not audited; never use with real funds.
 
 The [local-stack recipe](local-stack.md) bootstraps independent development
 approval credentials and runs authenticated HTTP payments against durable EVM

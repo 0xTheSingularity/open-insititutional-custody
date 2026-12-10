@@ -17,6 +17,8 @@ import {
   ClipboardCheck,
   ContactRound,
   Workflow,
+  Globe,
+  HandCoins,
   History,
   Settings2,
   Menu,
@@ -35,6 +37,8 @@ import { InventoryView } from "@/components/inventory";
 import { ReadinessView } from "@/components/readiness";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { TreasuryView, CustodyUnavailable } from "@/components/treasury";
+import { SampleSearchView } from "@/components/sample-search";
+import type { CustodyConnection } from "@/lib/custody-model";
 import { TransferListView, TransferDetailView } from "@/components/transfers";
 import {
   VaultsView,
@@ -121,6 +125,8 @@ const navigation = [
   { href: "/activity", label: "Activity", icon: History },
   { href: "/team", label: "Team & access", icon: Users },
   { href: "/audit", label: "Audit log", icon: ScrollText },
+  { href: "/funding", label: "Funding", icon: HandCoins },
+  { href: "/setup/networks", label: "Networks", icon: Globe },
   { href: "/administration", label: "Administration", icon: Settings2 },
   {
     href: "/setup",
@@ -150,7 +156,11 @@ const navigation = [
  */
 export default function Console() {
   const pathname = usePathname();
+  // Search has no navigation entry, so no nav link is marked current there.
   const current =
+    (pathname === "/search"
+      ? { href: "/search", label: "Search", icon: Search }
+      : undefined) ??
     navigation.find(
       (item) =>
         item.href === pathname ||
@@ -166,7 +176,7 @@ export default function Console() {
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [search, setSearch] = useState("");
-  const [custodyConnected, setCustodyConnected] = useState(false);
+  const [connection, setConnection] = useState<CustodyConnection | null>(null);
   const [custodyRefresh, setCustodyRefresh] = useState(0);
   const demo = data?.mode === "demo";
   const operator = [
@@ -178,6 +188,9 @@ export default function Console() {
     "/destinations",
     "/operations",
     "/activity",
+    "/search",
+    "/funding",
+    "/setup/networks",
   ].includes(current.href);
   const treasury = data?.sample_treasury;
   const transfer = treasury?.transfers.find(
@@ -246,6 +259,8 @@ export default function Console() {
   }, [perform]);
   const principal = session?.principal ?? null;
   const canAdmin = sectionsFor(principal).length > 0;
+  const canImport =
+    demo || Boolean(principal?.capabilities.includes("migration.manage"));
 
   useEffect(() => {
     void reload();
@@ -277,6 +292,8 @@ export default function Console() {
               ? "Vault details"
               : pathname === "/readiness"
                 ? "Production readiness"
+                : pathname === "/funding"
+                  ? "Fund test wallets"
                 : pathname === "/setup"
                   ? "Workspace setup"
                   : current.label;
@@ -347,13 +364,6 @@ export default function Console() {
               <LockKeyhole className="size-3.5" aria-hidden="true" />
               No signing authority
             </p>
-            <p className="leading-relaxed">
-              {demo
-                ? "Read-only examples. No saving, approvals or fund movement."
-                : custodyConnected
-                  ? "Local test-money proposals and submission. Independent approval stays outside the console."
-                  : "Setup metadata and optional local simulator connection. No approval authority."}
-            </p>
           </div>
         </div>
       </aside>
@@ -391,10 +401,13 @@ export default function Console() {
             </span>
             <span className="text-foreground">{current.label}</span>
           </span>
-          <NetworkBadge
-            className="hidden sm:inline-flex"
-            network={demo ? "sample" : "simulator"}
-          />
+          {(demo || connection) && (
+            <NetworkBadge
+              className="hidden sm:inline-flex"
+              network={demo ? "sample" : connection!.network}
+              detail={demo ? undefined : connection!.names.join(" · ")}
+            />
+          )}
           {!demo && principal && (
             <form
               role="search"
@@ -445,8 +458,15 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
-          <p role="note" className="rounded-lg border border-warning-border bg-warning-surface px-3 py-2 text-sm text-warning">
-            <strong>Not audited — never use with real funds.</strong> Testnets only; mainnet stays off until an admin quorum turns it on.
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            <AuditNotice />
+            <span className="text-muted-foreground">
+              {demo
+                ? "Sample data only."
+                : connection?.network === "mainnet"
+                  ? "Mainnet: real funds are at risk."
+                  : "Test networks and simulators only."}
+            </span>
           </p>
           <div className="flex flex-wrap items-start justify-between gap-5">
             <div className="max-w-2xl">
@@ -466,16 +486,21 @@ export default function Console() {
                   "/destinations",
                   "/operations",
                   "/activity",
+                  "/search",
                 ].includes(current.href)
                   ? demo
-                    ? "Historical treasury examples. Balances, approvals and chain outcomes are unverified."
-                    : "Local simulator records require the private server handoff. Watch-only imports remain separate from custody enrollment."
+                    ? "Fixed sample records. Nothing here is live."
+                    : "Vaults, transfers and evidence from your local custody stack."
+                  : pathname === "/funding"
+                    ? "Send test funds to your vault. Balances update on their own."
+                    : pathname === "/setup/networks"
+                      ? "The networks this install reads, and the mainnet lock."
                   : pathname === "/inventory"
                     ? demo
-                      ? "Sample public identifiers. Balances and ownership are not verified."
-                      : "Read-only inventory. Your current custodian keeps control."
+                      ? "Sample public addresses."
+                      : "Public addresses you watch. Your current custodian keeps control."
                     : pathname === "/readiness"
-                      ? "Setup progress is not production permission. Every missing control stays visible."
+                      ? "What must be verified before real funds."
                       : current.href === "/tokens"
                         ? "Balances are read from chain when this page opens. A new token needs two admins before anyone can send it."
                       : current.href === "/team"
@@ -483,8 +508,8 @@ export default function Console() {
                         : current.href === "/audit"
                           ? "Append-only record of every member, role, policy, proposal, approval and signing request in this console."
                       : demo
-                        ? "Sample setup and administration requirements. No custody service is connected."
-                        : "A local test workspace today. Independently verified custody before real funds."}
+                        ? "Sample setup and administration."
+                        : "Name the workspace, import addresses, send a test transfer."}
               </p>
             </div>
             <Button
@@ -494,7 +519,7 @@ export default function Console() {
               disabled={busy}
             >
               <RotateCw aria-hidden="true" />
-              {demo ? "Reload sample data" : "Reload saved state"}
+              Reload
             </Button>
           </div>
           {demo && (
@@ -515,25 +540,25 @@ export default function Console() {
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
-          <Alert
-            role="status"
-            aria-live="polite"
-            className={
-              message
-                ? "border-success-border bg-success-surface text-success"
-                : "sr-only"
-            }
-          >
-            <AlertDescription className="text-inherit">
-              {message || (busy ? "Request in progress." : "")}
-            </AlertDescription>
-          </Alert>
+          {/* One live region that stays mounted, so announcements are read;
+              it takes no space until there is a message to show. */}
+          <div role="status" aria-live="polite" className={message ? undefined : "sr-only"}>
+            <Alert
+              className={
+                message ? "border-success-border bg-success-surface text-success" : undefined
+              }
+            >
+              <AlertDescription className="text-inherit">
+                {message || (busy ? "Request in progress." : "")}
+              </AlertDescription>
+            </Alert>
+          </div>
           {stale && data && (
             <Alert className="border-warning-border bg-warning-surface">
               <LockKeyhole aria-hidden="true" />
               <AlertTitle>Last-known state; actions are paused.</AlertTitle>
               <AlertDescription>
-                {demo ? "Reload sample data" : "Reload saved state"} to
+                Reload to
                 establish the latest outcome. Unsaved CSV content is not stored.
               </AlertDescription>
             </Alert>
@@ -553,10 +578,11 @@ export default function Console() {
             <>
               {!demo && operator && (
                 <CustodyWorkspace
+                  approverOrigin={data.preflight.approver_origin}
                   principal={principal}
                   pathname={pathname}
                   refreshKey={custodyRefresh}
-                  onConnection={setCustodyConnected}
+                  onConnection={setConnection}
                 />
               )}
               {demo && (
@@ -625,6 +651,12 @@ export default function Console() {
                     ) : (
                       <CustodyUnavailable />
                     ))}
+                  {pathname === "/search" &&
+                    (treasury ? (
+                      <SampleSearchView treasury={treasury} />
+                    ) : (
+                      <CustodyUnavailable />
+                    ))}
                 </>
               )}
               {current.href === "/team" && principal && !demo && (
@@ -665,7 +697,12 @@ export default function Console() {
               {pathname === "/inventory" && (
                 <InventoryView
                   snapshot={data}
-                  disabled={busy || stale}
+                  disabled={busy || stale || !canImport}
+                  readOnlyReason={
+                    canImport
+                      ? undefined
+                      : "Your role can view this inventory. Importing addresses needs a treasury operator or security administrator."
+                  }
                   onPreview={(csv) =>
                     perform(() =>
                       api<Preview>("inventory/preview", "POST", { csv }),
@@ -690,11 +727,7 @@ export default function Console() {
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                  <AuditNotice />
-                  <span className="flex items-center gap-2">
-                    <ShieldCheck className="size-4" aria-hidden="true" />
-                    No private keys. No implicit approval authority.
-                  </span>
+                  <span>No private keys or approval authority in this console.</span>
                 </span>
                 <span>
                   {demo

@@ -2,7 +2,13 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowRight, Download, List, ShieldCheck } from "lucide-react";
+import {
+  ArrowRight,
+  Download,
+  List,
+  LockKeyhole,
+  ShieldCheck,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -42,11 +48,14 @@ const networks = [
 export function InventoryView({
   snapshot,
   disabled,
+  readOnlyReason,
   onPreview,
   onSave,
 }: {
   snapshot: Snapshot;
   disabled: boolean;
+  /** Shown above the import form when the person cannot import. */
+  readOnlyReason?: string;
   onPreview: (csv: string) => Promise<Preview | undefined>;
   onSave: (csv: string) => Promise<Snapshot | undefined>;
 }) {
@@ -100,6 +109,12 @@ export function InventoryView({
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {readOnlyReason && (
+              <p className="mb-4 flex items-start gap-2 text-sm text-muted-foreground">
+                <LockKeyhole className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                {readOnlyReason}
+              </p>
+            )}
             <form
               className="space-y-4"
               onSubmit={(event) => {

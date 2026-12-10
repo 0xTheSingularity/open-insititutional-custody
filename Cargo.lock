@@ -4482,10 +4482,12 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "clap",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",
  "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
@@ -4519,6 +4521,17 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "oic-approval-web"
+version = "0.1.0"
+dependencies = [
+ "oic-approval-client",
+ "oic-domain-types",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

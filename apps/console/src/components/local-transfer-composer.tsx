@@ -109,8 +109,9 @@ export function LocalTransferComposer({
   }, [walletId, status]);
   const holdings = [
     ...walletHoldings,
+    // A row the reconciler refused (holdings null) has nothing to spend.
     ...status.balances
-      .map((b) => b.holdings)
+      .flatMap((b) => (b.holdings ? [b.holdings] : []))
       .filter(
         (h) =>
           !walletHoldings.some(

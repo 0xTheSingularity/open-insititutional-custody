@@ -25,6 +25,7 @@
 //! lost submission acknowledgements, ambiguous releases, journal tampering
 //! and governance flows.
 
+pub mod approver;
 mod chain;
 mod dev_admin;
 mod http;
