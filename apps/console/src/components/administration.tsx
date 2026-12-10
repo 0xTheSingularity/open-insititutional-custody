@@ -476,6 +476,12 @@ function AdminChanges({
   const manage = can(principal, "people.manage");
   const pending = changes.data?.filter((c) => c.status === "pending") ?? [];
   const recent = changes.data?.filter((c) => c.status !== "pending").slice(0, 3) ?? [];
+  // Every custody change the console quorum approved, however old: until
+  // its custody proposal is in force or rejected, it needs signing or
+  // activation from here, so it never drops off with the recent history.
+  const followUp = changes.data?.filter((c) => c.status === "applied" && c.action.kind === "custody") ?? [];
+  const finished = (state: unknown) =>
+    state === "active" || (!!state && typeof state === "object" && ("active" in state || "rejected" in state));
   const name = (id: string) => names.get(id) ?? id;
   // Custody proposals read so far, by proposal id; approving needs one.
   const [proposals, setProposals] = useState<Record<string, CustodyProposal | null>>({});
@@ -599,6 +605,48 @@ function AdminChanges({
             </div>
           );
         })}
+        {followUp.length > 0 && (
+          <div className="space-y-3">
+            <p className="text-sm font-medium">Custody changes to finish</p>
+            {followUp.map((c) => {
+              if (c.action.kind !== "custody") return null;
+              const id = c.action.proposal_id;
+              // Mounted until read, so the state is known; hidden once done.
+              const done = finished(proposals[id]?.state);
+              return (
+                <div key={c.change_id} hidden={done} className="space-y-3 rounded-lg border p-4">
+                  <p className="text-sm">
+                    {c.summary}: approved by the console quorum {c.decided_at ? time(c.decided_at) : ""}
+                  </p>
+                  <CustodyProposalDetails proposalId={id} refreshKey={proposalRefresh} onLoaded={loaded(id)} />
+                  {manage && (
+                    <div className="flex flex-wrap gap-3">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={action.busy}
+                        onClick={() =>
+                          void action.run(async () => {
+                            const signed = await signCustody(c);
+                            setProposalRefresh((n) => n + 1);
+                            return `${c.summary}:${signed}`;
+                          })
+                        }
+                      >
+                        Sign custody proposal again
+                      </Button>
+                      {scheduledAt(proposals[id]?.state) !== null && (
+                        <Button size="sm" disabled={action.busy} onClick={() => activateCustody(c)}>
+                          Activate custody change
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {recent.length > 0 && (
           <ul className="space-y-1 text-sm text-muted-foreground">
             {recent.map((c) => (
@@ -608,36 +656,6 @@ function AdminChanges({
                   {c.decided_at ? ` ${time(c.decided_at)}` : ""}
                   {c.reason ? ` (${c.reason})` : ""}
                 </span>
-                {manage && c.status === "applied" && c.action.kind === "custody" && (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={action.busy}
-                      onClick={() =>
-                        void action.run(async () => {
-                          const signed = await signCustody(c);
-                          setProposalRefresh((n) => n + 1);
-                          return `${c.summary}:${signed}`;
-                        })
-                      }
-                    >
-                      Sign custody proposal again
-                    </Button>
-                    {scheduledAt(proposals[c.action.proposal_id]?.state) !== null && (
-                      <Button size="sm" disabled={action.busy} onClick={() => activateCustody(c)}>
-                        Activate custody change
-                      </Button>
-                    )}
-                    <div className="w-full">
-                      <CustodyProposalDetails
-                        proposalId={c.action.proposal_id}
-                        refreshKey={proposalRefresh}
-                        onLoaded={loaded(c.action.proposal_id)}
-                      />
-                    </div>
-                  </>
-                )}
               </li>
             ))}
           </ul>

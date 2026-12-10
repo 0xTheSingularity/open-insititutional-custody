@@ -88,6 +88,8 @@ type Data = {
   catalog: LocalCatalog;
   /** The asset registry (`GET assets`): provisioned, enrolled and pending. */
   assets: AssetEntry[];
+  /** Why the registry could not be read; empty when it was. */
+  assetsError: string;
   status: LocalStatus;
   records: CustodyIntentRecord[];
   operations: Record<string, CustodyOperation>;
@@ -174,7 +176,16 @@ export function CustodyWorkspace({
     try {
       const catalog = readCatalog(await custodyRequest("catalog"));
       const status = readStatus(await custodyRequest("status"));
-      const assets = readAssetEntries(await custodyRequest("assets"));
+      // The token registry is optional for the other screens: a stack
+      // without it (or a failed read) leaves only the provisioned assets,
+      // and Tokens says why.
+      let assets: AssetEntry[] = [];
+      let assetsError = "";
+      try {
+        assets = readAssetEntries(await custodyRequest("assets"));
+      } catch (e) {
+        assetsError = e instanceof Error ? e.message : "The token registry could not be read.";
+      }
       const ids = readIntentIds(await custodyRequest("intents"));
       const records: CustodyIntentRecord[] = [];
       const operations: Record<string, CustodyOperation> = Object.create(null);
@@ -246,6 +257,7 @@ export function CustodyWorkspace({
           ],
         },
         assets,
+        assetsError,
         status,
         records: records.sort(
           (a, b) => b.intent.created_at - a.intent.created_at,
@@ -441,12 +453,25 @@ export function CustodyWorkspace({
           disabled={busy || blocked}
         />
       )}
+      {pathname.startsWith("/tokens") && data.assetsError && (
+        <Alert variant="destructive">
+          <AlertTitle>The token registry is unavailable</AlertTitle>
+          <AlertDescription>
+            {data.assetsError} Only the provisioned native coins are listed;
+            adding tokens needs a custody stack with the asset routes.
+          </AlertDescription>
+        </Alert>
+      )}
       {pathname.startsWith("/tokens") && (
         <TokensView
           add={pathname === "/tokens/add"}
           catalog={catalog}
           status={status}
-          entries={data.assets}
+          entries={
+            data.assetsError
+              ? catalog.assets.map((asset) => ({ asset, state: "active" as const, proposal_id: null }))
+              : data.assets
+          }
           principal={principal}
           disabled={busy || blocked}
           onProposed={() => void reload()}
