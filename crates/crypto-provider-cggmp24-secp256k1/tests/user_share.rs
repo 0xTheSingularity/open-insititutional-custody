@@ -705,6 +705,16 @@ fn ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest() {
     introduce(&refs, Some(&user));
     let after: Vec<UserKeyView> = refs.iter().map(|v| v.user_view(&key_id, &root()).unwrap()).collect();
     assert_eq!(after, before, "the reloaded views are the ones sealed before the restart");
+    // The reloaded registrations keep the network-key guard (findings
+    // section 5.2): right after the restart, no validator starts a
+    // validator-only session on the network key.
+    let plain = NativeSigningPayload { required_key_id: key_id.clone(), ..payload(EVM, digest("network key alone after restart")) };
+    let pair: Vec<ParticipantId> = refs[..2].iter().map(|v| v.participant().clone()).collect();
+    for v in &refs[..2] {
+        let err = v.start_signing_session(&SigningSessionId::unchecked("net-alone-after-restart"), &key_id, &plain, &pair, ledgers.of(v.participant()), Epoch(1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        assert!(err.detail.contains("network key of a registered user"), "{}", err.detail);
+    }
 
     // The addend share and the aux info survived: the rotated share signs
     // for X_u with the other pair, with no new aux run.

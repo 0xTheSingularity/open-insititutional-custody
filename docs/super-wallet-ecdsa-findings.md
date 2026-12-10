@@ -292,9 +292,12 @@ What the guard does not do:
   stop `t` validators that collude: they hold `x_net` and can sign under
   `X_net` with any software. They still cannot move the signature to `X_u`,
   because they do not know `w_u`.
-* It reads the registrations that the instance holds. The cggmp24 provider
-  keeps user records in memory, so a validator that restarted and has not
-  registered its users again does not refuse until it does.
+* It reads the registrations that the instance holds. A provider opened with
+  `Cggmp24Secp256k1Provider::with_user_state` reloads them from its sealed
+  state file, so it refuses again at once after a restart (test
+  `ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest`). Without
+  that file the records are in memory only, and a restarted validator does
+  not refuse until its users are registered again.
 * A validator-only session that started before the first registration
   runs to its end.
 

@@ -1264,9 +1264,12 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// (`docs/super-wallet-ecdsa-findings.md`, section 5.2). Network-owned
     /// funds use a separate key. The check reads this instance's user
     /// records: it stops misrouted honest software, not `t` validators that
-    /// collude, and a validator that restarted and has not registered its
-    /// users again does not refuse. A session that started before the
-    /// first registration runs to its end.
+    /// collude. A provider with [`Cggmp24Secp256k1Provider::with_user_state`]
+    /// reloads those records when it opens, so it refuses again at once
+    /// after a restart. Without that state file the records are in memory
+    /// only, and a restarted validator does not refuse until its users are
+    /// registered again. A session that started before the first
+    /// registration runs to its end.
     fn start_signing_session(
         &self,
         session_id: &SigningSessionId,
