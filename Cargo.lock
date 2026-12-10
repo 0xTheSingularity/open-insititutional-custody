@@ -5160,6 +5160,7 @@ dependencies = [
  "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
+ "oic-adapter-sui",
  "oic-adapter-xrpl",
  "oic-authorization-state",
  "oic-canonical-encoding",

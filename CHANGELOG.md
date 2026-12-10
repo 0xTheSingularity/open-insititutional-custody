@@ -32,6 +32,13 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Sui on a public network (not audited; never use with real funds):
+  `oic_service_chain_rpc::sui::SuiRpcClient` reads evidence from, submits
+  to and finds deposits through the Sui GraphQL RPC, for the addresses
+  passed to `watch`. Mainnet is refused unless `mainnet_enabled` is on. A
+  FROST 2-of-3 wallet funded by the devnet faucet pays a fresh account to
+  `FinalizedSuccess` and reconciles in `tests/sui_devnet.rs`, which the
+  "Public testnets (live)" CI job runs.
 - Aptos on a public network (not audited; never use with real funds):
   `oic_service_chain_rpc::aptos::AptosRpcClient` reads evidence from and
   submits to an Aptos fullnode's REST API, and finds deposits through the

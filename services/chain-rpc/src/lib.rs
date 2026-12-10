@@ -20,7 +20,8 @@
 //! (`public(network)` for public signet or testnet4 over Esplora), or an
 //! [`xrpl::XrplRpcConfig`] (`public(network)` for the public XRPL testnet),
 //! or an [`aptos::AptosRpcConfig`] (`public(network)` for Aptos devnet;
-//! call `watch` for each monitored address),
+//! call `watch` for each monitored address), or a [`sui::SuiRpcConfig`]
+//! (`public(network)` for Sui devnet over GraphQL; `watch` too),
 //! `connect`, enroll the client's
 //! `profile()`, and pass the client to `Broadcaster::register_network` (it is
 //! a `ChainClient`) and to the reconciler (it is a `BlockSource`). Node
@@ -34,8 +35,8 @@
 //! offline checks by default; its live signet and testnet4 tests are
 //! `#[ignore]`d because they need the public internet, as are all of
 //! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
-//! mainnet refusals) and the live tests in `tests/xrpl_testnet.rs` and
-//! `tests/aptos_devnet.rs`.
+//! mainnet refusals) and the live tests in `tests/xrpl_testnet.rs`,
+//! `tests/aptos_devnet.rs` and `tests/sui_devnet.rs`.
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
 //! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
@@ -46,5 +47,6 @@ pub mod evm;
 pub mod jsonrpc;
 pub mod network;
 pub mod solana;
+pub mod sui;
 pub mod tokens;
 pub mod xrpl;

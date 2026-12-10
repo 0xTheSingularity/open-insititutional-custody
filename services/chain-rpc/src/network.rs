@@ -99,6 +99,22 @@ pub fn aptos_network_class(chain_id: u8) -> NetworkClass {
     }
 }
 
+/// Base58 chain identifier (genesis checkpoint digest) of Sui mainnet.
+pub const SUI_MAINNET_CHAIN_IDENTIFIER: &str = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S";
+/// Base58 chain identifier of Sui testnet. Devnet takes a new one on every
+/// reset, so it cannot be listed.
+pub const SUI_TESTNET_CHAIN_IDENTIFIER: &str = "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD";
+
+/// Class of the Sui network whose base58 chain identifier is `identifier`:
+/// only [`SUI_MAINNET_CHAIN_IDENTIFIER`] is [`NetworkClass::Mainnet`].
+pub fn sui_network_class(identifier: &str) -> NetworkClass {
+    if identifier == SUI_MAINNET_CHAIN_IDENTIFIER {
+        NetworkClass::Mainnet
+    } else {
+        NetworkClass::Testnet
+    }
+}
+
 /// Refuse `class == Mainnet` unless `mainnet_enabled`; `what` names the
 /// network in the error.
 pub fn require_enabled(class: NetworkClass, mainnet_enabled: bool, what: &str) -> OicResult<()> {
@@ -146,6 +162,13 @@ mod tests {
         for id in [2, 4, 228] {
             assert_eq!(aptos_network_class(id), NetworkClass::Testnet, "chain id {id}");
         }
+    }
+
+    #[test]
+    fn network_sui_mainnet_genesis_is_mainnet() {
+        assert_eq!(sui_network_class(SUI_MAINNET_CHAIN_IDENTIFIER), NetworkClass::Mainnet);
+        assert_eq!(sui_network_class(SUI_TESTNET_CHAIN_IDENTIFIER), NetworkClass::Testnet);
+        assert_eq!(sui_network_class("2BhtWzQZYPHGDqmkFFW6s1emDnM9CPnhJpGV5Kfci9bt"), NetworkClass::Testnet);
     }
 
     #[test]
