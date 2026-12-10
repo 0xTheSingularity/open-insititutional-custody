@@ -19,7 +19,8 @@
 #      page, which decrypts the key in the browser.
 #   3. Starts the custody API on 127.0.0.1:8787, the approver on
 #      127.0.0.1:8788 (its own origin) and the console on 127.0.0.1:4174,
-#      then opens http://127.0.0.1:4174/setup.
+#      then opens http://localhost:4174/setup (localhost, not the IP:
+#      console passkeys are registered for localhost).
 #
 # Settings (environment):
 #   OIC_NETWORK          testnet (default: Sepolia, Solana devnet, Bitcoin
@@ -34,7 +35,7 @@
 # http://127.0.0.1:8788) for its "Open in approver" links.
 #
 # Verify: scripts/oic-up.sh status prints "custody API: up", "approver: up"
-# and "console: up", and http://127.0.0.1:4174/setup shows the console's
+# and "console: up", and http://localhost:4174/setup shows the console's
 # setup checklist.
 set -euo pipefail
 umask 077
@@ -190,7 +191,10 @@ case ${1:-up} in
       say "First console sign-in: bootstrap code $(cat "$home/console/bootstrap-code") (single use)"
     fi
     echo 'Not audited; never use with real funds.'
-    url=http://127.0.0.1:4174/setup
+    # Passkeys are registered for localhost and browsers refuse them on
+    # an IP origin, so open the console by name; it still listens on
+    # 127.0.0.1 only.
+    url=http://localhost:4174/setup
     say "Console: $url"
     if [[ -z ${OIC_NO_OPEN:-} ]]; then
       { command -v open || command -v xdg-open; } >/dev/null 2>&1 && { open "$url" 2>/dev/null || xdg-open "$url" 2>/dev/null || true; } >/dev/null &

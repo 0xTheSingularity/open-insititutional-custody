@@ -26,7 +26,8 @@ at a hidden prompt, for a new approver passphrase. It then runs the key
 ceremony and bootstrap, starts the custody API (127.0.0.1:8787), the browser
 approver on its own origin (127.0.0.1:8788) and the console
 (127.0.0.1:4174), prints the console's one-time administrator code, and
-opens `http://127.0.0.1:4174/setup`. Later runs skip what is done and take
+opens `http://localhost:4174/setup` (use `localhost`, not `127.0.0.1`:
+console passkeys belong to `localhost`). Later runs skip what is done and take
 a few seconds. `scripts/oic-up.sh status` and `scripts/oic-up.sh down`
 report and stop it.
 
