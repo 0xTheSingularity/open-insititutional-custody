@@ -66,6 +66,7 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
         .route("/local/v1/halt", post(halt))
         .route("/local/v1/halt/lift", post(lift_halt))
+        .route("/local/v1/users/{root}/wallet", post(crate::users::enroll_wallet))
         .with_state(stack.clone());
     oic_service_api::router(stack.api.clone())
         .merge(extensions)

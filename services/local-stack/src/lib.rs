@@ -30,6 +30,7 @@ mod dev_admin;
 mod http;
 mod provision;
 mod storage;
+mod users;
 pub use chain::{Action, Chain, Control, Outcome};
 pub use provision::bootstrap;
 
@@ -40,7 +41,6 @@ use oic_authorization_state::{
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
 use oic_crypto_provider_dev::DevSingleKeyProvider;
-use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
 use oic_service_api::{Api, ApiCredential, ApiStore, Catalog, Scope};
@@ -78,6 +78,8 @@ pub struct Stack {
     /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
     /// bootstrapped before they were kept.
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
+    /// Super wallet users on the Solana FROST key (see `users.rs`).
+    users: Arc<users::LocalUsers>,
     _lock: File,
 }
 
@@ -219,12 +221,10 @@ impl Stack {
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
         let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment())?);
-        // A token enrolled through `POST /v1/assets/proposals` produced a
-        // newer admin-signed enrollment; the signers check its quorum again.
-        let enrolled = match api_store.material_enrollment()? {
-            Some(e) if e.enrollment_epoch > p.material_enrollment.enrollment_epoch => e,
-            _ => p.material_enrollment.clone(),
-        };
+        // A token enrolled through `POST /v1/assets/proposals` or a super
+        // wallet user produced a newer admin-signed enrollment; the signers
+        // check its quorum again.
+        let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
         let roots = TrustRoots {
             authority_key_id: authority_key_id(),
             authority_pubkey: authority.verifying_key(),
@@ -233,12 +233,13 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             accepted_verifier_builds: builds(),
             chain_profiles: p.profiles.clone(),
-            enrolled_materials: Some(enrolled),
+            enrolled_materials: Some(enrolled.clone()),
             max_clock_skew_seconds: 30,
         };
         let adapter_list = adapters();
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
+        let mut validators = Vec::new();
         let fail = Arc::new(AtomicBool::new(fail_after_release));
         for (key_index, key) in p.keys.iter().enumerate() {
             for (participant, sealed) in &p.sealed[key_index] {
@@ -249,10 +250,9 @@ impl Stack {
                         secrets.sealing[i],
                     )?)
                 } else {
-                    Arc::new(FrostEd25519Provider::with_os_rng(
-                        participant.clone(),
-                        secrets.sealing[i],
-                    )?)
+                    let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
+                    validators.push(frost.clone());
+                    frost
                 };
                 let signer = Arc::new(Signer::open(
                     SignerIdentity {
@@ -302,13 +302,16 @@ impl Stack {
             ),
         )?;
         let (evm, solana) = chains.simulators()?;
+        let frost_signers = signers.iter().skip(p.sealed[0].len()).cloned();
+        let users = users::LocalUsers::open(state, &p, &p.keys[1], validators.into_iter().zip(frost_signers).collect(), &signers, api_store.clone(), enrolled.clone())?;
+        let desk = users.desk(api_store.clone());
         let coordinator = Arc::new(Coordinator::new(
             authority.clone(),
             endpoints,
             adapter_list.clone(),
             clock.clone(),
             Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
-        )?);
+        )?.with_user_endpoints(desk.clone()));
         // A previous process may have stopped mid-session: abort what never
         // reached release, mark the rest ISSUANCE_UNKNOWN (RFC 0003 §10).
         if let Some(e) = coordinator.recover().into_iter().find_map(|r| r.error) {
@@ -381,7 +384,8 @@ impl Stack {
             (
                 &secrets.console,
                 proposer(),
-                vec![Scope::Read, Scope::Propose, Scope::Submit],
+                // The console's server bridge also enrolls super wallet users.
+                vec![Scope::Read, Scope::Propose, Scope::Submit, Scope::ManageUsers],
             ),
             (
                 &secrets.reader,
@@ -418,11 +422,11 @@ impl Stack {
             credentials,
             approvers: approver_credentials(&p)?,
             clock,
-            users: None,
+            users: Some(desk),
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
         });
-        api.install_material_enrollment(&p.material_enrollment)?;
+        api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;
         Ok(Arc::new(Self {
             api,
@@ -434,6 +438,7 @@ impl Stack {
                 .verifying_key()
                 .to_bytes(),
             dev_admin,
+            users,
             _lock: lock,
         }))
     }
@@ -454,45 +459,56 @@ impl Stack {
         json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}})
     }
     fn enroll(&self) -> OicResult<()> {
-        for (i, wallet) in self.provisioned.wallets.iter().enumerate() {
-            let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
-            self.api.reconciler.enroll(
-                DepositAddress {
-                    deposit_address_id: id.clone(),
-                    institution_id: inst(),
-                    environment_id: environment(),
-                    vault_id: vault_id(),
-                    chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
-                    chain_profile_id: wallet.chain_profile_id.clone(),
-                    network_id: wallet.network_id.clone(),
-                    address: wallet.address.clone(),
-                    address_display: wallet.address_display.clone(),
-                    custody: AddressCustody::Controlled,
-                    supported_assets: vec![self.provisioned.assets[i].asset_id.clone()],
-                    routing_reference: None,
-                    state: DepositAddressState::Inactive,
-                    created_at: self.api.clock.now(),
-                    retired_at: None,
-                },
-                std::slice::from_ref(&self.provisioned.assets[i]),
-                Amount::ZERO,
-            )?;
-            let step = Some(ActivationStep {
-                committed_at: self.api.clock.now(),
-                commitment: oic_canonical_encoding::sha256(
-                    &serde_json::to_vec(wallet).map_err(io)?,
-                ),
-                actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony"
-                    .into(),
-            });
-            self.api.reconciler.activate(AddressActivation {
-                deposit_address_id: id,
-                public_key_agreement: step.clone(),
-                asset_network_configuration: step.clone(),
-                recovery_metadata: step.clone(),
-                monitoring_registration: step,
-            })?;
+        for (wallet, asset) in self.provisioned.wallets.iter().zip(&self.provisioned.assets) {
+            self.monitor(wallet, asset)?;
         }
+        Ok(())
+    }
+    /// Enroll `wallet`'s address with the reconciler for `asset` and
+    /// activate it, so deposits post to the journal and checkpoints include
+    /// it. Safe to repeat: an enrolled address is kept and an active one is
+    /// not activated again.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+    pub(crate) fn monitor(&self, wallet: &ChainWallet, asset: &Asset) -> OicResult<()> {
+        let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
+        self.api.reconciler.enroll(
+            DepositAddress {
+                deposit_address_id: id.clone(),
+                institution_id: inst(),
+                environment_id: environment(),
+                vault_id: wallet.vault_id.clone(),
+                chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
+                chain_profile_id: wallet.chain_profile_id.clone(),
+                network_id: wallet.network_id.clone(),
+                address: wallet.address.clone(),
+                address_display: wallet.address_display.clone(),
+                custody: AddressCustody::Controlled,
+                supported_assets: vec![asset.asset_id.clone()],
+                routing_reference: None,
+                state: DepositAddressState::Inactive,
+                created_at: self.api.clock.now(),
+                retired_at: None,
+            },
+            std::slice::from_ref(asset),
+            Amount::ZERO,
+        )?;
+        let active = self.api.reconciler.export()?.enrollments.get(&id).is_some_and(|e| e.address.state == DepositAddressState::Active);
+        if active {
+            return Ok(());
+        }
+        let step = Some(ActivationStep {
+            committed_at: self.api.clock.now(),
+            commitment: oic_canonical_encoding::sha256(&serde_json::to_vec(wallet).map_err(io)?),
+            actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony".into(),
+        });
+        self.api.reconciler.activate(AddressActivation {
+            deposit_address_id: id,
+            public_key_agreement: step.clone(),
+            asset_network_configuration: step.clone(),
+            recovery_metadata: step.clone(),
+            monitoring_registration: step,
+        })?;
         Ok(())
     }
     fn sync(&self) -> OicResult<Value> {
@@ -520,7 +536,8 @@ impl Stack {
             .collect();
         let reservations = outstanding_reservations(
             self.api.coordinator.authority().store().as_ref(),
-            &self.provisioned.wallets,
+            // API-enrolled wallets too, such as a super wallet user's.
+            &self.api.wallets()?,
             &native,
         )?;
         let mut checkpoints = Vec::new();

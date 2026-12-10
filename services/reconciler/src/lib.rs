@@ -1124,6 +1124,19 @@ impl Reconciler {
         self.store.transact(|s| self.event(s, kind, at))
     }
 
+    /// Publish a signed super wallet `user.*` delay event (a held rotation,
+    /// a backup or escrow recovery requested, cancelled or completed) so a
+    /// console polling `GET /v1/events` can offer the user a cancel while
+    /// the delay runs. Refuses any other kind (`InvalidRequest`).
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+    pub fn record_user_delay(&self, kind: LifecycleEventKind, at: UnixSeconds) -> OicResult<()> {
+        if !kind.is_user_delay() {
+            return Err(OicError::invalid_request("only user delay events may be recorded here"));
+        }
+        self.store.transact(|s| self.event(s, kind, at))
+    }
+
     /// Return at most `limit` signed events in sequence order, strictly after
     /// `sequence`. Zero starts from the first event. Limits outside 1 through
     /// 1000 return `InvalidRequest`; store recovery errors propagate.

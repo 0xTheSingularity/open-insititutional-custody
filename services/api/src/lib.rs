@@ -69,10 +69,13 @@ use std::{collections::BTreeMap, sync::Arc};
 /// `propose` creates and cancels intents; `approve` records signed grants;
 /// `submit` dispatches approved intents (and may refresh them); `broadcast`
 /// polls chain evidence for operations (`POST /v1/operations/{id}/refresh`);
-/// `administer` creates vaults, proposes and signs configuration changes;
+/// `administer` creates vaults, proposes and signs configuration changes
+/// (and satisfies `manage_users`);
 /// `audit` reads everything including event replay, export, and webhook
 /// subscriptions; `reconcile` posts signed journal corrections; `recover`
-/// freezes a vault and proposes key ceremonies; `read` is plain read access.
+/// freezes a vault and proposes key ceremonies; `read` is plain read access;
+/// `manage_users` enrolls and runs the lifecycle of super wallet users
+/// (`/v1/users*` writes) without any other administrative power.
 /// A scope gates a route only: transaction approval still needs signed
 /// grants and configuration still needs administrative signatures. See
 /// [`Scope::grants`] for the implied scopes and the
@@ -107,14 +110,23 @@ pub enum Scope {
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
     ProposeForMembers,
+    /// Enroll super wallet users and run their lifecycle (`/v1/users*`
+    /// writes, `GET /v1/user-networks/{key}`), held on every vault, without
+    /// `administer`'s configuration powers. Give it to a console's server
+    /// bridge. `administer` also satisfies it.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
+    ManageUsers,
 }
 
 impl Scope {
     /// Whether holding `self` satisfies a route that requires `required`:
-    /// itself, plus `audit` satisfies `read`, and `submit` satisfies
-    /// `broadcast` (a submitter may poll what it submitted).
+    /// itself, plus `audit` satisfies `read`, `submit` satisfies
+    /// `broadcast` (a submitter may poll what it submitted), and
+    /// `administer` satisfies `manage_users`.
     pub fn grants(self, required: Scope) -> bool {
-        self == required || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast))
+        self == required
+            || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast) | (Scope::Administer, Scope::ManageUsers))
     }
 }
 

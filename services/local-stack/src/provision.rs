@@ -372,7 +372,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     stack.enroll()?;
     write_new(
         &handoff.join("console.json"),
-        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","submit"]}),
+        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","submit","manage_users"]}),
     )?;
     write_new_bytes(
         &handoff.join("console.env"),

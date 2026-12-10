@@ -79,6 +79,33 @@ impl ApiStore {
     pub fn material_enrollment(&self) -> OicResult<Option<MaterialEnrollment>> {
         self.record(ENROLLMENT.0, ENROLLMENT.1)
     }
+
+    /// Store `enrollment` as the newest material enrollment unless one at
+    /// or above its epoch is stored; returns the stored one. It does not
+    /// check admin signatures: call it only with an enrollment the caller
+    /// signed or checked, such as from [`Api::install_material_enrollment`]
+    /// or a stack whose development admins just signed it.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance token_enrollment`
+    pub fn advance_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
+        loop {
+            let current: Option<MaterialEnrollment> = self.record(ENROLLMENT.0, ENROLLMENT.1)?;
+            match current {
+                None => {
+                    if self.insert_record(ENROLLMENT.0, ENROLLMENT.1, enrollment)? == *enrollment {
+                        return Ok(enrollment.clone());
+                    }
+                }
+                Some(c) if c.enrollment_epoch >= enrollment.enrollment_epoch => return Ok(c),
+                Some(c) => match self.replace_record(ENROLLMENT.0, ENROLLMENT.1, &c, enrollment) {
+                    Ok(()) => return Ok(enrollment.clone()),
+                    // Another writer moved it first: read it again.
+                    Err(e) if e.code == ErrorCode::Conflict => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
 }
 
 impl<S: AuthorityStore> Api<S> {
@@ -181,23 +208,7 @@ impl<S: AuthorityStore> Api<S> {
             return Err(OicError::scope("material enrollment belongs to another institution or environment"));
         }
         verify_material_enrollment_admin_signatures(enrollment, &config.admin_keys, config.admin_quorum)?;
-        loop {
-            let current: Option<MaterialEnrollment> = self.store.record(ENROLLMENT.0, ENROLLMENT.1)?;
-            match current {
-                None => {
-                    if self.store.insert_record(ENROLLMENT.0, ENROLLMENT.1, enrollment)? == *enrollment {
-                        return Ok(enrollment.clone());
-                    }
-                }
-                Some(c) if c.enrollment_epoch >= enrollment.enrollment_epoch => return Ok(c),
-                Some(c) => match self.store.replace_record(ENROLLMENT.0, ENROLLMENT.1, &c, enrollment) {
-                    Ok(()) => return Ok(enrollment.clone()),
-                    // Another writer moved it first: read it again.
-                    Err(e) if e.code == ErrorCode::Conflict => {}
-                    Err(e) => return Err(e),
-                },
-            }
-        }
+        self.store.advance_material_enrollment(enrollment)
     }
 
     /// The newest admin-signed material enrollment
