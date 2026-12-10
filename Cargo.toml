@@ -205,6 +205,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# The same for Ed25519 group arithmetic: the user-share tests run hundreds of
+# FROST signing sessions, and each one takes seconds unoptimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

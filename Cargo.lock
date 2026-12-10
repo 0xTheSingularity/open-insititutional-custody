@@ -3376,6 +3376,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3011d1213f159867b13cfd6ac92d2cd5f1345762c63be3554e84092d85a50bbd"
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4361,7 +4370,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-domain-types",
  "proptest",
- "ripemd",
+ "ripemd 0.1.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4380,7 +4389,7 @@ dependencies = [
  "oic-domain-types",
  "proptest",
  "prost 0.13.5",
- "ripemd",
+ "ripemd 0.1.3",
  "serde",
  "sha2 0.10.9",
 ]
@@ -4460,7 +4469,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-domain-types",
  "proptest",
- "ripemd",
+ "ripemd 0.1.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4780,7 +4789,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rand_core 0.6.4",
- "ripemd",
+ "ripemd 0.1.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5518,13 +5527,16 @@ dependencies = [
 name = "oic-user-share"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek 5.1.0",
  "ecdsa 0.17.0",
  "hex",
+ "hkdf",
  "k256 0.14.0",
  "oic-crypto-provider",
  "oic-domain-types",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "ripemd 0.2.0",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -6602,6 +6614,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
