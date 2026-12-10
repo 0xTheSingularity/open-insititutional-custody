@@ -5187,6 +5187,7 @@ dependencies = [
  "ed25519-dalek",
  "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-cosmos",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
