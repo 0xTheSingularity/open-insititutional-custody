@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
-import { settleRotation, type LocalWallet } from "../src/components/super-wallet/device";
+import { settleApproval, settleRotation, type LocalWallet } from "../src/components/super-wallet/device";
 import {
   canManageSuperWallet,
   canReplaceApprovalPasskey,
@@ -48,6 +48,27 @@ test("a saved rotation settles by user point: promoted, kept while held, or drop
   }
   const plain: LocalWallet = { root: ROOT, factor: old, approvalCredentialId: "old", address: null };
   assert.equal(settleRotation(plain, { user_point: "0xnew", pending_rotation: null }), plain);
+});
+
+test("a pending approval passkey settles against the registered key", () => {
+  const local: LocalWallet = {
+    root: ROOT,
+    factor: { kind: "passkey", credentialId: "share" },
+    approvalCredentialId: "old",
+    approvalPublicKeySec1: "0x04aa",
+    address: null,
+    pendingApproval: { credentialId: "new", publicKeySec1: "0x04BB" },
+  };
+  // Registered upstream though the reply was lost: the new passkey approves.
+  const promoted = settleApproval(local, "0x04bb");
+  assert.deepEqual([promoted.approvalCredentialId, promoted.approvalPublicKeySec1, promoted.pendingApproval], ["new", "0x04BB", null]);
+  // Refused or never arrived: the old passkey stays and the step can be repeated.
+  for (const registered of ["0x04aa", null]) {
+    const dropped = settleApproval(local, registered);
+    assert.deepEqual([dropped.approvalCredentialId, dropped.pendingApproval], ["old", null]);
+  }
+  const plain: LocalWallet = { ...local, pendingApproval: null };
+  assert.equal(settleApproval(plain, "0x04bb"), plain);
 });
 
 test("the approval passkey is replaceable only after the share changed", () => {

@@ -326,31 +326,39 @@ export function BackupTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
       </Card>
     );
   const blocked = manageReason(ctx) ?? (user.view.network_delegated ? "Delegated to the network: recovery is refused." : null);
-  // The backup factor's secret: the one enrolled here, or one chosen now.
-  const backupSecret = async (device: DeviceModule) => {
+  // The backup factor's secret and identity: the one enrolled here, or the
+  // passkey or wallet that answers now.
+  const backupSecret = async (device: DeviceModule): Promise<{ secret: UserSecret; factor: LocalWallet["factor"] }> => {
     const known = ctx.local?.root === user.root_id ? ctx.local.backup : null;
-    if (known?.kind === "passkey" || (!known && kind === "passkey"))
-      return (await secretFromPasskey(device, user.root_id, known?.kind === "passkey" ? known.credentialId : null)).secret;
-    return (await secretFromWallet(device, user.root_id, chain(ctx))).secret;
+    if (known?.kind === "passkey" || (!known && kind === "passkey")) {
+      const p = await secretFromPasskey(device, user.root_id, known?.kind === "passkey" ? known.credentialId : null);
+      return { secret: p.secret, factor: { kind: "passkey", credentialId: p.credentialId } };
+    }
+    const w = await secretFromWallet(device, user.root_id, chain(ctx));
+    return { secret: w.secret, factor: { kind: "wallet", wallet: w.wallet } };
   };
   const request = () =>
     void ctx.run(async (device) => {
-      const secret = await backupSecret(device);
+      const { secret } = await backupSecret(device);
       const proof = await using([secret], () => secret.sign_backup_request(JSON.stringify(user.view)));
       await walletRequest(`users/${user.root_id}/recoveries`, { method: "POST", body: { proof } });
       return `Recovery requested. It can complete after ${formatDelay(backup.exit.backup_delay_seconds)} unless the primary factor cancels it.`;
     });
   const complete = () =>
     void ctx.run(async (device) => {
-      const secret = await backupSecret(device);
-      const mask = await using([secret], () => secret.backup_unseal_mask(JSON.stringify(user.view)));
+      const { secret, factor } = await backupSecret(device);
+      const { mask, point } = await using([secret], () => ({
+        mask: secret.backup_unseal_mask(JSON.stringify(user.view)),
+        point: secret.user_point(),
+      }));
+      // Save the factor that unsealed the share before sending, as a
+      // pending factor: the next load promotes it once the validators show
+      // its user point, even if this reply is lost.
+      const mine = ctx.local?.root === user.root_id ? ctx.local : null;
+      const base: LocalWallet = mine ?? { root: user.root_id, factor, approvalCredentialId: null, address: null };
+      ctx.setLocal({ ...base, pendingFactor: factor, pendingPoint: point });
       await walletRequest(`users/${user.root_id}/recoveries/complete`, { method: "POST", body: { mask } });
-      const factor = ctx.local?.backup ?? null;
-      ctx.setLocal(
-        factor
-          ? { ...(ctx.local as LocalWallet), factor, backup: null }
-          : { root: user.root_id, factor: { kind: "passkey", credentialId: "" }, approvalCredentialId: null, address: ctx.local?.address ?? null },
-      );
+      ctx.setLocal({ ...base, factor, backup: null, pendingFactor: null, pendingPoint: null });
       return "Recovery completed. The backup factor now holds your share; the address is unchanged.";
     });
   return (

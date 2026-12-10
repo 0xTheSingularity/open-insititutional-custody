@@ -48,21 +48,30 @@ type Check = {
 };
 type Result = { session_id: string; outcome: "Signed" | "Refused" | "Aborted"; at: number; note?: string };
 
-// One device session per page and root: release steps need the nonces the
-// open step left inside it. Freed when the page goes away.
-// `opened`: the sessions this page answered "open" for. Release steps of
-// any other session belong to another page and are left unanswered, so a
-// second Approve tab cannot refuse (and end) a session it did not open.
-const page: { root: string | null; session: DeviceSession | null; opened: Set<string> } = {
+// The page's device session for the current share (`point`, its user
+// point): new sessions open in it. `owner` maps each session this page
+// answered "open" for to the device session holding its nonces, so its
+// release still works after a rotation or recovery replaced `session`.
+// Release steps of any other session belong to another page and are left
+// unanswered, so a second Approve tab cannot refuse (and end) a session it
+// did not open. Every device session is freed once nothing uses it.
+const page: { root: string | null; session: DeviceSession | null; point: string | null; owner: Map<string, DeviceSession> } = {
   root: null,
   session: null,
-  opened: new Set(),
+  point: null,
+  owner: new Map(),
 };
-if (typeof window !== "undefined")
-  window.addEventListener("pagehide", () => {
-    page.session?.free();
-    page.session = null;
-  });
+/** Free `session` unless it is current or an opened session still needs it. */
+function retire(session: DeviceSession) {
+  if (session !== page.session && ![...page.owner.values()].includes(session)) session.free();
+}
+function freeAll() {
+  for (const session of new Set([page.session, ...page.owner.values()])) session?.free();
+  page.session = null;
+  page.point = null;
+  page.owner = new Map();
+}
+if (typeof window !== "undefined") window.addEventListener("pagehide", freeAll);
 
 /** The transfer amount and asset of an open step, where the materials say. */
 function transfer(raw: Record<string, unknown>): { amount: string; asset: string; to: string } | null {
@@ -115,9 +124,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       setSteps(list);
       setState(null);
       if (page.root !== root) {
-        page.session?.free();
-        page.session = null;
-        page.opened = new Set();
+        freeAll();
         page.root = root;
       }
       const device = list.length ? await loadDevice() : null;
@@ -135,28 +142,28 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
           continue;
         }
         // Another page opened this session: its release is that page's to answer.
-        if (step.kind !== "abort" && !page.opened.has(step.session_id)) continue;
+        const owner = page.owner.get(step.session_id);
+        if (step.kind !== "abort" && !owner) continue;
         // Release and abort steps are answered without asking again.
         answering.current.add(step.session_id);
         try {
           if (step.kind === "abort") {
-            const reply = page.session && page.opened.has(step.session_id) ? JSON.parse(page.session.abort(step.session_id)) : "aborted";
-            page.opened.delete(step.session_id);
+            const reply = owner ? JSON.parse(owner.abort(step.session_id)) : "aborted";
+            page.owner.delete(step.session_id);
+            if (owner) retire(owner);
             await answer(step.session_id, reply);
             record({ session_id: step.session_id, outcome: "Aborted" });
-          } else if (!page.session) {
-            await answer(step.session_id, refused("This page lost the session it opened."));
-            record({ session_id: step.session_id, outcome: "Refused", note: "Session lost on this page" });
-          } else {
+          } else if (owner) {
             let reply: unknown;
             try {
-              reply = JSON.parse(page.session.release(JSON.stringify(step.raw)));
+              reply = JSON.parse(owner.release(JSON.stringify(step.raw)));
             } catch (e) {
               const err = deviceError(e);
               reply = { refused: { error: { code: err.code, detail: err.message } } };
             }
+            page.owner.delete(step.session_id);
+            retire(owner);
             await answer(step.session_id, reply);
-            page.opened.delete(step.session_id);
             record({
               session_id: step.session_id,
               outcome: (reply as { released?: unknown }).released ? "Signed" : "Refused",
@@ -210,11 +217,23 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
         assertion = (await getPasskey({ challenge, credentialId: local.approvalCredentialId })).assertion;
         secret = (await secretFromWallet(device, root, ctx.network?.networkId ?? "solana")).secret;
       }
-      page.session ??= new device.DeviceSession(secret, viewJson);
+      // A rotation or recovery since the last approval changed the share:
+      // open new sessions with it; the old device session stays only for
+      // the sessions it opened.
+      if (page.session && page.point !== user.view.user_point) {
+        const old = page.session;
+        page.session = null;
+        retire(old);
+      }
+      if (!page.session) {
+        page.session = new device.DeviceSession(secret, viewJson);
+        page.point = user.view.user_point;
+      }
       secret.free();
       secret = null;
-      const opened = JSON.parse(page.session.open(JSON.stringify(step.raw))) as { round1: unknown };
-      page.opened.add(step.session_id);
+      const session = page.session;
+      const opened = JSON.parse(session.open(JSON.stringify(step.raw))) as { round1: unknown };
+      page.owner.set(step.session_id, session);
       const reply = device.opened_reply(
         JSON.stringify(opened.round1),
         assertion.authenticatorData,

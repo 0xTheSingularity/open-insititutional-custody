@@ -69,11 +69,15 @@ function SetupCard({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
         const { secret } = await currentSecret(device, local!, chain);
         signature = await using([secret], () => secret.sign_approval_passkey(JSON.stringify(user.view), approval.publicKeySec1));
       }
+      // Save it before sending: if the reply is lost after the custody
+      // service registered it, the next load finds it by its public key.
+      const pendingApproval = { credentialId: approval.credentialId, publicKeySec1: approval.publicKeySec1 };
+      ctx.setLocal({ ...local!, pendingApproval });
       await walletRequest(`users/${user.root_id}/passkeys`, {
         method: "POST",
         body: { public_key_sec1: approval.publicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin], signature },
       });
-      ctx.setLocal({ ...local!, approvalCredentialId: approval.credentialId, approvalPublicKeySec1: approval.publicKeySec1 });
+      ctx.setLocal({ ...local!, approvalCredentialId: approval.credentialId, approvalPublicKeySec1: approval.publicKeySec1, pendingApproval: null });
       return sign ? "Approval passkey replaced. Approve signatures with the new passkey." : "Approval passkey registered.";
     });
   const enrollWallet = () =>

@@ -183,7 +183,7 @@ export async function getPasskey(options: {
   challenge: Uint8Array;
   credentialId?: string | null;
   salt?: Uint8Array;
-}): Promise<{ assertion: Assertion; prf: Uint8Array | null }> {
+}): Promise<{ assertion: Assertion; prf: Uint8Array | null; credentialId: string }> {
   const credential = (await navigator.credentials.get({
     publicKey: {
       challenge: options.challenge as BufferSource,
@@ -211,24 +211,26 @@ export async function getPasskey(options: {
       signature: new Uint8Array(response.signature),
     },
     prf: results ? new Uint8Array(results instanceof ArrayBuffer ? results : (results as ArrayBufferView).buffer).slice() : null,
+    credentialId: b64url(new Uint8Array(credential.rawId)),
   };
 }
 
 /** A share secret from a PRF passkey: one `get` with `challenge` (random
- * when absent). Returns the secret and the assertion. */
+ * when absent). Returns the secret, the assertion and the id of the
+ * passkey that answered (the one picked when `credentialId` is null). */
 export async function secretFromPasskey(
   device: DeviceModule,
   root: string,
   credentialId: string | null,
   challenge?: Uint8Array,
-): Promise<{ secret: UserSecret; assertion: Assertion }> {
-  const { assertion, prf } = await getPasskey({
+): Promise<{ secret: UserSecret; assertion: Assertion; credentialId: string }> {
+  const { assertion, prf, credentialId: answered } = await getPasskey({
     challenge: challenge ?? crypto.getRandomValues(new Uint8Array(32)),
     credentialId,
     salt: device.prf_salt(root),
   });
   try {
-    return { secret: device.UserSecret.from_prf_output(root, prf!), assertion };
+    return { secret: device.UserSecret.from_prf_output(root, prf!), assertion, credentialId: answered };
   } finally {
     prf?.fill(0);
   }
@@ -298,6 +300,9 @@ export type LocalWallet = {
   approvalCredentialId: string | null;
   /** Its SEC1 public key, kept so an interrupted enrollment can register it. */
   approvalPublicKeySec1?: string | null;
+  /** An approval passkey being registered: saved before the request and
+   * settled against the custody record ({@link settleApproval}). */
+  pendingApproval?: { credentialId: string; publicKeySec1: string } | null;
   address: string | null;
   /** The backup factor enrolled with the share, if it was set up here. */
   backup?: LocalWallet["factor"] | null;
@@ -324,6 +329,21 @@ export function settleRotation(local: LocalWallet, view: { user_point: string; p
     return { ...local, factor: local.pendingFactor, pendingFactor: null, pendingPoint: null };
   if (view.pending_rotation?.new_user_point === local.pendingPoint) return local;
   return { ...local, pendingFactor: null, pendingPoint: null };
+}
+
+/**
+ * `local` with its pending approval passkey settled against the key the
+ * custody service has registered (`registeredSec1`): it becomes the
+ * approval passkey when the keys match, and is dropped otherwise (the
+ * request was refused or never arrived, so it can be repeated). Returns
+ * `local` itself when nothing changes.
+ */
+export function settleApproval(local: LocalWallet, registeredSec1: string | null | undefined): LocalWallet {
+  const pending = local.pendingApproval;
+  if (!pending) return local;
+  if (registeredSec1 && registeredSec1.toLowerCase() === pending.publicKeySec1.toLowerCase())
+    return { ...local, approvalCredentialId: pending.credentialId, approvalPublicKeySec1: pending.publicKeySec1, pendingApproval: null };
+  return { ...local, pendingApproval: null };
 }
 
 /** The wallet share this browser last used, if any. */

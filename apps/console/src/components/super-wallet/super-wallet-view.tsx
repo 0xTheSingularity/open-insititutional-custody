@@ -38,7 +38,7 @@ import {
   walletTab,
 } from "@/lib/super-wallet";
 import { cn } from "@/lib/utils";
-import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, settleRotation, type LocalWallet } from "./device";
+import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, settleApproval, settleRotation, type LocalWallet } from "./device";
 import { EnrollTab } from "./enroll";
 import { ApproveTab } from "./approve";
 import { BackupTab, DelayAlerts, EscrowTab, RotateTab } from "./lifecycle";
@@ -106,7 +106,7 @@ export function SuperWalletView({
           setUser(enrolled);
           const stored = loadLocalWallet();
           if (stored?.root === root) {
-            const settled = settleRotation(stored, enrolled.view);
+            const settled = settleApproval(settleRotation(stored, enrolled.view), enrolled.passkey?.public_key_sec1);
             if (settled !== stored) setLocal(settled);
           }
         } catch (e) {
