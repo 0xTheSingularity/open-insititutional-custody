@@ -15,6 +15,12 @@
 //! possible issuance: failures there are `IssuanceUncertain` and exposure
 //! stays retained. `tests/finalized.rs::
 //! gateway_drives_the_d2_lifecycle_through_replica_submission` runs it.
+//!
+//! Super wallet user keys are not signed here: signer-cores refuse them in
+//! D2, because a user's passkey approval would come after the finalized
+//! Release (see docs/signer-network.md, "Super wallet user keys in D2").
+//! Sign them through the D1 coordinator. Verify:
+//! `cargo test -p oic-service-signer-core --test finalized d2_refuses`
 
 use crate::submit::Submitter;
 use oic_adapter_api::{ChainAdapter, VerifiedSignedTransaction};

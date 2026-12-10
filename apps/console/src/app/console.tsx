@@ -20,6 +20,8 @@ import {
   History,
   Settings2,
   Menu,
+  Users,
+  ScrollText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
@@ -41,7 +43,7 @@ import {
   ActivityView,
 } from "@/components/workbench";
 import { TransferComposer } from "@/components/transfer-composer";
-import { AdministrationView, sectionsFor } from "@/components/administration";
+import { AdministrationView, AuditSection, TeamView, sectionsFor } from "@/components/administration";
 import { CustodyWorkspace } from "@/components/custody-workspace";
 import { SignIn } from "@/components/sign-in";
 import { SuperWalletView } from "@/components/super-wallet/super-wallet-view";
@@ -117,6 +119,8 @@ const navigation = [
   { href: "/operations", label: "Operations", icon: Workflow },
   { href: "/wallet", label: "Super wallet", icon: LockKeyhole },
   { href: "/activity", label: "Activity", icon: History },
+  { href: "/team", label: "Team & access", icon: Users },
+  { href: "/audit", label: "Audit log", icon: ScrollText },
   { href: "/administration", label: "Administration", icon: Settings2 },
   {
     href: "/setup",
@@ -274,6 +278,9 @@ export default function Console() {
 
   const links = navigation
     .filter((item) => item.href !== "/administration" || demo || canAdmin)
+    // Every member manages their own passkeys on /team; the audit log needs admin.read.
+    .filter((item) => item.href !== "/audit" || principal?.capabilities.includes("admin.read"))
+    .filter((item) => !["/team", "/audit"].includes(item.href) || !demo)
     .map((item, index, shown) => (
     <Fragment key={item.href}>
       {(index === 0 || shown[index - 1]?.href === "/activity") && (
@@ -433,6 +440,9 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
+          <p role="note" className="rounded-lg border border-warning-border bg-warning-surface px-3 py-2 text-sm text-warning">
+            <strong>Not audited — never use with real funds.</strong> Testnets only; mainnet stays off until an admin quorum turns it on.
+          </p>
           <div className="flex flex-wrap items-start justify-between gap-5">
             <div className="max-w-2xl">
               <h1 className="font-heading text-[32px] leading-tight font-normal tracking-[-0.02em] sm:text-4xl">
@@ -457,6 +467,10 @@ export default function Console() {
                       : "Read-only inventory. Your current custodian keeps control."
                     : pathname === "/readiness"
                       ? "Setup progress is not production permission. Every missing control stays visible."
+                      : current.href === "/team"
+                        ? "Who can sign in, what each role may do, and which vaults each person reaches."
+                        : current.href === "/audit"
+                          ? "Append-only record of every member, role, policy, proposal, approval and signing request in this console."
                       : demo
                         ? "Sample setup and administration requirements. No custody service is connected."
                         : "A local test workspace today. Independently verified custody before real funds."}
@@ -601,6 +615,12 @@ export default function Console() {
                       <CustodyUnavailable />
                     ))}
                 </>
+              )}
+              {current.href === "/team" && principal && !demo && (
+                <TeamView principal={principal} pending={pathname === "/team/pending"} />
+              )}
+              {current.href === "/audit" && principal && !demo && (
+                <AuditSection />
               )}
               {current.href === "/administration" && (
                 <AdministrationView

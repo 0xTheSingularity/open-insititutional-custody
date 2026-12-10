@@ -18,12 +18,18 @@ export const roles = [
 /** One of {@link roles}. */
 export type Role = (typeof roles)[number];
 
-/** Display name of each role. */
+/**
+ * Display name of each role. The team names map onto the presets: Admin is
+ * `security_admin`, Proposer is `treasury_operator`, Approver is
+ * `business_approver` and Viewer is `viewer`. An Approver's console role
+ * shows approvals; approving on chain also needs their approval passkey
+ * enrolled with the custody authority by the admin quorum.
+ */
 export const roleLabels: Record<Role, string> = {
   viewer: "Viewer",
-  treasury_operator: "Treasury operator",
-  business_approver: "Business approver",
-  security_admin: "Security administrator",
+  treasury_operator: "Proposer",
+  business_approver: "Approver",
+  security_admin: "Admin",
   domain_operator: "Domain operator",
   auditor: "Auditor",
 };
@@ -45,6 +51,10 @@ export const capabilities = {
   "migration.manage": ["treasury_operator", "security_admin"],
   "migration.approve": ["security_admin"],
   "freshness.configure": ["security_admin"],
+  // Super wallet: enroll a user, register their passkey, rotate, recover from
+  // escrow and delegate to agents. Pair escrow withdrawal and network
+  // delegation with a passkey step-up (`stepUp`) using a unique action name.
+  "superwallet.manage": ["security_admin"],
 } as const satisfies Record<string, readonly Role[]>;
 /** One console capability name, such as `transfer.propose`. */
 export type Capability = keyof typeof capabilities;

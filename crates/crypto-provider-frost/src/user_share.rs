@@ -1,20 +1,24 @@
-//! # Super wallet user share for FROST(Ed25519)
+//! # Super wallet user share for FROST (Ed25519 and BIP340)
 //!
 //! **Not audited; never use with real funds.** The ad-hoc key packages below
 //! are new usage of FROST, outside the RFC 9591 analysis; a specialist
 //! cryptography review by Naman (the named reviewer) of this module and the
-//! exact `frost-ed25519` release comes before any funded use. That includes
-//! the sealed backup deal, which is a new construction.
+//! exact `frost-ed25519` and `frost-secp256k1-tr` releases comes before any
+//! funded use. That includes the sealed backup deal, which is a new
+//! construction.
 //!
-//! A user's Solana key is `X_u = A_u + X_net + tau_u*G`:
+//! This source is compiled into both FROST backends. `c` below is the
+//! backend's curve id `crate::suite::CURVE_ID`: `"ed25519"` (Solana) or
+//! `"secp256k1/bip340"` (Bitcoin Taproot). A user's key is
+//! `X_u = A_u + X_net + tau_u*G`:
 //!
-//! * `a_u = H_c("SW/share/v1" || "ed25519" || root_id || s)`, held only by the
+//! * `a_u = H_c("SW/share/v1" || c || root_id || s)`, held only by the
 //!   user ([`UserShareKey::derive`]); `A_u = a_u*G`.
 //! * `x_net`, shared t-of-n among the validators with the existing FROST
 //!   DKG ([`crate::run_dkg`]); `X_net` is the network key.
-//! * `tau_u = H_c("SW/tweak/v1" || "ed25519" || root_id)`, public.
+//! * `tau_u = H_c("SW/tweak/v1" || c || root_id)`, public.
 //!
-//! `H_c` is SHA-512 over `lp(tag) || lp("ed25519") || lp(field)...`
+//! `H_c` is SHA-512 over `lp(tag) || lp(c) || lp(field)...`
 //! ([`oic_crypto_provider::length_prefixed`]), reduced mod the group order.
 //!
 //! ## Signing: FROST unmodified on ad-hoc key packages
@@ -26,8 +30,9 @@
 //! weights sum to the discrete log of `X_u`. Each party signs with the FROST
 //! signing share `s'_j = w_j * (lambda'_j)^-1`, where `lambda'_j` is its FROST
 //! Lagrange coefficient in `S'`, so `round2::sign` and `aggregate` from
-//! `frost-ed25519` run unchanged and produce a standard Ed25519 signature
-//! under `X_u`. Every verifying share `W_j * (lambda'_j)^-1` is computed from
+//! the FROST crate run unchanged and produce a standard Ed25519 signature
+//! under `X_u` (BIP340: under the even-Y, BIP341-tweaked output key of
+//! `X_u`; see `crate::suite::adhoc_packages`). Every verifying share `W_j * (lambda'_j)^-1` is computed from
 //! public points, so FROST cheater detection names a party that signs with
 //! the wrong share. Before signing, each party checks that the public
 //! weights add up to the registered address key.
@@ -40,17 +45,17 @@
 //! ## Call sequence
 //!
 //! 1. Validators run the network DKG and each calls
-//!    [`crate::FrostEd25519Provider::set_identity_key`] plus
-//!    [`crate::FrostEd25519Provider::set_peer_identity`] for every peer.
+//!    [`crate::FrostProvider::set_identity_key`] plus
+//!    [`crate::FrostProvider::set_peer_identity`] for every peer.
 //! 2. The user derives [`ShareSecret`] (wallet signature or passkey PRF),
 //!    then [`UserShareKey::derive`], and sends [`UserShareKey::register`]'s
 //!    [`UserRegistration`] to every validator's
-//!    [`crate::FrostEd25519Provider::register_user`], which returns the
+//!    [`crate::FrostProvider::register_user`], which returns the
 //!    public [`UserKeyView`] (address key included).
-//! 3. The user builds a [`FrostEd25519UserSigner`] from its key and the view.
+//! 3. The user builds a [`FrostUserSigner`] from its key and the view.
 //! 4. Per payload: each validator runs
 //!    `CryptoProvider::start_user_signing_session`, the user runs
-//!    [`FrostEd25519UserSigner::start_session`] with the payload's
+//!    [`FrostUserSigner::start_session`] with the payload's
 //!    `(chain, account, nonce)` slot and operation id; round-1 messages go to every
 //!    party; the coordinator builds the signing package from
 //!    [`user_round1_commitments`] with [`crate::build_signing_package`]; each
@@ -61,40 +66,38 @@
 //! Rotation ([`UserShareKey::rotation_deal`]), opt-in network delegation
 //! ([`UserShareKey::network_delegation_deal`]), opt-in company escrow
 //! recovery with a delay the user can cancel ([`UserShareKey::escrow_deal`],
-//! [`crate::FrostEd25519Provider::register_user_with_escrow`],
-//! [`crate::FrostEd25519Provider::withdraw_escrow_consent`]), agent
-//! capabilities ([`crate::FrostEd25519Provider::grant_agent_capability`],
-//! [`crate::FrostEd25519Provider::change_agent_capability`]) and committee
-//! changes ([`crate::FrostEd25519Provider::reshare_deal`] /
-//! [`crate::FrostEd25519Provider::reshare_receive`]) are below. The test file
+//! [`crate::FrostProvider::register_user_with_escrow`],
+//! [`crate::FrostProvider::withdraw_escrow_consent`]), agent
+//! capabilities ([`crate::FrostProvider::grant_agent_capability`],
+//! [`crate::FrostProvider::change_agent_capability`]) and committee
+//! changes ([`crate::FrostProvider::reshare_deal`] /
+//! [`crate::FrostProvider::reshare_receive`]) are below. The test file
 //! `tests/user_share.rs` runs each of them end to end.
 //!
 //! ## Recovery after losing the user's factor, without escrow
 //!
 //! At enrollment the user may enroll a backup factor (a second wallet or a
 //! passkey PRF, [`UserShareKey::backup_deal`],
-//! [`crate::FrostEd25519Provider::register_user_with_recovery`]) under an
+//! [`crate::FrostProvider::register_user_with_recovery`]) under an
 //! [`ExitAuthority`]: `W` (the current share) is primary and rotates at once
-//! or after its delay ([`crate::FrostEd25519Provider::accept_user_deal_at`]);
+//! or after its delay ([`crate::FrostProvider::accept_user_deal_at`]);
 //! the backup acts only after a strictly longer delay, and `W` can cancel it
 //! meanwhile. The client pre-deals `a_u - a_backup + m_b`: the mask `m_b`
 //! comes from `a_backup`, so any `t` validators pooling their shares learn
 //! only the masked value. The backup requests with a fresh proof of
 //! knowledge over [`recover_statement`]
-//! ([`crate::FrostEd25519Provider::request_backup_recovery`]); after the
+//! ([`crate::FrostProvider::request_backup_recovery`]); after the
 //! delay it reveals `m_b`, and
-//! [`crate::FrostEd25519Provider::complete_backup_recovery`] unseals the
+//! [`crate::FrostProvider::complete_backup_recovery`] unseals the
 //! shares, retires the old point and makes `A_backup` the user point. The
 //! address does not change.
 
-use crate::{frost_err, not_found, participant_identifier, FrostEd25519Provider, SessionState};
-use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
-use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::IsIdentity;
+use crate::{frost_err, not_found, participant_identifier, FrostProvider, SessionState};
 use frost::keys::{KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::round1::{SigningCommitments, SigningNonces};
 use frost::{Identifier, SigningKey, SigningPackage, VerifyingKey};
-use frost_ed25519 as frost;
+use crate::suite::{self, frost, is_identity, mul_base, point_bytes, point_from_bytes, scalar_bytes, scalar_from_bytes, Point, PointBytes, Scalar};
+pub use crate::suite::user_helpers::*;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
 use oic_crypto_provider::*;
 use oic_domain_types::*;
@@ -106,10 +109,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Curve id `c` in the derivations.
-pub const CURVE_ID: &str = "ed25519";
-/// `PeerMessage.protocol_version` of user-party sessions (both rounds).
-pub const USER_PROTOCOL_VERSION: &str = "frost-ed25519-user/1";
+/// Curve id `c` in the derivations, and the user-session protocol version.
+pub use crate::suite::{CURVE_ID, USER_PROTOCOL_VERSION};
 /// Context of a rotation authorization.
 pub const ROTATE_CONTEXT: &str = "SW/rotate/v1";
 /// Context of an opt-in network delegation authorization.
@@ -137,26 +138,7 @@ fn hash_to_scalar(tag: &str, fields: &[&[u8]]) -> Scalar {
     let mut input = Zeroizing::new(length_prefixed(&all));
     let wide: [u8; 64] = Sha512::digest(input.as_slice()).into();
     input.zeroize();
-    Scalar::from_bytes_mod_order_wide(&wide)
-}
-
-fn scalar_from_bytes(bytes: &[u8]) -> OicResult<Scalar> {
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| OicError::invalid_request("scalar must be 32 bytes"))?;
-    Option::<Scalar>::from(Scalar::from_canonical_bytes(arr)).ok_or_else(|| OicError::invalid_request("scalar is not canonical"))
-}
-
-/// Decode a public point: canonical encoding, not the identity, prime order.
-fn point_from_bytes(bytes: &[u8]) -> OicResult<EdwardsPoint> {
-    let c = CompressedEdwardsY::from_slice(bytes).map_err(|_| OicError::invalid_request("point must be 32 bytes"))?;
-    let p = c.decompress().ok_or_else(|| OicError::invalid_request("point does not decode"))?;
-    if p.compress() != c || p.is_identity() || !p.is_torsion_free() {
-        return Err(OicError::invalid_request("point is non-canonical, the identity, or not in the prime-order subgroup"));
-    }
-    Ok(p)
-}
-
-fn point_bytes(p: &EdwardsPoint) -> [u8; 32] {
-    p.compress().to_bytes()
+    suite::scalar_from_wide(&wide)
 }
 
 fn id_scalar(id: &Identifier) -> OicResult<Scalar> {
@@ -178,7 +160,7 @@ fn lagrange_at_zero(set: &BTreeSet<Identifier>, me: &Identifier) -> OicResult<Sc
     if den == Scalar::ZERO {
         return Err(OicError::invalid_request("duplicate identifiers in a signing set"));
     }
-    Ok(num * den.invert())
+    Ok(num * suite::invert(&den))
 }
 
 fn public_tweak(root_id: &RootId) -> OicResult<Scalar> {
@@ -189,19 +171,19 @@ fn public_tweak(root_id: &RootId) -> OicResult<Scalar> {
     Ok(tau)
 }
 
-/// The public tweak `tau_u = H_c("SW/tweak/v1" || "ed25519" || root_id)` as
-/// its 32-byte little-endian scalar encoding.
+/// The public tweak `tau_u = H_c("SW/tweak/v1" || c || root_id)` as
+/// its 32-byte scalar encoding (little-endian for Ed25519, big-endian for BIP340).
 ///
 /// Use: golden vectors and independent re-implementations check their
 /// derivation against it (`tests/golden-vectors/vectors/super-wallet.json`).
 /// Refuses the (negligible) zero tweak with `InvalidRequest`.
 pub fn public_tweak_bytes(root_id: &RootId) -> OicResult<[u8; 32]> {
-    Ok(public_tweak(root_id)?.to_bytes())
+    Ok(scalar_bytes(&public_tweak(root_id)?))
 }
 
 /// `tau_u * G` for `root_id` (public), as 32 bytes.
-pub fn public_tweak_point(root_id: &RootId) -> OicResult<[u8; 32]> {
-    Ok(point_bytes(&EdwardsPoint::mul_base(&public_tweak(root_id)?)))
+pub fn public_tweak_point(root_id: &RootId) -> OicResult<PointBytes> {
+    Ok(point_bytes(&mul_base(&public_tweak(root_id)?)))
 }
 
 fn verify_user_signature(point: &[u8], statement: &[u8], signature: &[u8]) -> OicResult<()> {
@@ -249,7 +231,7 @@ fn deal<R: CryptoRngCore + ?Sized>(
 ) -> OicResult<(Bytes, DealtShares)> {
     let ids = committee_ids(committee)?;
     let list: Vec<Identifier> = committee.iter().map(|p| ids[p]).collect();
-    let key = SigningKey::deserialize(&secret.to_bytes()).map_err(|e| frost_err("dealt secret", e))?;
+    let key = SigningKey::deserialize(&scalar_bytes(secret)).map_err(|e| frost_err("dealt secret", e))?;
     let mut r = rng;
     let (shares, _) = frost::keys::split(&key, committee.len() as u16, threshold, frost::keys::IdentifierList::Custom(&list), &mut r)
         .map_err(|e| frost_err("split", e))?;
@@ -277,26 +259,6 @@ fn check_dealt_share(me: Identifier, share: &[u8], commitment: &VerifiableSecret
 // Share secret sources, derivation, registration
 // ---------------------------------------------------------------------------
 
-/// Root id of a Solana wallet: [`RootId::from_canonical_address`] of the
-/// base58 encoding of its 32-byte Ed25519 public key.
-pub fn solana_root_id(wallet_public_key: &[u8; 32]) -> OicResult<RootId> {
-    RootId::from_canonical_address(&bs58::encode(wallet_public_key).into_string())
-}
-
-/// Wallet share source for an Ed25519 wallet `W` (Solana): verifies both
-/// signatures of `M(W)` with `ed25519-dalek` `verify_strict`, then calls
-/// [`ShareSecret::from_wallet_signatures`], which refuses two different
-/// signatures. A threshold Ed25519 wallet (RFC 9591) signs with fresh nonces
-/// each time and is refused. Test: `share_secret_sources_and_derivation`.
-pub fn share_secret_from_ed25519_wallet(wallet_public_key: &[u8; 32], message: &[u8], first: &[u8], second: &[u8]) -> OicResult<ShareSecret> {
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(wallet_public_key).map_err(|_| OicError::invalid_request("invalid wallet public key"))?;
-    for sig in [first, second] {
-        let sig = ed25519_dalek::Signature::from_slice(sig).map_err(|_| OicError::invalid_signature("wallet signature must be 64 bytes"))?;
-        vk.verify_strict(message, &sig).map_err(|_| OicError::invalid_signature("wallet signature of M(W) does not verify"))?;
-    }
-    ShareSecret::from_wallet_signatures(first, second)
-}
-
 /// The user's Ed25519 share `a_u`. Zeroized on drop; `Debug` is redacted.
 ///
 /// Use: [`UserShareKey::derive`] from the root id and the [`ShareSecret`],
@@ -321,7 +283,7 @@ impl fmt::Debug for UserShareKey {
 }
 
 impl UserShareKey {
-    /// `a_u = H_c("SW/share/v1" || "ed25519" || root_id || s)`; refuses a zero result.
+    /// `a_u = H_c("SW/share/v1" || c || root_id || s)`; refuses a zero result.
     pub fn derive(root_id: &RootId, secret: &ShareSecret) -> OicResult<UserShareKey> {
         let a = hash_to_scalar(SHARE_TAG, &[root_id.as_bytes(), secret.as_bytes()]);
         if a == Scalar::ZERO {
@@ -330,7 +292,8 @@ impl UserShareKey {
         Ok(UserShareKey { a })
     }
 
-    /// The user's own `a_u` as its 32-byte little-endian scalar encoding,
+    /// The user's own `a_u` as its 32-byte scalar encoding (little-endian
+    /// for Ed25519, big-endian for BIP340),
     /// wiped on drop.
     ///
     /// Use: only on the user's side, for a golden vector of the derivation
@@ -338,16 +301,16 @@ impl UserShareKey {
     /// never send it to a validator (delegation goes through
     /// [`UserShareKey::network_delegation_deal`]).
     pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.a.to_bytes())
+        Zeroizing::new(scalar_bytes(&self.a))
     }
 
     /// `A_u = a_u*G`, 32 bytes.
-    pub fn user_point(&self) -> [u8; 32] {
-        point_bytes(&EdwardsPoint::mul_base(&self.a))
+    pub fn user_point(&self) -> PointBytes {
+        point_bytes(&mul_base(&self.a))
     }
 
     fn signing_key(&self) -> OicResult<SigningKey> {
-        SigningKey::deserialize(&self.a.to_bytes()).map_err(|e| frost_err("user share", e))
+        SigningKey::deserialize(&scalar_bytes(&self.a)).map_err(|e| frost_err("user share", e))
     }
 
     fn sign<R: CryptoRngCore + ?Sized>(&self, statement: &[u8], rng: &mut R) -> OicResult<Bytes> {
@@ -356,8 +319,8 @@ impl UserShareKey {
     }
 
     /// The registration: `A_u` plus a Schnorr proof of knowledge of `a_u`
-    /// (an Ed25519 signature by `a_u`) over
-    /// `lp("SW/register/v1") || lp("ed25519") || lp(root_id) || lp(A_u)`.
+    /// (an Ed25519 or BIP340 signature by `a_u`) over
+    /// `lp("SW/register/v1") || lp(c) || lp(root_id) || lp(A_u)`.
     /// The proof stops a rogue point such as `A_u = Y - X_net - tau_u*G`,
     /// whose discrete log the registrant does not know.
     pub fn register<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, rng: &mut R) -> OicResult<UserRegistration> {
@@ -367,7 +330,7 @@ impl UserShareKey {
     }
 
     /// Sign an [`AgentCapability`] for
-    /// [`crate::FrostEd25519Provider::grant_agent_capability`].
+    /// [`crate::FrostProvider::grant_agent_capability`].
     pub fn sign_agent_capability<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, capability: &AgentCapability, rng: &mut R) -> OicResult<Bytes> {
         self.sign(&capability.statement(root_id), rng)
     }
@@ -379,7 +342,7 @@ impl UserShareKey {
         loop {
             let mut wide = Zeroizing::new([0u8; 64]);
             rng.fill_bytes(wide.as_mut_slice());
-            let a = Scalar::from_bytes_mod_order_wide(&wide);
+            let a = suite::scalar_from_wide(&wide);
             if a != Scalar::ZERO {
                 return UserShareKey { a };
             }
@@ -393,7 +356,7 @@ impl UserShareKey {
     /// signs the holder's proof of `A_esc` with `escrow` and the user's
     /// consent with `self`. Send [`EscrowDeal::public`] plus each validator's
     /// own share, with the user's [`UserRegistration`], to
-    /// [`crate::FrostEd25519Provider::register_user_with_escrow`] instead of
+    /// [`crate::FrostProvider::register_user_with_escrow`] instead of
     /// `register_user`. Validators hold the dealt shares apart from the
     /// signing key until a recovery completes. Refuses a consent that fails
     /// [`EscrowConsent::check`] and `escrow == self`.
@@ -425,7 +388,7 @@ impl UserShareKey {
 
     /// The escrow holder's recovery request for the next attempt in `view`
     /// (signed with `a_esc`), for
-    /// [`crate::FrostEd25519Provider::request_escrow_recovery`]. Refuses a
+    /// [`crate::FrostProvider::request_escrow_recovery`]. Refuses a
     /// view without escrow.
     pub fn sign_escrow_request<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
         let e = view.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
@@ -434,7 +397,7 @@ impl UserShareKey {
 
     /// The user's cancellation of the pending recovery in `view` (signed with
     /// the current share), for
-    /// [`crate::FrostEd25519Provider::cancel_escrow_recovery`]. Refuses a
+    /// [`crate::FrostProvider::cancel_escrow_recovery`]. Refuses a
     /// view with no pending recovery.
     pub fn sign_escrow_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
         let e = view.escrow.as_ref().ok_or_else(|| OicError::policy_denied("this user did not opt in to escrow recovery"))?;
@@ -444,7 +407,7 @@ impl UserShareKey {
 
     /// The user's withdrawal of its company escrow consent (signed with the
     /// current share), for
-    /// [`crate::FrostEd25519Provider::withdraw_escrow_consent`]. The
+    /// [`crate::FrostProvider::withdraw_escrow_consent`]. The
     /// statement binds the escrow point and the current user point. Refuses
     /// a view without escrow.
     pub fn sign_escrow_withdrawal<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
@@ -452,10 +415,10 @@ impl UserShareKey {
         self.sign(&escrow_withdraw_statement(&view.root_id, &e.escrow_point, &view.user_point), rng)
     }
 
-    /// The mask `m_b = H_c("SW/backup-mask/v1" || "ed25519" || root_id || a_backup)`
+    /// The mask `m_b = H_c("SW/backup-mask/v1" || c || root_id || a_backup)`
     /// that seals a backup deal; `self` is the backup share.
     fn backup_mask(&self, root_id: &RootId) -> OicResult<Scalar> {
-        let mut a = self.a.to_bytes();
+        let mut a = scalar_bytes(&self.a);
         let m = hash_to_scalar(BACKUP_MASK_TAG, &[root_id.as_bytes(), &a]);
         a.zeroize();
         if m == Scalar::ZERO {
@@ -488,7 +451,7 @@ impl UserShareKey {
     ///
     /// Send [`BackupDeal::public`] plus each validator's own share, with the
     /// user's [`UserRegistration`], to
-    /// [`crate::FrostEd25519Provider::register_user_with_recovery`]. Then
+    /// [`crate::FrostProvider::register_user_with_recovery`]. Then
     /// forget `backup`: the backup factor rebuilds it at recovery time with
     /// [`UserShareKey::sign_backup_request`] and
     /// [`UserShareKey::backup_unseal_mask`]. Refuses another factor kind
@@ -511,7 +474,7 @@ impl UserShareKey {
             return Err(OicError::invalid_request("the backup share equals the user share; use a different backup factor"));
         }
         let mut m = backup.backup_mask(root_id)?;
-        let mask_point = Bytes(point_bytes(&EdwardsPoint::mul_base(&m)).to_vec());
+        let mask_point = Bytes(point_bytes(&mul_base(&m)).to_vec());
         let mut sealed = self.a - backup.a + m;
         m.zeroize();
         let dealt = deal(&sealed, committee, threshold, rng);
@@ -531,7 +494,7 @@ impl UserShareKey {
     /// knowledge [`recover_statement`] (context [`RECOVER_CONTEXT`], bound to
     /// the root id, the network key, the backup point, the current user
     /// point, the sealed deal's commitment and the view's `next_attempt`),
-    /// for [`crate::FrostEd25519Provider::request_backup_recovery`], which
+    /// for [`crate::FrostProvider::request_backup_recovery`], which
     /// starts the backup delay. Refuses a view with no enrolled backup
     /// (`PolicyDenied`) and a key that is not the enrolled backup
     /// (`ScopeMismatch`).
@@ -542,14 +505,14 @@ impl UserShareKey {
 
     /// Recovery step 2, after the backup delay: the mask `m_b` that unseals
     /// the pre-dealt shares (`self` is `a_backup`), for
-    /// [`crate::FrostEd25519Provider::complete_backup_recovery`]. It is
+    /// [`crate::FrostProvider::complete_backup_recovery`]. It is
     /// revealed only at completion, so a cancelled request leaves the seal
     /// closed. Send it to every validator over an encrypted channel. Same
     /// refusals as [`UserShareKey::sign_backup_request`].
     pub fn backup_unseal_mask(&self, view: &UserKeyView) -> OicResult<Zeroizing<[u8; 32]>> {
         self.enrolled_backup(view)?;
         let mut m = self.backup_mask(&view.root_id)?;
-        let out = Zeroizing::new(m.to_bytes());
+        let out = Zeroizing::new(scalar_bytes(&m));
         m.zeroize();
         Ok(out)
     }
@@ -564,7 +527,7 @@ impl UserShareKey {
 
     /// The primary's cancellation of the pending backup recovery in `view`
     /// (`self` is the current user share, `W`'s key), for
-    /// [`crate::FrostEd25519Provider::cancel_backup_recovery`]. Refuses a
+    /// [`crate::FrostProvider::cancel_backup_recovery`]. Refuses a
     /// view with no backup (`PolicyDenied`) or nothing pending (`NotFound`).
     pub fn sign_backup_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
         let b = view.backup.as_ref().ok_or_else(|| OicError::policy_denied("no backup factor is enrolled for this user"))?;
@@ -574,7 +537,7 @@ impl UserShareKey {
 
     /// Lower or revoke the agent capability in `view` with the backup
     /// factor (`self` is `a_backup`, which the agent does not hold), for
-    /// [`crate::FrostEd25519Provider::change_agent_capability`]. Signs
+    /// [`crate::FrostProvider::change_agent_capability`]. Signs
     /// [`AgentCapabilityChange::statement`] over the current capability, so
     /// the signature is good for this one change. Refuses a view with no
     /// enrolled backup (`PolicyDenied`) or no agent capability (`NotFound`).
@@ -590,8 +553,8 @@ impl UserShareKey {
     /// with a signature by `a_old`. Send [`UserDeal::public`] to every
     /// validator and each validator only its own entry of
     /// [`UserDeal::shares`], over an encrypted channel; each calls
-    /// [`crate::FrostEd25519Provider::accept_user_deal`]. Then build a new
-    /// [`FrostEd25519UserSigner`] from `new` and the returned view. Refuses
+    /// [`crate::FrostProvider::accept_user_deal`]. Then build a new
+    /// [`FrostUserSigner`] from `new` and the returned view. Refuses
     /// `new == self` and users in network delegation. This call needs the
     /// current share; to recover after losing it, use the backup dealt at
     /// enrollment ([`UserShareKey::backup_deal`],
@@ -639,9 +602,10 @@ fn registration_statement(root_id: &RootId, point: &[u8]) -> Vec<u8> {
 pub struct UserRegistration {
     /// Super wallet root id the point is registered for.
     pub root_id: RootId,
-    /// `A_u`, 32 bytes.
+    /// `A_u` in the suite's point encoding (32 bytes for Ed25519, 33-byte
+    /// compressed SEC1 for BIP340).
     pub user_point: Bytes,
-    /// Ed25519 signature by `a_u` over the registration statement, 64 bytes.
+    /// Ed25519 or BIP340 signature by `a_u` over the registration statement, 64 bytes.
     pub proof: Bytes,
 }
 
@@ -742,11 +706,11 @@ fn backup_cancel_statement(root_id: &RootId, backup_point: &Bytes, attempt: u64)
 }
 
 /// Bytes the backup factor signs to request a backup recovery:
-/// `lp("SW/recover/v1") || lp("ed25519") || lp(root_id) || lp(network key id) ||
+/// `lp("SW/recover/v1") || lp(c) || lp(root_id) || lp(network key id) ||
 /// lp(A_backup) || lp(current A_u) || lp(sealed deal commitment) || lp(u64be(attempt))`.
 ///
 /// Use: [`UserShareKey::sign_backup_request`] signs it; validators rebuild
-/// it in [`crate::FrostEd25519Provider::request_backup_recovery`]. It binds
+/// it in [`crate::FrostProvider::request_backup_recovery`]. It binds
 /// the current user point, which every rotation or recovery retires for
 /// good, and the attempt number, which every request uses up, so a proof is
 /// fresh: it cannot be made before the state it changes, and a cancelled
@@ -937,9 +901,9 @@ impl fmt::Debug for UserDeal {
 // ---------------------------------------------------------------------------
 
 /// Everything public about one user's key under one network key. Validators
-/// return it from [`crate::FrostEd25519Provider::register_user`] and
-/// [`crate::FrostEd25519Provider::user_view`]; the user builds its
-/// [`FrostEd25519UserSigner`] from it. Fetch it from several validators and
+/// return it from [`crate::FrostProvider::register_user`] and
+/// [`crate::FrostProvider::user_view`]; the user builds its
+/// [`FrostUserSigner`] from it. Fetch it from several validators and
 /// compare before trusting it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserKeyView {
@@ -982,14 +946,19 @@ pub struct UserKeyView {
 }
 
 impl UserKeyView {
-    /// The address key as an Ed25519 [`PublicKey`]; the Solana address is its base58.
+    /// The key the chain sees for this user, as a [`PublicKey`] of this
+    /// backend's scheme: `X_u` itself for Ed25519 (the Solana address is its
+    /// base58), or the 32-byte x-only BIP341 output key of `X_u` for BIP340
+    /// (the P2TR address is `OP_1 <key>`). It is computed from `address_key`,
+    /// so a view whose `address_key` does not decode yields a key that fails
+    /// every verification.
     pub fn address_public_key(&self) -> PublicKey {
-        PublicKey { scheme: SchemeId::Ed25519Pure, bytes: self.address_key.clone() }
+        PublicKey { scheme: suite::SCHEME, bytes: Bytes(suite::chain_key_of_user(self.address_key.as_slice())) }
     }
 
     /// The per-user key id (`required_key_id` of this user's payloads).
     pub fn user_key_id(&self) -> UserKeyId {
-        UserKeyId::new(self.root_id, SchemeId::Ed25519Pure)
+        UserKeyId::new(self.root_id, suite::SCHEME)
     }
 }
 
@@ -1059,8 +1028,8 @@ pub(crate) fn build_adhoc(view: &UserKeyView, user: Option<&ParticipantId>, vali
         }
     };
 
-    let tau_g = EdwardsPoint::mul_base(&tau);
-    let mut weights: BTreeMap<Identifier, EdwardsPoint> = BTreeMap::new();
+    let tau_g = mul_base(&tau);
+    let mut weights: BTreeMap<Identifier, Point> = BTreeMap::new();
     if let Some(uid) = user_id {
         weights.insert(uid, point_from_bytes(view.user_point.as_slice())? + tau_g);
     }
@@ -1078,7 +1047,7 @@ pub(crate) fn build_adhoc(view: &UserKeyView, user: Option<&ParticipantId>, vali
         }
         weights.insert(*id, w);
     }
-    let sum: EdwardsPoint = weights.values().sum();
+    let sum: Point = weights.values().sum();
     if point_bytes(&sum).as_slice() != view.address_key.as_slice() {
         return Err(OicError::scope("public user key state does not add up to the registered address key"));
     }
@@ -1087,7 +1056,7 @@ pub(crate) fn build_adhoc(view: &UserKeyView, user: Option<&ParticipantId>, vali
     let mut inv = BTreeMap::new();
     let mut verifying = BTreeMap::new();
     for id in &all {
-        let l = lagrange_at_zero(&all, id)?.invert();
+        let l = suite::invert(&lagrange_at_zero(&all, id)?);
         let y = weights[id] * l;
         verifying.insert(*id, VerifyingShare::deserialize(&point_bytes(&y)).map_err(|e| frost_err("ad-hoc verifying share", e))?);
         inv.insert(*id, l);
@@ -1111,15 +1080,18 @@ pub(crate) fn build_adhoc(view: &UserKeyView, user: Option<&ParticipantId>, vali
     };
     let mut secret = weight * inv[&my_id];
     weight.zeroize();
-    let own_public = point_bytes(&EdwardsPoint::mul_base(&secret));
+    let own_public = point_bytes(&mul_base(&secret));
     let expected = verifying[&my_id].serialize().map_err(|e| frost_err("ad-hoc verifying share", e))?;
     if own_public.as_slice() != expected.as_slice() {
         secret.zeroize();
         return Err(OicError::scope("this party's share does not match the registered public state"));
     }
-    let signing = SigningShare::deserialize(&secret.to_bytes()).map_err(|e| frost_err("ad-hoc signing share", e));
+    let signing = SigningShare::deserialize(&scalar_bytes(&secret)).map_err(|e| frost_err("ad-hoc signing share", e));
     secret.zeroize();
     let key_package = KeyPackage::new(my_id, signing?, verifying[&my_id], vk, all.len() as u16);
+    // BIP340: move both packages to the even-Y key and add the BIP341
+    // key-path tweak, so the shares sign for the output key. Ed25519: as is.
+    let (key_package, public) = suite::adhoc_packages(key_package, public);
     Ok(Adhoc { key_package, public, ids })
 }
 
@@ -1298,7 +1270,7 @@ impl CoSignRecord {
 /// origins, ES256).
 ///
 /// Use: [`PasskeyApprover::new`] at enrollment (refuses an invalid key or
-/// configuration), then [`FrostEd25519UserSigner::with_passkey`]. This is an
+/// configuration), then [`FrostUserSigner::with_passkey`]. This is an
 /// approval passkey; the PRF share source, if used, comes from a separate
 /// `get` call, because `oic-webauthn` refuses authenticator data with
 /// extensions.
@@ -1342,7 +1314,7 @@ impl PasskeyApprover {
     }
 }
 
-/// A passkey approval handed to [`FrostEd25519UserSigner`]: the raw
+/// A passkey approval handed to [`FrostUserSigner`]: the raw
 /// assertion fields, or the canonical carrier `oic_webauthn::encode_assertion`
 /// produces.
 #[derive(Clone, Copy, Debug)]
@@ -1390,18 +1362,18 @@ impl Drop for UserSession {
 /// The user's side of super wallet signing (device or agent): holds `a_u`
 /// and co-signs with any `t` validators.
 ///
-/// Use: [`FrostEd25519UserSigner::new`] from the derived [`UserShareKey`]
+/// Use: [`FrostUserSigner::new`] from the derived [`UserShareKey`]
 /// and the [`UserKeyView`] the validators returned; optionally
-/// [`FrostEd25519UserSigner::with_passkey`]. Per payload:
-/// [`FrostEd25519UserSigner::start_session`] (round-1 message), then
-/// [`FrostEd25519UserSigner::advance`] with every validator's round-1
+/// [`FrostUserSigner::with_passkey`]. Per payload:
+/// [`FrostUserSigner::start_session`] (round-1 message), then
+/// [`FrostUserSigner::advance`] with every validator's round-1
 /// message and with the coordinator's round-2 signing package (returns the
-/// user's share), then [`FrostEd25519UserSigner::aggregate`] if the user
+/// user's share), then [`FrostUserSigner::aggregate`] if the user
 /// aggregates. Before its share leaves, it claims the session's
 /// [`NativeNonceSlot`] and operation in its own ledger, so it never co-signs
 /// a second operation at one `(chain, account, nonce)`, nor one operation at
 /// two nonces; fee bumps of the same operation at the same nonce are allowed.
-pub struct FrostEd25519UserSigner {
+pub struct FrostUserSigner {
     participant: ParticipantId,
     key: UserShareKey,
     view: UserKeyView,
@@ -1410,13 +1382,13 @@ pub struct FrostEd25519UserSigner {
     sessions: Mutex<BTreeMap<SigningSessionId, UserSession>>,
 }
 
-impl FrostEd25519UserSigner {
+impl FrostUserSigner {
     /// Refuses (`ScopeMismatch`) a key whose point is not `view.user_point`.
-    pub fn new(key: UserShareKey, view: UserKeyView, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<FrostEd25519UserSigner> {
+    pub fn new(key: UserShareKey, view: UserKeyView, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<FrostUserSigner> {
         if key.user_point().as_slice() != view.user_point.as_slice() {
             return Err(OicError::scope("this share is not the registered user share"));
         }
-        Ok(FrostEd25519UserSigner { participant: user_participant_id(&view.root_id), key, view, passkey: None, rng: Mutex::new(rng), sessions: Mutex::new(BTreeMap::new()) })
+        Ok(FrostUserSigner { participant: user_participant_id(&view.root_id), key, view, passkey: None, rng: Mutex::new(rng), sessions: Mutex::new(BTreeMap::new()) })
     }
 
     /// Require a verified passkey assertion for every session.
@@ -1468,8 +1440,8 @@ impl FrostEd25519UserSigner {
         approval: Option<UserApproval<'_>>,
     ) -> OicResult<PeerMessage> {
         let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
-        if payload.scheme_id != SchemeId::Ed25519Pure || payload.required_key_id != party.key.key_id() {
-            return Err(OicError::scope("payload is not an Ed25519Pure payload for this user key"));
+        if payload.scheme_id != suite::SCHEME || payload.required_key_id != party.key.key_id() {
+            return Err(OicError::scope("payload is not for this backend's signature scheme and this user key"));
         }
         match (&self.passkey, approval) {
             (Some(p), Some(a)) => {
@@ -1641,8 +1613,8 @@ pub(crate) fn aggregate_adhoc(
     shares: &[(ParticipantId, Bytes)],
 ) -> OicResult<SignatureBytes> {
     let sig = crate::aggregate_attributed(pkg, ids, public, shares)?;
-    let out = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?) };
-    crate::ed25519_verify(address_key, message, &out)?;
+    let out = SignatureBytes { scheme: suite::SCHEME, bytes: Bytes(sig.serialize().map_err(|e| frost_err("signature", e))?) };
+    crate::native_verify(address_key, message, &out)?;
     Ok(out)
 }
 
@@ -1656,7 +1628,7 @@ pub(crate) struct UserRecord {
     pub(crate) view: UserKeyView,
     /// This validator's share `e_i` of the per-user addend.
     pub(crate) addend: Option<Zeroizing<[u8; 32]>>,
-    pub(crate) retired: BTreeSet<[u8; 32]>,
+    pub(crate) retired: BTreeSet<PointBytes>,
     pub(crate) agent: Option<AgentState>,
     pub(crate) escrow: Option<EscrowState>,
     pub(crate) backup: Option<BackupState>,
@@ -1731,7 +1703,7 @@ pub(crate) struct EscrowState {
 }
 
 impl UserRecord {
-    /// Every check of [`FrostEd25519Provider::accept_user_deal`]; returns
+    /// Every check of [`FrostProvider::accept_user_deal`]; returns
     /// this validator's share of the dealt secret. Changes nothing.
     fn check_deal(&self, me: Identifier, deal: &UserDealPublic, share: &[u8; 32]) -> OicResult<Scalar> {
         verify_user_signature(self.view.user_point.as_slice(), &deal_statement(&deal.root_id, &deal.kind, &deal.commitment), deal.authorization.as_slice())?;
@@ -1790,7 +1762,7 @@ impl UserRecord {
             None => d,
         };
         d.zeroize();
-        self.addend = Some(Zeroizing::new(e.to_bytes()));
+        self.addend = Some(Zeroizing::new(scalar_bytes(&e)));
         e.zeroize();
         self.view.addend_commitment = new_commitment;
         match &deal.kind {
@@ -1926,7 +1898,7 @@ pub(crate) fn open_round1(ctx: &UserSessionCtx, session_id: &SigningSessionId, n
 
 /// One old validator's contribution to moving a network key (and every
 /// per-user addend) to a new committee. See
-/// [`FrostEd25519Provider::reshare_deal`].
+/// [`FrostProvider::reshare_deal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReshareUser {
     /// Super wallet root id.
@@ -2070,7 +2042,7 @@ fn identifier_set(participants: &[ParticipantId]) -> OicResult<BTreeSet<Identifi
     Ok(set)
 }
 
-impl FrostEd25519Provider {
+impl FrostProvider {
     /// Install this validator's Ed25519 identity key (32-byte seed). User
     /// sessions refuse to start without it: every round-1 commitment is
     /// attested with it, so co-signing is attributable ([`CoSignRecord`]).
@@ -2171,10 +2143,10 @@ impl FrostEd25519Provider {
             let k = keys.get(key_id).ok_or_else(|| not_found(format!("no share loaded for key {key_id}")))?;
             (k.descriptor.clone(), k.public_key_package.clone())
         };
-        let x_net = point_from_bytes(desc.public_key.bytes.as_slice())?;
+        let x_net = point_from_bytes(&pkp.verifying_key().serialize().map_err(|e| frost_err("network key", e))?)?;
         let a = point_from_bytes(registration.user_point.as_slice())?;
-        let address = a + x_net + EdwardsPoint::mul_base(&public_tweak(&registration.root_id)?);
-        if address.is_identity() {
+        let address = a + x_net + mul_base(&public_tweak(&registration.root_id)?);
+        if is_identity(&address) {
             return Err(OicError::invalid_request("address key would be the identity"));
         }
         let escrow = match escrow {
@@ -2199,7 +2171,7 @@ impl FrostEd25519Provider {
                     return Err(OicError::scope("escrow commitment does not commit to A_u - A_esc at the network threshold"));
                 }
                 let mut d = check_dealt_share(self.identifier, share, &commitment)?;
-                let share = Zeroizing::new(d.to_bytes());
+                let share = Zeroizing::new(scalar_bytes(&d));
                 d.zeroize();
                 Some(EscrowState { consent: e.consent.clone(), point: e.escrow_point.clone(), commitment: e.commitment.clone(), share, next_attempt: 0, pending: None })
             }
@@ -2228,7 +2200,7 @@ impl FrostEd25519Provider {
                     return Err(OicError::scope("backup commitment does not commit to A_u - A_backup + M_b at the network threshold"));
                 }
                 let mut d = check_dealt_share(self.identifier, share, &commitment)?;
-                let share = Zeroizing::new(d.to_bytes());
+                let share = Zeroizing::new(scalar_bytes(&d));
                 d.zeroize();
                 Some(BackupState {
                     factor: b.factor,
@@ -2360,6 +2332,16 @@ impl FrostEd25519Provider {
     /// The current public view of a registered user (`NotFound` otherwise).
     pub fn user_view(&self, key_id: &KeyId, root_id: &RootId) -> OicResult<UserKeyView> {
         self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.public_view()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))
+    }
+
+    /// The root ids of every user registered under network key `key_id`,
+    /// in order. A node calls it at start, after
+    /// [`Self::with_user_state`] reloaded the sealed state and the network
+    /// key is loaded, to call `oic_signer::Signer::load_user_key` for each.
+    ///
+    /// Verify: `cargo test -p oic-service-node-runner users`
+    pub fn registered_users(&self, key_id: &KeyId) -> Vec<RootId> {
+        self.users.lock().keys().filter(|(k, _)| k == key_id).map(|(_, root)| *root).collect()
     }
 
     /// Put a user under agent delegation: from now on this validator
@@ -2538,7 +2520,7 @@ impl FrostEd25519Provider {
             }
             let mut m = scalar_from_bytes(mask)?;
             let mask_point = point_from_bytes(b.mask_point.as_slice())?;
-            if EdwardsPoint::mul_base(&m) != mask_point {
+            if mul_base(&m) != mask_point {
                 m.zeroize();
                 return Err(OicError::scope("the mask does not open the sealed backup deal"));
             }
@@ -2551,7 +2533,7 @@ impl FrostEd25519Provider {
             let (commitment, _) = vss_coefficients(unsealed.as_slice())?;
             let mut s = scalar_from_bytes(b.share.as_slice())? - m;
             m.zeroize();
-            let share = Zeroizing::new(s.to_bytes());
+            let share = Zeroizing::new(scalar_bytes(&s));
             s.zeroize();
             check_dealt_share(self.identifier, share.as_slice(), &commitment)?;
             let current = point_from_bytes(rec.view.user_point.as_slice())?;
@@ -2823,7 +2805,7 @@ impl FrostEd25519Provider {
         }
         let old_pkp = PublicKeyPackage::deserialize(old_public_package.as_slice()).map_err(|e| frost_err("old public key package", e))?;
         let old_key = old_pkp.verifying_key().serialize().map_err(|e| frost_err("verifying key", e))?;
-        if old_key.as_slice() != old_descriptor.public_key.bytes.as_slice() {
+        if suite::network_chain_key(old_pkp.verifying_key())?.as_slice() != old_descriptor.public_key.bytes.as_slice() {
             return Err(OicError::scope("old public key package does not match the old descriptor"));
         }
         let first = &deals.first().ok_or_else(|| OicError::invalid_request("no reshare deals"))?.public;
@@ -2851,7 +2833,7 @@ impl FrostEd25519Provider {
         // Sum this member's sub-shares of one secret over all dealers, checking
         // each dealer's constant term against `lambda_i * expected_i`.
         let combine = |pick: PickShare<'_>,
-                       weighted: &dyn Fn(&Identifier) -> OicResult<EdwardsPoint>|
+                       weighted: &dyn Fn(&Identifier) -> OicResult<Point>|
          -> OicResult<(Zeroizing<[u8; 32]>, Bytes)> {
             let mut sum = Scalar::ZERO;
             let mut commitment: Option<Bytes> = None;
@@ -2868,7 +2850,7 @@ impl FrostEd25519Provider {
                     Some(prev) => add_commitments(prev.as_slice(), c_bytes.as_slice())?,
                 });
             }
-            let out = Zeroizing::new(sum.to_bytes());
+            let out = Zeroizing::new(scalar_bytes(&sum));
             sum.zeroize();
             Ok((out, commitment.ok_or_else(|| OicError::invalid_request("no deals"))?))
         };
@@ -3045,8 +3027,8 @@ impl FrostEd25519Provider {
         ledger: &dyn OneTimeStateLedger,
         signer_generation: Epoch,
     ) -> OicResult<ProtocolStep> {
-        if user.key.scheme != SchemeId::Ed25519Pure || payload.scheme_id != SchemeId::Ed25519Pure {
-            return Err(OicError::unsupported(format!("{} signs only Ed25519Pure user keys", crate::BACKEND_ID)));
+        if user.key.scheme != suite::SCHEME || payload.scheme_id != suite::SCHEME {
+            return Err(OicError::unsupported(format!("{} signs only {:?} user keys", crate::BACKEND_ID, suite::SCHEME)));
         }
         if payload.required_key_id != user.key.key_id() {
             return Err(OicError::scope("payload required_key_id is not the user's key id"));

@@ -25,7 +25,9 @@ members = [
     "crates/chain-simulator",
     "crates/crypto-provider-dev",
     "crates/crypto-provider-frost-ed25519",
+    "crates/crypto-provider-frost-secp256k1-tr",
     "crates/crypto-provider-cggmp24-secp256k1",
+    "crates/user-share",
     "crates/signer",
     "crates/membership",
     "crates/peer-wire",
@@ -47,6 +49,7 @@ members = [
     "apps/independent-approval-client",
     "apps/approver-client",
     "cli/oic",
+    "crates/client",
 ]
 
 [workspace.package]
@@ -73,6 +76,7 @@ oic-crypto-provider = { path = "crates/crypto-provider" }
 oic-crypto-provider-dev = { path = "crates/crypto-provider-dev" }
 oic-crypto-provider-frost-ed25519 = { path = "crates/crypto-provider-frost-ed25519" }
 oic-crypto-provider-cggmp24-secp256k1 = { path = "crates/crypto-provider-cggmp24-secp256k1" }
+oic-user-share = { path = "crates/user-share" }
 oic-adapter-api = { path = "crates/adapter-api" }
 oic-adapter-evm = { path = "crates/adapter-evm" }
 oic-adapter-solana = { path = "crates/adapter-solana" }
@@ -119,6 +123,8 @@ curve25519-dalek = { version = "4.1" }
 k256 = { version = "0.13", features = ["ecdsa", "serde"] }
 frost-ed25519 = { version = "2.1" }
 frost-core = { version = "2.1" }
+# FROST(secp256k1, SHA-256) with BIP340 signatures and the BIP341 key-path tweak (Bitcoin Taproot).
+frost-secp256k1-tr = { version = "=2.2.0" }
 # Threshold ECDSA (CGGMP24, LFDT-Lockness). num-bigint backend: rug is LGPL and needs GMP.
 cggmp24 = { version = "=0.7.0", default-features = false, features = ["std", "backend-num-bigint", "suite-secp256k1", "state-machine"] }
 rand_chacha = "0.3"

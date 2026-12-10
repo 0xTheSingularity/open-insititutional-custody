@@ -1,0 +1,36 @@
+[package]
+name = "oic-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin blocking Rust client for the OIC custody API, plus co-signer answer signing. Not audited; never use with real funds."
+
+[dependencies]
+oic-domain-types.workspace = true
+oic-authorization-state.workspace = true
+oic-approval-verifier.workspace = true
+oic-policy-kernel.workspace = true
+oic-service-api.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+
+[dev-dependencies]
+oic-adapter-api.workspace = true
+oic-adapter-evm.workspace = true
+oic-adapter-solana.workspace = true
+oic-chain-simulator.workspace = true
+oic-crypto-provider.workspace = true
+oic-crypto-provider-dev.workspace = true
+oic-crypto-provider-frost-ed25519.workspace = true
+oic-one-time-state-ledger.workspace = true
+oic-service-builder.workspace = true
+oic-service-coordinator.workspace = true
+oic-service-broadcaster.workspace = true
+oic-service-reconciler.workspace = true
+oic-signer.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+oic-canonical-encoding.workspace = true

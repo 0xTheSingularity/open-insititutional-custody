@@ -11,9 +11,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use frost_ed25519 as frost;
+use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::*;
 use oic_crypto_provider_frost_ed25519::user_share::*;
 use oic_crypto_provider_frost_ed25519::*;
+use oic_crypto_provider_frost_ed25519::suite::point_from_bytes;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
 use p256::ecdsa::signature::Signer as _;
@@ -621,9 +623,12 @@ fn wallet_secret(seed: u8) -> (ShareSecret, String) {
 
 fn bs58_encode(pk: &[u8; 32]) -> String {
     // Independent base58 (Bitcoin alphabet) for the test.
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    base58(b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", pk)
+}
+
+fn base58(alphabet: &[u8], bytes: &[u8]) -> String {
     let mut digits: Vec<u8> = Vec::new();
-    for &byte in pk {
+    for &byte in bytes {
         let mut carry = byte as u32;
         for d in digits.iter_mut() {
             carry += (*d as u32) << 8;
@@ -635,8 +640,8 @@ fn bs58_encode(pk: &[u8; 32]) -> String {
             carry /= 58;
         }
     }
-    let zeros = pk.iter().take_while(|b| **b == 0).count();
-    std::iter::repeat_n(b'1', zeros).chain(digits.iter().rev().map(|d| ALPHABET[*d as usize])).map(char::from).collect()
+    let zeros = bytes.iter().take_while(|b| **b == 0).count();
+    std::iter::repeat_n(alphabet[0], zeros).chain(digits.iter().rev().map(|d| alphabet[*d as usize])).map(char::from).collect()
 }
 
 #[test]
@@ -867,7 +872,7 @@ fn passkey_assertion_approves_the_user_side_session() {
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
     let view = enroll(&all, &prf_key(1));
     let passkey = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    let sec1 = passkey.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let sec1 = passkey.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     assert!(PasskeyApprover::new(vec![1, 2, 3], RP, vec![ORIGIN.into()]).is_err());
     let approver = PasskeyApprover::new(sec1, RP, vec![ORIGIN.into()]).unwrap();
     let user = signer(prf_key(1), &view, 1).with_passkey(approver);
@@ -1205,6 +1210,57 @@ fn ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     assert!(dalek_verify(view.address_key.as_slice(), b"mine again", &out.signature));
 }
 
+/// protects=the exported point check that verifiers outside this crate call
+/// instead of keeping a copy: it accepts a canonical point of the
+/// prime-order subgroup and returns it, and refuses every other 32-byte
+/// string and every other length with `InvalidRequest`;
+/// fails_when=the check stops being public, or accepts the identity, a
+/// low-order or mixed-order point, a non-canonical encoding, a y with no
+/// point or a wrong length.
+#[test]
+fn point_from_bytes_accepts_only_canonical_prime_order_points() {
+    let b = EdwardsPoint::mul_base(&Scalar::from(7u64));
+    assert_eq!(point_from_bytes(b.compress().as_bytes()).unwrap(), b);
+    let user = prf_key(1).user_point();
+    assert_eq!(point_from_bytes(&user).unwrap().compress().to_bytes(), user);
+
+    // Little-endian y encodings, sign bit clear. p = 2^255 - 19 is ed ff .. ff 7f.
+    let small_y = |y: u8| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0] = y;
+        out
+    };
+    let p_plus = |k: u8| -> [u8; 32] {
+        let mut out = [0xff; 32];
+        out[0] = 0xed + k;
+        out[31] = 0x7f;
+        out
+    };
+    let mut order_2 = p_plus(0); // y = p - 1: the point (0, -1)
+    order_2[0] = 0xec;
+    let t2 = CompressedEdwardsY(order_2).decompress().unwrap();
+    assert!(!t2.is_torsion_free() && t2 + t2 == EdwardsPoint::default());
+    let mut identity_sign_bit = small_y(1);
+    identity_sign_bit[31] |= 0x80;
+    // y = p + 3 decodes to the point with y = 3, which has a torsion part.
+    // (No y below 19 gives a prime-order point, so every y >= p encoding is refused twice over.)
+    assert!(CompressedEdwardsY(p_plus(3)).decompress().is_some());
+    assert!(CompressedEdwardsY(small_y(2)).decompress().is_none(), "no point has y = 2");
+    for (name, bytes) in [
+        ("identity", small_y(1).to_vec()),
+        ("identity with the sign bit set", identity_sign_bit.to_vec()),
+        ("order 2", order_2.to_vec()),
+        ("mixed order", (b + t2).compress().to_bytes().to_vec()),
+        ("non-canonical y = p + 3", p_plus(3).to_vec()),
+        ("no point with y = 2", small_y(2).to_vec()),
+        ("31 bytes", b.compress().as_bytes()[..31].to_vec()),
+        ("33 bytes", [b.compress().as_bytes().as_slice(), &[0]].concat()),
+        ("empty", vec![]),
+    ] {
+        assert_eq!(point_from_bytes(&bytes).unwrap_err().code, ErrorCode::InvalidRequest, "{name}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Backup factor recovery, exit authority order, and ETO acceptance criteria.
 // Test names carry the ETO acceptance criterion they show (acNN_...).
@@ -1307,6 +1363,77 @@ fn ac1_same_share_secret_yields_an_identical_solana_address() {
     // A different secret gives a different address.
     let other = share_scalar(wallet_secret(12).0.as_bytes());
     assert_ne!(EdwardsPoint::mul_base(&other) + x_net + EdwardsPoint::mul_base(&tau), x_u);
+}
+
+/// How to check AC1 on another Ed25519 chain: the same share secret,
+/// derived again, signs for the address that the chain's adapter derives
+/// from `X_u`, and that address matches one this test derives from `X_u`
+/// on its own (`expected` returns the raw address and its display form).
+/// Not audited; never use with real funds.
+/// Verify: cargo test --locked -p oic-crypto-provider-frost-ed25519 --test user_share ac1_
+fn ac1_same_share_secret_yields_one_address_on<A: ChainAdapter>(adapter: A, expected: fn(&[u8; 32]) -> (Vec<u8>, String)) {
+    let (vs, dkg) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let (first, _) = wallet_secret(11);
+    let (again, _) = wallet_secret(11);
+    let k2 = UserShareKey::derive(&root(), &again).unwrap();
+    let view = enroll(&all, &UserShareKey::derive(&root(), &first).unwrap());
+
+    // Independent: X_u = a_u*G + X_net + tau_u*G.
+    let a = share_scalar(first.as_bytes());
+    let tau = h_c("SW/tweak/v1", &[root().as_bytes()]);
+    let x_net = point(dkg.descriptor.public_key.bytes.as_slice());
+    let x_u = (EdwardsPoint::mul_base(&a) + x_net + EdwardsPoint::mul_base(&tau)).compress().to_bytes();
+    assert_eq!(view.address_key.as_slice(), x_u);
+    let (raw, display) = expected(&x_u);
+    for v in &all {
+        let key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: v.user_view(&net(), &root()).unwrap().address_key };
+        let (got_raw, got_display) = adapter.derive_address(&key).unwrap();
+        assert_eq!((got_raw.0, got_display), (raw.clone(), display.clone()));
+    }
+    // The re-derived share signs for that address.
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(k2, &view, 1)), "again", b"m", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(&x_u, b"m", &out.signature));
+    // The network key alone has another address.
+    let x_net_key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: dkg.descriptor.public_key.bytes.clone() };
+    assert_ne!(adapter.derive_address(&x_net_key).unwrap().1, display);
+}
+
+fn hex_0x(bytes: &[u8]) -> String {
+    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_aptos_address() {
+    // Aptos: SHA3-256(public key || 0x00), the Ed25519 authentication key.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_aptos::AptosAdapter, |x_u| {
+        let a = sha3::Sha3_256::digest([x_u.as_slice(), &[0x00]].concat()).to_vec();
+        let display = hex_0x(&a);
+        (a, display)
+    });
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_sui_address() {
+    // Sui: BLAKE2b-256(0x00 || public key), 0x00 being the Ed25519 flag.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_sui::SuiAdapter, |x_u| {
+        let a = blake2::Blake2b::<blake2::digest::consts::U32>::digest([&[0x00], x_u.as_slice()].concat()).to_vec();
+        let display = hex_0x(&a);
+        (a, display)
+    });
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_xrpl_address() {
+    // XRPL: account id RIPEMD-160(SHA-256(0xED || public key)); the classic
+    // address is base58check (Ripple alphabet) of 0x00 || id.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_xrpl::XrplAdapter, |x_u| {
+        let id = ripemd::Ripemd160::digest(Sha256::digest([&[0xED], x_u.as_slice()].concat())).to_vec();
+        let mut payload = [&[0x00], id.as_slice()].concat();
+        payload.extend_from_slice(&Sha256::digest(Sha256::digest(&payload))[..4]);
+        (id, base58(b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz", &payload))
+    });
 }
 
 #[test]

@@ -11,6 +11,7 @@ import { Buffer } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {
   AuthError,
+  audit,
   authenticate,
   requireCapability,
   vaultAllowed,
@@ -43,6 +44,8 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "status") return "/local/v1/status";
   if (method === "GET" && path === "intents") return "/local/v1/intents";
   if (method === "POST" && path === "intents") return "/v1/intents";
+  if (method === "POST" && path === "approval-credentials/retirements")
+    return "/v1/approval-credentials/retirements";
   if (method === "GET" && ["events", "export"].includes(path)) {
     return `/v1/${path}`;
   }
@@ -330,9 +333,11 @@ export async function handleCustody(
         ? path === "events" || path === "export"
           ? "evidence.export"
           : "funds.read"
-        : action === "refresh"
-          ? "operation.refresh"
-          : "transfer.propose",
+        : path === "approval-credentials/retirements"
+          ? "people.manage"
+          : action === "refresh"
+            ? "operation.refresh"
+            : "transfer.propose",
     );
   } catch (error) {
     if (error instanceof AuthError) return failure(error.status, error.message);
@@ -385,7 +390,27 @@ export async function handleCustody(
           reader.releaseLock();
         }
       }
-      if (size) {
+      if (path === "approval-credentials/retirements") {
+        // Only `{ person_id, reason }` for a console member who is offboarded
+        // goes upstream; the bridge rebuilds the body from those two fields.
+        const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as {
+          person_id?: unknown;
+          reason?: unknown;
+        };
+        if (typeof value.person_id !== "string" || typeof value.reason !== "string" || !value.reason.trim())
+          return failure(400, "Name the person_id and a reason.");
+        let person: { status: string } | undefined;
+        const people = openStore(env.OIC_CONSOLE_STATE_DIR);
+        try {
+          person = people.prepare("SELECT status FROM users WHERE user_id = ?").get(value.person_id) as { status: string } | undefined;
+        } finally {
+          people.close();
+        }
+        if (person?.status !== "disabled")
+          return failure(409, "Offboard the person in the console before retiring their approval key.");
+        body = JSON.stringify({ person_id: value.person_id, reason: value.reason.trim() });
+        headers["Content-Type"] = "application/json";
+      } else if (size) {
         if (path !== "intents" && !isSuperWalletPath(path)) {
           return failure(400, "This custody action does not accept a body.");
         }
@@ -406,6 +431,10 @@ export async function handleCustody(
           (typeof vault !== "string" || !vaultAllowed(principal, vault))
         )
           return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
+        // The intent names the signed-in member as proposer, so the custody
+        // authority refuses that member's own approval of it.
+        if ((value as { proposer_credential_id?: unknown }).proposer_credential_id !== principal.user_id)
+          return failure(403, "An intent must name you as its proposer. No intent was created.");
         headers["Content-Type"] = "application/json";
       } else if (path === "intents") {
         return failure(400, "An intent JSON object is required.");
@@ -418,7 +447,7 @@ export async function handleCustody(
     }
     // Submit, cancel and refresh act on an existing record: check its vault
     // with the read bearer before forwarding the mutation.
-    if (path !== "intents" && !principal.vaults.includes("*")) {
+    if (path !== "intents" && path !== "approval-credentials/retirements" && !principal.vaults.includes("*")) {
       try {
         const [resource, encoded] = path.split("/");
         const id = decodeURIComponent(encoded);
@@ -436,6 +465,28 @@ export async function handleCustody(
       } catch {
         return failure(502, "Scope could not be checked against the custody service. Nothing was sent.");
       }
+    }
+  }
+
+  // Record every forwarded proposal, submission, cancellation and refresh
+  // in the console audit log before it is sent, so an unknown outcome is
+  // still on record. The custody event log records what the authority did.
+  if (mutation) {
+    let audited: DatabaseSync | undefined;
+    try {
+      audited = openStore(env.OIC_CONSOLE_STATE_DIR);
+      const intentId = path === "intents" && body ? String((JSON.parse(body) as { intent_id?: unknown }).intent_id ?? "") : "";
+      audit(
+        audited,
+        principal.username,
+        path === "intents" ? "custody.intent_propose" : `custody.${path.split("/")[0]}_${action}`,
+        path === "intents" ? intentId : decodeURIComponent(path.split("/")[1] ?? ""),
+        "sent to the custody service",
+      );
+    } catch {
+      return failure(500, "Console audit storage is unavailable. Nothing was sent.");
+    } finally {
+      audited?.close();
     }
   }
 

@@ -118,6 +118,8 @@ async fn blocking<T: Serialize + Send + 'static>(
 
 /// All routes are authenticated. No CORS wildcard or unauthenticated signing,
 /// enrollment, key import, administrative update, or arbitrary-tx endpoint.
+/// The `/v1/users` routes never accept a user share: they take `A_u` with its
+/// proof, a passkey, and the device's public round messages and share.
 pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
     Router::new()
         .route("/v1/intents", post(create::<S>))
@@ -126,6 +128,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/intents/{id}/approvals", post(approve::<S>))
         .route("/v1/intents/{id}/submit", post(submit::<S>))
         .route("/v1/intents/{id}/cancel", post(cancel::<S>))
+        .route("/v1/intents/{id}/checks", get(intent_checks::<S>))
+        .route("/v1/intents/{id}/screening", post(rescreen::<S>))
         .route("/v1/operations/{id}", get(operation::<S>))
         .route("/v1/operations/{id}/refresh", post(refresh::<S>))
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
@@ -142,12 +146,18 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/destinations/proposals", post(propose_destination::<S>))
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
+        .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
         .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
         .route("/v1/reconciliation/corrections", post(correct_journal::<S>))
         .route("/v1/webhooks", post(subscribe_webhook::<S>))
         .route("/v1/webhooks/{id}", get(webhook::<S>))
+        .route("/v1/users", post(enroll_user::<S>))
+        .route("/v1/users/{id}", get(enrolled_user::<S>))
+        .route("/v1/users/{id}/passkeys", post(register_passkey::<S>))
+        .route("/v1/users/{id}/sessions", get(user_sessions::<S>))
+        .route("/v1/users/{id}/sessions/{session}", post(answer_user_session::<S>))
         .layer(DefaultBodyLimit::max(1_048_576))
         .with_state(api)
 }
@@ -233,6 +243,15 @@ async fn propose_destination<S: AuthorityStore + 'static>(
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "destination", |a, p, d| a.propose_destination(p, d)).await
 }
+/// `POST /v1/approval-credentials/retirements` (administer on every vault):
+/// one proposal per active approval credential of `person_id`.
+async fn propose_approver_retirement<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "retirement", |a, p, r| a.propose_approver_retirement(p, r)).await
+}
 /// `POST /v1/policies/proposals` (administer on every vault).
 async fn propose_policy<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
@@ -302,6 +321,48 @@ async fn webhook<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers)?;
     blocking(move || api.webhook(&p, &id)).await
 }
+/// `POST /v1/users` (administer on every vault): enroll a super wallet
+/// user share; the body's proof of knowledge is checked first.
+async fn enroll_user<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<EnrolledUser>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
+}
+/// `GET /v1/users/{root}` (read on every vault).
+async fn enrolled_user<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<EnrolledUser>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.enrolled_user(&p, &id)).await
+}
+/// `POST /v1/users/{root}/passkeys` (administer on every vault): register the approval passkey.
+async fn register_passkey<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<EnrolledUser>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
+}
+/// `GET /v1/users/{root}/sessions` (submit): steps waiting for the user's device.
+async fn user_sessions<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<PendingUserStep>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Submit)?;
+    blocking(move || api.user_sessions(&p, &id)).await
+}
+/// `POST /v1/users/{root}/sessions/{session}` (submit on the wallet's vault): the device's answer.
+async fn answer_user_session<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path((id, session)): Path<(String, String)>,
+    body: JsonBody,
+) -> Result<Json<()>, HttpError> {
+    post_body(api, headers, body, Scope::Submit, "user session reply", move |a, p, r| a.answer_user_session(p, &id, &session, r)).await
+}
 /// `GET /v1/wallets/{id}` (read on the wallet's vault): the wallet, including
 /// an API enrollment that is not yet active (`active: false`).
 async fn wallet<S: AuthorityStore + 'static>(
@@ -357,6 +418,25 @@ async fn preview<S: AuthorityStore + 'static>(
             .package)
     })
     .await
+}
+/// `GET /v1/intents/{id}/checks` (read): recorded screening and co-signer verdicts.
+async fn intent_checks<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.checks(&p, &IntentId::unchecked(id))).await
+}
+/// `POST /v1/intents/{id}/screening` (propose): screen again after `Unavailable`.
+async fn rescreen<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Propose)?;
+    blocking(move || api.rescreen(&p, &IntentId::unchecked(id))).await
 }
 /// Accept a signed approval grant using the authenticated approver identity.
 async fn approve<S: AuthorityStore + 'static>(

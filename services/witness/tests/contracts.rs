@@ -651,6 +651,7 @@ fn artifacts() -> ExportArtifacts {
         allowlist_version: 1,
         activation_epoch: Epoch(7),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     policy.administrative_signatures.push(CredentialSignature {

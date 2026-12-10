@@ -181,11 +181,17 @@ pub(crate) fn approve(
     if state.freeze.blocking(&intent.vault_id).is_some() {
         return Err(OicError::new(ErrorCode::Frozen, "approval scope is frozen"));
     }
+    // Screening runs before approvals count; a failed check is final.
+    crate::checks::require_checks(state, policy, &intent.intent_id, &intent.vault_id)?;
     let credentials: Vec<_> = approvals.credentials.values().filter_map(|r| r.credential.clone()).collect();
     let sign_count = verify_grant_counter(&grant, &credentials, now)?;
     let record = &approvals.credentials[&body.approver_credential_id];
     let credential = record.credential.as_ref().expect("verified enrollment");
+    // The proposer may be named by a credential id or, when a team gateway
+    // such as the console proposes for a signed-in member, by that member's
+    // person id. Either way the same person cannot approve.
     if body.approver_credential_id == intent.proposer_credential_id
+        || credential.person_id == intent.proposer_credential_id
         || approvals.credentials.get(&intent.proposer_credential_id).is_some_and(|proposer| proposer.person_id == credential.person_id)
     {
         return Err(OicError::policy_denied("proposer cannot approve their own intent"));
@@ -193,7 +199,9 @@ pub(crate) fn approve(
     // RFC 0003 §15.6: a rule may require a device-bound authenticator. The
     // authority does not hold the vault's tier, so it checks the rule that
     // would match under every tier and fails closed if any of them requires
-    // an authenticator this credential does not have.
+    // an authenticator this credential does not have. A rule's named
+    // co-signer is an `Automated` service key, not a person's authenticator,
+    // so that rule's allowlist does not apply to it.
     for tier in [VaultTier::Operating, VaultTier::Treasury, VaultTier::Reserve] {
         let vault = Vault {
             vault_id: intent.vault_id.clone(),
@@ -204,6 +212,9 @@ pub(crate) fn approve(
             display_name: String::new(),
         };
         if let Ok(rule) = match_rule(policy, &vault, intent) {
+            if rule.cosigner.as_ref() == Some(&credential.credential_id) && credential.role == ApprovalRole::Automated {
+                continue;
+            }
             check_authenticator_allowlist(rule, credential)?;
         }
     }

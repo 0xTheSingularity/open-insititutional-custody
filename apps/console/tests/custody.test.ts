@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleCustody } from "../src/lib/custody-server";
 import { superWalletUpstream } from "../src/lib/super-wallet-server";
-import { signIn } from "./session";
+import { signIn, userIdOf } from "./session";
 
 async function backend(
   t: TestContext,
@@ -61,12 +61,12 @@ async function backend(
       }),
       { ...env, ...overrides },
     );
-  return { call, env, state, cookie };
+  return { call, env, state, cookie, proposer: userIdOf(state, cookie) };
 }
 
 test("local custody bridge preserves exact request/response JSON and stable idempotency", async (t) => {
-  const exact = '{"sequence":9007199254740993,"amount":"125000000000000001"}';
-  const { call, cookie } = await backend(t, async (request, response) => {
+  let exact = "";
+  const { call, cookie, proposer } = await backend(t, async (request, response) => {
     assert.equal(
       request.headers.authorization,
       "Bearer test-only-console-capability",
@@ -99,6 +99,7 @@ test("local custody bridge preserves exact request/response JSON and stable idem
     });
     response.end(exact);
   });
+  exact = `{"sequence":9007199254740993,"amount":"125000000000000001","proposer_credential_id":"${proposer}"}`;
   for (const path of [
     "catalog",
     "status",
@@ -204,7 +205,7 @@ test("failed or ambiguous submission is not retried, redirected, or presented as
     redirected = true;
     response.end("must not follow");
   });
-  const { call } = await backend(t, (request, response) => {
+  const { call, proposer } = await backend(t, (request, response) => {
     submissions++;
     if (request.url === "/v1/intents/redirect/submit") {
       response.writeHead(307, {
@@ -279,7 +280,7 @@ test("failed or ambiguous submission is not retried, redirected, or presented as
   const rejectedCreate = await call(
     "intents",
     "POST",
-    JSON.stringify({ intent_id: "x" }),
+    JSON.stringify({ intent_id: "x", proposer_credential_id: proposer }),
     { "idempotency-key": "rejected-create-1" },
   );
   assert.equal(rejectedCreate.status, 400);
@@ -294,7 +295,7 @@ test("failed or ambiguous submission is not retried, redirected, or presented as
 
 test("creation and replay validate both sides of request limits without rounding event cursors", async (t) => {
   let reached = 0;
-  const { call } = await backend(t, async (request, response) => {
+  const { call, proposer } = await backend(t, async (request, response) => {
     reached++;
     for await (const _chunk of request) {
       /* consume the bounded request */
@@ -329,7 +330,8 @@ test("creation and replay validate both sides of request limits without rounding
     415,
   );
   assert.equal((await call("intents/i/submit", "POST", "{}")).status, 400);
-  const exact = `{"value":"${"x".repeat(1024 * 1024 - 12)}"}`;
+  const named = `"proposer_credential_id":"${proposer}",`;
+  const exact = `{${named}"value":"${"x".repeat(1024 * 1024 - 12 - named.length)}"}`;
   assert.equal(Buffer.byteLength(exact), 1024 * 1024);
   assert.equal(
     (await call("intents", "POST", exact + " ", headers)).status,

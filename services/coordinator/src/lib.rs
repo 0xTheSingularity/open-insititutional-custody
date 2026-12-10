@@ -43,16 +43,25 @@
 //!
 //! For a user key (`oic_crypto_provider::user_key_descriptor`) the job's
 //! participant set must hold the user party `sw-user:<root>` and at least
-//! `t` validators; [`FrostEd25519UserDriver`] refuses anything else before
-//! reservation. The user party is a [`UserSignerEndpoint`], which needs the
-//! user's passkey approval of that exact session. With in-process
-//! validators every message goes through the driver; with networked
+//! `t` validators (exactly `t` on cggmp24); [`FrostEd25519UserDriver`] and
+//! [`Cggmp24Secp256k1UserDriver`] refuse anything else before reservation.
+//! For FROST the user party is a [`UserSignerEndpoint`], which needs the
+//! user's passkey approval of that exact session; for threshold ECDSA it is
+//! a [`Cggmp24UserSignerEndpoint`], and every cggmp24 round of the user goes
+//! through the driver like a validator's. With in-process
+//! validators every message goes through the driver. With networked FROST
 //! validators the user's public round-1 message travels in each core's open
 //! request ([`SignerEndpoint::open_user_session`]) and each core's round-1
-//! message comes back to the user. Either way the [`Issuance`] carries a
+//! message comes back to the user; the [`Issuance`] carries a
 //! [`UserCoSign`]: the validators' identity-attested round-1 commitments and
 //! the signing package, which `CoSignRecord::verify` checks against the
-//! roster's identity keys.
+//! roster's identity keys. With networked cggmp24 validators the cores
+//! exchange their own rounds over the network, and every message to or from
+//! the user is relayed by the coordinator
+//! ([`SignerEndpoint::open_user_relay`], [`SignerEndpoint::user_relay`])
+//! until every core is prepared or [`RELAYED_USER_PREPARE_TIMEOUT`] passes;
+//! cggmp24 issuances carry no [`UserCoSign`] (each round message is
+//! identity-signed instead).
 //!
 //! ## Failure semantics (§5.4, §12.2)
 //!
@@ -128,6 +137,10 @@ struct Attribution<'a> {
 /// session; a 16-signer cggmp24 session needs 1,200.
 pub const MAX_PRE_RELEASE_DELIVERIES: usize = 4096;
 
+/// How long a relayed (cggmp24) user session with networked validators may
+/// take to prepare before the coordinator gives up and aborts it.
+pub const RELAYED_USER_PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// One authorized candidate to sign.
 #[derive(Clone, Debug)]
 ///
@@ -164,8 +177,8 @@ pub struct Issuance {
     pub issuance_record: IssuanceRecord,
     /// The adapter-verified signed transaction, ready for the broadcaster.
     pub signed: VerifiedSignedTransaction,
-    /// For a super wallet user key: which validators co-signed with the
-    /// user; `None` for every other key.
+    /// For a FROST super wallet user key: which validators co-signed with
+    /// the user; `None` for every other key, cggmp24 user keys included.
     #[serde(default)]
     pub co_sign: Option<UserCoSign>,
 }
@@ -197,6 +210,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     store: Arc<dyn OperationStore>,
     attestation: Option<Arc<dyn AttestationGate>>,
     identities: BTreeMap<ParticipantId, [u8; 32]>,
+    users: Option<Arc<dyn UserEndpoints>>,
 }
 
 /// Fields shared by every transition of one job.
@@ -309,7 +323,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new() })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new(), users: None })
+    }
+
+    /// Look up user parties that have no endpoint from [`Self::new`] in
+    /// `users` (see [`UserEndpoints`]); an endpoint from `new` always wins.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+    pub fn with_user_endpoints(mut self, users: Arc<dyn UserEndpoints>) -> Self {
+        self.users = Some(users);
+        self
     }
 
     /// Give the coordinator every participant's Ed25519 identity public key
@@ -502,7 +525,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             let endpoints = job
                 .participant_set
                 .iter()
-                .map(|p| self.signers.get(p).cloned().map(|e| (p.clone(), e)).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no signer endpoint for participant {p}"))))
+                .map(|p| self.signers.get(p).cloned().or_else(|| self.users.as_ref().and_then(|u| u.user_endpoint(p))).map(|e| (p.clone(), e)).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no signer endpoint for participant {p}"))))
                 .collect::<OicResult<Vec<_>>>()?;
             // A user key's user party is always local to the coordinator;
             // only the validators may exchange rounds over the network.
@@ -646,6 +669,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let now = self.clock.now();
         let user = oic_signer::user_party(&envelope.body, &materials.key, &built.verified)?;
         let networked = endpoints.iter().any(|(_, e)| e.exchanges_peer_messages());
+        if let (Some((_, party)), true, oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID) = (&user, networked, materials.key.backend_id.as_str()) {
+            return self.pre_release_relayed_user(envelope, materials, party, endpoints, opened).map(|()| (Vec::new(), None));
+        }
         if let (Some((network, party)), true) = (&user, networked) {
             return self.pre_release_networked_user(envelope, materials, network, party, driver, &ctx, endpoints, opened).map(|c| (Vec::new(), Some(c)));
         }
@@ -670,9 +696,13 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             return Ok((Vec::new(), None));
         }
         let round2 = driver.round2(&ctx, &round1)?;
+        // The co-sign record reads FROST round-1 commitments; a cggmp24
+        // user session has none (its round messages are identity-signed).
         let co_sign = match &user {
-            Some((network, party)) => Some(co_sign(session_id, network, party, payload, &round1, &round2)?),
-            None => None,
+            Some((network, party)) if materials.key.backend_id == oic_crypto_provider_frost_ed25519::BACKEND_ID => {
+                Some(co_sign(session_id, network, party, payload, &round1, &round2)?)
+            }
+            _ => None,
         };
         let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(round2).collect();
         let mut delivered = 0usize;
@@ -746,6 +776,89 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
         }
         co_sign(session_id, network, party, ctx.payload, &round1, &round2)
+    }
+
+    /// A cggmp24 user session whose validators are networked cores: the
+    /// user (a local endpoint) opens first; each core opens with the user's
+    /// messages for it and answers with its own messages for the user. The
+    /// cores exchange their rounds with each other themselves; the
+    /// coordinator keeps relaying between the user and each core until every
+    /// core reports prepared with nothing left for the user, polling while
+    /// nothing moves, for at most [`RELAYED_USER_PREPARE_TIMEOUT`].
+    fn pre_release_relayed_user(
+        &self,
+        envelope: &AuthorizationEnvelope,
+        materials: &oic_signer::SigningMaterials,
+        party: &oic_crypto_provider::UserParty,
+        endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        opened: &mut Vec<Arc<dyn SignerEndpoint>>,
+    ) -> OicResult<()> {
+        use oic_crypto_provider_cggmp24_secp256k1::user_share::USER_PROTOCOL_VERSION as CGGMP24_USER;
+        let session_id = &envelope.body.signer_session_id;
+        let key = &materials.key;
+        let network = user_key_network(key).ok_or_else(|| OicError::internal("not a user key"))?;
+        let now = self.clock.now();
+        let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
+        let cores: Vec<&(ParticipantId, Arc<dyn SignerEndpoint>)> = endpoints.iter().filter(|(p, _)| *p != party.participant).collect();
+        // The user's messages for each core, in emission order.
+        let mut to_core: BTreeMap<ParticipantId, Vec<oic_crypto_provider::PeerMessage>> = cores.iter().map(|(p, _)| (p.clone(), Vec::new())).collect();
+        let route = |to_core: &mut BTreeMap<ParticipantId, Vec<oic_crypto_provider::PeerMessage>>, messages: Vec<oic_crypto_provider::PeerMessage>| -> OicResult<()> {
+            for m in messages {
+                if m.from != party.participant || m.session_id != *session_id || m.protocol_version != CGGMP24_USER {
+                    return Err(OicError::internal("the user party emitted a message that is not its own for this session"));
+                }
+                match &m.to {
+                    Some(to) => to_core.get_mut(to).ok_or_else(|| OicError::internal(format!("the user party addressed non-core {to}")))?.push(m),
+                    None => to_core.values_mut().for_each(|queue| queue.push(m.clone())),
+                }
+            }
+            Ok(())
+        };
+        match user.open_session(envelope, materials, now)? {
+            ProtocolStep::Send(messages) => route(&mut to_core, messages)?,
+            other => return Err(OicError::internal(format!("the user party answered open_session with {other:?}"))),
+        }
+        opened.push(user.clone());
+        let mut prepared: BTreeMap<ParticipantId, bool> = BTreeMap::new();
+        let mut from_cores = Vec::new();
+        for (p, ep) in &cores {
+            let first = std::mem::take(to_core.get_mut(p).expect("queue per core"));
+            let (messages, ready) = ep.open_user_relay(envelope, materials, now, &first)?;
+            opened.push(ep.clone());
+            prepared.insert(p.clone(), ready);
+            from_cores.push((p.clone(), messages));
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let moved = from_cores.iter().any(|(_, m)| !m.is_empty()) || to_core.values().any(|q| !q.is_empty());
+            for (p, messages) in std::mem::take(&mut from_cores) {
+                for m in messages {
+                    if m.from != p || m.session_id != *session_id || m.key_id != network || m.protocol_version != CGGMP24_USER || m.to.as_ref().is_some_and(|to| *to != party.participant) {
+                        return Err(OicError::internal(format!("{p} relayed a message that is not its own for the user")));
+                    }
+                    match user.receive(session_id, &m)? {
+                        ProtocolStep::Waiting => {}
+                        ProtocolStep::Send(out) => route(&mut to_core, out)?,
+                        other => return Err(OicError::internal(format!("the user party answered {p}'s message with {other:?} before release"))),
+                    }
+                }
+            }
+            if prepared.values().all(|ready| *ready) && to_core.values().all(|q| q.is_empty()) {
+                return Ok(());
+            }
+            if started.elapsed() > RELAYED_USER_PREPARE_TIMEOUT {
+                return Err(OicError::new(ErrorCode::SessionRejected, "relayed user session did not prepare in time"));
+            }
+            if !moved {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            for (p, ep) in &cores {
+                let batch = std::mem::take(to_core.get_mut(p).expect("queue per core"));
+                let (messages, ready) = ep.user_relay(session_id, key, &batch)?;
+                prepared.insert(p.clone(), ready);
+                from_cores.push((p.clone(), messages));
+            }
+        }
     }
 
     /// Deliver the authority's release receipt, collect one output per

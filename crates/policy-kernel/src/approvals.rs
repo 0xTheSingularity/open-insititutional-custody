@@ -100,7 +100,7 @@ impl ApproverCredential {
 /// # let rule = |list: Vec<Bytes>| PolicyRule { rule_id: "r".into(), vaults: vec![], assets: vec![], destinations: vec![], purposes: vec![],
 /// #     max_amount_per_operation: Amount(1), max_native_fee_per_operation: Amount(1), rolling_limits: vec![], required_approvals: 1,
 /// #     approval_roles: vec![], exclude_proposer: true, operating_window: None, vault_tiers: vec![],
-/// #     rolling_native_fee_limits: vec![], allowed_authenticator_aaguids: list };
+/// #     rolling_native_fee_limits: vec![], allowed_authenticator_aaguids: list, approval_tiers: vec![], cosigner: None };
 /// let credential = |aaguid: Option<Bytes>| ApproverCredential {
 ///     credential_id: CredentialId::unchecked("c"), person_id: CredentialId::unchecked("p"), role: ApprovalRole::TreasuryApprover,
 ///     verifying_key: ApproverKey::WebAuthn { public_key_sec1: Bytes(vec![2; 33]), rp_id: "approve.example".into(),
