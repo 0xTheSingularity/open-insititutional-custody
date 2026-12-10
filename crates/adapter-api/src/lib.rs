@@ -309,8 +309,10 @@ pub trait ChainAdapter: Send + Sync {
     /// candidate is an ordinary [`Self::build_candidate`] that the authority
     /// releases only after the earlier one is definitively invalidated. The
     /// EVM adapter implements it (same sender and nonce, both fee fields
-    /// bumped to at least 110%); see `fee_replacement_*` in
-    /// `crates/adapter-evm/tests`.
+    /// bumped to at least 110%; see `fee_replacement_*` in
+    /// `crates/adapter-evm/tests`), and so does the Bitcoin adapter (BIP-125
+    /// over exactly the same input set, higher fee and fee rate; see
+    /// `fee_bump_*` in `crates/adapter-bitcoin/tests`).
     fn build_fee_replacement(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
         let _ = (ctx, replaced);
         Err(OicError::unsupported(format!(

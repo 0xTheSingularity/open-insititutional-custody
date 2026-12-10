@@ -406,6 +406,74 @@ fn bitcoin_sha256d_key_signs_and_stays_separate() {
     assert_eq!(e.code, ErrorCode::UnsupportedCapability);
 }
 
+/// Cosmos SDK `SIGN_MODE_DIRECT`: the adapter supplies `SHA-256(SignDoc)`
+/// and the chain wants a 64-byte low-s `r || s` with no recovery id. The
+/// Cosmos key is its own ceremony, and schemes do not cross.
+#[test]
+fn cosmos_sha256_key_signs_a_64_byte_low_s_signature_and_stays_separate() {
+    let cosmos = |i: usize| {
+        let p = Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256Prehashed, pid(NAMES[i]), sealing(i), Box::new(StdRng::seed_from_u64(9100 + i as u64))).unwrap();
+        p.set_identity_key(identity_seed(i));
+        p
+    };
+    let ps: Vec<_> = (0..3).map(cosmos).collect();
+    let refs: Vec<&Cggmp24Secp256k1Provider> = ps.iter().collect();
+    introduce(&refs);
+    let mut c = ceremony(1);
+    c.key_id = KeyId::unchecked("cosmos-key-1");
+    c.networks = vec![NetworkId::unchecked("cosmos-devsim")];
+    let dkg = run_dkg(&refs, &c, primes()).expect("cosmos key ceremony");
+    let d = &dkg.descriptor;
+    assert_eq!((d.scheme, d.public_key.scheme), (SchemeId::EcdsaSecp256k1Sha256Prehashed, SchemeId::EcdsaSecp256k1Sha256Prehashed));
+    assert_ne!(d.public_key.bytes, fixture().descriptor.public_key.bytes, "its own key, not the EVM key");
+    assert_eq!(signature_len(SchemeId::EcdsaSecp256k1Sha256Prehashed), 64);
+
+    let digest = sha256(b"cosmos sign doc").0;
+    let cosmos_payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::EcdsaSecp256k1Sha256Prehashed,
+        message_or_digest: Bytes(digest.to_vec()),
+        required_key_id: d.key_id.clone(),
+        native_signing_context: "cosmos-sign-mode-direct".into(),
+    };
+    for (n, pair) in [[0usize, 1], [1, 2], [2, 0]].iter().enumerate() {
+        let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+        let signers: Vec<&Cggmp24Secp256k1Provider> = pair.iter().map(|i| &ps[*i]).collect();
+        let session = format!("cosmos-{n}");
+        let run = run_session(&signers, &[&ledgers[0], &ledgers[1]], &session, &[cosmos_payload.clone(), cosmos_payload.clone()]);
+        assert!(run.aborted.is_empty(), "{pair:?}: {:?}", run.aborted);
+        let shares: Vec<(ParticipantId, Bytes)> = run.shares.into_iter().collect();
+        let sig = signers[0].aggregate(&sid(&session), &shares).unwrap();
+        assert_eq!(sig.scheme, SchemeId::EcdsaSecp256k1Sha256Prehashed);
+        let b = sig.bytes.as_slice();
+        assert_eq!(b.len(), 64, "Cosmos TxRaw carries r || s only");
+        let s = EcdsaSignature::from_slice(b).unwrap();
+        assert!(s.normalize_s().is_none(), "the Cosmos ante handler rejects high s");
+        VerifyingKey::from_sec1_bytes(d.public_key.bytes.as_slice()).unwrap().verify_prehash(&digest, &s).expect("k256 accepts it");
+        ps[pair[1]].verify_result(&d.public_key, &cosmos_payload, &sig).unwrap();
+
+        // A recovery id appended, a high s, or another digest are refused.
+        let mut long = sig.clone();
+        long.bytes.0.push(0);
+        assert_eq!(ps[0].verify_result(&d.public_key, &cosmos_payload, &long).unwrap_err().code, ErrorCode::InvalidSignature);
+        let high = EcdsaSignature::from_scalars(s.r(), -*s.s()).unwrap();
+        let high = SignatureBytes { scheme: sig.scheme, bytes: Bytes(high.to_bytes().to_vec()) };
+        assert_eq!(ps[0].verify_result(&d.public_key, &cosmos_payload, &high).unwrap_err().code, ErrorCode::InvalidSignature);
+        let mut other = cosmos_payload.clone();
+        other.message_or_digest = Bytes(sha256(b"another sign doc").0.to_vec());
+        assert_eq!(ps[0].verify_result(&d.public_key, &other, &sig).unwrap_err().code, ErrorCode::InvalidSignature);
+    }
+
+    // Schemes do not cross: an EVM instance refuses the Cosmos share and
+    // payload, and a Cosmos instance refuses an EVM payload.
+    let evm = provider(0);
+    assert_eq!(evm.load_share(d, &pid("alice"), &dkg.sealed_shares[0].1).unwrap_err().code, ErrorCode::UnsupportedCapability);
+    let mut evm_payload = payload(digest);
+    evm_payload.required_key_id = d.key_id.clone();
+    let e = ps[0].start_signing_session(&sid("cosmos-x"), &d.key_id, &evm_payload, &[pid("alice"), pid("bob")], &InMemoryLedger::new(), Epoch(1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedCapability);
+}
+
 /// `cheater` re-signs its own partial signature `sigma + 1` with its own
 /// identity key, as a real cheater would.
 fn cheat_on_partial(session: &str, cheater: usize, share: &Bytes) -> Bytes {

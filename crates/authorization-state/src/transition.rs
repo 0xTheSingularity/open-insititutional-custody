@@ -778,11 +778,7 @@ impl Transition<'_> {
                 st.resource_locks.insert((*r).clone(), req.family_id.clone());
             }
 
-            let evm: Vec<&NativeResource> = resources.iter().copied().filter(|r| matches!(r, NativeResource::EvmNonce { .. })).collect();
-            let claim_mode = match evm.as_slice() {
-                [only] => ExposureClaimMode::MutuallyExclusiveWithFamily { resource: (*only).clone() },
-                _ => ExposureClaimMode::Additive,
-            };
+            let claim_mode = ExposureClaimMode::stored_for_resources(&req.claims.resources);
             let reservation = Reservation {
                 reservation_id: reservation_id.clone(),
                 reservation_version: 1,
@@ -918,11 +914,18 @@ impl Transition<'_> {
                 if id == &req.reservation_id || other.reservation.operation_family_id != fam_id {
                     continue;
                 }
-                let exclusive = matches!((&rec.claim_mode, &other.claim_mode),
-                    (ExposureClaimMode::MutuallyExclusiveWithFamily { resource: a }, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: b }) if a == b);
+                let mode = rec.effective_claim_mode();
+                let exclusive = mode.excludes(&other.effective_claim_mode());
                 match &other.state {
                     ReservationState::Released { .. } if !exclusive => {
                         return Err(err(ErrorCode::IssuanceUncertain, "a non-exclusive sibling may already be issued; invalidation evidence required"));
+                    }
+                    // Settlement finds the issued candidate by its id, so two
+                    // possibly issued fee bumps must not share one.
+                    ReservationState::Released { .. }
+                        if matches!(mode, ExposureClaimMode::MutuallyExclusiveInputSet { .. }) && other.reservation.candidate_id == rec.reservation.candidate_id =>
+                    {
+                        return Err(err(ErrorCode::Conflict, "a possibly issued sibling has the same candidate id; build the fee bump under a new candidate id"));
                     }
                     ReservationState::Settled { success: true, .. } => {
                         return Err(err(ErrorCode::Conflict, "operation already finalized successfully"));
@@ -1208,13 +1211,14 @@ impl Transition<'_> {
                         r.state = ReservationState::Settled { issuance_id, success: execution_success, fee_paid };
                         r.candidate_lifecycle = l;
                     }
-                    // The nonce is consumed: mutually exclusive siblings can never execute.
-                    if let ExposureClaimMode::MutuallyExclusiveWithFamily { resource } = &rec.claim_mode {
+                    // The nonce or the inputs are consumed: mutually exclusive siblings can never execute.
+                    let mode = rec.effective_claim_mode();
+                    if mode != ExposureClaimMode::Additive {
                         for (id, other) in st.reservations.iter_mut() {
                             if id == &rid || &other.reservation.operation_family_id != family_id || !other.state.is_active() {
                                 continue;
                             }
-                            if matches!(&other.claim_mode, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: r } if r == resource) {
+                            if mode.excludes(&other.effective_claim_mode()) {
                                 let issued = match &other.state {
                                     ReservationState::Released { issuance_id } => Some(issuance_id.clone()),
                                     _ => None,
