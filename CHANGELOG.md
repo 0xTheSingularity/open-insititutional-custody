@@ -6,6 +6,15 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Broadcaster adopts a released fee bump after a crash.**
+`Broadcaster::register_possibly_issued` on a family that already has a
+record now adopts another candidate the authority released (for example a
+Bitcoin fee bump whose issuance stopped before `submit` recorded it)
+without broadcasting it: the higher revision becomes current, the original
+stays watched, and calling it again changes nothing. A candidate the
+authority never released is `NotFound` (it was `Conflict`). Not audited;
+never use with real funds.
+
 **Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
 replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
 same inputs. The authority releases it beside the original

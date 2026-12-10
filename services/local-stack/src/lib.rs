@@ -82,6 +82,9 @@ pub struct Stack {
     /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
     /// bootstrapped before they were kept.
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
+    /// Asset hashes in the material enrollment the signers loaded at open.
+    /// A token enrolled later reaches the signers only after a restart.
+    signer_assets: std::collections::BTreeSet<Hash32>,
     _lock: File,
 }
 
@@ -283,6 +286,7 @@ impl Stack {
             Some(e) if e.enrollment_epoch > p.material_enrollment.enrollment_epoch => e,
             _ => p.material_enrollment.clone(),
         };
+        let signer_assets = enrolled.assets.clone();
         let roots = TrustRoots {
             authority_key_id: authority_key_id(),
             authority_pubkey: authority.verifying_key(),
@@ -581,6 +585,7 @@ impl Stack {
                 .verifying_key()
                 .to_bytes(),
             dev_admin,
+            signer_assets,
             _lock: lock,
         });
         if live && !initial {
@@ -598,7 +603,13 @@ impl Stack {
     /// signing share, approver private key, or optimistic local custody truth.
     /// `policy` is the policy in force now: the provisioned one until an
     /// admin-quorum policy proposal activates, then that one, so a console
-    /// policy editor builds on the current rules.
+    /// policy editor builds on the current rules. `signer_assets` lists the
+    /// asset IDs the running signers can sign for: the signers load the
+    /// material enrollment once at open, so a token enrolled since then is
+    /// missing until the stack restarts, and a console shows it as needing a
+    /// restart instead of offering a send.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop both_native_chains_survive_approval_and_pending_submission_process_death`.
     pub fn catalog(&self) -> Value {
         let p = &self.provisioned;
         let backend_limits = match p.network {
@@ -606,7 +617,24 @@ impl Stack {
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
-        json!({"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits})
+        // Registry assets the running signers can sign for; an enrolled token
+        // missing here needs a stack restart before it can be sent.
+        let signer_assets: Vec<AssetId> = self
+            .api
+            .credentials
+            .iter()
+            .find(|c| c.scopes.contains(&Scope::Read))
+            .and_then(|c| self.api.list_assets(c).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.asset)
+            .chain(p.assets.iter().cloned())
+            .filter(|a| oic_policy_kernel::asset_hash(a).is_ok_and(|h| self.signer_assets.contains(&h)))
+            .map(|a| a.asset_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits})
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {
