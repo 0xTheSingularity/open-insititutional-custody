@@ -249,6 +249,12 @@ async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> I
     for forbidden in ["secrets", "sealed", "sealing", "token", "signing_key"] {
         assert!(c.get(forbidden).is_none());
     }
+    // The signers loaded the provisioned enrollment, so they sign for both
+    // provisioned assets; a token enrolled later appears after a restart.
+    let provisioned: Vec<&Value> = c["assets"].as_array().unwrap().iter().map(|a| &a["asset_id"]).collect();
+    let signer: Vec<&Value> = c["signer_assets"].as_array().unwrap().iter().collect();
+    assert_eq!(signer.len(), 2, "{c}");
+    assert!(provisioned.iter().all(|id| signer.contains(id)), "{c}");
     assert_eq!(
         s.call("GET", "/local/v1/catalog", "invalid", None).await.0,
         StatusCode::UNAUTHORIZED
