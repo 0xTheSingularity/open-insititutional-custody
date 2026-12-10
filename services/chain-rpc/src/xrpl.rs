@@ -258,7 +258,8 @@ pub struct XrplRpcClient {
     cfg: XrplRpcConfig,
     /// Ledger index at which each transaction was last seen included, so a
     /// later "not found" must prove that ledger too. In memory: after a
-    /// restart only the last [`TX_SEARCH_LEDGERS`] are proven.
+    /// restart the broadcaster hands the stored inclusion back through
+    /// `note_inclusion`.
     seen: Mutex<BTreeMap<[u8; 32], u32>>,
 }
 
@@ -323,7 +324,7 @@ impl XrplRpcClient {
     /// (`exists: false` for an account the ledger does not have). The bundle
     /// is anchored at `commitment`'s view.
     pub fn build_evidence(&self, accounts: &[[u8; 20]], commitment: Commitment) -> OicResult<EvidenceBundle> {
-        let (validated, ledger, fresh_for) = self.validated_ledger()?;
+        let (validated, ledger, closed_at) = self.validated_ledger()?;
         let view = match commitment {
             Commitment::Finalized => validated.clone(),
             Commitment::Latest => self.latest_from(&validated)?,
@@ -332,7 +333,7 @@ impl XrplRpcClient {
         for a in accounts {
             items.insert(account_key(a), canon(&self.account(a, &validated)?)?);
         }
-        self.bundle(&view, commitment, items, fresh_for)
+        self.bundle(&view, commitment, items, closed_at)
     }
 
     /// XRP drops held by `account` at the latest validated ledger, 0 when
@@ -343,19 +344,13 @@ impl XrplRpcClient {
     }
 
     /// The validated ledger and its fee schedule, from `server_state` (drops).
-    /// `StaleEvidence` when that ledger closed more than
-    /// `EVIDENCE_MAX_STALENESS_SECONDS` ago (a node stuck on old history);
-    /// otherwise also the seconds it stays fresh, which bound the bundle's
-    /// `max_staleness_seconds` so evidence never outlives its ledger's window.
+    /// Also the ledger's close time in Unix seconds, from which [`Self::bundle`]
+    /// bounds the evidence's freshness window.
     fn validated_ledger(&self) -> OicResult<(View, LedgerEvidence, u64)> {
         let state = self.server_state()?;
         let v = &state["state"]["validated_ledger"];
         let closed_at = u64_field(v, "close_time")?.saturating_add(RIPPLE_EPOCH_OFFSET);
-        let age = wall_clock().0.saturating_sub(closed_at);
-        if age >= EVIDENCE_MAX_STALENESS_SECONDS {
-            return Err(self.rpc.err("server_state", format!("validated ledger closed {age}s ago")));
-        }
-        let fresh_for = EVIDENCE_MAX_STALENESS_SECONDS - age;
+
         let index = u32_field(v, "seq")?;
         let view = View { index, hash: hash_field(v, "hash")? };
         let ledger = LedgerEvidence {
@@ -364,7 +359,7 @@ impl XrplRpcClient {
             reserve_base_drops: u64_field(v, "reserve_base")?,
             reserve_increment_drops: u64_field(v, "reserve_inc")?,
         };
-        Ok((view, ledger, fresh_for))
+        Ok((view, ledger, closed_at))
     }
 
     fn header(&self, selector: Value) -> OicResult<(View, [u8; 32])> {
@@ -429,15 +424,27 @@ impl XrplRpcClient {
         Ok(items)
     }
 
-    fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>, fresh_for: u64) -> OicResult<EvidenceBundle> {
+    /// The bundle, observed now. It stays fresh only while the validated
+    /// ledger `closed_at` (Unix seconds) is younger than
+    /// `EVIDENCE_MAX_STALENESS_SECONDS`: the scope check accepts up to and
+    /// including `observed_at + max_staleness_seconds`, so that deadline is
+    /// set one second inside the ledger's window, measured from the same
+    /// timestamp as `observed_at`. `StaleEvidence` when the ledger is
+    /// already too old.
+    fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>, closed_at: u64) -> OicResult<EvidenceBundle> {
+        let observed_at = wall_clock();
+        let age = observed_at.0.saturating_sub(closed_at);
+        if age >= EVIDENCE_MAX_STALENESS_SECONDS {
+            return Err(self.rpc.err("server_state", format!("validated ledger closed {age}s ago")));
+        }
         Ok(EvidenceBundle {
             chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: u64::from(view.index), hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).into() },
             sources: vec![self.cfg.source_id.clone()],
             trust_level: self.cfg.trust_level,
-            observed_at: wall_clock(),
-            max_staleness_seconds: fresh_for,
+            observed_at,
+            max_staleness_seconds: EVIDENCE_MAX_STALENESS_SECONDS - age - 1,
             verifier_version: VERIFIER_VERSION.to_string(),
             items,
         })
@@ -547,18 +554,18 @@ impl ChainClient for XrplRpcClient {
     fn evidence_for_tx(&self, source: &EvidenceSourceId, tx: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
         self.check_source(source)?;
         let hash = tx_hash_from_display(tx.as_str())?;
-        let (validated, ledger, fresh_for) = self.validated_ledger()?;
+        let (validated, ledger, closed_at) = self.validated_ledger()?;
         let view = if commitment == Commitment::Finalized { validated } else { self.latest_from(&validated)? };
         let mut items = self.base_items(&ledger)?;
         items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
-        self.bundle(&view, commitment, items, fresh_for)
+        self.bundle(&view, commitment, items, closed_at)
     }
 
     /// For each candidate: its sender's account root at the validated
     /// ledger (sequence, for `prove_invalidation`) and its hash's status.
     fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
         self.check_source(source)?;
-        let (validated, ledger, fresh_for) = self.validated_ledger()?;
+        let (validated, ledger, closed_at) = self.validated_ledger()?;
         let view = if commitment == Commitment::Finalized { validated.clone() } else { self.latest_from(&validated)? };
         let mut items = self.base_items(&ledger)?;
         for c in candidates {
@@ -568,7 +575,7 @@ impl ChainClient for XrplRpcClient {
             let hash = tx_hash(bytes);
             items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
         }
-        self.bundle(&view, commitment, items, fresh_for)
+        self.bundle(&view, commitment, items, closed_at)
     }
 
     fn head(&self) -> StateReference {
@@ -577,6 +584,16 @@ impl ChainClient for XrplRpcClient {
 
     fn finalized(&self) -> StateReference {
         self.state_reference(Commitment::Finalized)
+    }
+
+    /// Remember the stored inclusion (the lowest one seen), so after a
+    /// restart "not found" still has to prove that ledger.
+    fn note_inclusion(&self, tx: &ChainTxId, state: &StateReference) {
+        if let (Ok(hash), Ok(index)) = (tx_hash_from_display(tx.as_str()), u32::try_from(state.height)) {
+            let mut seen = lock(&self.seen);
+            let at = seen.entry(hash).or_insert(index);
+            *at = (*at).min(index);
+        }
     }
 }
 
