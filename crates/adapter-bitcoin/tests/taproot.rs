@@ -152,6 +152,35 @@ fn p2tr_rbf_replacement_spends_the_same_inputs_at_a_higher_fee() {
     assert_ne!(a.txid(), b.txid());
 }
 
+/// `build_fee_replacement` on a P2TR spend keeps the inputs and destination,
+/// pays at least the incremental relay fee more, and the threshold-signed
+/// bump passes libbitcoinconsensus with taproot flags.
+#[test]
+fn p2tr_fee_bump_spends_the_same_inputs_at_a_higher_fee_and_passes_consensus() {
+    let fx = fixture_taproot();
+    let original = fx.build();
+    let mut ctx = fx.build_ctx();
+    ctx.candidate_id = CandidateId::unchecked("btc-tr-cand-r2");
+    ctx.candidate_revision = 2;
+    let bump = BitcoinAdapter.build_fee_replacement(&ctx, &original).unwrap();
+    let (a, b) = (Psbt::decode(original.native_unsigned_bytes.as_slice()).unwrap(), Psbt::decode(bump.native_unsigned_bytes.as_slice()).unwrap());
+    assert_eq!(a.tx.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), b.tx.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>());
+    assert!(b.tx.inputs.iter().all(|i| i.sequence == tx::SEQUENCE_RBF));
+    assert_eq!(a.tx.outputs[0], b.tx.outputs[0], "the destination output is unchanged");
+    let fee = |t: &Transaction| UTXO_A - t.outputs.iter().map(|o| o.value).sum::<u64>();
+    let scripts: Vec<&[u8]> = b.tx.outputs.iter().map(|o| o.script_pubkey.as_slice()).collect();
+    let vsize = max_vsize_taproot(b.tx.inputs.len(), &scripts);
+    // Key-path witnesses have a fixed size, so the rate rises with the fee.
+    assert!(fee(&b.tx) >= fee(&a.tx) + INCREMENTAL_RELAY_FEE_RATE * vsize, "{} -> {}", fee(&a.tx), fee(&b.tx));
+    assert_ne!(a.tx.txid(), b.tx.txid());
+    assert!(bump.signing_payloads.iter().all(|p| p.scheme_id == SCHEME_TAPROOT));
+
+    let signed = BitcoinAdapter.assemble_signed_transaction(&bump, &fx.key, &fx.sign(&bump)).unwrap();
+    BitcoinAdapter.verify_signed_transaction(&signed, &bump, &fx.key).unwrap();
+    let spent: Vec<(Vec<u8>, u64)> = b.inputs.iter().map(|i| { let u = i.witness_utxo.clone().unwrap(); (u.script_pubkey, u.value) }).collect();
+    consensus_verify_all(signed.signed_bytes.as_slice(), &spent).expect("libbitcoinconsensus accepts the P2TR bump");
+}
+
 #[test]
 fn p2tr_addresses_match_rust_bitcoin_on_every_network() {
     let fx = fixture_taproot();

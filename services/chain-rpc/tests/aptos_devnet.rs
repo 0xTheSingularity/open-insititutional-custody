@@ -161,17 +161,18 @@ fn aptos_devnet_binds_the_live_chain_id_and_reads_account_evidence() {
         a
     };
     let fresh: [u8; 32] = rand::random();
-    let ev = client.build_evidence(&[framework, fresh], Commitment::Latest).unwrap();
+    // Public nodes answer 429 or 503 now and then: retry those reads.
+    let ev = retry(60, || Ok(Some(client.build_evidence(&[framework, fresh], Commitment::Latest)?)));
     AptosAdapter.identify_network(&profile, &ev).expect("the adapter accepts the live binding");
     assert_eq!(ev.items["chain_id"].0, vec![client.chain_id()]);
     let unused: AccountEvidence = get_canonical(&ev, &account_key(&fresh)).expect("the node reports a stateless default");
     assert_eq!((unused.sequence_number, unused.authentication_key.0), (0, fresh.to_vec()), "an unused account is sequence 0 with its address as key");
-    let fin = client.build_evidence(&[], Commitment::Finalized).unwrap();
+    let fin = retry(60, || Ok(Some(client.build_evidence(&[], Commitment::Finalized)?)));
     assert_eq!(fin.state.commitment, "finalized");
     assert!(fin.state.height >= ev.state.height, "committed versions only grow");
     let tip = BlockSource::finalized(&client);
     assert!(tip.height > 0 && tip.hash.0.len() == 32, "{tip:?}");
-    assert_eq!(client.block(tip.height).unwrap().state.hash, tip.hash, "the indexed tip is a fetchable block");
+    assert_eq!(retry(60, || Ok(Some(client.block(tip.height)?))).state.hash, tip.hash, "the indexed tip is a fetchable block");
 
     // A testnet config pointed at the devnet fullnode is refused.
     let mut wrong = AptosRpcConfig::public(AptosNetwork::Testnet);
@@ -194,6 +195,7 @@ fn tick(clock: &SimClock) {
 /// Retry `f` every 10 s while it fails with `StaleEvidence` (the indexer
 /// has not caught up, a head moved), up to `secs`. Ten seconds keeps the
 /// run inside the anonymous quota of 40 000 compute units per 5 minutes.
+/// No attempt starts after the deadline; one already running is not cut short.
 fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -203,8 +205,10 @@ fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
             Err(e) if e.code == ErrorCode::StaleEvidence => eprintln!("retrying: {}", e.detail),
             Err(e) => panic!("{e}"),
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out after {secs}s");
+        std::thread::sleep(left.min(Duration::from_secs(10)));
         assert!(Instant::now() < deadline, "timed out after {secs}s");
-        std::thread::sleep(Duration::from_secs(10));
     }
 }
 

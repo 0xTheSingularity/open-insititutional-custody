@@ -40,8 +40,11 @@
 //!   indexer has no transaction hashes, so each matching transaction costs
 //!   one REST call, and the anonymous quotas (fullnode: 40 000 compute
 //!   units per 5 minutes per IP; the indexer answers 429 too) do not allow
-//!   reading every devnet block. It makes one indexer request per 98
-//!   blocks. Its head is the newest block both indexer processors it reads
+//!   reading every devnet block. Each batch of 98 blocks costs one
+//!   indexer request and one REST call (the indexer's block hash is checked
+//!   against the fullnode's) when no watched address is active; a batch
+//!   with watched activity adds one indexer request per 100 activity rows
+//!   and one REST call per matching transaction. Its head is the newest block both indexer processors it reads
 //!   have finished, reused for 5 seconds.
 //! * Effects are native APT only (coin `AptosCoin` and fungible asset `0xa`);
 //!   see [`transaction_effects`].
@@ -257,7 +260,8 @@ pub struct AptosRpcClient {
     http: Http,
     cfg: AptosRpcConfig,
     chain_id: u8,
-    watched: Mutex<BTreeSet<[u8; 32]>>,
+    /// Watched addresses and a generation that `watch` bumps.
+    watched: Mutex<(u64, BTreeSet<[u8; 32]>)>,
     blocks: Mutex<BTreeMap<u64, IndexedBlock>>,
     tip: Mutex<Option<(Instant, u64, [u8; 32])>>,
 }
@@ -274,6 +278,7 @@ impl AptosRpcClient {
             require_enabled(aptos_network_class(APTOS_MAINNET_CHAIN_ID), cfg.mainnet_enabled, cfg.network.network_id())?;
         }
         let http = reqwest::blocking::Client::builder()
+            .referer(false)
             .timeout(cfg.timeout)
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -285,7 +290,7 @@ impl AptosRpcClient {
         if !cfg.network.accepts_chain_id(chain_id) {
             return Err(OicError::scope(format!("endpoint serves Aptos chain id {chain_id}, not {}", cfg.network.network_id())));
         }
-        Ok(AptosRpcClient { http, cfg, chain_id, watched: Mutex::new(BTreeSet::new()), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
+        Ok(AptosRpcClient { http, cfg, chain_id, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
     }
 
     /// The chain id read at connect.
@@ -315,7 +320,9 @@ impl AptosRpcClient {
     /// Report effects of transactions touching `address` from now on.
     /// Clears blocks fetched before, so a later `block` call sees it.
     pub fn watch(&self, address: [u8; 32]) {
-        lock(&self.watched).insert(address);
+        let mut w = lock(&self.watched);
+        w.0 += 1;
+        w.1.insert(address);
         lock(&self.blocks).clear();
     }
 
@@ -343,6 +350,13 @@ impl AptosRpcClient {
     /// The newest committed version, its block hash and ledger time.
     fn view(&self) -> OicResult<View> {
         let info = self.http.need("")?;
+        let chain_id = u64_field(&info, "chain_id")?;
+        if chain_id != u64::from(self.chain_id) {
+            return Err(OicError::scope(format!(
+                "endpoint now serves Aptos chain id {chain_id}, not the bound {}: reconnect and enroll the new profile",
+                self.chain_id
+            )));
+        }
         let version = u64_field(&info, "ledger_version")?;
         let block = self.http.need(&format!("/blocks/by_version/{version}"))?;
         Ok(View { version, hash: hash_field(&block, "block_hash")?, timestamp_secs: u64_field(&info, "ledger_timestamp")? / 1_000_000 })
@@ -427,7 +441,14 @@ impl AptosRpcClient {
             }
         }
         let (height, hash) = self.read_indexed_tip()?;
-        *lock(&self.tip) = Some((Instant::now(), height, hash));
+        let mut tip = lock(&self.tip);
+        // A slower concurrent read must not replace a newer tip.
+        if let Some((_, h, cached)) = *tip {
+            if h > height {
+                return Ok((h, cached));
+            }
+        }
+        *tip = Some((Instant::now(), height, hash));
         Ok((height, hash))
     }
 
@@ -467,13 +488,16 @@ impl AptosRpcClient {
     /// names the sponsor in `gas_fee_payer_address`). One indexer request
     /// per batch, more only when a watched address appears or a page fills,
     /// then one REST call per such transaction for its hash.
-    fn fetch_blocks(&self, from: u64) -> OicResult<Vec<IndexedBlock>> {
+    fn fetch_blocks(&self, from: u64) -> OicResult<(u64, Vec<IndexedBlock>)> {
         let (tip, _) = self.indexed_tip()?;
         if from > tip {
             return Err(OicError::stale_evidence(format!("block {from} is above the indexed tip {tip}")));
         }
         let to = tip.min(from + BLOCK_BATCH - 1);
-        let watched: Vec<String> = lock(&self.watched).iter().map(addr).collect();
+        let (generation, watched) = {
+            let w = lock(&self.watched);
+            (w.0, w.1.iter().map(addr).collect::<Vec<String>>())
+        };
         let touched = format!(
             "fungible_asset_activities(where: {{_or: [{{owner_address: {{_in: $a}}}}, {{gas_fee_payer_address: {{_in: $a}}}}], block_height: {{_gte: $from, _lte: $to}}}}, \
              distinct_on: transaction_version, order_by: {{transaction_version: asc}}, limit: {PAGE}, offset: $offset) {{ transaction_version }}"
@@ -487,8 +511,13 @@ impl AptosRpcClient {
             vars.clone(),
         )?;
         let mut meta = BTreeMap::new();
-        for r in d["block_metadata_transactions"].as_array().into_iter().flatten() {
-            meta.insert(u64_field(r, "block_height")?, (u64_field(r, "version")?, hash_field(r, "id")?));
+        for r in rows(&d, "block_metadata_transactions")? {
+            meta.insert(u64_field(&r, "block_height")?, (u64_field(&r, "version")?, hash_field(&r, "id")?));
+        }
+        // Block 0 holds the genesis transaction and has no metadata row.
+        if from <= 1 && !meta.contains_key(&0) {
+            let genesis = self.http.need("/blocks/by_height/0")?;
+            meta.insert(0, (u64_field(&genesis, "first_version")?, hash_field(&genesis, "block_hash")?));
         }
         // Block `to + 1` bounds the batch's last version; at the tip it may
         // not be indexed yet, so stop one block earlier.
@@ -498,7 +527,12 @@ impl AptosRpcClient {
                 return Err(OicError::stale_evidence(format!("indexer is missing block {h}")));
             }
         }
-        let first = d["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
+        // The indexer must serve the fullnode's chain: one hash per batch.
+        let anchor = self.http.need(&format!("/blocks/by_height/{to}"))?;
+        if hash_field(&anchor, "block_hash")? != meta[&to].1 {
+            return Err(OicError::scope(format!("the indexer's block {to} is not the fullnode's: they serve different chains")));
+        }
+        let first = rows(&d, "fungible_asset_activities")?;
         let touched = self.pages(&format!("query($from: bigint, $to: bigint, $a: [String!], $offset: Int) {{ {touched} }}"), vars, Some(first))?;
         // Versions of blocks `from..=to`: from the first block's metadata
         // transaction up to, not including, block `to + 1`'s.
@@ -521,14 +555,15 @@ impl AptosRpcClient {
             let height = meta.range(from..=to).rev().find(|(_, (v, _))| *v <= version).map(|(h, _)| *h).expect("version is within the batch");
             by_block.entry(height).or_default().extend(transaction_effects(&t, &activities)?);
         }
-        Ok((from..=to)
+        let blocks = (from..=to)
             .map(|h| IndexedBlock {
                 state: StateReference { height: h, hash: Bytes(meta[&h].1.to_vec()), commitment: COMMITMENT_LATEST.into() },
                 parent_hash: Bytes(if h == 0 { vec![0; 32] } else { meta[&(h - 1)].1.to_vec() }),
                 effects: by_block.remove(&h).unwrap_or_default(),
                 approvals: Vec::new(),
             })
-            .collect())
+            .collect();
+        Ok((generation, blocks))
     }
 
     /// Every row of the one `fungible_asset_activities` selection in
@@ -536,18 +571,18 @@ impl AptosRpcClient {
     /// next sync repeats. `first` is the page at offset 0 when the caller
     /// already has it.
     fn pages(&self, query: &str, mut vars: Value, first: Option<Vec<Value>>) -> OicResult<Vec<Value>> {
-        let mut rows = match first {
+        let mut all = match first {
             Some(rows) => rows,
-            None => self.http.graphql(query, vars.clone())?["fungible_asset_activities"].as_array().cloned().unwrap_or_default(),
+            None => rows(&self.http.graphql(query, vars.clone())?, "fungible_asset_activities")?,
         };
-        let mut last = rows.len();
+        let mut last = all.len();
         while last == PAGE {
-            vars["offset"] = json!(rows.len());
-            let page = self.http.graphql(query, vars.clone())?["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
+            vars["offset"] = json!(all.len());
+            let page = rows(&self.http.graphql(query, vars.clone())?, "fungible_asset_activities")?;
             last = page.len();
-            rows.extend(page);
+            all.extend(page);
         }
-        Ok(rows)
+        Ok(all)
     }
 
     /// Every fungible asset activity of each of `versions`, in event order.
@@ -676,12 +711,21 @@ impl BlockSource for AptosRpcClient {
         if let Some(b) = lock(&self.blocks).get(&height) {
             return Ok(b.clone());
         }
-        let fetched = self.fetch_blocks(height)?;
-        let mut cache = lock(&self.blocks);
-        for b in fetched {
-            cache.insert(b.state.height, b);
+        loop {
+            let (generation, fetched) = self.fetch_blocks(height)?;
+            // Hold the watch lock while publishing, so a `watch` cannot slip
+            // between the check and the insert; a batch read with an older
+            // watch set is read again.
+            let w = lock(&self.watched);
+            if w.0 != generation {
+                continue;
+            }
+            let mut cache = lock(&self.blocks);
+            for b in fetched {
+                cache.insert(b.state.height, b);
+            }
+            return cache.get(&height).cloned().ok_or_else(|| OicError::stale_evidence(format!("block {height} was not fetched")));
         }
-        cache.get(&height).cloned().ok_or_else(|| OicError::stale_evidence(format!("block {height} was not fetched")))
     }
 
     /// Octas of APT held by `address` at the last version of block
@@ -795,6 +839,13 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
         effects.push(leg(2 + i as u32, *o, sender.to_vec(), net[o], DiscoveryMechanism::AptosFungibleAssetEvent, EffectKind::Transfer));
     }
     Ok(effects)
+}
+
+/// The list `key` of an indexer answer; `StaleEvidence` when it is missing
+/// or not a list (an empty list is valid), so a malformed page never reads
+/// as "no activity".
+fn rows(d: &Value, key: &str) -> OicResult<Vec<Value>> {
+    d[key].as_array().cloned().ok_or_else(|| OicError::stale_evidence(format!("indexer answer has no `{key}` list")))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
