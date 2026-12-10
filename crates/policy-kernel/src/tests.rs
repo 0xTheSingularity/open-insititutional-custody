@@ -53,7 +53,7 @@ fn rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
     }
 }
 
@@ -73,7 +73,7 @@ fn permissive_rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
     }
 }
 
@@ -91,6 +91,7 @@ impl Fx {
             allowlist_version: 7,
             activation_epoch: Epoch(3),
             privilege_expansion_delay_seconds: 0,
+            screening: vec![],
             administrative_signatures: vec![],
         };
         let intent = Intent {
@@ -1092,4 +1093,80 @@ proptest! {
             prop_assert!(fx.policy.denied_destinations.is_empty());
         }
     }
+}
+
+/// Move every network-bound input onto `network` with `recipient` as the
+/// destination address, so one test covers each chain family.
+fn on_chain(fx: &mut Fx, network: &str, recipient: Vec<u8>) {
+    let n = NetworkId::unchecked(network);
+    fx.asset.network_id = n.clone();
+    fx.destination.network_id = n.clone();
+    fx.destination.address = Bytes(recipient.clone());
+    fx.evidence.network_id = n.clone();
+    let DecodedOperation::DirectTransfer { network_id, recipient: r, .. } = &mut fx.verified.decoded;
+    *network_id = n;
+    *r = Bytes(recipient);
+}
+
+/// The screening deny-list refuses by chain-native bytes on the right
+/// network, for Bitcoin, EVM and Solana destinations alike, and only for the
+/// screened vault.
+#[test]
+fn screening_denied_address_denies_on_every_chain() {
+    for (network, address) in [("btc-signet", vec![0x00, 0x14, 0x11, 0x22]), ("evm-sepolia", vec![0xbb; 20]), ("sol-devnet", vec![0x5e; 32])] {
+        let mut fx = Fx::new();
+        on_chain(&mut fx, network, address.clone());
+        assert!(allowed(&fx.eval()), "{network}: {:?}", fx.eval());
+        let entry = |network: &str, address: Vec<u8>| ScreenedAddress { network_id: NetworkId::unchecked(network), address: Bytes(address) };
+        fx.policy.screening = vec![VaultScreening {
+            vault_id: VaultId::unchecked("vault-ops"),
+            denied_addresses: vec![entry("other-net", address.clone()), entry(network, vec![0x01])],
+            providers: vec![],
+        }];
+        assert!(allowed(&fx.eval()), "same bytes on another network or another address must not deny: {:?}", fx.eval());
+        fx.policy.screening[0].denied_addresses.push(entry(network, address.clone()));
+        assert!(denied_with(&fx.eval(), &ReasonCode::ScreeningDeniedAddress), "{network}: {:?}", fx.eval());
+        fx.policy.screening[0].vault_id = VaultId::unchecked("vault-other");
+        assert!(allowed(&fx.eval()), "a deny-list of another vault must not apply: {:?}", fx.eval());
+    }
+    // Empty screening is not encoded, so policies written before it hash the same.
+    let encoded = oic_canonical_encoding::canonical_bytes(&PolicyBundleUnsigned::from(&Fx::new().policy)).unwrap();
+    assert!(!encoded.windows(9).any(|w| w == b"screening"));
+}
+
+/// A rule with a co-signer needs a valid `Automated` grant from exactly that
+/// credential on top of the human quorum; the co-signer never counts toward
+/// the quorum, and a grant from another automated credential does not
+/// satisfy it.
+#[test]
+fn cosigner_grant_is_required_and_never_counts_toward_quorum() {
+    let mut fx = Fx::new();
+    fx.policy.rules[0].cosigner = Some(CredentialId::unchecked("cred-cosigner"));
+    let missing = |d: &Decision| matches!(d, Decision::RequireApprovals { reasons, .. } if reasons.contains(&ReasonCode::CosignerApprovalMissing));
+    assert!(missing(&fx.eval()), "two humans without the co-signer must not allow: {:?}", fx.eval());
+    fx.grants.push(fx.grant("g-other", "cred-robot", ApprovalRole::Automated));
+    assert!(missing(&fx.eval()), "another automated credential is not the co-signer: {:?}", fx.eval());
+    fx.grants.push(fx.grant("g-cosign", "cred-cosigner", ApprovalRole::TreasuryApprover));
+    assert!(missing(&fx.eval()), "the co-signer must sign with role Automated: {:?}", fx.eval());
+    fx.grants.pop();
+    fx.grants.push(fx.grant("g-cosign", "cred-cosigner", ApprovalRole::Automated));
+    assert!(allowed(&fx.eval()), "{:?}", fx.eval());
+    fx.grants.retain(|g| g.body.approver_credential_id.as_str() != "cred-bob");
+    assert!(
+        matches!(fx.eval(), Decision::RequireApprovals { required: 2, satisfied: 1, ref reasons, .. } if !reasons.contains(&ReasonCode::CosignerApprovalMissing)),
+        "the co-signer does not stand in for a human approver: {:?}",
+        fx.eval()
+    );
+    // A rule needing no humans still needs the co-signer.
+    let mut auto = Fx::new();
+    auto.policy.rules[0].required_approvals = 0;
+    auto.policy.rules[0].approval_roles = vec![ApprovalRole::Automated];
+    auto.policy.rules[0].cosigner = Some(CredentialId::unchecked("cred-cosigner"));
+    auto.grants.clear();
+    assert!(missing(&auto.eval()), "{:?}", auto.eval());
+    auto.grants.push(auto.grant("g-cosign", "cred-cosigner", ApprovalRole::Automated));
+    assert!(allowed(&auto.eval()), "{:?}", auto.eval());
+    // No co-signer is not encoded, so policies written before it hash the same.
+    let encoded = oic_canonical_encoding::canonical_bytes(&Fx::new().policy.rules[0]).unwrap();
+    assert!(!encoded.windows(8).any(|w| w == b"cosigner"));
 }

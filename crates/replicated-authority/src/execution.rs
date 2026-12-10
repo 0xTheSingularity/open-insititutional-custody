@@ -245,6 +245,13 @@ impl Executor {
                         AuthorityCommand::Reserve { .. } | AuthorityCommand::RecordObservation { .. } | AuthorityCommand::RecordSignature { .. } => {
                             return Err(OicError::invalid_request("D2 requires independently verifiable native evidence"));
                         }
+                        // A screening or co-signer verdict carries no signature a
+                        // replica can check, so a proposer could fabricate a Pass
+                        // or a final Fail. Screened vaults therefore fail closed
+                        // under D2; a co-signer's signed grant still applies.
+                        AuthorityCommand::RecordCheck { .. } => {
+                            return Err(OicError::invalid_request("D2 does not accept unauthenticated pre-sign check verdicts"));
+                        }
                         AuthorityCommand::Release { request } => {
                             let record = state.authority.reservations.get(&request.reservation_id)
                                 .ok_or_else(|| OicError::new(ErrorCode::NotFound, "reservation absent"))?;

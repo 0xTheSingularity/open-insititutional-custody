@@ -28,6 +28,9 @@ pub(crate) fn approver() -> CredentialId {
 pub(crate) fn administrator() -> CredentialId {
     CredentialId::unchecked("local-administrator")
 }
+pub(crate) fn auditor() -> CredentialId {
+    CredentialId::unchecked("local-auditor")
+}
 pub(crate) fn authority_key_id() -> KeyId {
     KeyId::unchecked("local-d1-authority")
 }
@@ -54,6 +57,11 @@ pub(crate) struct Secrets {
     /// administrator credential, never an empty token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub administrator: Option<String>,
+    /// Bearer for the read and audit API scopes (`auditor.json`): event
+    /// replay, audit export and webhook subscriptions. Absent in installs
+    /// bootstrapped before it existed; they get no auditor credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auditor: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -168,6 +176,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         approval: bearer(),
         operator: bearer(),
         administrator: Some(bearer()),
+        auditor: Some(bearer()),
     };
     let admin_keys: Vec<_> = (1..=3)
         .map(|i| {
@@ -300,7 +309,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+            allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
         })
         .collect();
     let mut policy = PolicyBundle {
@@ -315,6 +324,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(&admin_keys, policy_hash(&policy)?);
@@ -384,6 +394,12 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         write_new(
             &handoff.join("administrator.json"),
             &json!({"token":token,"credential_id":administrator(),"scopes":["read","administer","recover"]}),
+        )?;
+    }
+    if let Some(token) = &secrets.auditor {
+        write_new(
+            &handoff.join("auditor.json"),
+            &json!({"token":token,"credential_id":auditor(),"scopes":["read","audit"]}),
         )?;
     }
     write_new(

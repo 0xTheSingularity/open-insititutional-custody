@@ -116,6 +116,7 @@ fn api(
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
         users: None,
+        checks: PreSignChecks::default(),
     })
 }
 
