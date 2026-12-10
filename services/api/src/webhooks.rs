@@ -96,21 +96,24 @@ pub fn event_kind_name(kind: &LifecycleEventKind) -> String {
     }
 }
 
-fn valid_url(url: &str) -> bool {
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        let loopback = ["127.0.0.1", "localhost", "[::1]"]
-            .iter()
-            .any(|h| r.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
-        if !loopback {
-            return false;
-        }
-        r
-    } else {
+/// `https://` to any host, or `http://` only to `localhost`, `127.0.0.1` or
+/// `[::1]`, judged on the parsed host; userinfo (`user:pass@`) is refused so
+/// it cannot disguise a remote host as loopback.
+///
+/// Verify: `cargo test -p oic-service-api --test checks endpoints_come_from_environment_variables`.
+pub(crate) fn valid_url(url: &str) -> bool {
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
-    };
-    !rest.is_empty() && url.len() <= 2048 && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match (parsed.scheme(), parsed.host_str()) {
+        ("https", Some(host)) => !host.is_empty(),
+        ("http", Some(host)) => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    }
 }
 
 impl<S: AuthorityStore> Api<S> {

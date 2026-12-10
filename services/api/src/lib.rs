@@ -31,11 +31,13 @@
 //! (`evm_http_approval_native_signature_execution_and_restart`,
 //! `solana_http_approval_frost_execution_and_rent_budget`, the lost-ack,
 //! racing and recovery cases) and `tests/governance.rs`.
+mod checks;
 mod governance;
 mod http;
 mod store;
 mod users;
 mod webhooks;
+pub use checks::*;
 pub use governance::*;
 pub use users::*;
 pub use http::router;
@@ -98,6 +100,14 @@ pub enum Scope {
     Reconcile,
     /// Freeze vaults and propose key ceremonies.
     Recover,
+    /// Name a signed-in team member as an intent's proposer instead of this
+    /// credential. Only a gateway that authenticates its own members, such
+    /// as the console, holds it, and only beside `Propose`. The authority
+    /// then refuses that member's own approval by person id, so a member who
+    /// proposed cannot approve. Grants no route by itself.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
+    ProposeForMembers,
     /// Enroll super wallet users and run their lifecycle (`/v1/users*`
     /// writes, `GET /v1/user-networks/{key}`), held on every vault, without
     /// `administer`'s configuration powers. Give it to a console's server
@@ -223,6 +233,10 @@ pub struct Api<S: AuthorityStore> {
     /// every `/v1/users` route (`UnsupportedCapability`). Give the same desk
     /// to the coordinator with `SigningCoordinator::with_user_endpoints`.
     pub users: Option<Arc<UserDesk>>,
+    /// Screening providers and co-signer callbacks (see [`PreSignChecks`]).
+    /// `PreSignChecks::default()` configures none, so a screened vault or a
+    /// rule with a co-signer fails closed.
+    pub checks: PreSignChecks,
 }
 
 /// Construct a not-found error for an absent catalog or operation record.
@@ -328,12 +342,16 @@ impl<S: AuthorityStore> Api<S> {
         idempotency_key: &str,
     ) -> OicResult<IntentRecord> {
         self.authorize(principal, &intent.vault_id, Scope::Propose)?;
+        // Naming someone else as proposer needs `propose_for_members` in the
+        // active roster, not only in a retained copy of the principal.
+        let names_other = intent.proposer_credential_id != principal.credential_id;
+        let may_name_other = names_other && self.authorize(principal, &intent.vault_id, Scope::ProposeForMembers).is_ok();
         let authority = self.coordinator.authority();
         if intent.schema_version != 1
             || IntentId::new(intent.intent_id.to_string()).is_none()
             || intent.institution_id != authority.config().institution_id
             || intent.environment_id != authority.config().environment_id
-            || intent.proposer_credential_id != principal.credential_id
+            || (names_other && !may_name_other)
             || intent.external_reference.trim().is_empty()
             || idempotency_key.is_empty()
             || idempotency_key.len() > 128
@@ -357,6 +375,9 @@ impl<S: AuthorityStore> Api<S> {
                     ));
                 }
                 self.publish_operation(&existing)?;
+                // A replay reports the same screening result as the first
+                // create, and retries a screening that did not complete.
+                self.screen(&existing)?;
                 return Ok(existing);
             }
             Err(e) if e.code == ErrorCode::NotFound => (),
@@ -373,6 +394,9 @@ impl<S: AuthorityStore> Api<S> {
             last_error: None,
         })?;
         self.publish_operation(&record)?;
+        // Pre-sign screening; a refusal is recorded at the authority and
+        // returned, and the stored intent can then never be approved.
+        self.screen(&record)?;
         Ok(record)
     }
 
@@ -514,6 +538,27 @@ impl<S: AuthorityStore> Api<S> {
                 "grant does not belong to this approver and intent",
             ));
         }
+        self.record_grant(old, grant)
+    }
+
+    /// Verify `grant` against enrollment, record it at the authority (ordered
+    /// approvals) and in the API store. Shared by human approvals and the
+    /// co-signer callback; the caller checks who may submit the grant.
+    pub(crate) fn record_grant(&self, old: IntentRecord, grant: ApprovalGrant) -> OicResult<IntentRecord> {
+        let id = &old.intent.intent_id;
+        if old.dispatch != DispatchState::Ready {
+            return Err(OicError::resource_conflict(
+                "intent is no longer accepting approvals",
+            ));
+        }
+        if grant.body.intent_id != *id
+            || grant.body.intent_hash != intent_hash(&old.intent)?
+            || grant.body.institution_id != old.intent.institution_id
+            || grant.body.environment_id != old.intent.environment_id
+            || grant.body.vault_id != old.intent.vault_id
+        {
+            return Err(OicError::scope("grant does not belong to this intent"));
+        }
         let authority = self.coordinator.authority();
         let enrolled = authority.approval_credentials()?;
         verify_grant(
@@ -600,44 +645,45 @@ impl<S: AuthorityStore> Api<S> {
                 "dispatch may have reached signers; inspect the operation, do not create a replacement payment",
             ));
         }
-        let policy = &old.built.package.policy;
         let authority = self.coordinator.authority();
-        let assets: Vec<_> = old
-            .built
-            .verified
-            .claims
-            .asset_outflows
-            .iter()
-            .map(|o| o.asset_id.clone())
-            .collect();
-        let mut fee_networks: Vec<_> = old
-            .built
-            .verified
-            .claims
-            .native_fees
-            .iter()
-            .map(|f| f.network_id.clone())
-            .chain([old.built.package.asset.network_id.clone()])
-            .collect();
-        fee_networks.sort();
-        fee_networks.dedup();
-        let exposure = authority.policy_exposure_view(
-            &old.intent.vault_id,
-            policy,
-            &assets,
-            &fee_networks,
-            self.clock.now(),
-        )?;
-        let enrolled = authority.approval_credentials()?;
-        let evaluation = builder::evaluate(
-            &old.built,
-            policy,
-            authority.current_policy()?.0,
-            &old.approvals,
-            enrolled.as_deref().unwrap_or(&self.approvers),
-            &exposure,
-            self.clock.now(),
-        )?;
+        let evaluate = |record: &IntentRecord| -> OicResult<builder::Evaluation> {
+            let policy = &record.built.package.policy;
+            let claims = &record.built.verified.claims;
+            let assets: Vec<_> = claims.asset_outflows.iter().map(|o| o.asset_id.clone()).collect();
+            let mut fee_networks: Vec<_> = claims
+                .native_fees
+                .iter()
+                .map(|f| f.network_id.clone())
+                .chain([record.built.package.asset.network_id.clone()])
+                .collect();
+            fee_networks.sort();
+            fee_networks.dedup();
+            let exposure = authority.policy_exposure_view(&record.intent.vault_id, policy, &assets, &fee_networks, self.clock.now())?;
+            let enrolled = authority.approval_credentials()?;
+            builder::evaluate(
+                &record.built,
+                policy,
+                authority.current_policy()?.0,
+                &record.approvals,
+                enrolled.as_deref().unwrap_or(&self.approvers),
+                &exposure,
+                self.clock.now(),
+            )
+        };
+        let mut old = old;
+        let mut evaluation = evaluate(&old)?;
+        // A rule's co-signer is asked only once the human quorum is complete
+        // and its grant is all that is missing; without that grant the
+        // kernel, the authority and every signer refuse.
+        if let oic_policy_kernel::Decision::RequireApprovals { reasons, .. } = &evaluation.decision {
+            if reasons.contains(&oic_policy_kernel::ReasonCode::CosignerApprovalMissing)
+                && !reasons.contains(&oic_policy_kernel::ReasonCode::InsufficientApprovals)
+            {
+                old = self.cosign(old)?;
+                evaluation = evaluate(&old)?;
+            }
+        }
+        let policy = &old.built.package.policy;
         match &evaluation.decision {
             oic_policy_kernel::Decision::Allow { .. } => (),
             oic_policy_kernel::Decision::RequireApprovals { .. } => {

@@ -1,10 +1,11 @@
-# Super wallet user share (FROST Ed25519)
+# Super wallet user share (FROST Ed25519 and BIP340)
 
 > **Not audited; never use with real funds.** The ad-hoc FROST key packages
 > used here are new usage of FROST, outside the RFC 9591 analysis, and the
 > sealed backup deal is a new construction. A specialist cryptography review
 > by Naman, the named reviewer, of this code and of the exact
-> `frost-ed25519` release comes before any funded use.
+> `frost-ed25519` and `frost-secp256k1-tr` releases comes before any funded
+> use.
 
 ## What it is for
 
@@ -20,9 +21,12 @@ X_u = A_u + X_net + tau_u*G
 - `tau_u` is a public tweak.
 
 The validators cannot sign for `X_u` without the user, and the user cannot
-sign without `t` validators. This document covers FROST Ed25519 (Solana).
-Threshold ECDSA is being added in another thread and reuses the same user
-party and per-user key id. BIP340 is out of scope.
+sign without `t` validators. This document covers FROST Ed25519 (Solana)
+and FROST BIP340 (Bitcoin Taproot, section
+[BIP340 (Bitcoin Taproot)](#bip340-bitcoin-taproot)). Threshold ECDSA
+(EVM, Bitcoin P2WPKH) is in
+[super-wallet-ecdsa-user-share.md](super-wallet-ecdsa-user-share.md) and
+reuses the same user party and per-user key id.
 
 The design input is ETO's draft RFC, section "1. Super wallet keys". That
 draft is not approved, and it is not part of this repository.
@@ -178,6 +182,91 @@ The full flow runs in
     and then recover unopposed. A rogue agent can at worst block recovery
     and freeze the wallet; it cannot sign. The
     change applies at once; it does not wait for the backup delay.
+
+## BIP340 (Bitcoin Taproot)
+
+Not audited; never use with real funds. Mainnet stays refused by
+configuration (`oic_adapter_bitcoin::network::chain_profile` with
+`mainnet_enabled = false`).
+
+The same user share runs on a **separate** BIP340 network key in
+`crates/crypto-provider-frost-secp256k1-tr` (`FrostTaprootProvider`, backend
+id `frost-secp256k1-tr`, over the pinned `frost-secp256k1-tr` 2.2.0). BIP340
+advises against one key for two schemes, so this key is never the ECDSA or
+Ed25519 network key: run its own DKG under its own `KeyId`. The provider
+and user-share code is the Ed25519 code: both crates compile
+`crates/crypto-provider-frost/src` against their own `suite` module (curve
+arithmetic, encodings, chain key and ad-hoc package hooks), so every step
+above applies unchanged. Only these differ:
+
+- **Curve id.** `c = "secp256k1/bip340"` in every `H_c`, so a BIP340 `a_u`
+  and `tau_u` differ from the Ed25519 and ECDSA ones derived from the same
+  share secret. Scalars are 32-byte big-endian; points 33-byte compressed
+  SEC1.
+- **Registration.** The proof of knowledge is a BIP340 signature by `a_u`
+  over `lp("SW/register/v1") || lp(c) || lp(root_id) || lp(A_u)`.
+- **Even Y and the key-path tweak.** `X_u = A_u + X_net + tau_u*G` is a full
+  point; its x coordinate is the BIP341 internal key. Each user session
+  moves its ad-hoc packages to the even-Y point and adds
+  `t = hash_TapTweak(x(X_u))` (no script tree) with `frost-secp256k1-tr`'s
+  own `Tweak` (`suite::adhoc_packages`), so user + any `t` validators sign
+  for the output key `Q = even(X_u) + t*G`.
+- **Address.** `UserKeyView::address_public_key()` returns the 32-byte
+  x-only `x(Q)`; `user_share::p2tr_script(&view)` is `OP_1 <x(Q)>`, shown
+  as `tb1p...` on signet and testnet4 (`bc1p...` on mainnet, refused while
+  `mainnet_enabled` is off). Rotation, committee resharing, escrow and
+  backup recovery keep `X_u`, so `Q` and the address stay byte-identical.
+- **Spending.** Enrol `user_key_descriptor(network, user, view.address_public_key())`
+  with `oic-adapter-bitcoin`: the key scheme `SchnorrBip340` picks a
+  `rawtr(<x(Q)>)` wallet (profile version `psbt-v0-p2tr`), whose payloads
+  are BIP341 key-path `SIGHASH_DEFAULT` digests. `assemble_signed_transaction`
+  checks the 64-byte BIP340 signature and puts it alone in the witness.
+  Fees: `max_vsize_taproot`; RBF works as for P2WPKH (same inputs, higher
+  fee, `SEQUENCE_RBF`).
+
+How to run it, in order (each step is a test in
+`crates/crypto-provider-frost-secp256k1-tr/tests/taproot.rs`):
+
+1. `run_dkg` on the validators with the BIP340 ceremony; `set_identity_key`
+   and `set_peer_identity` as above.
+2. `UserShareKey::derive(&root_id, &secret)`, then `register_user` on every
+   validator with `key.register(&root_id, rng)`.
+3. `FrostTaprootUserSigner::new(key, view, rng)`; per payload, the session
+   steps of step 5 above with `USER_PROTOCOL_VERSION`
+   (`frost-secp256k1-tr-user/1`).
+4. Pass the signature to `BitcoinAdapter.assemble_signed_transaction` and
+   broadcast the result.
+
+| ETO AC | Test | Shows |
+|---|---|---|
+| AC1 | `ac01_same_share_secret_gives_the_same_p2tr_address` | the re-derived share gives the same `X_u`, `Q` and `tb1p` address, recomputed with `sha2`, `k256` and rust-bitcoin's `tap_tweak`; the share signs a spend from it |
+| AC3 | `ac03_registration_without_a_proof_of_knowledge_is_rejected` | a rogue point and a missing proof are refused |
+| AC4 / AC28 | `ac04_ac28_user_plus_5_of_7_sign_a_p2tr_key_path_spend_that_passes_consensus_script_verification` | three 5-of-7 subsets + user sign; each spend passes libbitcoinconsensus 26.0 with `VERIFY_TAPROOT`; the signature fails on another spend |
+| AC5 | `ac05_validators_alone_cannot_sign_a_p2tr_spend` | all 7 validators without the user are refused; the user with 4 validators is refused |
+| rotation | `rotation_keeps_x_u_and_the_p2tr_address_byte_identical` | the P2TR script and address are byte-identical after rotation; the new share spends |
+| AC7 | `ac07_old_user_share_plus_quorum_cannot_sign_after_rotation` | the old share + 5 validators fails, naming the user |
+| AC6 / AC26 | `ac06_ac26_reshare_to_5_of_9_keeps_the_p2tr_address_and_old_shares_no_longer_sign` | reshare (with a rotation offset) to 5-of-9 keeps the address; departed shares no longer sign |
+| AC31 | `ac31_backup_recovery_keeps_the_p2tr_address_and_retires_the_lost_share` | backup recovery after the delay keeps the address |
+| AC35 | `ac35_escrow_recovery_keeps_the_p2tr_address_after_the_delay` | escrow recovery and hand-over keep the address |
+| even Y | `even_y_handling_signs_for_x_u_with_odd_and_even_y` | user keys with odd and even `Y` both spend |
+| separation | `a_bip340_share_never_loads_into_another_backend_or_scheme` | the share refuses the Ed25519 backend id and the ECDSA scheme |
+| network key | `network_key_alone_signs_a_p2tr_spend_for_the_dkg_output_key` | the 3-of-5 network key spends its own (DKG-tweaked) output |
+| live | `live_signet_p2tr_spend_by_user_plus_5_of_7` (ignored) | prints the `tb1p` funding address; with `OIC_SIGNET_UTXO` signs and prints a spend to broadcast. First run on testnet4: txid `813aca3def8ca2431a653c1ad037814846c917e253a5ad097358427ac23a9c86` |
+
+Three mutations were each caught by 8 of the 12 tests (script kept outside
+the repository): no BIP341 tweak of the ad-hoc packages, an untweaked
+address key, and tweaking the key package but not the public package.
+
+What is still open for BIP340:
+
+- Taproot user keys run at the provider boundary only: the coordinator,
+  signer-core and signer-net drivers are not wired for them yet.
+- Key path only: no script-path spends, no `tr()` with a script tree, no
+  MuSig2; the PSBT decoder refuses BIP-371 Taproot fields.
+- Naman's review must cover the tweaked ad-hoc packages and
+  `frost-secp256k1-tr` 2.2.0.
+
+Verify: `cargo test --locked -p oic-crypto-provider-frost-secp256k1-tr --test taproot`
 
 ## What landed, requirement by requirement
 
@@ -555,7 +644,7 @@ a wrong mask then fails the unsealed-share check with the same error.
 - **Departed validators.** `erase_key` clears memory. Sealed copies and
   former committees remain a risk, as ETO's draft states.
 - **ECDSA.** Backup recovery, the exit authority order, agent changes and
-  escrow withdrawal exist for FROST Ed25519 only. The cggmp24 backend has
+  escrow withdrawal exist for the FROST backends (Ed25519 and BIP340) only. The cggmp24 backend has
   no user share yet (see `docs/super-wallet-ecdsa-findings.md`).
 - **Wiring limits.**
   - The API's `UserDesk` keeps pending device steps in memory. A step that

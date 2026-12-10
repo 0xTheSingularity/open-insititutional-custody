@@ -15,6 +15,7 @@ use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::*;
 use oic_crypto_provider_frost_ed25519::user_share::*;
 use oic_crypto_provider_frost_ed25519::*;
+use oic_crypto_provider_frost_ed25519::suite::point_from_bytes;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
 use p256::ecdsa::signature::Signer as _;
@@ -871,7 +872,7 @@ fn passkey_assertion_approves_the_user_side_session() {
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
     let view = enroll(&all, &prf_key(1));
     let passkey = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    let sec1 = passkey.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let sec1 = passkey.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     assert!(PasskeyApprover::new(vec![1, 2, 3], RP, vec![ORIGIN.into()]).is_err());
     let approver = PasskeyApprover::new(sec1, RP, vec![ORIGIN.into()]).unwrap();
     let user = signer(prf_key(1), &view, 1).with_passkey(approver);
@@ -1207,6 +1208,57 @@ fn ac35_escrow_recovery_waits_for_the_delay_and_the_user_can_cancel() {
     let new_user = signer(UserShareKey::derive(&root(), &wallet_secret(33).0).unwrap(), &rotated[0], 23);
     let out = sign(&[&vs[2], &vs[3], &n1], Some(&new_user), "new-user", b"mine again", &slot(30), &mut ledgers).unwrap();
     assert!(dalek_verify(view.address_key.as_slice(), b"mine again", &out.signature));
+}
+
+/// protects=the exported point check that verifiers outside this crate call
+/// instead of keeping a copy: it accepts a canonical point of the
+/// prime-order subgroup and returns it, and refuses every other 32-byte
+/// string and every other length with `InvalidRequest`;
+/// fails_when=the check stops being public, or accepts the identity, a
+/// low-order or mixed-order point, a non-canonical encoding, a y with no
+/// point or a wrong length.
+#[test]
+fn point_from_bytes_accepts_only_canonical_prime_order_points() {
+    let b = EdwardsPoint::mul_base(&Scalar::from(7u64));
+    assert_eq!(point_from_bytes(b.compress().as_bytes()).unwrap(), b);
+    let user = prf_key(1).user_point();
+    assert_eq!(point_from_bytes(&user).unwrap().compress().to_bytes(), user);
+
+    // Little-endian y encodings, sign bit clear. p = 2^255 - 19 is ed ff .. ff 7f.
+    let small_y = |y: u8| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0] = y;
+        out
+    };
+    let p_plus = |k: u8| -> [u8; 32] {
+        let mut out = [0xff; 32];
+        out[0] = 0xed + k;
+        out[31] = 0x7f;
+        out
+    };
+    let mut order_2 = p_plus(0); // y = p - 1: the point (0, -1)
+    order_2[0] = 0xec;
+    let t2 = CompressedEdwardsY(order_2).decompress().unwrap();
+    assert!(!t2.is_torsion_free() && t2 + t2 == EdwardsPoint::default());
+    let mut identity_sign_bit = small_y(1);
+    identity_sign_bit[31] |= 0x80;
+    // y = p + 3 decodes to the point with y = 3, which has a torsion part.
+    // (No y below 19 gives a prime-order point, so every y >= p encoding is refused twice over.)
+    assert!(CompressedEdwardsY(p_plus(3)).decompress().is_some());
+    assert!(CompressedEdwardsY(small_y(2)).decompress().is_none(), "no point has y = 2");
+    for (name, bytes) in [
+        ("identity", small_y(1).to_vec()),
+        ("identity with the sign bit set", identity_sign_bit.to_vec()),
+        ("order 2", order_2.to_vec()),
+        ("mixed order", (b + t2).compress().to_bytes().to_vec()),
+        ("non-canonical y = p + 3", p_plus(3).to_vec()),
+        ("no point with y = 2", small_y(2).to_vec()),
+        ("31 bytes", b.compress().as_bytes()[..31].to_vec()),
+        ("33 bytes", [b.compress().as_bytes().as_slice(), &[0]].concat()),
+        ("empty", vec![]),
+    ] {
+        assert_eq!(point_from_bytes(&bytes).unwrap_err().code, ErrorCode::InvalidRequest, "{name}");
+    }
 }
 
 // ---------------------------------------------------------------------------

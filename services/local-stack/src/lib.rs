@@ -401,6 +401,7 @@ impl Stack {
         .chain(secrets.administrator.as_ref().map(|token| {
             (token, administrator(), vec![Scope::Read, Scope::Administer, Scope::Recover])
         }))
+        .chain(secrets.auditor.as_ref().map(|token| (token, auditor(), vec![Scope::Read, Scope::Audit])))
         .map(|(token, id, scopes)| ApiCredential {
             token_hash: oic_canonical_encoding::sha256(token.as_bytes()),
             credential_id: id,
@@ -418,6 +419,7 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             clock,
             users: Some(desk),
+            checks: oic_service_api::PreSignChecks::from_env()?,
         });
         protect_files(state)?;
         Ok(Arc::new(Self {
