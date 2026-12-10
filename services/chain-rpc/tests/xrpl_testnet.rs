@@ -218,6 +218,88 @@ fn xrpl_mainnet_is_refused_unless_mainnet_enabled() {
     assert_eq!(XrplRpcClient::connect(cfg).err().expect("no server").code, ErrorCode::StaleEvidence, "the switch only lifts the refusal");
 }
 
+/// A stand-in rippled on loopback: validated and closed ledger 120, a
+/// transaction database complete only from ledger 101 (ledger 100 is
+/// missing), and no transaction found anywhere. Records each bounded `tx`
+/// request's `min_ledger`.
+fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let searched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = searched.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let params = &req["params"][0];
+            let close_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 946_684_800 - 1;
+            let result = match req["method"].as_str().unwrap() {
+                "server_state" => json!({ "status": "success", "state": { "network_id": 1, "validated_ledger": {
+                    "seq": 120, "hash": "AB".repeat(32), "close_time": close_time, "base_fee": 10, "reserve_base": 1_000_000, "reserve_inc": 200_000 } } }),
+                "ledger" => json!({ "status": "success", "ledger": { "ledger_index": 120, "ledger_hash": "AB".repeat(32), "parent_hash": "CD".repeat(32), "closed": true } }),
+                "tx" => match params["min_ledger"].as_u64() {
+                    None => json!({ "status": "error", "error": "txnNotFound" }),
+                    Some(min) => {
+                        log.lock().unwrap().push(min);
+                        json!({ "status": "error", "error": "txnNotFound", "searched_all": min > 100 })
+                    }
+                },
+                m => panic!("unexpected method {m}"),
+            };
+            let out = serde_json::to_vec(&json!({ "result": result })).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len()).unwrap();
+            stream.write_all(&out).unwrap();
+        }
+    });
+    (url, searched)
+}
+
+/// A restarted client asked about a transaction the submission store saw
+/// included at ledger 100, on a server missing ledger 100: the last 16
+/// ledgers alone would prove "not found" (a false reorg); once the
+/// broadcaster hands over the stored inclusion (`note_inclusion`, as
+/// `poll_record` does before every poll) the lookup must cover ledger 100,
+/// cannot, and returns `StaleEvidence`, which `poll` propagates without
+/// changing the record.
+#[test]
+fn xrpl_restart_with_missing_inclusion_ledger_is_stale_evidence_not_a_reorg() {
+    let (url, searched) = rippled_missing_ledger_100();
+    let mut cfg = XrplRpcConfig::public(XrplNetwork::Testnet);
+    cfg.url = url;
+    let client = XrplRpcClient::connect(cfg).unwrap();
+    let source = client.sources()[0].clone();
+    let tx = sim::tx_id(&[0x5a; 32]);
+
+    // Without the stored inclusion only ledgers 105..=120 are searched, and
+    // they prove absence: what used to read as a reorg.
+    let ev = client.evidence_for_tx(&source, &tx, Commitment::Latest).unwrap();
+    assert!(matches!(XrplAdapter.observe(&tx, &client.profile(), &ev).unwrap(), ChainObservation::Submitted { .. }));
+    assert_eq!(*searched.lock().unwrap(), vec![105]);
+
+    // With it, the search starts at ledger 100, which the server lacks.
+    let included = StateReference { height: 100, hash: Bytes(vec![0xee; 32]), commitment: "current".into() };
+    client.note_inclusion(&tx, &included);
+    for commitment in [Commitment::Latest, Commitment::Finalized] {
+        assert_eq!(client.evidence_for_tx(&source, &tx, commitment).unwrap_err().code, ErrorCode::StaleEvidence);
+    }
+    assert_eq!(*searched.lock().unwrap(), vec![105, 100, 100]);
+}
+
 fn testnet() -> XrplRpcClient {
     XrplRpcClient::connect(XrplRpcConfig::public(XrplNetwork::Testnet)).expect("XRPL testnet answers")
 }
