@@ -51,6 +51,7 @@ import { TransferComposer } from "@/components/transfer-composer";
 import { AdministrationView, AuditSection, TeamView, sectionsFor } from "@/components/administration";
 import { CustodyWorkspace } from "@/components/custody-workspace";
 import { SignIn } from "@/components/sign-in";
+import { SuperWalletView } from "@/components/super-wallet/super-wallet-view";
 import { Input } from "@/components/ui/input";
 import { useRouter } from "next/navigation";
 import { roleLabels } from "@/lib/roles";
@@ -122,6 +123,7 @@ const navigation = [
   { href: "/approvals", label: "Approvals", icon: ClipboardCheck },
   { href: "/destinations", label: "Destinations", icon: ContactRound },
   { href: "/operations", label: "Operations", icon: Workflow },
+  { href: "/wallet", label: "Super wallet", icon: LockKeyhole },
   { href: "/activity", label: "Activity", icon: History },
   { href: "/team", label: "Team & access", icon: Users },
   { href: "/audit", label: "Audit log", icon: ScrollText },
@@ -311,14 +313,24 @@ export default function Console() {
         </p>
       )}
       <Button asChild variant="ghost" className="console-nav-link">
-        <Link
-          href={item.href}
-          onClick={() => setMenuOpen(false)}
-          aria-current={current.href === item.href ? "page" : undefined}
-        >
-          <item.icon className="size-4" aria-hidden="true" />
-          {item.label}
-        </Link>
+        {/* Only /wallet's CSP allows compiling the WASM device, and a client
+            navigation keeps the current document's CSP: cross that boundary
+            with a full page load. */}
+        {(item.href === "/wallet") !== (current.href === "/wallet") ? (
+          <a href={item.href} aria-current={current.href === item.href ? "page" : undefined}>
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </a>
+        ) : (
+          <Link
+            href={item.href}
+            onClick={() => setMenuOpen(false)}
+            aria-current={current.href === item.href ? "page" : undefined}
+          >
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </Link>
+        )}
       </Button>
     </Fragment>
   ));
@@ -724,6 +736,7 @@ export default function Console() {
                 />
               )}
               {pathname === "/readiness" && <ReadinessView snapshot={data} />}
+              {current.href === "/wallet" && <SuperWalletView principal={principal} pathname={pathname} demo={demo} />}
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
