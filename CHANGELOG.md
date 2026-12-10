@@ -20,6 +20,16 @@ repository's own and awaits Naman's specialist review
 (`docs/share-refresh-and-repair.md`). Not audited; never use with real
 funds.
 
+**Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
+replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
+same inputs. The authority releases it beside the original
+(`ExposureClaimMode::MutuallyExclusiveInputSet`, charged once) and refuses
+the same operation over a different input set while a sibling may be
+issued. `BitcoinRpcClient::fee_bump_evidence` reads the replaced inputs
+that Esplora hides because its mempool spends them. Reservations store the
+pre-upgrade `Additive` mode, so an older binary still opens the authority
+snapshot. Not audited; never use with real funds.
+
 **Compatibility break.** The authorization envelope moved to
 `OIC/AUTHORIZATION/v2`: it now commits to the enrolled asset, wallet, vault,
 and key descriptor by hash, and signers verify those commitments (see
@@ -182,6 +192,36 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
   signature verdicts, and `reference.py` checks them independently. Not
   audited.
+- Super wallet: `oic_user_share::exit::derive_exit_key` derives an exit key
+  for the `evm`, `bitcoin` and `solana` families from the share secret `s`:
+  HKDF-SHA256 with `s`, the root id as salt and `singularity/exit/v1/`
+  followed by the family as info. Delegates and network key shares never
+  carry `s`. `tests/vectors/exit_keys.json` pins 9 keys, and `reference.py`
+  checks them independently. Not audited.
+- Super wallet (cggmp24): the provider now takes the user share, the
+  public tweak and the registration proof from `oic_user_share::secp256k1`.
+  **This changes every ECDSA user key from the earlier unreleased format:**
+  the curve id is `secp256k1` for both schemes (it was
+  `secp256k1/keccak256` and `secp256k1/sha256d`), so a user has one share
+  and one point, and the proof is 64 bytes `c || s` under
+  `SW/pok/secp256k1/v1` (it was 65 bytes `R || s`). ETO's registration
+  checks pin this format. Not audited.
+- **Security fix, secp256k1 super wallet keys.** The public tweak is now
+  `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, with the
+  `A_u` of the first registration. With the earlier tweak (root id only), a
+  user who held one co-signed ECDSA signature could register a second
+  wallet whose key accepted that signature on a digest of the user's
+  choice, which on EVM is one transaction with no validator
+  (`docs/super-wallet-ecdsa-findings.md` section 5).
+  `oic_user_share::secp256k1::public_tweak` and the provider's
+  `public_tweak_point` take the registered point, and
+  `tests/vectors/secp256k1_account_keys.json` has new values. Every
+  secp256k1 `X_u` changes. Ed25519 keys do not change.
+- Super wallet: `oic_user_share::secp256k1::account_key` gives a user's
+  secp256k1 key `X_u = A_u + X_net + tau_u*G` from public points, and
+  `oic_user_share::address` gives its EVM address and Bitcoin P2WPKH
+  program. `tests/vectors/secp256k1_account_keys.json` pins 4 accounts.
+  Not audited.
 
 ## v0.1.3 — 2026-10-22
 

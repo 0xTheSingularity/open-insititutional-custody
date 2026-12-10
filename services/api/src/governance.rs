@@ -97,6 +97,9 @@ pub enum ConfigurationChange {
     /// Retirement of one custody approval credential; the authority applies
     /// it with the collected admin signatures.
     ApprovalCredential { change: CredentialChange },
+    /// A token to enroll and the next material enrollment that lists it;
+    /// administrators sign the enrollment's hash (see `assets.rs`).
+    Asset { asset: Asset, enrollment: MaterialEnrollment },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -406,7 +409,7 @@ impl<S: AuthorityStore> Api<S> {
             || destination.version == 0
             || newest.is_some_and(|n| destination.version <= n.version)
             || !self.catalog.profiles.values().any(|p| p.network_id == destination.network_id)
-            || destination.allowed_assets.iter().any(|a| self.catalog.assets.get(a).is_none_or(|asset| asset.network_id != destination.network_id))
+            || destination.allowed_assets.iter().any(|a| self.asset(a).map_or(true, |asset| asset.network_id != destination.network_id))
             || destination.address_display.trim().is_empty()
             || destination.display_name.trim().is_empty()
         {
@@ -426,6 +429,9 @@ impl<S: AuthorityStore> Api<S> {
     /// newer than the active policy, and carry no signatures. Administrators
     /// sign `policy_hash`. The diff is against the active policy; the
     /// authority makes the final widening decision when the quorum is met.
+    /// On a deployment with [`Catalog::mainnet_networks`], a bundle weaker
+    /// than the mainnet floor for their assets is refused (`PolicyDenied`).
+    /// Verify: `cargo test -p oic-service-api --test governance mainnet`.
     pub fn propose_policy(&self, principal: &ApiCredential, bundle: PolicyBundle) -> OicResult<ConfigurationProposal> {
         self.authorize_institution(principal, Scope::Administer)?;
         let authority = self.coordinator.authority();
@@ -437,6 +443,7 @@ impl<S: AuthorityStore> Api<S> {
         if bundle.policy_epoch <= authority.current_policy()?.0 {
             return Err(OicError::new(ErrorCode::StalePolicy, "policy epoch is not newer than the active policy"));
         }
+        self.check_mainnet_floor(&bundle, None)?;
         let diff = policy_diff(active.as_ref(), &bundle);
         let hash = policy_hash(&bundle)?;
         self.new_proposal(principal, ConfigurationChange::Policy { bundle }, hash, diff)
@@ -542,7 +549,7 @@ impl<S: AuthorityStore> Api<S> {
     /// Vaults whose access governs a proposal; `None` means institution-wide.
     fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
         Ok(match change {
-            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } => None,
+            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -555,7 +562,7 @@ impl<S: AuthorityStore> Api<S> {
         }
     }
 
-    fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
+    pub(crate) fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
         let proposal = ConfigurationProposal {
             proposal_id: proposal_id_for(&signed_hash),
             change,
@@ -642,6 +649,10 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 match &proposal.change {
                     ConfigurationChange::Policy { bundle } => {
+                        // Mainnet tokens enrolled since the proposal count too.
+                        if let Err(e) = self.check_mainnet_floor(bundle, None) {
+                            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
+                        }
                         let mut signed = bundle.clone();
                         signed.administrative_signatures = proposal.signatures.clone();
                         match authority.propose_policy(&signed) {
@@ -684,8 +695,13 @@ impl<S: AuthorityStore> Api<S> {
             },
             _ => return Ok(proposal),
         };
+        self.settle(proposal, next)
+    }
+
+    /// Persist `proposal` moved to `state`.
+    fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
         let mut new = proposal.clone();
-        new.state = next;
+        new.state = state;
         self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
         Ok(new)
     }
@@ -721,6 +737,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
+            ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already

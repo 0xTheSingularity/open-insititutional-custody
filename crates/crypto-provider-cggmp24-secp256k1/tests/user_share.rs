@@ -104,6 +104,26 @@ fn validators_alone_cannot_sign_for_the_user() {
     assert!(!k256_verify(f.view.address_key.as_slice(), &d, &sig), "a network-only signature must not verify under X_u");
 }
 
+/// OPEN (docs/super-wallet-ecdsa-findings.md, section 5.2). This test states
+/// the rule and fails today: `validators_alone_cannot_sign_for_the_user`
+/// above shows that validators alone do sign a caller's digest under
+/// `X_net`. The user knows `X_u - X_net`, so that signature is also one
+/// under `X_u` on a digest that the user computes
+/// (`oic_user_share` test
+/// `a_signature_under_the_account_key_is_one_under_the_network_key_on_a_shifted_digest`).
+#[test]
+#[ignore = "open (findings section 5.2): validators still sign a caller's digest under X_net alone"]
+fn a_network_key_with_registered_users_refuses_a_validator_only_session() {
+    let f = fx();
+    let mut ledgers = Ledgers::default();
+    let set = [pid("v1"), pid("v2")];
+    let plain = NativeSigningPayload { required_key_id: net(), ..payload(EVM, digest("raw")) };
+    for v in f.net.by_name(&["v1", "v2"]) {
+        let step = v.start_signing_session(&SigningSessionId::unchecked("x-net-only"), &net(), &plain, &set, ledgers.of(v.participant()), Epoch(1));
+        assert_eq!(step.err().map(|e| e.code), Some(ErrorCode::ScopeMismatch), "a validator-only session on a user-share network key must be refused");
+    }
+}
+
 #[test]
 fn user_alone_cannot_sign() {
     let f = fx();
@@ -123,7 +143,7 @@ fn user_alone_cannot_sign() {
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     // The user's whole weight a_u + tau_u signs for A_u + tau_u*G, not for X_u.
     let a = h_c("SW/share/v1", curve_tag(EVM), &[root().as_bytes(), &[1; 32]]);
-    let tau = h_c("SW/tweak/v1", curve_tag(EVM), &[root().as_bytes()]);
+    let tau = tweak_v2(&a);
     let sk = k256::ecdsa::SigningKey::from_bytes(&(a + tau).to_bytes()).unwrap();
     let (s, recid): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) = sk.sign_prehash(&d).unwrap();
     let s = s.normalize_s().unwrap_or(s);
@@ -138,13 +158,13 @@ fn schnorr_by(y: Scalar, a: &[u8], statement: &[u8]) -> Vec<u8> {
     let k = Scalar::from(777u64);
     let r = (ProjectivePoint::GENERATOR * k).to_affine().to_encoded_point(true).as_bytes().to_vec();
     let mut buf = Vec::new();
-    for f in [b"SW/schnorr/secp256k1/v1".as_slice(), &r, a, statement] {
+    for f in [b"SW/pok/secp256k1/v1".as_slice(), &r, a, statement] {
         buf.extend_from_slice(&(f.len() as u32).to_be_bytes());
         buf.extend_from_slice(f);
     }
     let c = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(&Sha256::digest(&buf));
     let s = k + c * y;
-    [r, s.to_bytes().to_vec()].concat()
+    [c.to_bytes().to_vec(), s.to_bytes().to_vec()].concat()
 }
 
 #[test]
@@ -155,8 +175,10 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     honest.verify().unwrap();
     // Rogue key: A = Y - X_net - tau*G with y known to the attacker. The
     // attacker can only prove knowledge of y, so the proof for A fails.
+    // (tau hashes A itself, so the attacker cannot even make this A hit Y:
+    // it uses the tau of a guess.)
     let y = Scalar::from(4242u64);
-    let tau = h_c("SW/tweak/v1", curve_tag(EVM), &[root().as_bytes()]);
+    let tau = tweak_v2(&Scalar::from(7u64));
     let x_net = k256::PublicKey::from_sec1_bytes(f.net.dkg.descriptor.public_key.bytes.as_slice()).unwrap().to_projective();
     let rogue = (ProjectivePoint::GENERATOR * y - x_net - ProjectivePoint::GENERATOR * tau).to_affine().to_encoded_point(true).as_bytes().to_vec();
     let mut statement = Vec::new();
@@ -169,11 +191,25 @@ fn registration_refuses_rogue_points_and_foreign_proofs() {
     // An honest proof replayed for another root id or scheme is refused.
     let other = UserRegistration { root_id: RootId::from_canonical_address("0x0000000000000000000000000000000000000001").unwrap(), ..honest.clone() };
     assert_eq!(v.register_user(&net(), &other).unwrap_err().code, ErrorCode::InvalidSignature);
+    // The proof does not name the scheme: the user has one share and one
+    // proof for both ECDSA schemes, the registration ETO records. Each
+    // instance still takes only its own scheme's registration.
     let btc = UserRegistration { scheme: BTC, ..honest.clone() };
-    assert_eq!(btc.verify().unwrap_err().code, ErrorCode::InvalidSignature);
+    btc.verify().unwrap();
     assert_eq!(v.register_user(&net(), &btc).unwrap_err().code, ErrorCode::UnsupportedCapability, "an EVM instance refuses a Bitcoin registration");
     // Garbage proof, identity or malformed point.
-    assert!(v.register_user(&net(), &UserRegistration { proof: Bytes(vec![0; 65]), ..honest.clone() }).is_err());
+    for len in [0, 63, 64, 65] {
+        let err = v.register_user(&net(), &UserRegistration { proof: Bytes(vec![0; len]), ..honest.clone() }).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSignature, "{len}-byte zero proof");
+    }
+    // The 65-byte `R || s` form of an honest proof is not a second encoding.
+    let (c, s) = honest.proof.as_slice().split_at(32);
+    let c = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(k256::FieldBytes::from_slice(c));
+    let s = <Scalar as k256::elliptic_curve::ops::Reduce<k256::U256>>::reduce_bytes(k256::FieldBytes::from_slice(s));
+    let a_point = k256::PublicKey::from_sec1_bytes(honest.user_point.as_slice()).unwrap().to_projective();
+    let r = (ProjectivePoint::GENERATOR * s - a_point * c).to_affine().to_encoded_point(true).as_bytes().to_vec();
+    let r_s = UserRegistration { proof: Bytes([r, s.to_bytes().to_vec()].concat()), ..honest.clone() };
+    assert_eq!(v.register_user(&net(), &r_s).unwrap_err().code, ErrorCode::InvalidSignature);
     let mut identity = vec![0u8; 33];
     identity[0] = 2;
     assert_eq!(v.register_user(&net(), &UserRegistration { user_point: Bytes(identity), ..honest.clone() }).unwrap_err().code, ErrorCode::InvalidRequest);
@@ -270,8 +306,9 @@ fn each_scheme_has_its_own_network_key_and_user_share() {
     let f = fx();
     let btc = Net::new(BTC, "net-btc", &names("v", 3), 2, validator_primes(), 200);
     let btc_view = enroll(&btc.refs(), &btc.key_id, &share_key(BTC, 1));
-    // One share secret, two schemes: different user shares, tweaks, network keys and addresses.
-    assert_ne!(share_key(BTC, 1).user_point(), share_key(EVM, 1).user_point());
+    // One share secret, two schemes: one user share and point, but
+    // different network keys and so different addresses.
+    assert_eq!(share_key(BTC, 1).user_point(), share_key(EVM, 1).user_point());
     assert_ne!(btc.dkg.descriptor.public_key, f.net.dkg.descriptor.public_key);
     assert_ne!(btc_view.address_key, f.view.address_key);
     assert_eq!(btc_view.address_key.as_slice(), expected_address(BTC, 1, btc.dkg.descriptor.public_key.bytes.as_slice()).as_slice());
@@ -290,6 +327,30 @@ fn each_scheme_has_its_own_network_key_and_user_share() {
     assert_eq!(err.code, ErrorCode::UnsupportedCapability);
     // A user signer refuses a share of the other scheme.
     assert_eq!(Cggmp24UserSigner::new(share_key(BTC, 1), f.view.clone(), Box::new(rng(1))).err().unwrap().code, ErrorCode::ScopeMismatch);
+}
+
+/// Cosmos (SHA-256, 64-byte `r || s`): the user plus any two of three
+/// validators sign for the Cosmos user address key, recomputed with `k256`
+/// and `sha2` rather than the code under test; it differs from the EVM
+/// user's key.
+#[test]
+fn cosmos_user_plus_two_of_three_validators_sign_a_64_byte_signature_for_the_user_address() {
+    let f = fx();
+    let cosmos = Net::new(COSMOS, "net-cosmos", &names("v", 3), 2, validator_primes(), 300);
+    let view = enroll(&cosmos.refs(), &cosmos.key_id, &share_key(COSMOS, 1));
+    let expected = expected_address(COSMOS, 1, cosmos.dkg.descriptor.public_key.bytes.as_slice());
+    assert_eq!(view.address_key.as_slice(), expected.as_slice(), "X_u recomputed independently");
+    assert_ne!(view.address_key, f.view.address_key, "Cosmos and EVM user keys differ");
+    let user = user_with_aux(&cosmos.refs(), share_key(COSMOS, 1), &view, 1, validator_primes(), more_primes().swap_remove(13));
+    let mut ledgers = Ledgers::default();
+    for (n, pair) in [["v1", "v2"], ["v2", "v3"]].iter().enumerate() {
+        let d: [u8; 32] = Sha256::digest(format!("cosmos sign doc {n}").as_bytes()).into();
+        let party = party(COSMOS, &slot("cosmos-devsim", n as u64), &op(&format!("cosmos-op-{n}")));
+        let sig = sign(&cosmos.key_id, &cosmos.by_name(pair), Some(&user), &format!("cosmos-{n}"), &payload(COSMOS, d), &party, &mut ledgers).unwrap();
+        assert_eq!(sig.bytes.len(), 64, "Cosmos TxRaw carries r || s only");
+        assert!(k256_verify(view.address_key.as_slice(), &d, &sig), "pair {pair:?}");
+        assert!(!k256_verify(cosmos.dkg.descriptor.public_key.bytes.as_slice(), &d, &sig));
+    }
 }
 
 /// `cheater`'s signed round-4 share with `sigma + 1`, re-signed with the

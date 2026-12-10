@@ -291,9 +291,16 @@ fn run_life() -> Life {
         let d = (ProjectivePoint::GENERATOR * (a_old - a_new)).to_affine().to_encoded_point(true).as_bytes().to_vec();
         assert_eq!(rotated_view.addend_commitment[0].as_slice(), d.as_slice());
         assert_eq!(rotated_view.user_point.as_slice(), (ProjectivePoint::GENERATOR * a_new).to_affine().to_encoded_point(true).as_bytes());
-        // tau_u is unchanged: X_u - A_new - D - X_net = tau_u*G, recomputed independently.
-        let tau = h_c("SW/tweak/v1", curve_tag(BTC), &[root().as_bytes()]);
-        assert_eq!(public_tweak_point(BTC, &root()).unwrap().as_slice(), (ProjectivePoint::GENERATOR * tau).to_affine().to_encoded_point(true).as_bytes());
+        // tau_u is unchanged: it hashes the first point A_old, which the
+        // rotated view still gives as A_new + D. Recomputed independently.
+        let a_old_point = (ProjectivePoint::GENERATOR * a_old).to_affine().to_encoded_point(true).as_bytes().to_vec();
+        assert_eq!(rotated_view.first_user_point().unwrap().as_slice(), a_old_point.as_slice());
+        let tau = tweak_v2(&a_old);
+        let tau_point = (ProjectivePoint::GENERATOR * tau).to_affine().to_encoded_point(true).as_bytes().to_vec();
+        assert_eq!(public_tweak_point(BTC, &root(), &a_old_point).unwrap().as_slice(), tau_point.as_slice());
+        let x_net = k256::PublicKey::from_sec1_bytes(rotated_view.network_public_key.as_slice()).unwrap().to_projective();
+        let x_u = (ProjectivePoint::GENERATOR * a_old + x_net + ProjectivePoint::GENERATOR * tau).to_affine().to_encoded_point(true).as_bytes().to_vec();
+        assert_eq!(rotated_view.address_key.as_slice(), x_u.as_slice());
         // The new share signs a P2WPKH spend under the same address.
         let quorum = btc.by_name(&["v1", "v2", "v5", "v6", "v7"]);
         p2wpkh_spend(&btc_net, &quorum, &rotated_user, "after-rotation", "op-spend", &mut ledgers);
