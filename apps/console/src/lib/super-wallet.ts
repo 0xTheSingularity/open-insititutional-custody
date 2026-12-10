@@ -10,7 +10,7 @@
  * (`src/components/super-wallet/device.ts`). Tests:
  * `tests/super-wallet.test.ts`.
  */
-import type { Capability, Principal } from "./auth";
+import type { Principal } from "./auth";
 import type { LifecycleEvent } from "./operations-model";
 
 /**
@@ -19,19 +19,17 @@ import type { LifecycleEvent } from "./operations-model";
  * custody bridge calls it before forwarding a write, and the screens use it
  * only to disable controls and say why.
  *
- * PR #73 (team-console-access, not merged) adds capability
- * `superwallet.manage` to `security_admin` in `roles.ts`. This branch (#74)
- * has no such capability, so no role holds it and every user write fails
- * closed here, in the bridge and in the UI. Session relay (polling and
- * answers) and the user's own approval use `transfer.propose` instead.
- * Verify: `npm test` (`tests/super-wallet.test.ts` "fails closed") and,
- * once #73 is merged, sign in as a security administrator and open /wallet.
+ * Only `security_admin` holds capability `superwallet.manage`
+ * (`roles.ts`). Session relay (polling and answers) and the user's own
+ * approval use `transfer.propose` instead. Escrow withdrawal and network
+ * delegation also need a passkey step-up, which the bridge checks.
+ * Verify: `npm test` in `apps/console` ("super wallet management").
  */
 export function canManageSuperWallet(
   principal: Pick<Principal, "capabilities"> | null | undefined,
 ): boolean {
   return Boolean(
-    principal?.capabilities.includes("superwallet.manage" as Capability),
+    principal?.capabilities.includes("superwallet.manage"),
   );
 }
 

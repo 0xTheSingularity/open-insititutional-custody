@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleCustody } from "../src/lib/custody-server";
 import { superWalletUpstream } from "../src/lib/super-wallet-server";
+import { handle } from "../src/lib/server";
+import { SoftPasskey } from "./passkey";
 import { signIn, userIdOf } from "./session";
 
 async function backend(
@@ -346,7 +348,7 @@ test("creation and replay validate both sides of request limits without rounding
   assert.equal(reached, 2);
 });
 
-test("super wallet routes: exact upstream paths, relay on transfer.propose, writes fail closed", async (t) => {
+test("super wallet routes: exact upstream paths, relay on transfer.propose, writes need superwallet.manage", async (t) => {
   const root = "ab".repeat(32);
   const seen: { url: string; auth: string; body: string }[] = [];
   const { call, state } = await backend(t, async (request, response) => {
@@ -384,20 +386,38 @@ test("super wallet routes: exact upstream paths, relay on transfer.propose, writ
   const noDeskBody = await noDesk.json();
   assert.equal(noDeskBody.code, "UNSUPPORTED_CAPABILITY");
   assert.doesNotMatch(JSON.stringify(noDeskBody), /private desk detail/);
-  const reached = seen.length;
 
-  // Every user write is allowlisted, but no #74 role holds
-  // superwallet.manage, so each is refused before it is forwarded.
+  // A security administrator's writes reach exactly these upstream paths
+  // with the operator bearer and the body unchanged.
   for (const action of [
-    "", "/passkeys", "/rotations", "/rotations/complete", "/rotations/cancel", "/network-delegation",
+    "", "/passkeys", "/rotations", "/rotations/complete", "/rotations/cancel",
     "/recoveries", "/recoveries/cancel", "/recoveries/complete", "/escrow/requests",
-    "/escrow/requests/cancel", "/escrow/requests/complete", "/escrow/withdraw", "/agent", "/agent/change", "/wallet",
+    "/escrow/requests/cancel", "/escrow/requests/complete", "/agent", "/agent/change", "/wallet",
   ]) {
     const path = action ? `users/${root}${action}` : "users";
-    const response = await call(path, "POST", "{}");
+    const response = await call(path, "POST", '{"probe":1}');
+    assert.equal(response.status, 200, path);
+    const last = seen.at(-1)!;
+    assert.equal(last.url, action === "/wallet" ? `/local/v1/users/${root}/wallet` : `/v1/${path}`);
+    assert.equal(last.auth, "Bearer test-only-console-capability");
+    assert.equal(last.body, '{"probe":1}');
+  }
+  const written = seen.length;
+  // The two permanent writes need a passkey step-up (next test).
+  for (const action of ["escrow/withdraw", "network-delegation"]) {
+    const response = await call(`users/${root}/${action}`, "POST", '{"signature":"0x00"}');
+    assert.equal(response.status, 403, action);
+    assert.match((await response.json()).error, /step-up/);
+  }
+  // Without superwallet.manage nobody writes, even on every vault.
+  const operator = signIn(state, ["treasury_operator"]);
+  for (const path of ["users", `users/${root}/rotations`, `users/${root}/wallet`]) {
+    const response = await call(path, "POST", "{}", { cookie: operator });
     assert.equal(response.status, 403, path);
     assert.match((await response.json()).error, /superwallet\.manage/);
   }
+  assert.equal(seen.length, written, "refused writes are never forwarded");
+  const reached = seen.length;
   // Rejected siblings: unknown actions, wrong methods, malformed root ids.
   for (const [path, method] of [
     [`users/${root}/rotations/abort`, "POST"],
@@ -423,6 +443,59 @@ test("super wallet routes: exact upstream paths, relay on transfer.propose, writ
   const scoped = signIn(state, ["treasury_operator"], ["operating"]);
   assert.equal((await call(`users/${root}/sessions`, "GET", undefined, { cookie: scoped })).status, 403);
   assert.equal(seen.length, reached + 1, "only the viewer's allowed read was forwarded");
+});
+
+test("super wallet step-up: permanent writes need a fresh passkey assertion for that user and action", async (t) => {
+  const root = "ab".repeat(32);
+  const seen: { url: string; body: string }[] = [];
+  const { call, state, cookie } = await backend(t, async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    seen.push({ url: request.url!, body });
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end("{}");
+  });
+  const consoleCall = async (path: string, who = cookie, body: unknown = {}) => {
+    const response = await handle(
+      new Request(`http://localhost:4174/console-api/v1/${path}`, {
+        method: "POST",
+        headers: { host: "localhost:4174", "content-type": "application/json", "x-oic-console": "1", cookie: who },
+        body: JSON.stringify(body),
+      }),
+      state,
+    );
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  // The administrator registers a console passkey (first key: password proof).
+  const key = new SoftPasskey();
+  const options = await consoleCall("passkeys/options");
+  assert.equal(
+    (await consoleCall("passkeys", cookie, { credential: key.create(options.body.challenge as string), password: "person-password-1" })).status,
+    201,
+  );
+  const challenge = async (name: string, who = cookie, of = root) => consoleCall(`super-wallet/${of}/step-up/${name}`, who);
+  const withdraw = (step_up: unknown, path = "escrow/withdraw") =>
+    call(`users/${root}/${path}`, "POST", JSON.stringify({ signature: "0x00", step_up }));
+
+  // An assertion for another action or another user is refused; nothing is sent.
+  const forDelegation = await challenge("network-delegation");
+  assert.equal((await withdraw(key.get(forDelegation.body.challenge as string))).status, 403);
+  const otherRoot = await challenge("escrow-withdraw", cookie, "cd".repeat(32));
+  assert.equal((await withdraw(key.get(otherRoot.body.challenge as string))).status, 403);
+  assert.equal(seen.length, 0);
+
+  // The right assertion forwards the body without `step_up`, once.
+  const right = await challenge("escrow-withdraw");
+  assert.equal(right.status, 200);
+  const assertion = key.get(right.body.challenge as string);
+  assert.equal((await withdraw(assertion)).status, 200);
+  assert.deepEqual(seen, [{ url: `/v1/users/${root}/escrow/withdraw`, body: '{"signature":"0x00"}' }]);
+  assert.equal((await withdraw(assertion)).status, 403, "a used challenge is refused");
+  assert.equal(seen.length, 1);
+
+  // Only a superwallet.manage holder on every vault gets a challenge.
+  assert.equal((await challenge("escrow-withdraw", signIn(state, ["treasury_operator"]))).status, 403);
+  assert.equal((await challenge("escrow-withdraw", signIn(state, ["security_admin"], ["operating"]))).status, 403);
 });
 
 test("super wallet upstream map: every write goes to /v1, the wallet to /local/v1", () => {

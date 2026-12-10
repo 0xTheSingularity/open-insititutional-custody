@@ -27,7 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { readView, walletRequest, type EnrolledUser } from "@/lib/super-wallet";
 import { currentSecret, secretFromPasskey, secretFromWallet, using, type DeviceModule } from "./device";
-import { STEP_UP_AVAILABLE, STEP_UP_REASON } from "./lifecycle";
+import { STEP_UP_NOTE, stepUpFor } from "./lifecycle";
 import { Facts, Reason, manageReason, type WalletContext } from "./shared";
 
 const NO_BACKUP = "No backup factor is enrolled: no factor the agent does not hold can change its capability.";
@@ -58,6 +58,7 @@ export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser
           : null;
   const grantReason = manage ?? delegated ?? (!mine ? "This browser does not hold the share for this wallet." : null);
   const changeReason = manage ?? (view.backup ? null : NO_BACKUP);
+  const delegateReason = manage ?? delegated ?? (!mine ? "This browser does not hold the share for this wallet." : null);
 
   const backupSecret = async (device: DeviceModule) => {
     const known = mine ? ctx.local!.backup : null;
@@ -196,7 +197,7 @@ export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser
         <CardFooter className="flex flex-col items-start gap-3">
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="destructive" disabled={!STEP_UP_AVAILABLE || ctx.busy || Boolean(manage) || view.network_delegated}>
+              <Button variant="destructive" disabled={ctx.busy || Boolean(delegateReason)}>
                 Delegate to the network
               </Button>
             </AlertDialogTrigger>
@@ -208,13 +209,15 @@ export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser
               <AlertDialogFooter>
                 <AlertDialogCancel>Keep my share</AlertDialogCancel>
                 <AlertDialogAction
+                  variant="destructive"
                   onClick={() =>
                     void ctx.run(async (device) => {
+                      const step_up = await stepUpFor(user.root_id, "network-delegation");
                       const { secret } = await currentSecret(device, ctx.local!, chain);
                       const deal = await using([secret], () =>
                         JSON.parse(secret.network_delegation(JSON.stringify(view), JSON.stringify(user.validator_identities))),
                       );
-                      await walletRequest(`users/${user.root_id}/network-delegation`, { method: "POST", body: { deal } });
+                      await walletRequest(`users/${user.root_id}/network-delegation`, { method: "POST", body: { deal, step_up } });
                       return "Delegated. The validators now sign without you.";
                     })
                   }
@@ -224,7 +227,7 @@ export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
-          <Reason>{STEP_UP_REASON}</Reason>
+          <Reason>{delegateReason ?? STEP_UP_NOTE}</Reason>
         </CardFooter>
       </Card>
     </div>

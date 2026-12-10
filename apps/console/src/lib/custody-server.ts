@@ -14,12 +14,19 @@ import {
   audit,
   authenticate,
   requireCapability,
+  stepUp,
   vaultAllowed,
   type Principal,
 } from "./auth";
 import { consoleRequestAllowed } from "./boundary";
 import { openStore } from "./store";
-import { authorizeSuperWallet, isSuperWalletPath, superWalletFailure, superWalletUpstream } from "./super-wallet-server";
+import {
+  authorizeSuperWallet,
+  isSuperWalletPath,
+  superWalletFailure,
+  superWalletStepUp,
+  superWalletUpstream,
+} from "./super-wallet-server";
 
 const MAX_BODY = 1024 * 1024;
 const TIMEOUT_MS = 30000;
@@ -418,23 +425,22 @@ export async function handleCustody(
           Buffer.concat(chunks),
         );
         const value: unknown = JSON.parse(body);
-        // A super wallet session answer may be the JSON string "aborted".
-        if (
-          !isSuperWalletPath(path) &&
-          (value === null || typeof value !== "object" || Array.isArray(value))
-        ) {
-          return failure(400, "An intent JSON object is required.");
+        // Super wallet bodies are not intents (a session answer may be the
+        // JSON string "aborted"); their routes need every vault already.
+        if (!isSuperWalletPath(path)) {
+          if (value === null || typeof value !== "object" || Array.isArray(value))
+            return failure(400, "An intent JSON object is required.");
+          const vault = (value as { vault_id?: unknown }).vault_id;
+          if (
+            !principal.vaults.includes("*") &&
+            (typeof vault !== "string" || !vaultAllowed(principal, vault))
+          )
+            return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
+          // The intent names the signed-in member as proposer, so the custody
+          // authority refuses that member's own approval of it.
+          if ((value as { proposer_credential_id?: unknown }).proposer_credential_id !== principal.user_id)
+            return failure(403, "An intent must name you as its proposer. No intent was created.");
         }
-        const vault = (value as { vault_id?: unknown }).vault_id;
-        if (
-          !principal.vaults.includes("*") &&
-          (typeof vault !== "string" || !vaultAllowed(principal, vault))
-        )
-          return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
-        // The intent names the signed-in member as proposer, so the custody
-        // authority refuses that member's own approval of it.
-        if ((value as { proposer_credential_id?: unknown }).proposer_credential_id !== principal.user_id)
-          return failure(403, "An intent must name you as its proposer. No intent was created.");
         headers["Content-Type"] = "application/json";
       } else if (path === "intents") {
         return failure(400, "An intent JSON object is required.");
@@ -444,6 +450,38 @@ export async function handleCustody(
         400,
         "The custody request body could not be read as JSON.",
       );
+    }
+    // Escrow withdrawal and network delegation are permanent: check the
+    // person's passkey step-up for this user and action, record it, and
+    // forward the body without it. A refused step-up sends nothing.
+    const stepUpFor = superWalletStepUp(path, request.method);
+    if (stepUpFor) {
+      const value: unknown = body ? JSON.parse(body) : null;
+      const { step_up, ...rest } = (
+        value && typeof value === "object" && !Array.isArray(value) ? value : {}
+      ) as Record<string, unknown>;
+      if (!step_up)
+        return failure(403, "This permanent change needs a fresh passkey step-up. Nothing was sent.");
+      let checked: DatabaseSync | undefined;
+      try {
+        checked = openStore(env.OIC_CONSOLE_STATE_DIR);
+        checked.exec("BEGIN IMMEDIATE");
+        try {
+          stepUp(checked, principal, stepUpFor, step_up, env);
+          audit(checked, principal.username, "superwallet.step_up", stepUpFor, "passkey step-up");
+          checked.exec("COMMIT");
+        } catch (error) {
+          checked.exec("ROLLBACK");
+          throw error;
+        }
+      } catch (error) {
+        if (error instanceof AuthError) return failure(error.status, `${error.message} Nothing was sent.`);
+        return failure(500, "Console identity storage is unavailable. Nothing was sent.");
+      } finally {
+        checked?.close();
+      }
+      body = JSON.stringify(rest);
+      headers["Content-Type"] = "application/json";
     }
     // Submit, cancel and refresh act on an existing record: check its vault
     // with the read bearer before forwarding the mutation.

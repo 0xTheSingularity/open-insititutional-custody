@@ -23,15 +23,11 @@ import type { LifecycleEvent } from "../src/lib/operations-model";
 
 const ROOT = "ab".repeat(32);
 
-test("super wallet management fails closed until a role holds superwallet.manage", () => {
-  // On #74 no role grants it, so nobody may write; #73 adds it to security_admin.
-  for (const role of roles) assert.equal(canManageSuperWallet({ capabilities: capabilitiesFor([role]) }), false);
+test("super wallet management needs superwallet.manage, which only security_admin holds", () => {
+  for (const role of roles)
+    assert.equal(canManageSuperWallet({ capabilities: capabilitiesFor([role]) }), role === "security_admin", role);
   assert.equal(canManageSuperWallet(null), false);
   assert.equal(canManageSuperWallet(undefined), false);
-  assert.equal(
-    canManageSuperWallet({ capabilities: ["superwallet.manage"] as unknown as ReturnType<typeof capabilitiesFor> }),
-    true,
-  );
 });
 
 test("root ids are exactly 64 lowercase hex characters", () => {

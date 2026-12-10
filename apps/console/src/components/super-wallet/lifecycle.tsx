@@ -10,6 +10,17 @@
 import { useEffect, useState } from "react";
 import { History, KeyRound, LifeBuoy, RefreshCw, ShieldAlert, TriangleAlert, Wallet } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
@@ -32,6 +43,8 @@ import {
   type LocalWallet,
   type UserSecret,
 } from "./device";
+import { consoleApi } from "@/lib/console-client";
+import { getPasskey, type GetOptions } from "@/lib/passkey-client";
 import { Countdown, Facts, Reason, factorLabel, manageReason, useReady, type WalletContext } from "./shared";
 
 /** Why the screen cannot use the share on this browser, or null. */
@@ -411,14 +424,20 @@ export function BackupTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
 }
 
 /**
- * TODO(#73 stepUp): escrow withdrawal and network delegation are permanent
- * and need a fresh passkey step-up (`stepUpOptions`/`stepUp` in auth.ts on
- * PR #73). Until it exists, both buttons stay disabled with this reason and
- * the bridge refuses both routes (`super-wallet-server.ts`).
+ * Escrow withdrawal and network delegation are permanent, so the custody
+ * bridge forwards them only with a fresh passkey step-up from the signed-in
+ * person (`super-wallet-server.ts`). This asks the console for the
+ * challenge bound to `root` and `name` and returns the assertion to send as
+ * `step_up` in the write's body.
+ * Verify: `npm test` in `apps/console` ("super wallet step-up").
  */
-export const STEP_UP_AVAILABLE = false;
-export const STEP_UP_REASON =
-  "Needs a fresh passkey step-up, which this console does not offer yet (PR #73). Nothing can be sent.";
+export async function stepUpFor(root: string, name: "escrow-withdraw" | "network-delegation") {
+  const options = await consoleApi<GetOptions>(`super-wallet/${root}/step-up/${name}`, "POST");
+  return getPasskey(options);
+}
+
+export const STEP_UP_NOTE =
+  "Permanent: your console passkey confirms it before anything is sent.";
 
 /** The Escrow tab. */
 export function EscrowTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
@@ -429,16 +448,25 @@ export function EscrowTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
         <CardHeader>
           <ShieldAlert className="size-5 text-muted-foreground" aria-hidden="true" />
           <CardTitle>
-            <h2>Company recovery is not allowed</h2>
+            <h2>Company recovery is off</h2>
           </CardTitle>
           <CardDescription>
-            You did not allow company recovery when the wallet was created, and it cannot be added
-            later. No holder can request your share.
+            Company recovery was not allowed when the wallet was created, or it was withdrawn. It
+            cannot be turned on again. No holder can request your share.
           </CardDescription>
         </CardHeader>
       </Card>
     );
   const pending = ctx.delays.escrow;
+  const reason = shareReason(ctx, user);
+  const withdraw = () =>
+    void ctx.run(async (device) => {
+      const step_up = await stepUpFor(user.root_id, "escrow-withdraw");
+      const { secret } = await currentSecret(device, ctx.local!, chain(ctx));
+      const signature = await using([secret], () => secret.sign_escrow_withdrawal(JSON.stringify(user.view)));
+      await walletRequest(`users/${user.root_id}/escrow/withdraw`, { method: "POST", body: { signature, step_up } });
+      return "Company recovery withdrawn. No holder can request your share.";
+    });
   return (
     <Card>
       <CardHeader>
@@ -473,10 +501,28 @@ export function EscrowTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
         />
       </CardContent>
       <CardFooter className="flex flex-col items-start gap-3">
-        <Button variant="destructive" disabled={!STEP_UP_AVAILABLE || ctx.busy}>
-          Withdraw escrow permanently
-        </Button>
-        <Reason>{STEP_UP_REASON}</Reason>
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button variant="destructive" disabled={ctx.busy || Boolean(reason)}>
+              Withdraw escrow permanently
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Withdraw company recovery for good?</AlertDialogTitle>
+              <AlertDialogDescription>
+                {escrow.holder} can no longer request your share, and you cannot allow it again.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Keep company recovery</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" onClick={withdraw}>
+                Withdraw permanently
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+        {reason ? <Reason>{reason}</Reason> : <Reason>{STEP_UP_NOTE}</Reason>}
         {user.view.agent && !user.view.agent.revoked && (
           <Reason>Withdrawal is also refused while an agent capability is in force.</Reason>
         )}

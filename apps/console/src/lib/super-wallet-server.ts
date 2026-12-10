@@ -10,6 +10,12 @@
  * | POST users, users/{root}/{passkeys, rotations[/complete,/cancel], network-delegation, recoveries[/cancel,/complete], escrow/requests[/cancel,/complete], escrow/withdraw, agent, agent/change} | /v1/… | {@link canManageSuperWallet} |
  * | POST users/{root}/wallet | /local/v1/users/{root}/wallet (local stack only) | {@link canManageSuperWallet} |
  *
+ * `escrow/withdraw` and `network-delegation` also need `step_up` in the
+ * body: a passkey assertion from the signed-in person for the challenge of
+ * `POST /console-api/v1/super-wallet/{root}/step-up/{escrow-withdraw,network-delegation}`.
+ * The bridge checks it, records `superwallet.step_up` in the console audit,
+ * and forwards the body without `step_up`.
+ *
  * Every route also needs unrestricted vault scope: the custody API answers
  * them for the whole institution. Root ids are 64 lowercase hex.
  * Not audited; never use with real funds. Tests: `tests/custody.test.ts`.
@@ -35,10 +41,37 @@ const WRITES = new Set([
   "agent",
   "agent/change",
 ]);
-// TODO(#73 stepUp): escrow withdrawal and network delegation are permanent.
-// They need a fresh passkey step-up (`stepUp` in auth.ts on PR #73) before
-// they are forwarded; until that exists the bridge refuses them.
-const STEP_UP = new Set(["escrow/withdraw", "network-delegation"]);
+// Escrow withdrawal and network delegation are permanent, so each needs a
+// fresh passkey step-up from the signed-in person (see superWalletStepUp).
+const STEP_UP: Record<string, string> = {
+  "escrow/withdraw": "escrow-withdraw",
+  "network-delegation": "network-delegation",
+};
+
+/** The step-up names that {@link stepUpAction} accepts, in route form. */
+export const STEP_UP_ACTIONS = Object.values(STEP_UP);
+
+/**
+ * The `stepUp` action (`auth.ts`) that binds a passkey challenge to one
+ * permanent write on one user: `superwallet:{root}:{name}`, where `name` is
+ * one of {@link STEP_UP_ACTIONS}. The console route
+ * `POST super-wallet/{root}/step-up/{name}` issues the challenge.
+ */
+export function stepUpAction(root: string, name: string): string {
+  return `superwallet:${root}:${name}`;
+}
+
+/**
+ * The step-up action a super wallet `method path` needs, or null. The
+ * bridge requires `step_up` (a passkey assertion for this action) in the
+ * body of such a write, checks it with `stepUp`, and forwards the body
+ * without it.
+ */
+export function superWalletStepUp(path: string, method: string): string | null {
+  const [, root, ...rest] = path.split("/");
+  const name = STEP_UP[rest.join("/")];
+  return method === "POST" && name && ROOT.test(root ?? "") ? stepUpAction(root, name) : null;
+}
 
 function decoded(segment: string | undefined): string | null {
   if (segment === undefined) return null;
@@ -87,8 +120,9 @@ export function superWalletUpstream(path: string, method: string): string | null
 
 /**
  * Throw AuthError(403) unless `principal` may call this allowlisted super
- * wallet route (see the table above), and for the two permanent writes
- * that wait for the passkey step-up.
+ * wallet route (see the table above). The passkey step-up for the two
+ * permanent writes is checked later, with the body
+ * ({@link superWalletStepUp}).
  */
 export function authorizeSuperWallet(principal: Principal, path: string, method: string) {
   const action = path.split("/").slice(2).join("/");
@@ -104,11 +138,6 @@ export function authorizeSuperWallet(principal: Principal, path: string, method:
     throw new AuthError(
       403,
       "Super wallets span every vault, and your access is limited to specific vaults.",
-    );
-  if (method === "POST" && STEP_UP.has(action))
-    throw new AuthError(
-      403,
-      "This permanent change needs a fresh passkey step-up, which the console does not offer yet. Nothing was sent.",
     );
 }
 
