@@ -21,6 +21,8 @@ type Seen = { method: string; url: string; auth: string; body: unknown };
 
 async function world(t: TestContext) {
   const seen: Seen[] = [];
+  // What the fake answers to activate; tests swap it to walk the outcomes.
+  const fake = { activate: { status: 403, body: { code: "POLICY_DENIED", detail: "widening change activates at 1900000000" } as unknown } };
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -35,8 +37,8 @@ async function world(t: TestContext) {
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", state: { active: { at: 1, commit_sequence: null } }, signatures: [body] }));
     if (request.url === "/v1/assets") return response.end("[]");
     if (request.url === "/v1/configuration-proposals/cfg-ab12cd34ef56/activate") {
-      response.statusCode = 403;
-      return response.end(JSON.stringify({ code: "POLICY_DENIED", detail: "widening change activates at 1900000000" }));
+      response.statusCode = fake.activate.status;
+      return response.end(JSON.stringify(fake.activate.body));
     }
     response.statusCode = 404;
     response.end(JSON.stringify({ code: "NOT_FOUND", detail: "fake" }));
@@ -76,7 +78,7 @@ async function world(t: TestContext) {
     );
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   };
-  return { seen, directory, custody, consoleCall };
+  return { seen, fake, directory, custody, consoleCall };
 }
 
 async function passkey(consoleCall: Awaited<ReturnType<typeof world>>["consoleCall"], cookie: string) {
@@ -88,7 +90,7 @@ async function passkey(consoleCall: Awaited<ReturnType<typeof world>>["consoleCa
 }
 
 test("adding a token needs an admin quorum: proposers and viewers cannot look one up, and the console signs only after a second admin's passkey", async (t) => {
-  const { seen, directory, custody, consoleCall } = await world(t);
+  const { seen, fake, directory, custody, consoleCall } = await world(t);
   const naman = signIn(directory, ["security_admin"]);
   const priya = signIn(directory, ["security_admin"]);
   const lena = signIn(directory, ["treasury_operator"]);
@@ -130,6 +132,20 @@ test("adding a token needs an admin quorum: proposers and viewers cannot look on
   assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", lena, "POST")).status, 403);
   const early2 = await custody("configuration-proposals/cfg-ab12cd34ef56/activate", priya, "POST");
   assert.deepEqual([early2.status, String(early2.body.error).startsWith("Not due yet")], [409, true], JSON.stringify(early2.body));
+
+  // A newer policy that went first leaves this one rejected with HTTP 200:
+  // the console reports the reason and never logs it as in force.
+  const proposal = { proposal_id: "cfg-ab12cd34ef56", signatures: [] };
+  fake.activate = { status: 200, body: { ...proposal, state: { rejected: { reason: "policy epoch 7 superseded this change" } } } };
+  const superseded = await custody("configuration-proposals/cfg-ab12cd34ef56/activate", priya, "POST");
+  assert.equal(superseded.status, 409, JSON.stringify(superseded.body));
+  assert.match(String(superseded.body.error), /rejected this change instead of activating it: policy epoch 7 superseded/);
+  const logged = async () => ((await consoleCall("audit?action=custody", naman)).body.records as { action: string }[]).map((r) => r.action);
+  assert.ok((await logged()).includes("custody.activation_rejected"));
+  assert.ok(!(await logged()).includes("custody.activated"), "a rejected change is never logged as in force");
+  fake.activate = { status: 200, body: { ...proposal, state: { active: { at: 2, commit_sequence: 9 } } } };
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", priya, "POST")).status, 200);
+  assert.ok((await logged()).includes("custody.activated"));
 });
 
 test("adding a token needs two admins: a lone admin can neither propose nor sign a custody change", async (t) => {

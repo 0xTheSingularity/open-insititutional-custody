@@ -132,9 +132,10 @@ function TokenList({
     (w) => w.active && (vaults.includes("*") || vaults.includes(w.vault_id)),
   );
   // Balances read from chain now, per wallet; a wallet whose read failed
-  // shows its reason instead of a number.
+  // shows its reason instead of a number. Tagged so an asset ID can never
+  // collide with the error field.
   const [chain, setChain] = useState<
-    Record<string, Record<string, string> | { error: string }>
+    Record<string, { balances: Map<string, string> } | { error: string }>
   >({});
   useEffect(() => {
     let live = true;
@@ -145,9 +146,11 @@ function TokenList({
       )
         .then((value) => {
           const read = readChainBalances(value);
-          const map: Record<string, string> = {};
-          for (const b of read.balances) map[b.asset_id] = b.amount_base_units;
-          if (live) setChain((c) => ({ ...c, [w.chain_wallet_id]: map }));
+          const balances = new Map(
+            read.balances.map((b) => [b.asset_id, b.amount_base_units]),
+          );
+          if (live)
+            setChain((c) => ({ ...c, [w.chain_wallet_id]: { balances } }));
         })
         .catch((e: Error) => {
           if (live)
@@ -241,7 +244,9 @@ function TokenList({
                 const id = assetIdentity(a.asset);
                 const read = chain[wallet.chain_wallet_id];
                 const onChain =
-                  read && !("error" in read) ? read[a.asset_id] : undefined;
+                  read && "balances" in read
+                    ? read.balances.get(a.asset_id)
+                    : undefined;
                 const held = status.balances.find(
                   (b) =>
                     b.holdings.chain_wallet_id === wallet.chain_wallet_id &&

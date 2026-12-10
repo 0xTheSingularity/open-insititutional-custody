@@ -506,8 +506,18 @@ function AdminChanges({
   const activateCustody = (change: AdminChange) =>
     void action.run(async () => {
       if (change.action.kind !== "custody") return "";
-      await custodyRequest(`configuration-proposals/${encodeURIComponent(change.action.proposal_id)}/activate`, { method: "POST" });
-      setProposalRefresh((n) => n + 1);
+      // The bridge answers 409 with the reason when the custody service
+      // rejected the change (for example a newer policy went first), so only
+      // a reported `active` state reaches this line.
+      try {
+        const result = (await custodyRequest(`configuration-proposals/${encodeURIComponent(change.action.proposal_id)}/activate`, {
+          method: "POST",
+        })) as { state?: unknown };
+        if (!(result.state && typeof result.state === "object" && "active" in result.state))
+          throw new Error("The custody service did not report the change in force. Activate again.");
+      } finally {
+        setProposalRefresh((n) => n + 1);
+      }
       return `${change.summary}: in force.`;
     });
   const approve = (change: AdminChange) =>

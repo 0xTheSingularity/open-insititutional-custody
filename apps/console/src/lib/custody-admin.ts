@@ -13,7 +13,9 @@
  * development admin keys (`OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS`, default
  * `local-admin-1,local-admin-2`) sign the proposal's hash. A widening
  * change then waits for the policy's delay; once it is due, an admin posts
- * `configuration-proposals/{id}/activate` to put it in force. Upstream error
+ * `configuration-proposals/{id}/activate` to put it in force; a change a
+ * newer policy superseded comes back rejected and the console answers 409
+ * with the reason instead of reporting it in force. Upstream error
  * details are never reflected; each known code gets an explanation written
  * here. Every call is written to the console audit log before it is sent.
  *
@@ -211,6 +213,17 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const code = got.value && typeof got.value === "object" ? (got.value as { code?: unknown }).code : undefined;
     if (code === "POLICY_DENIED") return fail(409, "Not due yet: the policy's widening delay has not passed. Activate again after the time shown.");
     if (got.status !== 200) return refusal(got.status, got.value, "The custody change could not be activated.");
+    // A 200 returns the proposal in its final state: a newer policy that
+    // activated first leaves this one rejected, not in force.
+    const state = got.value && typeof got.value === "object" ? (got.value as { state?: unknown }).state : undefined;
+    const rejected = state && typeof state === "object" && "rejected" in state ? (state as { rejected: { reason?: unknown } }).rejected : null;
+    if (rejected) {
+      const reason = String(rejected.reason ?? "no reason given").slice(0, 300);
+      withDb(env, (db) => audit(db, principal.username, "custody.activation_rejected", r.id!, reason));
+      return fail(409, `The custody service rejected this change instead of activating it: ${reason}. Propose it again if it is still needed.`);
+    }
+    if (!(state && typeof state === "object" && "active" in state))
+      return fail(502, "The custody service did not report the change in force. Open it under Custody changes to finish and activate again.");
     withDb(env, (db) => audit(db, principal.username, "custody.activated", r.id!, "scheduled change in force"));
     return Response.json(got.value, { headers });
   }
