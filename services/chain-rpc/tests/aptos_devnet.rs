@@ -86,7 +86,7 @@ fn aptos_transaction_effects_match_the_simulator_source() {
 }
 
 #[test]
-fn aptos_transaction_effects_net_the_faucet_mint_and_charge_only_fees_on_failure() {
+fn aptos_transaction_effects_net_the_faucet_mint_refunds_and_sponsored_fees() {
     // Devnet faucet transaction 0x62c9…5530: the faucet receives a mint,
     // withdraws the grant from the same store and deposits it to the
     // recipient, paying 10 574 gas units at 100 octas.
@@ -112,8 +112,24 @@ fn aptos_transaction_effects_net_the_faucet_mint_and_charge_only_fees_on_failure
     failed["success"] = json!(false);
     let mut refunded = gas;
     refunded["storage_refund_amount"] = json!(57_400);
-    let effects = transaction_effects(&failed, &[refunded, row(faucet, 5, "0x1::fungible_asset::Withdraw")]).unwrap();
+    let effects = transaction_effects(&failed, &[refunded.clone(), row(faucet, 5, "0x1::fungible_asset::Withdraw")]).unwrap();
     assert_eq!(effects.iter().map(|e| (e.index, e.amount.0, e.kind.clone())).collect::<Vec<_>>(), vec![(0, 1_000_000, EffectKind::Fee)]);
+
+    // A refund above the charge (1 057 400) credits the payer the excess
+    // and charges no fee, even when the transaction failed.
+    refunded["storage_refund_amount"] = json!(2_000_000);
+    let effects = transaction_effects(&failed, std::slice::from_ref(&refunded)).unwrap();
+    let legs: Vec<_> = effects.iter().map(|e| (e.index, hex::encode(&e.address.0), e.direction, e.amount.0, e.kind.clone())).collect();
+    assert_eq!(legs, vec![(1, f.to_string(), MovementDirection::Inbound, 942_600, EffectKind::Transfer)]);
+
+    // A sponsored transaction charges the fee to the sponsor named in
+    // `gas_fee_payer_address`, not to the sender the gas row is filed under.
+    let mut sponsored = refunded;
+    sponsored["storage_refund_amount"] = json!(0);
+    sponsored["gas_fee_payer_address"] = json!(recipient);
+    let effects = transaction_effects(&failed, &[sponsored]).unwrap();
+    let legs: Vec<_> = effects.iter().map(|e| (e.index, hex::encode(&e.address.0), e.direction, e.amount.0, e.kind.clone())).collect();
+    assert_eq!(legs, vec![(0, r.to_string(), MovementDirection::Outbound, 1_057_400, EffectKind::Fee)]);
 }
 
 #[test]

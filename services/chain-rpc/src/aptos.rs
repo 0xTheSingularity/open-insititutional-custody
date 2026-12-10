@@ -79,6 +79,9 @@ pub const INDEXER_PROCESSORS: [&str; 2] = ["default_processor", "fungible_asset_
 /// bounding next block, 100 rows, the indexer's anonymous row cap.
 const BLOCK_BATCH: u64 = 98;
 
+/// Rows per indexer page: the anonymous row cap.
+const PAGE: usize = 100;
+
 /// How long one read of the indexed tip is reused. The anonymous indexer
 /// quota answers 429 when every `sync` and `reconcile` call reads it
 /// several times, and a tip that moves between `sync` and `reconcile`
@@ -459,9 +462,11 @@ impl AptosRpcClient {
 
     /// Fetch blocks `from..` (up to [`BLOCK_BATCH`], not past the indexed
     /// tip) with the effects of every transaction in which a watched
-    /// address's APT moved or paid gas. One indexer request per batch, a
-    /// second only when a watched address appears, then one REST call per
-    /// such transaction for its hash.
+    /// address's APT moved or which a watched address paid gas for (the
+    /// indexer files a sponsored transaction's gas row under the sender and
+    /// names the sponsor in `gas_fee_payer_address`). One indexer request
+    /// per batch, more only when a watched address appears or a page fills,
+    /// then one REST call per such transaction for its hash.
     fn fetch_blocks(&self, from: u64) -> OicResult<Vec<IndexedBlock>> {
         let (tip, _) = self.indexed_tip()?;
         if from > tip {
@@ -469,11 +474,17 @@ impl AptosRpcClient {
         }
         let to = tip.min(from + BLOCK_BATCH - 1);
         let watched: Vec<String> = lock(&self.watched).iter().map(addr).collect();
+        let touched = format!(
+            "fungible_asset_activities(where: {{_or: [{{owner_address: {{_in: $a}}}}, {{gas_fee_payer_address: {{_in: $a}}}}], block_height: {{_gte: $from, _lte: $to}}}}, \
+             distinct_on: transaction_version, order_by: {{transaction_version: asc}}, limit: {PAGE}, offset: $offset) {{ transaction_version }}"
+        );
+        let vars = json!({ "lo": from.saturating_sub(1), "hi": to + 1, "from": from, "to": to, "a": watched, "offset": 0 });
         let d = self.http.graphql(
-            "query($lo: bigint, $hi: bigint, $from: bigint, $to: bigint, $a: [String!]) { \
-             block_metadata_transactions(where: {block_height: {_gte: $lo, _lte: $hi}}, order_by: {block_height: asc}) { block_height version id } \
-             fungible_asset_activities(where: {owner_address: {_in: $a}, block_height: {_gte: $from, _lte: $to}}, limit: 100) { transaction_version } }",
-            json!({ "lo": from.saturating_sub(1), "hi": to + 1, "from": from, "to": to, "a": watched }),
+            &format!(
+                "query($lo: bigint, $hi: bigint, $from: bigint, $to: bigint, $a: [String!], $offset: Int) {{ \
+                 block_metadata_transactions(where: {{block_height: {{_gte: $lo, _lte: $hi}}}}, order_by: {{block_height: asc}}) {{ block_height version id }} {touched} }}"
+            ),
+            vars.clone(),
         )?;
         let mut meta = BTreeMap::new();
         for r in d["block_metadata_transactions"].as_array().into_iter().flatten() {
@@ -487,13 +498,17 @@ impl AptosRpcClient {
                 return Err(OicError::stale_evidence(format!("indexer is missing block {h}")));
             }
         }
-        let touched = d["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
-        if touched.len() >= 100 {
-            return Err(OicError::stale_evidence("more than 100 watched activities in one block batch"));
-        }
+        let first = d["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
+        let touched = self.pages(&format!("query($from: bigint, $to: bigint, $a: [String!], $offset: Int) {{ {touched} }}"), vars, Some(first))?;
+        // Versions of blocks `from..=to`: from the first block's metadata
+        // transaction up to, not including, block `to + 1`'s.
+        let (lo, hi) = (meta[&from].0, meta[&(to + 1)].0);
         let mut versions = BTreeSet::new();
         for a in &touched {
-            versions.insert(u64_field(a, "transaction_version")?);
+            let v = u64_field(a, "transaction_version")?;
+            if (lo..hi).contains(&v) {
+                versions.insert(v);
+            }
         }
         let mut by_block: BTreeMap<u64, Vec<ChainEffect>> = BTreeMap::new();
         for (version, activities) in self.activities(&versions)? {
@@ -503,7 +518,7 @@ impl AptosRpcClient {
             if t["type"].as_str() != Some("user_transaction") {
                 continue;
             }
-            let Some(height) = meta.range(from..=to).rev().find(|(_, (v, _))| *v <= version).map(|(h, _)| *h) else { continue };
+            let height = meta.range(from..=to).rev().find(|(_, (v, _))| *v <= version).map(|(h, _)| *h).expect("version is within the batch");
             by_block.entry(height).or_default().extend(transaction_effects(&t, &activities)?);
         }
         Ok((from..=to)
@@ -516,20 +531,37 @@ impl AptosRpcClient {
             .collect())
     }
 
+    /// Every row of the one `fungible_asset_activities` selection in
+    /// `query`, [`PAGE`] rows at a time, so a full page is never an error the
+    /// next sync repeats. `first` is the page at offset 0 when the caller
+    /// already has it.
+    fn pages(&self, query: &str, mut vars: Value, first: Option<Vec<Value>>) -> OicResult<Vec<Value>> {
+        let mut rows = match first {
+            Some(rows) => rows,
+            None => self.http.graphql(query, vars.clone())?["fungible_asset_activities"].as_array().cloned().unwrap_or_default(),
+        };
+        let mut last = rows.len();
+        while last == PAGE {
+            vars["offset"] = json!(rows.len());
+            let page = self.http.graphql(query, vars.clone())?["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
+            last = page.len();
+            rows.extend(page);
+        }
+        Ok(rows)
+    }
+
     /// Every fungible asset activity of each of `versions`, in event order.
     fn activities(&self, versions: &BTreeSet<u64>) -> OicResult<BTreeMap<u64, Vec<Value>>> {
         let mut out: BTreeMap<u64, Vec<Value>> = versions.iter().map(|v| (*v, Vec::new())).collect();
         if out.is_empty() {
             return Ok(out);
         }
-        let d = self.http.graphql(
-            "query($v: [bigint!]) { fungible_asset_activities(where: {transaction_version: {_in: $v}}, order_by: [{transaction_version: asc}, {event_index: asc}], limit: 100) { transaction_version event_index owner_address amount type asset_type is_gas_fee is_transaction_success gas_fee_payer_address storage_refund_amount } }",
-            json!({ "v": versions }),
-        )?;
-        let rows = d["fungible_asset_activities"].as_array().cloned().unwrap_or_default();
-        if rows.len() >= 100 {
-            return Err(OicError::stale_evidence("more than 100 activities in one block batch's watched transactions"));
-        }
+        let query = format!(
+            "query($v: [bigint!], $offset: Int) {{ fungible_asset_activities(where: {{transaction_version: {{_in: $v}}}}, \
+             order_by: [{{transaction_version: asc}}, {{event_index: asc}}], limit: {PAGE}, offset: $offset) \
+             {{ transaction_version event_index owner_address amount type asset_type is_gas_fee is_transaction_success gas_fee_payer_address storage_refund_amount }} }}"
+        );
+        let rows = self.pages(&query, json!({ "v": versions, "offset": 0 }), None)?;
         for a in rows {
             if let Some(list) = out.get_mut(&u64_field(&a, "transaction_version")?) {
                 list.push(a);
@@ -679,7 +711,8 @@ fn is_apt(asset_type: &str) -> bool {
 ///
 /// * index 0: the fee, `gas_used * gas_unit_price` less any storage
 ///   refund, charged to the fee payer (the sender unless the gas fee row
-///   names another), `AptosGasFee`;
+///   names another), `AptosGasFee`. A refund above the charge emits no fee
+///   and adds the excess to the payer's net change below;
 /// * index 1: the sender's net APT change excluding the fee, outbound or
 ///   inbound by its sign, counterparty the other owner when exactly one
 ///   other owner's APT changed;
@@ -688,7 +721,7 @@ fn is_apt(asset_type: &str) -> bool {
 ///
 /// Legs are net per owner, so the faucet's mint-then-send moves one leg
 /// per owner. Zero changes emit nothing; a failed transaction moves only
-/// the fee. For a plain `0x1::aptos_account::transfer` this is exactly the
+/// the fee (or the payer's refund excess). For a plain `0x1::aptos_account::transfer` this is exactly the
 /// simulator source's shape (`oic_service_reconciler::AptosBlocks`);
 /// a transfer to oneself nets to zero and emits only the fee. Other assets
 /// are not reported.
@@ -704,8 +737,11 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
         None => sender,
     };
     let refund = gas.map(|g| as_u64(&g["storage_refund_amount"]).unwrap_or(0)).unwrap_or(0);
-    let fee = u128::from(u64_field(tx, "gas_used")?) * u128::from(u64_field(tx, "gas_unit_price")?);
-    let fee = fee.saturating_sub(u128::from(refund));
+    let charge = u128::from(u64_field(tx, "gas_used")?) * u128::from(u64_field(tx, "gas_unit_price")?);
+    let fee = charge.saturating_sub(u128::from(refund));
+    // A refund above the charge is a net credit to the payer, deposited
+    // without a fungible asset event of its own.
+    let excess = u128::from(refund).saturating_sub(charge);
     let mut effects = Vec::new();
     let leg = |index: u32, address: [u8; 32], counterparty: Vec<u8>, amount: i128, mechanism, kind| ChainEffect {
         tx_id: id.clone(),
@@ -721,13 +757,11 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
     if fee > 0 {
         effects.push(leg(0, payer, Vec::new(), -(fee as i128), DiscoveryMechanism::AptosGasFee, EffectKind::Fee));
     }
-    if tx["success"].as_bool() != Some(true) {
-        return Ok(effects);
-    }
     let mut order: Vec<[u8; 32]> = Vec::new();
     let mut net: BTreeMap<[u8; 32], i128> = BTreeMap::new();
+    let success = tx["success"].as_bool() == Some(true);
     for a in activities {
-        if a["is_gas_fee"].as_bool() == Some(true) || !a["asset_type"].as_str().is_some_and(is_apt) {
+        if !success || a["is_gas_fee"].as_bool() == Some(true) || !a["asset_type"].as_str().is_some_and(is_apt) {
             continue;
         }
         let kind = a["type"].as_str().unwrap_or("");
@@ -744,6 +778,12 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
             order.push(owner);
         }
         *net.entry(owner).or_default() += sign * amount;
+    }
+    if excess > 0 {
+        if !order.contains(&payer) {
+            order.push(payer);
+        }
+        *net.entry(payer).or_default() += excess as i128;
     }
     let others: Vec<[u8; 32]> = order.iter().copied().filter(|o| *o != sender && net[o] != 0).collect();
     let sender_net = net.get(&sender).copied().unwrap_or(0);
