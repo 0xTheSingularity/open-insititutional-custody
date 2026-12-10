@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
-import { factorKnown, settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
+import { assertionMatches, factorKnown, settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
 import { page, relay } from "../src/components/super-wallet/session-relay";
 import {
   canManageSuperWallet,
@@ -154,6 +154,41 @@ test("an approval whose reply was lost is resent from the cache without opening 
     globalThis.fetch = realFetch;
     page.owner.clear();
   }
+});
+
+test("an approval assertion is matched to the registered passkey before it is sent", async () => {
+  const pair = () => crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const hex = (b: ArrayBuffer) => `0x${Buffer.from(b).toString("hex")}`;
+  // WebAuthn returns DER; WebCrypto signs raw r || s. Encode like an authenticator.
+  const der = (raw: Uint8Array) => {
+    const int = (n: Uint8Array) => {
+      let i = 0;
+      while (i < n.length - 1 && n[i] === 0) i++;
+      const v = n.slice(i);
+      return v[0] & 0x80 ? Uint8Array.from([0, ...v]) : v;
+    };
+    const r = int(raw.slice(0, 32));
+    const s = int(raw.slice(32));
+    return Uint8Array.from([0x30, r.length + s.length + 4, 0x02, r.length, ...r, 0x02, s.length, ...s]);
+  };
+  const assertionBy = async (key: CryptoKey) => {
+    const authenticatorData = crypto.getRandomValues(new Uint8Array(37));
+    const clientDataJSON = new TextEncoder().encode('{"type":"webauthn.get"}');
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataJSON));
+    const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, Uint8Array.from([...authenticatorData, ...hash])));
+    return { authenticatorData, clientDataJSON, signature: der(raw) };
+  };
+  const [approval, share] = [await pair(), await pair()];
+  const registered = hex(await crypto.subtle.exportKey("raw", approval.publicKey));
+  assert.equal(await assertionMatches(registered, await assertionBy(approval.privateKey)), true);
+  // The share passkey (any other passkey) does not match: refused before sending.
+  assert.equal(await assertionMatches(registered, await assertionBy(share.privateKey)), false);
+  // A tampered client data no longer matches either.
+  const tampered = await assertionBy(approval.privateKey);
+  tampered.clientDataJSON = new TextEncoder().encode('{"type":"webauthn.create"}');
+  assert.equal(await assertionMatches(registered, tampered), false);
+  // A compressed key cannot be checked here: unknown, not a refusal.
+  assert.equal(await assertionMatches(`0x02${registered.slice(4, 68)}`, await assertionBy(approval.privateKey)), null);
 });
 
 test("a wallet opened for recovery does not know its current factor", () => {

@@ -27,6 +27,7 @@ import {
   type Unavailable,
 } from "@/lib/super-wallet";
 import {
+  assertionMatches,
   deviceError,
   factorKnown,
   fromHex,
@@ -143,7 +144,22 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       const challenge = fromHex(check.statement);
       let assertion: Assertion;
       const approvalId = local.approvalCredentialId;
-      if (local.factor.kind === "passkey" && approvalId && approvalId !== local.factor.credentialId) {
+      if (!approvalId) {
+        // Opened by root id: this browser does not know the approval
+        // passkey. The user picks it; its assertion is checked against the
+        // registered key before anything is sent, and remembered if it matches.
+        const got = await getPasskey({ challenge, credentialId: null });
+        const registered = user.passkey?.public_key_sec1;
+        const matches = registered ? await assertionMatches(registered, got.assertion) : null;
+        if (matches === false)
+          throw new Error("That passkey is not the approval passkey registered for this wallet. Use the passkey that approves its signatures.");
+        assertion = got.assertion;
+        if (matches) ctx.setLocal({ ...local, approvalCredentialId: got.credentialId, approvalPublicKeySec1: registered });
+        secret =
+          local.factor.kind === "passkey"
+            ? (await secretFromPasskey(device, root, local.factor.credentialId)).secret
+            : (await secretFromWallet(device, root, ctx.network?.networkId ?? "solana")).secret;
+      } else if (local.factor.kind === "passkey" && approvalId !== local.factor.credentialId) {
         // After a rotation or recovery the share's passkey differs from the
         // registered approval passkey: approve with that one, then derive.
         assertion = (await getPasskey({ challenge, credentialId: approvalId })).assertion;

@@ -215,6 +215,48 @@ export async function getPasskey(options: {
   };
 }
 
+/** A DER ECDSA signature (WebAuthn's ES256 format) as raw `r || s`. */
+function derToRaw(der: Uint8Array): Uint8Array | null {
+  if (der[0] !== 0x30 || der[2] !== 0x02) return null;
+  const rLen = der[3];
+  const sAt = 4 + rLen;
+  if (der[sAt] !== 0x02) return null;
+  const sLen = der[sAt + 1];
+  const pad = (n: Uint8Array) => {
+    const trimmed = n.slice(Math.max(0, n.length - 32));
+    if (n.slice(0, n.length - trimmed.length).some((b) => b !== 0)) return null;
+    const out = new Uint8Array(32);
+    out.set(trimmed, 32 - trimmed.length);
+    return out;
+  };
+  const r = pad(der.slice(4, sAt));
+  const s = pad(der.slice(sAt + 2, sAt + 2 + sLen));
+  if (!r || !s) return null;
+  const raw = new Uint8Array(64);
+  raw.set(r);
+  raw.set(s, 32);
+  return raw;
+}
+
+/**
+ * Whether `assertion` was made by the passkey whose SEC1 public key is
+ * `sec1` (`0x` hex): ES256 over `authenticatorData || SHA-256(clientDataJSON)`,
+ * checked with WebCrypto. Null when the key is not an uncompressed P-256
+ * point (WebCrypto cannot import it), so the caller cannot tell.
+ */
+export async function assertionMatches(sec1: string, assertion: Assertion): Promise<boolean | null> {
+  const point = fromHex(sec1);
+  if (point.length !== 65 || point[0] !== 4) return null;
+  const key = await crypto.subtle.importKey("raw", point as BufferSource, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  const raw = derToRaw(assertion.signature);
+  if (!raw) return false;
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.clientDataJSON as BufferSource));
+  const signed = new Uint8Array(assertion.authenticatorData.length + hash.length);
+  signed.set(assertion.authenticatorData);
+  signed.set(hash, assertion.authenticatorData.length);
+  return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, raw as BufferSource, signed as BufferSource);
+}
+
 /** A share secret from a PRF passkey: one `get` with `challenge` (random
  * when absent). Returns the secret, the assertion and the id of the
  * passkey that answered (the one picked when `credentialId` is null). */
