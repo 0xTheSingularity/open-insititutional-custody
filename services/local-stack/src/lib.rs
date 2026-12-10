@@ -835,9 +835,10 @@ impl Stack {
             let chain = ["evm", "solana", "bitcoin"][i];
             let wallet = &p.wallets[i];
             // Before the Solana scan, and outside the reconciler's store
-            // lock, tokens activated since the last scan join its watch set.
+            // lock, tokens and wallets enrolled since the last scan join its
+            // watch set.
             let scanned = if i == 1 {
-                self.api.reconciler.export().and_then(|e| live.solana.track(&e.assets.into_values().collect::<Vec<_>>())).and_then(|()| source.scan(&self.api.reconciler))
+                self.api.reconciler.export().and_then(|e| live.solana.track(&e)).and_then(|()| source.scan(&self.api.reconciler))
             } else {
                 source.scan(&self.api.reconciler)
             };

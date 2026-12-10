@@ -394,11 +394,18 @@ impl Paced {
         if let Some(cap) = cap.filter(|c| *c < head.height) {
             head = self.inner.block(cap)?.state;
         }
-        let finalized = self.inner.finalized();
-        // Tiers are read separately; a finalized block above the head read
-        // just before it is still canonical, so scan up to it.
-        if finalized.height > head.height && cap.is_none() {
-            head = self.inner.block(finalized.height)?.state;
+        let mut finalized = self.inner.finalized();
+        if finalized.height > head.height {
+            if cap.is_none() {
+                // Tiers are read separately; a finalized block above the
+                // head read just before it is still canonical, so scan up to it.
+                head = self.inner.block(finalized.height)?.state;
+            } else {
+                // A capped head below finality is itself final. Hold it as
+                // finality too: the reconciler refuses a head below its
+                // finalized height, which would stall catch-up at the cap.
+                finalized = head.clone();
+            }
         }
         *self.view.lock().map_err(|_| OicError::internal("paced view lock"))? = Some((head, finalized));
         Ok(())
@@ -457,9 +464,10 @@ impl BlockSource for Paced {
 /// other accounts the wallet owns are not custody holdings here; move them
 /// into the ATA first.
 ///
-/// The set grows when a token is enrolled after bootstrap
-/// ([`SolanaWatchedBlocks::track`]). A new ATA counts only in slots after
-/// the one the source had indexed when it joined; that slot is saved in
+/// The set grows when a token or a wallet, such as a super-wallet user's,
+/// is enrolled after bootstrap ([`SolanaWatchedBlocks::track`]). A new
+/// account counts only in slots after the one the source had indexed when
+/// it joined; that slot is saved in
 /// [`SOLANA_WATCH_FILE`], so every reported block hash, including those the
 /// reconciler already stored, is the same after a restart.
 pub struct SolanaWatchedBlocks {
@@ -530,24 +538,35 @@ impl SolanaWatchedBlocks {
         Ok(self)
     }
 
-    /// Watch the ATA of every SPL token in `assets` on this network that is
-    /// not watched yet, counting its changes only after the slot indexed
-    /// now. Blocks at or below that slot keep the hashes the reconciler may
-    /// already hold; a balance the ATA held before it shows as a checkpoint
-    /// difference until a signed correction posts it, as for any token
-    /// enrolled later. The new set is saved before it is used. Call it
-    /// outside the reconciler's store lock: pass `Reconciler::export`'s
-    /// assets read before the scan.
-    pub fn track(&self, assets: &[Asset]) -> OicResult<()> {
+    /// How to keep the watch set in step with the reconciler: pass
+    /// `Reconciler::export` read before the scan, outside the reconciler's
+    /// store lock. It watches the ATA of every SPL token on this network
+    /// that is not watched yet, and the address of every wallet enrolled on
+    /// this network after bootstrap, such as a super-wallet user's (user
+    /// wallets hold the native coin only). Each counts only after the slot
+    /// indexed now. Blocks at or below that slot keep the hashes the
+    /// reconciler may already hold; a balance held before it shows as a
+    /// checkpoint difference until a signed correction posts it, as for any
+    /// token enrolled later. The new set is saved before it is used.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --lib enrolled_later`
+    pub fn track(&self, export: &oic_service_reconciler::OperationsExport) -> OicResult<()> {
         let (file, scanned) = self.enrolled.as_ref().ok_or_else(|| OicError::internal("track needs with_enrolled"))?;
         let network = self.client.profile().network_id;
-        let mine: Vec<Asset> = assets.iter().filter(|a| a.network_id == network).cloned().collect();
+        let mine: Vec<Asset> = export.assets.values().filter(|a| a.network_id == network).cloned().collect();
+        let mut wallets = Vec::new();
+        for e in export.enrollments.values().filter(|e| e.address.network_id == network) {
+            wallets.push(to_pubkey(e.address.address.as_slice(), "enrolled address")?);
+        }
         let mut s = self.lock()?;
         let since = s.covered.max(*scanned).max(self.anchor.0);
         let mut added = s.added.clone();
-        for ata in solana_watch_list(&self.watched[0], &mine)?.into_iter().skip(1) {
-            if !self.token_accounts.contains(&ata) {
-                added.entry(ata).or_insert(since);
+        let atas = solana_watch_list(&self.watched[0], &mine)?.into_iter().skip(1);
+        // A system account never carries token balances, so a wallet
+        // address in the token scope of `fetch` adds no token effects.
+        for account in atas.chain(wallets) {
+            if !self.watched.contains(&account) {
+                added.entry(account).or_insert(since);
             }
         }
         if added != s.added {
@@ -952,6 +971,49 @@ mod tests {
         assert!(paced.view.lock().unwrap().is_none(), "no view is held for the reconciler");
     }
 
+    /// A chain at head 200 with finality at 150, so a resumed scan is
+    /// capped below finality.
+    struct Behind;
+    impl BlockSource for Behind {
+        fn profile(&self) -> oic_adapter_api::ChainProfile {
+            unimplemented!()
+        }
+        fn source_id(&self) -> EvidenceSourceId {
+            EvidenceSourceId::unchecked("behind")
+        }
+        fn now(&self) -> UnixSeconds {
+            UnixSeconds(0)
+        }
+        fn head(&self) -> oic_domain_types::StateReference {
+            self.block(200).unwrap().state
+        }
+        fn finalized(&self) -> oic_domain_types::StateReference {
+            self.block(150).unwrap().state
+        }
+        fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+            let state = oic_domain_types::StateReference { height, hash: Bytes(vec![height as u8; 32]), commitment: "block".into() };
+            Ok(IndexedBlock { state, parent_hash: Bytes(vec![height.wrapping_sub(1) as u8; 32]), effects: vec![], approvals: vec![] })
+        }
+        fn balance(&self, _: &oic_domain_types::StateReference, _: &Bytes, _: &AssetKind) -> OicResult<Amount> {
+            unimplemented!()
+        }
+    }
+
+    /// Codex finding on PR #76: a capped head below finality is held as
+    /// finality too, so the reconciler accepts the view and catch-up
+    /// advances; a cap above finality keeps the real finalized block.
+    #[test]
+    fn a_capped_head_below_finality_is_held_as_finality() {
+        let paced = Paced::new(Arc::new(Behind)).resume_from(10);
+        paced.refresh_above(Some(74), Some(10)).unwrap();
+        let (head, finalized) = paced.view();
+        assert_eq!((head.height, finalized.height), (74, 74));
+        assert_eq!(finalized.hash, head.hash);
+        paced.refresh_above(Some(180), Some(10)).unwrap();
+        let (head, finalized) = paced.view();
+        assert_eq!((head.height, finalized.height), (180, 150));
+    }
+
     #[test]
     fn provider_urls_need_https_unless_on_this_machine() {
         for ok in ["https://rpc.example/key", "http://127.0.0.1:8545", "http://localhost:8899/", "http://[::1]:3002", "HTTPS://Upper.example"] {
@@ -1081,9 +1143,9 @@ mod tests {
         let before = hashes(&first);
         // The registry's token on this network; one on another is ignored.
         let token = Asset { network_id: first.client.profile().network_id, ..spl() };
-        first.track(&[spl()]).unwrap();
+        first.track(&export(&[spl()], &[])).unwrap();
         assert!(first.lock().unwrap().added.is_empty(), "a token on another network is not watched");
-        first.track(std::slice::from_ref(&token)).unwrap();
+        first.track(&export(std::slice::from_ref(&token), &[])).unwrap();
         assert_eq!(hashes(&first), before, "slots up to 110 keep their hashes");
         assert!(first.block(105).unwrap().effects.is_empty(), "the change before joining is not counted");
         TIP.store(120, std::sync::atomic::Ordering::SeqCst);
@@ -1091,7 +1153,7 @@ mod tests {
         let tokens: Vec<_> = first.block(120).unwrap().effects.into_iter().filter(|e| matches!(e.asset, AssetKind::SplToken { .. })).collect();
         assert_eq!(tokens.len(), 1, "the change after joining counts: {tokens:?}");
         let restarted = source(url, &[], 100).with_enrolled(file.clone(), 120).unwrap();
-        restarted.track(&[token]).unwrap();
+        restarted.track(&export(&[token], &[])).unwrap();
         assert_eq!(hashes(&restarted), grown, "a restart reports the same hashes");
         let saved: BTreeMap<String, u64> = crate::storage::read(&file).unwrap();
         assert_eq!(saved.into_values().collect::<Vec<_>>(), [110], "the ATA keeps the slot it joined at");
@@ -1100,6 +1162,58 @@ mod tests {
     /// CodeRabbit follow-up on PR #76: sending SPL tokens from a wallet with
     /// no associated token account is refused as a request error (fund it
     /// first), not as stale evidence to retry.
+    /// The reconciler's export with `assets` and one active enrollment per
+    /// `(address, network)` in `wallets`.
+    fn export(assets: &[Asset], wallets: &[(Pubkey, NetworkId)]) -> oic_service_reconciler::OperationsExport {
+        let enrollment = |(address, network): &(Pubkey, NetworkId)| {
+            let id = DepositAddressId::unchecked(to_base58(address));
+            let address = DepositAddress {
+                deposit_address_id: id.clone(),
+                institution_id: crate::provision::inst(),
+                environment_id: crate::provision::environment(),
+                vault_id: VaultId::unchecked("operating"),
+                chain_wallet_id: None,
+                chain_profile_id: ChainProfileId::unchecked("solana"),
+                network_id: network.clone(),
+                address: Bytes(address.to_vec()),
+                address_display: to_base58(address),
+                custody: AddressCustody::Controlled,
+                supported_assets: vec![],
+                routing_reference: None,
+                state: DepositAddressState::Active,
+                created_at: UnixSeconds(0),
+                retired_at: None,
+            };
+            let activation = AddressActivation { deposit_address_id: id.clone(), public_key_agreement: None, asset_network_configuration: None, recovery_metadata: None, monitoring_registration: None };
+            (id, oic_service_reconciler::Enrollment { address, activation, dust_threshold: Amount::ZERO })
+        };
+        let mut out = oic_service_reconciler::OperationsExport::default();
+        out.assets = assets.iter().map(|a| (a.asset_id.clone(), a.clone())).collect();
+        out.enrollments = wallets.iter().map(enrollment).collect();
+        out
+    }
+
+    /// Codex finding on PR #76: a wallet enrolled after bootstrap on this
+    /// network, such as a super-wallet user's, joins the watch set from the
+    /// slot indexed when it joined; the bootstrap wallet and a wallet on
+    /// another network do not.
+    #[test]
+    fn a_wallet_enrolled_later_joins_the_watch_set() {
+        let url = mock_rpc(|method, _| match method {
+            "getGenesisHash" => json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
+            other => panic!("unexpected RPC call {other}"),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SOLANA_WATCH_FILE);
+        let source = source(url, &[], 100).with_enrolled(file.clone(), 107).unwrap();
+        let here = source.client.profile().network_id;
+        let wallets = [(WALLET, here.clone()), (OTHER, here), (CLOSED, NetworkId::unchecked("evm-sepolia"))];
+        source.track(&export(&[], &wallets)).unwrap();
+        assert_eq!(source.lock().unwrap().added.clone(), BTreeMap::from([(OTHER, 107)]));
+        let saved: BTreeMap<String, u64> = crate::storage::read(&file).unwrap();
+        assert_eq!(saved, BTreeMap::from([(to_base58(&OTHER), 107)]), "the wallet is saved with the slot it joined at");
+    }
+
     #[test]
     fn an_spl_send_without_a_source_token_account_is_refused() {
         let url = mock_rpc(|method, _| {

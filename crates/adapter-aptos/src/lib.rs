@@ -561,7 +561,9 @@ impl ChainAdapter for AptosAdapter {
             return Err(OicError::stale_evidence("transaction is not committed at the evidence ledger version"));
         };
         let state = StateReference { height: obs.version, hash: obs.block_hash.clone(), commitment: evidence.state.commitment.clone() };
-        let fee = Amount(obs.gas_used as u128 * obs.gas_unit_price as u128);
+        // Aptos refunds freed storage after charging gas: the fee paid is the
+        // net charge, never below zero.
+        let fee = Amount((obs.gas_used as u128 * obs.gas_unit_price as u128).saturating_sub(obs.storage_refund as u128));
         if evidence.state.commitment == profile.finality_commitment && evidence.state.height >= obs.version.saturating_add(profile.finality_depth) {
             Ok(ChainObservation::Finalized {
                 tx_id: tx_id.clone(),
