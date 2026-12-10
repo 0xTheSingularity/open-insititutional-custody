@@ -16,7 +16,17 @@ CompactFIPS202.py) only. It checks
   hash-message` of "hello world" and of M(W) (the first vector of
   eip191.json), and the root id of Anvil account 0;
 * eip191.json (written by the Rust crate): the verdict of every
-  personal_sign signature.
+  personal_sign signature;
+* exit_keys.json (written by the Rust crate): every exit key and its HKDF
+  output, from HKDF-SHA256 over hmac and hashlib, the secp256k1 arithmetic
+  and Keccak-256 above, hashlib's RIPEMD-160, and hand-written Ed25519
+  base point multiplication. Known answers come first: RFC 5869 test case
+  1, RFC 8032 test 1, the EVM address of private key 1 and the program of
+  BIP173's P2WPKH example.
+* secp256k1_account_keys.json (written by the Rust crate): the test
+  network keys, and for every account A_u, tau_u, X_u = A_u + X_net +
+  tau_u*G under each network key, and the EVM address and P2WPKH program
+  of X_u. No two accounts share an address.
 
 Run from anywhere:
 
@@ -26,6 +36,7 @@ It prints one summary line and exits non-zero on the first mismatch.
 """
 
 import hashlib
+import hmac
 import json
 import pathlib
 import sys
@@ -202,6 +213,146 @@ def personal_sign_verdict(address, message, sig):
     return "accept" if recovered == address else "InvalidSignature"
 
 
+EXIT_INFO_PREFIX = b"singularity/exit/v1/"
+EXIT_FAMILIES = ["evm", "bitcoin", "solana"]
+
+# Ed25519 (RFC 8032): -x^2 + y^2 = 1 + d*x^2*y^2 over GF(2^255 - 19).
+ED_P = 2**255 - 19
+ED_D = -121665 * pow(121666, -1, ED_P) % ED_P
+ED_B = (
+    15112221349535400772501151409588531511454012693041857206046113283949847762202,
+    46316835694926478169428394003475163141307993866256225615783033603165251855960,
+)
+
+
+def hkdf_sha256(salt, ikm, info, length):
+    """RFC 5869 with SHA-256."""
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def ed_add(a, b):
+    t = ED_D * a[0] * b[0] * a[1] * b[1] % ED_P
+    x = (a[0] * b[1] + b[0] * a[1]) * pow(1 + t, -1, ED_P) % ED_P
+    y = (a[1] * b[1] + a[0] * b[0]) * pow(1 - t, -1, ED_P) % ED_P
+    return (x, y)
+
+
+def ed25519_public_key(seed):
+    """RFC 8032 section 5.1.5: clamp the low half of SHA-512(seed), multiply the base point."""
+    a = int.from_bytes(hashlib.sha512(seed).digest()[:32], "little")
+    a = (a & ((1 << 254) - 8)) | (1 << 254)
+    out, pt = (0, 1), ED_B
+    while a:
+        if a & 1:
+            out = ed_add(out, pt)
+        pt = ed_add(pt, pt)
+        a >>= 1
+    return (out[1] | (out[0] & 1) << 255).to_bytes(32, "little")
+
+
+def hash160(data):
+    try:
+        return hashlib.new("ripemd160", hashlib.sha256(data).digest()).digest()
+    except ValueError:
+        fail("this Python's hashlib has no RIPEMD-160, so the bitcoin exit keys cannot be checked")
+
+
+def exit_key(root_id, share_secret, family):
+    """(okm, secret, public key, address) of one exit key."""
+    info = EXIT_INFO_PREFIX + family.encode()
+    if family == "solana":
+        okm = hkdf_sha256(root_id, share_secret, info, 32)
+        public = ed25519_public_key(okm)
+        return okm, okm, public, public
+    okm = hkdf_sha256(root_id, share_secret, info, 64)
+    k = int.from_bytes(okm, "big") % N
+    if k == 0:
+        fail("an exit key reduced to zero")
+    point = mul(k, G)
+    if family == "evm":
+        address = keccak256(point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big"))[12:]
+    else:
+        address = hash160(compress(point))
+    return okm, k.to_bytes(32, "big"), compress(point), address
+
+
+def check_exit_keys(here):
+    """Known answers for each primitive, then every key of exit_keys.json. Returns the key count."""
+    okm = hkdf_sha256(bytes(range(13)), bytes([0x0B]) * 22, bytes(range(0xF0, 0xFA)), 42)
+    if okm.hex() != (
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    ):
+        fail("HKDF-SHA256, RFC 5869 test case 1")
+    rfc8032_1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    if ed25519_public_key(rfc8032_1).hex() != (
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    ):
+        fail("Ed25519 public key, RFC 8032 section 7.1 test 1")
+    if keccak256(G[0].to_bytes(32, "big") + G[1].to_bytes(32, "big"))[12:].hex() != (
+        "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+    ):
+        fail("EVM address of private key 1")
+    if hash160(compress(G)).hex() != "751e76e8199196d454941c45d1b3a323f1433bd6":
+        fail("P2WPKH program of BIP173's example bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+
+    vectors = json.loads((here / "exit_keys.json").read_text())
+    if vectors["info_prefix"].encode() != EXIT_INFO_PREFIX or vectors["families"] != EXIT_FAMILIES:
+        fail("exit_keys.json pins another info prefix or other family strings")
+    for v in vectors["keys"]:
+        if v["family"] not in EXIT_FAMILIES or v["info"].encode() != EXIT_INFO_PREFIX + v["family"].encode():
+            fail(f"exit key '{v['name']}': family or info")
+        got = exit_key(bytes.fromhex(v["root_id"]), bytes.fromhex(v["share_secret"]), v["family"])
+        for field, value in zip(["okm", "secret", "public_key", "address"], got):
+            if value.hex() != v[field]:
+                fail(f"exit key '{v['name']}': {field}")
+    return len(vectors["keys"])
+
+
+def check_account_keys(here):
+    """Every account of secp256k1_account_keys.json. Returns the account count."""
+    vectors = json.loads((here / "secp256k1_account_keys.json").read_text())
+    networks = {}
+    for label in ["evm", "bitcoin"]:
+        k = int.from_bytes(hashlib.sha256(f"oic-user-share test network key {label}".encode()).digest(), "big") % N
+        networks[label] = mul(k, G)
+        if compress(networks[label]).hex() != vectors["network_keys"][label]:
+            fail(f"test network key '{label}'")
+    if sorted(vectors["network_keys"]) != sorted(networks):
+        fail("secp256k1_account_keys.json pins other network keys")
+    evm_addresses, programs = set(), set()
+    for v in vectors["accounts"]:
+        root_id = bytes.fromhex(v["root_id"])
+        user_point = mul(h_c(b"SW/share/v1", [root_id, bytes.fromhex(v["share_secret"])]), G)
+        if compress(user_point).hex() != v["user_point"]:
+            fail(f"account '{v['name']}': user_point")
+        tau = h_c(b"SW/tweak/v2", [root_id, compress(user_point)])
+        if tau.to_bytes(32, "big").hex() != v["tweak"]:
+            fail(f"account '{v['name']}': tweak")
+        evm_key = add(add(user_point, networks["evm"]), mul(tau, G))
+        bitcoin_key = add(add(user_point, networks["bitcoin"]), mul(tau, G))
+        evm_address = keccak256(evm_key[0].to_bytes(32, "big") + evm_key[1].to_bytes(32, "big"))[12:]
+        program = hash160(compress(bitcoin_key))
+        for field, value in [
+            ("account_key_evm", compress(evm_key)),
+            ("evm_address", evm_address),
+            ("account_key_bitcoin", compress(bitcoin_key)),
+            ("p2wpkh_program", program),
+        ]:
+            if value.hex() != v[field]:
+                fail(f"account '{v['name']}': {field}")
+        evm_addresses.add(evm_address)
+        programs.add(program)
+    if len(evm_addresses) != len(vectors["accounts"]) or len(programs) != len(vectors["accounts"]):
+        fail("two accounts share an EVM address or a P2WPKH program")
+    return len(vectors["accounts"])
+
+
 def fail(message):
     print(f"MISMATCH: {message}")
     sys.exit(1)
@@ -243,11 +394,15 @@ def main():
         )
         if got != v["verdict"]:
             fail(f"personal_sign '{v['name']}': expected {v['verdict']}, got {got}")
+    exit_keys = check_exit_keys(here)
+    accounts = check_account_keys(here)
     print(
         f"ok: {len(oic['derivations'])} derivations and {len(oic['registrations'])} "
         f"registration verdicts agree; {strong_identity} refused registration has R = identity "
         f"and c over its SEC1 encoding 00; Keccak, M(W) hash and root id known answers agree; "
-        f"{len(signatures)} personal_sign verdicts agree"
+        f"{len(signatures)} personal_sign verdicts agree; HKDF, Ed25519, EVM address and P2WPKH "
+        f"known answers agree; {exit_keys} exit keys agree; {accounts} account keys and their "
+        f"addresses agree"
     )
 
 
