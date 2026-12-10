@@ -40,12 +40,19 @@
 //!   indexer has no transaction hashes, so each matching transaction costs
 //!   one REST call, and the anonymous quotas (fullnode: 40 000 compute
 //!   units per 5 minutes per IP; the indexer answers 429 too) do not allow
-//!   reading every devnet block. Each batch of 98 blocks costs one
-//!   indexer request and one REST call (the indexer's block hash is checked
-//!   against the fullnode's) when no watched address is active; a batch
-//!   with watched activity adds one indexer request per 100 activity rows
-//!   and one REST call per matching transaction. Its head is the newest block both indexer processors it reads
-//!   have finished, reused for 5 seconds.
+//!   reading every devnet block. A batch of up to 98 blocks costs:
+//!   - one indexer request for the blocks and the first page of versions
+//!     touching any watched address (one query covers them all), plus one
+//!     more per 100 such versions (a page of exactly 100 asks again, even
+//!     when the next page is empty);
+//!   - when any version matches, one indexer request per 100 activity rows
+//!     of those versions, rounded down, plus one;
+//!   - one REST call to check the indexer's block hash against the
+//!     fullnode's, one for genesis when the batch starts at block 0 or 1,
+//!     and one per matching transaction.
+//!
+//!   The head is the newest block both indexer processors it reads have
+//!   finished: one indexer request, reused for 5 seconds.
 //! * Effects are native APT only (coin `AptosCoin` and fungible asset `0xa`);
 //!   see [`transaction_effects`].
 //!
@@ -441,15 +448,7 @@ impl AptosRpcClient {
             }
         }
         let (height, hash) = self.read_indexed_tip()?;
-        let mut tip = lock(&self.tip);
-        // A slower concurrent read must not replace a newer tip.
-        if let Some((_, h, cached)) = *tip {
-            if h > height {
-                return Ok((h, cached));
-            }
-        }
-        *tip = Some((Instant::now(), height, hash));
-        Ok((height, hash))
+        Ok(keep_newer(&mut lock(&self.tip), height, hash))
     }
 
     /// One request: every processor's progress and the newest blocks.
@@ -848,6 +847,19 @@ fn rows(d: &Value, key: &str) -> OicResult<Vec<Value>> {
     d[key].as_array().cloned().ok_or_else(|| OicError::stale_evidence(format!("indexer answer has no `{key}` list")))
 }
 
+/// Cache the tip `(height, hash)` just read unless `slot` holds a higher
+/// one, and return the tip to use, so a slower concurrent read never moves
+/// the head back. An equal height refreshes the cache time.
+fn keep_newer(slot: &mut Option<(Instant, u64, [u8; 32])>, height: u64, hash: [u8; 32]) -> (u64, [u8; 32]) {
+    if let Some((_, cached, cached_hash)) = *slot {
+        if cached > height {
+            return (cached, cached_hash);
+        }
+    }
+    *slot = Some((Instant::now(), height, hash));
+    (height, hash)
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -893,4 +905,28 @@ fn canon<T: serde::Serialize>(v: &T) -> OicResult<Bytes> {
 
 fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two tip reads finish in either order; the newer one wins both times.
+    #[test]
+    fn aptos_tip_cache_keeps_the_newer_read_in_either_completion_order() {
+        let (old, new) = ((9, [9; 32]), (10, [10; 32]));
+        let mut slot = None;
+        assert_eq!(keep_newer(&mut slot, new.0, new.1), new);
+        assert_eq!(keep_newer(&mut slot, old.0, old.1), new, "a late older read returns the cached newer tip");
+        assert_eq!(slot.map(|(_, h, x)| (h, x)), Some(new), "and leaves it cached");
+
+        let mut slot = None;
+        assert_eq!(keep_newer(&mut slot, old.0, old.1), old);
+        assert_eq!(keep_newer(&mut slot, new.0, new.1), new, "a later newer read replaces the older tip");
+        assert_eq!(slot.map(|(_, h, x)| (h, x)), Some(new));
+
+        let before = slot.unwrap().0;
+        assert_eq!(keep_newer(&mut slot, new.0, new.1), new);
+        assert!(slot.unwrap().0 >= before, "an equal height refreshes the cache time");
+    }
 }
