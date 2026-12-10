@@ -219,6 +219,16 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
   the per-user aux run of section 2, rotation and resharing. See
   [the ECDSA user share](super-wallet-ecdsa-user-share.md) for how to use
   it, its tests, and what still differs from FROST.
+* **Two registration formats, to be made one.** `oic_user_share::secp256k1`
+  links no signing backend. It holds the share `a_u`, the point `A_u` and
+  the proof of knowledge in the format that ETO's consensus checks pin: the
+  curve id `secp256k1` for both ECDSA schemes, and a 64-byte proof
+  `c || s` under the tag `SW/pok/secp256k1/v1`. The provider's registration
+  (`Cggmp24Secp256k1Provider::register_user`) uses one curve id for each
+  scheme and a 65-byte proof `R || s` under the tag
+  `SW/schnorr/secp256k1/v1`. Each verifier refuses a registration made for
+  the other, so a wallet registered at ETO cannot yet be registered with
+  the provider.
 * **Identifiable abort (narrowed, gap 0001-15).** cggmp24 0.7.0 does not
   implement it. The provider now signs every round message and partial
   signature with the sender's Ed25519 identity key and names the sender of

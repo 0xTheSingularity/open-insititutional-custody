@@ -47,6 +47,8 @@ type Policy = {
     destinations: string[];
     purposes: string[];
     required_approvals: number;
+    /** Higher quorums above amounts in base units; absent when none. */
+    approval_tiers?: { above_base_units: string; required_approvals: number }[];
     max_amount_per_operation: string;
     max_native_fee_per_operation: string;
     exclude_proposer: boolean;
@@ -102,9 +104,11 @@ export type CustodyIntent = {
   proposer_credential_id: string;
   created_at: number;
 };
-/** Approvals the first matching policy rule requires, mirroring the kernel's
- * `match_rule` (empty scope lists match everything). Explanation only: the
- * custody service decides. `null` when no rule matches. */
+/** Approvals the first matching policy rule requires for this transfer's
+ * amount, mirroring the kernel's `match_rule` (empty scope lists match
+ * everything) and `required_approvals_for` (the largest of the base count
+ * and every tier the amount exceeds). Explanation only: the custody service
+ * decides. `null` when no rule matches. */
 export function requiredApprovals(record: CustodyIntentRecord): number | null {
   const { intent } = record;
   const transfer = intent.operation.asset_transfer;
@@ -117,7 +121,11 @@ export function requiredApprovals(record: CustodyIntentRecord): number | null {
       matches(r.destinations, transfer.destination_id) &&
       matches(r.purposes, intent.purpose),
   );
-  return rule ? rule.required_approvals : null;
+  if (!rule) return null;
+  const amount = BigInt(transfer.amount_base_units);
+  return (rule.approval_tiers ?? [])
+    .filter((tier) => amount > BigInt(tier.above_base_units))
+    .reduce((most, tier) => Math.max(most, tier.required_approvals), rule.required_approvals);
 }
 
 const preDispatchStates = new Set<string>([
@@ -420,6 +428,12 @@ function policy(value: unknown) {
       strings(r[key]),
     );
     integer(r.required_approvals);
+    if (r.approval_tiers !== undefined)
+      list(r.approval_tiers).forEach((tier) => {
+        const t = object(tier);
+        amount(t.above_base_units);
+        integer(t.required_approvals);
+      });
     amount(r.max_amount_per_operation);
     amount(r.max_native_fee_per_operation);
     require(typeof r.exclude_proposer === "boolean");

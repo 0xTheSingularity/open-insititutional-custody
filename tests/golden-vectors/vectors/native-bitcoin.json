@@ -3,7 +3,7 @@
     "name": "bitcoin-psbt-p2wpkh-bip143-sighash-all",
     "adapter_id": "bitcoin",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "647f0133e3e0be8ee3fc2864a50be2c0b0144cbbc0be7907ce5f15956e14c14f",
+    "verifier_build_hash_hex": "b18dbe8b81a922d519130d30f858b81a23deb09a714b97a096d9a7ac08f37f62",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"

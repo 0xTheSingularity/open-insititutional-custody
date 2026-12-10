@@ -1,9 +1,11 @@
 //! The wallet's output descriptor (BIP-380/381/382) and the change rule
 //! that RFC 0001 §11.1 and acceptance case A25 depend on.
 //!
-//! A wallet enrolled with this adapter is exactly `wpkh(<compressed key>)`:
-//! one SegWit v0 key-hash script derived from the key descriptor's public
-//! key. Build it with [`WalletDescriptor::from_public_key`], print it with
+//! A wallet enrolled with this adapter is exactly `wpkh(<compressed key>)`
+//! (one SegWit v0 key-hash script, [`WalletDescriptor`]) or exactly
+//! `rawtr(<x-only output key>)` (one Taproot key-path script,
+//! [`TaprootDescriptor`]), derived from the key descriptor's public key;
+//! [`Descriptor`] holds either. Build it with [`WalletDescriptor::from_public_key`], print it with
 //! [`WalletDescriptor::to_string_with_checksum`] (BIP-380 checksum), and ask
 //! [`WalletDescriptor::script_pubkey`] for the only script that may receive
 //! change. The verifier treats an output as change **only** when its script
@@ -19,7 +21,7 @@
 //! assert_eq!(descriptor_checksum("raw(deadbeef)").unwrap(), "89f8spxm"); // BIP-380 example
 //! ```
 
-use crate::script::p2wpkh_script;
+use crate::script::{p2tr_script, p2wpkh_script};
 use crate::wire::hash160;
 use k256::PublicKey as K256PublicKey;
 use oic_domain_types::{OicError, OicResult};
@@ -61,6 +63,94 @@ impl WalletDescriptor {
         let body = format!("wpkh({})", hex::encode(self.public_key));
         let c = descriptor_checksum(&body).expect("hex and wpkh() are in the descriptor character set");
         format!("{body}#{c}")
+    }
+}
+
+/// `rawtr(KEY)` (BIP-386) over one 32-byte x-only Taproot **output** key.
+///
+/// How to use it: the key is the BIP-341 output key itself (a BIP-340
+/// threshold provider's key descriptor already holds it, tweaked), so the
+/// script is `OP_1 <key>` with no further tweak; that is why the descriptor
+/// is `rawtr()`, not `tr()`. Build it with [`TaprootDescriptor::from_output_key`];
+/// spends are key-path only, with BIP-341 `SIGHASH_DEFAULT`.
+///
+/// ```
+/// use oic_adapter_bitcoin::descriptor::*;
+/// let k = hex::decode("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
+/// let d = TaprootDescriptor::from_output_key(&k).unwrap();
+/// assert_eq!(hex::encode(d.script_pubkey()), "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+/// assert!(d.to_string_with_checksum().starts_with("rawtr(79be667e"));
+/// ```
+///
+/// Verify: `cargo test --locked -p oic-adapter-bitcoin --doc descriptor`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaprootDescriptor {
+    /// The x-only output key (BIP-340 encoding).
+    pub output_key: [u8; 32],
+}
+
+impl TaprootDescriptor {
+    /// Descriptor for a 32-byte x-only key. Fails with `InvalidRequest`
+    /// when the bytes are not the x coordinate of a secp256k1 point.
+    pub fn from_output_key(key: &[u8]) -> OicResult<TaprootDescriptor> {
+        let output_key: [u8; 32] = key.try_into().map_err(|_| OicError::invalid_request("rawtr() requires a 32-byte x-only public key"))?;
+        k256::schnorr::VerifyingKey::from_bytes(&output_key).map_err(|_| OicError::invalid_request("x-only key is not on secp256k1"))?;
+        Ok(TaprootDescriptor { output_key })
+    }
+
+    /// The single scriptPubKey this descriptor produces: `OP_1 <output key>`.
+    pub fn script_pubkey(&self) -> Vec<u8> {
+        p2tr_script(&self.output_key)
+    }
+
+    /// `rawtr(<hex key>)#<checksum>`.
+    pub fn to_string_with_checksum(&self) -> String {
+        let body = format!("rawtr({})", hex::encode(self.output_key));
+        let c = descriptor_checksum(&body).expect("hex and rawtr() are in the descriptor character set");
+        format!("{body}#{c}")
+    }
+}
+
+/// The wallet's descriptor: P2WPKH (ECDSA key) or P2TR key path (BIP-340 key).
+///
+/// How to use it: [`Descriptor::for_key`] picks the kind from the key's
+/// scheme; the adapter then asks it for the script, the descriptor string,
+/// and which sighash and witness the inputs use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Descriptor {
+    /// `wpkh(KEY)`.
+    Wpkh(WalletDescriptor),
+    /// `rawtr(KEY)`.
+    Tr(TaprootDescriptor),
+}
+
+impl Descriptor {
+    /// The descriptor for a key of `scheme`: `wpkh()` for
+    /// `EcdsaSecp256k1Sha256dPrehashed` (33-byte compressed key), `rawtr()`
+    /// for `SchnorrBip340` (32-byte x-only key). Any other scheme fails with
+    /// `UnsupportedCapability`; a bad key with `InvalidRequest`.
+    pub fn for_key(scheme: oic_domain_types::SchemeId, key: &[u8]) -> OicResult<Descriptor> {
+        match scheme {
+            oic_domain_types::SchemeId::EcdsaSecp256k1Sha256dPrehashed => Ok(Descriptor::Wpkh(WalletDescriptor::from_public_key(key)?)),
+            oic_domain_types::SchemeId::SchnorrBip340 => Ok(Descriptor::Tr(TaprootDescriptor::from_output_key(key)?)),
+            other => Err(OicError::unsupported(format!("Bitcoin adapter does not support key scheme {other:?}"))),
+        }
+    }
+
+    /// The wallet's only scriptPubKey (inputs and change).
+    pub fn script_pubkey(&self) -> Vec<u8> {
+        match self {
+            Descriptor::Wpkh(d) => d.script_pubkey(),
+            Descriptor::Tr(d) => d.script_pubkey(),
+        }
+    }
+
+    /// The descriptor string with its BIP-380 checksum.
+    pub fn to_string_with_checksum(&self) -> String {
+        match self {
+            Descriptor::Wpkh(d) => d.to_string_with_checksum(),
+            Descriptor::Tr(d) => d.to_string_with_checksum(),
+        }
     }
 }
 
@@ -114,5 +204,15 @@ mod tests {
         off[0] = 0x02;
         off[1..].copy_from_slice(&[0xff; 32]);
         assert!(WalletDescriptor::from_public_key(&off).is_err());
+    }
+
+    #[test]
+    fn rawtr_refuses_wrong_lengths_and_non_x_coordinates() {
+        assert!(TaprootDescriptor::from_output_key(&[0x02; 33]).is_err());
+        // BIP-340 test vector 5: "public key not on the curve".
+        let off = hex::decode("eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34").unwrap();
+        assert!(TaprootDescriptor::from_output_key(&off).is_err());
+        // x at or above the field size.
+        assert!(TaprootDescriptor::from_output_key(&[0xff; 32]).is_err());
     }
 }

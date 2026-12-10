@@ -89,6 +89,7 @@ fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuth
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
         users: None,
+        checks: PreSignChecks::default(),
     })
 }
 
@@ -158,6 +159,7 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/destinations/proposals", Scope::Administer),
         ("/v1/policies/proposals", Scope::Administer),
         ("/v1/recovery-ceremonies/proposals", Scope::Recover),
+        ("/v1/approval-credentials/retirements", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/approvals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
@@ -494,4 +496,46 @@ async fn webhooks_deliver_signed_events_in_order_and_retry() {
     let (status, read) = call(&app, "GET", "/v1/webhooks/all", "only-audit", None).await;
     assert_eq!((status, read["acknowledged_sequence"].clone()), (StatusCode::OK, json!(sequences[2])));
     assert!(api.deliver_webhooks(&recorder, 100).unwrap().iter().all(|d| d.delivered == 0), "nothing redelivered after acknowledgment");
+}
+
+/// Offboarding a member: their custody approval passkey stays enrolled until
+/// the administrative quorum signs its retirement, then the authority refuses
+/// it. Verify: `cargo test --locked -p oic-service-api --test governance offboarded_members_approval_key_retires_at_admin_quorum`.
+#[tokio::test]
+async fn offboarded_members_approval_key_retires_at_admin_quorum() {
+    let (world, _evm, _dir, api, app) = setup(0);
+    let credential = world.approver_credentials().into_iter().next().unwrap();
+    let change = oic_authorization_state::CredentialChange {
+        institution_id: world.authority.config().institution_id.clone(),
+        environment_id: world.authority.config().environment_id.clone(),
+        credential_id: credential.credential_id.clone(),
+        previous_change: 0,
+        credential: Some(credential.clone()),
+    };
+    let hash = change.hash().unwrap();
+    let signatures = world.admins[..2].iter().map(|(id, key)| sign(key, id, &hash)).collect();
+    world.authority.change_credential(change, signatures).unwrap();
+    let request = json!({ "person_id": credential.person_id, "reason": "offboarded" });
+
+    assert_eq!(call(&app, "POST", "/v1/approval-credentials/retirements", "admin", Some(json!({ "person_id": "nobody", "reason": "x" }))).await.0, StatusCode::NOT_FOUND);
+    let (status, proposals) = call(&app, "POST", "/v1/approval-credentials/retirements", "admin", Some(request.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{proposals}");
+    let proposal = &proposals[0];
+    assert_eq!(proposal["diff"]["direction"], "narrowing", "{proposal}");
+    assert_eq!(call(&app, "POST", "/v1/approval-credentials/retirements", "admin", Some(request)).await.1, proposals, "proposing again returns the same proposals");
+
+    // One admin signature is not the quorum: the credential still counts.
+    let (_, one) = admin_approves(&app, &world, proposal, 0).await;
+    assert_eq!(state(&one), "pending_approvals", "{one}");
+    assert!(api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
+    // Simulate a lost acknowledgement: the authority retires the credential
+    // with the quorum's signatures, but the API never records it.
+    let change: oic_authorization_state::CredentialChange = serde_json::from_value(proposal["change"]["approval_credential"]["change"].clone()).unwrap();
+    let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+    let quorum = world.admins[..2].iter().map(|(id, key)| sign(key, id, &hash)).collect();
+    let committed = world.authority.change_credential(change, quorum).unwrap();
+    let (_, done) = admin_approves(&app, &world, proposal, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(done["state"]["active"]["commit_sequence"], committed, "{done}");
+    assert!(!api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
 }

@@ -366,6 +366,76 @@ pub struct PolicyRule {
     /// canonical encoding when empty, so existing policy hashes do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_authenticator_aaguids: Vec<Bytes>,
+    /// More approvals for larger amounts, on top of `required_approvals`.
+    ///
+    /// How to use: add `ApprovalTier { above_base_units: Amount(1_000), required_approvals: 2 }`
+    /// so an operation moving more than 1,000 base units of the rule's asset
+    /// needs two distinct approvers while smaller ones need `required_approvals`.
+    /// Amounts are base units of whatever asset the rule matches, so the same
+    /// rule shape works on every chain. [`PolicyRule::required_approvals_for`]
+    /// gives the count for an amount; the policy kernel and the authority both
+    /// use it. Omitted from the canonical encoding when empty, so existing
+    /// policy hashes do not change.
+    ///
+    /// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold` and
+    /// `cargo test -p oic-authorization-state --test approvals token_transfer_over_limit_needs_extra_approvers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_tiers: Vec<ApprovalTier>,
+    /// An automated co-signer that must approve every operation this rule
+    /// matches, in addition to the human quorum (like an API co-signer).
+    ///
+    /// How to use: enroll an Ed25519 approval credential with role
+    /// `Automated` through the admin quorum (`Authority::change_credential`),
+    /// name its credential id here, and give the API its callback URL
+    /// (`OIC_COSIGNER_<ID>_URL`). The API calls the callback at submit; the
+    /// callback answers approve with a grant signed by that key, or a signed
+    /// reject. The policy kernel returns `RequireApprovals` with
+    /// `COSIGNER_APPROVAL_MISSING` until a valid grant from this credential is
+    /// present, so the D1 authority and every signer refuse without it. The
+    /// co-signer's grant never counts toward `required_approvals`. Omitted
+    /// from the canonical encoding when `None`, so existing policy hashes do
+    /// not change; removing it is a widening change.
+    ///
+    /// Verify: `cargo test -p oic-policy-kernel cosigner_` and
+    /// `cargo test -p oic-signer --test cosigner missing_cosigner_signature_refuses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosigner: Option<CredentialId>,
+}
+
+/// An amount threshold in a [`PolicyRule`]: an operation whose amount is
+/// strictly greater than `above_base_units` needs at least `required_approvals`.
+///
+/// How to use: list one per threshold in `PolicyRule::approval_tiers`; the
+/// largest count among the tiers an amount exceeds applies, and never fewer
+/// than the rule's own `required_approvals`.
+///
+/// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalTier {
+    /// Amounts strictly above this many base units use this tier.
+    pub above_base_units: Amount,
+    /// Distinct approvals an amount in this tier needs.
+    pub required_approvals: u8,
+}
+
+impl PolicyRule {
+    /// How many distinct approvals an operation moving `amount` base units
+    /// needs under this rule: the largest of `required_approvals` and every
+    /// tier whose `above_base_units` the amount exceeds.
+    ///
+    /// How to use: pass the operation's largest asset outflow. The policy
+    /// kernel and the authority's reserve check call it, so callers that only
+    /// explain a requirement (builders, approval displays) should too.
+    ///
+    /// Verify: `cargo test -p oic-policy-kernel approval_tiers_raise_quorum_above_each_threshold`.
+    pub fn required_approvals_for(&self, amount: Amount) -> u8 {
+        self.approval_tiers
+            .iter()
+            .filter(|tier| amount > tier.above_base_units)
+            .map(|tier| tier.required_approvals)
+            .fold(self.required_approvals, u8::max)
+    }
 }
 
 /// Signed, versioned policy: ordered allow rules plus hard denials.
@@ -413,6 +483,21 @@ pub struct PolicyBundle {
     /// change.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub privilege_expansion_delay_seconds: u64,
+    /// Pre-sign transaction screening, one entry per screened vault.
+    ///
+    /// How to use: add `VaultScreening { vault_id, denied_addresses,
+    /// providers }` for each vault whose destinations must be screened. The
+    /// policy kernel denies a destination on `denied_addresses` with
+    /// `SCREENING_DENIED_ADDRESS` on every chain, and the D1 authority refuses
+    /// to record approvals or reserve for an intent in a screened vault until
+    /// a passing screening verdict is recorded (`Authority::record_check`).
+    /// Removing a vault, a denied address or a provider is a widening change.
+    /// Empty (the default) is omitted from the canonical encoding, so
+    /// existing policy hashes do not change.
+    ///
+    /// Verify: `cargo test -p oic-authorization-state --test checks screening_deny_refuses`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screening: Vec<VaultScreening>,
     /// Administrative-quorum signatures over the record's domain-separated
     /// hash (see the type doc). Verifiers count only signatures by enrolled
     /// admin credentials and refuse the record below the quorum.
@@ -421,6 +506,58 @@ pub struct PolicyBundle {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+/// Screening configuration for one vault, carried in
+/// [`PolicyBundle::screening`] and signed with the rest of the policy.
+///
+/// How to use: list chain-native addresses to refuse in `denied_addresses`
+/// (compared as bytes on their network, so the same entry shape works for
+/// Bitcoin, EVM, Solana and every other adapter) and the names of HTTP
+/// screening providers in `providers`. A provider's URL and bearer token come
+/// from the API's environment (`OIC_SCREENING_<NAME>_URL`,
+/// `OIC_SCREENING_<NAME>_TOKEN`), never from the policy or the repository.
+/// An entry with no providers screens against the deny-list only.
+///
+/// Verify: `cargo test -p oic-policy-kernel screening_denied_address_denies_on_every_chain`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultScreening {
+    /// The screened vault.
+    pub vault_id: VaultId,
+    /// Destinations refused before any provider is asked.
+    pub denied_addresses: Vec<ScreenedAddress>,
+    /// Provider names (`[a-z0-9-]`, 1 to 32 bytes) whose verdicts must all
+    /// allow the destination.
+    pub providers: Vec<String>,
+}
+
+/// One chain-native address on one network, as a deny-list entry.
+///
+/// How to use: copy `network_id` and `address` from the destination record
+/// (`CounterpartyDestination::address`), not from its display string.
+///
+/// Verify: `cargo test -p oic-policy-kernel screening_denied_address_denies_on_every_chain`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenedAddress {
+    /// Network the address is on.
+    pub network_id: NetworkId,
+    /// Chain-native address bytes.
+    pub address: Bytes,
+}
+
+impl PolicyBundle {
+    /// The screening entry for `vault_id`, or `None` when the vault is not
+    /// screened.
+    ///
+    /// How to use: the API asks the providers named here before it records a
+    /// verdict; the kernel and the D1 authority use it to refuse.
+    ///
+    /// Verify: `cargo test -p oic-authorization-state --test checks`.
+    pub fn screening_for(&self, vault_id: &VaultId) -> Option<&VaultScreening> {
+        self.screening.iter().find(|s| &s.vault_id == vault_id)
+    }
 }
 
 /// Signature by an enrolled credential over a domain-separated hash.

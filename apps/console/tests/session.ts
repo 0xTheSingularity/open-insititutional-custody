@@ -42,9 +42,29 @@ export function signIn(
     } else adminCookie = (globalThis as Record<string, unknown>)[`admin:${directory}`] as string;
     const admin = authenticate(db, new Request("http://localhost/", { headers: { cookie: adminCookie } }));
     const username = `person-${++counter}`;
-    const { invite_code } = invite(db, admin, { username, display_name: username, roles, vaults });
+    // Granting Admin needs an admin quorum once two admins exist; tests that
+    // are not about that rule seed the role directly after enrollment.
+    const invited = roles.filter((role) => role !== "security_admin");
+    const { user_id, invite_code } = invite(db, admin, {
+      username,
+      display_name: username,
+      roles: invited.length ? invited : ["viewer"],
+      vaults,
+    });
     const { session } = enroll(db, { username, invite_code, password: "person-password-1" });
+    if (invited.length !== roles.length)
+      db.prepare("UPDATE users SET roles = ? WHERE user_id = ?").run(JSON.stringify(roles), user_id);
     return `${SESSION_COOKIE}=${session}`;
+  } finally {
+    db.close();
+  }
+}
+
+/** The user ID behind a cookie from {@link signIn}, for intents that must name their proposer. */
+export function userIdOf(directory: string, cookie: string): string {
+  const db = openStore(directory);
+  try {
+    return authenticate(db, new Request("http://localhost/", { headers: { cookie } })).user_id;
   } finally {
     db.close();
   }

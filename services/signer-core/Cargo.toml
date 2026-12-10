@@ -11,6 +11,7 @@ oic-canonical-encoding.workspace = true
 oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true
 oic-crypto-provider-frost-ed25519.workspace = true
+oic-crypto-provider-cggmp24-secp256k1.workspace = true
 oic-signer.workspace = true
 oic-replicated-authority.workspace = true
 oic-membership.workspace = true

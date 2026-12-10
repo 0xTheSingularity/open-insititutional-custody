@@ -122,8 +122,11 @@
 pub mod attribution;
 mod seal;
 pub mod user_share;
+mod user_state;
 pub mod wire;
 mod worker;
+
+pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
 
 use cggmp24::generic_ec::Scalar;
 use cggmp24::key_share::{AnyKeyShare, AuxInfo, IncompleteKeyShare};
@@ -183,6 +186,7 @@ pub const SCHEMES: [SchemeId; 3] =
 pub fn signature_len(scheme: SchemeId) -> usize {
     if scheme == SchemeId::EcdsaSecp256k1Sha256Prehashed { 64 } else { 65 }
 }
+
 /// Signing sessions that may hold a protocol thread at once (see the crate docs).
 pub const MAX_LIVE_SESSIONS: usize = 64;
 
@@ -692,6 +696,8 @@ pub struct Cggmp24Secp256k1Provider {
     peer_identities: Mutex<BTreeMap<ParticipantId, IdentityPublicKey>>,
     /// Super wallet users per network key (see [`user_share`]).
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
+    user_store: Mutex<Option<user_state::UserStateFile>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -743,6 +749,7 @@ impl Cggmp24Secp256k1Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            user_store: Mutex::new(None),
         }
     }
 
@@ -884,6 +891,13 @@ impl Cggmp24Secp256k1Provider {
 
     /// Validate a completed key share against a descriptor and install it.
     fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
+        Ok(())
+    }
+
+    /// Refuse a key share that does not belong to this participant's slot of `descriptor`.
+    fn check_share(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
         let expected_i = descriptor.participants.iter().position(|p| *p == self.participant).ok_or_else(|| OicError::scope("this participant is not in the key"))?;
         if usize::from(share.core.i) != expected_i {
             return Err(OicError::scope("key share index does not match this participant's position in the descriptor"));
@@ -891,10 +905,9 @@ impl Cggmp24Secp256k1Provider {
         if usize::from(share.n()) != descriptor.participants.len() || share.min_signers() != descriptor.threshold || share.core.vss_setup.is_none() {
             return Err(OicError::scope("key share participant count or threshold does not match the descriptor"));
         }
-        if public_key_of(self.scheme, &share) != descriptor.public_key {
+        if public_key_of(self.scheme, share) != descriptor.public_key {
             return Err(OicError::scope("key share does not match the descriptor public key"));
         }
-        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok(())
     }
 
@@ -1074,8 +1087,11 @@ impl Cggmp24Secp256k1Provider {
             self.check_user_snapshot(&descriptor.key_id, snapshot)?;
         }
         let sealed = self.seal_share(&descriptor, &share)?;
-        self.install(&descriptor, share)?;
-        self.install_users(&descriptor.key_id, std::mem::take(&mut c.users));
+        self.check_share(&descriptor, &share)?;
+        // The per-user records are sealed first; if that write fails,
+        // neither the share nor the records are installed.
+        self.install_users(&descriptor.key_id, std::mem::take(&mut c.users))?;
+        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok((descriptor, sealed))
     }
 

@@ -21,11 +21,11 @@
 //! #     purposes: vec![], max_amount_per_operation: Amount(100), max_native_fee_per_operation: Amount(10),
 //! #     rolling_limits: vec![], required_approvals: 2, approval_roles: vec![], exclude_proposer: true,
 //! #     operating_window: None, vault_tiers: vec![], rolling_native_fee_limits: vec![],
-//! #     allowed_authenticator_aaguids: vec![] };
+//! #     allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None };
 //! # let before = PolicyBundle { policy_id: PolicyId::unchecked("p"), policy_epoch: Epoch(1),
 //! #     institution_id: InstitutionId::unchecked("i"), environment_id: EnvironmentId::unchecked("e"),
 //! #     rules: vec![rule], denied_destinations: vec![], denied_assets: vec![], max_evidence_age_seconds: 60,
-//! #     allowlist_version: 1, activation_epoch: Epoch(1), privilege_expansion_delay_seconds: 0,
+//! #     allowlist_version: 1, activation_epoch: Epoch(1), privilege_expansion_delay_seconds: 0, screening: vec![],
 //! #     administrative_signatures: vec![] };
 //! let mut after = before.clone();
 //! after.policy_epoch = Epoch(2);
@@ -100,6 +100,23 @@ fn limits_widen(before: &[ExposureLimit], after: &[ExposureLimit]) -> bool {
     before.iter().any(|b| !after.iter().any(|a| a.window_seconds == b.window_seconds && a.max_outflow_base_units <= b.max_outflow_base_units))
 }
 
+/// Approval tiers widen when some amount needs fewer approvals after the
+/// change. The requirement only steps up just above a threshold, so checking
+/// zero and one past every threshold of either rule covers every amount.
+fn tiers_widen(b: &PolicyRule, a: &PolicyRule) -> bool {
+    let steps = b.approval_tiers.iter().chain(&a.approval_tiers).map(|t| Amount(t.above_base_units.0.saturating_add(1)));
+    std::iter::once(Amount::ZERO).chain(steps).any(|amount| a.required_approvals_for(amount) < b.required_approvals_for(amount))
+}
+
+/// Screening widens when a vault stops being screened, or loses a denied
+/// address or a provider.
+fn screening_widens(before: &[VaultScreening], after: &[VaultScreening]) -> bool {
+    before.iter().any(|b| match after.iter().find(|a| a.vault_id == b.vault_id) {
+        None => true,
+        Some(a) => b.denied_addresses.iter().any(|d| !a.denied_addresses.contains(d)) || b.providers.iter().any(|p| !a.providers.contains(p)),
+    })
+}
+
 fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
     let p = |f: &str| format!("rules[{}].{f}", a.rule_id);
     push(out, p("vaults"), &b.vaults, &a.vaults, scope_widens(&b.vaults, &a.vaults));
@@ -124,6 +141,9 @@ fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
         limits_widen(&b.rolling_native_fee_limits, &a.rolling_native_fee_limits),
     );
     push(out, p("required_approvals"), &b.required_approvals, &a.required_approvals, a.required_approvals < b.required_approvals);
+    push(out, p("approval_tiers"), &b.approval_tiers, &a.approval_tiers, tiers_widen(b, a));
+    // Dropping or swapping the co-signer removes an independent check.
+    push(out, p("cosigner"), &b.cosigner, &a.cosigner, b.cosigner.is_some());
     push(out, p("approval_roles"), &b.approval_roles, &a.approval_roles, a.approval_roles.iter().any(|r| !b.approval_roles.contains(r)));
     push(
         out,
@@ -144,7 +164,7 @@ fn rule_diff(out: &mut Vec<DiffEntry>, b: &PolicyRule, a: &PolicyRule) {
 /// only when no surviving rule came after it: the kernel applies the first
 /// matching rule, so removing a rule that shadowed a later, broader one lets
 /// that one match instead, and that removal widens. A change in the relative
-/// order of surviving rules widens for the same reason. Removed hard denials, a longer
+/// order of surviving rules widens for the same reason. Removed hard denials, weaker screening, a longer
 /// evidence age, a shorter expansion delay, and a different `policy_id` also
 /// widen. Epochs, `allowlist_version`, and signatures are not compared.
 pub fn policy_diff(before: Option<&PolicyBundle>, after: &PolicyBundle) -> ConfigDiff {
@@ -175,6 +195,7 @@ pub fn policy_diff(before: Option<&PolicyBundle>, after: &PolicyBundle) -> Confi
             &after.privilege_expansion_delay_seconds,
             after.privilege_expansion_delay_seconds < b.privilege_expansion_delay_seconds,
         );
+        push(&mut out, "screening".into(), &b.screening, &after.screening, screening_widens(&b.screening, &after.screening));
     }
     let kept_before: Vec<&str> = before_rules.iter().map(|r| r.rule_id.as_str()).filter(|id| after.rules.iter().any(|a| a.rule_id == *id)).collect();
     let kept_after: Vec<&str> = after.rules.iter().map(|r| r.rule_id.as_str()).filter(|id| before_rules.iter().any(|b| b.rule_id == *id)).collect();

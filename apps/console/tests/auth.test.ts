@@ -93,14 +93,19 @@ test("people management: invite, role change, self-change and last-admin guards,
   const me = people.find((p) => p.roles.includes("security_admin") && p.username.startsWith("person"))!;
   const bootstrap = people.find((p) => p.username === "bootstrap-admin")!;
   assert.equal((await call(`people/${me.user_id}`, "PUT", { roles: ["viewer"], vaults: ["*"] }, admin)).status, 403);
-  // Two admins exist, so demoting the bootstrap admin is allowed; then `me` is the last one.
-  assert.equal((await call(`people/${bootstrap.user_id}`, "PUT", { roles: ["auditor"], vaults: ["*"] }, admin)).status, 200);
+  // Removing Admin goes through an admin change. Two admins exist and the
+  // bootstrap admin cannot vote on their own change, so `me` alone is the
+  // quorum; then `me` is the last admin.
+  assert.equal((await call(`people/${bootstrap.user_id}`, "PUT", { roles: ["auditor"], vaults: ["*"] }, admin)).status, 409);
+  const demoted = await call("admin-changes", "POST", { kind: "role", user_id: bootstrap.user_id, roles: ["auditor"], vaults: ["*"] }, admin);
+  assert.equal(demoted.body.status, "applied");
   const viewerId = people.find((p) => p.roles.includes("viewer"))!.user_id;
-  assert.equal((await call(`people/${viewerId}`, "PUT", { roles: ["security_admin"], vaults: ["*"] }, admin)).status, 200);
+  const promoted = await call("admin-changes", "POST", { kind: "role", user_id: viewerId, roles: ["security_admin"], vaults: ["*"] }, admin);
+  assert.equal(promoted.body.status, "applied");
   assert.equal((await call(`people/${viewerId}/disable`, "POST", {}, admin)).status, 200);
   // The disabled person's existing session stops working on the next request.
   assert.equal((await call("setup", "GET", undefined, viewer)).status, 401);
-  const audit = (await call("audit", "GET", undefined, admin)).body as unknown as { action: string }[];
+  const audit = (await call("audit", "GET", undefined, admin)).body.records as { action: string }[];
   assert.ok(audit.some((a) => a.action === "people.disable"));
   assert.ok(!JSON.stringify(audit).includes("approver-password"));
 });
