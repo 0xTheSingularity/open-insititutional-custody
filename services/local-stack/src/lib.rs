@@ -829,16 +829,18 @@ impl Stack {
         }
         let reservations = self.reservations()?;
         let p = &self.provisioned;
+        // Read outside the reconciler's store lock: the assets and wallets
+        // enrolled since bootstrap, for the Solana watch set and the rows.
+        let export = self.api.reconciler.export()?;
+        let enrolled: Vec<ChainWallet> = self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)).collect();
         let mut balances = Vec::new();
         let mut checkpoints = Vec::new();
         for (i, source) in live.sources.iter().enumerate() {
             let chain = ["evm", "solana", "bitcoin"][i];
-            let wallet = &p.wallets[i];
-            // Before the Solana scan, and outside the reconciler's store
-            // lock, tokens and wallets enrolled since the last scan join its
-            // watch set.
+            // Before the Solana scan, tokens and wallets enrolled since the
+            // last scan join its watch set.
             let scanned = if i == 1 {
-                self.api.reconciler.export().and_then(|e| live.solana.track(&e)).and_then(|()| source.scan(&self.api.reconciler))
+                live.solana.track(&export).and_then(|()| source.scan(&self.api.reconciler))
             } else {
                 source.scan(&self.api.reconciler)
             };
@@ -851,7 +853,7 @@ impl Stack {
                 }
             }
             let head = source.head();
-            for asset in p.assets.iter().filter(|a| a.network_id == wallet.network_id) {
+            for (wallet, asset) in status_rows(&p.wallets[i], &enrolled, &export.assets) {
                 let reserved = *reservations.get(&(wallet.chain_wallet_id.clone(), asset.asset_id.clone())).unwrap_or(&Amount::ZERO);
                 let observed = source.balance(&head, &wallet.address, &asset.asset);
                 // A holdings refusal (such as RecoveryRequired for a
@@ -859,6 +861,7 @@ impl Stack {
                 let holdings = self.api.reconciler.holdings(&wallet.chain_wallet_id, &asset.asset_id, reserved);
                 balances.push(json!({
                     "chain": chain,
+                    "chain_wallet_id": wallet.chain_wallet_id,
                     "network_id": wallet.network_id,
                     "asset_id": asset.asset_id,
                     "symbol": asset.symbol,
@@ -881,6 +884,22 @@ impl Stack {
         Ok(value)
     }
 
+}
+
+/// How to list the rows `/local/v1/status` reports for one live network:
+/// the provisioned wallet with every asset the reconciler knows on its
+/// network, including tokens activated after bootstrap, then each wallet
+/// enrolled later on that network, such as a super wallet user's, with the
+/// native coin it holds. Each row is found by its `chain_wallet_id`.
+///
+/// Verify: `cargo test -p oic-service-local-stack --lib status_rows`
+fn status_rows<'a>(provisioned: &'a ChainWallet, enrolled: &'a [ChainWallet], assets: &'a BTreeMap<AssetId, Asset>) -> Vec<(&'a ChainWallet, &'a Asset)> {
+    let here: Vec<&Asset> = assets.values().filter(|a| a.network_id == provisioned.network_id).collect();
+    let mut rows: Vec<_> = here.iter().map(|a| (provisioned, *a)).collect();
+    for w in enrolled.iter().filter(|w| w.network_id == provisioned.network_id) {
+        rows.extend(here.iter().filter(|a| a.asset == AssetKind::Native).map(|a| (w, *a)));
+    }
+    rows
 }
 
 /// Label every surface states: the network kind and the audit notice.
@@ -1015,5 +1034,46 @@ impl SignerEndpoint for ReleaseFault {
     }
     fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
         self.inner.abort(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wallet(id: &str, network: &str) -> ChainWallet {
+        ChainWallet {
+            chain_wallet_id: ChainWalletId::unchecked(id),
+            vault_id: VaultId::unchecked("operating"),
+            chain_profile_id: ChainProfileId::unchecked(network),
+            network_id: NetworkId::unchecked(network),
+            key_id: KeyId::unchecked(id),
+            key_epoch: Epoch(1),
+            address: Bytes(id.as_bytes().to_vec()),
+            address_display: id.into(),
+            active: true,
+        }
+    }
+
+    fn asset(id: &str, network: &str, asset: AssetKind) -> (AssetId, Asset) {
+        let a = Asset { asset_id: AssetId::unchecked(id), network_id: NetworkId::unchecked(network), asset, decimals: 6, symbol: id.into(), behavior: AssetBehaviorProfile::Standard };
+        (a.asset_id.clone(), a)
+    }
+
+    /// Codex finding on PR #83: a user wallet enrolled later and a token
+    /// activated later get status rows, so the console shows their
+    /// holdings; wallets and assets on other networks do not.
+    #[test]
+    fn status_rows_cover_wallets_and_tokens_enrolled_later() {
+        let token = AssetKind::SplToken { mint: Bytes(vec![9; 32]), token_program: Bytes(vec![6; 32]) };
+        let assets = BTreeMap::from([
+            asset("sol", "solana", AssetKind::Native),
+            asset("usdc-late", "solana", token),
+            asset("eth", "sepolia", AssetKind::Native),
+        ]);
+        let enrolled = [wallet("user-sol", "solana"), wallet("user-eth", "sepolia")];
+        let ops = wallet("ops-sol", "solana");
+        let rows: Vec<(&str, &str)> = status_rows(&ops, &enrolled, &assets).into_iter().map(|(w, a)| (w.chain_wallet_id.as_str(), a.asset_id.as_str())).collect();
+        assert_eq!(rows, [("ops-sol", "sol"), ("ops-sol", "usdc-late"), ("user-sol", "sol")]);
     }
 }
