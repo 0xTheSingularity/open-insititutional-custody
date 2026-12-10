@@ -89,31 +89,55 @@ uses a shadcn Sheet with keyboard dismissal and the same navigation as desktop.
 
 Local mode requires sign-in. On first start the server writes a one-time
 `bootstrap-code` (mode 0600) into `OIC_CONSOLE_STATE_DIR`; enter it on the
-sign-in page to create the first security administrator, after which the file
-is deleted. Everyone else is invited from **Administration → People & access**
-with roles and a vault scope; the invitee enrolls with the one-time code within
-24 hours. Sessions are 8-hour HttpOnly, SameSite=Strict cookies, and five wrong
-passwords lock an account for 15 minutes.
+sign-in page (**Use a password instead**) to create the first Admin, after
+which the file is deleted. Everyone else is invited from **Administration →
+Team & access** with roles and a vault scope; the invitee chooses **Have an
+invitation?** and registers a passkey within 24 hours. After that they sign
+in with **Sign in with passkey**. Open the console at
+`http://localhost:4174`: browsers refuse passkeys on `127.0.0.1`. Sessions
+are 8-hour HttpOnly, SameSite=Strict cookies, and five failed sign-ins
+(password or passkey) lock an account for 15 minutes. OIDC single sign-on is
+not implemented.
 
-Roles are the RFC 004 §3 presets (viewer, treasury operator, business approver,
-security administrator, domain operator, auditor), mapped to capabilities in
-`src/lib/roles.ts`. The server checks the capability and vault scope on every
-console and custody route; hiding navigation is never the enforcement. A
-vault-scoped person cannot read the custody export or event feed, because the
-custody API has no vault-filtered export yet.
+Team roles map onto the RFC 004 §3 presets in `src/lib/roles.ts`: Admin
+(`security_admin`), Proposer (`treasury_operator`), Approver
+(`business_approver`), Viewer, plus Domain operator and Auditor. The server
+checks the capability and vault scope on every console and custody route;
+hiding navigation is never the enforcement. A vault-scoped person cannot read
+the custody export or event feed, because the custody API has no
+vault-filtered export yet.
 
-Administration holds console-owned records only, each saved with a revision
-and written to the console audit log: people and sessions, policy drafts with
-validation, before/after diff and simulation (never activated here), case
-owners, per-chain-profile freshness thresholds, and staged migration manifests
-(one canary, source acknowledgement kept apart from chain receipt, receipt
-matched against observed movements, batch approved by a security administrator
-other than the owner). Freeze, halt, signer roster, recovery drills, API
-credentials and webhooks are shown as unsupported until the custody API offers
-them.
+Rules the console enforces (tests in `tests/team.test.ts`):
 
-Check: `npm test` (route behavior in `tests/console-routes.test.ts` and
-`tests/auth.test.ts`) and `npm run build`.
+- Passkeys are ES256 WebAuthn credentials checked like `crates/webauthn`:
+  one-time challenge, exact origin and RP ID, user presence and user
+  verification, and a rising signature counter.
+- Granting or removing Admin, and turning `mainnet_enabled` on, are admin
+  changes: the proposer counts as one approval and a second Admin approves
+  with a fresh passkey prompt. The person being changed cannot vote; changes
+  expire after 48 hours. Turning mainnet off applies at once.
+- Offboarding ends sessions, blocks sign-in and revokes every console passkey.
+  Retire the member's custody approval passkey separately with an
+  admin-quorum credential change; until then the authority still accepts it.
+- An intent the console forwards must name the signed-in member as
+  `proposer_credential_id`. The custody authority refuses an approval from
+  that member, so nobody approves their own proposal. The console's custody
+  bearer needs the `propose_for_members` scope for this.
+- The console audit log is append-only (SQLite triggers refuse UPDATE and
+  DELETE) and hash-chained; **Audit log** shows the chain check and exports
+  the filtered records as JSON or CSV. Custody proposals, submissions,
+  cancellations and refreshes sent through the bridge are recorded before
+  they are sent.
+
+Administration also holds console-owned records, each saved with a revision
+and written to the audit log: policy drafts with validation, before/after
+diff and simulation (never activated here), case owners, per-chain-profile
+freshness thresholds, and staged migration manifests. Freeze, halt, signer
+roster, recovery drills, API credentials and webhooks are shown as
+unsupported until the custody API offers them.
+
+Check: `npm test` (team rules in `tests/team.test.ts`, route behavior in
+`tests/console-routes.test.ts` and `tests/auth.test.ts`) and `npm run build`.
 
 ## Local simulator operator workflow
 
@@ -204,25 +228,28 @@ test-money trial, not production or complete RFC004 acceptance.
 - Filter saved inventory and export public metadata, provenance and blockers as
   unsigned JSON.
 - Inspect explicit production blockers with no override.
-- Choose Light, Dark or System from the header's Appearance menu. System is the
+- Choose Dark, Light or System from the header's Appearance menu. Dark is the
   default; explicit choices persist in this browser, independently of workspace
   state. System follows changes to the operating system's color preference.
 
 ## Appearance
 
-Components remain shadcn/ui. The visual reference is the live
-[Singularity product UI](https://the-singularity-ui-kappa.vercel.app/): an open
-canvas, quiet dividers, rounded panels, 8px button corners and neutral actions.
-Light mode uses white surfaces; dark mode uses warm charcoal with off-white
-text. Separate success/warning text, surface and border tokens retain status
-meaning. Selected navigation uses a filled background and `aria-current`;
-status labels and icons do not rely on color alone.
+Components are shadcn/ui generated from preset `b6nq9FmNO4` (style
+`radix-rhea`, base color `olive`, Hugeicons). Re-apply it with
+`npx shadcn@4.24.1 init --preset b6nq9FmNO4 --force`. Dark mode is the default.
+Tokens live in `src/app/globals.css`: olive neutrals, an emerald `--primary`,
+`--radius: 0.625rem`, and separate success/warning text, surface and border
+tokens that keep status meaning. Keep screens quiet: prefer spacing over
+borders, one accent color, and the Tailwind type scale (`text-sm` body,
+`text-base`/`text-lg`/`text-2xl` headings in `font-heading`). Selected
+navigation uses a filled background and `aria-current`; status labels and
+icons do not rely on color alone.
 
-Clash Grotesk headings and the star mark are self-hosted under `public/`, from
-the Singularity design repository (`brand/dist/brand/fonts/clash-grotesk-var.woff2`
-and `brand/dist/brand/logo/mark.svg`). Body text uses system sans-serif;
-identifiers and exact quantities use system monospace. No Atlaskit components,
-external font requests or additional UI library are used.
+Headings use Montserrat and body text IBM Plex Sans; `next/font/google`
+downloads both at build time and serves them from this origin, so the browser
+makes no external font request (the build needs network access once).
+Identifiers and exact quantities use system monospace. The star mark is
+self-hosted under `public/brand/`.
 
 `next-themes` sets the class before hydration using the request's CSP nonce.
 Theme choice is stored under `oic-color-theme` in browser local storage. It never
@@ -244,7 +271,7 @@ console is stopped. Corrupt storage reports an error rather than replacing it.
 
 ## Not implemented
 
-There is no real-RPC chain discovery, ownership verification, institution login,
+There is no real-RPC chain discovery, ownership verification, OIDC single sign-on,
 production transfer workflow, browser approval, signer provisioning, migration
 canary or production readiness certification. The native EVM simulator uses a
 development 1-of-1 key; Solana uses co-resident 2-of-3 FROST. Watch-only imports

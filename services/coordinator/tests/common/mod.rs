@@ -262,7 +262,7 @@ pub fn rule(asset: &AssetId, required_approvals: u8, daily_limit: u128) -> Polic
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
     }
 }
 
@@ -279,6 +279,7 @@ pub fn policy(epoch: u64, rules: Vec<PolicyRule>) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     }
 }
@@ -510,9 +511,15 @@ pub fn sol_chain(world: &World, spl: bool) -> SolChain {
 /// Offline provisioning seam for process-separated signer integration tests.
 /// Callers drop the fixture's local signers before starting network processes.
 pub fn sol_chain_with_sealed_shares(world: &World, spl: bool) -> (SolChain, Vec<(ParticipantId, Bytes)>) {
+    sol_chain_with_committee(world, spl, 3, 2)
+}
+
+/// [`sol_chain_with_sealed_shares`] with a FROST `threshold`-of-`signers`
+/// key (participants `pid(1)` to `pid(signers)`).
+pub fn sol_chain_with_committee(world: &World, spl: bool, signers: u8, threshold: u16) -> (SolChain, Vec<(ParticipantId, Bytes)>) {
     let sim = Arc::new(SolanaSimulator::new(SolanaSimConfig::with_seed([3; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
     let profile = sim.profile();
-    let ids: Vec<ParticipantId> = (1..=3).map(pid).collect();
+    let ids: Vec<ParticipantId> = (1..=signers).map(pid).collect();
     let providers: Vec<Arc<FrostEd25519Provider>> =
         ids.iter().enumerate().map(|(i, p)| Arc::new(FrostEd25519Provider::with_os_rng(p.clone(), [0x50 + i as u8; 32]).unwrap())).collect();
     let refs: Vec<&FrostEd25519Provider> = providers.iter().map(|p| p.as_ref()).collect();
@@ -524,7 +531,7 @@ pub fn sol_chain_with_sealed_shares(world: &World, spl: bool) -> (SolChain, Vec<
             institution_id: inst(),
             environment_id: env_id(),
             participants: ids.clone(),
-            threshold: 2,
+            threshold,
             networks: vec![profile.network_id.clone()],
             recovery_profile: "dkg".into(),
         },

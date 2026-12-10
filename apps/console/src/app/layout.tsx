@@ -1,16 +1,15 @@
 import type { Metadata } from "next";
-import localFont from "next/font/local";
 import { headers } from "next/headers";
 import { ThemeProvider } from "next-themes";
 import type { ReactNode } from "react";
+import { IBM_Plex_Sans, Montserrat } from "next/font/google";
 import "./globals.css";
+import { cn } from "@/lib/utils";
 
-const clash = localFont({
-  src: "../../public/fonts/clash-grotesk-var.woff2",
-  variable: "--font-clash",
-  weight: "200 700",
-  display: "swap",
-});
+// Fonts of shadcn preset b6nq9FmNO4. next/font downloads them at build time
+// and serves them from this origin; the browser makes no Google request.
+const heading = Montserrat({ subsets: ["latin"], variable: "--font-heading" });
+const sans = IBM_Plex_Sans({ subsets: ["latin"], variable: "--font-sans" });
 
 // The request CSP nonce must cover Next's inline hydration scripts.
 export const dynamic = "force-dynamic";
@@ -31,11 +30,15 @@ export default async function RootLayout({
   const nonce = (await headers()).get("x-nonce") ?? undefined;
 
   return (
-    <html lang="en" className={clash.variable} suppressHydrationWarning>
+    <html
+      lang="en"
+      className={cn("font-sans", sans.variable, heading.variable)}
+      suppressHydrationWarning
+    >
       <body className="antialiased">
         <ThemeProvider
           attribute="class"
-          defaultTheme="system"
+          defaultTheme="dark"
           enableSystem
           disableTransitionOnChange
           storageKey="oic-color-theme"

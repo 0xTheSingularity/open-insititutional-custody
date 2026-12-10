@@ -326,7 +326,7 @@ fn policy() -> PolicyBundle {
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: vec![],
+            allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
@@ -334,6 +334,7 @@ fn policy() -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).expect("policy hash");

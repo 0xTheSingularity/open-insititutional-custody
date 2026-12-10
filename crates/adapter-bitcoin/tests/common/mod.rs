@@ -1,12 +1,13 @@
 //! Shared fixtures for Bitcoin adapter integration tests: a regtest-style
 //! profile, a wpkh() wallet from a fixed key, two confirmed wallet UTXOs in
 //! evidence, a P2TR destination, and a signer that returns compact low-s
-//! signatures in payload order.
+//! signatures in payload order. [`fixture_taproot`] is the same with a
+//! `rawtr()` wallet and a single BIP-340 key, which signs in payload order too.
 #![allow(dead_code)]
 
 use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use oic_adapter_api::*;
-use oic_adapter_bitcoin::descriptor::WalletDescriptor;
+use oic_adapter_bitcoin::descriptor::{TaprootDescriptor, WalletDescriptor};
 use oic_adapter_bitcoin::evidence::*;
 use oic_adapter_bitcoin::tx::OutPoint;
 use oic_adapter_bitcoin::*;
@@ -38,6 +39,10 @@ pub fn dest_script() -> Vec<u8> {
 pub struct Fx {
     pub sk: SigningKey,
     pub desc: WalletDescriptor,
+    /// The BIP-340 key of [`fixture_taproot`]'s wallet (same secret as `sk`).
+    pub schnorr: k256::schnorr::SigningKey,
+    /// `Some` for [`fixture_taproot`].
+    pub tr: Option<TaprootDescriptor>,
     pub profile: ChainProfile,
     pub wallet: ChainWallet,
     pub key: KeyDescriptor,
@@ -172,7 +177,28 @@ pub fn fixture() -> Fx {
         proposer_credential_id: CredentialId::unchecked("cred"),
         created_at: UnixSeconds(OBSERVED_AT - 100),
     };
-    Fx { sk, desc, profile, wallet, key, asset, destination, evidence, intent }
+    let schnorr = k256::schnorr::SigningKey::from_bytes(&sk.to_bytes()).unwrap();
+    Fx { sk, desc, profile, wallet, key, asset, destination, evidence, intent, schnorr, tr: None }
+}
+
+/// [`fixture`] with a P2TR key-path wallet: key scheme `SchnorrBip340`, the
+/// x-only key of `schnorr` as the `rawtr()` output key, a profile accepting
+/// both wallet kinds, and the two UTXOs paid to the P2TR script.
+pub fn fixture_taproot() -> Fx {
+    let mut fx = fixture();
+    let out = fx.schnorr.verifying_key().to_bytes().to_vec();
+    let tr = TaprootDescriptor::from_output_key(&out).unwrap();
+    fx.profile.accepted_versions = vec![VERSION_PSBT_P2WPKH.into(), VERSION_PSBT_P2TR.into()];
+    fx.key.scheme = SCHEME_TAPROOT;
+    fx.key.public_key = PublicKey { scheme: SCHEME_TAPROOT, bytes: Bytes(out) };
+    let (address, display) = BitcoinAdapter.derive_address(&fx.key.public_key).unwrap();
+    fx.wallet.address = address;
+    fx.wallet.address_display = display;
+    let ws = tr.script_pubkey();
+    fx.evidence.items.insert(utxo_key(&outpoint_a()), utxo_item(UTXO_A, &ws, 10));
+    fx.evidence.items.insert(utxo_key(&outpoint_b()), utxo_item(UTXO_B, &ws, 3));
+    fx.tr = Some(tr);
+    fx
 }
 
 impl Fx {
@@ -211,11 +237,16 @@ impl Fx {
         BitcoinAdapter.verify_candidate(c, &AuthorizationTarget::Intent(&self.intent), &self.vctx())
     }
 
-    /// Compact low-s signature over every payload digest, in payload order.
+    /// Compact low-s signature over every payload digest, in payload order
+    /// (a BIP-340 signature for [`fixture_taproot`]).
     pub fn sign(&self, c: &Candidate) -> Vec<SignatureBytes> {
         c.signing_payloads
             .iter()
             .map(|p| {
+                if self.tr.is_some() {
+                    let s = self.schnorr.sign_raw(p.message_or_digest.as_slice(), &[0x5a; 32]).unwrap();
+                    return SignatureBytes { scheme: SCHEME_TAPROOT, bytes: Bytes(s.to_bytes().to_vec()) };
+                }
                 let s: Signature = self.sk.sign_prehash(p.message_or_digest.as_slice()).unwrap();
                 let s = s.normalize_s().unwrap_or(s);
                 SignatureBytes { scheme: SCHEME, bytes: Bytes(s.to_bytes().to_vec()) }

@@ -16,6 +16,9 @@ oic-service-builder.workspace = true
 oic-service-coordinator.workspace = true
 oic-service-broadcaster.workspace = true
 oic-service-reconciler.workspace = true
+oic-crypto-provider.workspace = true
+oic-crypto-provider-frost-ed25519.workspace = true
+oic-signer.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -29,11 +32,12 @@ rand.workspace = true
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
 ed25519-dalek.workspace = true
-oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true
-oic-crypto-provider-frost-ed25519.workspace = true
 oic-one-time-state-ledger.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true
+oic-webauthn.workspace = true
+sha2.workspace = true
+base64 = "0.22"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
 oic-chain-simulator.workspace = true
-oic-signer.workspace = true
