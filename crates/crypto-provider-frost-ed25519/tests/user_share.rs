@@ -375,6 +375,27 @@ fn a_bad_share_in_a_user_session_names_exactly_its_sender() {
 }
 
 #[test]
+fn user_plus_any_five_of_seven_validators_sign_for_the_user_address() {
+    let (vs, dkg) = network(7, 5);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    assert_eq!((view.committee.len(), view.threshold), (7, 5));
+
+    let user = signer(prf_key(1), &view, 1);
+    let mut ledgers = Ledgers::new();
+    for (n, subset) in subsets(7, 5).into_iter().enumerate() {
+        let chosen: Vec<&FrostEd25519Provider> = subset.iter().map(|i| &vs[*i]).collect();
+        let msg = format!("solana message {n}");
+        let out = sign(&chosen, Some(&user), &format!("s{n}"), msg.as_bytes(), &slot(n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), msg.as_bytes(), &out.signature), "subset {subset:?}");
+        assert!(!dalek_verify(dkg.descriptor.public_key.bytes.as_slice(), msg.as_bytes(), &out.signature));
+    }
+    // Four validators are below the threshold of five, even with the user.
+    let four: Vec<&FrostEd25519Provider> = vs[..4].iter().collect();
+    assert!(sign(&four, Some(&user), "s-four", b"four", &slot(99), &mut ledgers).is_err());
+}
+
+#[test]
 fn validators_alone_cannot_sign_for_the_user() {
     let (vs, dkg) = network(5, 3);
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
@@ -956,6 +977,23 @@ fn share_secret_sources_and_derivation() {
 }
 
 #[test]
+fn a_different_share_secret_gives_a_different_address() {
+    // Networks built from the same seeds hold the same network key, so only
+    // the share secret can change the address of a fresh enrollment.
+    let (a, dkg_a) = network(5, 3);
+    let (b, dkg_b) = network(5, 3);
+    let (c, dkg_c) = network(5, 3);
+    assert_eq!(dkg_b.descriptor.public_key, dkg_a.descriptor.public_key);
+    assert_eq!(dkg_c.descriptor.public_key, dkg_a.descriptor.public_key);
+    let first = enroll(&a.iter().collect::<Vec<_>>(), &prf_key(1));
+    let again = enroll(&b.iter().collect::<Vec<_>>(), &prf_key(1));
+    let other = enroll(&c.iter().collect::<Vec<_>>(), &prf_key(2));
+    assert_eq!(again.address_key, first.address_key, "the same share secret gives the same address");
+    assert_ne!(other.user_point, first.user_point);
+    assert_ne!(other.address_key, first.address_key, "a different share secret gives a different address");
+}
+
+#[test]
 fn committee_change_reshares_network_and_per_user_state() {
     let (vs, dkg) = network(5, 3);
     let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
@@ -1005,6 +1043,100 @@ fn committee_change_reshares_network_and_per_user_state() {
 
     // A deal set missing one dealer's share for this member, or below the old threshold, is refused.
     assert!(n1.reshare_receive(&ceremony(&["v2", "v3", "v4", "n1"], 3, 3), &dkg.descriptor, &old_pkp, &deals[..2]).is_err());
+}
+
+/// Reshare the network key from `dealers` to `committee` at threshold `t` and
+/// key epoch `epoch`. Every member must report the same key, and `X_net` must
+/// not change.
+fn reshare_network(dealers: &[&FrostEd25519Provider], dkg: &DistributedKeyResult, committee: &[&FrostEd25519Provider], t: u16, epoch: u64) {
+    let old_pkp = dealers[0].network_public_package(&net()).unwrap();
+    let dealer_ids: Vec<ParticipantId> = dealers.iter().map(|v| v.participant().clone()).collect();
+    let member_ids: Vec<ParticipantId> = committee.iter().map(|v| v.participant().clone()).collect();
+    let deals: Vec<ReshareDeal> = dealers.iter().map(|v| v.reshare_deal(&net(), &dealer_ids, &member_ids, t).unwrap()).collect();
+    let names: Vec<&str> = member_ids.iter().map(|p| p.as_str()).collect();
+    let new_ceremony = ceremony(&names, t, epoch);
+    let descriptors: Vec<KeyDescriptor> =
+        committee.iter().map(|r| r.reshare_receive(&new_ceremony, &dkg.descriptor, &old_pkp, &deals).unwrap().0).collect();
+    assert!(descriptors.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(descriptors[0].public_key, dkg.descriptor.public_key, "X_net does not change");
+    introduce(committee);
+}
+
+#[test]
+fn reshare_to_five_of_nine_raises_the_threshold_and_keeps_the_address() {
+    let (vs, dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    // Rotate once so the validators hold per-user secret state (an addend).
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+
+    // v1, v2, v3 deal to {v2..v5, n1..n5} at threshold 5; v1 leaves and erases.
+    let joiners: Vec<FrostEd25519Provider> = (1..=5u64).map(|i| provider(&format!("n{i}"), 500 + i)).collect();
+    let committee: Vec<&FrostEd25519Provider> = vs[1..].iter().chain(joiners.iter()).collect();
+    reshare_network(&all[..3], &dkg, &committee, 5, 2);
+    vs[0].erase_key(&net()).unwrap();
+
+    let views: Vec<UserKeyView> = committee.iter().map(|r| r.user_view(&net(), &root()).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(views[0].address_key, view.address_key, "the user's address does not change");
+    assert_eq!((views[0].committee.len(), views[0].threshold, views[0].key_epoch), (9, 5, Epoch(2)));
+
+    // The user plus any five of the nine sign for the unchanged address.
+    let user = signer(prf_key(2), &views[0], 2);
+    let mut ledgers = Ledgers::new();
+    for (n, subset) in subsets(9, 5).into_iter().enumerate() {
+        let chosen: Vec<&FrostEd25519Provider> = subset.iter().map(|i| committee[*i]).collect();
+        let msg = format!("after reshare {n}");
+        let out = sign(&chosen, Some(&user), &format!("r{n}"), msg.as_bytes(), &slot(n as u64), &mut ledgers).unwrap();
+        assert!(dalek_verify(view.address_key.as_slice(), msg.as_bytes(), &out.signature), "subset {subset:?}");
+    }
+    // Four of the nine are below the new threshold of five (the old one was three).
+    assert!(sign(&committee[..4], Some(&user), "r-four", b"four", &slot(999), &mut ledgers).is_err());
+}
+
+#[test]
+fn kept_old_epoch_shares_are_refused_on_the_current_view_and_need_erasure() {
+    let (vs, dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap();
+    for v in &all {
+        v.accept_user_deal(&net(), &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+    let stale_view = vs[0].user_view(&net(), &root()).unwrap();
+
+    // Reshare to five new validators. No old member erases its epoch-1 share.
+    let newcomers: Vec<FrostEd25519Provider> = (1..=5u64).map(|i| provider(&format!("n{i}"), 600 + i)).collect();
+    let committee: Vec<&FrostEd25519Provider> = newcomers.iter().collect();
+    reshare_network(&all[..3], &dkg, &committee, 3, 2);
+    let current = newcomers[0].user_view(&net(), &root()).unwrap();
+    assert_eq!(current.address_key, view.address_key);
+
+    // On the current view, old members are refused, alone or mixed with new ones.
+    let mut ledgers = Ledgers::new();
+    let user = signer(prf_key(2), &current, 2);
+    for (n, chosen) in [vec![&vs[0], &vs[1], &vs[2]], vec![&vs[3], &newcomers[0], &newcomers[1]]].into_iter().enumerate() {
+        let err = sign(&chosen, Some(&user), &format!("old{n}"), b"old set", &slot(n as u64), &mut ledgers).err().unwrap();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+    }
+    let out = sign(&committee[..3], Some(&user), "new", b"new set", &slot(10), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"new set", &out.signature));
+
+    // The same user share on the stale epoch-1 view still signs with three
+    // kept old shares: resharing alone revokes nothing.
+    let stale_user = signer(prf_key(2), &stale_view, 3);
+    let out = sign(&all[..3], Some(&stale_user), "stale", b"stale", &slot(20), &mut ledgers).unwrap();
+    assert!(dalek_verify(view.address_key.as_slice(), b"stale", &out.signature));
+
+    // Erasure stops it.
+    for v in &vs[..3] {
+        v.erase_key(&net()).unwrap();
+    }
+    let err = sign(&all[..3], Some(&stale_user), "erased", b"erased", &slot(30), &mut ledgers).err().unwrap();
+    assert_eq!(err.code, ErrorCode::NotFound);
 }
 
 /// A33: a share refresh of the network key keeps every registered user's
