@@ -1,0 +1,110 @@
+{
+  "about": "Exit keys of oic-user-share: okm = HKDF-SHA256(IKM = share_secret, salt = root_id, info = info_prefix || family). evm and bitcoin: secret = int(okm, 64 bytes) mod n, public_key = 33-byte compressed point, address = EVM address or P2WPKH witness program. solana: secret = okm (32-byte Ed25519 seed), public_key = address = RFC 8032 public key. Regenerate with OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share exit_key_vectors; check independently with reference.py.",
+  "families": [
+    "evm",
+    "bitcoin",
+    "solana"
+  ],
+  "info_prefix": "singularity/exit/v1/",
+  "keys": [
+    {
+      "address": "f4c9d508a8af9bfabad5f69e81b505b9013aa954",
+      "family": "evm",
+      "info": "singularity/exit/v1/evm",
+      "name": "evm root, passkey share, evm",
+      "okm": "6e540587ce46dd2ce9c6900e84b1f29da75ca198564b40d13dbe6d345be635620db164c1bb8511f5c9cbfc3265d0f612a32376deccf7093fc5dbadbd626c4f6b",
+      "public_key": "026187297415f8eaa1a32ba5aa594ddd6626b091b298781bd3903cf1664a13f105",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "6ba68dcf5d4814531ffb8965b1097e71702ca22d6c42f5fbc8a25ea6c97a7463",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    {
+      "address": "169703412634d9accefa92400cb83156c8f3b49c",
+      "family": "bitcoin",
+      "info": "singularity/exit/v1/bitcoin",
+      "name": "evm root, passkey share, bitcoin",
+      "okm": "c4f4bbe36e3aa7d72563211cc899822aa86ae6710a9774bc2a8878078999118538705f58ba1a5ac0af97fe6cc2268605cc7e736f14050a8e9ce4f5c272103be3",
+      "public_key": "02105938430d2fd277f271601f2f2179453f63b98366a275a9070c087bd3b2bade",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "03f4d3cce3429c35f9bb881b4df42add1a78300bfde7518c3a6efb0f27b38916",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    {
+      "address": "b82549eb5fe83d7c85cf0245ee13d0b2157e8dec1d8156208832fd7dee86f66b",
+      "family": "solana",
+      "info": "singularity/exit/v1/solana",
+      "name": "evm root, passkey share, solana",
+      "okm": "3dbec9d771d34e195276d44edc0615c4b243e9270d7f8949f0fb1b6463338349",
+      "public_key": "b82549eb5fe83d7c85cf0245ee13d0b2157e8dec1d8156208832fd7dee86f66b",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "3dbec9d771d34e195276d44edc0615c4b243e9270d7f8949f0fb1b6463338349",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    {
+      "address": "5bc8919d6aa92d83271fe98c69875a7d4b0c425c",
+      "family": "evm",
+      "info": "singularity/exit/v1/evm",
+      "name": "evm root, passkey share after a rotation, evm",
+      "okm": "0946866a5bf53cc5f36473ccbb7f3a26c77e41a674c7e4c96fa90eb2f9221eabc1f1c2be225a89fbd56768e8789b2f5eec327210ab0a53c70ccacd2da2e13c82",
+      "public_key": "0352f2313516216abeae739d60deab6f4147a7e44c47c4cc6aadc28ce61aa3faf7",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "927539ba45dc96d69a4ae4c8b1fbf3989f5c8378dcf03dc6efd679906bb5f262",
+      "share_secret": "1717171717171717171717171717171717171717171717171717171717171717"
+    },
+    {
+      "address": "f5349fcbe93fbb59b7e1d14f2385651986fb2275",
+      "family": "bitcoin",
+      "info": "singularity/exit/v1/bitcoin",
+      "name": "evm root, passkey share after a rotation, bitcoin",
+      "okm": "1840bd37f50d71e4024ab68dab5d0b53ccba33875490fbfb806f6d0ba630a74ba7de4d1bc4a4d75cda666d16deb166e3875a2a67f33262104427ff4f3314a4cf",
+      "public_key": "024c6bd55f57dc35dfe488c1d8f9f151a4abd06cf942bbce3b30d69b33f869599e",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "06d75f7eac32fb886151c38b9cc983768279914f961d9a84a91877aedf1c8bd3",
+      "share_secret": "1717171717171717171717171717171717171717171717171717171717171717"
+    },
+    {
+      "address": "b28af6b614535c085c1c6e9e790f05118ecea3f061b17f52d2c828cbc1d14076",
+      "family": "solana",
+      "info": "singularity/exit/v1/solana",
+      "name": "evm root, passkey share after a rotation, solana",
+      "okm": "ef20811930e4658e5687fad9cf8d4e406b591e7bd0e55877584c76486aa1f42d",
+      "public_key": "b28af6b614535c085c1c6e9e790f05118ecea3f061b17f52d2c828cbc1d14076",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "secret": "ef20811930e4658e5687fad9cf8d4e406b591e7bd0e55877584c76486aa1f42d",
+      "share_secret": "1717171717171717171717171717171717171717171717171717171717171717"
+    },
+    {
+      "address": "bcbeca1a5af108028e239a975c8ae15314c12a71",
+      "family": "evm",
+      "info": "singularity/exit/v1/evm",
+      "name": "solana root, wallet-signature share, evm",
+      "okm": "fc1d5eb1d9d679e1596cf9e70e2442e1c90b3808fff4a259e3661b678ab8d9dbd516f1bccd52a30984899695ddf5bd39f4c2d5a9519a1ad98f8ca5a0b6fe83a3",
+      "public_key": "02931ae5f3c21fe0fccd27f92c885122f69123ef4f8c4385800abbd2a7d59001a1",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "secret": "b9212529745eeeb8d4b9da6b87ef6a46b9dc429be2a3688b33883ead8acb1792",
+      "share_secret": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    },
+    {
+      "address": "f2532068a4a30422a9025603c86f6dfd9a439930",
+      "family": "bitcoin",
+      "info": "singularity/exit/v1/bitcoin",
+      "name": "solana root, wallet-signature share, bitcoin",
+      "okm": "dab6c3be3939cfedebb10f130e1dac9417a5a21bcadbb30f191b069f91506c2bf1c9eb8b344fd48fcdee1ff27087158715fd190e239e7879d6ca488cdbd4c87f",
+      "public_key": "02955d6c370a3aef311413fd9b139337f6ad43aafd71ffb58a5f45bd9253bef9a1",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "secret": "cb8533566ca0fc67fb55e6a7b1dc3613163b1c1c3c61362e438d152538a56ea9",
+      "share_secret": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    },
+    {
+      "address": "7088c02895d3500448e035aec7dba46e3a97acebe96a5b392d61ff1e85bbff29",
+      "family": "solana",
+      "info": "singularity/exit/v1/solana",
+      "name": "solana root, wallet-signature share, solana",
+      "okm": "b0acbf12884016b252e02bd6915e6624d31d2fb51a37067897937ef190571843",
+      "public_key": "7088c02895d3500448e035aec7dba46e3a97acebe96a5b392d61ff1e85bbff29",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "secret": "b0acbf12884016b252e02bd6915e6624d31d2fb51a37067897937ef190571843",
+      "share_secret": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    }
+  ]
+}

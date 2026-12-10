@@ -2,3 +2,4 @@
 # never convert their line endings.
 secp256k1_registration.json -text
 eip191.json -text
+exit_keys.json -text
