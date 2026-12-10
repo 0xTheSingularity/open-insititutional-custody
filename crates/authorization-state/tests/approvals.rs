@@ -99,7 +99,7 @@ fn policy_with_aaguids(required: u8, aaguids: Vec<Bytes>) -> PolicyBundle {
             operating_window: None,
             vault_tiers: vec![],
             rolling_native_fee_limits: vec![],
-            allowed_authenticator_aaguids: aaguids, approval_tiers: vec![],
+            allowed_authenticator_aaguids: aaguids, approval_tiers: vec![], cosigner: None,
         }],
         denied_destinations: vec![],
         denied_assets: vec![],
@@ -107,6 +107,7 @@ fn policy_with_aaguids(required: u8, aaguids: Vec<Bytes>) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(4),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     policy.administrative_signatures = signatures(policy_hash(&policy).unwrap());

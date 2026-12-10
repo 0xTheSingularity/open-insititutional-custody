@@ -4644,6 +4644,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "oic-adapter-api",
+ "oic-adapter-evm",
+ "oic-adapter-solana",
+ "oic-approval-verifier",
+ "oic-authorization-state",
+ "oic-canonical-encoding",
+ "oic-chain-simulator",
+ "oic-crypto-provider",
+ "oic-crypto-provider-dev",
+ "oic-crypto-provider-frost-ed25519",
+ "oic-domain-types",
+ "oic-one-time-state-ledger",
+ "oic-policy-kernel",
+ "oic-service-api",
+ "oic-service-broadcaster",
+ "oic-service-builder",
+ "oic-service-coordinator",
+ "oic-service-reconciler",
+ "oic-signer",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oic-crypto-provider"
 version = "0.1.0"
 dependencies = [

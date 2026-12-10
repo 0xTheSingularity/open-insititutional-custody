@@ -48,6 +48,7 @@ members = [
     "apps/independent-approval-client",
     "apps/approver-client",
     "cli/oic",
+    "crates/client",
 ]
 
 [workspace.package]

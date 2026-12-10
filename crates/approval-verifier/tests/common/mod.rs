@@ -113,6 +113,7 @@ pub fn policy(signers: &[u8]) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(4),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
