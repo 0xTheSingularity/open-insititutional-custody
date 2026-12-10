@@ -14,8 +14,9 @@
 //!   item; the adapter's documented fallback to the bundle-wide key covers the
 //!   rest.
 //! - `lastValidBlockHeight` is a block height while evidence states carry
-//!   slots. On an unskipped development chain they coincide; this client is
-//!   not mainnet qualification.
+//!   slots, and public clusters skip slots. Every bundle therefore carries
+//!   the view's `block_height` (read before the blockhash), and the adapter
+//!   compares expiry against it, never against the slot.
 //! - Historical balances are not queryable over plain RPC. [`BlockSource::balance`]
 //!   answers only while the node still stands at the checkpoint's slot and
 //!   returns `StaleEvidence` otherwise.
@@ -27,7 +28,7 @@ use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_solana::address::{from_base58, to_base58, Pubkey, TOKEN_PROGRAM_ID};
 use oic_adapter_solana::evidence::{
     last_valid_height_key, mint_key, signed_tx_key, token_account_key, tx_key, MintEvidence, TokenAccountEvidence, TxObservation, COMMITMENT_CONFIRMED,
-    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
+    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_BLOCK_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
     KEY_RECENT_BLOCKHASH, KEY_RENT_TOKEN_ACCOUNT,
 };
 use oic_adapter_solana::message::Transaction;
@@ -43,6 +44,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Chain profile id for a live Solana endpoint.
 pub const CHAIN_PROFILE_ID: &str = "solana-rpc-v1";
+/// Highest transaction version this client asks the node to return. Public
+/// clusters already carry version-1 transactions; with a lower value the node
+/// refuses the whole block or transaction instead of returning it. Discovery
+/// and observation read only `meta` balances, `accountKeys` and
+/// `loadedAddresses`, which every version reports the same way.
+const MAX_TX_VERSION: u64 = 1;
 /// Version string recorded in produced evidence bundles.
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
 
@@ -198,6 +205,10 @@ impl SolanaRpcClient {
     }
 
     fn view_at(&self, c: &'static str) -> OicResult<View> {
+        // Block height first: the blockhash read after it is at least as new,
+        // so the reported height never overstates the view's and expiry is
+        // never claimed early.
+        let block_height: u64 = self.rpc.call("getBlockHeight", json!([{ "commitment": c }]))?;
         let v = self.rpc.call_value("getLatestBlockhash", json!([{ "commitment": c }]))?;
         let slot = v["context"]["slot"]
             .as_u64()
@@ -210,7 +221,7 @@ impl SolanaRpcClient {
         let last_valid = v["value"]["lastValidBlockHeight"]
             .as_u64()
             .ok_or_else(|| OicError::stale_evidence("getLatestBlockhash has no lastValidBlockHeight"))?;
-        Ok(View { slot, blockhash, last_valid, commitment: c })
+        Ok(View { slot, block_height, blockhash, last_valid, commitment: c })
     }
 
     fn base_items(&self, view: &View) -> OicResult<BTreeMap<String, Bytes>> {
@@ -219,6 +230,7 @@ impl SolanaRpcClient {
         items.insert(KEY_GENESIS_HASH.to_string(), Bytes(self.genesis_hash.to_vec()));
         items.insert(KEY_RECENT_BLOCKHASH.to_string(), Bytes(view.blockhash.to_vec()));
         items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), le(view.last_valid));
+        items.insert(KEY_BLOCK_HEIGHT.to_string(), le(view.block_height));
         items.insert(last_valid_height_key(&view.blockhash), le(view.last_valid));
         items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(self.cfg.lamports_per_signature));
         let rent: u64 = self.rpc.call("getMinimumBalanceForRentExemption", json!([TOKEN_ACCOUNT_LEN]))?;
@@ -265,7 +277,7 @@ impl SolanaRpcClient {
         // seen merely at `processed` is not yet evidence.
         let v = self
             .rpc
-            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1, "encoding": "json" }]))?;
+            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION, "encoding": "json" }]))?;
         if v.is_null() {
             return Ok(None);
         }
@@ -283,7 +295,7 @@ impl SolanaRpcClient {
         // The inclusion block's blockhash anchors the observation.
         let block = self
             .rpc
-            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1 }]))?;
+            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]))?;
         let blockhash = from_base58(
             block["blockhash"]
                 .as_str()
@@ -309,6 +321,8 @@ impl SolanaRpcClient {
 /// The resolved anchor of one evidence bundle.
 struct View {
     slot: u64,
+    /// Block height read just before the blockhash, so never above the view's.
+    block_height: u64,
     blockhash: [u8; 32],
     last_valid: u64,
     commitment: &'static str,
@@ -446,12 +460,16 @@ impl BlockSource for SolanaRpcClient {
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         let block = self.rpc.call_value(
             "getBlock",
-            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 1 }]),
+            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]),
         );
         let block = match block {
             Ok(v) if !v.is_null() => v,
             // A skipped or not-yet-available slot is backfillable history.
-            _ => return Err(OicError::stale_evidence("missing block; backfill required")),
+            Ok(_) => return Err(OicError::stale_evidence("missing block; backfill required")),
+            // Any other node error keeps its reason (still StaleEvidence), so
+            // a refusal such as an unsupported transaction version is visible
+            // instead of looking like a skipped slot forever.
+            Err(e) => return Err(e),
         };
         let blockhash = from_base58(block["blockhash"].as_str().unwrap_or_default())?;
         let parent = from_base58(block["previousBlockhash"].as_str().unwrap_or_default())?;

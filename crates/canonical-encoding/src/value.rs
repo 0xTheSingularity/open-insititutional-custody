@@ -322,7 +322,7 @@ impl<'a> Reader<'a> {
                 20 => Ok(Value::Bool(false)),
                 21 => Ok(Value::Bool(true)),
                 22 => Ok(Value::Null),
-                25 | 26 | 27 => Err(CodecError::Float(at)),
+                25..=27 => Err(CodecError::Float(at)),
                 31 => Err(CodecError::Indefinite(at)),
                 _ => Err(CodecError::Unsupported(ib, at)),
             },

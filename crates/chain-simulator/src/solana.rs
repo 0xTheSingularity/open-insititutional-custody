@@ -1130,6 +1130,8 @@ impl Inner {
             Transaction::decode(&s.signed_bytes)?;
             items.insert(signed_tx_key(&s.candidate_id, s.revision), Bytes(s.signed_bytes.clone()));
         }
+        // One block per slot here, so the view's block height is its slot.
+        items.insert(KEY_BLOCK_HEIGHT.to_string(), Bytes(view.to_le_bytes().to_vec()));
         Ok(EvidenceBundle {
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),

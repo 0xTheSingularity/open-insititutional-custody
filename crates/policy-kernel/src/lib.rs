@@ -269,6 +269,12 @@ pub enum ReasonCode {
     DuplicateApprover,
     /// Fewer valid approvals than the rule requires.
     InsufficientApprovals,
+    /// The rule names a co-signer (`PolicyRule::cosigner`) and no valid grant
+    /// from it is present. Signers refuse until the co-signer approves.
+    CosignerApprovalMissing,
+    /// The destination address is on the vault's screening deny-list
+    /// (`PolicyBundle::screening`).
+    ScreeningDeniedAddress,
 }
 
 /// The kernel's verdict for one candidate. Only `Allow` permits signing; act on
@@ -411,6 +417,14 @@ fn check_hard_denials(input: &PolicyInput) -> Vec<ReasonCode> {
     }
     if p.denied_assets.iter().any(|a| a == asset_id || a == &input.asset.asset_id) {
         r.push(ReasonCode::DeniedAsset);
+    }
+    // Screening deny-list: chain-native bytes on the destination's network,
+    // checked against both the registry record and the decoded recipient.
+    if let Some(screening) = p.screening_for(&input.intent.vault_id) {
+        let denied = |address: &Bytes| screening.denied_addresses.iter().any(|d| &d.network_id == network && &d.address == address);
+        if denied(&input.destination.address) || denied(decoded.recipient()) {
+            r.push(ReasonCode::ScreeningDeniedAddress);
+        }
     }
     if &input.destination.network_id != network {
         r.push(ReasonCode::DestinationNetworkMismatch);
@@ -607,7 +621,7 @@ fn check_rule(input: &PolicyInput, rule: &PolicyRule) -> Vec<ReasonCode> {
 
 /// Validate one grant against the intent, candidate, and rule. Returns the
 /// first failing reason, in a fixed check order.
-fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody) -> Result<(), ReasonCode> {
+fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody, cosigner: bool) -> Result<(), ReasonCode> {
     let intent = input.intent;
     let (asset_id, amount, destination_id, destination_version) = intent_transfer(intent);
     let now = input.freshness.now;
@@ -647,7 +661,10 @@ fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody) ->
     if !scope_ok {
         return Err(ReasonCode::GrantScopeMismatch);
     }
-    if !rule.approval_roles.contains(&g.approver_role) {
+    // The co-signer is an enrolled `Automated` credential; the rule's
+    // human approval roles do not apply to it.
+    let role_ok = if cosigner { g.approver_role == ApprovalRole::Automated } else { rule.approval_roles.contains(&g.approver_role) };
+    if !role_ok {
         return Err(ReasonCode::GrantRoleNotPermitted);
     }
     if rule.exclude_proposer && g.approver_credential_id == intent.proposer_credential_id {
@@ -660,28 +677,38 @@ fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody) ->
 /// operation's worst-case outflow, so an amount above a tier's threshold
 /// needs that tier's quorum. `check_rule` already denied an overflowing
 /// outflow, so `None` cannot reach here; it is treated as the largest amount.
+/// A rule's co-signer (`PolicyRule::cosigner`) must also have a valid grant;
+/// it never counts toward the quorum.
 fn evaluate_approvals(input: &PolicyInput, rule: &PolicyRule) -> Decision {
     let (asset_id, ..) = intent_transfer(input.intent);
     let required = rule.required_approvals_for(operation_outflow(input, asset_id).unwrap_or(Amount(u128::MAX)));
-    if required == 0 {
+    if required == 0 && rule.cosigner.is_none() {
         // Preapproved automatic path (role `Automated`, checked in `check_rule`).
         return Decision::Allow { rule_id: rule.rule_id.clone() };
     }
     let mut reasons = Vec::new();
     let mut counted: Vec<&CredentialId> = Vec::with_capacity(input.grants.len().min(MAX_GRANTS));
+    let mut cosigned = rule.cosigner.is_none();
     for grant in input.grants.iter().take(MAX_GRANTS) {
         let g = &grant.body;
-        match check_grant(input, rule, g) {
+        let is_cosigner = rule.cosigner.as_ref() == Some(&g.approver_credential_id);
+        match check_grant(input, rule, g, is_cosigner) {
             Err(reason) => reasons.push(reason),
+            Ok(()) if is_cosigner => cosigned = true,
             Ok(()) if counted.contains(&&g.approver_credential_id) => reasons.push(ReasonCode::DuplicateApprover),
             Ok(()) => counted.push(&g.approver_credential_id),
         }
     }
     let satisfied = u8::try_from(counted.len()).unwrap_or(u8::MAX);
-    if satisfied >= required {
+    if satisfied >= required && cosigned {
         return Decision::Allow { rule_id: rule.rule_id.clone() };
     }
-    reasons.push(ReasonCode::InsufficientApprovals);
+    if satisfied < required {
+        reasons.push(ReasonCode::InsufficientApprovals);
+    }
+    if !cosigned {
+        reasons.push(ReasonCode::CosignerApprovalMissing);
+    }
     Decision::RequireApprovals { rule_id: rule.rule_id.clone(), required, satisfied, roles: rule.approval_roles.clone(), reasons }
 }
 

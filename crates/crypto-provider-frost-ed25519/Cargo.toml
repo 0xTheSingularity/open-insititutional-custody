@@ -27,7 +27,7 @@ oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 [dev-dependencies]
 tempfile = { workspace = true }
 rand = { workspace = true }
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 base64 = "0.22"
 serde_json = { workspace = true }
 sha2 = { workspace = true }

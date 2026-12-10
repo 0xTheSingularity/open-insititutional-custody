@@ -9,7 +9,7 @@
 
 use oic_crypto_provider::{PeerMessage, ProtocolStep};
 use oic_domain_types::*;
-use oic_peer_wire::{MaterialRefs, SessionControl, SessionReply, SessionResult};
+use oic_peer_wire::{MaterialRefs, RelayedMessage, SessionControl, SessionReply, SessionResult};
 use oic_service_coordinator::SignerEndpoint;
 use oic_signer::SigningMaterials;
 use std::{
@@ -21,6 +21,26 @@ use std::{
 };
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+/// Payload bytes of user messages one relay control carries (at least one
+/// message), so the control fits a frame with its envelope.
+const MAX_RELAY_BYTES: usize = 40 * 1024;
+
+/// Split cggmp24 user messages into relay controls' message lists, in
+/// order; always at least one (possibly empty) list.
+fn relay_batches(messages: &[PeerMessage]) -> Vec<Vec<RelayedMessage>> {
+    let mut batches = vec![Vec::new()];
+    let mut bytes = 0;
+    for m in messages {
+        let last = batches.last_mut().expect("one batch");
+        if !last.is_empty() && bytes + m.payload.0.len() > MAX_RELAY_BYTES {
+            batches.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += m.payload.0.len();
+        batches.last_mut().expect("one batch").push(RelayedMessage { round: m.round, sequence: m.sequence, to: m.to.clone(), payload: m.payload.clone() });
+    }
+    batches
+}
 
 /// Implementations bind the response to the named, authenticated remote node.
 /// Calls block and must run outside the async networking reactor.
@@ -98,6 +118,38 @@ impl RemoteSigner {
         }
     }
 
+    /// Send the remaining user `batches` of a relayed session in
+    /// `UserRelay` controls and collect every `ToUser` reply, the first
+    /// being `first`, as messages from this core.
+    fn relay_rest(&self, session_id: &SigningSessionId, key: &KeyDescriptor, first: SessionResult, batches: Vec<Vec<RelayedMessage>>) -> OicResult<(Vec<PeerMessage>, bool)> {
+        let network = oic_crypto_provider::user_key_network(key).ok_or_else(|| OicError::invalid_request("not a super wallet user key"))?;
+        let mut replies = vec![first];
+        for user_messages in batches {
+            replies.push(self.call(|request_id| SessionControl::UserRelay { request_id, session_id: session_id.clone(), user_messages })?);
+        }
+        let mut out = Vec::new();
+        let mut ready = false;
+        for reply in replies {
+            let SessionResult::ToUser { messages, prepared } = reply else {
+                return Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer user-relay result"));
+            };
+            ready = prepared;
+            out.extend(messages.into_iter().map(|m| PeerMessage {
+                session_id: session_id.clone(),
+                key_id: network.clone(),
+                key_epoch: key.key_epoch,
+                from: self.participant.clone(),
+                from_generation: self.generation,
+                to: m.to,
+                round: m.round,
+                sequence: m.sequence,
+                protocol_version: oic_crypto_provider_cggmp24_secp256k1::user_share::USER_PROTOCOL_VERSION.into(),
+                payload: m.payload,
+            }));
+        }
+        Ok((out, ready))
+    }
+
     fn call(&self, make: impl FnOnce(u64) -> SessionControl) -> OicResult<SessionResult> {
         self.call_with(None, make)
     }
@@ -154,6 +206,25 @@ impl SignerEndpoint for RemoteSigner {
             }),
             _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer user-session open result")),
         }
+    }
+
+    /// Send `SessionControl::OpenUserRelay` with the user's first messages
+    /// (more than fit one control follow in `UserRelay`s) and return this
+    /// core's messages for the user, rebuilt with the network key id the
+    /// user expects, and whether it is prepared.
+    fn open_user_relay(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, _now: UnixSeconds, user_messages: &[PeerMessage]) -> OicResult<(Vec<PeerMessage>, bool)> {
+        let refs = MaterialRefs::of(materials)?;
+        let mut batches = relay_batches(user_messages).into_iter();
+        let user_messages = batches.next().unwrap_or_default();
+        let first = self.call_with(Some(materials), |request_id| SessionControl::OpenUserRelay { request_id, envelope: envelope.clone(), materials: refs, user_messages })?;
+        self.relay_rest(&envelope.body.signer_session_id, &materials.key, first, batches.collect())
+    }
+
+    fn user_relay(&self, session_id: &SigningSessionId, key: &KeyDescriptor, user_messages: &[PeerMessage]) -> OicResult<(Vec<PeerMessage>, bool)> {
+        let mut batches = relay_batches(user_messages).into_iter();
+        let user_messages = batches.next().unwrap_or_default();
+        let first = self.call(|request_id| SessionControl::UserRelay { request_id, session_id: session_id.clone(), user_messages })?;
+        self.relay_rest(session_id, key, first, batches.collect())
     }
 
     fn await_prepared(&self, session_id: &SigningSessionId) -> OicResult<()> {

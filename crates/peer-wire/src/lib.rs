@@ -83,7 +83,7 @@ pub use attest::{VERIFICATION_REFUSED, VerificationReply, VerificationRequest};
 pub use authority::{AuthorityReply, AuthorityRequest, AuthorityResult};
 pub use ceremony::{CEREMONY_OPEN, CEREMONY_PROTOCOL_VERSION, CEREMONY_RESULT, CEREMONY_ROUND1, CEREMONY_ROUND2, CeremonyOpen, CeremonyProcedure, CeremonyResult};
 pub use consensus::ConsensusFrame;
-pub use control::{ContentMessage, MaterialRefs, SessionControl, SessionReply, SessionResult, candidate_hash};
+pub use control::{ContentMessage, MaterialRefs, RelayedMessage, SessionControl, SessionReply, SessionResult, candidate_hash};
 pub use frame::{ConfidentialBody, FrameKind, HEADER_LEN, Hello, MAX_BODY_LEN, PADDING_BUCKETS_V1, PaddingProfile, PeerFrameV1, PublicBody, RosterState, WIRE_VERSION};
 pub use message::{ExpectedPeerMessage, MAX_PAYLOAD_LEN, MAX_PROTOCOL_VERSION_LEN, MessageScope, SignedPeerMessage};
 pub use proposal::{ProposalQueued, ProposalReply, ProposalRequest};
