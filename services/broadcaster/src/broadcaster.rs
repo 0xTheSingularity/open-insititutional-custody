@@ -141,21 +141,35 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// shows `ISSUANCE_UNKNOWN` until chain evidence resolves it.
     ///
     /// Follow it with [`Self::resolve_unknown`]. Repeating it with the same
-    /// candidate and bytes returns the existing record; a different candidate
-    /// for a recorded family is `Conflict`. A candidate of another family or
-    /// profile, or signed bytes bound to another candidate revision, is
-    /// `ScopeMismatch`; an unregistered profile is `NotFound`. Test:
-    /// `tests/bitcoin_xrpl.rs::bitcoin_issuance_unknown_resolves_only_after_a_final_conflicting_spend`.
+    /// candidate and bytes returns the existing record. A candidate of
+    /// another family or profile, or signed bytes bound to another candidate
+    /// revision, is `ScopeMismatch`; an unregistered profile is `NotFound`.
+    /// Test: `tests/bitcoin_xrpl.rs::bitcoin_issuance_unknown_resolves_only_after_a_final_conflicting_spend`.
+    ///
+    /// **Adopting a released sibling.** When the family already has a record
+    /// (its original was submitted) and `candidate` is another candidate the
+    /// authority released, such as a fee bump whose issuance stopped after
+    /// the release and before `submit` recorded it, the call adopts it
+    /// without handing anything to the chain: a higher revision becomes the
+    /// current candidate with no attempts and the old current one moves to
+    /// [`SubmissionRecord::superseded`]; a lower revision, or any sibling of
+    /// a family already included or resolved, is added to `superseded`.
+    /// `poll` then watches every candidate and `resolve_unknown` accounts
+    /// for it, so a released bump is never left untracked. Broadcast it
+    /// with [`Self::rebroadcast`] (once), or let the original confirm.
+    /// Adopting it again returns the record unchanged, so it is never
+    /// broadcast twice. Refusals: `NotFound` when the authority lists no
+    /// possibly issued candidate with that id and revision;
+    /// `Conflict` for a recorded candidate id with other bytes;
+    /// `IssuanceUncertain` for a quarantined family. Test:
+    /// `tests/bitcoin_xrpl.rs::bitcoin_fee_bump_released_but_unrecorded_before_a_crash_is_adopted_once`.
     pub fn register_possibly_issued(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &SignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
         Self::check_binding(candidate, signed, family, profile_id)?;
         let net = self.network(profile_id)?;
         let claim = self.family_claim(family);
         let _claimed = claim.lock();
         if let Some(existing) = self.store.get(family)? {
-            if existing.candidate == *candidate && existing.signed == *signed {
-                return Ok(existing);
-            }
-            return Err(OicError::new(ErrorCode::Conflict, "family already has a different recorded candidate"));
+            return self.adopt_sibling(existing, candidate, signed);
         }
         let now = self.clock.now();
         let mut rec = SubmissionRecord {
@@ -174,6 +188,38 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
             superseded: vec![],
             cancel_requested_at: None,
         };
+        self.put(&mut rec)?;
+        Ok(rec)
+    }
+
+    /// [`Self::register_possibly_issued`] for a family that already has a
+    /// record. The caller holds the family claim.
+    fn adopt_sibling(&self, mut rec: SubmissionRecord, candidate: &Candidate, signed: &SignedTransaction) -> OicResult<SubmissionRecord> {
+        if let Some((_, known)) = rec.possibly_issued().into_iter().find(|(c, _)| c.candidate_id == candidate.candidate_id) {
+            if known == signed && rec.possibly_issued().iter().any(|(c, _)| *c == candidate) {
+                return Ok(rec);
+            }
+            return Err(OicError::new(ErrorCode::Conflict, "the family already records this candidate id with other bytes"));
+        }
+        let fam = self.authority.family(&rec.operation_family_id)?;
+        if fam.quarantined || rec.quarantined {
+            return Err(OicError::new(ErrorCode::IssuanceUncertain, "operation family is quarantined by conflicting chain evidence"));
+        }
+        if !fam.candidates.iter().any(|c| c.candidate_id == candidate.candidate_id && c.candidate_revision == candidate.candidate_revision && c.possibly_issued) {
+            return Err(not_found(format!("the authority has not released candidate {} revision {}", candidate.candidate_id, candidate.candidate_revision)));
+        }
+        let adopted = SupersededCandidate { candidate: candidate.clone(), signed: signed.clone(), attempts: vec![] };
+        let settled = rec.lifecycle.terminal_released() || rec.last_inclusion.is_some();
+        if settled || candidate.candidate_revision <= rec.candidate.candidate_revision {
+            rec.superseded.push(adopted);
+        } else {
+            let replaced = SupersededCandidate {
+                candidate: std::mem::replace(&mut rec.candidate, adopted.candidate),
+                signed: std::mem::replace(&mut rec.signed, adopted.signed),
+                attempts: std::mem::take(&mut rec.attempts),
+            };
+            rec.superseded.push(replaced);
+        }
         self.put(&mut rec)?;
         Ok(rec)
     }
@@ -479,6 +525,9 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
             return self.put(rec);
         }
         let net = self.network(&rec.chain_profile_id)?;
+        if let Some(previous) = &rec.last_inclusion {
+            net.client.note_inclusion(&rec.signed.chain_tx_id, previous);
+        }
         let mut seen = self.observe_all(&net, &rec.signed.chain_tx_id)?;
         if seen == Ok(Seen::NotVisible) {
             // A replaced candidate shares the native resource (EVM nonce), so

@@ -31,12 +31,14 @@
 //! (`evm_http_approval_native_signature_execution_and_restart`,
 //! `solana_http_approval_frost_execution_and_rent_budget`, the lost-ack,
 //! racing and recovery cases) and `tests/governance.rs`.
+mod assets;
 mod checks;
 mod governance;
 mod http;
 mod store;
 mod users;
 mod webhooks;
+pub use assets::*;
 pub use checks::*;
 pub use governance::*;
 pub use users::*;
@@ -67,10 +69,13 @@ use std::{collections::BTreeMap, sync::Arc};
 /// `propose` creates and cancels intents; `approve` records signed grants;
 /// `submit` dispatches approved intents (and may refresh them); `broadcast`
 /// polls chain evidence for operations (`POST /v1/operations/{id}/refresh`);
-/// `administer` creates vaults, proposes and signs configuration changes;
+/// `administer` creates vaults, proposes and signs configuration changes
+/// (and satisfies `manage_users`);
 /// `audit` reads everything including event replay, export, and webhook
 /// subscriptions; `reconcile` posts signed journal corrections; `recover`
-/// freezes a vault and proposes key ceremonies; `read` is plain read access.
+/// freezes a vault and proposes key ceremonies; `read` is plain read access;
+/// `manage_users` enrolls and runs the lifecycle of super wallet users
+/// (`/v1/users*` writes) without any other administrative power.
 /// A scope gates a route only: transaction approval still needs signed
 /// grants and configuration still needs administrative signatures. See
 /// [`Scope::grants`] for the implied scopes and the
@@ -105,14 +110,23 @@ pub enum Scope {
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
     ProposeForMembers,
+    /// Enroll super wallet users and run their lifecycle (`/v1/users*`
+    /// writes, `GET /v1/user-networks/{key}`), held on every vault, without
+    /// `administer`'s configuration powers. Give it to a console's server
+    /// bridge. `administer` also satisfies it.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
+    ManageUsers,
 }
 
 impl Scope {
     /// Whether holding `self` satisfies a route that requires `required`:
-    /// itself, plus `audit` satisfies `read`, and `submit` satisfies
-    /// `broadcast` (a submitter may poll what it submitted).
+    /// itself, plus `audit` satisfies `read`, `submit` satisfies
+    /// `broadcast` (a submitter may poll what it submitted), and
+    /// `administer` satisfies `manage_users`.
     pub fn grants(self, required: Scope) -> bool {
-        self == required || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast))
+        self == required
+            || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast) | (Scope::Administer, Scope::ManageUsers))
     }
 }
 
@@ -159,6 +173,10 @@ pub struct Catalog {
     pub evidence: BTreeMap<ChainProfileId, Arc<dyn EvidenceSource>>,
     /// Signing participant set per key, in envelope order.
     pub participants: BTreeMap<KeyId, Vec<ParticipantId>>,
+    /// Networks whose assets have real value. Policy proposals covering
+    /// their assets must meet `oic_policy_kernel::mainnet_floor_violations`;
+    /// the stack fills it only for a mainnet install.
+    pub mainnet_networks: std::collections::BTreeSet<NetworkId>,
 }
 
 /// Where an intent is in dispatch, as stored in its [`IntentRecord`].
@@ -221,6 +239,11 @@ pub struct Api<S: AuthorityStore> {
     /// every `/v1/users` route (`UnsupportedCapability`). Give the same desk
     /// to the coordinator with `SigningCoordinator::with_user_endpoints`.
     pub users: Option<Arc<UserDesk>>,
+    /// Token facts and chain balances per network, for
+    /// `POST /v1/assets/lookup`, asset proposals and
+    /// `GET /v1/wallets/{id}/chain-balances`; a network without one answers
+    /// `UnsupportedCapability`. See `assets.rs`.
+    pub tokens: BTreeMap<NetworkId, Arc<dyn TokenDirectory>>,
     /// Screening providers and co-signer callbacks (see [`PreSignChecks`]).
     /// `PreSignChecks::default()` configures none, so a screened vault or a
     /// rule with a co-signer fails closed.
@@ -440,7 +463,7 @@ impl<S: AuthorityStore> Api<S> {
             .profiles
             .get(&intent.chain_profile_id)
             .ok_or_else(|| missing("profile"))?;
-        let asset = c.assets.get(asset_id).ok_or_else(|| missing("asset"))?;
+        let asset = &self.asset(asset_id)?;
         let versions = self.destination_versions(destination_id)?;
         let destination = versions
             .iter()

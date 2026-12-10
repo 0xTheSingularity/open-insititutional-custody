@@ -311,6 +311,30 @@ fn each_scheme_has_its_own_network_key_and_user_share() {
     assert_eq!(Cggmp24UserSigner::new(share_key(BTC, 1), f.view.clone(), Box::new(rng(1))).err().unwrap().code, ErrorCode::ScopeMismatch);
 }
 
+/// Cosmos (SHA-256, 64-byte `r || s`): the user plus any two of three
+/// validators sign for the Cosmos user address key, recomputed with `k256`
+/// and `sha2` rather than the code under test; it differs from the EVM
+/// user's key.
+#[test]
+fn cosmos_user_plus_two_of_three_validators_sign_a_64_byte_signature_for_the_user_address() {
+    let f = fx();
+    let cosmos = Net::new(COSMOS, "net-cosmos", &names("v", 3), 2, validator_primes(), 300);
+    let view = enroll(&cosmos.refs(), &cosmos.key_id, &share_key(COSMOS, 1));
+    let expected = expected_address(COSMOS, 1, cosmos.dkg.descriptor.public_key.bytes.as_slice());
+    assert_eq!(view.address_key.as_slice(), expected.as_slice(), "X_u recomputed independently");
+    assert_ne!(view.address_key, f.view.address_key, "Cosmos and EVM user keys differ");
+    let user = user_with_aux(&cosmos.refs(), share_key(COSMOS, 1), &view, 1, validator_primes(), more_primes().swap_remove(13));
+    let mut ledgers = Ledgers::default();
+    for (n, pair) in [["v1", "v2"], ["v2", "v3"]].iter().enumerate() {
+        let d: [u8; 32] = Sha256::digest(format!("cosmos sign doc {n}").as_bytes()).into();
+        let party = party(COSMOS, &slot("cosmos-devsim", n as u64), &op(&format!("cosmos-op-{n}")));
+        let sig = sign(&cosmos.key_id, &cosmos.by_name(pair), Some(&user), &format!("cosmos-{n}"), &payload(COSMOS, d), &party, &mut ledgers).unwrap();
+        assert_eq!(sig.bytes.len(), 64, "Cosmos TxRaw carries r || s only");
+        assert!(k256_verify(view.address_key.as_slice(), &d, &sig), "pair {pair:?}");
+        assert!(!k256_verify(cosmos.dkg.descriptor.public_key.bytes.as_slice(), &d, &sig));
+    }
+}
+
 /// `cheater`'s signed round-4 share with `sigma + 1`, re-signed with the
 /// cheater's own identity key, as a real cheater would do.
 fn cheat_on_partial(session: &str, cheater: &ParticipantId, share: &Bytes) -> Bytes {

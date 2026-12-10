@@ -7,12 +7,13 @@ use common::*;
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_authorization_state::{receipt_hash, reservation_id_for, AbortReason, InMemoryAuthorityStore, ReservationState};
 use oic_chain_simulator::solana::SolanaTxStatus;
-use oic_adapter_api::ChainAdapter;
+use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_chain_simulator::evm::{EvmSimConfig, EvmSimulator};
 use oic_chain_simulator::SimClock;
 use oic_crypto_provider::{DistributedKeyResult, KeygenCeremony, PeerMessage, ProtocolStep};
 use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
-use oic_service_builder::EvmSimulatorEvidence;
+use oic_chain_simulator::cosmos::{CosmosSimConfig, CosmosSimulator};
+use oic_service_builder::{CosmosSimulatorEvidence, EvmSimulatorEvidence};
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_service_coordinator::*;
@@ -235,6 +236,46 @@ fn cggmp_identities() -> BTreeMap<ParticipantId, [u8; 32]> {
     (1..=3).map(pid).map(|p| (p.clone(), SigningKey::from_bytes(&cggmp_identity_seed(&p)).verifying_key().to_bytes())).collect()
 }
 
+/// Three signer nodes for a cggmp24 2-of-3 key: each with a fresh provider
+/// instance of `scheme` that loaded its sealed share, identities pinned.
+fn cggmp_nodes(world: &World, dkg: &DistributedKeyResult, scheme: SchemeId, profile: &ChainProfile, adapter: &Arc<dyn ChainAdapter>, asset: &Asset, wallet: &ChainWallet, destination: &CounterpartyDestination) -> Vec<Node> {
+    let key = &dkg.descriptor;
+    let providers: Vec<Arc<Cggmp24Secp256k1Provider>> = dkg
+        .sealed_shares
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| {
+            let provider = Arc::new(Cggmp24Secp256k1Provider::for_scheme(scheme, p.clone(), [0x61 + i as u8; 32], Box::new(rand::rngs::OsRng)).unwrap());
+            provider.set_identity_key(cggmp_identity_seed(p));
+            provider
+        })
+        .collect();
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    for ((p, sealed), provider) in dkg.sealed_shares.iter().zip(providers) {
+        let mut roots = world.trust_roots(vec![profile.clone()]);
+        roots.accepted_verifier_builds.insert(profile.adapter_id.clone(), vec![adapter.manifest().verifier_build_hash]);
+        roots.enrolled_materials = Some(world.enroll(asset, wallet, key, destination));
+        let node = open_node(p, roots, adapter.clone(), provider);
+        node.signer.load_key(key, sealed).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    nodes
+}
+
 /// EVM simulator with a cggmp24 2-of-3 threshold wallet holding ETH and an
 /// ERC-20; three signer nodes, each with a fresh provider instance that
 /// loaded its sealed share.
@@ -259,40 +300,99 @@ fn evm_cggmp_chain(world: &World) -> EvmChain {
     };
     let dest_addr = [0xde; 20];
     let destination = world.sign_destination(destination(&profile, "dest-evm", dest_addr.to_vec(), oic_adapter_evm::address::eip55(&dest_addr)));
-    let providers: Vec<Arc<Cggmp24Secp256k1Provider>> = dkg
-        .sealed_shares
-        .iter()
-        .enumerate()
-        .map(|(i, (p, _))| {
-            let provider = Arc::new(Cggmp24Secp256k1Provider::with_os_rng(p.clone(), [0x61 + i as u8; 32]));
-            provider.set_identity_key(cggmp_identity_seed(p));
-            provider
-        })
-        .collect();
-    for a in &providers {
-        for b in &providers {
-            if a.participant() != b.participant() {
-                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
-            }
-        }
-    }
-    let mut nodes = Vec::new();
-    for ((p, sealed), provider) in dkg.sealed_shares.iter().zip(providers) {
-        let mut roots = world.trust_roots(vec![profile.clone()]);
-        roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
-        let node = open_node(p, roots, adapter.clone(), provider);
-        node.signer.load_key(&key, sealed).unwrap();
-        nodes.push(node);
-    }
-    for a in &nodes {
-        for b in &nodes {
-            if a.id != b.id {
-                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
-            }
-        }
-    }
+    let nodes = cggmp_nodes(world, dkg, SchemeId::EcdsaSecp256k1Keccak256Prehashed, &profile, &adapter, &asset, &wallet, &destination);
     let chain = Chain { profile, adapter, source: Arc::new(EvmSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
     EvmChain { chain, sim, token }
+}
+
+/// One cggmp24 2-of-3 key ceremony for the Cosmos scheme
+/// (`EcdsaSecp256k1Sha256Prehashed`), enrolled for `network`.
+fn cosmos_cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
+    static KEY: OnceLock<DistributedKeyResult> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let primes: Vec<oic_crypto_provider_cggmp24_secp256k1::Primes> =
+            serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+        let providers: Vec<Cggmp24Secp256k1Provider> = (1..=3)
+            .map(|i| Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256Prehashed, pid(i), [0x60 + i; 32], Box::new(rand::rngs::OsRng)).unwrap())
+            .collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+        oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+            &refs,
+            &KeygenCeremony {
+                key_id: KeyId::unchecked("key-cosmos-cggmp"),
+                key_epoch: Epoch(1),
+                institution_id: inst(),
+                environment_id: env_id(),
+                participants: (1..=3).map(pid).collect(),
+                threshold: 2,
+                networks: vec![network.clone()],
+                recovery_profile: "dkg".into(),
+            },
+            primes,
+        )
+        .unwrap()
+    })
+}
+
+/// Cosmos SDK simulator with a cggmp24 2-of-3 wallet holding the native
+/// denom, and three signer nodes.
+fn cosmos_cggmp_chain(world: &World) -> (Chain, Arc<CosmosSimulator>) {
+    let sim = Arc::new(CosmosSimulator::new(CosmosSimConfig::with_seed([5; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let dkg = cosmos_cggmp_key(&profile.network_id);
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_cosmos::CosmosAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-cosmos-cggmp");
+    let sender: [u8; 20] = wallet.address.as_slice().try_into().unwrap();
+    sim.fund(&sender, 10_000_000).unwrap();
+    sim.produce_block().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-stake"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 6,
+        symbol: "STAKE".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest_addr = [0x77; 20];
+    let destination = world.sign_destination(destination(&profile, "dest-cosmos", dest_addr.to_vec(), sim.bech32(&dest_addr)));
+    let nodes = cggmp_nodes(world, dkg, SchemeId::EcdsaSecp256k1Sha256Prehashed, &profile, &adapter, &asset, &wallet, &destination);
+    (Chain { profile, adapter, source: Arc::new(CosmosSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes }, sim)
+}
+
+/// Cosmos threshold signing: for every signing pair, the coordinator runs
+/// cggmp24 over `SHA-256(SignDoc)`, the adapter assembles a `TxRaw` with the
+/// 64-byte low-s signature, and the simulator's ante handler accepts it.
+#[test]
+fn cosmos_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
+    for (n, set) in [[1u8, 2], [2, 3], [3, 1]].into_iter().enumerate() {
+        let world = World::new();
+        let (c, sim) = cosmos_cggmp_chain(&world);
+        assert_eq!(c.key.scheme, SchemeId::EcdsaSecp256k1Sha256Prehashed);
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-1", 1_000_000, 100_000, ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let store = mem_store();
+        let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+        let participants: Vec<ParticipantId> = set.iter().map(|n| pid(*n)).collect();
+        let j = job(&world, &c, &pol, &intent, "cand-1", 1, participants.clone());
+        let family = j.built.candidate.operation_family_id.clone();
+        let iss = coord.execute(j).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        let raw = oic_adapter_cosmos::tx::TxRaw::decode(iss.signed.signed.signed_bytes.as_slice()).unwrap();
+        assert_eq!(raw.signatures.len(), 1);
+        assert_eq!(raw.signatures[0].len(), 64, "{set:?}: r || s, no recovery id");
+
+        let before = sim.balance(&[0x77; 20]);
+        let id = sim.submit(iss.signed.signed.signed_bytes.as_slice()).unwrap();
+        assert_eq!(id, iss.signed.signed.chain_tx_id);
+        sim.produce_block().unwrap();
+        assert_eq!(sim.tx_result(&id).unwrap().expect("committed").code, 0, "{set:?}");
+        assert_eq!(sim.balance(&[0x77; 20]) - before, 1_000_000, "{set:?} run {n}");
+        for node in &c.nodes {
+            assert_eq!(node.shares_produced(), usize::from(participants.contains(&node.id)), "{set:?} {}", node.id);
+        }
+        assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
 }
 
 #[test]

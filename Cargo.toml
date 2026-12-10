@@ -48,6 +48,7 @@ members = [
     "services/node-runner",
     "apps/independent-approval-client",
     "apps/approver-client",
+    "apps/super-wallet-device",
     "cli/oic",
     "crates/client",
 ]

@@ -2,8 +2,8 @@
 //!
 //! How to use it: each `*RpcConfig` carries `mainnet_enabled` (false by
 //! default). `connect` classifies the network the endpoint actually serves
-//! with [`evm_network_class`], [`solana_network_class`] or the configured
-//! `BitcoinNetwork`, then calls [`require_enabled`], which refuses a
+//! with [`evm_network_class`], [`solana_network_class`],
+//! [`xrpl_network_class`] or the configured `BitcoinNetwork`, then calls [`require_enabled`], which refuses a
 //! [`NetworkClass::Mainnet`] network unless the switch is set. Deployment
 //! configuration (the local stack's `mainnet_enabled` plus its reviewer
 //! sign-off record) is the first gate; this check is the second.
@@ -12,7 +12,9 @@
 //! [`EVM_TEST_CHAIN_IDS`] count as test networks, so an EVM chain this list
 //! does not know is treated as mainnet. Solana local validators get a fresh
 //! random genesis on every start, so Solana is classified by the known
-//! mainnet-beta genesis hash instead.
+//! mainnet-beta genesis hash instead. XRPL servers report a NetworkID; only
+//! the public testnet (1) and devnet (2) count as test networks, and a
+//! server that reports none is treated as mainnet.
 //!
 //! Not audited; never use with real funds. Nothing in this repository sets
 //! `mainnet_enabled`.
@@ -69,6 +71,34 @@ pub fn solana_network_class(genesis: &str) -> NetworkClass {
     }
 }
 
+/// Class of the XRPL network whose server reports `network_id`
+/// (`server_state.state.network_id`): [`NetworkClass::Testnet`] only for 1
+/// (testnet) and 2 (devnet); 0 (mainnet), a missing id and every other id
+/// are [`NetworkClass::Mainnet`].
+pub fn xrpl_network_class(network_id: Option<u32>) -> NetworkClass {
+    match network_id {
+        Some(1 | 2) => NetworkClass::Testnet,
+        _ => NetworkClass::Mainnet,
+    }
+}
+
+/// Aptos chain id of mainnet. Testnet is 2 and a local node is 4; devnet
+/// takes a new id on every reset, so it cannot be listed.
+pub const APTOS_MAINNET_CHAIN_ID: u8 = 1;
+
+/// Class of the Aptos network whose ledger reports `chain_id`: only
+/// [`APTOS_MAINNET_CHAIN_ID`] is [`NetworkClass::Mainnet`]. The client also
+/// requires the id its configured network expects (2 for testnet, 1 for
+/// mainnet, anything but 1 for devnet), so a mainnet endpoint reached
+/// through a devnet config is still refused.
+pub fn aptos_network_class(chain_id: u8) -> NetworkClass {
+    if chain_id == APTOS_MAINNET_CHAIN_ID {
+        NetworkClass::Mainnet
+    } else {
+        NetworkClass::Testnet
+    }
+}
+
 /// Refuse `class == Mainnet` unless `mainnet_enabled`; `what` names the
 /// network in the error.
 pub fn require_enabled(class: NetworkClass, mainnet_enabled: bool, what: &str) -> OicResult<()> {
@@ -99,6 +129,23 @@ mod tests {
     fn network_solana_mainnet_beta_genesis_is_mainnet() {
         assert_eq!(solana_network_class(SOLANA_MAINNET_GENESIS), NetworkClass::Mainnet);
         assert_eq!(solana_network_class("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"), NetworkClass::Testnet);
+    }
+
+    #[test]
+    fn network_xrpl_only_testnet_and_devnet_ids_are_test_networks() {
+        for id in [None, Some(0), Some(3), Some(21_337)] {
+            assert_eq!(xrpl_network_class(id), NetworkClass::Mainnet, "network id {id:?}");
+        }
+        assert_eq!(xrpl_network_class(Some(1)), NetworkClass::Testnet);
+        assert_eq!(xrpl_network_class(Some(2)), NetworkClass::Testnet);
+    }
+
+    #[test]
+    fn network_aptos_chain_id_1_is_mainnet() {
+        assert_eq!(aptos_network_class(1), NetworkClass::Mainnet);
+        for id in [2, 4, 228] {
+            assert_eq!(aptos_network_class(id), NetworkClass::Testnet, "chain id {id}");
+        }
     }
 
     #[test]

@@ -170,7 +170,7 @@ use oic_crypto_provider::{
 };
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -569,7 +569,8 @@ impl OneTimeStateLedger for CapturingLedger<'_> {
 /// in `tests/evm_threshold.rs`.
 pub struct Signer {
     identity: SignerIdentity,
-    roots: TrustRoots,
+    /// Replaced only by [`Signer::advance_material_enrollment`].
+    roots: RwLock<Arc<TrustRoots>>,
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     provider: Arc<dyn CryptoProvider>,
     backend: BackendDescriptor,
@@ -631,7 +632,7 @@ impl Signer {
         generation_store.store(generation)?;
         Ok(Signer {
             identity,
-            roots,
+            roots: RwLock::new(Arc::new(roots)),
             adapters,
             provider,
             backend,
@@ -707,6 +708,51 @@ impl Signer {
     /// This instance's participant identity (configured at open).
     pub fn identity(&self) -> &SignerIdentity {
         &self.identity
+    }
+
+    /// The trust roots in force (as opened, with the latest material
+    /// enrollment from [`Signer::advance_material_enrollment`]).
+    pub(crate) fn roots(&self) -> Arc<TrustRoots> {
+        self.roots.read().clone()
+    }
+
+    /// Replace the material enrollment with a newer one the administrative
+    /// quorum signed, without reopening the signer.
+    ///
+    /// How to use: after the admins enroll another key descriptor or wallet
+    /// (for example a super wallet user key and its wallet), sign an
+    /// enrollment with a higher `enrollment_epoch` and call this on every
+    /// signer; also keep it where the next [`Signer::open`] reads its
+    /// [`TrustRoots`], because a restart with the older one is refused. The
+    /// checks are those of `open`: the quorum signatures verify under
+    /// `admin_keys`, the enrollment names this institution and environment,
+    /// its epoch is raised as a rollback-protected floor in the one-time
+    /// ledger and its hash is bound to that epoch. Sessions already verified
+    /// keep running. Repeating the enrollment in force is a no-op. Refuses
+    /// an epoch that is not newer than the one in force (`Conflict`) and a
+    /// signer opened without a material enrollment (`InvalidRequest`).
+    ///
+    /// Verify: `cargo test -p oic-signer advance_material_enrollment`
+    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+        let mut roots = self.roots.write();
+        let current = roots.enrolled_materials.as_ref().ok_or_else(|| OicError::invalid_request("this signer was opened without a material enrollment"))?;
+        if *current == enrollment {
+            return Ok(());
+        }
+        if enrollment.enrollment_epoch <= current.enrollment_epoch {
+            return Err(OicError::new(
+                ErrorCode::Conflict,
+                format!("material enrollment epoch {} is not newer than the epoch {} in force", enrollment.enrollment_epoch, current.enrollment_epoch),
+            ));
+        }
+        let mut next = TrustRoots::clone(&roots);
+        next.enrolled_materials = Some(enrollment.clone());
+        check_roots(&self.identity.institution_id, &self.identity.environment_id, &next, &self.adapters)?;
+        let participant = &self.identity.participant_id;
+        ratchet_floor(self.ledger.as_ref(), participant, self.generation, "material enrollment epoch", enrollment.enrollment_epoch.0)?;
+        bind_epoch_hash(self.ledger.as_ref(), participant, self.generation, enrollment.enrollment_epoch, &oic_policy_kernel::material_enrollment_hash(&enrollment)?)?;
+        *roots = Arc::new(next);
+        Ok(())
     }
 
     /// The descriptor of `key_id` this signer loaded last, if any. Use it

@@ -6,6 +6,39 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**cggmp24 share refresh and repair (secp256k1).** `refresh_deal`,
+`refresh_start`, `install_refresh`, `resume_refresh` and `abort_refresh` on
+`Cggmp24Secp256k1Provider` re-share `X_net` and every per-user ECDSA addend
+at a higher key epoch onto the same committee or a subset, with new aux
+info: the key and addresses stay, old shares stop combining, the output is
+staged and user changes are frozen until it is installed, and an older
+epoch is refused afterwards. Repair is a refresh that includes a
+replacement instance. The backend descriptor now sets `supports_refresh`
+and `supports_recover_or_replace`, so sign a roster with it after
+upgrading. cggmp24 has no built-in refresh; this construction is the
+repository's own and awaits Naman's specialist review
+(`docs/share-refresh-and-repair.md`). Not audited; never use with real
+funds.
+
+**Broadcaster adopts a released fee bump after a crash.**
+`Broadcaster::register_possibly_issued` on a family that already has a
+record now adopts another candidate the authority released (for example a
+Bitcoin fee bump whose issuance stopped before `submit` recorded it)
+without broadcasting it: the higher revision becomes current, the original
+stays watched, and calling it again changes nothing. A candidate the
+authority never released is `NotFound` (it was `Conflict`). Not audited;
+never use with real funds.
+
+**Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
+replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
+same inputs. The authority releases it beside the original
+(`ExposureClaimMode::MutuallyExclusiveInputSet`, charged once) and refuses
+the same operation over a different input set while a sibling may be
+issued. `BitcoinRpcClient::fee_bump_evidence` reads the replaced inputs
+that Esplora hides because its mempool spends them. Reservations store the
+pre-upgrade `Additive` mode, so an older binary still opens the authority
+snapshot. Not audited; never use with real funds.
+
 **Compatibility break.** The authorization envelope moved to
 `OIC/AUTHORIZATION/v2`: it now commits to the enrolled asset, wallet, vault,
 and key descriptor by hash, and signers verify those commitments (see
@@ -32,6 +65,14 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Aptos on a public network (not audited; never use with real funds):
+  `oic_service_chain_rpc::aptos::AptosRpcClient` reads evidence from and
+  submits to an Aptos fullnode's REST API, and finds deposits through the
+  indexer GraphQL API for the addresses passed to `watch`. Mainnet (chain id
+  1) is refused unless `mainnet_enabled` is on. A FROST 2-of-3 wallet funded
+  by the devnet faucet pays a fresh account to `FinalizedSuccess` and
+  reconciles in `tests/aptos_devnet.rs`, which the "Public testnets (live)"
+  CI job runs. `IndexedBlock` now derives `Clone` and `Debug`.
 - Bitcoin Taproot (not audited; never use with real funds): a threshold
   BIP340 backend, `oic-crypto-provider-frost-secp256k1-tr`
   (`FrostTaprootProvider`, over `frost-secp256k1-tr` 2.2.0) on its own

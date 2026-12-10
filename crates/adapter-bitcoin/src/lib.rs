@@ -55,6 +55,24 @@
 //!    the witnesses.
 //! 5. Track the transaction with [`ChainAdapter::observe`]: finality is
 //!    `profile.finality_depth` confirmations.
+//! 6. If it is stuck, bump its fee with [`ChainAdapter::build_fee_replacement`]
+//!    (BIP-125, P2WPKH and P2TR): fresh evidence that still lists the
+//!    replaced inputs, a new candidate id and a higher revision in the same
+//!    operation family. The replacement spends exactly the same inputs and
+//!    pays more out of change; the authority releases it beside the original
+//!    because both spend the same input set, and refuses the same operation
+//!    over any other set, and a bump that reuses the candidate id of a
+//!    sibling that may be issued. Child-pays-for-parent is not built: it
+//!    would spend an unconfirmed change output to the wallet itself, and
+//!    this adapter refuses both. If issuance stops after the authority
+//!    releases a bump and before the broadcaster records it (a crash),
+//!    pass the bump to the broadcaster's `register_possibly_issued` after
+//!    the restart: it adopts the released bump without broadcasting it,
+//!    keeps watching the original, and returns the record unchanged when
+//!    called again; then `rebroadcast` sends the bump once, or the
+//!    original confirms and the authority invalidates the bump
+//!    (`oic-service-broadcaster`, test
+//!    `bitcoin_fee_bump_released_but_unrecorded_before_a_crash_is_adopted_once`).
 //!
 //! `tests/adapter.rs` shows the whole sequence and the A25/A26 rejections;
 //! `tests/differential.rs` checks the bytes against the `bitcoin` crate;
@@ -105,9 +123,15 @@ pub const SIGNING_CONTEXT_P2TR: &str = "bitcoin-p2tr-bip341-key-path-sighash-def
 /// Transaction version the builder emits and the verifier requires.
 pub const TX_VERSION: i32 = 2;
 /// Replacement and expiry rule committed into the envelope.
-pub const REPLACEMENT_RULE: &str = "Bitcoin transactions do not expire and lock time is not expiry; an RBF replacement is a new candidate in the same \
-     operation family spending at least one of the same UTXOs; exposure is retained until a family transaction confirms or every candidate's \
+pub const REPLACEMENT_RULE: &str = "Bitcoin transactions do not expire and lock time is not expiry; an RBF (BIP-125) replacement is a new candidate in the \
+     same operation family spending exactly the same set of UTXOs; the same operation over a different input set is refused while a sibling \
+     may be issued; exposure is retained until a family transaction confirms or every candidate's \
      input is spent by a non-family transaction at profile finality depth";
+
+/// Fee rate (sat/vB) a BIP-125 replacement adds on top of the replaced
+/// transaction's absolute fee (rule 4), Bitcoin Core's default
+/// `incrementalrelayfee`.
+pub const INCREMENTAL_RELAY_FEE_RATE: u64 = 1;
 
 /// The signing scheme of P2WPKH payloads and keys.
 pub const SCHEME: SchemeId = SchemeId::EcdsaSecp256k1Sha256dPrehashed;
@@ -207,6 +231,78 @@ impl BitcoinAdapter {
     pub fn new() -> Self {
         BitcoinAdapter
     }
+
+    /// The PSBT candidate spending `inputs` (outpoint and evidence value, in
+    /// order) into `outputs` (destination first, then optional change),
+    /// self-verified against `ctx` like every built candidate.
+    fn candidate_from(&self, ctx: &BuildContext, desc: &Descriptor, inputs: &[(OutPoint, u64)], outputs: Vec<TxOut>) -> OicResult<Candidate> {
+        let with_change = outputs.len() == 2;
+        let tx = Transaction {
+            version: TX_VERSION,
+            inputs: inputs.iter().map(|(o, _)| TxIn { prevout: *o, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }).collect(),
+            outputs,
+            lock_time: 0,
+        };
+        let mut psbt = Psbt::new(tx)?;
+        for (pin, (_, value)) in psbt.inputs.iter_mut().zip(inputs) {
+            pin.witness_utxo = Some(TxOut { value: *value, script_pubkey: desc.script_pubkey() });
+            pin.sighash_type = Some(sighash_of(desc));
+            if let Descriptor::Wpkh(d) = desc {
+                pin.bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+            }
+        }
+        if let (true, Descriptor::Wpkh(d)) = (with_change, desc) {
+            psbt.outputs[1].bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+        }
+        let values: Vec<u64> = inputs.iter().map(|(_, v)| *v).collect();
+        let candidate = Candidate {
+            candidate_id: ctx.candidate_id.clone(),
+            candidate_revision: ctx.candidate_revision,
+            intent_id: ctx.intent.intent_id.clone(),
+            operation_family_id: ctx.operation_family_id.clone(),
+            chain_profile_id: ctx.profile.chain_profile_id.clone(),
+            adapter_id: AdapterId::unchecked(ADAPTER_ID),
+            adapter_version: ADAPTER_VERSION.to_string(),
+            native_unsigned_bytes: Bytes(psbt.encode()),
+            signing_payloads: payloads_for(&psbt.tx, desc, &values, &ctx.key)?,
+            evidence_bundle_hash: evidence_hash(&ctx.evidence)?,
+            built_at: ctx.built_at,
+        };
+        let vctx = VerifyContext { profile: &ctx.profile, wallet: &ctx.wallet, key: &ctx.key, asset: &ctx.asset, destination: &ctx.destination, evidence: &ctx.evidence };
+        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(&ctx.intent), &vctx)?;
+        Ok(candidate)
+    }
+}
+
+/// Checks every build shares (profile, evidence age, wallet, intent, asset,
+/// destination, amount) and returns the wallet descriptor and the amount.
+fn check_build(ctx: &BuildContext) -> OicResult<(Descriptor, u64)> {
+    let profile = &ctx.profile;
+    check_profile(profile)?;
+    check_evidence_scope(profile, &ctx.evidence, Some(ctx.built_at))?;
+    let desc = check_wallet_scope(profile, &ctx.wallet, &ctx.key)?;
+    let intent = &ctx.intent;
+    if intent.chain_profile_id != profile.chain_profile_id || intent.chain_wallet_id != ctx.wallet.chain_wallet_id || intent.vault_id != ctx.wallet.vault_id {
+        return Err(OicError::scope("intent wallet/profile/vault does not match build context"));
+    }
+    if intent.constraints.approval_mode != ApprovalMode::ExactCandidate {
+        return Err(OicError::unsupported("Bitcoin candidates are approved exactly; bounded templates are not defined for UTXO selection"));
+    }
+    let IntentOperation::AssetTransfer { asset_id, amount_base_units, destination_id, destination_version } = &intent.operation;
+    if *asset_id != ctx.asset.asset_id {
+        return Err(OicError::scope("intent asset does not match the registered asset"));
+    }
+    check_native_asset(&ctx.asset, profile)?;
+    if *destination_id != ctx.destination.destination_id || *destination_version != ctx.destination.version || ctx.destination.network_id != profile.network_id {
+        return Err(OicError::scope("intent destination/version/network does not match the registered destination"));
+    }
+    let dest = ctx.destination.address.as_slice();
+    script::classify(dest).map_err(|_| OicError::scope("registered destination is not a standard Bitcoin output script"))?;
+    let amount = u64::try_from(amount_base_units.0).map_err(|_| OicError::invalid_request("amount exceeds u64 satoshis"))?;
+    if amount < script::dust_threshold(dest) {
+        return Err(OicError::invalid_request(format!("amount {amount} is below the destination's dust threshold")));
+    }
+    Ok((desc, amount))
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +438,25 @@ fn vsize_with_witness(n_inputs: usize, output_scripts: &[&[u8]], witness_per_inp
     let base = 4 + wire::compact_size_len(n) + 41 * n + wire::compact_size_len(output_scripts.len() as u64) + outs + 4;
     let witness = 2 + witness_per_input * n;
     (4 * base + witness).div_ceil(4)
+}
+
+/// Lower bound on the virtual size of `tx` once every input carries a
+/// P2WPKH witness: the shortest strict-DER signature (8 bytes, 1-byte `r`
+/// and `s`) with its sighash byte, and a 33-byte key. A signed transaction
+/// is never smaller, so a fee rate computed over this size is never below
+/// the transaction's real one.
+pub fn min_vsize(n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    vsize_with_witness(n_inputs, output_scripts, 45)
+}
+
+/// The smallest size a signed transaction of `desc` can have: [`min_vsize`]
+/// for P2WPKH; for P2TR the key-path witness has a fixed length, so it is
+/// [`max_vsize_taproot`].
+fn min_vsize_for(desc: &Descriptor, n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
+    match desc {
+        Descriptor::Wpkh(_) => min_vsize(n_inputs, output_scripts),
+        Descriptor::Tr(_) => max_vsize_taproot(n_inputs, output_scripts),
+    }
 }
 
 fn vsize_for(desc: &Descriptor, n_inputs: usize, output_scripts: &[&[u8]]) -> u64 {
@@ -650,32 +765,9 @@ impl ChainAdapter for BitcoinAdapter {
     }
 
     fn build_candidate(&self, ctx: &BuildContext) -> OicResult<Candidate> {
-        let profile = &ctx.profile;
-        check_profile(profile)?;
-        check_evidence_scope(profile, &ctx.evidence, Some(ctx.built_at))?;
-        let desc = check_wallet_scope(profile, &ctx.wallet, &ctx.key)?;
+        let (desc, amount) = check_build(ctx)?;
         let intent = &ctx.intent;
-        if intent.chain_profile_id != profile.chain_profile_id || intent.chain_wallet_id != ctx.wallet.chain_wallet_id || intent.vault_id != ctx.wallet.vault_id {
-            return Err(OicError::scope("intent wallet/profile/vault does not match build context"));
-        }
-        if intent.constraints.approval_mode != ApprovalMode::ExactCandidate {
-            return Err(OicError::unsupported("Bitcoin candidates are approved exactly; bounded templates are not defined for UTXO selection"));
-        }
-        let IntentOperation::AssetTransfer { asset_id, amount_base_units, destination_id, destination_version } = &intent.operation;
-        if *asset_id != ctx.asset.asset_id {
-            return Err(OicError::scope("intent asset does not match the registered asset"));
-        }
-        check_native_asset(&ctx.asset, profile)?;
-        if *destination_id != ctx.destination.destination_id || *destination_version != ctx.destination.version || ctx.destination.network_id != profile.network_id {
-            return Err(OicError::scope("intent destination/version/network does not match the registered destination"));
-        }
         let dest = ctx.destination.address.as_slice();
-        script::classify(dest).map_err(|_| OicError::scope("registered destination is not a standard Bitcoin output script"))?;
-        let amount = u64::try_from(amount_base_units.0).map_err(|_| OicError::invalid_request("amount exceeds u64 satoshis"))?;
-        if amount < script::dust_threshold(dest) {
-            return Err(OicError::invalid_request(format!("amount {amount} is below the destination's dust threshold")));
-        }
-
         let fee_rate = get_u64(&ctx.evidence, KEY_FEE_RATE)?;
         let wallet_script = desc.script_pubkey();
         let mut utxos: Vec<_> = all_utxos(&ctx.evidence)?
@@ -713,40 +805,104 @@ impl ChainAdapter for BitcoinAdapter {
         if fee as u128 > intent.constraints.max_network_fee_base_units.0 {
             return Err(OicError::budget(format!("fee {fee} exceeds intent max network fee {}", intent.constraints.max_network_fee_base_units)));
         }
-        let tx = Transaction {
-            version: TX_VERSION,
-            inputs: selected.iter().map(|(o, _)| TxIn { prevout: *o, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }).collect(),
-            outputs,
-            lock_time: 0,
+        let inputs: Vec<(OutPoint, u64)> = selected.iter().map(|(o, u)| (*o, u.value)).collect();
+        self.candidate_from(ctx, &desc, &inputs, outputs)
+    }
+
+    /// BIP-125 replacement over exactly the inputs of `replaced` (RFC 0001
+    /// §9.4), for P2WPKH and P2TR wallets; see the trait docs for how to
+    /// use it.
+    ///
+    /// The replacement keeps the replaced transaction's inputs, their order,
+    /// and the destination output, and takes the higher fee out of the
+    /// change. Its fee is the largest of the fresh evidence fee rate times
+    /// the wallet's maximum signed size, the replaced fee plus
+    /// [`INCREMENTAL_RELAY_FEE_RATE`] per virtual byte, and one satoshi
+    /// above the replaced fee rate taken over the replaced transaction's
+    /// smallest signed size ([`min_vsize`] for P2WPKH) (BIP-125 rules 3, 4
+    /// and 6: higher absolute fee and a higher fee rate whatever length the
+    /// signatures of either transaction turn out to be). Change that would
+    /// fall below dust goes to the fee. Because the inputs are the same set,
+    /// both transactions spend every one of them, the chain confirms at
+    /// most one, and the authority treats them as mutually exclusive in one
+    /// operation family (`ExposureClaimMode::MutuallyExclusiveInputSet`).
+    ///
+    /// Refuses:
+    /// * `ScopeMismatch` / `InvalidRequest` as the EVM adapter does for
+    ///   another intent or family, a reused candidate id, or a revision
+    ///   that is not higher;
+    /// * any [`ChainAdapter::verify_candidate`] error of `replaced` against
+    ///   the fresh evidence, so an input that is no longer a confirmed
+    ///   wallet output in `ctx.evidence` refuses the bump (fetch the
+    ///   evidence with the replaced inputs listed, even when an explorer
+    ///   already shows them spent in its mempool);
+    /// * `BudgetExceeded` when the change cannot pay the higher fee or the
+    ///   fee exceeds the intent's maximum. Adding an input would make it a
+    ///   different input set, which the authority refuses for the same
+    ///   operation; let the replaced transaction confirm or be invalidated,
+    ///   then build a new one.
+    ///
+    /// Tests: `fee_bump_*` in `tests/adapter.rs` and
+    /// `p2tr_fee_bump_*` in `tests/taproot.rs`.
+    fn build_fee_replacement(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        let (desc, amount) = check_build(ctx)?;
+        check_candidate_scope(replaced, &ctx.profile)?;
+        if replaced.operation_family_id != ctx.operation_family_id || replaced.intent_id != ctx.intent.intent_id {
+            return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+        }
+        if ctx.candidate_revision <= replaced.candidate_revision || ctx.candidate_id == replaced.candidate_id {
+            return Err(OicError::invalid_request("a replacement needs a new candidate id and a higher revision than the candidate it replaces"));
+        }
+        // The replaced candidate must still be this intent's transfer over
+        // confirmed wallet outputs in the fresh evidence.
+        let vctx = VerifyContext { profile: &ctx.profile, wallet: &ctx.wallet, key: &ctx.key, asset: &ctx.asset, destination: &ctx.destination, evidence: &ctx.evidence };
+        self.verify_candidate(replaced, &AuthorizationTarget::Intent(&ctx.intent), &vctx)?;
+        let old = candidate_psbt(replaced)?;
+        let a = analyze(&old, &desc, ctx.destination.address.as_slice(), &ctx.evidence)?;
+
+        let dest = ctx.destination.address.as_slice();
+        let wallet_script = desc.script_pubkey();
+        let inputs: Vec<(OutPoint, u64)> = old.tx.inputs.iter().map(|i| i.prevout).zip(a.input_values.iter().copied()).collect();
+        let total: u64 = a.input_values.iter().sum();
+        let fee_rate = get_u64(&ctx.evidence, KEY_FEE_RATE)?;
+        // The signed sizes are not known here: compare the replacement at its
+        // largest size with the original at its smallest, so the real fee
+        // rate rises whatever the signatures' lengths (BIP-125 rule 6).
+        let old_scripts: Vec<&[u8]> = old.tx.outputs.iter().map(|o| o.script_pubkey.as_slice()).collect();
+        let old_min = u128::from(min_vsize_for(&desc, inputs.len(), &old_scripts));
+        let required = |scripts: &[&[u8]]| -> OicResult<u64> {
+            let vsize = vsize_for(&desc, inputs.len(), scripts);
+            let overflow = || OicError::budget("fee overflows");
+            let fresh = vsize.checked_mul(fee_rate).ok_or_else(overflow)?;
+            let bumped = vsize.checked_mul(INCREMENTAL_RELAY_FEE_RATE).and_then(|f| f.checked_add(a.fee)).ok_or_else(overflow)?;
+            let higher_rate = u64::try_from(u128::from(a.fee) * u128::from(vsize) / old_min + 1).map_err(|_| overflow())?;
+            Ok(fresh.max(bumped).max(higher_rate))
         };
-        let mut psbt = Psbt::new(tx)?;
-        for (pin, (_, u)) in psbt.inputs.iter_mut().zip(&selected) {
-            pin.witness_utxo = Some(TxOut { value: u.value, script_pubkey: u.script_pubkey.0.clone() });
-            pin.sighash_type = Some(sighash_of(&desc));
-            if let Descriptor::Wpkh(d) = &desc {
-                pin.bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+        let with_change = required(&[dest, &wallet_script])?;
+        let change = total.checked_sub(amount).and_then(|r| r.checked_sub(with_change));
+        let (outputs, fee) = match change {
+            Some(change) if change >= script::dust_threshold(&wallet_script) => {
+                (vec![TxOut { value: amount, script_pubkey: dest.to_vec() }, TxOut { value: change, script_pubkey: wallet_script.clone() }], with_change)
             }
-        }
-        if let (true, Descriptor::Wpkh(d)) = (with_change, &desc) {
-            psbt.outputs[1].bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
-        }
-        let values: Vec<u64> = selected.iter().map(|(_, u)| u.value).collect();
-        let candidate = Candidate {
-            candidate_id: ctx.candidate_id.clone(),
-            candidate_revision: ctx.candidate_revision,
-            intent_id: intent.intent_id.clone(),
-            operation_family_id: ctx.operation_family_id.clone(),
-            chain_profile_id: profile.chain_profile_id.clone(),
-            adapter_id: AdapterId::unchecked(ADAPTER_ID),
-            adapter_version: ADAPTER_VERSION.to_string(),
-            native_unsigned_bytes: Bytes(psbt.encode()),
-            signing_payloads: payloads_for(&psbt.tx, &desc, &values, &ctx.key)?,
-            evidence_bundle_hash: evidence_hash(&ctx.evidence)?,
-            built_at: ctx.built_at,
+            _ => {
+                let fee = total - amount;
+                if fee < required(&[dest])? {
+                    return Err(OicError::budget(format!(
+                        "the replaced inputs ({total} sats) cannot pay {amount} sats plus a BIP-125 replacement fee above {}; \
+                         adding inputs would change the input set",
+                        a.fee
+                    )));
+                }
+                (vec![TxOut { value: amount, script_pubkey: dest.to_vec() }], fee)
+            }
         };
-        let vctx = VerifyContext { profile, wallet: &ctx.wallet, key: &ctx.key, asset: &ctx.asset, destination: &ctx.destination, evidence: &ctx.evidence };
-        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(intent), &vctx)?;
-        Ok(candidate)
+        if fee as u128 > ctx.intent.constraints.max_network_fee_base_units.0 {
+            return Err(OicError::budget(format!(
+                "replacement fee {fee} exceeds intent max network fee {}",
+                ctx.intent.constraints.max_network_fee_base_units
+            )));
+        }
+        self.candidate_from(ctx, &desc, &inputs, outputs)
     }
 
     fn decode_candidate(&self, candidate: &Candidate, ctx: &VerifyContext<'_>) -> OicResult<DecodedOperation> {

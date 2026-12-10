@@ -1074,6 +1074,80 @@ pub enum LifecycleEventKind {
     PolicyActivated { policy_id: PolicyId, policy_epoch: Epoch },
     /// A destination version was activated.
     DestinationActivated { destination_id: DestinationId, version: u32 },
+    /// A super wallet user's primary rotation is held until `ready_at`; the
+    /// user can still cancel it.
+    #[serde(rename = "user.rotation_pending")]
+    UserRotationPending(UserDelayEvent),
+    /// The user cancelled its held rotation.
+    #[serde(rename = "user.rotation_cancelled")]
+    UserRotationCancelled(UserDelayEvent),
+    /// The held rotation completed after its delay.
+    #[serde(rename = "user.rotation_completed")]
+    UserRotationCompleted(UserDelayEvent),
+    /// The backup factor requested a recovery; the primary can cancel it until `ready_at`.
+    #[serde(rename = "user.backup_recovery_requested")]
+    UserBackupRecoveryRequested(UserDelayEvent),
+    /// The primary cancelled the backup recovery.
+    #[serde(rename = "user.backup_recovery_cancelled")]
+    UserBackupRecoveryCancelled(UserDelayEvent),
+    /// The backup recovery completed after its delay.
+    #[serde(rename = "user.backup_recovery_completed")]
+    UserBackupRecoveryCompleted(UserDelayEvent),
+    /// The escrow holder requested a recovery; the user can cancel it until `ready_at`.
+    #[serde(rename = "user.escrow_recovery_requested")]
+    UserEscrowRecoveryRequested(UserDelayEvent),
+    /// The user cancelled the escrow recovery.
+    #[serde(rename = "user.escrow_recovery_cancelled")]
+    UserEscrowRecoveryCancelled(UserDelayEvent),
+    /// The escrow recovery completed after its delay.
+    #[serde(rename = "user.escrow_recovery_completed")]
+    UserEscrowRecoveryCompleted(UserDelayEvent),
+}
+
+impl LifecycleEventKind {
+    /// Whether this is one of the `user.*` delay events (a held rotation, a
+    /// backup or an escrow recovery: requested, cancelled or completed).
+    ///
+    /// Use: the reconciler accepts only these from
+    /// `Reconciler::record_user_delay`.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+    pub fn is_user_delay(&self) -> bool {
+        matches!(
+            self,
+            LifecycleEventKind::UserRotationPending(_)
+                | LifecycleEventKind::UserRotationCancelled(_)
+                | LifecycleEventKind::UserRotationCompleted(_)
+                | LifecycleEventKind::UserBackupRecoveryRequested(_)
+                | LifecycleEventKind::UserBackupRecoveryCancelled(_)
+                | LifecycleEventKind::UserBackupRecoveryCompleted(_)
+                | LifecycleEventKind::UserEscrowRecoveryRequested(_)
+                | LifecycleEventKind::UserEscrowRecoveryCancelled(_)
+                | LifecycleEventKind::UserEscrowRecoveryCompleted(_)
+        )
+    }
+}
+
+/// What a `user.*` delay event says: the super wallet user, the attempt
+/// number (backup and escrow recoveries; `None` for a rotation) and when the
+/// delay ends (Unix seconds by the validators' clock). Not audited; never
+/// use with real funds.
+///
+/// How to use: a wallet console polls `GET /v1/events` (or subscribes to the
+/// `user.*` kinds with `POST /v1/webhooks`) and, while `ready_at` is in the
+/// future after a `*_pending` or `*_requested` event, offers the user a
+/// one-tap cancel (`POST /v1/users/{root}/rotations/cancel`,
+/// `.../recoveries/cancel`, `.../escrow/requests/cancel`).
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDelayEvent {
+    /// The user's root id.
+    pub root_id: Hash32,
+    /// The recovery attempt; `None` for a rotation.
+    pub attempt: Option<u64>,
+    /// When the delay ends.
+    pub ready_at: UnixSeconds,
 }
 
 /// A signed lifecycle event for webhook delivery. Subscribers verify

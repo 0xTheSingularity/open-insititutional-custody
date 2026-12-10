@@ -3,7 +3,8 @@
 //! sources, a Bitcoin reorg corrected by rebroadcast (A31), and possibly
 //! issued candidates released only by a definitive invalidation proof
 //! (a final conflicting spend on Bitcoin, a passed LastLedgerSequence on
-//! XRPL).
+//! XRPL), and a Bitcoin fee bump released before a crash and adopted once
+//! after it.
 
 mod common;
 
@@ -57,8 +58,22 @@ fn btc_dest() -> Vec<u8> {
     btc::script_of(&k256::ecdsa::SigningKey::from_bytes(&[0x44u8; 32].into()).unwrap())
 }
 
-fn btc_fixture(seed: u8) -> Fixture<BitcoinSimulator> {
+/// `candidate` signed with [`btc_key`] and checked by the adapter.
+fn btc_signed(t: &Transfer, candidate: &Candidate) -> VerifiedSignedTransaction {
     use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature};
+    let sigs: Vec<SignatureBytes> = candidate
+        .signing_payloads
+        .iter()
+        .map(|pl| {
+            let s: Signature = btc_key().sign_prehash(pl.message_or_digest.as_slice()).unwrap();
+            SignatureBytes { scheme: btc_scheme(), bytes: Bytes(s.normalize_s().unwrap_or(s).to_bytes().to_vec()) }
+        })
+        .collect();
+    let signed = BitcoinAdapter.assemble_signed_transaction(candidate, &t.party.key, &sigs).unwrap();
+    BitcoinAdapter.verify_signed_transaction(&signed, candidate, &t.party.key).unwrap()
+}
+
+fn btc_fixture(seed: u8) -> Fixture<BitcoinSimulator> {
     let clock = SimClock::default();
     let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([seed; 32]), clock.clone()).unwrap());
     let sk = btc_key();
@@ -74,16 +89,7 @@ fn btc_fixture(seed: u8) -> Fixture<BitcoinSimulator> {
     let ev = sim.evidence(&BitcoinEvidenceQuery::latest().script(&script)).unwrap();
     let candidate = BitcoinAdapter.build_candidate(&t.build_ctx(ev.clone(), "cand-1", clock.now())).unwrap();
     let op = BitcoinAdapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&t.intent), &t.vctx(&ev)).unwrap();
-    let sigs: Vec<SignatureBytes> = candidate
-        .signing_payloads
-        .iter()
-        .map(|pl| {
-            let s: Signature = sk.sign_prehash(pl.message_or_digest.as_slice()).unwrap();
-            SignatureBytes { scheme: btc_scheme(), bytes: Bytes(s.normalize_s().unwrap_or(s).to_bytes().to_vec()) }
-        })
-        .collect();
-    let signed = BitcoinAdapter.assemble_signed_transaction(&candidate, &t.party.key, &sigs).unwrap();
-    let verified = BitcoinAdapter.verify_signed_transaction(&signed, &candidate, &t.party.key).unwrap();
+    let verified = btc_signed(&t, &candidate);
     let auth = authority(&clock);
     let reservation = issue(&auth, &clock, &t, &candidate, &op.claims);
     Fixture { sim, clock, auth, t, candidate, verified, reservation }
@@ -163,6 +169,72 @@ fn bitcoin_issuance_unknown_resolves_only_after_a_final_conflicting_spend() {
     assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO);
 }
 
+/// Owner's fix for the #80 review: the authority releases a BIP-125 fee
+/// bump, then the process crashes before the broadcaster records it. After
+/// the restart the broadcaster adopts the released bump without
+/// broadcasting it, adopting it again changes nothing, one `rebroadcast`
+/// hands it to the chain once, and the family finalizes on the bump with
+/// the original invalidated and the payment made once.
+#[test]
+fn bitcoin_fee_bump_released_but_unrecorded_before_a_crash_is_adopted_once() {
+    let f = btc_fixture(4);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("submissions.jsonl");
+    let open = |f: &Fixture<BitcoinSimulator>| {
+        let mut b = Broadcaster::new(f.auth.clone(), Arc::new(FileSubmissionStore::open(&path).unwrap()), Arc::new(SimTime(f.clock.clone())));
+        b.register_network(f.t.profile.clone(), Arc::new(BitcoinAdapter), btc_two_sources(&f.sim)).unwrap();
+        b
+    };
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    let b = open(&f);
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    let original_tx = f.verified.signed.chain_tx_id.clone();
+    assert_eq!(f.sim.mempool(), vec![original_tx.clone()]);
+
+    // The fee bump over the same inputs is built, signed and released ...
+    let script = btc::script_of(&btc_key());
+    let ev = f.sim.evidence(&BitcoinEvidenceQuery::latest().script(&script)).unwrap();
+    let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
+    ctx.candidate_revision = 2;
+    let bump = BitcoinAdapter.build_fee_replacement(&ctx, &f.candidate).unwrap();
+    let op = BitcoinAdapter.verify_candidate(&bump, &AuthorizationTarget::Intent(&f.t.intent), &f.t.vctx(&ev)).unwrap();
+    let bump_signed = btc_signed(&f.t, &bump);
+    let bump_reservation = release(&f.auth, &f.clock, &f.t.intent.intent_id, &bump, &op.claims);
+    // ... and the process dies before `submit` records it.
+    drop(b);
+
+    let b = open(&f);
+    b.recover().unwrap();
+    let first = b.register_possibly_issued(&fam, &bump, &bump_signed.signed, &profile).unwrap();
+    assert_eq!(first.candidate, bump, "the bump is now the current candidate");
+    assert!(first.attempts.is_empty(), "adoption hands nothing to the chain");
+    assert_eq!(first.superseded.len(), 1);
+    assert_eq!(first.superseded[0].candidate, f.candidate, "the original stays watched");
+    assert_eq!(f.sim.mempool(), vec![original_tx.clone()]);
+    let again = b.register_possibly_issued(&fam, &bump, &bump_signed.signed, &profile).unwrap();
+    assert_eq!((&again.candidate, &again.attempts, &again.superseded), (&first.candidate, &first.attempts, &first.superseded), "adopting twice changes nothing");
+    // A candidate the authority never released is not adopted.
+    let mut unreleased_ctx = f.t.build_ctx(ev, "cand-3", f.clock.now());
+    unreleased_ctx.candidate_revision = 3;
+    let unreleased = BitcoinAdapter.build_fee_replacement(&unreleased_ctx, &bump).unwrap();
+    let unreleased_signed = btc_signed(&f.t, &unreleased);
+    assert_eq!(b.register_possibly_issued(&fam, &unreleased, &unreleased_signed.signed, &profile).unwrap_err().code, ErrorCode::NotFound);
+
+    // One rebroadcast hands the bump to the chain once; BIP-125 replaces the original.
+    let sent = b.rebroadcast(&fam).unwrap();
+    assert_eq!(sent.attempts.len(), 1);
+    assert_eq!(f.sim.mempool(), vec![bump_signed.signed.chain_tx_id.clone()]);
+    f.sim.mine_blocks(btc::DEFAULT_FINALITY_DEPTH).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert!(matches!(f.auth.reservation(&bump_reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(f.sim.balance_at(&f.sim.head(), &btc_dest(), &AssetKind::Native).unwrap(), Amount(SATS), "paid once");
+    // Adopting the bump after the restart again still broadcasts nothing.
+    assert_eq!(b.register_possibly_issued(&fam, &bump, &bump_signed.signed, &profile).unwrap().attempts.len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // XRPL
 // ---------------------------------------------------------------------------
@@ -236,6 +308,68 @@ fn xrpl_lying_source_quarantines_instead_of_finalizing() {
     b.poll(&fam).unwrap();
     assert!(b.record(&fam).unwrap().unwrap().quarantined, "A30: disagreement quarantines");
     assert_eq!(f.outstanding(), Amount(DROPS), "no premature release");
+}
+
+/// Delegates to the XRPL simulator client and records `note_inclusion`.
+struct NotingClient(XrplSimulatorClient, std::sync::Mutex<Vec<(ChainTxId, StateReference)>>);
+
+impl ChainClient for NotingClient {
+    fn network_id(&self) -> NetworkId {
+        self.0.network_id()
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.0.sources()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        self.0.submit(signed)
+    }
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, tx_id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_tx(source, tx_id, commitment)
+    }
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_candidates(source, candidates, commitment)
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+    fn note_inclusion(&self, tx_id: &ChainTxId, state: &StateReference) {
+        self.1.lock().unwrap().push((tx_id.clone(), state.clone()));
+    }
+}
+
+/// After a restart the broadcaster hands the stored inclusion to the
+/// client before polling, so an XRPL client can require its "not found" to
+/// cover that ledger instead of reporting a reorg from a short window.
+#[test]
+fn xrpl_restart_hands_the_stored_inclusion_to_the_client() {
+    let f = xrpl_fixture(4);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("submissions.jsonl");
+    let fam = f.t.family();
+    let client = || Arc::new(NotingClient(XrplSimulatorClient::new(f.sim.clone()), Default::default()));
+    let broadcaster = |c: Arc<NotingClient>| {
+        let mut b = Broadcaster::new(f.auth.clone(), Arc::new(FileSubmissionStore::open(&path).unwrap()), Arc::new(SimTime(f.clock.clone())));
+        b.register_network(f.t.profile.clone(), Arc::new(XrplAdapter), c).unwrap();
+        b
+    };
+    let included = {
+        let c = client();
+        let b = broadcaster(c.clone());
+        b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap();
+        assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Submitted);
+        assert!(c.1.lock().unwrap().is_empty(), "nothing to hand over before an inclusion");
+        f.sim.close_ledger().unwrap();
+        assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+        b.record(&fam).unwrap().unwrap().last_inclusion.expect("inclusion is stored")
+    };
+    // Restart: a new client, the same store.
+    let c = client();
+    let b = broadcaster(c.clone());
+    b.poll(&fam).unwrap();
+    assert_eq!(c.1.lock().unwrap().first(), Some(&(f.verified.signed.chain_tx_id.clone(), included)));
 }
 
 #[test]

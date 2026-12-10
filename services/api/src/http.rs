@@ -135,6 +135,11 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
         .route("/v1/wallets/{id}", get(wallet::<S>))
         .route("/v1/wallets/{id}/balances", get(balances::<S>))
+        .route("/v1/wallets/{id}/chain-balances", get(chain_balances::<S>))
+        .route("/v1/assets", get(assets::<S>))
+        .route("/v1/assets/lookup", post(lookup_token::<S>))
+        .route("/v1/assets/proposals", post(propose_asset::<S>))
+        .route("/v1/material-enrollment", get(material_enrollment::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
         .route("/v1/vaults", post(create_vault::<S>))
@@ -158,6 +163,20 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/users/{id}/passkeys", post(register_passkey::<S>))
         .route("/v1/users/{id}/sessions", get(user_sessions::<S>))
         .route("/v1/users/{id}/sessions/{session}", post(answer_user_session::<S>))
+        .route("/v1/user-networks/{id}", get(user_network::<S>))
+        .route("/v1/users/{id}/rotations", post(rotate_user::<S>))
+        .route("/v1/users/{id}/rotations/complete", post(complete_user_rotation::<S>))
+        .route("/v1/users/{id}/rotations/cancel", post(cancel_user_rotation::<S>))
+        .route("/v1/users/{id}/network-delegation", post(delegate_user_to_network::<S>))
+        .route("/v1/users/{id}/recoveries", post(request_user_recovery::<S>))
+        .route("/v1/users/{id}/recoveries/cancel", post(cancel_user_recovery::<S>))
+        .route("/v1/users/{id}/recoveries/complete", post(complete_user_recovery::<S>))
+        .route("/v1/users/{id}/escrow/requests", post(request_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/requests/cancel", post(cancel_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/requests/complete", post(complete_user_escrow::<S>))
+        .route("/v1/users/{id}/escrow/withdraw", post(withdraw_user_escrow::<S>))
+        .route("/v1/users/{id}/agent", post(grant_user_agent::<S>))
+        .route("/v1/users/{id}/agent/change", post(change_user_agent::<S>))
         .layer(DefaultBodyLimit::max(1_048_576))
         .with_state(api)
 }
@@ -243,6 +262,33 @@ async fn propose_destination<S: AuthorityStore + 'static>(
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "destination", |a, p, d| a.propose_destination(p, d)).await
 }
+/// `GET /v1/assets` (read on any vault): enrolled and proposed assets.
+async fn assets<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<AssetEntry>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.list_assets(&p)).await
+}
+/// `POST /v1/assets/lookup` (administer on every vault): read a token from chain.
+async fn lookup_token<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<TokenLookup>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "token address", |a, p, r| a.lookup_token(p, r)).await
+}
+/// `POST /v1/assets/proposals` (administer on every vault): propose enrolling a token.
+async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "token address", |a, p, r| a.propose_asset(p, r)).await
+}
+/// `GET /v1/material-enrollment` (administer on every vault): the newest signed enrollment.
+async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<MaterialEnrollment>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || {
+        api.authorize_institution(&p, Scope::Administer)?;
+        api.material_enrollment()
+    })
+    .await
+}
+/// `GET /v1/wallets/{id}/chain-balances` (read on the wallet's vault): balances read from chain now.
+async fn chain_balances<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.chain_balances(&p, &ChainWalletId::unchecked(id))).await
+}
 /// `POST /v1/approval-credentials/retirements` (administer on every vault):
 /// one proposal per active approval credential of `person_id`.
 async fn propose_approver_retirement<S: AuthorityStore + 'static>(
@@ -321,10 +367,10 @@ async fn webhook<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers)?;
     blocking(move || api.webhook(&p, &id)).await
 }
-/// `POST /v1/users` (administer on every vault): enroll a super wallet
+/// `POST /v1/users` (manage_users or administer on every vault): enroll a super wallet
 /// user share; the body's proof of knowledge is checked first.
 async fn enroll_user<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<EnrolledUser>, HttpError> {
-    post_body(api, headers, body, Scope::Administer, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
+    post_body(api, headers, body, Scope::ManageUsers, "user enrollment", |a, p, r| a.enroll_user(p, r)).await
 }
 /// `GET /v1/users/{root}` (read on every vault).
 async fn enrolled_user<S: AuthorityStore + 'static>(
@@ -335,14 +381,14 @@ async fn enrolled_user<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers)?;
     blocking(move || api.enrolled_user(&p, &id)).await
 }
-/// `POST /v1/users/{root}/passkeys` (administer on every vault): register the approval passkey.
+/// `POST /v1/users/{root}/passkeys` (manage_users or administer on every vault): register the approval passkey.
 async fn register_passkey<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: JsonBody,
 ) -> Result<Json<EnrolledUser>, HttpError> {
-    post_body(api, headers, body, Scope::Administer, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
+    post_body(api, headers, body, Scope::ManageUsers, "passkey", move |a, p, r| a.register_passkey(p, &id, r)).await
 }
 /// `GET /v1/users/{root}/sessions` (submit): steps waiting for the user's device.
 async fn user_sessions<S: AuthorityStore + 'static>(
@@ -363,6 +409,75 @@ async fn answer_user_session<S: AuthorityStore + 'static>(
 ) -> Result<Json<()>, HttpError> {
     post_body(api, headers, body, Scope::Submit, "user session reply", move |a, p, r| a.answer_user_session(p, &id, &session, r)).await
 }
+/// `GET /v1/user-networks/{network_key_id}` (read, manage_users or
+/// administer on every vault): committee, threshold and validator identity
+/// keys for dealing before enrollment.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
+async fn user_network<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<UserNetwork>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.user_network(&p, &id)).await
+}
+
+/// One `POST /v1/users/{root}/...` lifecycle route: manage_users or administer on every
+/// vault, a JSON body, the validators' common `UserKeyView` as the reply.
+macro_rules! user_lifecycle_route {
+    ($(#[$doc:meta])* $name:ident, $what:literal) => {
+        $(#[$doc])*
+        async fn $name<S: AuthorityStore + 'static>(
+            State(api): State<Arc<Api<S>>>,
+            headers: HeaderMap,
+            Path(id): Path<String>,
+            body: JsonBody,
+        ) -> Result<Json<oic_crypto_provider_frost_ed25519::user_share::UserKeyView>, HttpError> {
+            post_body(api, headers, body, Scope::ManageUsers, $what, move |a, p, r| a.$name(p, &id, r)).await
+        }
+    };
+}
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations` `{deal}`: a sealed rotation deal.
+    rotate_user, "user rotation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations/complete` `{}`: apply a held rotation.
+    complete_user_rotation, "rotation completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/rotations/cancel` `{signature}`: the current share cancels a held rotation.
+    cancel_user_rotation, "rotation cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/network-delegation` `{deal}`: a sealed delegation deal.
+    delegate_user_to_network, "network delegation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries` `{proof}`: the backup requests a recovery.
+    request_user_recovery, "backup recovery request");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries/cancel` `{signature}`: the primary cancels it.
+    cancel_user_recovery, "backup recovery cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/recoveries/complete` `{mask}`: unseal after the delay.
+    complete_user_recovery, "backup recovery completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests` `{signature}`: the escrow holder's request.
+    request_user_escrow, "escrow request");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests/cancel` `{signature}`: the user cancels it.
+    cancel_user_escrow, "escrow cancellation");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/requests/complete` `{}`: complete after the delay.
+    complete_user_escrow, "escrow completion");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/escrow/withdraw` `{signature}`: withdraw the consent.
+    withdraw_user_escrow, "escrow withdrawal");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/agent` `{capability, signature}`: grant an agent capability.
+    grant_user_agent, "agent capability");
+user_lifecycle_route!(
+    /// `POST /v1/users/{root}/agent/change` `{change, signature}`: lower or revoke it.
+    change_user_agent, "agent capability change");
+
 /// `GET /v1/wallets/{id}` (read on the wallet's vault): the wallet, including
 /// an API enrollment that is not yet active (`active: false`).
 async fn wallet<S: AuthorityStore + 'static>(
