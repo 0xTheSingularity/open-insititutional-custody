@@ -359,6 +359,9 @@ export type LocalWallet = {
   pendingFactor?: LocalWallet["factor"] | null;
   /** The user point of `pendingFactor`'s share (public). */
   pendingPoint?: string | null;
+  /** When `pendingFactor` was saved (Unix ms): within {@link PENDING_GRACE_MS}
+   * the request may still be in flight, so a view without it is not final. */
+  pendingAt?: number | null;
   /** Display label for the agent; the custody API keeps only its cap. */
   agentName?: string;
 };
@@ -377,19 +380,31 @@ export function factorKnown(local: LocalWallet): boolean {
   return local.factor.kind === "wallet" || local.factor.credentialId !== "";
 }
 
+/** How long a saved rotation or recovery factor outlives a view that does
+ * not show it: longer than a request's 35 s timeout, so a read that raced
+ * the request (in this tab or another) cannot drop the factor. */
+export const PENDING_GRACE_MS = 120_000;
+
 /**
- * `local` with its saved rotation settled against the validators' `view`:
- * the new factor becomes current once `view.user_point` is its point, stays
- * pending while the held rotation names it, and is dropped otherwise (the
- * rotation was refused or cancelled). Returns `local` itself when nothing
- * changes.
+ * `local` with its saved rotation or recovery settled against the
+ * validators' `view` at `now` (Unix ms): the new factor becomes current
+ * once `view.user_point` is its point, stays pending while the held
+ * rotation names it or while it was saved less than
+ * {@link PENDING_GRACE_MS} ago (the request may still be in flight), and is
+ * dropped otherwise (the request was refused or cancelled). Returns `local`
+ * itself when nothing changes.
  */
-export function settleRotation(local: LocalWallet, view: { user_point: string; pending_rotation: { new_user_point: string } | null }): LocalWallet {
+export function settleRotation(
+  local: LocalWallet,
+  view: { user_point: string; pending_rotation: { new_user_point: string } | null },
+  now: number = Date.now(),
+): LocalWallet {
   if (!local.pendingFactor || !local.pendingPoint) return local;
   if (view.user_point === local.pendingPoint)
-    return { ...local, factor: local.pendingFactor, pendingFactor: null, pendingPoint: null };
+    return { ...local, factor: local.pendingFactor, pendingFactor: null, pendingPoint: null, pendingAt: null };
   if (view.pending_rotation?.new_user_point === local.pendingPoint) return local;
-  return { ...local, pendingFactor: null, pendingPoint: null };
+  if (local.pendingAt && now - local.pendingAt < PENDING_GRACE_MS) return local;
+  return { ...local, pendingFactor: null, pendingPoint: null, pendingAt: null };
 }
 
 /**

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
-import { assertionMatches, factorKnown, settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
+import { PENDING_GRACE_MS, assertionMatches, factorKnown, settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
 import { page, relay } from "../src/components/super-wallet/session-relay";
 import {
   canManageSuperWallet,
@@ -49,6 +49,17 @@ test("a saved rotation settles by user point: promoted, kept while held, or drop
   }
   const plain: LocalWallet = { root: ROOT, factor: old, approvalCredentialId: "old", address: null };
   assert.equal(settleRotation(plain, { user_point: "0xnew", pending_rotation: null }), plain);
+  // Saved moments ago: a read that raced the request (old point, nothing
+  // held) keeps it; once the grace period passed, the same view drops it.
+  const saved = 1_000_000;
+  const inFlight: LocalWallet = { ...local, pendingAt: saved };
+  const stale = { user_point: "0xold", pending_rotation: null };
+  assert.equal(settleRotation(inFlight, stale, saved + 5_000), inFlight);
+  assert.equal(settleRotation(inFlight, stale, saved + PENDING_GRACE_MS - 1), inFlight);
+  const expired = settleRotation(inFlight, stale, saved + PENDING_GRACE_MS);
+  assert.deepEqual([expired.factor, expired.pendingFactor, expired.pendingAt], [old, null, null]);
+  // Applied while in flight: promoted at once, grace or not.
+  assert.deepEqual(settleRotation(inFlight, { user_point: "0xnew", pending_rotation: null }, saved + 1).factor, next);
 });
 
 test("a pending approval passkey settles against the registered key", () => {
