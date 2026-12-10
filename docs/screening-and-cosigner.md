@@ -53,6 +53,16 @@ What happens on `POST /v1/intents`:
 The authority refuses `approve` and `reserve` for an intent in a screened
 vault without a `pass` verdict for the vault's current screening
 configuration. A verdict made under an older configuration does not count.
+
+A verdict is bound to the signed screening entry (vault, deny-list and
+provider names), not to the endpoint behind a name. Changing
+`OIC_SCREENING_<NAME>_URL` therefore does not invalidate passes already
+recorded. To stop relying on a retired provider's decisions, add the
+replacement under a new name, such as `chain-screen-v2`, in a signed policy
+change. Adding a provider is narrowing, so it applies at quorum and every
+earlier pass stops counting; intents are rescreened with
+`POST /v1/intents/{id}/screening`. Removing the old name later is a
+widening change and waits out the privilege-expansion delay.
 `GET /v1/intents/{id}/checks` lists the verdicts, and each one is an
 `authority.check_recorded` event in the signed audit log. A verdict that
 lands after the reservation (a second screening request) still stops the
