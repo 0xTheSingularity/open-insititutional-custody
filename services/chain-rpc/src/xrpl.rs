@@ -456,7 +456,12 @@ impl XrplRpcClient {
     /// [`TX_SEARCH_LEDGERS`] up to the view, and the ledger this client last
     /// saw it included in, else `StaleEvidence`, so a node missing history
     /// never reads as a reorg.
-    fn observation(&self, view: &View, hash: &[u8; 32]) -> OicResult<TxObservation> {
+    ///
+    /// Found above a `Latest` view means the view came from a server behind
+    /// the one that answered `tx` (public endpoints balance across servers):
+    /// `StaleEvidence`, never "not found". Above a `Finalized` view it is
+    /// simply not validated yet.
+    fn observation(&self, view: &View, commitment: Commitment, hash: &[u8; 32]) -> OicResult<TxObservation> {
         let not_found = TxObservation { found: false, validated: false, ledger_index: 0, ledger_hash: Bytes(vec![]), result: String::new(), fee_drops: 0, delivered_drops: 0 };
         let r = match self.rpc.answer("tx", json!({ "transaction": tx_hash_display(hash), "binary": false }))? {
             Answer::Ok(r) => r,
@@ -480,6 +485,9 @@ impl XrplRpcClient {
         };
         let Some(index) = r["ledger_index"].as_u64() else { return Ok(not_found) };
         let index = u32::try_from(index).map_err(|_| OicError::stale_evidence("ledger_index exceeds u32"))?;
+        if index > view.index && commitment == Commitment::Latest {
+            return Err(self.rpc.err("tx", format!("found in ledger {index}, above the latest view {}; retry", view.index)));
+        }
         if index > view.index || r["meta"].is_null() {
             return Ok(not_found);
         }
@@ -557,7 +565,7 @@ impl ChainClient for XrplRpcClient {
         let (validated, ledger, closed_at) = self.validated_ledger()?;
         let view = if commitment == Commitment::Finalized { validated } else { self.latest_from(&validated)? };
         let mut items = self.base_items(&ledger)?;
-        items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
+        items.insert(tx_key(&hash), canon(&self.observation(&view, commitment, &hash)?)?);
         self.bundle(&view, commitment, items, closed_at)
     }
 
@@ -573,7 +581,7 @@ impl ChainClient for XrplRpcClient {
             let p = Payment::decode(bytes)?;
             items.insert(account_key(&p.account), canon(&self.account(&p.account, &validated)?)?);
             let hash = tx_hash(bytes);
-            items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
+            items.insert(tx_key(&hash), canon(&self.observation(&view, commitment, &hash)?)?);
         }
         self.bundle(&view, commitment, items, closed_at)
     }

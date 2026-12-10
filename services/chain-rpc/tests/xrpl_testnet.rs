@@ -218,16 +218,12 @@ fn xrpl_mainnet_is_refused_unless_mainnet_enabled() {
     assert_eq!(XrplRpcClient::connect(cfg).err().expect("no server").code, ErrorCode::StaleEvidence, "the switch only lifts the refusal");
 }
 
-/// A stand-in rippled on loopback: validated and closed ledger 120, a
-/// transaction database complete only from ledger 101 (ledger 100 is
-/// missing), and no transaction found anywhere. Records each bounded `tx`
-/// request's `min_ledger`.
-fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
+/// A stand-in rippled on loopback with validated and closed ledger 120;
+/// `tx` answers with `tx_result(params)`.
+fn stand_in_rippled(tx_result: impl Fn(&Value) -> Value + Send + 'static) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let searched = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = searched.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -252,13 +248,7 @@ fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
                 "server_state" => json!({ "status": "success", "state": { "network_id": 1, "validated_ledger": {
                     "seq": 120, "hash": "AB".repeat(32), "close_time": close_time, "base_fee": 10, "reserve_base": 1_000_000, "reserve_inc": 200_000 } } }),
                 "ledger" => json!({ "status": "success", "ledger": { "ledger_index": 120, "ledger_hash": "AB".repeat(32), "parent_hash": "CD".repeat(32), "closed": true } }),
-                "tx" => match params["min_ledger"].as_u64() {
-                    None => json!({ "status": "error", "error": "txnNotFound" }),
-                    Some(min) => {
-                        log.lock().unwrap().push(min);
-                        json!({ "status": "error", "error": "txnNotFound", "searched_all": min > 100 })
-                    }
-                },
+                "tx" => tx_result(params),
                 m => panic!("unexpected method {m}"),
             };
             let out = serde_json::to_vec(&json!({ "result": result })).unwrap();
@@ -266,7 +256,47 @@ fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
             stream.write_all(&out).unwrap();
         }
     });
+    url
+}
+
+/// A stand-in rippled whose transaction history starts at ledger 101 and
+/// finds no transaction; records each bounded `tx` request's `min_ledger`.
+fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
+    let searched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = searched.clone();
+    let url = stand_in_rippled(move |params| match params["min_ledger"].as_u64() {
+        None => json!({ "status": "error", "error": "txnNotFound" }),
+        Some(min) => {
+            log.lock().unwrap().push(min);
+            json!({ "status": "error", "error": "txnNotFound", "searched_all": min > 100 })
+        }
+    });
     (url, searched)
+}
+
+fn stand_in_client(url: String) -> XrplRpcClient {
+    let mut cfg = XrplRpcConfig::public(XrplNetwork::Testnet);
+    cfg.url = url;
+    XrplRpcClient::connect(cfg).unwrap()
+}
+
+/// The ledger views come from a server at 120 while `tx` is answered by one
+/// that already has the transaction in ledger 121 (public endpoints balance
+/// across servers). The Latest view is behind a found transaction:
+/// `StaleEvidence`, not "not found" (which would read as a reorg). The
+/// Finalized view reports it not yet validated.
+#[test]
+fn xrpl_latest_view_behind_a_found_transaction_is_stale_evidence() {
+    let client = stand_in_client(stand_in_rippled(|_| {
+        json!({ "status": "success", "ledger_index": 121, "ledger_hash": "EF".repeat(32), "validated": false,
+                "tx_json": { "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "10" },
+                "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [] } })
+    }));
+    let source = client.sources()[0].clone();
+    let tx = sim::tx_id(&[0x5b; 32]);
+    assert_eq!(client.evidence_for_tx(&source, &tx, Commitment::Latest).unwrap_err().code, ErrorCode::StaleEvidence);
+    let fin = client.evidence_for_tx(&source, &tx, Commitment::Finalized).unwrap();
+    assert!(matches!(XrplAdapter.observe(&tx, &client.profile(), &fin).unwrap(), ChainObservation::Submitted { .. }), "not validated yet");
 }
 
 /// A restarted client asked about a transaction the submission store saw
@@ -279,9 +309,7 @@ fn rippled_missing_ledger_100() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
 #[test]
 fn xrpl_restart_with_missing_inclusion_ledger_is_stale_evidence_not_a_reorg() {
     let (url, searched) = rippled_missing_ledger_100();
-    let mut cfg = XrplRpcConfig::public(XrplNetwork::Testnet);
-    cfg.url = url;
-    let client = XrplRpcClient::connect(cfg).unwrap();
+    let client = stand_in_client(url);
     let source = client.sources()[0].clone();
     let tx = sim::tx_id(&[0x5a; 32]);
 
