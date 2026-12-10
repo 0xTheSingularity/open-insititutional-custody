@@ -565,6 +565,7 @@ export default function Console() {
             <>
               {!demo && operator && (
                 <CustodyWorkspace
+                  approverOrigin={data.preflight.approver_origin}
                   principal={principal}
                   pathname={pathname}
                   refreshKey={custodyRefresh}

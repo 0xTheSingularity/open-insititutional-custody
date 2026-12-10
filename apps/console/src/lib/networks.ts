@@ -92,14 +92,18 @@ export function explorerAddressUrl(networkId: string, address: string) {
 }
 
 /**
- * The address to send test funds to. EVM and Solana wallets show their
- * address; a Bitcoin wallet shows its `wpkh(<pubkey>)` output descriptor,
- * whose receive address is the P2WPKH address of that key (`tb1q…` on
- * signet). Returns `null` when the descriptor is not a single-key wpkh.
+ * How to find the address to send test funds to. EVM and Solana wallets
+ * show their address. A Bitcoin wallet bootstrapped now shows its signet
+ * address (`tb1…`); one bootstrapped earlier shows its `wpkh(<pubkey>)`
+ * output descriptor, whose receive address is the P2WPKH address of that
+ * key. Returns `null` for any other Bitcoin display.
+ *
+ * Verify: `npm test` ("funding addresses and token identities").
  */
 export function fundingAddress(wallet: Pick<LocalWallet, "network_id" | "address_display">) {
   const n = publicNetworks[wallet.network_id];
   if (n?.chain !== "bitcoin") return wallet.address_display;
+  if (/^tb1[02-9ac-hj-np-z]{39,59}$/.test(wallet.address_display)) return wallet.address_display;
   const key = /^wpkh\((0[23][0-9a-f]{64})\)(#[0-9a-z]{8})?$/.exec(wallet.address_display)?.[1];
   if (!key) return null;
   const program = ripemd160(sha256(hexBytes(key)));

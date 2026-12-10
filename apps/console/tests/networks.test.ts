@@ -60,6 +60,14 @@ test("funding addresses and token identities are what faucets expect", () => {
   const usdc = catalog.assets.find((a) => a.asset_id === "solana-usdc")!;
   assert.equal(assetIdentity(usdc.asset), "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
   assert.equal(fundingAddress({ network_id: "bitcoin-signet", address_display: "pkh(03ab)" }), null);
+  // A wallet bootstrapped after the stack stored its signet address shows it
+  // as is; a mainnet address is refused on signet.
+  const signet = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+  assert.equal(fundingAddress({ network_id: "bitcoin-signet", address_display: signet }), signet);
+  assert.equal(
+    fundingAddress({ network_id: "bitcoin-signet", address_display: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" }),
+    null,
+  );
 });
 
 test("explorer links use each network's own id format", () => {

@@ -152,11 +152,14 @@ function DownloadLink({
  * the server enforces them again.
  */
 export function CustodyWorkspace({
+  approverOrigin,
   principal,
   pathname,
   refreshKey,
   onConnection,
 }: {
+  /** Where "Open in approver client" points; see `approverOrigin` in lib/server.ts. */
+  approverOrigin: string;
   principal: Principal | null;
   pathname: string;
   refreshKey: number;
@@ -665,6 +668,7 @@ export function CustodyWorkspace({
       {detail &&
         (record ? (
           <TransferDetail
+            approverOrigin={approverOrigin}
             panel={panel}
             mayPropose={mayPropose}
             mayRefresh={can(principal, "operation.refresh")}
@@ -811,12 +815,6 @@ export function CustodyWorkspace({
 }
 
 /**
- * The approver page the local stack serves on its own origin. The console
- * only links to it; the page reads the package and signs on its own.
- */
-const APPROVER_ORIGIN = "http://127.0.0.1:8788";
-
-/**
  * Time left to approve and submit before the candidate's chain evidence is
  * older than the policy allows. After that the signers refuse it and a new
  * candidate is needed.
@@ -861,6 +859,7 @@ function TransactionLink({ networkId, txId }: { networkId: string; txId: string 
 }
 
 function TransferDetail({
+  approverOrigin,
   panel,
   mayPropose,
   mayRefresh,
@@ -870,6 +869,7 @@ function TransferDetail({
   paused,
   onAction,
 }: {
+  approverOrigin: string;
   panel: PanelData;
   mayPropose: boolean;
   mayRefresh: boolean;
@@ -1090,7 +1090,7 @@ function TransferDetail({
           {required !== null && record.approvals.length < required && canDispatch && (
             <Button asChild>
               <a
-                href={`${APPROVER_ORIGIN}/#intent=${encodeURIComponent(intent.intent_id)}`}
+                href={`${approverOrigin}/#intent=${encodeURIComponent(intent.intent_id)}`}
                 target="_blank"
                 rel="noopener"
               >
