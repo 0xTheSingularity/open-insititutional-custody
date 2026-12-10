@@ -128,5 +128,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@1.95.0
     - name: Bitcoin signet and testnet4 (Esplora)
       run: cargo test -p oic-service-chain-rpc --test bitcoin_esplora --locked -- --include-ignored --test-threads 1
+    - name: Ethereum Sepolia and Solana devnet (publicnode, api.devnet.solana.com)
+      run: cargo test -p oic-service-chain-rpc --test public_testnets --locked -- --ignored --test-threads 1
     - name: XRPL testnet (rippled, faucet-funded FROST payment)
       run: cargo test -p oic-service-chain-rpc --test xrpl_testnet --locked -- --include-ignored --test-threads 1 --nocapture
