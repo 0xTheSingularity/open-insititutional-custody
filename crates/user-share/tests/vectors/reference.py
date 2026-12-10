@@ -23,6 +23,10 @@ CompactFIPS202.py) only. It checks
   base point multiplication. Known answers come first: RFC 5869 test case
   1, RFC 8032 test 1, the EVM address of private key 1 and the program of
   BIP173's P2WPKH example.
+* secp256k1_account_keys.json (written by the Rust crate): the test
+  network keys, and for every account A_u, tau_u, X_u = A_u + X_net +
+  tau_u*G under each network key, and the EVM address and P2WPKH program
+  of X_u. No two accounts share an address.
 
 Run from anywhere:
 
@@ -310,6 +314,45 @@ def check_exit_keys(here):
     return len(vectors["keys"])
 
 
+def check_account_keys(here):
+    """Every account of secp256k1_account_keys.json. Returns the account count."""
+    vectors = json.loads((here / "secp256k1_account_keys.json").read_text())
+    networks = {}
+    for label in ["evm", "bitcoin"]:
+        k = int.from_bytes(hashlib.sha256(f"oic-user-share test network key {label}".encode()).digest(), "big") % N
+        networks[label] = mul(k, G)
+        if compress(networks[label]).hex() != vectors["network_keys"][label]:
+            fail(f"test network key '{label}'")
+    if sorted(vectors["network_keys"]) != sorted(networks):
+        fail("secp256k1_account_keys.json pins other network keys")
+    evm_addresses, programs = set(), set()
+    for v in vectors["accounts"]:
+        root_id = bytes.fromhex(v["root_id"])
+        user_point = mul(h_c(b"SW/share/v1", [root_id, bytes.fromhex(v["share_secret"])]), G)
+        if compress(user_point).hex() != v["user_point"]:
+            fail(f"account '{v['name']}': user_point")
+        tau = h_c(b"SW/tweak/v2", [root_id, compress(user_point)])
+        if tau.to_bytes(32, "big").hex() != v["tweak"]:
+            fail(f"account '{v['name']}': tweak")
+        evm_key = add(add(user_point, networks["evm"]), mul(tau, G))
+        bitcoin_key = add(add(user_point, networks["bitcoin"]), mul(tau, G))
+        evm_address = keccak256(evm_key[0].to_bytes(32, "big") + evm_key[1].to_bytes(32, "big"))[12:]
+        program = hash160(compress(bitcoin_key))
+        for field, value in [
+            ("account_key_evm", compress(evm_key)),
+            ("evm_address", evm_address),
+            ("account_key_bitcoin", compress(bitcoin_key)),
+            ("p2wpkh_program", program),
+        ]:
+            if value.hex() != v[field]:
+                fail(f"account '{v['name']}': {field}")
+        evm_addresses.add(evm_address)
+        programs.add(program)
+    if len(evm_addresses) != len(vectors["accounts"]) or len(programs) != len(vectors["accounts"]):
+        fail("two accounts share an EVM address or a P2WPKH program")
+    return len(vectors["accounts"])
+
+
 def fail(message):
     print(f"MISMATCH: {message}")
     sys.exit(1)
@@ -352,12 +395,14 @@ def main():
         if got != v["verdict"]:
             fail(f"personal_sign '{v['name']}': expected {v['verdict']}, got {got}")
     exit_keys = check_exit_keys(here)
+    accounts = check_account_keys(here)
     print(
         f"ok: {len(oic['derivations'])} derivations and {len(oic['registrations'])} "
         f"registration verdicts agree; {strong_identity} refused registration has R = identity "
         f"and c over its SEC1 encoding 00; Keccak, M(W) hash and root id known answers agree; "
         f"{len(signatures)} personal_sign verdicts agree; HKDF, Ed25519, EVM address and P2WPKH "
-        f"known answers agree; {exit_keys} exit keys agree"
+        f"known answers agree; {exit_keys} exit keys agree; {accounts} account keys and their "
+        f"addresses agree"
     )
 
 

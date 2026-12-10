@@ -428,7 +428,8 @@ fn analyze(psbt: &Psbt, desc: &Descriptor, dest_script: &[u8], evidence: &Eviden
         let is_change = o.script_pubkey == wallet_script;
         // A25: a change label is a claim, never evidence. Only the descriptor's
         // own script is change, and a label anywhere else is an attack.
-        if !po.bip32_derivation.is_empty() && !(is_change && is_wallet_label(&po.bip32_derivation, desc)) {
+        let labelled = !po.bip32_derivation.is_empty();
+        if labelled && !(is_change && is_wallet_label(&po.bip32_derivation, desc)) {
             return Err(OicError::scope(format!(
                 "output {i} is labelled as change but its script is not the wallet descriptor's scriptPubKey"
             )));
