@@ -170,7 +170,8 @@ fn tick(clock: &SimClock) {
 }
 
 /// Retry `f` every 10 s while it fails with `StaleEvidence` (the indexer
-/// has not caught up, a head moved), up to `secs`.
+/// has not caught up, a head moved), up to `secs`. No attempt starts after
+/// the deadline; one already running is not cut short.
 fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -180,8 +181,10 @@ fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
             Err(e) if e.code == ErrorCode::StaleEvidence => eprintln!("retrying: {}", e.detail),
             Err(e) => panic!("{e}"),
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out after {secs}s");
+        std::thread::sleep(left.min(Duration::from_secs(10)));
         assert!(Instant::now() < deadline, "timed out after {secs}s");
-        std::thread::sleep(Duration::from_secs(10));
     }
 }
 

@@ -242,7 +242,8 @@ pub struct SuiRpcClient {
     gql: Gql,
     cfg: SuiRpcConfig,
     chain_identifier: [u8; 32],
-    watched: Mutex<BTreeSet<[u8; 32]>>,
+    /// Watched addresses and a generation that `watch` bumps.
+    watched: Mutex<(u64, BTreeSet<[u8; 32]>)>,
     blocks: Mutex<BTreeMap<u64, IndexedBlock>>,
     tip: Mutex<Option<(Instant, View)>>,
 }
@@ -259,6 +260,7 @@ impl SuiRpcClient {
             require_enabled(sui_network_class(SUI_MAINNET_CHAIN_IDENTIFIER), cfg.mainnet_enabled, cfg.network.network_id())?;
         }
         let http = reqwest::blocking::Client::builder()
+            .referer(false)
             .timeout(cfg.timeout)
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -271,7 +273,7 @@ impl SuiRpcClient {
             return Err(OicError::scope(format!("endpoint serves Sui chain {id}, not {}", cfg.network.network_id())));
         }
         let chain_identifier = digest(&id)?;
-        Ok(SuiRpcClient { gql, cfg, chain_identifier, watched: Mutex::new(BTreeSet::new()), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
+        Ok(SuiRpcClient { gql, cfg, chain_identifier, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
     }
 
     /// The 32-byte chain identifier read at connect.
@@ -301,7 +303,9 @@ impl SuiRpcClient {
     /// Report effects of transactions affecting `address` from now on.
     /// Clears checkpoints fetched before, so a later `block` call sees it.
     pub fn watch(&self, address: [u8; 32]) {
-        lock(&self.watched).insert(address);
+        let mut w = lock(&self.watched);
+        w.0 += 1;
+        w.1.insert(address);
         lock(&self.blocks).clear();
     }
 
@@ -339,7 +343,10 @@ impl SuiRpcClient {
                 }
             }
         }
-        let d = self.gql.query("{ checkpoint { sequenceNumber digest epoch { epochId referenceGasPrice } } }", json!({}))?;
+        let d = self.gql.query("{ chainIdentifier checkpoint { sequenceNumber digest epoch { epochId referenceGasPrice } } }", json!({}))?;
+        if digest_field(&d, "chainIdentifier")? != self.chain_identifier {
+            return Err(OicError::scope("endpoint now serves another Sui chain than the bound one (a devnet reset): reconnect and enroll the new profile"));
+        }
         let c = &d["checkpoint"];
         let v = View {
             sequence: u64_field(c, "sequenceNumber")?,
@@ -347,7 +354,14 @@ impl SuiRpcClient {
             epoch: u64_field(&c["epoch"], "epochId")?,
             reference_gas_price: u64_field(&c["epoch"], "referenceGasPrice")?,
         };
-        *lock(&self.tip) = Some((Instant::now(), v.clone()));
+        let mut tip = lock(&self.tip);
+        // A slower concurrent read must not replace a newer tip.
+        if let Some((_, cached)) = tip.as_ref() {
+            if cached.sequence > v.sequence {
+                return Ok(cached.clone());
+            }
+        }
+        *tip = Some((Instant::now(), v.clone()));
         Ok(v)
     }
 
@@ -425,7 +439,7 @@ impl SuiRpcClient {
     /// Checkpoints `from..` (up to [`CHECKPOINT_BATCH`], not past the tip)
     /// with the effects of every transaction affecting a watched address:
     /// one request for the checkpoints and one per watched address.
-    fn fetch_checkpoints(&self, from: u64) -> OicResult<Vec<IndexedBlock>> {
+    fn fetch_checkpoints(&self, from: u64) -> OicResult<(u64, Vec<IndexedBlock>)> {
         let tip = self.view(false)?.sequence;
         if from > tip {
             return Err(OicError::stale_evidence(format!("checkpoint {from} is above the indexed tip {tip}")));
@@ -438,7 +452,8 @@ impl SuiRpcClient {
             json!({ "n": to - from + 1, "after": after, "before": to + 1 }),
         )?;
         let mut cps = BTreeMap::new();
-        for c in d["checkpoints"]["nodes"].as_array().into_iter().flatten() {
+        for c in nodes(&d["checkpoints"])? {
+            let c = &c;
             let prev = match c["previousCheckpointDigest"].as_str() {
                 Some(p) => digest(p)?,
                 None => [0; 32],
@@ -450,7 +465,10 @@ impl SuiRpcClient {
         }
         let mut seen = BTreeSet::new();
         let mut by_cp: BTreeMap<u64, Vec<ChainEffect>> = BTreeMap::new();
-        let watched: Vec<[u8; 32]> = lock(&self.watched).iter().copied().collect();
+        let (generation, watched) = {
+            let w = lock(&self.watched);
+            (w.0, w.1.iter().copied().collect::<Vec<[u8; 32]>>())
+        };
         for w in watched {
             let mut cursor: Option<String> = None;
             loop {
@@ -462,7 +480,8 @@ impl SuiRpcClient {
                     json!({ "a": addr(&w), "after": after, "before": to + 1, "cursor": cursor }),
                 )?;
                 let page = &r["transactions"];
-                for t in page["nodes"].as_array().into_iter().flatten() {
+                for t in nodes(page)? {
+                    let t = &t;
                     let d = digest_field(t, "digest")?;
                     if !seen.insert(d) {
                         continue;
@@ -478,14 +497,15 @@ impl SuiRpcClient {
                 }
             }
         }
-        Ok((from..=to)
+        let blocks = (from..=to)
             .map(|h| IndexedBlock {
                 state: StateReference { height: h, hash: Bytes(cps[&h].0.to_vec()), commitment: COMMITMENT_LATEST.into() },
                 parent_hash: Bytes(cps[&h].1.to_vec()),
                 effects: by_cp.remove(&h).unwrap_or_default(),
                 approvals: Vec::new(),
             })
-            .collect())
+            .collect();
+        Ok((generation, blocks))
     }
 }
 
@@ -501,12 +521,19 @@ impl SuiRpcClient {
                 json!({ "d": bs58::encode(d).into_string(), "c": c }),
             )?;
             let page = &r["transaction"]["effects"]["balanceChanges"];
-            let more = page["nodes"].as_array().cloned().unwrap_or_default();
+            let more = nodes(page)?;
             t["effects"]["balanceChanges"]["nodes"].as_array_mut().ok_or_else(|| OicError::stale_evidence("balance changes are not a list"))?.extend(more);
             cursor = next_cursor(page)?;
         }
         Ok(())
     }
+}
+
+/// The `nodes` of a GraphQL connection; `StaleEvidence` when they are
+/// missing or not a list (an empty list is valid), so a malformed page never
+/// reads as "nothing happened".
+fn nodes(connection: &Value) -> OicResult<Vec<Value>> {
+    connection["nodes"].as_array().cloned().ok_or_else(|| OicError::stale_evidence("GraphQL connection has no `nodes` list"))
 }
 
 /// The cursor of a GraphQL connection's next page, `None` on the last page.
@@ -617,12 +644,20 @@ impl BlockSource for SuiRpcClient {
         if let Some(b) = lock(&self.blocks).get(&height) {
             return Ok(b.clone());
         }
-        let fetched = self.fetch_checkpoints(height)?;
-        let mut cache = lock(&self.blocks);
-        for b in fetched {
-            cache.insert(b.state.height, b);
+        loop {
+            let (generation, fetched) = self.fetch_checkpoints(height)?;
+            // Hold the watch lock while publishing; a batch read with an
+            // older watch set is read again.
+            let w = lock(&self.watched);
+            if w.0 != generation {
+                continue;
+            }
+            let mut cache = lock(&self.blocks);
+            for b in fetched {
+                cache.insert(b.state.height, b);
+            }
+            return cache.get(&height).cloned().ok_or_else(|| OicError::stale_evidence(format!("checkpoint {height} was not fetched")));
         }
-        cache.get(&height).cloned().ok_or_else(|| OicError::stale_evidence(format!("checkpoint {height} was not fetched")))
     }
 
     /// MIST of SUI held by `address` at checkpoint `state.height`, after
