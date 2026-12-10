@@ -392,7 +392,7 @@ impl XrplRpcClient {
             ledger_index: index,
             ledger_hash: Bytes(ledger_hash.to_vec()),
             result: str_field(&r["meta"], "TransactionResult")?.to_string(),
-            fee_drops: drops_field(&r["tx_json"], "Fee")?,
+            fee_drops: charged_fee(&r)?,
             delivered_drops: native_drops(&r["meta"]["delivered_amount"])?.unwrap_or(0),
         })
     }
@@ -531,6 +531,29 @@ impl BlockSource for XrplRpcClient {
     }
 }
 
+/// The XRP fee a validated transaction actually charged its `Account`, from
+/// its `tx_json` and `meta` (rippled `tx` or expanded `ledger`, API v2).
+/// It is the declared `Fee`, except for a `tec` result: those apply nothing
+/// but the fee, and `tecINSUFF_FEE` destroys whatever balance is left, which
+/// can be less than `Fee`, so the charge is the sender's XRP loss capped at
+/// `Fee`. [`ledger_effects`] and the `tx:` evidence item use this one rule,
+/// so the budget settles the same fee the journal records.
+///
+/// Verify: `cargo test -p oic-service-chain-rpc --test xrpl_testnet xrpl_ledger_effects`
+pub fn charged_fee(t: &Value) -> OicResult<u64> {
+    let account = decode_classic(str_field(&t["tx_json"], "Account")?)?;
+    let raw = xrp_deltas(&t["meta"])?.into_iter().find(|(a, _)| *a == account).map(|(_, d)| d).unwrap_or(0);
+    Ok(charged_fee_from(drops_field(&t["tx_json"], "Fee")?, raw, str_field(&t["meta"], "TransactionResult")?))
+}
+
+fn charged_fee_from(declared: u64, sender_delta: i128, result: &str) -> u64 {
+    if result.starts_with("tec") {
+        u64::try_from(sender_delta.clamp(-i128::from(declared), 0).unsigned_abs()).expect("bounded by the declared fee")
+    } else {
+        declared
+    }
+}
+
 /// Reconciler effects of a ledger's transactions (rippled `ledger` with
 /// `expand`, API v2). Every XRP leg comes from the AccountRoot balance
 /// changes in `meta.AffectedNodes`, never from `delivered_amount`: a
@@ -571,14 +594,7 @@ pub fn ledger_effects(txs: &[Value]) -> OicResult<Vec<ChainEffect>> {
         let mut deltas = xrp_deltas(&t["meta"])?;
         let mut take = |a: &[u8; 20]| deltas.iter().position(|(x, _)| x == a).map(|i| deltas.remove(i).1).unwrap_or(0);
         let raw = take(&account);
-        // A `tec` result applies nothing but the fee, and `tecINSUFF_FEE`
-        // destroys whatever balance is left, which can be less than `Fee`:
-        // the charged fee is the sender's XRP loss, capped at `Fee`.
-        let fee = if str_field(&t["meta"], "TransactionResult")?.starts_with("tec") {
-            u64::try_from(raw.clamp(-i128::from(fee), 0).unsigned_abs()).expect("bounded by the declared fee")
-        } else {
-            fee
-        };
+        let fee = charged_fee_from(fee, raw, str_field(&t["meta"], "TransactionResult")?);
         let account_delta = raw.checked_add(i128::from(fee)).ok_or_else(|| OicError::unverifiable("XRP arithmetic overflow"))?;
         let dest_delta = match &destination {
             Some(d) if *d != account => take(d),

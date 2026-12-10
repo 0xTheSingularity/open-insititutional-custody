@@ -348,10 +348,13 @@ fn xrpl_source_refuses_unclosed_ledgers_and_bad_addresses() {
 
 /// A source whose chain closes one more ledger while a scan is running, as
 /// a live network does: the first `block()` read of each scan closes a
-/// ledger, so the head moves under the reconciler.
+/// ledger, so the head moves under the reconciler. While `down` is set its
+/// head is unreadable: height 0 and an empty hash, as a live client reports
+/// an outage.
 struct MovingHead {
     inner: XrplBlocks,
     armed: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
 }
 
 impl BlockSource for MovingHead {
@@ -365,6 +368,9 @@ impl BlockSource for MovingHead {
         self.inner.now()
     }
     fn head(&self) -> StateReference {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return StateReference { height: 0, hash: Bytes(Vec::new()), commitment: "current".into() };
+        }
         self.inner.head()
     }
     fn finalized(&self) -> StateReference {
@@ -392,7 +398,7 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     // History before the anchor, including a deposit the anchor skips.
     let early = sim.fund(account, 7_000_000).unwrap();
     sim.close_ledgers(5).unwrap();
-    let source = MovingHead { inner: XrplBlocks(sim.clone()), armed: std::sync::atomic::AtomicBool::new(false) };
+    let source = MovingHead { inner: XrplBlocks(sim.clone()), armed: std::sync::atomic::AtomicBool::new(false), down: std::sync::atomic::AtomicBool::new(false) };
     let r = reconciler();
     let (wallet, asset) = enroll(&r, &source, &account, "xrpl-anchored");
     // A closed but unvalidated ledger can still be replaced: not an anchor.
@@ -413,5 +419,12 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     assert!(movement(&r, &early, MovementDirection::Inbound).is_empty(), "below the anchor is never read");
     assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
     r.sync(&source).unwrap();
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+
+    // An unreadable head is an outage, not a rewind to height 0: the sync
+    // fails and the deposit stays canonical and settled.
+    source.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].canonicality, Canonicality::Canonical);
     assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
 }
