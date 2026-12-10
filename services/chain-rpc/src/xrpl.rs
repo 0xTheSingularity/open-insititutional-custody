@@ -468,9 +468,11 @@ impl XrplRpcClient {
             Answer::Ok(r) => r,
             Answer::Error(e, _) if e == "txnNotFound" => {
                 let recorded = lock(&self.seen).get(hash).copied();
-                // A view below the recorded inclusion cannot prove absence
-                // there (a lagging server answered the view).
-                if let Some(at) = recorded.filter(|at| *at > view.index) {
+                // A Latest view below the recorded inclusion cannot prove
+                // absence there (a lagging server answered the view). A
+                // validated view may trail an unvalidated inclusion: there the
+                // search below proves only "not validated yet".
+                if let Some(at) = recorded.filter(|at| *at > view.index && commitment == Commitment::Latest) {
                     return Err(self.rpc.err("tx", format!("view {} is below the recorded inclusion at ledger {at}; retry", view.index)));
                 }
                 let recent = view.index.saturating_sub(TX_SEARCH_LEDGERS - 1);
