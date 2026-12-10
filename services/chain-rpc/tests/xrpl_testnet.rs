@@ -247,6 +247,11 @@ fn stand_in_rippled(tx_result: impl Fn(&Value) -> Value + Send + 'static) -> Str
             let result = match req["method"].as_str().unwrap() {
                 "server_state" => json!({ "status": "success", "state": { "network_id": 1, "validated_ledger": {
                     "seq": 120, "hash": "AB".repeat(32), "close_time": close_time, "base_fee": 10, "reserve_base": 1_000_000, "reserve_inc": 200_000 } } }),
+                // Ledger 121 (hash EF…) exists only when asked for by hash:
+                // a closed ledger a server ahead of the views already has.
+                "ledger" if params["ledger_hash"] == json!("EF".repeat(32)) => {
+                    json!({ "status": "success", "ledger": { "ledger_index": 121, "ledger_hash": "EF".repeat(32), "parent_hash": "AB".repeat(32), "closed": true } })
+                }
                 "ledger" => json!({ "status": "success", "ledger": { "ledger_index": 120, "ledger_hash": "AB".repeat(32), "parent_hash": "CD".repeat(32), "closed": true } }),
                 "tx" => tx_result(params),
                 m => panic!("unexpected method {m}"),
@@ -281,14 +286,15 @@ fn stand_in_client(url: String) -> XrplRpcClient {
 }
 
 /// The ledger views come from a server at 120 while `tx` is answered by one
-/// that already has the transaction in ledger 121 (public endpoints balance
-/// across servers). The Latest view is behind a found transaction:
+/// that already has the transaction in closed, unvalidated ledger 121
+/// (public endpoints balance across servers). API v2 then gives no
+/// top-level `ledger_index`, only `ledger_hash`, which the client resolves. The Latest view is behind a found transaction:
 /// `StaleEvidence`, not "not found" (which would read as a reorg). The
 /// Finalized view reports it not yet validated.
 #[test]
 fn xrpl_latest_view_behind_a_found_transaction_is_stale_evidence() {
     let client = stand_in_client(stand_in_rippled(|_| {
-        json!({ "status": "success", "ledger_index": 121, "ledger_hash": "EF".repeat(32), "validated": false,
+        json!({ "status": "success", "ledger_hash": "EF".repeat(32), "validated": false,
                 "tx_json": { "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "10" },
                 "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [] } })
     }));
@@ -326,6 +332,13 @@ fn xrpl_restart_with_missing_inclusion_ledger_is_stale_evidence_not_a_reorg() {
         assert_eq!(client.evidence_for_tx(&source, &tx, commitment).unwrap_err().code, ErrorCode::StaleEvidence);
     }
     assert_eq!(*searched.lock().unwrap(), vec![105, 100, 100]);
+
+    // A stored inclusion above the views (at 121, views at 120): a search
+    // ending at 120 can never reach it, so it is not even attempted.
+    let ahead = sim::tx_id(&[0x5c; 32]);
+    client.note_inclusion(&ahead, &StateReference { height: 121, ..included });
+    assert_eq!(client.evidence_for_tx(&source, &ahead, Commitment::Latest).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(*searched.lock().unwrap(), vec![105, 100, 100], "no absence search below the inclusion");
 }
 
 fn testnet() -> XrplRpcClient {
