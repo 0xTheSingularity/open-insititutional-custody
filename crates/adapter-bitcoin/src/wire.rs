@@ -164,6 +164,16 @@ pub fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
+/// BIP-340 tagged hash: `SHA256(SHA256(tag) || SHA256(tag) || msg)`.
+pub fn tagged_hash(tag: &[u8], msg: &[u8]) -> [u8; 32] {
+    let t = sha256(tag);
+    let mut h = Sha256::new();
+    h.update(t);
+    h.update(t);
+    h.update(msg);
+    h.finalize().into()
+}
+
 /// Double SHA-256, Bitcoin's transaction and sighash hash.
 pub fn sha256d(b: &[u8]) -> [u8; 32] {
     sha256(&sha256(b))

@@ -70,6 +70,7 @@ Bootstrap creates private mode-0600 handoff files in `$INSTALL/handoff`:
 | `reader.json` | Read only |
 | `approval.json` | Read and ingest signed approval grants; not a signing key |
 | `administrator.json` | Read, Administer, Recover for the local vault: configuration proposals, vaults, wallet enrollment, freeze/halt routes; not an admin signature |
+| `auditor.json` | Read and Audit for the local vault: event replay, audit export, webhook subscriptions |
 | `operator.json` | Local simulator mutation only; not an API approval/admin vote |
 | `trust.json`, `catalog.json` | Public trust configuration and enrolled catalog |
 

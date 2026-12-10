@@ -5,7 +5,7 @@ import { sampleTreasury } from "@/lib/sample-treasury";
 /**
  * Operator sections (`/vaults[/<id>]`, `/approvals`, `/destinations`,
  * `/operations`, `/activity`, `/search`, `/cases/<ref>`,
- * `/administration[/<tab>]`). Validates the section and detail segment,
+ * `/administration[/<tab>]`, `/team[/pending]`, `/audit`). Validates the section and detail segment,
  * including that a sample id exists in demo mode, and answers 404 otherwise;
  * the client {@link Console} renders the rest.
  */
@@ -41,6 +41,8 @@ export default async function OperatorPage({
               (item.state === "FinalizedSuccess" &&
                 item.reconciliation === "pending")),
         )) ||
+      (section === "team" && (!id || id === "pending")) ||
+      (section === "audit" && !id) ||
       (section === "administration" &&
         (!id ||
           [

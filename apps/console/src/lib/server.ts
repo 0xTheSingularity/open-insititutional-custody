@@ -294,6 +294,15 @@ export async function handle(
         directory,
       );
       if (routed.cookie) headers["Set-Cookie"] = routed.cookie;
+      if (routed.download)
+        return new Response(routed.download.text, {
+          status: routed.status,
+          headers: {
+            ...headers,
+            "Content-Type": routed.download.content_type,
+            "Content-Disposition": `attachment; filename="${routed.download.filename}"`,
+          },
+        });
       return Response.json(routed.body, { status: routed.status, headers });
     }
     const allowed =

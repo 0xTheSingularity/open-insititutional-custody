@@ -78,6 +78,11 @@ fn api(
         ),
         ("approver", "approver-1", vec![Scope::Read, Scope::Approve]),
         ("reader", "observer", vec![Scope::Read]),
+        (
+            "console",
+            "console-gateway",
+            vec![Scope::Read, Scope::Propose, Scope::ProposeForMembers],
+        ),
     ]
     .into_iter()
     .map(|(token, id, scopes)| ApiCredential {
@@ -111,6 +116,7 @@ fn api(
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
         users: None,
+        checks: PreSignChecks::default(),
     })
 }
 
@@ -968,6 +974,64 @@ async fn ac05_api_submit_never_signs_a_user_key_without_the_user_side() {
         assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
         assert!(c.nodes.iter().all(|n| n.events().iter().all(|e| !matches!(e, oic_signer::SignerEvent::SessionOpened { .. }))));
     }
+}
+
+/// A viewer's read-only credential is refused before the intent is parsed;
+/// the same intent from a proposing credential is accepted.
+/// Verify: `cargo test -p oic-service-api --test http_flow viewer_cannot_propose`.
+#[tokio::test]
+async fn viewer_cannot_propose() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    world
+        .authority
+        .set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)])))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &dir.path().join("api.sqlite"));
+    let app = router(api);
+    let intent = c.intent("viewer-proposal", 1_000, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+    let body = serde_json::to_value(&intent).unwrap();
+    let (status, error) = call(&app, "POST", "/v1/intents", "reader", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    let (status, error) = call(&app, "POST", "/v1/intents", "proposer", Some(body)).await;
+    assert!(status.is_success(), "{status} {error}");
+}
+
+/// A proposing credential may only name itself as proposer. The console's
+/// member gateway (`propose_for_members`) may name the signed-in member, so
+/// the authority can refuse that member's own approval by person id.
+/// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
+#[tokio::test]
+async fn proposer_is_the_credential_unless_it_proposes_for_members() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    world
+        .authority
+        .set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)])))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &dir.path().join("api.sqlite"));
+    let app = router(api.clone());
+    let mut intent = c.intent("member-proposal", 1_000, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+    intent.proposer_credential_id = CredentialId::unchecked("user-alice");
+    let body = serde_json::to_value(&intent).unwrap();
+    let (status, error) = call(&app, "POST", "/v1/intents", "proposer", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, error) = call(&app, "POST", "/v1/intents", "console", Some(body)).await;
+    assert!(status.is_success(), "{status} {error}");
+    assert_eq!(error["intent"]["proposer_credential_id"], "user-alice", "{error}");
+
+    // A retained principal that claims the scope, while the active roster
+    // entry lacks it, still may not name another proposer.
+    let mut retained = api.credentials.iter().find(|c| c.credential_id.as_str() == "proposer-1").unwrap().clone();
+    retained.scopes.push(Scope::ProposeForMembers);
+    let mut other = c.intent("member-proposal-2", 1_000, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+    other.proposer_credential_id = CredentialId::unchecked("user-alice");
+    let error = api.create(&retained, other, "member-proposal-2").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
 }
 
 // ---------------------------------------------------------------------------

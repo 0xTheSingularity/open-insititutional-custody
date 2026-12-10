@@ -64,6 +64,13 @@ pub fn p2wpkh_script(key_hash: &[u8; 20]) -> Vec<u8> {
     s
 }
 
+/// `OP_1 <32-byte x-only output key>` (P2TR, SegWit v1).
+pub fn p2tr_script(output_key: &[u8; 32]) -> Vec<u8> {
+    let mut s = vec![0x51, 0x20];
+    s.extend_from_slice(output_key);
+    s
+}
+
 /// Bitcoin Core's dust threshold at the default 3000 sat/kvB dust relay fee:
 /// `3 * (serialized output size + spend input size)`, where the spend size is
 /// 67 vbytes for witness outputs and 148 for others (P2WPKH 294, P2TR/P2WSH

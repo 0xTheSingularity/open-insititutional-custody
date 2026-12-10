@@ -1,0 +1,141 @@
+{
+  "about": "secp256k1 user share vectors of oic-user-share: derivations of A_u from (root_id, share secret), and registrations (A_u, proof c || s) with the verdict of verify_proof_of_knowledge. Regenerate with OIC_REGENERATE_VECTORS=1 cargo test -p oic-user-share registration_vectors; check independently with reference.py.",
+  "derivations": [
+    {
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317"
+    },
+    {
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "share_secret": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "user_point": "030dce89c708a34256a6ee3694dd85a93210a38eed4c9e1b65006a356aaf523c9d"
+    },
+    {
+      "root_id": "e070ff2ce62db066bd6476e59e923ba765b2ff51b9e276063fa810e195cbab75",
+      "share_secret": "0707070707070707070707070707070707070707070707070707070707070707",
+      "user_point": "03d31ae6b09d4b8e9e71510398bb54f494e2695c75e7f3b93623afa978fce8dc0e"
+    }
+  ],
+  "registrations": [
+    {
+      "name": "evm root, passkey share",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "accept"
+    },
+    {
+      "name": "solana root, wallet-signature share",
+      "proof": "474046d83d21026f22096c07650598f1107a59534f1241bedfa2f2172ba979291d6164a140692a864b44e5356f179f54cc543ff116d0a1c4931314f399c1ef49",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "user_point": "030dce89c708a34256a6ee3694dd85a93210a38eed4c9e1b65006a356aaf523c9d",
+      "verdict": "accept"
+    },
+    {
+      "name": "proof replayed for another root id",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "b1bf132734c9845f37a9247774786467d37861f6e607efb3af9be351aaec92dd",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "proof presented with another share's point",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "030dce89c708a34256a6ee3694dd85a93210a38eed4c9e1b65006a356aaf523c9d",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "rogue point Y - X_net proved with y",
+      "proof": "4dafbb704ce746244dd26c5a6c84818b8b9149bf64f512cdc339277bbcb92a78bed4c06c9df181f4c485c6d5cdbd40f425a3be9658cd92f509840bb333d5e907",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "03605bdb019981718b986d0f07e834cb0d9deb8360ffb7f61df982345ef27a7479",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "c changed",
+      "proof": "c9c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "s changed",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04146",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "c and s swapped",
+      "proof": "02bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d821",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "c = n",
+      "proof": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd036414102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "s = n",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d821fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "all-zero proof",
+      "proof": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "commitment R is the identity",
+      "proof": "0000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000000f",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "R is the identity and c is the challenge over its SEC1 encoding 00",
+      "proof": "deccf04d4de6b5cf9551a7c405e87d332b74bb51b63a4c6ede40bdf34f063f664647b9c7304205065922d416295545131f5329e6420aa8240d6bd95051c97d0a",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "024dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidSignature"
+    },
+    {
+      "name": "no curve point has x = 5",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "020000000000000000000000000000000000000000000000000000000000000005",
+      "verdict": "InvalidRequest"
+    },
+    {
+      "name": "x not below p",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "verdict": "InvalidRequest"
+    },
+    {
+      "name": "uncompressed prefix 04 in 33 bytes",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "044dea4edb15bb1fa9fac786bc72e14aba4fd0ac6a168e20f77d5334c927ba5317",
+      "verdict": "InvalidRequest"
+    },
+    {
+      "name": "all-zero point",
+      "proof": "c8c77ae531a78652de4400c0e915290afe945fd65488801bb78ff8daf608d82102bd3555d56f4255f7f41d2a344c701f983c576ed82357de0163c01f43e04147",
+      "root_id": "3f9dcd77590b8265629ce9a5ffd556fdee398bde44127317c9d0366680258749",
+      "user_point": "000000000000000000000000000000000000000000000000000000000000000000",
+      "verdict": "InvalidRequest"
+    }
+  ]
+}
