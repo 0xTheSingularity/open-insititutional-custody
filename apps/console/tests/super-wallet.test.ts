@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
-import { settleApproval, settleRotation, type LocalWallet } from "../src/components/super-wallet/device";
+import { settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
+import { page, relay } from "../src/components/super-wallet/session-relay";
 import {
   canManageSuperWallet,
   canReplaceApprovalPasskey,
@@ -69,6 +70,68 @@ test("a pending approval passkey settles against the registered key", () => {
   }
   const plain: LocalWallet = { ...local, pendingApproval: null };
   assert.equal(settleApproval(plain, "0x04bb"), plain);
+});
+
+test("a saved enrollment is kept until the root is enrolled, so a lost reply is resent", () => {
+  const body = { network_key_id: "k", registration: { root_id: ROOT } };
+  const local: LocalWallet = { root: ROOT, pendingRegistration: body, factor: { kind: "passkey", credentialId: "p" }, approvalCredentialId: "p", address: null };
+  // Not enrolled yet (the POST failed or its reply was lost before it landed): kept as is.
+  assert.equal(settleRegistration(local, false), local);
+  // Enrolled: the body is dropped, everything else stays.
+  const settled = settleRegistration(local, true);
+  assert.deepEqual(settled, { ...local, pendingRegistration: null });
+  const plain: LocalWallet = { ...local, pendingRegistration: null };
+  assert.equal(settleRegistration(plain, true), plain);
+});
+
+test("a release reply whose POST failed is resent as computed, never released twice", async () => {
+  const posts: { path: string; body: unknown }[] = [];
+  let fail = true;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    posts.push({ path: url, body: JSON.parse(String(init.body)) });
+    if (fail) throw new TypeError("network down");
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  let releases = 0;
+  let freed = 0;
+  const session = {
+    open: () => "{}",
+    release: () => JSON.stringify({ released: { n: ++releases } }),
+    abort: () => '"aborted"',
+    free: () => void freed++,
+  } as DeviceSession;
+  try {
+    page.root = ROOT;
+    page.owner.set("s1", session);
+    const step = { session_id: "s1", kind: "release", raw: { session_id: "s1", step: { release: {} } } } as const;
+    // Another page's session: its release is not this page's to answer.
+    const foreign = { session_id: "s2", kind: "release", raw: { session_id: "s2" } } as const;
+    assert.match((await relay(ROOT, [step, foreign])) ?? "", /did not acknowledge/);
+    assert.equal(releases, 1);
+    fail = false;
+    assert.equal(await relay(ROOT, [step, foreign]), null);
+    // The same reply both times, from one release; nothing sent for s2.
+    assert.equal(releases, 1);
+    assert.deepEqual(posts.map((p) => p.body), [{ released: { n: 1 } }, { released: { n: 1 } }]);
+    assert.ok(posts.every((p) => p.path.endsWith("/sessions/s1")));
+    assert.equal(page.owner.size, 0);
+    assert.equal(page.replies.size, 0);
+    assert.equal(freed, 1);
+    assert.equal(page.results[0]?.outcome, "Signed");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a cached reply is dropped once its session leaves the list", async () => {
+  let freed = 0;
+  const session = { release: () => "{}", abort: () => '"aborted"', open: () => "{}", free: () => void freed++ } as DeviceSession;
+  page.root = ROOT;
+  page.owner.set("gone", session);
+  page.replies.set("gone", { kind: "release", reply: { released: {} } });
+  assert.equal(await relay(ROOT, []), null);
+  assert.deepEqual([page.owner.size, page.replies.size, freed], [0, 0, 1]);
 });
 
 test("the approval passkey is replaceable only after the share changed", () => {

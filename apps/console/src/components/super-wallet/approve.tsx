@@ -7,10 +7,11 @@
  * challenge is the step's statement (with the PRF salt when the passkey is
  * also the share factor), then `UserSecret.from_prf_output` →
  * `DeviceSession.open` → `opened_reply`. `release` and `abort` steps of
- * sessions opened on this page are answered automatically. Not audited;
+ * sessions opened on this page are answered automatically, also after the
+ * user leaves this tab ({@link useReleaseRelay} in the shell). Not audited;
  * never use with real funds.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Check, CircleSlash, PenLine, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -38,6 +39,7 @@ import {
   type UserSecret,
 } from "./device";
 import { Facts, LoadingCard, Outcome, Reason, StateCard, short, type WalletContext } from "./shared";
+import { freeAll, page, post, record, relay, retire, type Result } from "./session-relay";
 
 type Check = {
   session_id: string;
@@ -46,32 +48,6 @@ type Check = {
   payload: { message_or_digest: string; native_signing_context: string; required_key_id: string };
   validators: string[];
 };
-type Result = { session_id: string; outcome: "Signed" | "Refused" | "Aborted"; at: number; note?: string };
-
-// The page's device session for the current share (`point`, its user
-// point): new sessions open in it. `owner` maps each session this page
-// answered "open" for to the device session holding its nonces, so its
-// release still works after a rotation or recovery replaced `session`.
-// Release steps of any other session belong to another page and are left
-// unanswered, so a second Approve tab cannot refuse (and end) a session it
-// did not open. Every device session is freed once nothing uses it.
-const page: { root: string | null; session: DeviceSession | null; point: string | null; owner: Map<string, DeviceSession> } = {
-  root: null,
-  session: null,
-  point: null,
-  owner: new Map(),
-};
-/** Free `session` unless it is current or an opened session still needs it. */
-function retire(session: DeviceSession) {
-  if (session !== page.session && ![...page.owner.values()].includes(session)) session.free();
-}
-function freeAll() {
-  for (const session of new Set([page.session, ...page.owner.values()])) session?.free();
-  page.session = null;
-  page.point = null;
-  page.owner = new Map();
-}
-if (typeof window !== "undefined") window.addEventListener("pagehide", freeAll);
 
 /** The transfer amount and asset of an open step, where the materials say. */
 function transfer(raw: Record<string, unknown>): { amount: string; asset: string; to: string } | null {
@@ -100,22 +76,14 @@ const refused = (detail: string) => ({ refused: { error: { code: "APPROVAL_REQUI
 export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
   const [steps, setSteps] = useState<SessionStep[] | null>(null);
   const [checks, setChecks] = useState<Record<string, Check | { error: string }>>({});
-  const [results, setResults] = useState<Result[]>([]);
+  const [results, setResults] = useState<Result[]>(() => (page.root === user.root_id ? page.results : []));
   const [state, setState] = useState<Unavailable | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const answering = useRef(new Set<string>());
   const root = user.root_id;
   const viewJson = JSON.stringify(user.view);
 
-  const record = (r: Omit<Result, "at">) =>
-    setResults((list) => [{ ...r, at: Date.now() }, ...list.filter((x) => x.session_id !== r.session_id)].slice(0, 20));
-
-  const answer = useCallback(
-    async (id: string, reply: unknown) =>
-      walletRequest(`users/${root}/sessions/${encodeURIComponent(id)}`, { method: "POST", body: reply }),
-    [root],
-  );
+  const answer = useCallback(async (id: string, reply: unknown) => post(root, id, reply), [root]);
 
   const poll = useCallback(async () => {
     if (!ctx.canRelay) return;
@@ -127,59 +95,26 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
         freeAll();
         page.root = root;
       }
-      const device = list.length ? await loadDevice() : null;
+      const device = list.some((s) => s.kind === "open") ? await loadDevice() : null;
       for (const step of list) {
-        if (answering.current.has(step.session_id)) continue;
-        if (step.kind === "open") {
-          setChecks((c) => {
-            if (c[step.session_id]) return c;
-            try {
-              return { ...c, [step.session_id]: JSON.parse(device!.inspect_open(viewJson, JSON.stringify(step.raw))) as Check };
-            } catch (e) {
-              return { ...c, [step.session_id]: { error: deviceError(e).message } };
-            }
-          });
-          continue;
-        }
-        // Another page opened this session: its release is that page's to answer.
-        const owner = page.owner.get(step.session_id);
-        if (step.kind !== "abort" && !owner) continue;
-        // Release and abort steps are answered without asking again.
-        answering.current.add(step.session_id);
-        try {
-          if (step.kind === "abort") {
-            const reply = owner ? JSON.parse(owner.abort(step.session_id)) : "aborted";
-            page.owner.delete(step.session_id);
-            if (owner) retire(owner);
-            await answer(step.session_id, reply);
-            record({ session_id: step.session_id, outcome: "Aborted" });
-          } else if (owner) {
-            let reply: unknown;
-            try {
-              reply = JSON.parse(owner.release(JSON.stringify(step.raw)));
-            } catch (e) {
-              const err = deviceError(e);
-              reply = { refused: { error: { code: err.code, detail: err.message } } };
-            }
-            page.owner.delete(step.session_id);
-            retire(owner);
-            await answer(step.session_id, reply);
-            record({
-              session_id: step.session_id,
-              outcome: (reply as { released?: unknown }).released ? "Signed" : "Refused",
-            });
+        if (step.kind !== "open" || page.answering.has(step.session_id)) continue;
+        setChecks((c) => {
+          if (c[step.session_id]) return c;
+          try {
+            return { ...c, [step.session_id]: JSON.parse(device!.inspect_open(viewJson, JSON.stringify(step.raw))) as Check };
+          } catch (e) {
+            return { ...c, [step.session_id]: { error: deviceError(e).message } };
           }
-        } catch (e) {
-          setError(e instanceof Error ? e.message : deviceError(e).message);
-        } finally {
-          answering.current.delete(step.session_id);
-        }
+        });
       }
+      const failed = await relay(root, list);
+      setResults(page.results);
+      if (failed) setError(failed);
     } catch (e) {
       setState(unavailable(e));
       setError(e instanceof Error ? e.message : "");
     }
-  }, [ctx.canRelay, root, viewJson, answer]);
+  }, [ctx.canRelay, root, viewJson]);
 
   useEffect(() => {
     void poll();
@@ -192,7 +127,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
     const local = ctx.local;
     setWorking(step.session_id);
     setError("");
-    answering.current.add(step.session_id);
+    page.answering.add(step.session_id);
     let secret: UserSecret | null = null;
     try {
       const device: DeviceModule = await loadDevice();
@@ -246,21 +181,22 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       setError(e instanceof Error && !(e instanceof DOMException) ? e.message : err.message);
     } finally {
       secret?.free();
-      answering.current.delete(step.session_id);
+      page.answering.delete(step.session_id);
       setWorking(null);
     }
   }
 
   async function decline(step: SessionStep) {
     setWorking(step.session_id);
-    answering.current.add(step.session_id);
+    page.answering.add(step.session_id);
     try {
       await answer(step.session_id, refused("The user declined this signature."));
       record({ session_id: step.session_id, outcome: "Refused", note: "Declined" });
+      setResults(page.results);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      answering.current.delete(step.session_id);
+      page.answering.delete(step.session_id);
       setWorking(null);
     }
   }

@@ -14,7 +14,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { CircleAlert, Info } from "lucide-react";
+import { CircleAlert, Info, KeyRound, Wallet } from "lucide-react";
 import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -38,9 +38,22 @@ import {
   walletTab,
 } from "@/lib/super-wallet";
 import { cn } from "@/lib/utils";
-import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, settleApproval, settleRotation, type LocalWallet } from "./device";
+import {
+  deviceError,
+  loadDevice,
+  loadLocalWallet,
+  saveLocalWallet,
+  secretFromPasskey,
+  secretFromWallet,
+  settleApproval,
+  settleRegistration,
+  settleRotation,
+  using,
+  type LocalWallet,
+} from "./device";
 import { EnrollTab } from "./enroll";
 import { ApproveTab } from "./approve";
+import { useReleaseRelay } from "./session-relay";
 import { BackupTab, DelayAlerts, EscrowTab, RotateTab } from "./lifecycle";
 import { AgentTab } from "./agent";
 import { EnrollLink, LoadingCard, StateCard, type WalletContext, type WalletNetwork } from "./shared";
@@ -106,7 +119,10 @@ export function SuperWalletView({
           setUser(enrolled);
           const stored = loadLocalWallet();
           if (stored?.root === root) {
-            const settled = settleApproval(settleRotation(stored, enrolled.view), enrolled.passkey?.public_key_sec1);
+            const settled = settleApproval(
+              settleRotation(settleRegistration(stored, true), enrolled.view),
+              enrolled.passkey?.public_key_sec1,
+            );
             if (settled !== stored) setLocal(settled);
           }
         } catch (e) {
@@ -212,6 +228,10 @@ export function SuperWalletView({
     reload,
   };
 
+  // Sessions this page opened still need their release answered after the
+  // user leaves the Approve tab (which runs its own poll).
+  useReleaseRelay(user?.root_id ?? null, ctx.canRelay && !demo && tab !== "approve");
+
   let body: React.ReactNode;
   if (demo) body = <StateCard kind="sample" />;
   else if (!localRead || (state === "loading" && (root || tab === "")))
@@ -227,7 +247,7 @@ export function SuperWalletView({
       </StateCard>
     );
   else if (tab === "") body = <EnrollTab ctx={ctx} />;
-  else if (!root || !user) body = <NoWallet onOpen={(r) => setLocal({ root: r, factor: { kind: "passkey", credentialId: "" }, approvalCredentialId: null, address: null })} />;
+  else if (!root || !user) body = <NoWallet ctx={ctx} />;
   else if (tab === "approve") body = <ApproveTab ctx={ctx} user={user} />;
   else if (tab === "rotate") body = <RotateTab ctx={ctx} user={user} />;
   else if (tab === "backup") body = <BackupTab ctx={ctx} user={user} />;
@@ -290,10 +310,40 @@ export function SuperWalletView({
   );
 }
 
-/** No wallet share on this browser: enroll one, or open one by root id. */
-function NoWallet({ onOpen }: { onOpen: (root: string) => void }) {
+/**
+ * No wallet share on this browser: enroll one, or open one by root id. To
+ * open, the user picks the factor that holds the share (a passkey or a
+ * Solana wallet); it derives the share once, and the browser records that
+ * factor only when the share's user point matches the custody record, so
+ * later screens prompt the identity that actually answered.
+ */
+function NoWallet({ ctx }: { ctx: WalletContext }) {
   const [value, setValue] = useState("");
-  const valid = isRootId(value.trim());
+  const root = value.trim();
+  const valid = isRootId(root);
+  const open = (kind: "passkey" | "wallet") =>
+    void ctx.run(async (device) => {
+      const enrolled = readEnrolled(await walletRequest(`users/${root}`));
+      const derived =
+        kind === "passkey"
+          ? await secretFromPasskey(device, root, null).then((p) => ({
+              secret: p.secret,
+              factor: { kind: "passkey", credentialId: p.credentialId } as LocalWallet["factor"],
+            }))
+          : await secretFromWallet(device, root, ctx.network?.networkId ?? "solana").then((w) => ({
+              secret: w.secret,
+              factor: { kind: "wallet", wallet: w.wallet } as LocalWallet["factor"],
+            }));
+      const point = await using([derived.secret], () => derived.secret.user_point());
+      if (point !== enrolled.view.user_point)
+        throw new Error(
+          kind === "passkey"
+            ? "This passkey does not hold the share for this wallet. Pick the passkey that holds it now."
+            : "This wallet does not hold the share for this wallet. Connect the wallet that holds it now.",
+        );
+      ctx.setLocal({ root, factor: derived.factor, approvalCredentialId: null, address: null });
+      return "Wallet opened on this browser.";
+    });
   return (
     <StateCard kind="empty">
       <div className="flex w-full flex-col gap-4">
@@ -304,7 +354,7 @@ function NoWallet({ onOpen }: { onOpen: (root: string) => void }) {
           className="flex flex-wrap items-end gap-3"
           onSubmit={(event) => {
             event.preventDefault();
-            if (valid) onOpen(value.trim());
+            if (valid) open("passkey");
           }}
         >
           <div className="grid min-w-0 flex-1 gap-2">
@@ -319,10 +369,18 @@ function NoWallet({ onOpen }: { onOpen: (root: string) => void }) {
               aria-invalid={value !== "" && !valid}
             />
           </div>
-          <Button type="submit" variant="outline" disabled={!valid}>
-            Open wallet
+          <Button type="submit" variant="outline" disabled={!valid || ctx.busy}>
+            <KeyRound aria-hidden="true" />
+            Open with passkey
+          </Button>
+          <Button type="button" variant="outline" disabled={!valid || ctx.busy} onClick={() => open("wallet")}>
+            <Wallet aria-hidden="true" />
+            Open with wallet
           </Button>
         </form>
+        <p className="text-xs text-muted-foreground">
+          Use the passkey or wallet that holds your share now. It derives the share once to check it.
+        </p>
       </div>
     </StateCard>
   );

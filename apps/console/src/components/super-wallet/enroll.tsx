@@ -190,6 +190,31 @@ function Toggle({
   );
 }
 
+/**
+ * Send `local`'s saved `POST users` body, then register the approval
+ * passkey and enroll the Solana wallet. Every request is idempotent, so a
+ * run whose reply was lost can be repeated with the same `local`.
+ */
+async function finishEnrollment(ctx: WalletContext, local: LocalWallet, setStep: (step: string) => void) {
+  setStep("Registering your share with the validators");
+  await walletRequest("users", { method: "POST", body: local.pendingRegistration });
+  const registered: LocalWallet = { ...local, pendingRegistration: null };
+  ctx.setLocal(registered);
+  if (!registered.approvalCredentialId || !registered.approvalPublicKeySec1)
+    return "Your share is registered. Register an approval passkey next.";
+  setStep("Registering your approval passkey");
+  await walletRequest(`users/${local.root}/passkeys`, {
+    method: "POST",
+    body: { public_key_sec1: registered.approvalPublicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin] },
+  });
+  setStep("Enrolling your Solana wallet");
+  const reply = (await walletRequest(`users/${local.root}/wallet`, { method: "POST" })) as {
+    wallet?: { address_display?: string };
+  };
+  ctx.setLocal({ ...registered, address: reply.wallet?.address_display ?? null });
+  return "Your wallet share is ready. It stays on this device; the validators hold the other half.";
+}
+
 const randomLabel = () =>
   `passkey-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 
@@ -287,10 +312,11 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
         }
         body.registration = JSON.parse(primary.register());
       });
-      setStep("Registering your share with the validators");
-      await walletRequest("users", { method: "POST", body });
+      // Save the request before sending it: if the reply is lost, the
+      // next load still knows this share and resends the same body.
       const local: LocalWallet = {
         root: root!,
+        pendingRegistration: body,
         factor: factor!,
         approvalCredentialId: approval!.credentialId,
         approvalPublicKeySec1: approval!.publicKeySec1,
@@ -298,20 +324,40 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
         backup: backupFactor,
       };
       ctx.setLocal(local);
-      setStep("Registering your approval passkey");
-      await walletRequest(`users/${root!}/passkeys`, {
-        method: "POST",
-        body: { public_key_sec1: approval!.publicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin] },
-      });
-      setStep("Enrolling your Solana wallet");
-      const reply = (await walletRequest(`users/${root!}/wallet`, { method: "POST" })) as {
-        wallet?: { address_display?: string };
-      };
-      ctx.setLocal({ ...local, address: reply.wallet?.address_display ?? null });
-      setStep("");
-      return "Your wallet share is ready. It stays on this device; the validators hold the other half.";
+      return finishEnrollment(ctx, local, setStep);
     }).finally(() => setStep(""));
   }
+
+  const pending = ctx.local?.pendingRegistration ? ctx.local : null;
+  if (pending)
+    return (
+      <Card>
+        <CardHeader>
+          <KeyRound className="size-5 text-muted-foreground" aria-hidden="true" />
+          <CardTitle>
+            <h2>Finish enrolling</h2>
+          </CardTitle>
+          <CardDescription>
+            This browser created a share for root {pending.root.slice(0, 8)}… but did not hear back from the
+            custody service. Sending the same registration again is safe.
+          </CardDescription>
+        </CardHeader>
+        <CardFooter className="flex flex-col items-start gap-3">
+          <Button
+            disabled={ctx.busy || Boolean(manageReason(ctx))}
+            onClick={() => void ctx.run(() => finishEnrollment(ctx, pending, setStep)).finally(() => setStep(""))}
+          >
+            Send the registration again
+          </Button>
+          {step && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {step}…
+            </p>
+          )}
+          {manageReason(ctx) && <Reason>{manageReason(ctx)}</Reason>}
+        </CardFooter>
+      </Card>
+    );
 
   const disabled = ctx.busy || Boolean(blocked) || Boolean(escrowError);
   return (

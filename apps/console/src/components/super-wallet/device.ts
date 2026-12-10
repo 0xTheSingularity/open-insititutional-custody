@@ -291,10 +291,16 @@ export async function secretFromWallet(
 }
 
 /** What this browser remembers about one wallet share: public facts only
- * (root id, which factor derives the share, credential ids). Never the
- * share, a PRF output or a signature. */
+ * (root id, which factor derives the share, credential ids) and, while
+ * enrollment is unconfirmed, the `POST users` body it sends. Never the
+ * share, a PRF output or a factor's signature. */
 export type LocalWallet = {
   root: string;
+  /** The `POST users` body (registration proof and sealed deals, all meant
+   * for the custody service), saved before it is sent and kept until the
+   * custody service has the root ({@link settleRegistration}), so a lost
+   * reply is resent with the same body. */
+  pendingRegistration?: Record<string, unknown> | null;
   factor: { kind: "passkey"; credentialId: string } | { kind: "wallet"; wallet: string };
   /** The passkey registered with the custody service for approvals. */
   approvalCredentialId: string | null;
@@ -329,6 +335,18 @@ export function settleRotation(local: LocalWallet, view: { user_point: string; p
     return { ...local, factor: local.pendingFactor, pendingFactor: null, pendingPoint: null };
   if (view.pending_rotation?.new_user_point === local.pendingPoint) return local;
   return { ...local, pendingFactor: null, pendingPoint: null };
+}
+
+/**
+ * `local` with its saved enrollment settled against the custody service:
+ * kept while the root is not enrolled (`enrolled` false), so the same body
+ * can be resent (`POST users` returns the stored record for a repeated
+ * registration), and dropped once the root is enrolled. Returns `local`
+ * itself when nothing changes.
+ */
+export function settleRegistration(local: LocalWallet, enrolled: boolean): LocalWallet {
+  if (!local.pendingRegistration || !enrolled) return local;
+  return { ...local, pendingRegistration: null };
 }
 
 /**
