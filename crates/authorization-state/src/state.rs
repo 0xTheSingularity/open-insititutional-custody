@@ -170,7 +170,7 @@ impl ReservationState {
 }
 
 /// How a reservation's exposure combines with its family siblings (§5.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExposureClaimMode {
     /// Summed with every other reservation.
@@ -178,6 +178,67 @@ pub enum ExposureClaimMode {
     /// Same-family candidates claiming this exact EVM (sender, nonce) can
     /// never both execute; the group is charged its maximum, not its sum.
     MutuallyExclusiveWithFamily { resource: NativeResource },
+    /// Same-family Bitcoin candidates spending exactly this set of UTXOs
+    /// (sorted): each spends every input of the others, so the chain
+    /// confirms at most one of them (a BIP-125 fee bump). The group is
+    /// charged its maximum. A same-family candidate over another input set
+    /// is not exclusive with them, so it is refused while one may be
+    /// issued (the operation-level once-only rule).
+    MutuallyExclusiveInputSet { inputs: Vec<NativeResource> },
+}
+
+impl ExposureClaimMode {
+    /// The mode of a reservation claiming `resources`: exactly one EVM
+    /// nonce is [`Self::MutuallyExclusiveWithFamily`], a non-empty set of
+    /// only Bitcoin UTXOs is [`Self::MutuallyExclusiveInputSet`] (sorted,
+    /// without duplicates), anything else is [`Self::Additive`].
+    ///
+    /// The authority derives the mode from a reservation's claims each time
+    /// it compares siblings, so reservations persisted before a mode
+    /// existed (Bitcoin claims stored as `Additive`) group the same way as
+    /// new ones.
+    pub fn for_resources(resources: &[NativeResource]) -> ExposureClaimMode {
+        let set: BTreeSet<&NativeResource> = resources.iter().collect();
+        let evm: Vec<&NativeResource> = set.iter().copied().filter(|r| matches!(r, NativeResource::EvmNonce { .. })).collect();
+        match evm.as_slice() {
+            [only] => ExposureClaimMode::MutuallyExclusiveWithFamily { resource: (*only).clone() },
+            [] if !set.is_empty() && set.iter().all(|r| matches!(r, NativeResource::BitcoinUtxo { .. })) => {
+                ExposureClaimMode::MutuallyExclusiveInputSet { inputs: set.into_iter().cloned().collect() }
+            }
+            _ => ExposureClaimMode::Additive,
+        }
+    }
+
+    /// The mode to store in a new reservation record: [`Self::for_resources`],
+    /// except that a Bitcoin input set is stored as [`Self::Additive`]. The
+    /// authority reads the mode through
+    /// [`ReservationRecord::effective_claim_mode`], which derives it from
+    /// the claims, so nothing changes for this binary, and a binary from
+    /// before [`Self::MutuallyExclusiveInputSet`] can still open the
+    /// snapshot after a rollback.
+    ///
+    /// Verify: `cargo test --locked -p oic-authorization-state --test authority rbf_`
+    pub fn stored_for_resources(resources: &[NativeResource]) -> ExposureClaimMode {
+        match Self::for_resources(resources) {
+            ExposureClaimMode::MutuallyExclusiveInputSet { .. } => ExposureClaimMode::Additive,
+            mode => mode,
+        }
+    }
+
+    /// Whether two reservations of one operation family can never both
+    /// execute on chain: the same exclusive claim on both sides.
+    pub fn excludes(&self, other: &ExposureClaimMode) -> bool {
+        *self != ExposureClaimMode::Additive && self == other
+    }
+}
+
+impl ReservationRecord {
+    /// The claim mode derived from this reservation's claims (see
+    /// [`ExposureClaimMode::for_resources`]); use it instead of the stored
+    /// `claim_mode`, which records the mode at reserve time.
+    pub fn effective_claim_mode(&self) -> ExposureClaimMode {
+        ExposureClaimMode::for_resources(&self.reservation.claims.resources)
+    }
 }
 
 /// Everything the authority keeps about one reservation. Read it with
@@ -351,14 +412,15 @@ pub fn claim_charge(claims: &ResourceClaims, budget: &BudgetKey) -> Option<Amoun
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupKey<'a> {
-    Exclusive(&'a OperationFamilyId, &'a NativeResource),
+    Exclusive(&'a OperationFamilyId, ExposureClaimMode),
     Single(&'a ReservationId),
 }
 
 impl AuthorityState {
     /// Outstanding potential debits for (vault, budget) from every active
     /// reservation. Never expires by time. Provably mutually exclusive
-    /// same-family EVM nonce replacements are charged their maximum; all
+    /// same-family replacements (one EVM nonce, or one Bitcoin input set)
+    /// are charged their maximum; all
     /// other reservations are summed. `None` on overflow.
     pub fn outstanding(&self, vault_id: &VaultId, budget: &BudgetKey) -> Option<Amount> {
         let mut groups: BTreeMap<GroupKey<'_>, Amount> = BTreeMap::new();
@@ -367,9 +429,9 @@ impl AuthorityState {
                 continue;
             }
             let charge = claim_charge(&rec.reservation.claims, budget)?;
-            let key = match &rec.claim_mode {
-                ExposureClaimMode::MutuallyExclusiveWithFamily { resource } => GroupKey::Exclusive(&rec.reservation.operation_family_id, resource),
+            let key = match rec.effective_claim_mode() {
                 ExposureClaimMode::Additive => GroupKey::Single(id),
+                exclusive => GroupKey::Exclusive(&rec.reservation.operation_family_id, exclusive),
             };
             let slot = groups.entry(key).or_insert(Amount::ZERO);
             *slot = (*slot).max(charge);

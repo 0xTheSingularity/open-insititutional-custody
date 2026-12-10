@@ -28,7 +28,8 @@ X_u = A_u + X_net + tau_u*G
 - `a_u` is held only by the user.
 - `x_net` is shared t-of-n by the validators. Each scheme has its own
   network key.
-- `tau_u` is public.
+- `tau_u` is public: a hash of the root id and of the `A_u` of the first
+  registration (`SW/tweak/v2`, findings section 5).
 
 The user plus exactly `t` validators sign. The validators alone cannot
 sign, and neither can the user alone. The design follows
@@ -50,9 +51,12 @@ The calls run end to end in
    wallet signs `M(W)` twice, or a passkey gives a PRF output. Then compute
    `root_id = RootId::from_canonical_address(address)` and
    `key = UserShareKey::derive(scheme, &root_id, &secret)`. The same secret
-   always gives the same key, and so the same address. The curve id `c` in
-   the derivation is `secp256k1/keccak256` or `secp256k1/sha256d`, so the
-   two schemes get different shares.
+   always gives the same key, and so the same address. The share, the
+   public tweak and the registration proof come from `oic-user-share`
+   (`oic_user_share::secp256k1`), which links no signing backend. Their
+   curve id is `secp256k1` for both schemes, so the two schemes use one
+   share `a_u` and one point `A_u`. Each scheme has its own network key, so
+   `X_u` still differs between the schemes.
 3. **Registration.** Send `key.register(&root_id, rng)` to every
    validator's `register_user(&net_key_id, &registration)`. A Schnorr proof
    of knowledge refuses rogue points. Every validator returns the same

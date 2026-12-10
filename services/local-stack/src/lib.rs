@@ -276,6 +276,13 @@ impl Stack {
             clock.clone(),
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
+        let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment_id.clone())?);
+        // A token enrolled through `POST /v1/assets/proposals` produced a
+        // newer admin-signed enrollment; the signers check its quorum again.
+        let enrolled = match api_store.material_enrollment()? {
+            Some(e) if e.enrollment_epoch > p.material_enrollment.enrollment_epoch => e,
+            _ => p.material_enrollment.clone(),
+        };
         let roots = TrustRoots {
             authority_key_id: authority_key_id(),
             authority_pubkey: authority.verifying_key(),
@@ -284,7 +291,7 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             accepted_verifier_builds: builds(),
             chain_profiles: p.profiles.clone(),
-            enrolled_materials: Some(p.material_enrollment.clone()),
+            enrolled_materials: Some(enrolled),
             max_clock_skew_seconds: 30,
         };
         let adapter_list = adapters_for(p.network);
@@ -550,11 +557,7 @@ impl Stack {
         })
         .collect();
         let api = Arc::new(Api {
-            store: Arc::new(ApiStore::open(
-                state.join("api.sqlite"),
-                inst(),
-                environment_id.clone(),
-            )?),
+            store: api_store,
             coordinator,
             broadcaster: Arc::new(broadcaster),
             reconciler,
@@ -563,8 +566,10 @@ impl Stack {
             approvers: approver_credentials(&p)?,
             clock,
             users: None,
+            tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
         });
+        api.install_material_enrollment(&p.material_enrollment)?;
         protect_files(state)?;
         let stack = Arc::new(Self {
             api,
@@ -591,13 +596,17 @@ impl Stack {
     }
     /// Authenticated HTTP read model. It contains no bearer, sealing key,
     /// signing share, approver private key, or optimistic local custody truth.
+    /// `policy` is the policy in force now: the provisioned one until an
+    /// admin-quorum policy proposal activates, then that one, so a console
+    /// policy editor builds on the current rules.
     pub fn catalog(&self) -> Value {
         let p = &self.provisioned;
         let backend_limits = match p.network {
             NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
-        json!({"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":p.policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits})
+        let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
+        json!({"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits})
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {
