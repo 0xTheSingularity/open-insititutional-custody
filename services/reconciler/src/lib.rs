@@ -377,16 +377,22 @@ impl Reconciler {
     ///
     /// Enroll every address first: enrolling another address later makes
     /// `sync` rescan from genesis, which a pruned public node refuses. Refused
-    /// (`InvalidRequest`) once the profile has scanned blocks, or above the
-    /// source's finalized height. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
+    /// (`InvalidRequest`) once the profile has scanned blocks, above the
+    /// source's finalized height, and for an EVM profile, whose allowance
+    /// inventory needs every `Approval` log from genesis. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
     /// in `tests/bitcoin_xrpl.rs`.
     ///
     /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl xrpl_sync_starts_at_an_anchor`
     pub fn start_at(&self, source: &dyn BlockSource, height: u64) -> OicResult<IndexCursor> {
+        let profile = source.profile();
+        if profile.adapter_id.as_str() == oic_adapter_evm::ADAPTER_ID {
+            return Err(OicError::invalid_request(
+                "an EVM profile scans from genesis: its allowance inventory is complete only with every Approval log",
+            ));
+        }
         if height > source.finalized().height {
             return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
         }
-        let profile = source.profile();
         let block = source.block(height)?;
         let now = source.now();
         self.store.transact(|s| {
@@ -420,6 +426,12 @@ impl Reconciler {
         let profile = source.profile();
         let head = source.head();
         let finality = source.finalized();
+        // A live client reports an empty hash when it cannot read its head;
+        // treating that as height 0 would look like a rewind and reverse
+        // canonical movements.
+        if head.hash.is_empty() || finality.hash.is_empty() {
+            return Err(OicError::stale_evidence("source head or finality is unavailable; retry"));
+        }
         let now = source.now();
         self.store.transact(|s| {
             let previous = s
@@ -550,9 +562,14 @@ impl Reconciler {
             if final_now.height < finality.height || (final_now.height == finality.height && final_now.hash != finality.hash) {
                 return Err(OicError::stale_evidence("chain changed during scan; retry"));
             }
-            if start <= end {
-                let recorded = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&end)).cloned();
-                if Some(source.block(end)?.state.hash) != recorded {
+            // Check the block scanned last in this run and the retained tip,
+            // which an empty range or a backfill below the tip leaves unchecked.
+            let retained = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.last_key_value()).map(|(h, _)| *h);
+            let mut checks: Vec<u64> = (start <= end).then_some(end).into_iter().chain(retained).collect();
+            checks.dedup();
+            for height in checks {
+                let recorded = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&height)).cloned();
+                if Some(source.block(height)?.state.hash) != recorded {
                     return Err(OicError::stale_evidence("chain changed during scan; retry"));
                 }
             }

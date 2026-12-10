@@ -32,7 +32,7 @@ use oic_crypto_provider_frost_ed25519::{build_signing_package, run_dkg, FrostEd2
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
 use oic_service_broadcaster::{Broadcaster, ChainClient, Commitment, MemorySubmissionStore};
-use oic_service_chain_rpc::xrpl::{ledger_effects, XrplNetwork, XrplRpcClient, XrplRpcConfig};
+use oic_service_chain_rpc::xrpl::{charged_fee, ledger_effects, XrplNetwork, XrplRpcClient, XrplRpcConfig};
 use oic_service_reconciler::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -168,6 +168,7 @@ fn xrpl_ledger_effects_match_the_simulator_source() {
             account_root(&maker, 43_000_000, 42_999_990),
         ] },
     });
+    assert_eq!(charged_fee(&insuff).unwrap(), 50, "the tx: evidence item settles the same charge");
     let more = ledger_effects(&[insuff, amm_create]).unwrap();
     assert_eq!(
         more.iter().map(|e| (e.index, e.address.as_slice().to_vec(), e.kind.clone(), e.amount.0)).collect::<Vec<_>>(),

@@ -1963,6 +1963,10 @@ fn allowance_inventory_follows_approval_logs() {
     approve([0x51; 20], [0xff; 32]);
     approve([0x52; 20], amount);
     approve([0x51; 20], [0; 32]); // revoke the first
+    // An anchor would skip the approvals above and report an inventory that
+    // is complete only after it: EVM profiles always scan from genesis.
+    let refused = r.start_at(&source, 0).unwrap_err();
+    assert!(refused.code == ErrorCode::InvalidRequest && refused.detail.contains("Approval"), "{refused:?}");
     r.sync(&source).unwrap();
     let inv = r.allowance_inventory(&profile, &owner).unwrap();
     assert_eq!(inv.as_of_height, evm.sim.head().height);
