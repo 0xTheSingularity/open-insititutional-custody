@@ -181,7 +181,10 @@ export function proposeAdminChange(db: DatabaseSync, actor: Principal, body: Rec
  * Open the console admin quorum for a custody configuration proposal (a
  * token or policy change), with the proposer's approval. Requires
  * `config.request`. Every active admin may vote; the proposer cannot
- * approve again. When the quorum is met, {@link custodyQuorumMet} lets the
+ * approve again. Unlike a role change it never shrinks to the number of
+ * admins: it always needs {@link ADMIN_QUORUM} distinct admins, so one
+ * account alone can never sign custody configuration (callers check
+ * {@link custodyVoters} before proposing upstream). When the quorum is met, {@link custodyQuorumMet} lets the
  * custody bridge sign the proposal. Repeating it for the same proposal
  * returns the open change.
  */
@@ -198,7 +201,7 @@ export function proposeCustodyChange(db: DatabaseSync, actor: Principal, proposa
     action,
     summary: summary.slice(0, 160),
     status: "pending",
-    required: Math.max(1, Math.min(ADMIN_QUORUM, eligible.length)),
+    required: ADMIN_QUORUM,
     approvals: [{ user_id: actor.user_id, at: now() }],
     proposed_by: actor.user_id,
     created_at: now(),
@@ -209,6 +212,11 @@ export function proposeCustodyChange(db: DatabaseSync, actor: Principal, proposa
   save(db, change);
   audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; custody ${proposalId}; needs ${change.required} of ${eligible.length} admins`);
   return liveApprovals(db, change) >= change.required ? apply(db, actor, change) : change;
+}
+
+/** How many active admins may vote on a custody change. */
+export function custodyVoters(db: DatabaseSync): number {
+  return voters(db, { kind: "custody", proposal_id: "" }).length;
 }
 
 /** Whether the console admin quorum approved custody proposal `proposalId`. */

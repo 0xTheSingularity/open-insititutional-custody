@@ -936,6 +936,10 @@ function TransferDetail({
   onAction: (action: "submit" | "cancel" | "refresh") => void;
 }) {
   const { intent, built } = record;
+  // Network fees are paid in the native coin, also for a token transfer.
+  const native = panel.catalog.assets.find(
+    (a) => a.network_id === built.package.asset.network_id && a.asset === "native",
+  );
   const required = requiredApprovals(record);
   const canDispatch =
     record.dispatch === "ready" &&
@@ -1045,10 +1049,17 @@ function TransferDetail({
             <div>
               <dt className="text-muted-foreground">Maximum network fee</dt>
               <dd className="mt-2">
-                <Amount
-                  units={intent.constraints.max_network_fee_base_units}
-                  asset={built.package.asset}
-                />
+                {native ? (
+                  <Amount
+                    units={intent.constraints.max_network_fee_base_units}
+                    asset={native}
+                  />
+                ) : (
+                  <span className="font-mono text-sm">
+                    {intent.constraints.max_network_fee_base_units} native base
+                    units
+                  </span>
+                )}
               </dd>
               <p className="mt-1 text-xs text-muted-foreground">
                 Ceiling, not actual fee or a guarantee of feasibility.

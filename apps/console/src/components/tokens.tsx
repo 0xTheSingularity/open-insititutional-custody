@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Coins, Plus, Search, Send, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -351,7 +351,10 @@ function AddToken({
   );
   const [network, setNetwork] = useState(networks[0]?.network_id ?? "");
   const [address, setAddress] = useState("");
-  const [found, setFound] = useState<TokenLookup | null>(null);
+  // The chain facts and the exact network and address they were read for;
+  // proposing sends that address, never a later edit.
+  const [found, setFound] = useState<(TokenLookup & { network: string; address: string }) | null>(null);
+  const request = useRef(0);
   const [assetId, setAssetId] = useState("");
   const [symbol, setSymbol] = useState("");
   const [busy, setBusy] = useState(false);
@@ -364,6 +367,8 @@ function AddToken({
   const sendable = found?.facts.behavior === "standard" && !found.enrolled_as;
 
   async function lookup() {
+    const asked = { network, address: address.trim() };
+    const id = ++request.current;
     setBusy(true);
     setError("");
     setFound(null);
@@ -372,10 +377,12 @@ function AddToken({
       const read = readTokenLookup(
         await custodyRequest("assets/lookup", {
           method: "POST",
-          body: { network_id: network, address: address.trim() },
+          body: { network_id: asked.network, address: asked.address },
         }),
       );
-      setFound(read);
+      // A newer lookup, or an edit, superseded this one.
+      if (id !== request.current) return;
+      setFound({ ...read, ...asked });
       setSymbol("");
       const suggested = (read.facts.symbol ?? "")
         .toLowerCase()
@@ -386,9 +393,9 @@ function AddToken({
           : "",
       );
     } catch (e) {
-      setError((e as Error).message);
+      if (id === request.current) setError((e as Error).message);
     } finally {
-      setBusy(false);
+      if (id === request.current) setBusy(false);
     }
   }
 
@@ -400,8 +407,8 @@ function AddToken({
       const reply = (await custodyRequest("assets/proposals", {
         method: "POST",
         body: {
-          network_id: network,
-          address: address.trim(),
+          network_id: found.network,
+          address: found.address,
           asset_id: assetId.trim(),
           ...(found.facts.symbol ? {} : { symbol: symbol.trim() }),
         },
@@ -461,6 +468,7 @@ function AddToken({
                     value={network}
                     disabled={disabled || busy}
                     onValueChange={(v) => {
+                      request.current++;
                       setNetwork(v);
                       setFound(null);
                     }}
@@ -485,7 +493,9 @@ function AddToken({
                     id="token-address"
                     className="h-11 font-mono text-sm"
                     value={address}
+                    readOnly={busy}
                     onChange={(e) => {
+                      request.current++;
                       setAddress(e.target.value);
                       setFound(null);
                     }}

@@ -11,7 +11,9 @@
  * second admin approves it with a passkey at `/team/pending`, the console
  * calls `configuration-proposals/{id}/sign`, which has the stack's
  * development admin keys (`OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS`, default
- * `local-admin-1,local-admin-2`) sign the proposal's hash. Upstream error
+ * `local-admin-1,local-admin-2`) sign the proposal's hash. A widening
+ * change then waits for the policy's delay; once it is due, an admin posts
+ * `configuration-proposals/{id}/activate` to put it in force. Upstream error
  * details are never reflected; each known code gets an explanation written
  * here. Every call is written to the console audit log before it is sent.
  *
@@ -24,7 +26,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { AuthError, audit, authenticate, requireCapability, type Principal } from "./auth";
 import type { Capability } from "./roles";
-import { custodyQuorumMet, proposeCustodyChange } from "./admin-changes";
+import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange } from "./admin-changes";
 import { custodyConfig } from "./custody-server";
 import { openStore } from "./store";
 
@@ -49,7 +51,7 @@ const explain: Record<string, string> = {
   INVALID_SIGNATURE: "A custody admin signature was refused.",
 };
 
-type Route = { method: "GET" | "POST"; capability: Capability; upstream: string; kind: "lookup" | "asset" | "policy" | "read" | "sign"; id?: string };
+type Route = { method: "GET" | "POST"; capability: Capability; upstream: string; kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate"; id?: string };
 
 function route(path: string, method: string): Route | null {
   if (method === "POST" && path === "assets/lookup") return { method, capability: "config.request", upstream: "/v1/assets/lookup", kind: "lookup" };
@@ -59,12 +61,13 @@ function route(path: string, method: string): Route | null {
   if (resource !== "configuration-proposals" || !id || !PROPOSAL.test(id)) return null;
   if (method === "GET" && action === undefined) return { method, capability: "admin.read", upstream: `/v1/configuration-proposals/${id}`, kind: "read", id };
   if (method === "POST" && action === "sign") return { method, capability: "people.manage", upstream: `/local/v1/configuration-proposals/${id}/approve`, kind: "sign", id };
+  if (method === "POST" && action === "activate") return { method, capability: "people.manage", upstream: `/v1/configuration-proposals/${id}/activate`, kind: "activate", id };
   return null;
 }
 
 /** Whether `path` is one of these admin routes (`custody-server.ts` hands them here). */
 export function isCustodyAdminPath(path: string): boolean {
-  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign)?)$/.test(path);
+  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate)?)$/.test(path);
 }
 
 /** Rebuild the upstream body from the fields each route allows. */
@@ -152,7 +155,9 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
       const p = authenticate(db, request);
       requireCapability(p, r.capability);
       if (r.kind !== "read" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
-      if (r.kind === "sign" && !custodyQuorumMet(db, r.id!))
+      if ((r.kind === "asset" || r.kind === "policy") && custodyVoters(db) < ADMIN_QUORUM)
+        throw new AuthError(409, `Token and policy changes need ${ADMIN_QUORUM} active admins to approve them. Invite a second admin first.`);
+      if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))
         throw new AuthError(409, "The console admin quorum has not approved this proposal yet. Approve it at Team & access → Pending changes.");
       return p;
     });
@@ -168,7 +173,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   }
 
   let body: Record<string, unknown> | undefined;
-  if (r.kind !== "sign") {
+  if (r.kind !== "sign" && r.kind !== "activate") {
     try {
       const text = await request.text();
       if (text.length > MAX_BODY) return fail(413, "Request exceeds 256 KiB.");
@@ -196,6 +201,18 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     }
     withDb(env, (db) => audit(db, principal.username, "custody.signed", r.id!, `${signers.length} admin signatures`));
     return Response.json(last, { headers });
+  }
+
+  if (r.kind === "activate") {
+    // Only a scheduled change whose delay has passed activates; the custody
+    // service answers a refusal with the time it becomes due.
+    const got = await upstream(config.origin, admin, r.upstream, "POST").catch(() => null);
+    if (!got) return fail(502, "The custody service did not confirm activation. Activate again: repeating it is harmless.");
+    const code = got.value && typeof got.value === "object" ? (got.value as { code?: unknown }).code : undefined;
+    if (code === "POLICY_DENIED") return fail(409, "Not due yet: the policy's widening delay has not passed. Activate again after the time shown.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody change could not be activated.");
+    withDb(env, (db) => audit(db, principal.username, "custody.activated", r.id!, "scheduled change in force"));
+    return Response.json(got.value, { headers });
   }
 
   const got = await upstream(config.origin, admin, r.upstream, "POST", body).catch(() => null);

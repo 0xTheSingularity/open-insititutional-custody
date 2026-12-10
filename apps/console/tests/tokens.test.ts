@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { handle } from "../src/lib/server";
 import { handleCustody } from "../src/lib/custody-server";
+import { openStore } from "../src/lib/store";
 import { SoftPasskey } from "./passkey";
 import { signIn } from "./session";
 
@@ -33,6 +34,10 @@ async function world(t: TestContext) {
     if (request.url === "/local/v1/configuration-proposals/cfg-ab12cd34ef56/approve")
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", state: { active: { at: 1, commit_sequence: null } }, signatures: [body] }));
     if (request.url === "/v1/assets") return response.end("[]");
+    if (request.url === "/v1/configuration-proposals/cfg-ab12cd34ef56/activate") {
+      response.statusCode = 403;
+      return response.end(JSON.stringify({ code: "POLICY_DENIED", detail: "widening change activates at 1900000000" }));
+    }
     response.statusCode = 404;
     response.end(JSON.stringify({ code: "NOT_FOUND", detail: "fake" }));
   });
@@ -120,4 +125,27 @@ test("adding a token needs an admin quorum: proposers and viewers cannot look on
   assert.deepEqual(seen.filter((s) => s.url.endsWith("/approve")).map((s) => (s.body as { credential_id: string }).credential_id), ["local-admin-1", "local-admin-2"]);
   const actions = ((await consoleCall("audit?action=custody", naman)).body.records as { action: string }[]).map((r) => r.action);
   for (const action of ["custody.lookup", "custody.asset", "custody.quorum", "custody.sign", "custody.signed"]) assert.ok(actions.includes(action), `${action} in ${actions}`);
+
+  // A scheduled change activates only through an admin, and an early try says so.
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", lena, "POST")).status, 403);
+  const early2 = await custody("configuration-proposals/cfg-ab12cd34ef56/activate", priya, "POST");
+  assert.deepEqual([early2.status, String(early2.body.error).startsWith("Not due yet")], [409, true], JSON.stringify(early2.body));
+});
+
+test("adding a token needs two admins: a lone admin can neither propose nor sign a custody change", async (t) => {
+  const { seen, directory, custody } = await world(t);
+  const naman = signIn(directory, ["security_admin"]);
+  // The helper's bootstrap admin leaves, so naman is the only active admin.
+  const db = openStore(directory);
+  db.prepare("UPDATE users SET status = 'disabled' WHERE username = 'bootstrap-admin'").run();
+  db.close();
+  const lookup = { network_id: "solana-devnet", address: "MEMEmint111" };
+  assert.equal((await custody("assets/lookup", naman, "POST", lookup)).status, 200, "looking up stays open");
+  const proposed = await custody("assets/proposals", naman, "POST", { ...lookup, asset_id: "meme-devnet" });
+  assert.equal(proposed.status, 409, JSON.stringify(proposed.body));
+  const policy = await custody("policies/proposals", naman, "POST", { policy_id: "p", rules: [] });
+  assert.equal(policy.status, 409, JSON.stringify(policy.body));
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/sign", naman, "POST")).status, 409);
+  assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", naman, "POST")).status, 409);
+  assert.ok(!seen.some((s) => s.url.endsWith("/proposals") || s.url.endsWith("/approve") || s.url.endsWith("/activate")), "nothing reached custody");
 });
