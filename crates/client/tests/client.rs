@@ -135,11 +135,12 @@ fn setup(answer: impl Fn(&CosignerRequest) -> CosignerResponse + Send + Sync + '
 }
 
 /// An approving co-signer answer from `cosigner_approve` lets the submit
-/// sign; a reject from `cosigner_reject` is final and lands in the audit log.
-/// The API checks both answers against the co-signer's enrolled key.
+/// sign, for an exact-candidate and a bounded-transfer intent; a reject from
+/// `cosigner_reject` is final and lands in the audit log. The API checks
+/// both answers against the co-signer's enrolled key.
 #[test]
 fn cosigner_answers_verify_against_the_enrolled_key() {
-    for approve in [true, false] {
+    for (approve, mode) in [(true, ApprovalMode::ExactCandidate), (true, ApprovalMode::BoundedDirectTransfer), (false, ApprovalMode::ExactCandidate)] {
         let (world, c, origin, _dir) = setup(move |req| {
             if approve {
                 cosigner_approve(req, &cosigner_key(), "grant-cosigner", UnixSeconds(T0), 3600).unwrap()
@@ -150,15 +151,20 @@ fn cosigner_answers_verify_against_the_enrolled_key() {
         let proposer = Client::new(&origin, "proposer").unwrap();
         let approver = Client::new(&origin, "approver").unwrap();
         assert_eq!(proposer.wallet(c.wallet.chain_wallet_id.as_str()).unwrap(), c.wallet);
-        let intent = c.intent("client-1", 123_456, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+        let intent = c.intent("client-1", 123_456, 10_000_000_000_000_000, mode);
         let id = intent.intent_id.clone();
         let created = proposer.create_transfer(&intent, "client-1").unwrap();
         assert_eq!(proposer.submit(&id).unwrap_err().code, ErrorCode::ApprovalRequired, "no human grant yet");
-        approver.approve(&id, &world.exact_grant(&created.built, 0)).unwrap();
+        let human = match &created.built.template {
+            Some(template) => world.bounded_grant(&created.built, template.clone(), 0),
+            None => world.exact_grant(&created.built, 0),
+        };
+        approver.approve(&id, &human).unwrap();
         if approve {
-            let signed = proposer.submit(&id).unwrap();
+            let signed = proposer.submit(&id).unwrap_or_else(|e| panic!("{mode:?}: {e:?}"));
             assert!(signed.issuance.is_some());
-            assert!(signed.approvals.iter().any(|g| g.body.approver_credential_id.as_str() == COSIGNER));
+            let cosigned = signed.approvals.iter().find(|g| g.body.approver_credential_id.as_str() == COSIGNER).expect("co-signer grant");
+            assert_eq!(matches!(cosigned.body.scope, GrantScope::BoundedDirectTransfer { .. }), mode == ApprovalMode::BoundedDirectTransfer);
         } else {
             let e = proposer.submit(&id).unwrap_err();
             assert_eq!(e.code, ErrorCode::PolicyDenied, "{e:?}");

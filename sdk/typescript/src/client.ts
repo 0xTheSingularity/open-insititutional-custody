@@ -86,7 +86,13 @@ export class OicClient {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
-    const parsed: unknown = text ? JSON.parse(text) : null;
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      // A proxy or gateway can answer with plain text, such as a 502 "Bad Gateway".
+      throw new OicApiError(response.status, response.ok ? "INVALID_RESPONSE" : "HTTP_ERROR", text);
+    }
     if (!response.ok) {
       const e = (parsed ?? {}) as Partial<OicErrorBody>;
       throw new OicApiError(response.status, e.code ?? "HTTP_ERROR", e.detail ?? text);

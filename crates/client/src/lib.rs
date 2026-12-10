@@ -24,8 +24,8 @@
 //! `ErrorCode::PolicyDenied` exactly as the server reports them. The client
 //! holds a bearer token only and never signs a transaction.
 //!
-//! A co-signer callback answers with [`cosigner_approve`] (an exact-candidate
-//! `Automated` grant) or [`cosigner_reject`] (a signed reject), both from the
+//! A co-signer callback answers with [`cosigner_approve`] (an `Automated`
+//! grant for the exact candidate or the bounded template) or [`cosigner_reject`] (a signed reject), both from the
 //! [`CosignerRequest`] the API sent and the co-signer's enrolled key.
 //!
 //! Verify: `cargo test -p oic-client`.
@@ -183,8 +183,10 @@ impl Client {
     }
 }
 
-/// Approve a [`CosignerRequest`]: an exact-candidate grant with role
-/// `Automated`, valid from `now` for `ttl_seconds`, signed by `key`.
+/// Approve a [`CosignerRequest`]: a grant with role `Automated`, valid from
+/// `now` for `ttl_seconds`, signed by `key`. Its scope follows the intent's
+/// approval mode: the request's bounded template when it has one, else the
+/// exact candidate.
 ///
 /// How to use: decide from `request.package` first; answer
 /// `CosignerResponse::Approve { grant }` as JSON.
@@ -204,10 +206,13 @@ pub fn cosigner_approve(request: &CosignerRequest, key: &SigningKey, grant_id: &
             intent_hash: request.intent_hash,
             policy_id: request.package.policy.policy_id.clone(),
             policy_epoch: request.package.policy.policy_epoch,
-            scope: GrantScope::ExactCandidate {
-                candidate_id: request.candidate_id.clone(),
-                candidate_revision: request.candidate_revision,
-                preview_hash: request.preview_hash,
+            scope: match &request.template {
+                Some(template) => GrantScope::BoundedDirectTransfer { template: template.clone() },
+                None => GrantScope::ExactCandidate {
+                    candidate_id: request.candidate_id.clone(),
+                    candidate_revision: request.candidate_revision,
+                    preview_hash: request.preview_hash,
+                },
             },
             approver_credential_id: request.cosigner.clone(),
             approver_role: ApprovalRole::Automated,

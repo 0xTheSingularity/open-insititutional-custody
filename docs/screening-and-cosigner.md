@@ -71,12 +71,15 @@ configuration. A verdict made under an older configuration does not count.
    ```
 
 At `POST /v1/intents/{id}/submit` the API sends the callback the approval
-package, the candidate id and revision, the preview hash and the intent hash.
+package, the candidate id and revision, the preview hash, the intent hash
+and, for a `BoundedDirectTransfer` intent, the bounded template.
 The callback answers one of:
 
-- `{"decision":"approve","grant":{...}}`: an exact-candidate `ApprovalGrant`
-  with role `Automated`, signed by the enrolled key. The API records it
-  through the normal approval path.
+- `{"decision":"approve","grant":{...}}`: an `ApprovalGrant` with role
+  `Automated`, signed by the enrolled key, scoped to the exact candidate or,
+  for a bounded intent, to the template (`oic_client::cosigner_approve` does
+  both). The API records it through the normal approval path. A rule's
+  authenticator allowlist applies to human approvers, not to its co-signer.
 - `{"decision":"reject","reason":"...","signature":"0x..."}`: an Ed25519
   signature over `cosigner_reject_hash(cosigner, intent_id, intent_hash, reason)`.
   The API verifies it and records a final `fail`; the submit returns

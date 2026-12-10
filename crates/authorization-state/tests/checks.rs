@@ -318,3 +318,15 @@ fn missing_cosigner_signature_refuses() {
     assert_eq!(w.reserve(vec![w.cosigner()]).unwrap_err().code, ErrorCode::ApprovalRequired, "the co-signer is not a human approver");
     w.reserve(vec![w.human(), w.cosigner()]).unwrap();
 }
+
+/// A rule that requires listed device-bound authenticators still refuses a
+/// human Ed25519 key, but accepts its named `Automated` co-signer's key.
+#[test]
+fn cosigner_is_exempt_from_the_human_authenticator_allowlist() {
+    let mut p = policy(1, vec![], Some("cosigner"));
+    p.rules[0].allowed_authenticator_aaguids = vec![Bytes(vec![7; 16])];
+    p.administrative_signatures = admin_sigs(policy_hash(&p).unwrap());
+    let w = World::new(p);
+    assert_eq!(w.authority.approve(&w.intent, w.human()).unwrap_err().code, ErrorCode::PolicyDenied, "human key is not a listed authenticator");
+    w.authority.approve(&w.intent, w.cosigner()).unwrap();
+}

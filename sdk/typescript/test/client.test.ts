@@ -14,7 +14,7 @@ function recorder(status = 200, body: unknown = {}) {
   const calls: Array<{ url: string; init: RequestInit }> = [];
   const fetchImpl = (async (url: string, init: RequestInit) => {
     calls.push({ url, init });
-    return new Response(JSON.stringify(body), { status });
+    return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
   }) as unknown as typeof fetch;
   return { calls, client: new OicClient({ baseUrl: "http://api.test/", token: "t0k", fetch: fetchImpl }) };
 }
@@ -62,4 +62,6 @@ test("methods hit their documented routes with bearer and idempotency key", asyn
 test("a refusal becomes OicApiError with the server's code", async () => {
   const { client } = recorder(409, { code: "POLICY_DENIED", detail: "screening refused the destination" });
   await assert.rejects(client.submit("x"), (e: unknown) => e instanceof OicApiError && e.status === 409 && e.code === "POLICY_DENIED" && e.detail.includes("screening"));
+  const gateway = recorder(502, "Bad Gateway").client;
+  await assert.rejects(gateway.submit("x"), (e: unknown) => e instanceof OicApiError && e.status === 502 && e.code === "HTTP_ERROR" && e.detail === "Bad Gateway");
 });

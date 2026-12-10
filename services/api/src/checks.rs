@@ -223,9 +223,11 @@ pub enum ScreeningDecision {
 ///
 /// How to use: decide from `package` (the same approval package a human
 /// approver reviews) and answer a [`CosignerResponse`]. An approving grant
-/// must be `GrantScope::ExactCandidate { candidate_id, candidate_revision,
-/// preview_hash }` from this request, role `Automated`, signed by the
-/// co-signer's enrolled key.
+/// has role `Automated`, is signed by the co-signer's enrolled key, and has
+/// the scope the intent's approval mode needs: `GrantScope::ExactCandidate {
+/// candidate_id, candidate_revision, preview_hash }` from this request, or
+/// `GrantScope::BoundedDirectTransfer { template }` with `template` when it
+/// is present. `oic_client::cosigner_approve` picks the right one.
 ///
 /// Verify: `cargo test -p oic-service-api --test checks http_cosigner_approve_lets_submit_sign`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -244,6 +246,10 @@ pub struct CosignerRequest {
     pub preview_hash: Hash32,
     /// Everything the candidate was built from.
     pub package: ApprovalPackage,
+    /// The builder's bounded template for a `BoundedDirectTransfer` intent;
+    /// absent for an exact-candidate intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<BoundedTransferTemplate>,
 }
 
 /// A co-signer's answer.
@@ -409,6 +415,7 @@ impl<S: AuthorityStore> Api<S> {
             candidate_revision: record.built.candidate.candidate_revision,
             preview_hash: record.built.preview_hash,
             package: p.clone(),
+            template: record.built.template.clone(),
         };
         let config_hash = cosigner_config_hash(&cosigner)?;
         let unavailable = |why: String| -> OicResult<IntentRecord> {
