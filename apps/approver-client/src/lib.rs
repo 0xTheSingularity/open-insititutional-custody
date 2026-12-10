@@ -211,6 +211,31 @@ pub struct PreparedApproval {
     pub expires_at: UnixSeconds,
     /// When the verified view becomes too old to approve against.
     pub view_expires_at: UnixSeconds,
+    /// Read this before asking for a passkey. `true` means this
+    /// credential's own grant for exactly this intent hash, policy epoch,
+    /// candidate and preview hash is already in replayed, certificate-checked
+    /// state under its current enrollment. Show "Approval already recorded"
+    /// with `floor.height` and do not sign: `challenge` is all zeros and
+    /// [`Client::assertion`] refuses because nothing is pending. Any other
+    /// grant already held by this credential for the intent is still refused
+    /// with `PolicyDenied`.
+    ///
+    /// Verify: `cargo test -p oic-approver-client --test client own_finalized_grant`
+    pub recorded: bool,
+    /// Use this as the evidence age limit the client enforces: the smaller of
+    /// the policy's `max_evidence_age_seconds` and the evidence bundle's own
+    /// `max_staleness_seconds`. `display.evidence_age_seconds` is the age at
+    /// review, computed from the package's `observed_at`.
+    ///
+    /// Verify: `cargo test -p oic-approver-client --test client evidence_age`
+    pub max_evidence_age_seconds: u64,
+    /// Count down to this: the evidence observation time plus
+    /// `max_evidence_age_seconds`. After it, [`Client::assertion`] refuses
+    /// with `StaleEvidence`; the page closes the approval at the earliest of
+    /// this, `expires_at` and `view_expires_at`.
+    ///
+    /// Verify: `cargo test -p oic-approver-client --test client evidence_age`
+    pub evidence_expires_at: UnixSeconds,
     /// Whether this is the development profile.
     pub development: bool,
 }
@@ -528,7 +553,9 @@ impl Client {
     /// development evidence outside development, self-approval, or a repeated
     /// approval (`PolicyDenied`).
     /// `stale_frozen_removed_self_approved_and_changed_policy_cannot_prepare`
-    /// shows them.
+    /// shows them. When this credential's own grant for exactly this
+    /// operation is already in verified state, it returns
+    /// [`PreparedApproval::recorded`] `true` and leaves nothing pending.
     pub fn prepare(
         &mut self,
         package: ApprovalPackage,
@@ -603,26 +630,50 @@ impl Client {
         // Apply the authoritative ordered-approval rules before asking for UV.
         // A signature is needed for apply(), so proposer/duplicate checks here
         // are repeated by the real executor after the assertion is verified.
+        let own = ordered
+            .grants
+            .get(&body.intent_id)
+            .and_then(|g| g.get(&body.approver_credential_id));
+        // Only this credential's own grant for exactly the displayed operation,
+        // under its current enrollment, in replayed certified state is
+        // "recorded". Any other existing grant of this credential still refuses.
+        let recorded = own.is_some_and(|record| {
+            let g = &record.grant.body;
+            record.credential_commit_sequence
+                == ordered.credentials[&body.approver_credential_id].commit_sequence
+                && g.institution_id == body.institution_id
+                && g.environment_id == body.environment_id
+                && g.vault_id == body.vault_id
+                && g.intent_hash == body.intent_hash
+                && g.policy_id == body.policy_id
+                && g.policy_epoch == body.policy_epoch
+                && g.scope == body.scope
+        });
         if body.approver_credential_id == package.intent.proposer_credential_id
             || ordered
                 .credentials
                 .get(&package.intent.proposer_credential_id)
                 .is_some_and(|r| r.person_id == credential.person_id)
-            || ordered
-                .grants
-                .get(&body.intent_id)
-                .is_some_and(|g| g.contains_key(&body.approver_credential_id))
+            || (own.is_some() && !recorded)
         {
             return Err(OicError::policy_denied(
                 "self-approval or repeated credential approval",
             ));
         }
+        let max_evidence_age_seconds = package
+            .policy
+            .max_evidence_age_seconds
+            .min(package.evidence.max_staleness_seconds);
         let prepared = PreparedApproval {
             display: display.clone(),
             floor: self.floor(),
             view_age_seconds: now.0 - self.tip.timestamp().0,
             recorded_approvals: ordered.grants.get(&body.intent_id).map_or(0, BTreeMap::len),
-            challenge: grant_signing_hash(&body)?,
+            challenge: if recorded {
+                Hash32::ZERO
+            } else {
+                grant_signing_hash(&body)?
+            },
             raw_credential_id,
             rp_id: self.provision.rp_id.clone(),
             expires_at: body.expires_at,
@@ -633,7 +684,19 @@ impl Client {
                     .0
                     .saturating_add(self.provision.max_view_age_seconds),
             ),
+            recorded,
+            max_evidence_age_seconds,
+            evidence_expires_at: UnixSeconds(
+                package
+                    .evidence
+                    .observed_at
+                    .0
+                    .saturating_add(max_evidence_age_seconds),
+            ),
         };
+        if recorded {
+            return Ok(prepared);
+        }
         self.pending = Some(Pending {
             package,
             display,
