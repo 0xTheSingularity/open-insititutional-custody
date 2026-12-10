@@ -45,13 +45,17 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Amount } from "@/components/amount";
 import { LocalTransferComposer } from "@/components/local-transfer-composer";
+import { TokensView } from "@/components/tokens";
+import { VaultPolicy } from "@/components/vault-policy";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  readAssetEntries,
   readCatalog,
   readIntentIds,
   readIntentRecord,
   readOperation,
   readStatus,
+  type AssetEntry,
   type CustodyIntentRecord,
   type CustodyOperation,
   type LocalCatalog,
@@ -82,6 +86,10 @@ import {
 
 type Data = {
   catalog: LocalCatalog;
+  /** The asset registry (`GET assets`): provisioned, enrolled and pending. */
+  assets: AssetEntry[];
+  /** Why the registry could not be read; empty when it was. */
+  assetsError: string;
   status: LocalStatus;
   records: CustodyIntentRecord[];
   operations: Record<string, CustodyOperation>;
@@ -168,6 +176,16 @@ export function CustodyWorkspace({
     try {
       const catalog = readCatalog(await custodyRequest("catalog"));
       const status = readStatus(await custodyRequest("status"));
+      // The token registry is optional for the other screens: a stack
+      // without it (or a failed read) leaves only the provisioned assets,
+      // and Tokens says why.
+      let assets: AssetEntry[] = [];
+      let assetsError = "";
+      try {
+        assets = readAssetEntries(await custodyRequest("assets"));
+      } catch (e) {
+        assetsError = e instanceof Error ? e.message : "The token registry could not be read.";
+      }
       const ids = readIntentIds(await custodyRequest("intents"));
       const records: CustodyIntentRecord[] = [];
       const operations: Record<string, CustodyOperation> = Object.create(null);
@@ -213,14 +231,33 @@ export function CustodyWorkspace({
         exportError =
           "Your access is limited to specific vaults and the custody API has no vault-filtered export of deposits, workflows, cases and events yet.";
       else exported = readExport(await custodyRequest("export"));
-      const freshness = await consoleApi<{ policy: FreshnessPolicy }>("freshness")
+      const freshness = await consoleApi<{ policy: FreshnessPolicy }>(
+        "freshness",
+      )
         .then((r) => r.policy)
         .catch(() => defaultFreshness);
       setData({
         exported,
         exportError,
         freshness,
-        catalog,
+        // Enrolled tokens join the provisioned catalog assets, so the
+        // composer and holdings name them; pending ones stay out until the
+        // admin quorum activates them.
+        catalog: {
+          ...catalog,
+          assets: [
+            ...catalog.assets,
+            ...assets
+              .filter(
+                (e) =>
+                  e.state === "active" &&
+                  !catalog.assets.some((a) => a.asset_id === e.asset.asset_id),
+              )
+              .map((e) => e.asset),
+          ],
+        },
+        assets,
+        assetsError,
         status,
         records: records.sort(
           (a, b) => b.intent.created_at - a.intent.created_at,
@@ -336,7 +373,10 @@ export function CustodyWorkspace({
       ].includes(operations[item.intent.intent_id].lifecycle),
   );
   const isOverview = pathname === "/overview";
-  const isVaults = pathname.startsWith("/vaults");
+  const policyVault = /^\/vaults\/[^/]+\/policy$/.test(pathname)
+    ? id
+    : undefined;
+  const isVaults = pathname.startsWith("/vaults") && !policyVault;
   const isTransfers = pathname === "/transfers" || pathname === "/approvals";
   const mayPropose = can(principal, "transfer.propose");
   const panel: PanelData = {
@@ -396,15 +436,52 @@ export function CustodyWorkspace({
       {pathname === "/transfers/new" && !mayPropose && (
         <Alert>
           <LockKeyhole aria-hidden="true" />
-          <AlertTitle>Proposing transfers needs the treasury operator role</AlertTitle>
+          <AlertTitle>
+            Proposing transfers needs the treasury operator role
+          </AlertTitle>
           <AlertDescription>
             Ask a security administrator to add the role to your account.
           </AlertDescription>
         </Alert>
       )}
+      {policyVault && (
+        <VaultPolicy
+          key={`${policyVault}:${catalog.policy.policy_epoch}`}
+          vaultId={policyVault}
+          catalog={catalog}
+          principal={principal}
+          disabled={busy || blocked}
+        />
+      )}
+      {pathname.startsWith("/tokens") && data.assetsError && (
+        <Alert variant="destructive">
+          <AlertTitle>The token registry is unavailable</AlertTitle>
+          <AlertDescription>
+            {data.assetsError} Only the provisioned native coins are listed;
+            adding tokens needs a custody stack with the asset routes.
+          </AlertDescription>
+        </Alert>
+      )}
+      {pathname.startsWith("/tokens") && (
+        <TokensView
+          add={pathname === "/tokens/add"}
+          catalog={catalog}
+          status={status}
+          entries={
+            data.assetsError
+              ? catalog.assets.map((asset) => ({ asset, state: "active" as const, proposal_id: null }))
+              : data.assets
+          }
+          principal={principal}
+          disabled={busy || blocked}
+          onProposed={() => void reload()}
+        />
+      )}
       {pathname === "/transfers/new" && mayPropose && (
         <LocalTransferComposer
           proposer={principal!.user_id}
+          initialWallet={searchParams.get("wallet") ?? undefined}
+          initialAsset={searchParams.get("asset") ?? undefined}
           catalog={catalog}
           status={status}
           records={records}
@@ -424,14 +501,23 @@ export function CustodyWorkspace({
                 are never summed.
               </p>
             </div>
-            {mayPropose && (
-              <Button asChild>
-                <Link href="/transfers/new">
-                  New local transfer
-                  <ArrowUpRight aria-hidden="true" />
-                </Link>
-              </Button>
-            )}
+            <div className="flex flex-wrap gap-2">
+              {isVaults && id && (
+                <Button asChild variant="outline">
+                  <Link href={`/vaults/${encodeURIComponent(id)}/policy`}>
+                    Vault policy
+                  </Link>
+                </Button>
+              )}
+              {mayPropose && (
+                <Button asChild>
+                  <Link href="/transfers/new">
+                    New local transfer
+                    <ArrowUpRight aria-hidden="true" />
+                  </Link>
+                </Button>
+              )}
+            </div>
           </div>
           <div
             className="grid gap-4 xl:grid-cols-2"
@@ -473,7 +559,10 @@ export function CustodyWorkspace({
                           threshold={fresh.threshold_seconds}
                         />
                       ) : (
-                        <Badge variant="outline" className={toneClass.attention}>
+                        <Badge
+                          variant="outline"
+                          className={toneClass.attention}
+                        >
                           Freshness unknown: no index observation time
                         </Badge>
                       )}
@@ -621,7 +710,10 @@ export function CustodyWorkspace({
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex max-w-md items-center gap-2">
-                <Search aria-hidden="true" className="size-4 text-muted-foreground" />
+                <Search
+                  aria-hidden="true"
+                  className="size-4 text-muted-foreground"
+                />
                 <Input
                   aria-label="Search transfers by reference, intent, vault, destination, asset, or transaction"
                   placeholder="Search reference, intent, vault, destination, tx"
@@ -675,8 +767,8 @@ export function CustodyWorkspace({
                         </TableCell>
                         <TableCell>
                           {liveApprovals(item, nowSeconds)} unexpired of{" "}
-                          {requiredApprovals(item) ?? "no matching rule"} ·
-                          not a quorum assertion
+                          {requiredApprovals(item) ?? "no matching rule"} · not
+                          a quorum assertion
                         </TableCell>
                         <TableCell>
                           <StateBadge
@@ -780,10 +872,7 @@ export function CustodyWorkspace({
         <CaseDetail data={panel} caseRef={decodeURIComponent(id ?? "")} />
       )}
       {pathname === "/search" && (
-        <SearchResults
-          data={panel}
-          query={searchParams.get("q") ?? ""}
-        />
+        <SearchResults data={panel} query={searchParams.get("q") ?? ""} />
       )}
       {pathname === "/activity" && <ActivityPanel data={panel} />}
       {(pathname === "/activity" || isOverview) && (
@@ -872,6 +961,10 @@ function TransferDetail({
   onAction: (action: "submit" | "cancel" | "refresh") => void;
 }) {
   const { intent, built } = record;
+  // Network fees are paid in the native coin, also for a token transfer.
+  const native = panel.catalog.assets.find(
+    (a) => a.network_id === built.package.asset.network_id && a.asset === "native",
+  );
   const required = requiredApprovals(record);
   const canDispatch =
     record.dispatch === "ready" &&
@@ -914,7 +1007,8 @@ function TransferDetail({
             <Badge variant="outline">Dispatch: {record.dispatch}</Badge>
             {operation.issuance && (
               <Badge variant="outline">
-                Coordinator: {lifecycleDisplay[operation.issuance.lifecycle].label}
+                Coordinator:{" "}
+                {lifecycleDisplay[operation.issuance.lifecycle].label}
               </Badge>
             )}
             {record.last_error && (
@@ -980,10 +1074,17 @@ function TransferDetail({
             <div>
               <dt className="text-muted-foreground">Maximum network fee</dt>
               <dd className="mt-2">
-                <Amount
-                  units={intent.constraints.max_network_fee_base_units}
-                  asset={built.package.asset}
-                />
+                {native ? (
+                  <Amount
+                    units={intent.constraints.max_network_fee_base_units}
+                    asset={native}
+                  />
+                ) : (
+                  <span className="font-mono text-sm">
+                    {intent.constraints.max_network_fee_base_units} native base
+                    units
+                  </span>
+                )}
               </dd>
               <p className="mt-1 text-xs text-muted-foreground">
                 Ceiling, not actual fee or a guarantee of feasibility.

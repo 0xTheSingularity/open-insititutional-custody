@@ -21,14 +21,25 @@ export type PolicyRule = {
   purposes: string[];
   max_amount_per_operation: string;
   max_native_fee_per_operation: string;
-  rolling_limits: { window_seconds: number; max_outflow_base_units: string }[];
+  rolling_limits: ExposureLimit[];
   required_approvals: number;
   /** More approvals above each amount in base units; absent when none. */
   approval_tiers?: { above_base_units: string; required_approvals: number }[];
   approval_roles: string[];
   exclude_proposer: boolean;
   operating_window: [number, number] | null;
+  /** Vault risk tiers the rule may match; absent or empty matches every tier. */
+  vault_tiers?: string[];
+  /** Rolling budgets on native network fees; absent when none. */
+  rolling_native_fee_limits?: ExposureLimit[];
+  /** 16-byte AAGUIDs as `0x` hex that approvers' passkeys must carry; absent when none. */
+  allowed_authenticator_aaguids?: string[];
+  /** Credential ID of an automated co-signer every match needs; absent when none. */
+  cosigner?: string;
 };
+
+/** One rolling window limit, as `ExposureLimit` serializes. */
+export type ExposureLimit = { window_seconds: number; max_outflow_base_units: string };
 
 /** Approvals a rule needs for `amount`: the largest of the base count and
  * every tier the amount is strictly above, as the kernel's
@@ -74,6 +85,27 @@ const isAmount = (value: unknown): value is string =>
   typeof value === "string" &&
   /^(0|[1-9][0-9]{0,38})$/.test(value) &&
   BigInt(value) <= U128_MAX;
+const VAULT_TIERS = ["operating", "treasury", "reserve"];
+// The optional rule fields Rust omits when empty; drafts keep them as they are.
+const OPTIONAL_RULE_KEYS = [
+  "approval_tiers",
+  "vault_tiers",
+  "rolling_native_fee_limits",
+  "allowed_authenticator_aaguids",
+  "cosigner",
+];
+const isLimitList = (value: unknown): value is ExposureLimit[] =>
+  Array.isArray(value) &&
+  value.length <= 8 &&
+  value.every(
+    (limit) =>
+      limit &&
+      typeof limit === "object" &&
+      Object.keys(limit).length === 2 &&
+      Number.isSafeInteger((limit as Record<string, unknown>).window_seconds) &&
+      ((limit as Record<string, number>).window_seconds as number) > 0 &&
+      isAmount((limit as Record<string, unknown>).max_outflow_base_units),
+  );
 const isIdList = (value: unknown): value is string[] =>
   Array.isArray(value) &&
   value.length <= 64 &&
@@ -148,7 +180,26 @@ export function validateDraft(
       "operating_window",
     ];
     for (const key of Object.keys(rule))
-      if (!ruleKeys.includes(key) && key !== "approval_tiers") errors.push(`${at}: unknown field ${key}.`);
+      if (!ruleKeys.includes(key) && !OPTIONAL_RULE_KEYS.includes(key)) errors.push(`${at}: unknown field ${key}.`);
+    if (
+      "vault_tiers" in rule &&
+      !(isIdList(rule.vault_tiers) && rule.vault_tiers.every((tier) => VAULT_TIERS.includes(tier)))
+    )
+      errors.push(`${at}.vault_tiers must list distinct tiers from operating, treasury, reserve.`);
+    if ("rolling_native_fee_limits" in rule && !isLimitList(rule.rolling_native_fee_limits))
+      errors.push(`${at}.rolling_native_fee_limits must be up to 8 {window_seconds, max_outflow_base_units}.`);
+    if (
+      "allowed_authenticator_aaguids" in rule &&
+      !(
+        Array.isArray(rule.allowed_authenticator_aaguids) &&
+        rule.allowed_authenticator_aaguids.length <= 64 &&
+        new Set(rule.allowed_authenticator_aaguids).size === rule.allowed_authenticator_aaguids.length &&
+        rule.allowed_authenticator_aaguids.every((id) => typeof id === "string" && /^0x[0-9a-f]{32}$/.test(id))
+      )
+    )
+      errors.push(`${at}.allowed_authenticator_aaguids must be distinct 16-byte 0x-hex AAGUIDs.`);
+    if ("cosigner" in rule && !isIdList([rule.cosigner]))
+      errors.push(`${at}.cosigner must be a credential ID.`);
     if (
       "approval_tiers" in rule &&
       (!Array.isArray(rule.approval_tiers) ||
@@ -214,19 +265,7 @@ export function validateDraft(
       )
         errors.push(`${at}.operating_window must be null or [start, end) seconds of day UTC.`);
     }
-    if (
-      !Array.isArray(rule.rolling_limits) ||
-      rule.rolling_limits.length > 8 ||
-      !rule.rolling_limits.every(
-        (limit) =>
-          limit &&
-          typeof limit === "object" &&
-          Object.keys(limit).length === 2 &&
-          Number.isSafeInteger((limit as Record<string, unknown>).window_seconds) &&
-          ((limit as Record<string, number>).window_seconds as number) > 0 &&
-          isAmount((limit as Record<string, unknown>).max_outflow_base_units),
-      )
-    )
+    if (!isLimitList(rule.rolling_limits))
       errors.push(
         `${at}.rolling_limits must be up to 8 {window_seconds, max_outflow_base_units}.`,
       );
@@ -270,12 +309,25 @@ function listExpands(before: string[], after: string[]) {
   return after.some((item) => !before.includes(item));
 }
 
+// Rolling limits widen when a window disappears or its ceiling rises.
+function limitsExpand(before: ExposureLimit[], after: ExposureLimit[]) {
+  const limits = new Map(before.map((l) => [l.window_seconds, BigInt(l.max_outflow_base_units)]));
+  return (
+    [...limits.keys()].some((w) => !after.some((l) => l.window_seconds === w)) ||
+    after.some((l) => {
+      const was = limits.get(l.window_seconds);
+      return was !== undefined && BigInt(l.max_outflow_base_units) > was;
+    })
+  );
+}
+
 /**
  * Field-level before/after changes between two policy contents, matched by
- * rule ID. Marks as expanding: a wider rule scope, a higher amount, fee or
- * rolling limit, fewer required approvals, dropping proposer exclusion,
- * removing an operating window or rolling limit, removing a hard denial,
- * adding a rule, and a longer evidence age.
+ * rule ID. Marks as expanding: a wider rule scope or tier list, a higher
+ * amount, fee or rolling limit (asset or native fee), fewer required
+ * approvals, dropping proposer exclusion, removing an operating window or
+ * rolling limit, a wider authenticator allowlist, removing or replacing the
+ * co-signer, removing a hard denial, adding a rule, and a longer evidence age.
  */
 export function diffPolicies(
   before: PolicyContent,
@@ -350,18 +402,17 @@ export function diffPolicies(
     push(scope, "approval_roles", old.approval_roles, rule.approval_roles, rule.approval_roles.some((r) => !old.approval_roles.includes(r)));
     push(scope, "exclude_proposer", old.exclude_proposer, rule.exclude_proposer, old.exclude_proposer && !rule.exclude_proposer);
     push(scope, "operating_window", old.operating_window, rule.operating_window, old.operating_window !== null && rule.operating_window === null);
-    const limits = new Map(old.rolling_limits.map((l) => [l.window_seconds, BigInt(l.max_outflow_base_units)]));
+    for (const key of ["rolling_limits", "rolling_native_fee_limits"] as const)
+      push(scope, key, old[key] ?? [], rule[key] ?? [], limitsExpand(old[key] ?? [], rule[key] ?? []));
+    push(scope, "vault_tiers", old.vault_tiers ?? [], rule.vault_tiers ?? [], listExpands(old.vault_tiers ?? [], rule.vault_tiers ?? []));
     push(
       scope,
-      "rolling_limits",
-      old.rolling_limits,
-      rule.rolling_limits,
-      [...limits.keys()].some((w) => !rule.rolling_limits.some((l) => l.window_seconds === w)) ||
-        rule.rolling_limits.some((l) => {
-          const was = limits.get(l.window_seconds);
-          return was !== undefined && BigInt(l.max_outflow_base_units) > was;
-        }),
+      "allowed_authenticator_aaguids",
+      old.allowed_authenticator_aaguids ?? [],
+      rule.allowed_authenticator_aaguids ?? [],
+      listExpands(old.allowed_authenticator_aaguids ?? [], rule.allowed_authenticator_aaguids ?? []),
     );
+    push(scope, "cosigner", old.cosigner ?? null, rule.cosigner ?? null, old.cosigner !== undefined && old.cosigner !== rule.cosigner);
   }
   return changes;
 }
@@ -386,7 +437,7 @@ export type SimulatedOutcome =
       decision: "requires_approvals";
       rule_id: string;
       required_approvals: number;
-      /** Rolling limits need live exposure data and are not simulated. */
+      /** Rolling limits, vault tiers and co-signers need live data and are not simulated. */
       unchecked: string[];
     };
 
@@ -395,8 +446,8 @@ export type SimulatedOutcome =
  * hard denials, then the first rule whose vault/asset/destination/purpose
  * scope matches, then that rule's amount, fee and operating window (judged
  * at the intent's creation time). The approvals it requires include the
- * rule's `approval_tiers` for the intent's amount. Rolling limits are listed
- * as unchecked.
+ * rule's `approval_tiers` for the intent's amount. Rolling limits, vault
+ * tiers and the co-signer are listed as unchecked.
  */
 export function evaluateIntent(
   policy: PolicyContent,
@@ -437,7 +488,12 @@ export function evaluateIntent(
     decision: "requires_approvals",
     rule_id: rule.rule_id,
     required_approvals: approvalsFor(rule, BigInt(intent.amount_base_units)),
-    unchecked: rule.rolling_limits.map((l) => `rolling limit ${l.window_seconds}s`),
+    unchecked: [
+      ...rule.rolling_limits.map((l) => `rolling limit ${l.window_seconds}s`),
+      ...(rule.rolling_native_fee_limits ?? []).map((l) => `rolling fee limit ${l.window_seconds}s`),
+      ...(rule.vault_tiers?.length ? ["vault tiers"] : []),
+      ...(rule.cosigner ? [`co-signer ${rule.cosigner}`] : []),
+    ],
   };
 }
 
