@@ -1324,7 +1324,7 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
 
     // Passkey: an invalid key is refused, a P-256 key with exact origins is stored.
     let registration = |key: Vec<u8>| {
-        serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(key), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] }).unwrap()
+        serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(key), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], signature: None }).unwrap()
     };
     let path = format!("/v1/users/{root}/passkeys");
     let (status, error) = call(&app, "POST", &path, "admin", Some(registration(vec![4; 65]))).await;
@@ -1507,7 +1507,7 @@ async fn user_routes_need_manage_users_not_submit() {
     let root = u.registration.root_id;
     let body = serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration: u.registration.clone(), backup: None, escrow: None }).unwrap();
     let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
-    let passkey = serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] }).unwrap();
+    let passkey = serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], signature: None }).unwrap();
     let passkeys = format!("/v1/users/{root}/passkeys");
     let complete = format!("/v1/users/{root}/rotations/complete");
 
@@ -1557,7 +1557,7 @@ async fn user_key_rotation_delivered_sealed_signs_with_the_new_share_only() {
     let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
-    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] };
+    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], signature: None };
     let (status, body) = call(&app, "POST", &format!("{base}/passkeys"), "admin", Some(serde_json::to_value(passkey).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, user) = call(&app, "GET", &base, "reader", None).await;
@@ -1577,6 +1577,19 @@ async fn user_key_rotation_delivered_sealed_signs_with_the_new_share_only() {
     assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("INVALID_REQUEST")), "{error}");
     let (status, error) = call(&app, "POST", &path, "proposer", Some(serde_json::json!({ "deal": rotation }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "only administer rotates: {error}");
+    // Network delegation stays refused until validator-only signing is wired:
+    // a delegated user could not spend through the API.
+    let (status, error) = call(&app, "POST", &format!("{base}/network-delegation"), "admin", Some(serde_json::json!({ "deal": delegation }))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("UNSUPPORTED_CAPABILITY")), "{error}");
+    // The approval passkey cannot be replaced while the share is unchanged,
+    // even with the current share's signature.
+    let second = p256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let replace = |signature: Option<Bytes>| {
+        serde_json::to_value(PasskeyRegistration { public_key_sec1: Bytes(second.clone()), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], signature }).unwrap()
+    };
+    let early = user_share().sign_approval_passkey(&old_view, &second, &mut rng).unwrap();
+    let (status, error) = call(&app, "POST", &format!("{base}/passkeys"), "admin", Some(replace(Some(early)))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::CONFLICT, &serde_json::json!("POLICY_DENIED")), "{error}");
     assert!(u.registry.validators.iter().all(|(p, _)| p.user_view(&u.network.key_id, &root).unwrap() == old_view), "no refusal changed a validator");
 
     let (status, rotated) = call(&app, "POST", &path, "admin", Some(serde_json::json!({ "deal": rotation }))).await;
@@ -1615,6 +1628,22 @@ async fn user_key_rotation_delivered_sealed_signs_with_the_new_share_only() {
     assert_eq!(error["culprits"], serde_json::json!([oic_crypto_provider::user_participant_id(&root)]), "{error}");
     u.sol.sim.advance_slot().unwrap();
     assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10, "nothing more was paid");
+
+    // After the rotation the new share, and only it, replaces the approval passkey.
+    let (_, live) = call(&app, "GET", &base, "reader", None).await;
+    let live = serde_json::from_value::<EnrolledUser>(live).unwrap().view;
+    let path = format!("{base}/passkeys");
+    let (status, error) = call(&app, "POST", &path, "admin", Some(replace(None))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::CONFLICT, &serde_json::json!("CONFLICT")), "{error}");
+    let stale = user_share().sign_approval_passkey(&live, &second, &mut rng).unwrap();
+    let (status, error) = call(&app, "POST", &path, "admin", Some(replace(Some(stale)))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::FORBIDDEN, &serde_json::json!("INVALID_SIGNATURE")), "{error}");
+    let current = new_key().sign_approval_passkey(&live, &second, &mut rng).unwrap();
+    let (status, replaced) = call(&app, "POST", &path, "admin", Some(replace(Some(current)))).await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    let replaced: EnrolledUser = serde_json::from_value(replaced).unwrap();
+    assert_eq!(replaced.passkey.map(|p| (p.public_key_sec1, p.signature)), Some((Bytes(second.clone()), None)), "the signature is not stored");
+    assert_eq!(replaced.passkey_user_point, Some(live.user_point));
 }
 
 /// Backup and escrow enrolled at `POST /v1/users` as sealed deals, then the

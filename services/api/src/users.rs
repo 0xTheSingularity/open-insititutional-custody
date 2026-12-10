@@ -52,7 +52,10 @@
 //! - `POST /v1/users` may carry a sealed `backup` and `escrow` deal.
 //! - `POST /v1/users/{root}/rotations` `{deal}`, `.../rotations/complete`
 //!   `{}`, `.../rotations/cancel` `{signature}`, and
-//!   `.../network-delegation` `{deal}`.
+//!   `.../network-delegation` `{deal}` (refused until validator-only
+//!   signing is wired).
+//! - `POST /v1/users/{root}/passkeys` with `signature` replaces the approval
+//!   passkey after a rotation or recovery.
 //! - `POST /v1/users/{root}/recoveries` `{proof}`, `.../recoveries/cancel`
 //!   `{signature}`, `.../recoveries/complete` `{mask}`.
 //! - `POST /v1/users/{root}/escrow/requests` `{signature}`,
@@ -74,7 +77,8 @@ use oic_crypto_provider::{
     NativeNonceSlot, PeerMessage, ProtocolStep, RootId, UserKeyId, UserParty,
 };
 use oic_crypto_provider_frost_ed25519::user_share::{
-    PasskeyApprover, SealedBackupDeal, SealedEscrowDeal, SealedUserDeal, UserDealKind, UserKeyView, UserRegistration,
+    verify_approval_passkey, PasskeyApprover, SealedBackupDeal, SealedEscrowDeal, SealedUserDeal, UserDealKind, UserKeyView,
+    UserRegistration,
 };
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
@@ -254,6 +258,9 @@ pub struct UserEnrollmentRequest {
 
 /// Body of `POST /v1/users/{root}/passkeys`: the passkey that approves each
 /// user-side session. Send the public key from the passkey's registration.
+/// To replace a registered passkey after a rotation or recovery, add
+/// `signature` from `UserShareKey::sign_approval_passkey` by the current
+/// share over the current view and `public_key_sec1`.
 ///
 /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +272,10 @@ pub struct PasskeyRegistration {
     pub rp_id: String,
     /// Exact origins an assertion may come from.
     pub allowed_origins: Vec<String>,
+    /// Only to replace a registered passkey: the current share's
+    /// `sign_approval_passkey` signature over `public_key_sec1`. Never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Bytes>,
 }
 
 impl PasskeyRegistration {
@@ -292,6 +303,10 @@ pub struct EnrolledUser {
     pub view: UserKeyView,
     /// The registered approval passkey, once registered.
     pub passkey: Option<PasskeyRegistration>,
+    /// The user point (`A_u`) in force when `passkey` was registered. The
+    /// passkey can be replaced only after the share changes from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_user_point: Option<Bytes>,
     /// The 32-byte Ed25519 identity key of each validator of the network
     /// key, to seal deals to (`UserDeal::seal`). Filled in replies of
     /// `GET /v1/users/{root}`; never stored.
@@ -833,6 +848,7 @@ impl<S: AuthorityStore> Api<S> {
             key: user_key_descriptor(network, &UserKeyId::new(root, SchemeId::Ed25519Pure), view.address_public_key())?,
             view,
             passkey: None,
+            passkey_user_point: None,
             validator_identities: BTreeMap::new(),
         };
         let stored = self.store.insert_record(USER_KIND, &root.to_hex(), &user)?;
@@ -843,10 +859,22 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// `POST /v1/users/{root}/passkeys`: register the passkey that approves
-    /// each user-side session. Refuses an invalid key or configuration
-    /// (`InvalidRequest`, from `oic_webauthn::validate_credential`), an
-    /// unknown user (`NotFound`), and a different passkey once one is
-    /// registered (`Conflict`); the same one again returns the record.
+    /// each user-side session; the same one again returns the record.
+    ///
+    /// How to replace it after a rotation or recovery (for example when the
+    /// recovered factor replaced a lost passkey): create the new passkey,
+    /// sign its SEC1 key with the current share
+    /// (`UserShareKey::sign_approval_passkey` over the current view) and send
+    /// it as `signature`. The replacement is allowed only once the user point
+    /// differs from the one in force when the current passkey was registered,
+    /// so a thief holding an unchanged share cannot swap the passkey; the
+    /// rotation or recovery delay guards that change.
+    ///
+    /// Refuses an invalid key or configuration (`InvalidRequest`, from
+    /// `oic_webauthn::validate_credential`), an unknown user (`NotFound`), a
+    /// different passkey without `signature` (`Conflict`), a replacement
+    /// before the share changed (`PolicyDenied`), and a signature by any
+    /// other share or over another passkey or view (`InvalidSignature`).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn register_passkey(&self, principal: &ApiCredential, root: &str, passkey: PasskeyRegistration) -> OicResult<EnrolledUser> {
@@ -854,13 +882,23 @@ impl<S: AuthorityStore> Api<S> {
         let desk = self.desk()?;
         let root = parse_root(root)?;
         let old = desk.user(&root)?.ok_or_else(|| missing("user"))?;
+        let signature = passkey.signature.clone();
+        let passkey = PasskeyRegistration { signature: None, ..passkey };
         passkey.approver()?;
-        match &old.passkey {
-            Some(p) if *p == passkey => return Ok(old),
-            Some(_) => return Err(OicError::new(ErrorCode::Conflict, "a passkey is already registered for this user")),
-            None => {}
+        if old.passkey.as_ref() == Some(&passkey) {
+            return Ok(old);
         }
-        let new = EnrolledUser { passkey: Some(passkey), ..old.clone() };
+        let view = desk.common(&old.network_key_id, &UserCall::View { root_id: root })?;
+        if old.passkey.is_some() {
+            let signature = signature.ok_or_else(|| {
+                OicError::new(ErrorCode::Conflict, "a passkey is already registered for this user; replace it with the current share's signature after a rotation or recovery")
+            })?;
+            if old.passkey_user_point.as_ref().is_none_or(|p| *p == view.user_point) {
+                return Err(OicError::policy_denied("the share has not changed since this passkey was registered; rotate or recover first"));
+            }
+            verify_approval_passkey(&view, passkey.public_key_sec1.as_slice(), signature.as_slice())?;
+        }
+        let new = EnrolledUser { passkey: Some(passkey), passkey_user_point: Some(view.user_point), ..old.clone() };
         self.store.replace_record(USER_KIND, &root.to_hex(), &old, &new)?;
         Ok(new)
     }
@@ -981,15 +1019,27 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// `POST /v1/users/{root}/network-delegation` (manage_users or administer on
-    /// every vault): the opt-in network delegation deal, sealed. It cannot be
-    /// undone. Refuses another deal kind (`InvalidRequest`).
+    /// every vault): refused (`UnsupportedCapability`, HTTP 400) for every
+    /// deal, and nothing is sent to a validator. A delegated user signs with
+    /// the validators alone, but this API, the coordinator's user driver and
+    /// the signer still require the user party in every session, so a
+    /// delegated user could never spend through the API again, and
+    /// delegation also ends rotation and recovery. The provider-level
+    /// delegation (`accept_sealed_user_deal_at` with a `NetworkDelegation`
+    /// deal) stays tested; open this route once the validator-only session
+    /// path is wired. A deal of another kind is refused first
+    /// (`InvalidRequest`).
     ///
     /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
     pub fn delegate_user_to_network(&self, principal: &ApiCredential, root: &str, request: UserDealRequest) -> OicResult<UserKeyView> {
+        self.authorize_institution(principal, Scope::ManageUsers)?;
         if request.deal.public.kind != UserDealKind::NetworkDelegation {
             return Err(OicError::invalid_request("this route takes a network delegation deal; send rotations to /rotations"));
         }
-        self.user_write(principal, root, |_, now| Ok(UserCall::AcceptDeal { deal: request.deal, now }))
+        parse_root(root)?;
+        Err(OicError::unsupported(
+            "network delegation is refused until validator-only signing is wired through the API, coordinator and signer; a delegated user could not spend",
+        ))
     }
 
     /// `POST /v1/users/{root}/recoveries` (manage_users or administer on every vault): the

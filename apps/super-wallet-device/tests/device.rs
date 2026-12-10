@@ -11,7 +11,7 @@
 //! Verify: `cargo test -p oic-super-wallet-device --test device`
 use curve25519_dalek::{EdwardsPoint, Scalar};
 use oic_crypto_provider::*;
-use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, SealedUserDeal, UserKeyView, UserRegistration, UserShareKey, USER_PROTOCOL_VERSION};
+use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, verify_approval_passkey, SealedUserDeal, UserKeyView, UserRegistration, UserShareKey, USER_PROTOCOL_VERSION};
 use oic_crypto_provider_frost_ed25519::{build_signing_package, run_dkg, FrostEd25519Provider};
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
@@ -629,6 +629,13 @@ fn lifecycle_signatures_reach_the_validators() {
     let mask = *backup.backup_unseal_mask(&view).unwrap();
     let recovered = n.agreed(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + 7 * DAY));
     assert_eq!(recovered.user_point.as_slice(), backup.user_point().unwrap().as_slice());
+
+    // The recovered factor binds a new approval passkey; the lost primary cannot.
+    let passkey = [2u8; 33];
+    let bound = sig(backup.sign_approval_passkey(&recovered, &passkey, &mut rng(50)).unwrap());
+    verify_approval_passkey(&recovered, &passkey, bound.as_slice()).unwrap();
+    let lost = primary.sign_approval_passkey(&recovered, &passkey, &mut rng(51));
+    assert!(lost.map_or(true, |s| verify_approval_passkey(&recovered, &passkey, s.as_slice()).is_err()), "only the current share binds a passkey");
 
     // A view for another root id is refused before any signing.
     let mut foreign = recovered.clone();

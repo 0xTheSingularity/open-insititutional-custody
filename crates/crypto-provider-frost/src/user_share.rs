@@ -149,6 +149,8 @@ pub const ESCROW_WITHDRAW_CONTEXT: &str = "SW/escrow-withdraw/v1";
 pub const BACKUP_CANCEL_CONTEXT: &str = "SW/backup-cancel/v1";
 /// Context of the current share's cancellation of a held primary rotation.
 pub const ROTATION_CANCEL_CONTEXT: &str = "SW/rotation-cancel/v1";
+/// Context of the current share's binding of a new approval passkey.
+pub const APPROVAL_PASSKEY_CONTEXT: &str = "SW/approval-passkey/v1";
 
 // ---------------------------------------------------------------------------
 // Scalar and point helpers (public data travels as 32-byte encodings)
@@ -585,6 +587,19 @@ impl UserShareKey {
         self.sign(&rotation_cancel_statement(&view.root_id, &view.network_key_id, &view.user_point, &p.new_user_point, p.ready_at), rng)
     }
 
+    /// The current share's binding of a new approval passkey (not audited;
+    /// never use with real funds): a signature over
+    /// [`approval_passkey_statement`] for this root id, the current user
+    /// point and the passkey's SEC1 public key. A host that gates user
+    /// sessions on an approval passkey checks it with
+    /// [`verify_approval_passkey`] before replacing the passkey, for example
+    /// after a recovery that lost the old one (`POST /v1/users/{root}/passkeys`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share approval_passkey`
+    pub fn sign_approval_passkey<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, passkey_sec1: &[u8], rng: &mut R) -> OicResult<Bytes> {
+        self.sign(&approval_passkey_statement(&view.root_id, &view.user_point, passkey_sec1), rng)
+    }
+
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
     /// address: deals `d = a_old - a_new` t-of-n to `view.committee` with
     /// FROST `split`, registers `new` with a fresh proof, and authorizes both
@@ -741,6 +756,23 @@ fn backup_user_statement(root_id: &RootId, factor: RecoveryFactor, exit: &ExitAu
 fn backup_cancel_statement(root_id: &RootId, backup_point: &Bytes, attempt: u64) -> Vec<u8> {
     let attempt = attempt.to_be_bytes();
     length_prefixed(&[BACKUP_CANCEL_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), backup_point.as_slice(), &attempt])
+}
+
+/// The statement [`UserShareKey::sign_approval_passkey`] signs:
+/// `"SW/approval-passkey/v1" || curve || root_id || user_point || passkey_sec1`,
+/// length-prefixed.
+pub fn approval_passkey_statement(root_id: &RootId, user_point: &Bytes, passkey_sec1: &[u8]) -> Vec<u8> {
+    length_prefixed(&[APPROVAL_PASSKEY_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), user_point.as_slice(), passkey_sec1])
+}
+
+/// Check that the share behind `view.user_point` signed `passkey_sec1` as
+/// this user's approval passkey ([`UserShareKey::sign_approval_passkey`]).
+/// Refuses any other signer, root id, user point or passkey
+/// (`InvalidSignature`). Not audited; never use with real funds.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share approval_passkey`
+pub fn verify_approval_passkey(view: &UserKeyView, passkey_sec1: &[u8], signature: &[u8]) -> OicResult<()> {
+    verify_user_signature(view.user_point.as_slice(), &approval_passkey_statement(&view.root_id, &view.user_point, passkey_sec1), signature)
 }
 
 /// Bytes the current user share signs to cancel a held primary rotation:
@@ -2852,6 +2884,28 @@ impl FrostProvider {
         let p = &deal.public;
         let share = self.open_sealed_share(&deal.sealed_shares, &p.root_id, user_deal_tag(&p.kind), &p.commitment)?;
         self.accept_user_deal_at(key_id, p, &share, now)
+    }
+
+    /// Check a [`SealedUserDeal`] the way [`Self::accept_sealed_user_deal_at`]
+    /// would, without changing any state (not audited; never use with real
+    /// funds). A host that applies one deal to several validators calls this
+    /// on every validator first, so a share that does not open or check for
+    /// one of them refuses the deal everywhere instead of rotating some
+    /// validators and not others. Same refusals as `accept_sealed_user_deal_at`,
+    /// except the clock-dependent hold.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn check_sealed_user_deal(&self, key_id: &KeyId, deal: &SealedUserDeal) -> OicResult<()> {
+        let p = &deal.public;
+        let share = self.open_sealed_share(&deal.sealed_shares, &p.root_id, user_deal_tag(&p.kind), &p.commitment)?;
+        self.refuse_during_refresh(key_id)?;
+        let users = self.users.lock();
+        let rec = users.get(&(key_id.clone(), p.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", p.root_id)))?;
+        if rec.pending_rotation.is_some() {
+            return Err(OicError::resource_conflict("a primary rotation is pending; complete it first"));
+        }
+        rec.check_deal(self.identifier, p, &share)?.zeroize();
+        Ok(())
     }
 
     /// [`Self::register_user_with_recovery`] with sealed deals: opens this

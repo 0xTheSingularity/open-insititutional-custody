@@ -226,6 +226,16 @@ impl UserSecret {
         self.key_for(view)?.sign_escrow_withdrawal(view, rng)
     }
 
+    /// The current share's binding of a new approval passkey
+    /// (`UserShareKey::sign_approval_passkey`), the `signature` of
+    /// `POST /v1/users/{root}/passkeys` that replaces the registered passkey
+    /// after a rotation or recovery. Not audited; never use with real funds.
+    ///
+    /// Verify: `cargo test -p oic-super-wallet-device --test device lifecycle_signatures_reach_the_validators`
+    pub fn sign_approval_passkey<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, passkey_sec1: &[u8], rng: &mut R) -> OicResult<Bytes> {
+        self.key_for(view)?.sign_approval_passkey(view, passkey_sec1, rng)
+    }
+
     /// Lower or revoke the agent capability with the backup factor (`self`
     /// is the backup secret; `UserShareKey::sign_agent_change`).
     ///

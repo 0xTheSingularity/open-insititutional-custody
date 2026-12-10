@@ -1149,7 +1149,7 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let enrolled: EnrolledUser = serde_json::from_value(s.ok("POST", "/v1/users", &console, Some(body)).await).unwrap();
     // 3. Register the passkey.
     let sec1 = passkey().verifying_key().to_encoded_point(true).as_bytes().to_vec();
-    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()] };
+    let passkey = PasskeyRegistration { public_key_sec1: Bytes(sec1), rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], signature: None };
     s.ok("POST", &format!("/v1/users/{root}/passkeys"), &console, Some(serde_json::to_value(passkey).unwrap())).await;
     // 4. One call enrolls and activates the wallet at X_u and adds it and
     // the user key to every signer's material enrollment; a repeat returns

@@ -58,7 +58,8 @@ Bitcoin Taproot (P2TR key path) runs on its own BIP340 network key; see [super-w
 - cggmp24 per-user validator state is sealed with `oic-at-rest` and an external high-water mark; no HSM or SoftHSM test covers the cggmp24 provider.
 - D2 refuses user keys on purpose: its sessions open only after a finalized Release, so a user's passkey approval would come after the point of possible issuance (see `docs/signer-network.md`, "Super wallet user keys in D2"). Supporting them needs the approval ordered into the finalized reservation.
 - The `oic-node` topology runs three signers, so user + 5-of-7 over real processes runs in the signer-net harness (NET-7), not in `oic-node`. `oic-node register-user` needs the signers stopped.
-- The API relays the user side to the device by polling and keeps pending steps in memory; they do not survive an API restart. Lifecycle routes (rotation and its cancel, backup and escrow recovery, agent changes, network delegation) take sealed deals and emit `user.*` events; there is no push channel to the device yet.
+- The API relays the user side to the device by polling and keeps pending steps in memory; they do not survive an API restart. Lifecycle routes (rotation and its cancel, backup and escrow recovery, agent changes) take sealed deals and emit `user.*` events; there is no push channel to the device yet.
+- Network delegation is refused by the API (`UNSUPPORTED_CAPABILITY`): the API, the coordinator's FROST user driver and the signer require the user party in every session, and a delegated key refuses one, so a delegated user could not spend. The provider-level delegation stays tested (`network_delegation_is_opt_in`).
 - No real HSM or Nitro hardware has been tested (SoftHSM only).
 - A33 manual-recovery items: see `docs/share-refresh-and-repair.md`, "What is still open".
 - Taproot user keys are not wired into the coordinator, signer-core or signer-net; the TAPROOT tests run at the provider boundary.

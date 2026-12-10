@@ -2636,6 +2636,66 @@ fn sealed_deals_enroll_rotate_and_recover_for_the_same_address() {
     assert!(dalek_verify(view.address_key.as_slice(), b"recovered", &out.signature));
 }
 
+/// How a host lets a user replace the approval passkey (not audited; never
+/// use with real funds): the current share signs the new passkey's SEC1 key
+/// with `sign_approval_passkey`, and the host checks it with
+/// `verify_approval_passkey` against the validators' current view. The
+/// signature binds the passkey, the root id and the current user point, so
+/// it does not carry over to another passkey, and a share that was rotated
+/// away cannot sign for the new view.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share approval_passkey`
+#[test]
+fn approval_passkey_binding_is_signed_by_the_current_share_only() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let (new_passkey, other_passkey) = ([2u8; 33], [3u8; 33]);
+    let signed = prf_key(1).sign_approval_passkey(&view, &new_passkey, &mut rng(40)).unwrap();
+    verify_approval_passkey(&view, &new_passkey, signed.as_slice()).unwrap();
+    let refused = |v: &UserKeyView, passkey: &[u8], sig: &Bytes| assert_eq!(verify_approval_passkey(v, passkey, sig.as_slice()).unwrap_err().code, ErrorCode::InvalidSignature);
+    refused(&view, &other_passkey, &signed);
+    refused(&view, &new_passkey, &prf_key(2).sign_approval_passkey(&view, &new_passkey, &mut rng(41)).unwrap());
+
+    // After a rotation the old share's binding no longer checks; the new one does.
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(42)).unwrap().seal(&identities(&all), &mut rng(43)).unwrap();
+    let rotated = agreed(all.iter().map(|v| v.accept_sealed_user_deal_at(&net(), &deal, T0).unwrap()).collect());
+    refused(&rotated, &new_passkey, &signed);
+    refused(&rotated, &new_passkey, &prf_key(1).sign_approval_passkey(&rotated, &new_passkey, &mut rng(44)).unwrap());
+    let by_new = prf_key(2).sign_approval_passkey(&rotated, &new_passkey, &mut rng(45)).unwrap();
+    verify_approval_passkey(&rotated, &new_passkey, by_new.as_slice()).unwrap();
+}
+
+/// How a host applying one sealed deal to several validators avoids a split
+/// (not audited; never use with real funds): `check_sealed_user_deal` on
+/// every validator first. A deal whose share is good for v1 but tampered for
+/// v2 passes v1's check, fails v2's, and changes no validator; the corrected
+/// deal then applies everywhere.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[test]
+fn a_sealed_deal_bad_for_one_validator_is_refused_by_the_check_before_any_commits() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let ids = identities(&all);
+    let view = enroll(&all, &prf_key(1));
+    let deal = prf_key(1).rotation_deal(&prf_key(2), &view, &mut rng(5)).unwrap().seal(&ids, &mut rng(6)).unwrap();
+    let mut bad = deal.clone();
+    bad.sealed_shares.get_mut(vs[1].participant()).unwrap().0[40] ^= 1;
+    vs[0].check_sealed_user_deal(&net(), &bad).unwrap();
+    assert_eq!(vs[1].check_sealed_user_deal(&net(), &bad).unwrap_err().code, ErrorCode::InvalidSignature);
+    for v in &all {
+        assert_eq!(v.user_view(&net(), &root()).unwrap(), view, "a check changes no validator");
+    }
+    for v in &all {
+        v.check_sealed_user_deal(&net(), &deal).unwrap();
+    }
+    let rotated = agreed(all.iter().map(|v| v.accept_sealed_user_deal_at(&net(), &deal, T0).unwrap()).collect());
+    assert_eq!(rotated.user_point.as_slice(), prf_key(2).user_point().as_slice());
+    // After the rotation the old deal no longer checks anywhere.
+    assert!(vs[0].check_sealed_user_deal(&net(), &deal).is_err());
+}
+
 /// A sealed share opens only for its validator, root id and deal kind, and
 /// not after any byte of its ciphertext changes; a small-order identity key
 /// is refused at seal time (not audited; never use with real funds).

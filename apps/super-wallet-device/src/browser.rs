@@ -186,6 +186,16 @@ impl BrowserSecret {
         Ok(hex0x(self.0.sign_escrow_withdrawal(&json(view_json)?, &mut OsRng).map_err(js)?.as_slice()))
     }
 
+    /// `0x` signature binding a new approval passkey (`passkey_sec1_hex`,
+    /// `0x` SEC1 public key) to the current share, for `signature` in
+    /// `POST /v1/users/{root}/passkeys` after a rotation or recovery.
+    ///
+    /// Verify: `node apps/super-wallet-device/web/smoke.mjs /tmp/sw-web/pkg`
+    pub fn sign_approval_passkey(&self, view_json: &str, passkey_sec1_hex: &str) -> Result<String, JsValue> {
+        let sec1: Bytes = json(&serde_json::Value::String(passkey_sec1_hex.to_owned()).to_string())?;
+        Ok(hex0x(self.0.sign_approval_passkey(&json(view_json)?, sec1.as_slice(), &mut OsRng).map_err(js)?.as_slice()))
+    }
+
     /// `0x` signature of an `AgentCapabilityChange` JSON (backup secret).
     ///
     /// Verify: `cargo test -p oic-super-wallet-device --test device lifecycle_signatures_reach_the_validators`

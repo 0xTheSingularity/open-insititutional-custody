@@ -226,6 +226,15 @@ impl UserRegistry for LocalUsers {
             UserCall::Register { registration, .. } => {
                 self.on_each(&registration.root_id, |p| register_or_resume(p, network_key_id, registration, || call.apply(p, network_key_id)))
             }
+            UserCall::AcceptDeal { deal, .. } => {
+                // Each validator opens its own sealed share. Check them all
+                // before any validator commits, so one bad ciphertext refuses
+                // the deal everywhere instead of splitting the user's state.
+                for (p, _) in &self.validators {
+                    p.check_sealed_user_deal(network_key_id, deal)?;
+                }
+                self.validators.iter().map(|(p, _)| call.apply(p, network_key_id)).collect()
+            }
             _ => self.validators.iter().map(|(p, _)| call.apply(p, network_key_id)).collect(),
         }
     }

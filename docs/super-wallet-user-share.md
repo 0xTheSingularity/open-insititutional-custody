@@ -348,7 +348,8 @@ commitment). Read the identities from `GET /v1/users/{root}`
 |---|---|---|
 | Enroll with backup or escrow | `POST /v1/users` | `{network_key_id, registration, backup?, escrow?}` (sealed deals) |
 | Rotate | `POST /v1/users/{root}/rotations`, `.../rotations/complete`, `.../rotations/cancel` | `{deal}`, `{}`, `{signature}` (`sign_rotation_cancel`, current share) |
-| Network delegation (irreversible) | `POST /v1/users/{root}/network-delegation` | `{deal}` |
+| Network delegation (irreversible) | `POST /v1/users/{root}/network-delegation` | `{deal}`; refused (`UNSUPPORTED_CAPABILITY`) until validator-only signing is wired, because a delegated user could not spend through the API |
+| Replace the approval passkey after a rotation or recovery | `POST /v1/users/{root}/passkeys` | `{public_key_sec1, rp_id, allowed_origins, signature}` (`sign_approval_passkey`, current share); refused while the share is the one in force when the passkey was registered |
 | Backup recovery | `POST /v1/users/{root}/recoveries`, `/cancel`, `/complete` | `{proof}`, `{signature}`, `{mask}` |
 | Escrow recovery | `POST /v1/users/{root}/escrow/requests`, `/cancel`, `/complete`; `.../escrow/withdraw` | `{signature}`, `{signature}`, `{}`; `{signature}` |
 | Agent | `POST /v1/users/{root}/agent`, `.../agent/change` | `{capability, signature}`, `{change, signature}` |
@@ -619,7 +620,14 @@ a wrong mask then fails the unsealed-share check with the same error.
   cap persists across rotation; only a backup recovery clears it. A lowered
   cap keeps each validator's session count.
 - **Network delegation** cannot be undone, and rotating a delegated user is
-  refused.
+  refused. The API refuses delegation for now: it, the coordinator's user
+  driver and the signer still put the user party in every session, which a
+  delegated key refuses, so a delegated user could not spend.
+- **Approval passkey after recovery.** A recovery that replaced a lost
+  passkey also lost the approval passkey. The current share signs a new one
+  (`sign_approval_passkey`), and the API accepts it only once the user
+  point differs from the one in force at registration, so a thief with an
+  unchanged share cannot swap it.
 - **Operation ids.** The caller must give every candidate of one operation
   the same `OperationFamilyId` and use a fresh id for each new operation.
   The backends check the binding, but they do not check that two payloads
