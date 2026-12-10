@@ -108,6 +108,10 @@ pub(crate) struct LocalUsers {
     signers: Vec<Arc<Signer>>,
     enrollment: Mutex<MaterialEnrollment>,
     admins: Option<crate::dev_admin::DevelopmentAdminKeys>,
+    /// Held for each whole call across the validators, so two calls (say a
+    /// backup and an escrow completion) cannot interleave validator by
+    /// validator and leave them at different user points.
+    lifecycle: Mutex<()>,
 }
 
 impl LocalUsers {
@@ -140,6 +144,7 @@ impl LocalUsers {
             signers: signers.to_vec(),
             enrollment: Mutex::new(enrollment),
             admins: crate::dev_admin::DevelopmentAdminKeys::load(state, p)?,
+            lifecycle: Mutex::new(()),
         }))
     }
 
@@ -215,6 +220,7 @@ impl UserRegistry for LocalUsers {
         if *network_key_id != self.network {
             return Err(OicError::new(ErrorCode::NotFound, "super wallet users run on the local Solana FROST key only"));
         }
+        let _one = self.lifecycle.lock().map_err(|_| OicError::internal("user lifecycle lock poisoned"))?;
         self.on_each(&registration.root_id, |p| register_or_resume(p, network_key_id, registration, || p.register_user(network_key_id, registration)))
     }
 
@@ -222,6 +228,7 @@ impl UserRegistry for LocalUsers {
         if *network_key_id != self.network {
             return Err(OicError::new(ErrorCode::NotFound, "super wallet users run on the local Solana FROST key only"));
         }
+        let _one = self.lifecycle.lock().map_err(|_| OicError::internal("user lifecycle lock poisoned"))?;
         match call {
             UserCall::Register { registration, .. } => {
                 self.on_each(&registration.root_id, |p| register_or_resume(p, network_key_id, registration, || call.apply(p, network_key_id)))
