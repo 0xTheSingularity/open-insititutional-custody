@@ -12,8 +12,9 @@ same inputs. The authority releases it beside the original
 (`ExposureClaimMode::MutuallyExclusiveInputSet`, charged once) and refuses
 the same operation over a different input set while a sibling may be
 issued. `BitcoinRpcClient::fee_bump_evidence` reads the replaced inputs
-that Esplora hides because its mempool spends them. Not audited; never use
-with real funds.
+that Esplora hides because its mempool spends them. Reservations store the
+pre-upgrade `Additive` mode, so an older binary still opens the authority
+snapshot. Not audited; never use with real funds.
 
 **Compatibility break.** The authorization envelope moved to
 `OIC/AUTHORIZATION/v2`: it now commits to the enrolled asset, wallet, vault,

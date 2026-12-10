@@ -61,9 +61,13 @@
 //!    operation family. The replacement spends exactly the same inputs and
 //!    pays more out of change; the authority releases it beside the original
 //!    because both spend the same input set, and refuses the same operation
-//!    over any other set. Child-pays-for-parent is not built: it would spend
-//!    an unconfirmed change output to the wallet itself, and this adapter
-//!    refuses both.
+//!    over any other set, and a bump that reuses the candidate id of a
+//!    sibling that may be issued. Child-pays-for-parent is not built: it
+//!    would spend an unconfirmed change output to the wallet itself, and
+//!    this adapter refuses both. Also not built: if issuance stops after
+//!    the authority releases a bump and before the broadcaster records it,
+//!    the broadcaster cannot adopt the bump without submitting it; settle
+//!    the family from the original's outcome, or resubmit the bump.
 //!
 //! `tests/adapter.rs` shows the whole sequence and the A25/A26 rejections;
 //! `tests/differential.rs` checks the bytes against the `bitcoin` crate;

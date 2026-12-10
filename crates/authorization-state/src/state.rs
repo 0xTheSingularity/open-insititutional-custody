@@ -209,6 +209,22 @@ impl ExposureClaimMode {
         }
     }
 
+    /// The mode to store in a new reservation record: [`Self::for_resources`],
+    /// except that a Bitcoin input set is stored as [`Self::Additive`]. The
+    /// authority reads the mode through
+    /// [`ReservationRecord::effective_claim_mode`], which derives it from
+    /// the claims, so nothing changes for this binary, and a binary from
+    /// before [`Self::MutuallyExclusiveInputSet`] can still open the
+    /// snapshot after a rollback.
+    ///
+    /// Verify: `cargo test --locked -p oic-authorization-state --test authority rbf_`
+    pub fn stored_for_resources(resources: &[NativeResource]) -> ExposureClaimMode {
+        match Self::for_resources(resources) {
+            ExposureClaimMode::MutuallyExclusiveInputSet { .. } => ExposureClaimMode::Additive,
+            mode => mode,
+        }
+    }
+
     /// Whether two reservations of one operation family can never both
     /// execute on chain: the same exclusive claim on both sides.
     pub fn excludes(&self, other: &ExposureClaimMode) -> bool {

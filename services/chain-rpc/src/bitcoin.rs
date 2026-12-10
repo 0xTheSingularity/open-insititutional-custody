@@ -378,8 +378,11 @@ impl BitcoinRpcClient {
             if is_coinbase && !coinbase_spendable(confirmations) {
                 continue;
             }
+            // Only an explicit answer counts: unspent, spent in the mempool
+            // (the stuck transaction), or spent in a block (left out).
             let spend = self.rest.json(&format!("/tx/{display}/outspend/{}", o.vout))?;
-            if spend["spent"].as_bool() == Some(true) && spend["status"]["confirmed"].as_bool() == Some(true) {
+            let spent = spend["spent"].as_bool().ok_or_else(|| OicError::stale_evidence("Esplora field `spent` is missing"))?;
+            if spent && spend["status"]["confirmed"].as_bool().ok_or_else(|| OicError::stale_evidence("Esplora field `status.confirmed` is missing"))? {
                 continue;
             }
             let out = &tx["vout"][o.vout as usize];

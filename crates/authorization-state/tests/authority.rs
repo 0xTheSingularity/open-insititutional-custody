@@ -812,7 +812,11 @@ fn rbf_to_a_different_input_set_is_refused_and_the_same_set_is_one_exposure() {
     e.auth.reserve(orig.clone()).unwrap();
     e.auth.release(e.release_req(&orig)).unwrap();
     let rid_orig = reservation_id_for(&f.operation_family_id, &orig.candidate_id, 1).unwrap();
-    assert!(matches!(e.auth.reservation(&rid_orig).unwrap().claim_mode, ExposureClaimMode::MutuallyExclusiveInputSet { .. }));
+    // Stored as `Additive`, so an older binary still opens the snapshot;
+    // the authority derives the input-set mode from the claims.
+    let rec = e.auth.reservation(&rid_orig).unwrap();
+    assert_eq!(rec.claim_mode, ExposureClaimMode::Additive);
+    assert!(matches!(rec.effective_claim_mode(), ExposureClaimMode::MutuallyExclusiveInputSet { .. }));
 
     // Another input set: a superset, a subset, and a swapped input. Each
     // reserves (same-family locks) but is never released.
@@ -832,6 +836,12 @@ fn rbf_to_a_different_input_set_is_refused_and_the_same_set_is_one_exposure() {
     // Another family cannot spend those inputs.
     let g = e.register(2);
     assert_eq!(code(e.auth.reserve(e.request(&g, "btc-g", 1, btc_claims(&[(0xa1, 0)], 1, 1)))), ErrorCode::ResourceConflict);
+    // A bump under a possibly issued sibling's candidate id (a higher
+    // revision) is refused: settlement finds the issued candidate by id.
+    let reused = e.request(&f, "btc-orig", 2, btc_claims(&[(0xa1, 0), (0xb2, 3)], 600, 40));
+    e.auth.reserve(reused.clone()).unwrap();
+    assert_eq!(code(e.auth.release(e.release_req(&reused))), ErrorCode::Conflict);
+    e.auth.abort_before_issuance(&reservation_id_for(&f.operation_family_id, &reused.candidate_id, 2).unwrap()).unwrap();
 
     // The bump confirms: the original can never confirm, and the inputs are free.
     e.auth
