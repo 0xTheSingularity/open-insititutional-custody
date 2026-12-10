@@ -720,7 +720,8 @@ pub fn transaction_effects(tx: &Value) -> OicResult<Vec<ChainEffect>> {
     let fee = gas_charged(&e["gasEffects"]["gasSummary"])?;
     let mut order: Vec<[u8; 32]> = Vec::new();
     let mut net: BTreeMap<[u8; 32], i128> = BTreeMap::new();
-    for c in e["balanceChanges"]["nodes"].as_array().into_iter().flatten() {
+    for c in nodes(&e["balanceChanges"])? {
+        let c = &c;
         if c["coinType"]["repr"].as_str() != Some(SUI_TYPE_LONG) {
             continue;
         }
@@ -733,6 +734,11 @@ pub fn transaction_effects(tx: &Value) -> OicResult<Vec<ChainEffect>> {
         *net.entry(owner).or_default() += amount;
     }
     *net.entry(payer).or_default() += fee as i128;
+    // Sui omits zero balance changes: a sponsor reimbursed exactly its gas
+    // has none, but restoring the fee leaves it a transfer leg.
+    if !order.contains(&payer) {
+        order.push(payer);
+    }
     let leg = |index: u32, address: [u8; 32], counterparty: Vec<u8>, amount: i128, kind| ChainEffect {
         tx_id: id.clone(),
         index,

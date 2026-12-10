@@ -113,6 +113,19 @@ fn sui_transaction_effects_charge_the_sponsor_and_keep_rebate_credits() {
             (2, to.to_vec(), MovementDirection::Inbound, 40_000, EffectKind::Transfer),
         ]
     );
+    // The sender reimburses the sponsor exactly its 1 500 gas: the sponsor's
+    // net change is zero, so Sui reports no change for it, yet it still
+    // pays the fee and receives the reimbursement.
+    let reimbursed = tx(sponsor, 1_000, 900, 400, vec![change(&sender, -41_500), change(&to, 40_000)]);
+    assert_eq!(
+        legs(reimbursed),
+        vec![
+            (0, sponsor.to_vec(), MovementDirection::Outbound, 1_500, EffectKind::Fee),
+            (1, sender.to_vec(), MovementDirection::Outbound, 41_500, EffectKind::Transfer),
+            (2, to.to_vec(), MovementDirection::Inbound, 40_000, EffectKind::Transfer),
+            (3, sponsor.to_vec(), MovementDirection::Inbound, 1_500, EffectKind::Transfer),
+        ]
+    );
     // A rebate above the cost (net -2 000 gas) is no fee: the sender's
     // balance change carries the credit.
     let rebated = tx(sender, 1_000, 0, 3_000, vec![change(&sender, 2_000)]);
