@@ -863,6 +863,26 @@ fn op_stack_profile_adds_l1_data_fee_cap() {
     assert_eq!(l1_data_fee_cap(&network_binding_from_profile(&l1.profile).unwrap(), &tx, &l1.evidence).unwrap(), 0);
 }
 
+/// Arbitrum charges its L1 component as gas inside the gas limit: the
+/// worst-case fee is `gas_limit * max_fee_per_gas` without `l1_fee_params`,
+/// and the transaction still gets an L1 settlement level.
+///
+/// Verify: `cargo test -p oic-adapter-evm --test adapter fee_estimation_arbitrum`.
+#[test]
+fn fee_estimation_arbitrum_l1_component_inside_gas_limit() {
+    let mut fx = native_fixture();
+    fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::Arbitrum).unwrap();
+    assert!(!fx.evidence.items.contains_key(KEY_L1_FEE_PARAMS));
+    let c = fx.build();
+    let v = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    assert_eq!(v.decoded.max_native_fee(), Amount(GAS_LIMIT as u128 * (2 * BASE_FEE + PRIORITY_FEE)));
+    let hash = [0x44u8; 32];
+    fx.evidence.items.insert(tx_key(&hash), obs(true, 11, None));
+    let h = L2SafetyHeads { safe_height: 995, safe_hash: Bytes(vec![1; 32]), finalized_height: 989, finalized_hash: Bytes(vec![2; 32]) };
+    fx.evidence.items.insert(KEY_L2_SAFETY_HEADS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&h).unwrap()));
+    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), L2Settlement::SafeOnL1);
+}
+
 /// The proxy slot constants are the ones their standards define.
 #[test]
 fn proxy_slot_constants_match_their_definitions() {
