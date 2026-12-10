@@ -99,6 +99,7 @@
 //! [`Cggmp24Secp256k1Provider::reshare_start`]) keep every address.
 
 use crate::wire::{AuxMsg, Curve, Level, Suite, UserSigningContext};
+use crate::user_state::Persisted;
 use crate::worker::{Progress, Worker};
 use crate::{fresh_rng, not_found, Cggmp24Secp256k1Provider, CeremonyMessage, IdentityKey, IdentityPublicKey, LoadedKey, Primes, Session};
 use cggmp24::generic_ec::serde::CurveName;
@@ -751,10 +752,33 @@ pub(crate) struct AuxSlot {
 }
 
 impl AuxSlot {
+    /// A slot holding the completed aux info read back from sealed state.
+    pub(crate) fn restored(done: Option<(u64, AuxInfo<Level>)>) -> AuxSlot {
+        AuxSlot { done, run: None }
+    }
+
+    /// The completed aux info and its aux epoch, if any.
+    pub(crate) fn done(&self) -> Option<(u64, &AuxInfo<Level>)> {
+        self.done.as_ref().map(|(e, a)| (*e, a))
+    }
+
+    /// The output of a run that finished but is not installed yet.
+    fn pending(&self) -> Option<(u64, &AuxInfo<Level>)> {
+        self.run.as_ref().and_then(|r| r.output.as_ref().map(|o| (r.aux_epoch, o)))
+    }
+
     /// Start a run at `aux_epoch`. An unfinished run at a lower aux epoch
     /// is superseded: it is dropped first, which closes its worker's inbox,
     /// so the thread exits and drops its primes and partial state.
     fn start(&mut self, view: &UserKeyView, me: &ParticipantId, aux_epoch: u64, primes: Primes, rng: ChaCha20Rng) -> OicResult<Vec<UserAuxMessage>> {
+        let out = self.start_pending(view, me, aux_epoch, primes, rng)?;
+        self.finish();
+        Ok(out)
+    }
+
+    /// [`Self::start`] without installing a run that finished at once; see
+    /// [`Self::pending`].
+    fn start_pending(&mut self, view: &UserKeyView, me: &ParticipantId, aux_epoch: u64, primes: Primes, rng: ChaCha20Rng) -> OicResult<Vec<UserAuxMessage>> {
         if self.run.as_ref().is_some_and(|r| r.aux_epoch >= aux_epoch) {
             return Err(OicError::resource_conflict("a per-user aux run at this or a higher aux epoch is already in progress"));
         }
@@ -764,17 +788,21 @@ impl AuxSlot {
         self.run = None;
         let (run, out) = AuxRun::start(view, me, aux_epoch, primes, rng)?;
         self.run = Some(run);
-        self.finish();
         Ok(out)
     }
 
     fn receive(&mut self, m: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
+        let out = self.receive_pending(m)?;
+        self.finish();
+        Ok(out)
+    }
+
+    /// [`Self::receive`] without installing a run that just finished; see
+    /// [`Self::pending`].
+    fn receive_pending(&mut self, m: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
         let run = self.run.as_mut().ok_or_else(|| not_found("no per-user aux run in progress"))?;
         match run.receive(m) {
-            Ok(out) => {
-                self.finish();
-                Ok(out)
-            }
+            Ok(out) => Ok(out),
             Err(e) => {
                 if e.code != ErrorCode::ScopeMismatch {
                     self.run = None;
@@ -1110,6 +1138,19 @@ impl Cggmp24UserSigner {
         s.aggregate(&self.participant, session_id, shares)
     }
 
+    /// Abort one of the user's sessions, for example when the coordinator
+    /// gives up on it before release: its protocol thread stops and the
+    /// session never releases a partial signature afterwards. `NotFound` for
+    /// an unknown session.
+    ///
+    /// Verify: `cargo test --locked -p oic-service-coordinator --test user_share_ecdsa ac05`
+    pub fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        s.abort("aborted by the user side".into());
+        Ok(())
+    }
+
     /// The signed round-2 and round-3 messages one of the user's sessions
     /// sent and accepted: the transcript
     /// [`crate::attribution::partial_signature_culprits`] reads. `NotFound`
@@ -1173,11 +1214,23 @@ fn refuse_during_reshare(provider: &Cggmp24Secp256k1Provider, ceremonies: &BTree
 
 /// One user's state at one validator, per network key.
 pub(crate) struct UserRecord {
-    view: UserKeyView,
+    pub(crate) view: UserKeyView,
     /// This validator's share `e_i` of the per-user addend.
-    addend: Option<Zeroizing<[u8; 32]>>,
-    retired: BTreeSet<Bytes>,
-    aux: AuxSlot,
+    pub(crate) addend: Option<Zeroizing<[u8; 32]>>,
+    pub(crate) retired: BTreeSet<Bytes>,
+    pub(crate) aux: AuxSlot,
+}
+
+impl UserRecord {
+    /// What [`crate::user_state`] writes for this record.
+    pub(crate) fn persisted(&self) -> Persisted<'_> {
+        Persisted { view: &self.view, addend: self.addend.as_deref(), retired: &self.retired, aux: self.aux.done() }
+    }
+}
+
+/// The written form of every record in `users` except the one at `skip`.
+fn persisted_except<'a>(users: &'a BTreeMap<(KeyId, RootId), UserRecord>, skip: &(KeyId, RootId)) -> Vec<Persisted<'a>> {
+    users.iter().filter(|(k, _)| *k != skip).map(|(_, r)| r.persisted()).collect()
 }
 
 /// One user's record in a staged refresh, as sealed with the staged share
@@ -1383,7 +1436,12 @@ impl Cggmp24Secp256k1Provider {
         if users.contains_key(&slot) {
             return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
         }
-        users.insert(slot, UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), aux: AuxSlot::default() });
+        let record = UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), aux: AuxSlot::default() };
+        let mut written = persisted_except(&users, &slot);
+        written.push(record.persisted());
+        self.persist_users(&written)?;
+        drop(written);
+        users.insert(slot, record);
         Ok(view)
     }
 
@@ -1401,17 +1459,48 @@ impl Cggmp24Secp256k1Provider {
     pub fn user_aux_start(&self, key_id: &KeyId, root_id: &RootId, aux_epoch: u64, primes: Primes) -> OicResult<Vec<UserAuxMessage>> {
         let rng = fresh_rng(&self.rng);
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        let slot = (key_id.clone(), *root_id);
+        let rec = users.get_mut(&slot).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
         let view = rec.view.clone();
-        rec.aux.start(&view, &self.participant, aux_epoch, primes, rng)
+        let out = rec.aux.start_pending(&view, &self.participant, aux_epoch, primes, rng)?;
+        self.install_aux(&mut users, &slot)?;
+        Ok(out)
     }
 
     /// Feed one per-user aux message addressed to this validator (or
     /// broadcast). A cggmp24 failure ends the run (`InvalidRequest`).
     pub fn user_aux_receive(&self, key_id: &KeyId, message: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), message.user_key.root_id)).ok_or_else(|| not_found("user is not registered"))?;
-        rec.aux.receive(message)
+        let slot = (key_id.clone(), message.user_key.root_id);
+        let rec = users.get_mut(&slot).ok_or_else(|| not_found("user is not registered"))?;
+        let out = rec.aux.receive_pending(message)?;
+        self.install_aux(&mut users, &slot)?;
+        Ok(out)
+    }
+
+    /// Seal and install the aux info of a run under `slot` that just
+    /// finished; nothing when it has not. If the write fails, the finished
+    /// run is dropped and the previous aux info stays (`RecoveryRequired`):
+    /// run the aux generation again with a higher aux epoch.
+    fn install_aux(&self, users: &mut BTreeMap<(KeyId, RootId), UserRecord>, slot: &(KeyId, RootId)) -> OicResult<()> {
+        let written = {
+            let Some(rec) = users.get(slot) else { return Ok(()) };
+            let Some(aux) = rec.aux.pending() else { return Ok(()) };
+            let mut written = persisted_except(users, slot);
+            written.push(Persisted { aux: Some(aux), ..rec.persisted() });
+            self.persist_users(&written)
+        };
+        let rec = users.get_mut(slot).ok_or_else(|| OicError::internal("user record vanished"))?;
+        match written {
+            Ok(()) => {
+                rec.aux.finish();
+                Ok(())
+            }
+            Err(e) => {
+                rec.aux.run = None;
+                Err(e)
+            }
+        }
     }
 
     /// Accept a user's rotation deal. `share` is this validator's entry of
@@ -1436,7 +1525,8 @@ impl Cggmp24Secp256k1Provider {
         refuse_during_reshare(self, &ceremonies, key_id)?;
         let mut sessions = self.sessions.lock();
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
+        let slot = (key_id.clone(), deal.root_id);
+        let rec = users.get(&slot).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
         let view = &rec.view;
         schnorr_verify(
             view.user_point.as_slice(),
@@ -1467,11 +1557,22 @@ impl Cggmp24Secp256k1Provider {
         };
         d.zeroize();
         let new_commitment = if view.addend_commitment.is_empty() { deal.commitment.clone() } else { add_commitments(&view.addend_commitment, &deal.commitment)? };
-        rec.addend = Some(scalar_bytes(&e));
+        let addend = scalar_bytes(&e);
         e.zeroize();
-        rec.retired.insert(rec.view.user_point.clone());
-        rec.view.addend_commitment = new_commitment;
-        rec.view.user_point = reg.user_point.clone();
+        let mut retired = rec.retired.clone();
+        retired.insert(rec.view.user_point.clone());
+        let mut next = rec.view.clone();
+        next.addend_commitment = new_commitment;
+        next.user_point = reg.user_point.clone();
+        // Sealed before anything changes in memory.
+        let mut written = persisted_except(&users, &slot);
+        written.push(Persisted { view: &next, addend: Some(&*addend), retired: &retired, aux: rec.aux.done() });
+        self.persist_users(&written)?;
+        drop(written);
+        let rec = users.get_mut(&slot).ok_or_else(|| OicError::internal("user record vanished"))?;
+        rec.addend = Some(addend);
+        rec.retired = retired;
+        rec.view = next;
         for s in sessions.values_mut() {
             if s.key_id == *key_id && s.state == crate::SessionState::Running && s.user.as_ref().is_some_and(|c| c.party.key.root_id == deal.root_id) {
                 s.abort("the user rotated their share".into());
@@ -1818,23 +1919,43 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies, sessions, users.
         let mut ceremonies = self.ceremonies.lock();
         let mut sessions = self.sessions.lock();
-        let had_ceremony = ceremonies.remove(key_id).is_some() | self.staged.lock().remove(key_id).is_some();
-        if self.keys.lock().remove(key_id).is_none() && !had_ceremony {
+        let has_staged = self.staged.lock().contains_key(key_id);
+        if !self.keys.lock().contains_key(key_id) && !ceremonies.contains_key(key_id) && !has_staged {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
-        self.users.lock().retain(|(k, _), _| k != key_id);
+        // Seal the records' removal first: if that write fails, the key
+        // and its ceremony stay and erase_key can be retried.
+        {
+            let mut users = self.users.lock();
+            let written: Vec<Persisted<'_>> = users.iter().filter(|((k, _), _)| k != key_id).map(|(_, r)| r.persisted()).collect();
+            self.persist_users(&written)?;
+            drop(written);
+            users.retain(|(k, _), _| k != key_id);
+        }
+        ceremonies.remove(key_id);
+        self.staged.lock().remove(key_id);
+        self.keys.lock().remove(key_id);
         for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
             s.abort("key erased".into());
         }
         Ok(())
     }
 
-    pub(crate) fn install_users(&self, key_id: &KeyId, records: Vec<(RootId, UserRecord)>) {
+    /// Replace every user record under `key_id` with `records` (a finished
+    /// reshare or refresh), sealed first; a write failure installs nothing
+    /// and leaves `records` as they were, so a staged refresh stays staged.
+    pub(crate) fn install_users(&self, key_id: &KeyId, records: &mut Vec<(RootId, UserRecord)>) -> OicResult<()> {
         let mut users = self.users.lock();
+        {
+            let mut written: Vec<Persisted<'_>> = users.iter().filter(|((k, _), _)| k != key_id).map(|(_, r)| r.persisted()).collect();
+            written.extend(records.iter().map(|(_, r)| r.persisted()));
+            self.persist_users(&written)?;
+        }
         users.retain(|(k, _), _| k != key_id);
-        for (root, rec) in records {
+        for (root, rec) in records.drain(..) {
             users.insert((key_id.clone(), root), rec);
         }
+        Ok(())
     }
 }
 

@@ -22,6 +22,10 @@
 //! * [`DevSingleKeyDriver`]: no round-1 traffic; one release message per
 //!   session, attributed to the signer itself at its own generation, whose
 //!   payload is `SHA-256(message_or_digest)`.
+//! * [`Cggmp24Secp256k1UserDriver`] (super wallet user keys on cggmp24; not
+//!   audited, never use with real funds): the same routing over protocol
+//!   `cggmp24-secp256k1-user/1`, with the user party as one more signer and
+//!   exactly `t` validators.
 //! * [`Cggmp24Secp256k1Driver`] (threshold ECDSA for EVM; not audited, never
 //!   use with real funds): the signers exchange several rounds themselves.
 //!   The driver routes each message a signer emits, broadcasts to every
@@ -420,36 +424,44 @@ pub struct Cggmp24Secp256k1Driver;
 
 impl Cggmp24Secp256k1Driver {
     fn route(ctx: &SessionContext<'_>, from: &ParticipantId, messages: &[PeerMessage]) -> OicResult<Vec<Delivery>> {
-        use cggmp24_backend::wire;
-        if !ctx.participants.contains(from) {
-            return Err(OicError::scope(format!("{from} is not a session participant")));
-        }
-        let mut out = Vec::new();
-        for m in messages {
-            if &m.from != from {
-                return Err(OicError::invalid_request(format!("{from} emitted a message attributed to {}", m.from)));
-            }
-            if &m.session_id != ctx.session_id || m.key_id != ctx.key.key_id || m.key_epoch != ctx.key.key_epoch {
-                return Err(OicError::scope(format!("{from}'s message is for another session or key")));
-            }
-            if m.protocol_version != cggmp24_backend::PROTOCOL_VERSION {
-                return Err(OicError::invalid_request(format!("{from}'s message has protocol version {}", m.protocol_version)));
-            }
-            if !(wire::ROUND_1A..=wire::ROUND_3).contains(&m.round) {
-                return Err(OicError::invalid_request(format!("{from} emitted a round-{} message before release", m.round)));
-            }
-            match (&m.to, wire::is_p2p_round(m.round)) {
-                (Some(to), true) if to != from && ctx.participants.contains(to) => out.push(Delivery { to: to.clone(), message: m.clone() }),
-                (None, false) => {
-                    for q in ctx.participants.iter().filter(|q| *q != from) {
-                        out.push(Delivery { to: q.clone(), message: m.clone() });
-                    }
-                }
-                _ => return Err(OicError::invalid_request(format!("{from}'s round-{} message is addressed wrongly", m.round))),
-            }
-        }
-        Ok(out)
+        route_cggmp24(ctx, &ctx.key.key_id, cggmp24_backend::PROTOCOL_VERSION, from, messages)
     }
+}
+
+/// Route cggmp24 signing messages `from` emitted, checked to name
+/// `key_id` and `protocol`: broadcasts to every other session participant,
+/// point-to-point messages to their recipient. Shared by
+/// [`Cggmp24Secp256k1Driver`] and [`Cggmp24Secp256k1UserDriver`].
+fn route_cggmp24(ctx: &SessionContext<'_>, key_id: &KeyId, protocol: &str, from: &ParticipantId, messages: &[PeerMessage]) -> OicResult<Vec<Delivery>> {
+    use cggmp24_backend::wire;
+    if !ctx.participants.contains(from) {
+        return Err(OicError::scope(format!("{from} is not a session participant")));
+    }
+    let mut out = Vec::new();
+    for m in messages {
+        if &m.from != from {
+            return Err(OicError::invalid_request(format!("{from} emitted a message attributed to {}", m.from)));
+        }
+        if &m.session_id != ctx.session_id || m.key_id != *key_id || m.key_epoch != ctx.key.key_epoch {
+            return Err(OicError::scope(format!("{from}'s message is for another session or key")));
+        }
+        if m.protocol_version != protocol {
+            return Err(OicError::invalid_request(format!("{from}'s message has protocol version {}", m.protocol_version)));
+        }
+        if !(wire::ROUND_1A..=wire::ROUND_3).contains(&m.round) {
+            return Err(OicError::invalid_request(format!("{from} emitted a round-{} message before release", m.round)));
+        }
+        match (&m.to, wire::is_p2p_round(m.round)) {
+            (Some(to), true) if to != from && ctx.participants.contains(to) => out.push(Delivery { to: to.clone(), message: m.clone() }),
+            (None, false) => {
+                for q in ctx.participants.iter().filter(|q| *q != from) {
+                    out.push(Delivery { to: q.clone(), message: m.clone() });
+                }
+            }
+            _ => return Err(OicError::invalid_request(format!("{from}'s round-{} message is addressed wrongly", m.round))),
+        }
+    }
+    Ok(out)
 }
 
 impl BackendDriver for Cggmp24Secp256k1Driver {
@@ -509,9 +521,90 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
     }
 }
 
+/// Driver for super wallet user keys on `oic-crypto-provider-cggmp24-secp256k1`
+/// (threshold ECDSA for EVM and Bitcoin P2WPKH; not audited, never use with
+/// real funds).
+///
+/// Use it through [`driver_for`], which picks it for a secp256k1 user key
+/// descriptor built by `oic_crypto_provider::user_key_descriptor` on the
+/// `cggmp24-secp256k1` backend. [`BackendDriver::check_participants`]
+/// requires the key's own user party `sw-user:<root>`, no other user's
+/// party, and exactly `threshold` distinct validators of the network key
+/// (cggmp24 signs with exactly `t` validators plus the user), so a job
+/// without the user side is refused before anything is reserved. Messages
+/// are routed like [`Cggmp24Secp256k1Driver`]'s, checked to name the network
+/// key and protocol `cggmp24-secp256k1-user/1`; the user's messages travel
+/// through the coordinator like every other party's. It adds no message of
+/// its own and has no coordinator-side attribution: the aggregating party
+/// still names a bad partial signature (`MisbehavingParticipant`).
+///
+/// Verify: `cargo test --locked -p oic-service-coordinator --test user_share_ecdsa`
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cggmp24Secp256k1UserDriver;
+
+impl Cggmp24Secp256k1UserDriver {
+    /// The network key a user key's protocol messages name.
+    fn network_key(key: &KeyDescriptor) -> OicResult<KeyId> {
+        user_key_network(key).ok_or_else(|| OicError::unsupported("the cggmp24 user driver needs a super wallet user key"))
+    }
+
+    fn route(ctx: &SessionContext<'_>, from: &ParticipantId, messages: &[PeerMessage]) -> OicResult<Vec<Delivery>> {
+        route_cggmp24(ctx, &Self::network_key(ctx.key)?, cggmp24_backend::user_share::USER_PROTOCOL_VERSION, from, messages)
+    }
+}
+
+impl BackendDriver for Cggmp24Secp256k1UserDriver {
+    fn backend_id(&self) -> &'static str {
+        cggmp24_backend::BACKEND_ID
+    }
+
+    fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
+        if key.backend_id != self.backend_id() || !cggmp24_backend::SCHEMES.contains(&key.scheme) {
+            return Err(OicError::unsupported("cggmp24 user driver requires a secp256k1 prehashed ECDSA key of the cggmp24-secp256k1 backend"));
+        }
+        Self::network_key(key)?;
+        let user = user_participant_id(&UserKeyId::parse(&key.key_id)?.root_id);
+        if !participants.contains(&user) {
+            return Err(OicError::scope(format!("a user-share key signs only with its user party {user}; the participant set lacks it")));
+        }
+        if let Some(other) = participants.iter().find(|p| is_user_participant(p) && **p != user) {
+            return Err(OicError::scope(format!("{other} is another user's party")));
+        }
+        let validators: Vec<ParticipantId> = participants.iter().filter(|p| **p != user).cloned().collect();
+        distinct_members(key, &validators)?;
+        if validators.len() + 1 != participants.len() {
+            return Err(OicError::invalid_request("participant set contains duplicates"));
+        }
+        if validators.len() != usize::from(key.threshold) {
+            return Err(OicError::invalid_request(format!("cggmp24 signs with exactly {} validators plus the user, got {}", key.threshold, validators.len())));
+        }
+        Ok(())
+    }
+
+    fn relay_round1(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
+        if round1.len() != ctx.participants.len() || ctx.participants.iter().any(|p| !round1.contains_key(p)) {
+            return Err(OicError::invalid_request("round-1 output must come from exactly the session participants"));
+        }
+        let mut out = Vec::new();
+        for p in ctx.participants {
+            out.extend(Self::route(ctx, p, &round1[p])?);
+        }
+        Ok(out)
+    }
+
+    fn round2(&self, _ctx: &SessionContext<'_>, _round1: &Round1) -> OicResult<Vec<Delivery>> {
+        Ok(Vec::new())
+    }
+
+    fn relay_reply(&self, ctx: &SessionContext<'_>, from: &ParticipantId, messages: Vec<PeerMessage>) -> OicResult<Vec<Delivery>> {
+        Self::route(ctx, from, &messages)
+    }
+}
+
 /// The driver for a key, chosen by its signature scheme and backend:
 /// a super wallet user key (`Ed25519Pure` on `frost-ed25519`) →
-/// [`FrostEd25519UserDriver`];
+/// [`FrostEd25519UserDriver`]; a super wallet user key of a secp256k1
+/// scheme on `cggmp24-secp256k1` → [`Cggmp24Secp256k1UserDriver`];
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`
 /// on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
@@ -521,6 +614,9 @@ pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     if user_key_network(key).is_some() {
         return match (key.scheme, key.backend_id.as_str()) {
             (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519UserDriver)),
+            (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::EcdsaSecp256k1Sha256dPrehashed, cggmp24_backend::BACKEND_ID) => {
+                Ok(Arc::new(Cggmp24Secp256k1UserDriver))
+            }
             (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for user keys of scheme {scheme:?} on backend `{backend}`"))),
         };
     }

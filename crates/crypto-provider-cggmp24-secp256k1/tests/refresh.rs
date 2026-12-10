@@ -234,6 +234,47 @@ fn refresh_reshares_the_user_addends_and_keeps_every_address() {
     assert_eq!(retired.err().map(|e| e.code), Some(ErrorCode::ScopeMismatch), "the retired user share is not the registered one");
 }
 
+/// With the per-user state sealed at rest (`with_user_state`, #70), the
+/// install seals the re-shared user records before it installs them: a
+/// validator restarted after the refresh reloads the new epoch's record,
+/// not the one the refresh retired.
+#[test]
+fn refresh_seals_the_reshared_user_records_and_a_restart_reloads_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_rest = [0x61; 32];
+    let stored = |name: &str, seed: u64| {
+        let path = dir.path().join(format!("{name}.user-state"));
+        let mut hwm = path.as_os_str().to_owned();
+        hwm.push(".hwm");
+        let mark = std::sync::Arc::new(oic_one_time_state_ledger::FileHighWater::new(hwm));
+        provider(EVM, name, seed).with_user_state(&path, oic_at_rest::AtRestKey::from_bytes(at_rest), mark).unwrap()
+    };
+    let names = names("v", 3);
+    let key_id = KeyId::unchecked("net-refresh-sealed");
+    let vs: Vec<_> = names.iter().enumerate().map(|(i, n)| stored(n, 1_600 + i as u64)).collect();
+    let refs: Vec<_> = vs.iter().collect();
+    oic_crypto_provider_cggmp24_secp256k1::run_dkg(&refs, &ceremony(key_id.as_str(), &names, 2, 1), validator_primes()).unwrap();
+    introduce(&refs, None);
+    let view = enroll(&refs, &key_id, &share_key(EVM, 1));
+    let deal = share_key(EVM, 1).rotation_deal(&share_key(EVM, 2), &view, &mut rng(1_601)).unwrap();
+    let rotated = refs[0].accept_user_deal(&key_id, &deal.public, &deal.shares[&pid("v1")]).unwrap();
+    for v in &refs[1..] {
+        v.accept_user_deal(&key_id, &deal.public, &deal.shares[v.participant()]).unwrap();
+    }
+
+    let old = refs[0].network_public(&key_id).unwrap();
+    let out = run_refresh(&refs[..2], &refs, &ceremony(key_id.as_str(), &names, 2, 2), &old, validator_primes()).unwrap();
+    let after = refs[0].user_view(&key_id, &root()).unwrap();
+    assert_eq!((after.key_epoch, &after.address_key), (Epoch(2), &view.address_key));
+    assert_ne!(after.addend_commitment, rotated.addend_commitment);
+    drop(refs);
+    drop(vs);
+
+    let restarted = stored("v1", 1_600);
+    restarted.load_share(&out.descriptor, &pid("v1"), &out.sealed_shares[0].1).unwrap();
+    assert_eq!(restarted.user_view(&key_id, &root()).unwrap(), after, "the sealed file holds the refreshed record");
+}
+
 /// Repair: v3's share is lost. A replacement v3 with an empty store joins a
 /// refresh dealt by v1 and v2 and ends with a working share of the same key
 /// at the next epoch. User parties never join a refresh.

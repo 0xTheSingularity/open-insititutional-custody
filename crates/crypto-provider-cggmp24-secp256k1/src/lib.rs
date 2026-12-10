@@ -119,8 +119,11 @@ pub mod attribution;
 pub mod refresh;
 mod seal;
 pub mod user_share;
+mod user_state;
 pub mod wire;
 mod worker;
+
+pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
 
 use cggmp24::generic_ec::Scalar;
 use cggmp24::key_share::{AnyKeyShare, AuxInfo, IncompleteKeyShare};
@@ -693,6 +696,8 @@ pub struct Cggmp24Secp256k1Provider {
     /// its share material: older epochs are retired, and other material at
     /// that epoch is refused.
     floors: Mutex<BTreeMap<KeyId, (Epoch, Hash32)>>,
+    /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
+    user_store: Mutex<Option<user_state::UserStateFile>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -746,6 +751,7 @@ impl Cggmp24Secp256k1Provider {
             users: Mutex::new(BTreeMap::new()),
             staged: Mutex::new(BTreeMap::new()),
             floors: Mutex::new(BTreeMap::new()),
+            user_store: Mutex::new(None),
         }
     }
 
@@ -884,8 +890,7 @@ impl Cggmp24Secp256k1Provider {
         u16::try_from(i).map_err(|_| OicError::invalid_request("too many participants"))
     }
 
-    /// Check a completed key share against a descriptor: this participant's
-    /// index, participant count, threshold, and public key.
+    /// Refuse a key share that does not belong to this participant's slot of `descriptor`.
     pub(crate) fn check_share(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
         let expected_i = descriptor.participants.iter().position(|p| *p == self.participant).ok_or_else(|| OicError::scope("this participant is not in the key"))?;
         if usize::from(share.core.i) != expected_i {
@@ -908,18 +913,10 @@ impl Cggmp24Secp256k1Provider {
     /// epoch aborts the key's open sessions of older epochs.
     fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
         self.check_share(descriptor, &share)?;
-        let material = sha256(&wire::encode(&share)?.0);
+        let material = share_material(&share)?;
         let key_id = &descriptor.key_id;
         let mut floors = self.floors.lock();
-        match floors.get(key_id) {
-            Some((floor, _)) if descriptor.key_epoch < *floor => {
-                return Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (it installed epoch {floor})", descriptor.key_epoch.0)));
-            }
-            Some((floor, bound)) if descriptor.key_epoch == *floor && *bound != material => {
-                return Err(OicError::resource_conflict(format!("key {key_id} epoch {floor} is bound to other share material on this instance")));
-            }
-            _ => {}
-        }
+        check_epoch_floor(&floors, descriptor, &material)?;
         floors.insert(key_id.clone(), (descriptor.key_epoch, material));
         // A newer epoch retires the older one: its open sessions end here.
         for s in self.sessions.lock().values_mut().filter(|s| s.key_id == *key_id && s.key_epoch < descriptor.key_epoch) {
@@ -927,6 +924,13 @@ impl Cggmp24Secp256k1Provider {
         }
         self.keys.lock().insert(key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok(())
+    }
+
+    /// [`Self::install`]'s checks without installing, so a caller can seal
+    /// per-user records first and still install nothing when they fail.
+    pub(crate) fn check_install(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, share)?;
+        check_epoch_floor(&self.floors.lock(), descriptor, &share_material(share)?)
     }
 
     // -----------------------------------------------------------------------
@@ -1108,8 +1112,11 @@ impl Cggmp24Secp256k1Provider {
             return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source);
         }
         let sealed = self.seal_share(&descriptor, &share)?;
+        self.check_install(&descriptor, &share)?;
+        // The per-user records are sealed first; if that write fails,
+        // neither the share nor the records are installed.
+        self.install_users(&descriptor.key_id, &mut c.users)?;
         self.install(&descriptor, share)?;
-        self.install_users(&descriptor.key_id, std::mem::take(&mut c.users));
         Ok((descriptor, sealed))
     }
 
@@ -1120,6 +1127,26 @@ impl Cggmp24Secp256k1Provider {
         Ok(Bytes(seal::seal(&self.sealing, &mut **rng, &self.seal_ctx(&descriptor.key_id, descriptor.key_epoch, &self.participant), &bytes)?))
     }
 
+}
+
+/// Hash of a key share's material, bound to its epoch by [`check_epoch_floor`].
+fn share_material(share: &KeyShare<Suite>) -> OicResult<Hash32> {
+    Ok(sha256(&wire::encode(share)?.0))
+}
+
+/// Refuse (`ResourceConflict`) an epoch below the key's floor, and other
+/// share material at the floor epoch.
+fn check_epoch_floor(floors: &BTreeMap<KeyId, (Epoch, Hash32)>, descriptor: &KeyDescriptor, material: &Hash32) -> OicResult<()> {
+    let key_id = &descriptor.key_id;
+    match floors.get(key_id) {
+        Some((floor, _)) if descriptor.key_epoch < *floor => {
+            Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (it installed epoch {floor})", descriptor.key_epoch.0)))
+        }
+        Some((floor, bound)) if descriptor.key_epoch == *floor && bound != material => {
+            Err(OicError::resource_conflict(format!("key {key_id} epoch {floor} is bound to other share material on this instance")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Compressed SEC1 bytes of the key share's group public key.

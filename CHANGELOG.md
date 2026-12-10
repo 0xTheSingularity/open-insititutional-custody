@@ -70,6 +70,17 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   `#[ignore]`d in the default run and run in the new CI job "ECDSA
   user-share acceptance". See
   `docs/super-wallet-ecdsa-user-share.md`.
+- ECDSA super wallet user keys (cggmp24; not audited; never use with real
+  funds): call `Cggmp24Secp256k1Provider::with_user_state(path, key,
+  high_water)` to seal each validator's per-user state at rest; a restored
+  older copy is refused with `RecoveryRequired`. The coordinator signs
+  ECDSA user keys with `Cggmp24Secp256k1UserDriver` and
+  `Cggmp24UserSignerEndpoint` (the user plus exactly `t` validators).
+  Networked cores open them with the new `SessionControl::OpenUserRelay`,
+  and the coordinator relays the user's messages with `UserRelay` and
+  `SessionResult::ToUser`; signer-core refuses an ECDSA user key through
+  any other open. The "ECDSA user-share acceptance" CI job also runs the
+  networked test.
 - Signer network: a local emergency halt is signed by an administrator of
   the signer's own trust domain, not a separate operator key; `operator.pub`
   is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one
@@ -140,6 +151,37 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (`openapi.json`). New scopes: `broadcast`, `administer`, `audit`,
   `reconcile`, `recover`. `POST /v1/operations/{id}/refresh` now needs
   `broadcast`; `submit` credentials still qualify.
+- Dependencies: the lockfile moves `curve25519-dalek` 5.0.0 to 5.1.0
+  (RUSTSEC-2026-0620) and `crypto-bigint` 0.7.5 to 0.7.11 with
+  `elliptic-curve` 0.14.3 (RUSTSEC-2026-0387). `oic-webauthn` moves to
+  `p256` 0.14, so it no longer links `crypto-bigint` 0.5.5. No advisory is
+  ignored. Still affected: `curve25519-dalek` 4.1.3, which every
+  `frost-ed25519` release (3.0.0 included) pins and `ed25519-dalek` 2.2 uses,
+  and `crypto-bigint` 0.5.5 under `k256`/`p256` 0.13, which cggmp24 0.7.0
+  needs through `generic-ec-curves` 0.3. In 4.1.3 the AVX-512 IFMA backend
+  that RUSTSEC-2026-0620 concerns compiles only with a nightly compiler, and
+  OIC builds with stable 1.95.0. No crate in the set that ETO links
+  (`oic-domain-types`, `oic-canonical-encoding`, `oic-crypto-provider`,
+  `oic-crypto-provider-frost-ed25519`, `oic-one-time-state-ledger`,
+  `oic-webauthn`) reaches `crypto-bigint` 0.5.5 now.
+- Super wallet: `oic_crypto_provider_frost_ed25519::user_share::point_from_bytes`
+  is public. It is the Ed25519 point check for user points: 32 bytes, a
+  canonical encoding, not the identity, and in the prime-order subgroup.
+- Super wallet: new crate `oic-user-share` with the user's secp256k1 share
+  (`a_u` and `A_u`, for EVM and Bitcoin P2WPKH) and its registration, a
+  Schnorr proof of knowledge `c || s` under `SW/pok/secp256k1/v1` that is
+  bound to the root id. It needs no signing backend, so a verifier outside
+  OIC can link it without cggmp24. `tests/vectors/secp256k1_registration.json`
+  pins 17 registration verdicts, and `reference.py` checks them
+  independently. Not audited.
+- Super wallet: `oic_user_share::eip191` checks an EVM wallet's
+  `personal_sign` signature (`verify_personal_sign`): `v` must be 27 or 28
+  and `s` must be low (EIP-2), so a signature has one accepted encoding.
+  `share_secret_from_evm_wallet` is the wallet share source for an EVM
+  wallet, and `evm_root_id` gives its root id. Smart-contract wallets
+  (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
+  signature verdicts, and `reference.py` checks them independently. Not
+  audited.
 
 ## v0.1.3 — 2026-10-22
 

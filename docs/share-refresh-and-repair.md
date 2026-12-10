@@ -212,7 +212,7 @@ Questions for the review:
 | Deal | `refresh_deal(key, dealers, committee)` | A reshare deal at the current threshold; refuses a committee member outside the current committee, a committee below `t`, and a key with a staged refresh |
 | Run | `refresh_start(ceremony, old_public, deals, primes)`, then drive the messages | The finished step **stages** the output: it returns the descriptor and a sealed staged blob (`STAGED_FORMAT`; share and per-user records) to store durably, and does not install it |
 | Freeze | (automatic) | From `refresh_start` until install or abort, user registrations, rotations and reshares under the key fail with `ResourceConflict`. The old epoch keeps signing |
-| Install | `install_refresh(key, epoch)` once every member reports the same descriptor | Installs the share and user records, aborts open sessions of older epochs, retires the old epoch and returns the share sealed in the ordinary format |
+| Install | `install_refresh(key, epoch)` once every member reports the same descriptor | Seals the user records to the per-user state file (when `with_user_state` is set; a failed write installs nothing and keeps the output staged), installs the share and user records, aborts open sessions of older epochs, retires the old epoch and returns the share sealed in the ordinary format |
 | Abort | `abort_refresh(key)` | Drops a running refresh or a staged output and lifts the freeze |
 | Resume | after a restart: `load_share` of the old epoch, then `resume_refresh(descriptor, staged_blob)` and `install_refresh` | A member that stopped after staging joins the members that already moved |
 | Epoch binding | (every install) | Records the newest epoch and a hash of its share material: an older epoch, or other material at the newest epoch, is refused with `ResourceConflict`; an exact reload is accepted |
@@ -245,6 +245,10 @@ under test):
   with two refreshed validators once it runs a new per-user aux
   generation, and the user share retired by an earlier rotation is still
   refused.
+- `refresh_seals_the_reshared_user_records_and_a_restart_reloads_them`:
+  with the per-user state sealed at rest (`with_user_state`), the install
+  seals the re-shared records first, and a restarted validator reloads
+  them.
 - `lost_share_is_repaired_by_t_helpers_and_signs`.
 - `descriptor_declares_refresh_and_repair`.
 

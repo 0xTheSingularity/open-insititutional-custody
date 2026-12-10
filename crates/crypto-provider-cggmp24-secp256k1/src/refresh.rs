@@ -202,7 +202,7 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies (user changes take it too), then the rest.
         let _ceremonies = self.ceremonies.lock();
         let mut staged = self.staged.lock();
-        let s = staged.get(key_id).filter(|s| s.descriptor.key_epoch == epoch).ok_or_else(|| not_found(format!("no refresh of {key_id} to epoch {} is staged", epoch.0)))?;
+        let s = staged.get_mut(key_id).filter(|s| s.descriptor.key_epoch == epoch).ok_or_else(|| not_found(format!("no refresh of {key_id} to epoch {} is staged", epoch.0)))?;
         let loaded = self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch);
         let floor = self.floors.lock().get(key_id).map(|(e, _)| *e);
         match (loaded, floor) {
@@ -215,10 +215,12 @@ impl Cggmp24Secp256k1Provider {
             _ => {}
         }
         let sealed = self.seal_share(&s.descriptor, &s.share)?;
+        self.check_install(&s.descriptor, &s.share)?;
+        // The user records are sealed first; if that write fails, nothing
+        // is installed and the output stays staged for a retry.
+        self.install_users(key_id, &mut s.users)?;
         self.install(&s.descriptor, s.share.clone())?;
-        let s = staged.remove(key_id).ok_or_else(|| OicError::internal("staged refresh vanished"))?;
-        drop(staged);
-        self.install_users(key_id, s.users);
+        staged.remove(key_id);
         Ok(sealed)
     }
 
