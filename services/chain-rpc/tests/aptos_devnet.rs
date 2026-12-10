@@ -56,6 +56,7 @@ fn live_shape(t: &AptosTxRecord) -> (Value, Vec<Value>) {
         "success": t.success,
         "gas_used": t.gas_used.to_string(),
         "gas_unit_price": t.gas_unit_price.to_string(),
+        "events": [],
     });
     let row = |owner: &[u8; 32], amount: u64, kind: &str, asset: &str, gas: bool| {
         json!({ "owner_address": hex32(owner), "amount": amount, "type": kind, "asset_type": asset, "is_gas_fee": gas, "gas_fee_payer_address": null, "storage_refund_amount": 0 })
@@ -92,7 +93,13 @@ fn aptos_transaction_effects_net_the_faucet_mint_refunds_and_sponsored_fees() {
     // recipient, paying 10 574 gas units at 100 octas.
     let faucet = "0x255c76485a78172e991d4549966e3fcb2cfcaa96f751d97375b0d1c6b0f9da61";
     let recipient = "0xa368cd4852af36add7371e39492d9b30d928004caa53d99d99c2538878a93381";
-    let tx = json!({ "hash": "0x62c9e4e26d4ca7255d8bcdfce280c6553573e1acd0150de2d3406831444e5530", "sender": faucet, "success": true, "gas_used": "10574", "gas_unit_price": "100" });
+    let tx = json!({ "hash": "0x62c9e4e26d4ca7255d8bcdfce280c6553573e1acd0150de2d3406831444e5530", "sender": faucet, "success": true, "gas_used": "10574", "gas_unit_price": "100", "events": [] });
+    // The refund comes from the REST fee statement, never the indexer row.
+    let with_refund = |tx: &Value, refund: u64| {
+        let mut tx = tx.clone();
+        tx["events"] = json!([{ "type": "0x1::transaction_fee::FeeStatement", "data": { "storage_fee_refund_octas": refund.to_string() } }]);
+        tx
+    };
     let row = |owner: &str, amount: u64, kind: &str| json!({ "owner_address": owner, "amount": amount, "type": kind, "asset_type": "0xa", "is_gas_fee": false });
     let gas = json!({ "owner_address": faucet, "amount": 1_057_400, "type": "0x1::aptos_coin::GasFeeEvent", "asset_type": "0x1::aptos_coin::AptosCoin", "is_gas_fee": true, "gas_fee_payer_address": null, "storage_refund_amount": 0 });
     let rows = [gas.clone(), row(faucet, 100_100_000, "0x1::fungible_asset::Deposit"), row(faucet, 100_000_000, "0x1::fungible_asset::Withdraw"), row(recipient, 100_000_000, "0x1::fungible_asset::Deposit")];
@@ -107,25 +114,24 @@ fn aptos_transaction_effects_net_the_faucet_mint_refunds_and_sponsored_fees() {
         ]
     );
 
-    // A failed transaction moves only its fee, less the storage refund.
+    // A failed transaction moves only its fee, less the storage refund. The
+    // indexer row's own refund field is ignored.
     let mut failed = tx.clone();
     failed["success"] = json!(false);
     let mut refunded = gas;
-    refunded["storage_refund_amount"] = json!(57_400);
-    let effects = transaction_effects(&failed, &[refunded.clone(), row(faucet, 5, "0x1::fungible_asset::Withdraw")]).unwrap();
+    refunded["storage_refund_amount"] = json!(999_999);
+    let effects = transaction_effects(&with_refund(&failed, 57_400), &[refunded.clone(), row(faucet, 5, "0x1::fungible_asset::Withdraw")]).unwrap();
     assert_eq!(effects.iter().map(|e| (e.index, e.amount.0, e.kind.clone())).collect::<Vec<_>>(), vec![(0, 1_000_000, EffectKind::Fee)]);
 
     // A refund above the charge (1 057 400) credits the payer the excess
     // and charges no fee, even when the transaction failed.
-    refunded["storage_refund_amount"] = json!(2_000_000);
-    let effects = transaction_effects(&failed, std::slice::from_ref(&refunded)).unwrap();
+    let effects = transaction_effects(&with_refund(&failed, 2_000_000), std::slice::from_ref(&refunded)).unwrap();
     let legs: Vec<_> = effects.iter().map(|e| (e.index, hex::encode(&e.address.0), e.direction, e.amount.0, e.kind.clone())).collect();
     assert_eq!(legs, vec![(1, f.to_string(), MovementDirection::Inbound, 942_600, EffectKind::Transfer)]);
 
     // A sponsored transaction charges the fee to the sponsor named in
     // `gas_fee_payer_address`, not to the sender the gas row is filed under.
     let mut sponsored = refunded;
-    sponsored["storage_refund_amount"] = json!(0);
     sponsored["gas_fee_payer_address"] = json!(recipient);
     let effects = transaction_effects(&failed, &[sponsored]).unwrap();
     let legs: Vec<_> = effects.iter().map(|e| (e.index, hex::encode(&e.address.0), e.direction, e.amount.0, e.kind.clone())).collect();
@@ -376,7 +382,15 @@ fn aptos_devnet_frost_2_of_3_transfer_broadcast_confirmation_deposit_detection_a
     let r = Reconciler::open(Arc::new(OperationsStore::open(dir.path().join("ops.json")).unwrap()), inst(), env(), KeyId::unchecked("reconciler"), SigningKey::from_bytes(&[44; 32])).unwrap();
     enroll_wallet(&r, &t);
     client.watch(custody);
-    retry(240, || Ok(Some(r.start_at(client.as_ref(), BlockSource::finalized(client.as_ref()).height)?)));
+    // Anchor at a finality read that succeeded: a failed read reports
+    // height 0 with an empty hash, which must not become the anchor.
+    retry(240, || {
+        let fin = BlockSource::finalized(client.as_ref());
+        if fin.hash.0.is_empty() {
+            return Err(OicError::stale_evidence("finality unreadable"));
+        }
+        Ok(Some(r.start_at(client.as_ref(), fin.height)?))
+    });
     let funding = faucet(&custody);
     eprintln!("faucet deposit https://explorer.aptoslabs.com/txn/{funding}?network=devnet");
     let deposit = retry(240, || Ok(Some(client.balance_now(&custody)?).filter(|b| *b > 0)));

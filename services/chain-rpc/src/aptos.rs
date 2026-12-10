@@ -110,7 +110,8 @@ pub enum AptosNetwork {
 }
 
 impl AptosNetwork {
-    /// Profile id, e.g. `aptos-devnet-v1`.
+    /// Profile id, e.g. `aptos-testnet-v1`. Devnet's live profile adds the
+    /// chain id; see [`AptosRpcClient::chain_profile_id`].
     pub fn chain_profile_id(self) -> &'static str {
         match self {
             AptosNetwork::Devnet => "aptos-devnet-v1",
@@ -208,6 +209,10 @@ struct Http {
     indexer: String,
     redacted: String,
     http: reqwest::blocking::Client,
+    /// The chain id bound at connect; once set, every REST response must
+    /// carry it in `X-Aptos-Chain-Id`, so a reset is caught on every path
+    /// (evidence, block source and submission), not only in `view`.
+    bound: std::sync::OnceLock<u8>,
 }
 
 impl Http {
@@ -216,9 +221,22 @@ impl Http {
         OicError::stale_evidence(format!("{what} against {host}: {detail}"))
     }
 
+    /// `ScopeMismatch` when a REST response names another chain id than
+    /// the bound one (a devnet reset), `StaleEvidence` when it names none.
+    fn check_chain(&self, what: &str, response: &reqwest::blocking::Response) -> OicResult<()> {
+        let Some(bound) = self.bound.get() else { return Ok(()) };
+        let served = response.headers().get("x-aptos-chain-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u8>().ok());
+        match served {
+            Some(id) if id == *bound => Ok(()),
+            Some(id) => Err(OicError::scope(format!("endpoint now serves Aptos chain id {id}, not the bound {bound}: reconnect and enroll the new profile"))),
+            None => Err(self.err(what, "response has no X-Aptos-Chain-Id".into())),
+        }
+    }
+
     /// GET `path`; `None` for a 404 (the node looked and has no such thing).
     fn get(&self, path: &str) -> OicResult<Option<Value>> {
         let response = self.http.get(format!("{}{path}", self.rest)).send().map_err(|e| self.err(path, format!("transport failure: {}", e.without_url())))?;
+        self.check_chain(path, &response)?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -271,6 +289,10 @@ pub struct AptosRpcClient {
     watched: Mutex<(u64, BTreeSet<[u8; 32]>)>,
     blocks: Mutex<BTreeMap<u64, IndexedBlock>>,
     tip: Mutex<Option<(Instant, u64, [u8; 32])>>,
+    /// Transactions seen committed, by this client or (`note_inclusion`) by
+    /// the broadcaster's store: a committed transaction is final, so a later
+    /// 404 for one is a lagging backend, never absence.
+    seen: Mutex<BTreeSet<[u8; 32]>>,
 }
 
 impl AptosRpcClient {
@@ -290,19 +312,30 @@ impl AptosRpcClient {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| OicError::internal(format!("building the Aptos HTTP client failed: {e}")))?;
-        let http = Http { rest: cfg.url.trim_end_matches('/').to_string(), indexer: cfg.indexer_url.clone(), redacted: redact(&cfg.url), http };
+        let http = Http { rest: cfg.url.trim_end_matches('/').to_string(), indexer: cfg.indexer_url.clone(), redacted: redact(&cfg.url), http, bound: Default::default() };
         let info = http.need("")?;
         let chain_id = u8::try_from(u64_field(&info, "chain_id")?).map_err(|_| OicError::stale_evidence("chain_id exceeds u8"))?;
         require_enabled(aptos_network_class(chain_id), cfg.mainnet_enabled, &format!("Aptos chain id {chain_id}"))?;
         if !cfg.network.accepts_chain_id(chain_id) {
             return Err(OicError::scope(format!("endpoint serves Aptos chain id {chain_id}, not {}", cfg.network.network_id())));
         }
-        Ok(AptosRpcClient { http, cfg, chain_id, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
+        http.bound.set(chain_id).expect("bound once, at connect");
+        Ok(AptosRpcClient { http, cfg, chain_id, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None), seen: Mutex::new(BTreeSet::new()) })
     }
 
     /// The chain id read at connect.
     pub fn chain_id(&self) -> u8 {
         self.chain_id
+    }
+
+    /// The profile id: devnet's includes the chain id, since every reset
+    /// starts a new chain whose blocks must not share the old scan history
+    /// (`aptos-devnet-<chain id>-v1`); testnet and mainnet keep theirs.
+    pub fn chain_profile_id(&self) -> ChainProfileId {
+        match self.cfg.network {
+            AptosNetwork::Devnet => ChainProfileId::unchecked(format!("aptos-devnet-{}-v1", self.chain_id)),
+            n => ChainProfileId::unchecked(n.chain_profile_id()),
+        }
     }
 
     /// The chain profile to enroll: adapter `aptos`, the simulator's
@@ -311,7 +344,7 @@ impl AptosRpcClient {
     pub fn profile(&self) -> ChainProfile {
         let binding = AptosNetworkBinding { chain_id: self.chain_id, max_expiration_secs: self.cfg.max_expiration_secs };
         ChainProfile {
-            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            chain_profile_id: self.chain_profile_id(),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             network_binding: binding.to_profile_bytes().expect("binding encodes"),
@@ -391,7 +424,7 @@ impl AptosRpcClient {
 
     fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
         Ok(EvidenceBundle {
-            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            chain_profile_id: self.chain_profile_id(),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: view.version, hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).into() },
             sources: vec![self.cfg.source_id.clone()],
@@ -408,15 +441,20 @@ impl AptosRpcClient {
     /// the one that answered (a committed transaction is final), so that is
     /// `StaleEvidence`, never "not found", which would read as a reorg.
     fn observation(&self, view: &View, hash: &[u8; 32]) -> OicResult<TxLookup> {
-        let Some(t) = self.http.get(&format!("/transactions/by_hash/0x{}", hex::encode(hash)))? else { return Ok(TxLookup::NotFound) };
-        if t["type"].as_str() != Some("user_transaction") {
+        let committed = self.http.get(&format!("/transactions/by_hash/0x{}", hex::encode(hash)))?.filter(|t| t["type"].as_str() == Some("user_transaction"));
+        let Some(t) = committed else {
+            // Missing or pending, yet seen committed: a lagging backend.
+            if lock(&self.seen).contains(hash) {
+                return Err(OicError::stale_evidence("a transaction seen committed is missing or pending at this backend; retry"));
+            }
             return Ok(TxLookup::NotFound);
-        }
+        };
         let version = u64_field(&t, "version")?;
         if version > view.version {
             return Err(OicError::stale_evidence(format!("transaction committed at version {version}, above the view's {}; retry", view.version)));
         }
         let block = self.http.need(&format!("/blocks/by_version/{version}"))?;
+        lock(&self.seen).insert(*hash);
         Ok(TxLookup::Committed(TxObservation {
             version,
             block_hash: Bytes(hash_field(&block, "block_hash")?.to_vec()),
@@ -549,6 +587,11 @@ impl AptosRpcClient {
         }
         let mut by_block: BTreeMap<u64, Vec<ChainEffect>> = BTreeMap::new();
         for (version, activities) in self.activities(&versions)? {
+            // Discovered, so the indexer has rows for it: none means a lagging
+            // or partial answer, not a transaction that moved nothing.
+            if activities.is_empty() {
+                return Err(OicError::stale_evidence(format!("indexer has no activity rows for discovered version {version}")));
+            }
             let Some(t) = self.http.get(&format!("/transactions/by_version/{version}"))? else {
                 return Err(OicError::stale_evidence(format!("fullnode has no transaction at version {version}")));
             };
@@ -635,8 +678,15 @@ impl ChainClient for AptosRpcClient {
             .body(bytes.to_vec())
             .send()
             .map_err(|e| self.http.err("submit", format!("transport failure: {}", e.without_url())))?;
+        self.http.check_chain("submit", &response)?;
         let status = response.status();
         if status.is_success() {
+            // A fullnode answers 202 with the pending transaction; anything
+            // else (a proxy's generic 200) is no acknowledgement.
+            let body: Value = response.json().map_err(|e| self.http.err("submit", format!("response is not JSON: {}", e.without_url())))?;
+            if body["hash"].as_str().map(|h| h.to_ascii_lowercase()) != Some(format!("0x{}", hex::encode(transaction_hash(bytes)))) {
+                return Err(self.http.err("submit", "the answer does not acknowledge this transaction's hash".into()));
+            }
             return Ok(signed.chain_tx_id.clone());
         }
         let body: Value = response.json().unwrap_or(Value::Null);
@@ -682,6 +732,14 @@ impl ChainClient for AptosRpcClient {
 
     fn finalized(&self) -> StateReference {
         self.version_reference(Commitment::Finalized)
+    }
+
+    /// A transaction the store saw committed is final: a later miss is a
+    /// lagging backend (`StaleEvidence`), never a reorg.
+    fn note_inclusion(&self, tx: &ChainTxId, _state: &StateReference) {
+        if let Ok(hash) = parse_tx_id(tx) {
+            lock(&self.seen).insert(hash);
+        }
     }
 }
 
@@ -783,7 +841,9 @@ pub fn transaction_effects(tx: &Value, activities: &[Value]) -> OicResult<Vec<Ch
         Some(p) => parse_addr(p)?,
         None => sender,
     };
-    let refund = gas.map(|g| as_u64(&g["storage_refund_amount"]).unwrap_or(0)).unwrap_or(0);
+    // The REST fee statement, as the broadcaster's observation reads it, so
+    // the journal and the fee budget settle the same net fee.
+    let refund = storage_refund(tx)?;
     let charge = u128::from(u64_field(tx, "gas_used")?) * u128::from(u64_field(tx, "gas_unit_price")?);
     let fee = charge.saturating_sub(u128::from(refund));
     // A refund above the charge is a net credit to the payer, deposited

@@ -350,11 +350,27 @@ fn xrpl_source_refuses_unclosed_ledgers_and_bad_addresses() {
 /// a live network does: the first `block()` read of each scan closes a
 /// ledger, so the head moves under the reconciler. While `down` is set its
 /// head is unreadable: height 0 and an empty hash, as a live client reports
-/// an outage.
+/// an outage. While `behind` is set its head is one ledger below finality,
+/// as a lagging backend behind a load balancer answers. A `forged_final`
+/// is returned by the next `finalized()` read instead of the real one.
 struct MovingHead {
     inner: XrplBlocks,
     armed: std::sync::atomic::AtomicBool,
     down: std::sync::atomic::AtomicBool,
+    behind: std::sync::atomic::AtomicBool,
+    forged_final: std::sync::Mutex<Option<StateReference>>,
+}
+
+impl MovingHead {
+    fn new(inner: XrplBlocks) -> Self {
+        MovingHead { inner, armed: Default::default(), down: Default::default(), behind: Default::default(), forged_final: Default::default() }
+    }
+
+    /// The finalized height with a hash no block has.
+    fn forge_final(&self) {
+        let real = self.inner.finalized();
+        *self.forged_final.lock().unwrap() = Some(StateReference { hash: Bytes(vec![0xee; 32]), ..real });
+    }
 }
 
 impl BlockSource for MovingHead {
@@ -371,10 +387,13 @@ impl BlockSource for MovingHead {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return StateReference { height: 0, hash: Bytes(Vec::new()), commitment: "current".into() };
         }
+        if self.behind.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.block(self.inner.finalized().height - 1).unwrap().state;
+        }
         self.inner.head()
     }
     fn finalized(&self) -> StateReference {
-        self.inner.finalized()
+        self.forged_final.lock().unwrap().take().unwrap_or_else(|| self.inner.finalized())
     }
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -398,7 +417,7 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     // History before the anchor, including a deposit the anchor skips.
     let early = sim.fund(account, 7_000_000).unwrap();
     sim.close_ledgers(5).unwrap();
-    let source = MovingHead { inner: XrplBlocks(sim.clone()), armed: std::sync::atomic::AtomicBool::new(false), down: std::sync::atomic::AtomicBool::new(false) };
+    let source = MovingHead::new(XrplBlocks(sim.clone()));
     let r = reconciler();
     let (wallet, asset) = enroll(&r, &source, &account, "xrpl-anchored");
     // A closed but unvalidated ledger can still be replaced: not an anchor.
@@ -427,4 +446,37 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
     assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].canonicality, Canonicality::Canonical);
     assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+    source.down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A readable head below finality is a lagging backend, not a rewind:
+    // the sync fails and nothing is reversed.
+    source.behind.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].canonicality, Canonicality::Canonical);
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+    source.behind.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A finality checkpoint whose hash is not the block the scan recorded at
+    // that height accepts nothing: the whole sync rolls back. Finality
+    // advances during the scan (the first block read closes a ledger), so
+    // the post-scan check at a higher height does not catch it.
+    let second = sim.fund(account, 3_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    source.forge_final();
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert!(movement(&r, &second, MovementDirection::Inbound).is_empty(), "rolled back, not accepted");
+    r.sync(&source).unwrap();
+    assert_eq!(movement(&r, &second, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
+
+    // The same for an anchor: a finalized height whose block the source
+    // serves with another hash is not anchored, nor is a final height below
+    // the checkpoint (its ancestry is unproven). Each refusal leaves the
+    // profile fresh, so a correct anchor still succeeds.
+    let fresh = reconciler();
+    enroll(&fresh, &source, &account, "xrpl-forged-anchor");
+    source.forge_final();
+    assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(fresh.start_at(&source, sim.finalized().height - 1).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap().last_scanned_height, Some(sim.finalized().height));
 }
