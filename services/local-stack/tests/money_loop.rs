@@ -1179,6 +1179,10 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&key).unwrap()));
     assert!(enrollment.wallets.contains(&oic_policy_kernel::chain_wallet_hash(&wallet).unwrap()));
     assert_eq!(s.ok("POST", &path, &console, None).await, reply, "repeating the call changes nothing");
+    // The API store keeps the same enrollment, so a token proposal builds on
+    // it (with the user key and wallet) rather than on an older epoch.
+    let stored = s.ok("GET", "/v1/material-enrollment", &install.token("administrator"), None).await;
+    assert_eq!(serde_json::from_value::<MaterialEnrollment>(stored).unwrap(), enrollment);
     // 7. Fund X_u.
     let to = format!("0x{}", hex::encode(wallet.address.as_slice()));
     s.ok("POST", "/local/v1/controls", &install.token("operator"), Some(json!({"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":to}))).await;

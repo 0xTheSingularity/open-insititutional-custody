@@ -84,18 +84,27 @@ pub(crate) fn provider(
     Ok(Arc::new(provider))
 }
 
-/// The material enrollment every signer opens with: the newest one the
-/// development admins signed ([`ENROLLMENT_FILE`]), else the bootstrap one.
-pub(crate) fn material_enrollment(state: &Path, bootstrap: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
+/// The material enrollment every signer opens with: the newest of the
+/// bootstrap one, the one the development admins last signed for users
+/// ([`ENROLLMENT_FILE`], from installs before the API store kept it) and
+/// the API store's (`store`, which user enrollments and asset proposals
+/// both advance).
+///
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+pub(crate) fn material_enrollment(state: &Path, bootstrap: &MaterialEnrollment, store: &ApiStore) -> OicResult<MaterialEnrollment> {
     let path = state.join(ENROLLMENT_FILE);
-    if !path.exists() {
-        return Ok(bootstrap.clone());
+    let mut newest = bootstrap.clone();
+    if path.exists() {
+        let stored: MaterialEnrollment = read(&path)?;
+        if stored.institution_id != bootstrap.institution_id || stored.environment_id != bootstrap.environment_id || stored.enrollment_epoch <= bootstrap.enrollment_epoch {
+            return Err(io(format!("{} does not extend this install's material enrollment", path.display())));
+        }
+        newest = stored;
     }
-    let stored: MaterialEnrollment = read(&path)?;
-    if stored.institution_id != bootstrap.institution_id || stored.environment_id != bootstrap.environment_id || stored.enrollment_epoch <= bootstrap.enrollment_epoch {
-        return Err(io(format!("{} does not extend this install's material enrollment", path.display())));
+    match store.material_enrollment()? {
+        Some(e) if e.enrollment_epoch > newest.enrollment_epoch => Ok(e),
+        _ => Ok(newest),
     }
-    Ok(stored)
 }
 
 /// The in-process validators of the Solana key as the API's user registry,
@@ -106,6 +115,8 @@ pub(crate) struct LocalUsers {
     network: KeyId,
     validators: Vec<(Arc<FrostEd25519Provider>, Arc<Signer>)>,
     signers: Vec<Arc<Signer>>,
+    /// Keeps the material enrollment in force; held while one is signed.
+    store: Arc<ApiStore>,
     enrollment: Mutex<MaterialEnrollment>,
     admins: Option<crate::dev_admin::DevelopmentAdminKeys>,
     /// Held for each whole call across the validators, so two calls (say a
@@ -123,6 +134,7 @@ impl LocalUsers {
         network: &KeyDescriptor,
         validators: Vec<(Arc<FrostEd25519Provider>, Arc<Signer>)>,
         signers: &[Arc<Signer>],
+        store: Arc<ApiStore>,
         enrollment: MaterialEnrollment,
     ) -> OicResult<Arc<Self>> {
         for (a, _) in &validators {
@@ -142,6 +154,7 @@ impl LocalUsers {
             network: network.key_id.clone(),
             validators,
             signers: signers.to_vec(),
+            store,
             enrollment: Mutex::new(enrollment),
             admins: crate::dev_admin::DevelopmentAdminKeys::load(state, p)?,
             lifecycle: Mutex::new(()),
@@ -153,11 +166,19 @@ impl LocalUsers {
         Arc::new(UserDesk::new(store, self.clone(), DEVICE_REPLY_TIMEOUT))
     }
 
-    /// Add `keys` and `wallets` to the material enrollment: the development
-    /// admins sign it one epoch higher, it is written to [`ENROLLMENT_FILE`]
-    /// and every signer takes it. Returns the enrollment in force.
+    /// Add `keys` and `wallets` to the material enrollment in force (the
+    /// API store's, which an activated asset proposal also advances): the
+    /// development admins sign it one epoch higher, the API store and
+    /// [`ENROLLMENT_FILE`] keep it, and every signer takes it. Returns the
+    /// enrollment in force. `Conflict` when an asset proposal moved it at
+    /// the same moment; repeat the call.
     fn enroll(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<MaterialEnrollment> {
         let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
+        if let Some(stored) = self.store.material_enrollment()? {
+            if stored.enrollment_epoch > current.enrollment_epoch {
+                *current = stored;
+            }
+        }
         let mut next = current.clone();
         for k in keys {
             next.keys.insert(oic_policy_kernel::key_descriptor_hash(k)?);
@@ -173,6 +194,9 @@ impl LocalUsers {
         })?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
         next.administrative_signatures = admins.quorum_sign(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
+        if self.store.advance_material_enrollment(&next)? != next {
+            return Err(OicError::new(ErrorCode::Conflict, "the material enrollment moved while this one was signed; repeat the request"));
+        }
         replace(&self.state.join(ENROLLMENT_FILE), &next)?;
         for signer in &self.signers {
             signer.advance_material_enrollment(next.clone())?;

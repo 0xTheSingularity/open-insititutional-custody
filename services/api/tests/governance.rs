@@ -63,8 +63,44 @@ fn credentials() -> Vec<ApiCredential> {
         .collect()
 }
 
+/// A token directory that answers from fixed facts: `0xmeme` is a plain
+/// ERC-20, `0x2022` stands in for a watch-only (Token-2022-like) token.
+struct FixedTokens(NetworkId);
+impl TokenDirectory for FixedTokens {
+    fn token_network(&self) -> NetworkId {
+        self.0.clone()
+    }
+    fn token_facts(&self, address: &str) -> OicResult<TokenFacts> {
+        let (contract, behavior) = match address {
+            "0xmeme" => (vec![0x4d; 20], AssetBehaviorProfile::Standard),
+            "0x2022" => (vec![0x22; 20], AssetBehaviorProfile::Nonstandard),
+            "0xlate" => (vec![0x1a; 20], AssetBehaviorProfile::Standard),
+            _ => return Err(OicError::invalid_request("not a token")),
+        };
+        Ok(TokenFacts {
+            network_id: self.0.clone(),
+            asset: AssetKind::Erc20 { contract: Bytes(contract) },
+            decimals: 9,
+            symbol: Some(address.trim_start_matches("0x").to_uppercase()),
+            behavior,
+            note: (behavior == AssetBehaviorProfile::Nonstandard).then(|| "transfer hook".into()),
+        })
+    }
+    fn balance(&self, _owner: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        Ok(Amount(if *asset == AssetKind::Native { 5 } else { 777 }))
+    }
+}
+
 fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuthorityStore>> {
+    api_with(world, c, path, false)
+}
+
+/// As [`api`]; `mainnet` declares the chain's network a mainnet.
+fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> Arc<Api<InMemoryAuthorityStore>> {
     let mut catalog = Catalog::default();
+    if mainnet {
+        catalog.mainnet_networks.insert(c.asset.network_id.clone());
+    }
     catalog.vaults.insert(vault_id(), vault());
     catalog.wallets.insert(c.wallet.chain_wallet_id.clone(), c.wallet.clone());
     catalog.keys.insert(c.key.key_id.clone(), c.key.clone());
@@ -90,6 +126,7 @@ fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuth
         approvers: world.approver_credentials(),
         clock: world.clock.clone(),
         users: None,
+        tokens: [(c.asset.network_id.clone(), Arc::new(FixedTokens(c.asset.network_id.clone())) as Arc<dyn TokenDirectory>)].into(),
         checks: PreSignChecks::default(),
     })
 }
@@ -161,6 +198,8 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/policies/proposals", Scope::Administer),
         ("/v1/recovery-ceremonies/proposals", Scope::Recover),
         ("/v1/approval-credentials/retirements", Scope::Administer),
+        ("/v1/assets/lookup", Scope::Administer),
+        ("/v1/assets/proposals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/approvals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
@@ -552,4 +591,113 @@ async fn offboarded_members_approval_key_retires_at_admin_quorum() {
     assert_eq!(state(&done), "active", "{done}");
     assert_eq!(done["state"]["active"]["commit_sequence"], committed, "{done}");
     assert!(!api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
+}
+
+/// Adding a token is an admin-quorum change: lookups and proposals need
+/// `administer`, a watch-only token is refused, the token is unusable until
+/// two admins sign, and their signatures over the next material enrollment
+/// re-enroll the signers' asset set. A second proposal built on the old
+/// enrollment is rejected instead of dropping the first token.
+/// Verify: `cargo test -p oic-service-api --test governance token_enrollment`.
+#[tokio::test]
+async fn token_enrollment_needs_admin_quorum_and_reenrolls_the_signers() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let network = c.asset.network_id.to_string();
+    let lookup = json!({ "network_id": network, "address": "0xmeme" });
+    let propose = |address: &str, id: &str| json!({ "network_id": network, "address": address, "asset_id": id });
+    let (status, error) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(propose("0xmeme", "meme"))).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &json!("UNSUPPORTED_CAPABILITY")), "no enrollment installed yet: {error}");
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    assert_eq!(call(&app, "POST", "/v1/assets/lookup", "only-read", Some(lookup.clone())).await.0, StatusCode::FORBIDDEN);
+    let (status, found) = call(&app, "POST", "/v1/assets/lookup", "admin", Some(lookup)).await;
+    assert_eq!((status, &found["facts"]["decimals"], &found["facts"]["symbol"]), (StatusCode::OK, &json!(9), &json!("MEME")), "{found}");
+    let (status, error) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(propose("0x2022", "hooked"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a watch-only token cannot be enrolled for sending: {error}");
+    assert_eq!(call(&app, "POST", "/v1/assets/proposals", "only-read", Some(propose("0xmeme", "meme"))).await.0, StatusCode::FORBIDDEN);
+
+    let (status, proposal) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(propose("0xmeme", "meme"))).await;
+    assert_eq!((status, &proposal["diff"]["direction"]), (StatusCode::OK, &json!("widening")), "{proposal}");
+    let (_, stale) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(propose("0xlate", "late"))).await;
+    let (status, again) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(propose("0xmeme", "meme-2"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the same token is already proposed: {again}");
+    let listed = |v: &Value, id: &str| v.as_array().unwrap().iter().find(|e| e["asset"]["asset_id"] == id).map(|e| e["state"].clone());
+    let (_, assets) = call(&app, "GET", "/v1/assets", "only-read", None).await;
+    assert_eq!(listed(&assets, "meme"), Some(json!("pending")), "{assets}");
+    assert!(api.asset(&AssetId::unchecked("meme")).is_err(), "unusable before the quorum");
+
+    let (_, one) = admin_approves(&app, &world, &proposal, 0).await;
+    assert_eq!(state(&one), "pending_approvals", "one admin is not a quorum: {one}");
+    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let (_, assets) = call(&app, "GET", "/v1/assets", "only-read", None).await;
+    assert_eq!(listed(&assets, "meme"), Some(json!("active")));
+    let meme = api.asset(&AssetId::unchecked("meme")).unwrap();
+    assert_eq!((meme.decimals, meme.symbol.as_str()), (9, "MEME"));
+
+    // The signed enrollment the signers load next: one epoch up, the new
+    // asset added, every earlier entry kept, and the admin quorum's signatures.
+    assert_eq!(call(&app, "GET", "/v1/material-enrollment", "only-read", None).await.0, StatusCode::FORBIDDEN);
+    let (status, enrolled) = call(&app, "GET", "/v1/material-enrollment", "admin", None).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let enrolled: MaterialEnrollment = serde_json::from_value(enrolled).unwrap();
+    assert_eq!(enrolled.enrollment_epoch, Epoch(2));
+    assert!(enrolled.assets.contains(&oic_policy_kernel::asset_hash(&meme).unwrap()) && provisioned.assets.is_subset(&enrolled.assets));
+    let keys: Vec<_> = world.admins.iter().map(|(id, k)| (id.clone(), k.verifying_key())).collect();
+    oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrolled, &keys, 2).unwrap();
+    // A restart installs the provisioned epoch-1 enrollment again; the newer one stays.
+    assert_eq!(api.install_material_enrollment(&provisioned).unwrap().enrollment_epoch, Epoch(2));
+
+    admin_approves(&app, &world, &stale, 0).await;
+    let (_, late) = admin_approves(&app, &world, &stale, 1).await;
+    assert_eq!(state(&late), "rejected", "built on epoch 1, which moved: {late}");
+    assert!(api.asset(&AssetId::unchecked("late")).is_err());
+    let (status, balances) = call(&app, "GET", &format!("/v1/wallets/{}/chain-balances", c.wallet.chain_wallet_id), "only-read", None).await;
+    assert_eq!(status, StatusCode::OK, "{balances}");
+    assert!(balances["balances"].as_array().unwrap().iter().any(|b| b["asset_id"] == "meme" && b["amount_base_units"] == "777"), "{balances}");
+}
+
+/// On a mainnet network a policy proposal cannot go below the mainnet
+/// floor, and the mainnet default rule passes; the same weak policy on a
+/// testnet deployment is accepted.
+/// Verify: `cargo test -p oic-service-api --test governance mainnet`.
+#[tokio::test]
+async fn mainnet_policy_is_held_to_the_stricter_floor() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = router(api_with(&world, c, &dir.path().join("api.sqlite"), true));
+    let weak = policy(2, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
+    let (status, error) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&weak).unwrap())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(error["detail"].as_str().unwrap().contains("at least 2 approvers"), "{error}");
+
+    // The active (provisioned) policy is weak, so a token on this mainnet
+    // network cannot be enrolled under it.
+    let api = api_with(&world, c, &dir.path().join("api-2.sqlite"), true);
+    let (status, error) = call(&router(api), "POST", "/v1/assets/proposals", "admin", Some(json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
+    let mut strict = policy(2, vec![oic_policy_kernel::mainnet_default_rule(&c.asset, vault_id(), vec![c.destination.destination_id.clone()], Amount(10u128.pow(17))).unwrap()]);
+    strict.privilege_expansion_delay_seconds = oic_policy_kernel::MAINNET_MIN_EXPANSION_DELAY_SECONDS;
+    // A weak rule for a token not enrolled yet counts as mainnet: it cannot
+    // wait in the policy for its token to arrive.
+    let mut waiting = strict.clone();
+    waiting.rules.push(PolicyRule { rule_id: "later".into(), ..rule(&AssetId::unchecked("future-token"), 1, 10_000_000) });
+    let (status, error) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&waiting).unwrap())).await;
+    assert!(status == StatusCode::CONFLICT && error["detail"].as_str().unwrap().contains("later:"), "{error}");
+    let (status, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&strict).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+
+    let (_w, _e, _d, _api, testnet) = setup(0);
+    let (status, accepted) = call(&testnet, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&weak).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "testnet keeps its own limits: {accepted}");
 }
