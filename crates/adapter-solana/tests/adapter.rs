@@ -1038,3 +1038,47 @@ proptest! {
         let _ = Transaction::decode(&Transaction::encode(&[[7; 64]], &bytes));
     }
 }
+
+/// Public clusters skip slots, so the slot (`state.height`) runs ahead of
+/// the block height a blockhash's `lastValidBlockHeight` counts in. Expiry
+/// must follow the `block_height` item: a slot past the horizon neither
+/// blocks a build nor proves a still-valid transaction expired, and a live
+/// bundle without the item is refused.
+#[test]
+fn solana_expiry_compares_block_height_not_slot() {
+    // Devnet-like view: the slot is far past the horizon, the block height is not.
+    let mut fx = native_fixture();
+    fx.evidence.trust_level = EvidenceTrustLevel::SingleProvider;
+    fx.profile.accepted_trust_levels = vec![EvidenceTrustLevel::SingleProvider];
+    fx.evidence.state.height = LAST_VALID_HEIGHT + 13_000_000;
+    fx.evidence.items.insert(KEY_BLOCK_HEIGHT.into(), le64(STATE_HEIGHT));
+    let c = fx.build();
+    fx.verify(&c).unwrap();
+
+    let signed = SolanaAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
+    let fam = c.operation_family_id.clone();
+    let mut ev = fx.evidence.clone();
+    ev.state.commitment = fx.profile.finality_commitment.clone();
+    ev.items.insert(signed_tx_key(c.candidate_id.as_str(), c.candidate_revision), signed.signed_bytes.clone());
+    let cands = [c.clone()];
+    // Slot far past last_valid + depth, block height not: still possibly landing.
+    assert_eq!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Unknown);
+    ev.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + FINALITY_DEPTH - 1));
+    assert_eq!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Unknown);
+    ev.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + FINALITY_DEPTH));
+    assert!(matches!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Definitive { .. }));
+
+    // Block height past the horizon refuses the build even with a low slot.
+    let mut expired = native_fixture();
+    expired.evidence.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + 1));
+    let err = SolanaAdapter.build_candidate(&expired.build_ctx()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleEvidence, "{}", err.detail);
+
+    // A live bundle without the item is refused rather than read as a slot.
+    let mut missing = fx.evidence.clone();
+    missing.items.remove(KEY_BLOCK_HEIGHT);
+    assert_eq!(view_block_height(&missing).unwrap_err().code, ErrorCode::StaleEvidence);
+    let mut no_item = fx;
+    no_item.evidence = missing;
+    assert_eq!(no_item.verify(&c).unwrap_err().code, ErrorCode::StaleEvidence);
+}
