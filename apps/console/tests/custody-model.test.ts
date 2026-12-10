@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  balanceFor,
   checkpointView,
   readCatalog,
   readIntentRecord,
@@ -531,4 +532,15 @@ test("reconciliation is shown as a current match only while the checkpoint is fr
   const undated = checkpoint(now) as { body: Record<string, unknown> };
   delete undated.body.at;
   assert.throws(() => status(undated));
+});
+
+// Codex finding on PR #83: a live network lists the provisioned wallet and
+// wallets enrolled later; a refused row matches only its own wallet.
+test("balanceFor finds a refused row by its own wallet, not another wallet on the network", () => {
+  const head = { height: 1, hash: "00", commitment: "finalized" };
+  const row = (chain_wallet_id: string) => ({ chain: "solana" as const, head, holdings: null, chain_wallet_id, network_id: "solana-devnet", asset_id: "sol", error: "refused" });
+  const status = { balances: [row("ops"), row("user")], checkpoints: [] } as unknown as Parameters<typeof balanceFor>[0];
+  assert.equal(balanceFor(status, { chain_wallet_id: "user", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "user");
+  assert.equal(balanceFor(status, { chain_wallet_id: "ops", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "ops");
+  assert.equal(balanceFor(status, { chain_wallet_id: "other", network_id: "solana-devnet" }, "sol"), undefined);
 });

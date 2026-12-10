@@ -277,10 +277,29 @@ user cannot choose `w_u`. The rule that keeps this harmless is:
 * `X_net` never authorizes anything on a raw 32-byte digest.
 * Validators never sign a caller's raw digest under `X_net` alone.
 
-The provider does not enforce the second line: a validator-only session on
-a network key with registered users still signs. The ignored test
-`a_network_key_with_registered_users_refuses_a_validator_only_session`
-(`crates/crypto-provider-cggmp24-secp256k1/tests/user_share.rs`) states it.
+Both lines are enforced for a network key with a registered user. The
+cggmp24 provider refuses `start_signing_session` for a key that has a user
+on that instance (test
+`a_network_key_with_registered_users_refuses_a_validator_only_session`), and
+the `Signer` refuses an envelope for a network key whose user key it has
+loaded (test `signer_refuses_a_network_key_envelope_once_a_user_key_is_loaded`
+in `services/coordinator/tests/user_share.rs`). Network-owned funds use a
+separate key.
+
+What the guard does not do:
+
+* It stops honest software that routes a job to the wrong key. It does not
+  stop `t` validators that collude: they hold `x_net` and can sign under
+  `X_net` with any software. They still cannot move the signature to `X_u`,
+  because they do not know `w_u`.
+* It reads the registrations that the instance holds. A provider opened with
+  `Cggmp24Secp256k1Provider::with_user_state` reloads them from its sealed
+  state file, so it refuses again at once after a restart (test
+  `ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest`). Without
+  that file the records are in memory only, and a restarted validator does
+  not refuse until its users are registered again.
+* A validator-only session that started before the first registration
+  runs to its end.
 
 ## Still open
 
@@ -300,8 +319,8 @@ a network key with registered users still signs. The ignored test
   curve id for each scheme and a 65-byte proof `R || s`.
 * **Related keys (section 5).** The tweak now commits to the registered
   point, which stops the forgery of section 5.1. This fix has had no
-  specialist review. Still open: the provider lets validators alone sign a
-  caller's digest under `X_net` (section 5.2).
+  specialist review. A network key with a registered user no longer signs
+  alone (section 5.2).
 * **Identifiable abort (narrowed, gap 0001-15).** cggmp24 0.7.0 does not
   implement it. The provider now signs every round message and partial
   signature with the sender's Ed25519 identity key and names the sender of

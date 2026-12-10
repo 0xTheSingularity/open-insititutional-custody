@@ -77,42 +77,24 @@ fn validators_alone_cannot_sign_for_the_user() {
         assert_eq!(err.code, ErrorCode::ScopeMismatch);
         assert!(err.detail.contains("without the user party"), "{}", err.detail);
     }
-    // Validators running plain cggmp24 on their network key get a signature
-    // under X_net, which does not verify under the user's address key.
-    let d = digest("steal");
-    let plain = NativeSigningPayload { required_key_id: net(), ..payload(EVM, d) };
-    let session = SigningSessionId::unchecked("plain");
-    let vs = f.net.by_name(&["v1", "v2"]);
-    let mut queue = std::collections::VecDeque::new();
-    let mut shares = Vec::new();
-    for v in &vs {
-        if let ProtocolStep::Send(m) = v.start_signing_session(&session, &net(), &plain, &set, ledgers.of(v.participant()), Epoch(1)).unwrap() {
-            queue.extend(m);
-        }
+    // Plain cggmp24 on the network key is refused too, once a user is
+    // registered under it: a signature under X_net on z' is one under X_u on
+    // z' - r*w_u (findings section 5.2).
+    let plain = NativeSigningPayload { required_key_id: net(), ..payload(EVM, digest("steal")) };
+    for v in f.net.by_name(&["v1", "v2"]) {
+        let err = v.start_signing_session(&SigningSessionId::unchecked("plain"), &net(), &plain, &set, ledgers.of(v.participant()), Epoch(1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch);
+        assert!(err.detail.contains("network key of a registered user"), "{}", err.detail);
     }
-    while let Some(m) = queue.pop_front() {
-        for v in vs.iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|t| t == v.participant())) {
-            match v.advance_protocol(&session, &m, ledgers.of(v.participant())).unwrap() {
-                ProtocolStep::Send(out) => queue.extend(out),
-                ProtocolStep::Share(s) => shares.push((v.participant().clone(), s)),
-                _ => {}
-            }
-        }
-    }
-    let sig = vs[0].aggregate(&session, &shares).unwrap();
-    assert!(k256_verify(f.net.dkg.descriptor.public_key.bytes.as_slice(), &d, &sig));
-    assert!(!k256_verify(f.view.address_key.as_slice(), &d, &sig), "a network-only signature must not verify under X_u");
 }
 
-/// OPEN (docs/super-wallet-ecdsa-findings.md, section 5.2). This test states
-/// the rule and fails today: `validators_alone_cannot_sign_for_the_user`
-/// above shows that validators alone do sign a caller's digest under
-/// `X_net`. The user knows `X_u - X_net`, so that signature is also one
-/// under `X_u` on a digest that the user computes
-/// (`oic_user_share` test
+/// Findings section 5.2: a network key with a registered user signs only in
+/// user sessions. The user knows `X_u - X_net`, so a validator-only
+/// signature under `X_net` would also be one under `X_u` on a digest that the
+/// user computes (`oic_user_share` test
 /// `a_signature_under_the_account_key_is_one_under_the_network_key_on_a_shifted_digest`).
+/// A key without registered users still signs alone (`cggmp_provider` tests).
 #[test]
-#[ignore = "open (findings section 5.2): validators still sign a caller's digest under X_net alone"]
 fn a_network_key_with_registered_users_refuses_a_validator_only_session() {
     let f = fx();
     let mut ledgers = Ledgers::default();
@@ -747,6 +729,16 @@ fn ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest() {
     introduce(&refs, Some(&user));
     let after: Vec<UserKeyView> = refs.iter().map(|v| v.user_view(&key_id, &root()).unwrap()).collect();
     assert_eq!(after, before, "the reloaded views are the ones sealed before the restart");
+    // The reloaded registrations keep the network-key guard (findings
+    // section 5.2): right after the restart, no validator starts a
+    // validator-only session on the network key.
+    let plain = NativeSigningPayload { required_key_id: key_id.clone(), ..payload(EVM, digest("network key alone after restart")) };
+    let pair: Vec<ParticipantId> = refs[..2].iter().map(|v| v.participant().clone()).collect();
+    for v in &refs[..2] {
+        let err = v.start_signing_session(&SigningSessionId::unchecked("net-alone-after-restart"), &key_id, &plain, &pair, ledgers.of(v.participant()), Epoch(1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        assert!(err.detail.contains("network key of a registered user"), "{}", err.detail);
+    }
 
     // The addend share and the aux info survived: the rotated share signs
     // for X_u with the other pair, with no new aux run.
