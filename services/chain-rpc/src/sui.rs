@@ -105,7 +105,8 @@ pub enum SuiNetwork {
 }
 
 impl SuiNetwork {
-    /// Profile id, e.g. `sui-devnet-v1`.
+    /// Profile id, e.g. `sui-testnet-v1`. Devnet's live profile adds the
+    /// chain identifier; see [`SuiRpcClient::chain_profile_id`].
     pub fn chain_profile_id(self) -> &'static str {
         match self {
             SuiNetwork::Devnet => "sui-devnet-v1",
@@ -248,6 +249,10 @@ pub struct SuiRpcClient {
     watched: Mutex<(u64, BTreeSet<[u8; 32]>)>,
     blocks: Mutex<BTreeMap<u64, IndexedBlock>>,
     tip: Mutex<Option<(Instant, View)>>,
+    /// Transactions seen executed, by this client or (`note_inclusion`) by
+    /// the broadcaster's store: an executed transaction is final, so a later
+    /// miss is a lagging backend, never absence.
+    seen: Mutex<BTreeSet<[u8; 32]>>,
 }
 
 impl SuiRpcClient {
@@ -275,7 +280,18 @@ impl SuiRpcClient {
             return Err(OicError::scope(format!("endpoint serves Sui chain {id}, not {}", cfg.network.network_id())));
         }
         let chain_identifier = digest(&id)?;
-        Ok(SuiRpcClient { gql, cfg, chain_identifier, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None) })
+        Ok(SuiRpcClient { gql, cfg, chain_identifier, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None), seen: Mutex::new(BTreeSet::new()) })
+    }
+
+    /// The profile id: devnet's includes the first 4 bytes of the chain
+    /// identifier, since every reset starts a new chain whose checkpoints
+    /// must not share the old scan history (`sui-devnet-<hex>-v1`); testnet
+    /// and mainnet keep theirs.
+    pub fn chain_profile_id(&self) -> ChainProfileId {
+        match self.cfg.network {
+            SuiNetwork::Devnet => ChainProfileId::unchecked(format!("sui-devnet-{}-v1", hex::encode(&self.chain_identifier[..4]))),
+            n => ChainProfileId::unchecked(n.chain_profile_id()),
+        }
     }
 
     /// The 32-byte chain identifier read at connect.
@@ -289,7 +305,7 @@ impl SuiRpcClient {
     pub fn profile(&self) -> ChainProfile {
         let binding = SuiNetworkBinding { chain_identifier: Bytes(self.chain_identifier.to_vec()), max_expiration_epochs: self.cfg.max_expiration_epochs };
         ChainProfile {
-            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            chain_profile_id: self.chain_profile_id(),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             network_binding: binding.to_profile_bytes().expect("binding encodes"),
@@ -370,7 +386,7 @@ impl SuiRpcClient {
 
     fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
         Ok(EvidenceBundle {
-            chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
+            chain_profile_id: self.chain_profile_id(),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: view.sequence, hash: Bytes(view.digest.to_vec()), commitment: commitment_str(commitment).into() },
             sources: vec![self.cfg.source_id.clone()],
@@ -392,6 +408,9 @@ impl SuiRpcClient {
         let e = &r["transaction"]["effects"];
         let cp = &e["checkpoint"];
         if cp.is_null() {
+            if lock(&self.seen).contains(d) {
+                return Err(OicError::stale_evidence("a transaction seen executed is missing at this backend; retry"));
+            }
             return Ok(TxLookup::NotFound);
         }
         let sequence = u64_field(cp, "sequenceNumber")?;
@@ -402,6 +421,7 @@ impl SuiRpcClient {
         if sequence > view.sequence {
             return Err(OicError::stale_evidence(format!("transaction executed in checkpoint {sequence}, above the view's {}; retry", view.sequence)));
         }
+        lock(&self.seen).insert(*d);
         Ok(TxLookup::Executed(TxObservation {
             checkpoint: sequence,
             checkpoint_digest: Bytes(digest_field(cp, "digest")?.to_vec()),
@@ -624,6 +644,14 @@ impl ChainClient for SuiRpcClient {
 
     fn finalized(&self) -> StateReference {
         self.reference(COMMITMENT_FINALIZED)
+    }
+
+    /// A transaction the store saw executed is final: a later miss is a
+    /// lagging backend (`StaleEvidence`), never a reorg.
+    fn note_inclusion(&self, tx: &ChainTxId, _state: &StateReference) {
+        if let Ok(d) = parse_tx_id(tx) {
+            lock(&self.seen).insert(d);
+        }
     }
 }
 
