@@ -94,6 +94,8 @@ export function prepareIntent(
     amount: string;
     fee: string;
     reference: string;
+    /** Asset to send; the wallet network's native coin when absent. */
+    assetId?: string;
   },
   existingReferences: string[],
   id: string,
@@ -103,7 +105,17 @@ export function prepareIntent(
   const wallet = catalog.wallets.find(
     (w) => w.chain_wallet_id === input.walletId && w.active,
   );
-  const asset = catalog.assets.find((a) => a.network_id === wallet?.network_id);
+  const native = catalog.assets.find(
+    (a) => a.network_id === wallet?.network_id && a.asset === "native",
+  );
+  const asset = input.assetId
+    ? catalog.assets.find(
+        (a) =>
+          a.asset_id === input.assetId &&
+          a.network_id === wallet?.network_id &&
+          a.behavior === "standard",
+      )
+    : native;
   const destination = catalog.destinations.find(
     (d) =>
       `${d.destination_id}:${d.version}` === input.destination &&
@@ -112,6 +124,7 @@ export function prepareIntent(
   if (
     !wallet ||
     !asset ||
+    !native ||
     !destination ||
     (destination.allowed_assets.length &&
       !destination.allowed_assets.includes(asset.asset_id))
@@ -120,7 +133,8 @@ export function prepareIntent(
       "Select an active source and an enrolled destination on the same network.",
     );
   const amount = parseDecimalUnits(input.amount, asset.decimals);
-  const fee = parseDecimalUnits(input.fee, asset.decimals);
+  // Network fees are paid in the native coin, also for a token transfer.
+  const fee = parseDecimalUnits(input.fee, native.decimals);
   const max = 340282366920938463463374607431768211455n;
   if (
     amount === null ||
@@ -131,19 +145,29 @@ export function prepareIntent(
     BigInt(fee) > max
   )
     throw new Error(
-      `Enter positive exact amounts with at most ${asset.decimals} decimals, within u128. No rounding or exponents.`,
+      `Enter a positive exact amount with at most ${asset.decimals} decimals and a fee with at most ${native.decimals}, within u128. No rounding or exponents.`,
     );
-  const balance = status.balances.find(
-    (b) =>
-      b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
-      b.holdings.asset_id === asset.asset_id,
-  );
+  const available = (assetId: string) => {
+    const b = status.balances.find(
+      (b) =>
+        b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
+        b.holdings.asset_id === assetId,
+    );
+    return b ? BigInt(b.holdings.available) : null;
+  };
+  const sending = available(asset.asset_id);
+  const fees = available(native.asset_id);
   if (
-    !balance ||
-    BigInt(amount) + BigInt(fee) > BigInt(balance.holdings.available)
+    sending === null ||
+    fees === null ||
+    (asset.asset_id === native.asset_id
+      ? BigInt(amount) + BigInt(fee) > sending
+      : BigInt(amount) > sending || BigInt(fee) > fees)
   )
     throw new Error(
-      "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first.",
+      asset.asset_id === native.asset_id
+        ? "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first."
+        : `The amount must fit the available ${asset.symbol} and the maximum fee the available ${native.symbol}. Refresh funding and reservations first.`,
     );
   const reference = input.reference.trim();
   if (

@@ -11,13 +11,47 @@
  * Amounts stay decimal base-unit strings. Tests:
  * `tests/custody-model.test.ts`.
  */
+/** Chain identity of an asset, as the custody API serializes `AssetKind`:
+ * the native coin, an ERC-20 contract, or an SPL mint with its token
+ * program. Byte strings are `0x` hex. */
+export type AssetKind =
+  | "native"
+  | { erc20: { contract: string } }
+  | { spl_token: { mint: string; token_program: string } };
+/** A registry asset. `behavior` is `nonstandard` for watch-only tokens
+ * (Token-2022 and other tokens with transfer hooks or fees). */
 export type LocalAsset = {
   asset_id: string;
   network_id: string;
-  asset: "native";
+  asset: AssetKind;
   decimals: number;
   symbol: string;
-  behavior: "standard";
+  behavior: "standard" | "nonstandard";
+};
+/** One entry of `GET assets`: `active` assets are usable in intents;
+ * `pending` ones wait for their admin quorum. */
+export type AssetEntry = {
+  asset: LocalAsset;
+  state: "active" | "pending";
+  proposal_id: string | null;
+};
+/** `POST assets/lookup`: what the chain says about a token address. */
+export type TokenLookup = {
+  facts: {
+    network_id: string;
+    asset: AssetKind;
+    decimals: number;
+    symbol: string | null;
+    behavior: "standard" | "nonstandard";
+    note: string | null;
+  };
+  enrolled_as: string | null;
+};
+/** `GET wallets/{id}/chain-balances`: balances read from chain now. */
+export type ChainBalances = {
+  chain_wallet_id: string;
+  network_id: string;
+  balances: { asset_id: string; amount_base_units: string }[];
 };
 /** An enrolled chain wallet from the catalog. */
 export type LocalWallet = {
@@ -399,13 +433,33 @@ function wallet(value: unknown) {
   ]);
   require(typeof v.active === "boolean");
 }
+function hex(value: unknown) {
+  require(typeof value === "string" && /^0x([0-9a-f]{2}){1,64}$/.test(value));
+}
+function assetKind(value: unknown) {
+  if (value === "native") return;
+  const v = object(value);
+  const keys = Object.keys(v);
+  require(keys.length === 1);
+  if (keys[0] === "erc20") {
+    const e = object(v.erc20);
+    require(Object.keys(e).length === 1);
+    hex(e.contract);
+  } else {
+    require(keys[0] === "spl_token");
+    const t = object(v.spl_token);
+    require(Object.keys(t).length === 2);
+    hex(t.mint);
+    hex(t.token_program);
+  }
+}
 function asset(value: unknown) {
   const v = fields(value, ["asset_id", "network_id", "symbol"]);
   integer(v.decimals);
+  assetKind(v.asset);
   require(
     Number(v.decimals) <= 38 &&
-      v.asset === "native" &&
-      v.behavior === "standard",
+      (v.behavior === "standard" || v.behavior === "nonstandard"),
   );
 }
 function destination(value: unknown) {
@@ -471,6 +525,72 @@ function intent(value: unknown) {
     c.approval_mode === "exact_candidate" &&
       c.maximum_successful_payments === 1,
   );
+}
+
+/** Validate a `GET assets` reply. */
+export function readAssetEntries(value: unknown): AssetEntry[] {
+  safeNumbers(value);
+  list(value).forEach((entry) => {
+    const e = object(entry);
+    asset(e.asset);
+    require(e.state === "active" || e.state === "pending");
+    require(e.proposal_id === null || typeof e.proposal_id === "string");
+  });
+  const entries = value as AssetEntry[];
+  require(new Set(entries.map((e) => e.asset.asset_id)).size === entries.length);
+  return entries;
+}
+/** Validate a `POST assets/lookup` reply. */
+export function readTokenLookup(value: unknown): TokenLookup {
+  safeNumbers(value);
+  const v = object(value);
+  const f = fields(v.facts, ["network_id"]);
+  assetKind(f.asset);
+  integer(f.decimals);
+  require(Number(f.decimals) <= 38);
+  require(f.symbol === null || typeof f.symbol === "string");
+  require(f.behavior === "standard" || f.behavior === "nonstandard");
+  require(f.note === null || typeof f.note === "string");
+  require(v.enrolled_as === null || typeof v.enrolled_as === "string");
+  return value as TokenLookup;
+}
+/** Validate a `GET wallets/{id}/chain-balances` reply. */
+export function readChainBalances(value: unknown): ChainBalances {
+  const v = fields(value, ["chain_wallet_id", "network_id"]);
+  list(v.balances).forEach((b) => {
+    const e = fields(b, ["asset_id"]);
+    amount(e.amount_base_units);
+  });
+  return value as ChainBalances;
+}
+
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** Base58 text of `0x` hex bytes, as Solana shows mints and programs. */
+export function base58(hexText: string): string {
+  const bytes = hexText.slice(2).match(/../g)?.map((b) => parseInt(b, 16)) ?? [];
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = BASE58[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  for (const b of bytes) {
+    if (b !== 0) break;
+    out = "1" + out;
+  }
+  return out;
+}
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+/** How a person reads an asset's chain identity: its standard and the
+ * address to check on an explorer (`null` for a native coin). */
+export function assetIdentity(kind: AssetKind): { standard: string; address: string | null } {
+  if (kind === "native") return { standard: "Native", address: null };
+  if ("erc20" in kind) return { standard: "ERC-20", address: kind.erc20.contract };
+  return {
+    standard: base58(kind.spl_token.token_program) === TOKEN_2022 ? "SPL Token-2022" : "SPL",
+    address: base58(kind.spl_token.mint),
+  };
 }
 
 /** Validate a catalog reply. */

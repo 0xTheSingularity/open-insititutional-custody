@@ -207,6 +207,41 @@ test("local native requests preserve exact quantities, source/version binding an
   assert.equal(sol.intent.constraints.max_network_fee_base_units, "20000");
 });
 
+test("token transfer: amount in token decimals, fee in the native coin, each against its own balance", () => {
+  const { catalog, status } = fixture();
+  catalog.assets.push(
+    { asset_id: "meme", network_id: "sol-test", asset: { spl_token: { mint: "0x" + "4d".repeat(32), token_program: "0x" + "06".repeat(32) } }, decimals: 6, symbol: "MEME", behavior: "standard" },
+    { asset_id: "hooked", network_id: "sol-test", asset: { spl_token: { mint: "0x" + "4e".repeat(32), token_program: "0x" + "07".repeat(32) } }, decimals: 6, symbol: "HOOK", behavior: "nonstandard" },
+  );
+  catalog.destinations.find((d) => d.destination_id === "sol-payee")!.allowed_assets = ["sol", "meme"];
+  const meme = structuredClone(status.balances[1]);
+  Object.assign(meme.holdings, { asset_id: "meme", settled: "2500000", available: "2500000" });
+  status.balances.push(meme);
+  const prepare = (changes = {}) =>
+    prepareIntent(
+      catalog,
+      status,
+      { walletId: "sol-wallet", destination: "sol-payee:2", amount: "2.5", fee: "0.000020001", reference: "Meme-1", assetId: "meme", ...changes },
+      [],
+      "intent-meme",
+      1792550000,
+      "user-member-1",
+    );
+  const sent = prepare();
+  assert.equal(sent.intent.operation.asset_transfer.asset_id, "meme");
+  assert.equal(sent.intent.operation.asset_transfer.amount_base_units, "2500000");
+  // Nine native decimals, which a token-decimals parse (six) would refuse.
+  assert.equal(sent.intent.constraints.max_network_fee_base_units, "20001");
+  assert.throws(() => prepare({ amount: "2.500001" }), /available MEME/);
+  // The whole SOL balance as fee still fits: the token amount does not draw on it.
+  assert.equal(prepare({ fee: "1" }).intent.constraints.max_network_fee_base_units, "1000000000");
+  assert.throws(() => prepare({ fee: "1.000000001" }), /available DEV-SOL/);
+  assert.throws(() => prepare({ amount: "0.0000001" }), /6 decimals/);
+  assert.throws(() => prepare({ assetId: "hooked" }), /Select an active source/);
+  catalog.destinations.find((d) => d.destination_id === "sol-payee")!.allowed_assets = ["sol"];
+  assert.throws(() => prepare(), /Select an active source/);
+});
+
 test("retained intent identity survives JSON reload and fails closed on changed installation or request", () => {
   const { catalog, status } = fixture();
   const pending = prepareIntent(

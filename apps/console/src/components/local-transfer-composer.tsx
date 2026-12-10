@@ -23,6 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Amount } from "@/components/amount";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  assetIdentity,
   readIntentIds,
   readIntentRecord,
   type CustodyIntentRecord,
@@ -46,6 +47,8 @@ import {
  */
 export function LocalTransferComposer({
   proposer,
+  initialWallet,
+  initialAsset,
   catalog,
   status,
   records,
@@ -53,16 +56,37 @@ export function LocalTransferComposer({
 }: {
   /** The signed-in member's user ID; the intent names them as proposer. */
   proposer: string;
+  /** Wallet and asset to preselect, such as from a Tokens row's Send link. */
+  initialWallet?: string;
+  initialAsset?: string;
   catalog: LocalCatalog;
   status: LocalStatus;
   records: CustodyIntentRecord[];
   disabled: boolean;
 }) {
   const [walletId, setWalletId] = useState(
-    catalog.wallets.find((w) => w.active)?.chain_wallet_id ?? "",
+    catalog.wallets.find(
+      (w) => w.active && w.chain_wallet_id === initialWallet,
+    )?.chain_wallet_id ??
+      catalog.wallets.find((w) => w.active)?.chain_wallet_id ??
+      "",
   );
   const wallet = catalog.wallets.find((w) => w.chain_wallet_id === walletId);
-  const asset = catalog.assets.find((a) => a.network_id === wallet?.network_id);
+  // Sendable assets on the wallet's network, native coin first; watch-only
+  // tokens are never offered.
+  const assets = catalog.assets
+    .filter(
+      (a) => a.network_id === wallet?.network_id && a.behavior === "standard",
+    )
+    .sort((a, b) => Number(b.asset === "native") - Number(a.asset === "native"));
+  const native = assets.find((a) => a.asset === "native");
+  const [assetId, setAssetId] = useState(initialAsset ?? "");
+  const asset = assets.find((a) => a.asset_id === assetId) ?? assets[0];
+  const availableOf = (id: string | undefined) =>
+    status.balances.find(
+      (b) =>
+        b.holdings.chain_wallet_id === walletId && b.holdings.asset_id === id,
+    )?.holdings.available;
   const destinations = catalog.destinations.filter(
     (d) =>
       d.network_id === wallet?.network_id &&
@@ -310,6 +334,7 @@ export function LocalTransferComposer({
                         amount,
                         fee,
                         reference,
+                        assetId: asset?.asset_id,
                       },
                       records.map((r) => r.intent.external_reference),
                       `console-${crypto.randomUUID()}`,
@@ -331,6 +356,7 @@ export function LocalTransferComposer({
                     disabled={disabled}
                     onValueChange={(value) => {
                       setWalletId(value);
+                      setAssetId("");
                       setDestinationId("");
                       setAmount("");
                       setFee("");
@@ -389,6 +415,47 @@ export function LocalTransferComposer({
                 </div>
               </div>
               <div className="space-y-2">
+                <Label htmlFor="local-asset">Token</Label>
+                <Select
+                  value={asset?.asset_id ?? ""}
+                  disabled={disabled}
+                  onValueChange={(value) => {
+                    setAssetId(value);
+                    setDestinationId("");
+                    setAmount("");
+                  }}
+                >
+                  <SelectTrigger id="local-asset" className="w-full sm:w-1/2">
+                    <SelectValue placeholder="No enrolled asset" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {assets.map((a) => (
+                      <SelectItem key={a.asset_id} value={a.asset_id}>
+                        {a.symbol} · {assetIdentity(a.asset).standard} ·{" "}
+                        {a.decimals} decimals
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {asset && (
+                  <p className="text-xs text-muted-foreground">
+                    {availableOf(asset.asset_id) !== undefined ? (
+                      <>
+                        <Amount
+                          units={availableOf(asset.asset_id)!}
+                          asset={asset}
+                        />{" "}
+                        available.
+                      </>
+                    ) : (
+                      "No reconciled holding yet."
+                    )}
+                    {asset.asset !== "native" &&
+                      ` Fees are paid in ${native?.symbol ?? "the native coin"}.`}
+                  </p>
+                )}
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="local-reference">Business reference</Label>
                 <Input
                   id="local-reference"
@@ -418,7 +485,7 @@ export function LocalTransferComposer({
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="local-fee">
-                    Maximum network fee ({asset?.symbol})
+                    Maximum network fee ({native?.symbol})
                   </Label>
                   <Input
                     id="local-fee"
@@ -430,7 +497,8 @@ export function LocalTransferComposer({
                     required
                   />
                   <p className="text-xs text-muted-foreground">
-                    A ceiling, not an estimate. Fees come from the native
+                    A ceiling, not an estimate, in {native?.symbol} with at most{" "}
+                    {native?.decimals} decimals. Fees come from the native
                     balance.
                   </p>
                 </div>
@@ -479,6 +547,17 @@ export function LocalTransferComposer({
                 [
                   "Beneficiary / version",
                   `${shown.intent.operation.asset_transfer.destination_id} / v${shown.intent.operation.asset_transfer.destination_version}`,
+                ],
+                [
+                  "Token",
+                  shownAsset &&
+                    [
+                      shownAsset.symbol,
+                      assetIdentity(shownAsset.asset).standard,
+                      assetIdentity(shownAsset.asset).address,
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
                 ],
                 ["Reference", shown.intent.external_reference],
                 [

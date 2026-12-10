@@ -476,6 +476,22 @@ function AdminChanges({
   const pending = changes.data?.filter((c) => c.status === "pending") ?? [];
   const recent = changes.data?.filter((c) => c.status !== "pending").slice(0, 3) ?? [];
   const name = (id: string) => names.get(id) ?? id;
+  // A custody token or policy change: once the console quorum applied it,
+  // the custody admin signatures go on. Repeating a signature is harmless.
+  const signCustody = async (change: AdminChange) => {
+    if (change.action.kind !== "custody") return "";
+    const signed = (await custodyRequest(`configuration-proposals/${encodeURIComponent(change.action.proposal_id)}/sign`, {
+      method: "POST",
+    })) as { state?: unknown };
+    const state = signed.state;
+    return state === "active" || (state && typeof state === "object" && "active" in state)
+      ? " The custody service signed it and it is in force."
+      : state && typeof state === "object" && "scheduled" in state
+        ? " The custody service signed it; it takes effect after the policy's widening delay."
+        : state && typeof state === "object" && "rejected" in state
+          ? ` The custody service rejected it: ${String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "propose it again")}.`
+          : " The custody service recorded the signatures.";
+  };
   const approve = (change: AdminChange) =>
     void action.run(async () => {
       const options = await consoleApi<GetOptions>(`admin-changes/${change.change_id}/challenge`, "POST");
@@ -484,9 +500,8 @@ function AdminChanges({
       changes.reload();
       settings.reload();
       onApplied();
-      return result.status === "applied"
-        ? `${result.summary}: applied and recorded in the audit log.`
-        : `Approved (${result.approvals.length} of ${result.required}).`;
+      if (result.status !== "applied") return `Approved (${result.approvals.length} of ${result.required}).`;
+      return `${result.summary}: approved and recorded in the audit log.${await signCustody(result)}`;
     });
   const reject = (change: AdminChange) =>
     void action.run(async () => {
@@ -502,8 +517,9 @@ function AdminChanges({
       <CardHeader>
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
-          Granting or removing Admin and turning mainnet on take effect only
-          after 2 admins approve, each with a fresh passkey prompt. The
+          Granting or removing Admin, turning mainnet on, adding a token and
+          changing a vault policy take effect only after 2 admins approve,
+          each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed
           cannot approve. Unapproved changes expire after 48 hours.
         </CardDescription>
@@ -559,10 +575,22 @@ function AdminChanges({
         {recent.length > 0 && (
           <ul className="space-y-1 text-sm text-muted-foreground">
             {recent.map((c) => (
-              <li key={c.change_id}>
-                {c.summary}: {c.status}
-                {c.decided_at ? ` ${time(c.decided_at)}` : ""}
-                {c.reason ? ` (${c.reason})` : ""}
+              <li key={c.change_id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  {c.summary}: {c.status}
+                  {c.decided_at ? ` ${time(c.decided_at)}` : ""}
+                  {c.reason ? ` (${c.reason})` : ""}
+                </span>
+                {manage && c.status === "applied" && c.action.kind === "custody" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={action.busy}
+                    onClick={() => void action.run(async () => `${c.summary}:${await signCustody(c)}`)}
+                  >
+                    Sign custody proposal again
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
