@@ -230,10 +230,7 @@ pub fn addresses(record: &KeyCeremonyRecord) -> OicResult<TestnetAddresses> {
     let script = oic_adapter_bitcoin::BitcoinAdapter
         .derive_address(&record.key("bitcoin")?.descriptor.public_key)?
         .0;
-    let bitcoin = oic_adapter_bitcoin::address::script_to_address(
-        script.as_slice(),
-        oic_adapter_bitcoin::address::AddressNetwork::Testnet,
-    )?;
+    let bitcoin = crate::provision::bitcoin_address(script.as_slice(), crate::provision::NetworkKind::Testnet)?;
     Ok(TestnetAddresses { evm, solana, bitcoin })
 }
 

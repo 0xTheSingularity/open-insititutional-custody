@@ -26,7 +26,7 @@
 //!   audited, never use with real funds): the same routing over protocol
 //!   `cggmp24-secp256k1-user/1`, with the user party as one more signer and
 //!   exactly `t` validators.
-//! * [`Cggmp24Secp256k1Driver`] (threshold ECDSA for EVM; not audited, never
+//! * [`Cggmp24Secp256k1Driver`] (threshold ECDSA for EVM, Bitcoin and Cosmos; not audited, never
 //!   use with real funds): the signers exchange several rounds themselves.
 //!   The driver routes each message a signer emits, broadcasts to every
 //!   other session participant and point-to-point messages to their
@@ -406,8 +406,9 @@ impl BackendDriver for DevSingleKeyDriver {
 /// not audited, never use with real funds).
 ///
 /// Use it through [`driver_for`] for keys with scheme
-/// `EcdsaSecp256k1Keccak256Prehashed` (EVM) or
-/// `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin P2WPKH) on backend
+/// `EcdsaSecp256k1Keccak256Prehashed` (EVM),
+/// `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin P2WPKH) or
+/// `EcdsaSecp256k1Sha256Prehashed` (Cosmos SDK) on backend
 /// `cggmp24-secp256k1`.
 /// [`BackendDriver::check_participants`] requires exactly `threshold`
 /// distinct key members, because cggmp24 signs with exactly `t` signers.
@@ -418,7 +419,8 @@ impl BackendDriver for DevSingleKeyDriver {
 /// and addressed as its round requires; they route broadcasts to every
 /// other participant and point-to-point messages to their recipient.
 /// [`BackendDriver::round2`] adds nothing. The coordinator test
-/// `evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair` runs it.
+/// `evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair` runs it for EVM
+/// and `cosmos_cggmp24_2_of_3_end_to_end_for_every_signing_pair` for Cosmos.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cggmp24Secp256k1Driver;
 
@@ -522,7 +524,7 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
 }
 
 /// Driver for super wallet user keys on `oic-crypto-provider-cggmp24-secp256k1`
-/// (threshold ECDSA for EVM and Bitcoin P2WPKH; not audited, never use with
+/// (threshold ECDSA for EVM, Bitcoin P2WPKH and Cosmos; not audited, never use with
 /// real funds).
 ///
 /// Use it through [`driver_for`], which picks it for a secp256k1 user key
@@ -606,25 +608,21 @@ impl BackendDriver for Cggmp24Secp256k1UserDriver {
 /// [`FrostEd25519UserDriver`]; a super wallet user key of a secp256k1
 /// scheme on `cggmp24-secp256k1` → [`Cggmp24Secp256k1UserDriver`];
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
-/// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`
-/// on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
+/// any scheme in `oic_crypto_provider_cggmp24_secp256k1::SCHEMES` (EVM,
+/// Bitcoin P2WPKH, Cosmos) on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
 /// `EcdsaSecp256k1Keccak256Prehashed` or `Ed25519Pure` on `dev-single-key`
 /// → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     if user_key_network(key).is_some() {
         return match (key.scheme, key.backend_id.as_str()) {
             (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519UserDriver)),
-            (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::EcdsaSecp256k1Sha256dPrehashed, cggmp24_backend::BACKEND_ID) => {
-                Ok(Arc::new(Cggmp24Secp256k1UserDriver))
-            }
+            (scheme, cggmp24_backend::BACKEND_ID) if cggmp24_backend::SCHEMES.contains(&scheme) => Ok(Arc::new(Cggmp24Secp256k1UserDriver)),
             (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for user keys of scheme {scheme:?} on backend `{backend}`"))),
         };
     }
     match (key.scheme, key.backend_id.as_str()) {
         (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
-        (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::EcdsaSecp256k1Sha256dPrehashed, cggmp24_backend::BACKEND_ID) => {
-            Ok(Arc::new(Cggmp24Secp256k1Driver))
-        }
+        (scheme, cggmp24_backend::BACKEND_ID) if cggmp24_backend::SCHEMES.contains(&scheme) => Ok(Arc::new(Cggmp24Secp256k1Driver)),
         (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure, oic_crypto_provider_dev::BACKEND_ID) => Ok(Arc::new(DevSingleKeyDriver)),
         (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for scheme {scheme:?} on backend `{backend}`"))),
     }

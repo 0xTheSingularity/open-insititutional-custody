@@ -596,6 +596,16 @@ struct DestinationSpec {
     bitcoin: Option<String>,
 }
 
+/// How to show a Bitcoin wallet script as the address an operator funds:
+/// `bc1…` on mainnet, `tb1…` on signet and the testnets.
+///
+/// Verify: `cargo test -p oic-service-local-stack --lib bitcoin_wallet_displays_a_payment_address`
+pub(crate) fn bitcoin_address(script: &[u8], kind: NetworkKind) -> OicResult<String> {
+    use oic_adapter_bitcoin::address::{script_to_address, AddressNetwork};
+    let network = if kind == NetworkKind::Mainnet { AddressNetwork::Mainnet } else { AddressNetwork::Testnet };
+    script_to_address(script, network)
+}
+
 fn live_destination(chain: &str, spec: Option<&String>) -> OicResult<(Vec<u8>, String)> {
     use oic_adapter_bitcoin::address::{address_to_script, AddressNetwork};
     match (chain, spec) {
@@ -795,7 +805,12 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
         }
         keys.push(k.descriptor.clone());
         sealed.push(k.shares.iter().map(|s| (s.participant_id.clone(), s.sealed_share.clone())).collect::<Vec<_>>());
-        let (address, display) = adapter.derive_address(&k.descriptor.public_key)?;
+        let (address, mut display) = adapter.derive_address(&k.descriptor.public_key)?;
+        if names[i] == "bitcoin" {
+            // The adapter displays a `wpkh(...)` descriptor; the console
+            // copies and QR-encodes this field as the receive address.
+            display = bitcoin_address(address.as_slice(), kind)?;
+        }
         wallets.push(ChainWallet {
             chain_wallet_id: ChainWalletId::unchecked(format!("wallet-{}", names[i])),
             vault_id: vault_id(),
@@ -883,6 +898,21 @@ pub(crate) fn adapters_for(kind: NetworkKind) -> Vec<Arc<dyn oic_adapter_api::Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wallet's receive address is a payment address, not the
+    /// adapter's `wpkh(...)` descriptor. BIP-173 P2WPKH vectors.
+    #[test]
+    fn bitcoin_wallet_displays_a_payment_address() {
+        use oic_adapter_api::ChainAdapter;
+        let key = PublicKey {
+            scheme: oic_adapter_bitcoin::SCHEME,
+            bytes: Bytes(hex::decode("0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798").unwrap()),
+        };
+        let (script, descriptor) = oic_adapter_bitcoin::BitcoinAdapter.derive_address(&key).unwrap();
+        assert!(descriptor.starts_with("wpkh("));
+        assert_eq!(bitcoin_address(script.as_slice(), NetworkKind::Testnet).unwrap(), "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx");
+        assert_eq!(bitcoin_address(script.as_slice(), NetworkKind::Mainnet).unwrap(), "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+    }
 
     /// A state directory with an unfinished bootstrap: provisioned.json,
     /// one store, the key ceremony, and two handoff files.
