@@ -20,6 +20,11 @@
 //!    account root at that validated ledger.
 //! 3. Pass the client to `Broadcaster::register_network` and to the
 //!    reconciler, like the other clients in this crate.
+//! 4. Before the first deposit, enroll every address with the reconciler,
+//!    then anchor it with `Reconciler::start_at(&client,
+//!    client.finalized().height)`. Without an anchor the first `sync` asks
+//!    for ledger 0, which a public node with pruned history cannot serve;
+//!    effects at or below the anchor are never discovered.
 //!
 //! Mainnet: [`XrplNetwork::Mainnet`] (NetworkID 0) is a complete profile,
 //! but `connect` refuses it unless `mainnet_enabled` is set, and nothing in
@@ -35,6 +40,16 @@
 //!   amounts are not reported.
 //! * Public test servers keep only recent history (`complete_ledgers`);
 //!   older ledgers return `StaleEvidence`.
+//! * Every `server_state` read (each evidence build and submission)
+//!   rechecks the served `network_id`, and evidence is refused when the
+//!   validated ledger closed more than the evidence staleness limit ago.
+//! * "Not found" for a transaction is reported only when the node proves it
+//!   searched the last [`TX_SEARCH_LEDGERS`] ledgers; otherwise
+//!   `StaleEvidence`. A closed ledger is validated within seconds, so an
+//!   inclusion older than that window is already final.
+//! * Transactions with a `Sponsor` (fee sponsorship, not active on any
+//!   network this client was tested on) are refused (`UnverifiableTransaction`)
+//!   rather than given guessed fee legs.
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc --test xrpl_testnet` runs
 //! the offline checks; add `-- --ignored` to run the live testnet tests.
@@ -54,6 +69,14 @@ use oic_service_reconciler::{BlockSource, ChainEffect, EffectKind, IndexedBlock}
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Ledgers a "not found" transaction lookup must cover: the public testnet
+/// servers prove a complete search (`searched_all`) for about 16 ledgers,
+/// not for 32 or more.
+pub const TX_SEARCH_LEDGERS: u32 = 16;
+
+/// Seconds between the Unix epoch and the Ripple epoch (2000-01-01).
+const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
 
 /// Version string recorded in produced evidence bundles.
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
@@ -159,12 +182,17 @@ struct Rpc {
 /// `txnNotFound`, `lgrNotFound`), as opposed to an outage.
 enum Answer {
     Ok(Value),
-    Error(String),
+    /// The error code and the whole error result.
+    Error(String, Value),
 }
 
 impl Rpc {
     fn new(url: &str, timeout: Duration) -> OicResult<Self> {
+        // No Referer and no redirects: a keyed URL never leaks to another
+        // host, and a signed blob is only ever sent to the checked endpoint.
         let http = reqwest::blocking::Client::builder()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -192,7 +220,7 @@ impl Rpc {
         let result = body.get("result").cloned().ok_or_else(|| self.err(method, "response has no result".into()))?;
         match result["status"].as_str() {
             Some("success") => Ok(Answer::Ok(result)),
-            Some("error") => Ok(Answer::Error(result["error"].as_str().unwrap_or("unknown").to_string())),
+            Some("error") => Ok(Answer::Error(result["error"].as_str().unwrap_or("unknown").to_string(), result)),
             _ => Err(self.err(method, "result has no status".into())),
         }
     }
@@ -201,8 +229,18 @@ impl Rpc {
     fn call(&self, method: &str, params: Value) -> OicResult<Value> {
         match self.answer(method, params)? {
             Answer::Ok(v) => Ok(v),
-            Answer::Error(e) => Err(self.err(method, format!("node error `{e}`"))),
+            Answer::Error(e, _) => Err(self.err(method, format!("node error `{e}`"))),
         }
+    }
+}
+
+/// The `network_id` a `server_state` answer reports: `None` when omitted
+/// (mainnet's servers omit it), `StaleEvidence` when present but not a u32,
+/// `null` included.
+fn served_network(state: &Value) -> OicResult<Option<u32>> {
+    match state["state"].get("network_id") {
+        None => Ok(None),
+        Some(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| OicError::stale_evidence(format!("server_state network_id {n} is not a u32"))),
     }
 }
 
@@ -230,13 +268,26 @@ impl XrplRpcClient {
     pub fn connect(cfg: XrplRpcConfig) -> OicResult<Self> {
         crate::network::require_enabled(cfg.network.class(), cfg.mainnet_enabled, cfg.network.network_id())?;
         let rpc = Rpc::new(&cfg.url, cfg.timeout)?;
-        let state = rpc.call("server_state", json!({}))?;
-        let served = state["state"]["network_id"].as_u64().and_then(|n| u32::try_from(n).ok());
-        crate::network::require_enabled(xrpl_network_class(served), cfg.mainnet_enabled, &format!("XRPL network id {served:?}"))?;
-        if served.unwrap_or(0) != cfg.network.network_id_value() {
-            return Err(OicError::scope(format!("endpoint serves XRPL network id {served:?}, not {} ({})", cfg.network.network_id_value(), cfg.network.network_id())));
+        let client = XrplRpcClient { rpc, cfg };
+        client.server_state()?;
+        Ok(client)
+    }
+
+    /// `server_state`, refused unless the endpoint still serves the bound
+    /// network: the switch refuses mainnet unless enabled, and another
+    /// network id is `ScopeMismatch`.
+    fn server_state(&self) -> OicResult<Value> {
+        let state = self.rpc.call("server_state", json!({}))?;
+        let served = served_network(&state)?;
+        crate::network::require_enabled(xrpl_network_class(served), self.cfg.mainnet_enabled, &format!("XRPL network id {served:?}"))?;
+        if served.unwrap_or(0) != self.cfg.network.network_id_value() {
+            return Err(OicError::scope(format!(
+                "endpoint serves XRPL network id {served:?}, not {} ({})",
+                self.cfg.network.network_id_value(),
+                self.cfg.network.network_id()
+            )));
         }
-        Ok(XrplRpcClient { rpc, cfg })
+        Ok(state)
     }
 
     /// The network this client is bound to.
@@ -270,7 +321,7 @@ impl XrplRpcClient {
         let (validated, ledger) = self.validated_ledger()?;
         let view = match commitment {
             Commitment::Finalized => validated.clone(),
-            Commitment::Latest => self.closed()?,
+            Commitment::Latest => self.latest_from(&validated)?,
         };
         let mut items = self.base_items(&ledger)?;
         for a in accounts {
@@ -287,9 +338,16 @@ impl XrplRpcClient {
     }
 
     /// The validated ledger and its fee schedule, from `server_state` (drops).
+    /// `StaleEvidence` when that ledger closed more than
+    /// `EVIDENCE_MAX_STALENESS_SECONDS` ago (a node stuck on old history).
     fn validated_ledger(&self) -> OicResult<(View, LedgerEvidence)> {
-        let state = self.rpc.call("server_state", json!({}))?;
+        let state = self.server_state()?;
         let v = &state["state"]["validated_ledger"];
+        let closed_at = u64_field(v, "close_time")?.saturating_add(RIPPLE_EPOCH_OFFSET);
+        let age = wall_clock().0.saturating_sub(closed_at);
+        if age > EVIDENCE_MAX_STALENESS_SECONDS {
+            return Err(self.rpc.err("server_state", format!("validated ledger closed {age}s ago")));
+        }
         let index = u32_field(v, "seq")?;
         let view = View { index, hash: hash_field(v, "hash")? };
         let ledger = LedgerEvidence {
@@ -314,6 +372,15 @@ impl XrplRpcClient {
         Ok(self.header(json!("closed"))?.0)
     }
 
+    /// The `Latest` view for evidence built on `validated`: the last closed
+    /// ledger, or `validated` itself when the closed ledger came from a
+    /// server behind the one that reported `validated` (public endpoints
+    /// balance requests across servers), so Latest is never below it.
+    fn latest_from(&self, validated: &View) -> OicResult<View> {
+        let closed = self.closed()?;
+        Ok(if closed.index < validated.index { validated.clone() } else { closed })
+    }
+
     fn view(&self, commitment: Commitment) -> OicResult<View> {
         match commitment {
             Commitment::Latest => self.closed(),
@@ -325,10 +392,10 @@ impl XrplRpcClient {
         let params = json!({ "account": encode_classic(a), "ledger_hash": hex::encode_upper(at.hash), "signer_lists": true });
         let r = match self.rpc.answer("account_info", params)? {
             Answer::Ok(r) => r,
-            Answer::Error(e) if e == "actNotFound" => {
+            Answer::Error(e, _) if e == "actNotFound" => {
                 return Ok(AccountEvidence { exists: false, balance_drops: 0, sequence: 0, owner_count: 0, flags: 0, regular_key: None, signer_list: false });
             }
-            Answer::Error(e) => return Err(self.rpc.err("account_info", format!("node error `{e}`"))),
+            Answer::Error(e, _) => return Err(self.rpc.err("account_info", format!("node error `{e}`"))),
         };
         let d = &r["account_data"];
         let regular_key = match d.get("RegularKey").and_then(Value::as_str) {
@@ -369,13 +436,26 @@ impl XrplRpcClient {
     }
 
     /// Status of `hash` as of `view`: found only when it is in a ledger at
-    /// or below the view, as the simulator reports it.
+    /// or below the view, as the simulator reports it. "Not found" needs
+    /// proof: the node must report it searched every ledger of the last
+    /// [`TX_SEARCH_LEDGERS`] up to the view, else `StaleEvidence`, so a
+    /// node missing history never reads as a reorg.
     fn observation(&self, view: &View, hash: &[u8; 32]) -> OicResult<TxObservation> {
         let not_found = TxObservation { found: false, validated: false, ledger_index: 0, ledger_hash: Bytes(vec![]), result: String::new(), fee_drops: 0, delivered_drops: 0 };
         let r = match self.rpc.answer("tx", json!({ "transaction": tx_hash_display(hash), "binary": false }))? {
             Answer::Ok(r) => r,
-            Answer::Error(e) if e == "txnNotFound" => return Ok(not_found),
-            Answer::Error(e) => return Err(self.rpc.err("tx", format!("node error `{e}`"))),
+            Answer::Error(e, _) if e == "txnNotFound" => {
+                let min = view.index.saturating_sub(TX_SEARCH_LEDGERS - 1).max(1);
+                let params = json!({ "transaction": tx_hash_display(hash), "binary": false, "min_ledger": min, "max_ledger": view.index });
+                return match self.rpc.answer("tx", params)? {
+                    Answer::Error(e, r) if e == "txnNotFound" && r["searched_all"].as_bool() == Some(true) => Ok(not_found),
+                    Answer::Error(e, _) if e == "txnNotFound" => Err(self.rpc.err("tx", format!("node cannot prove it searched ledgers {min}..={}", view.index))),
+                    // Found between the two reads: the next poll reads it.
+                    Answer::Ok(_) => Err(self.rpc.err("tx", "transaction appeared during the lookup; retry".into())),
+                    Answer::Error(e, _) => Err(self.rpc.err("tx", format!("node error `{e}`"))),
+                };
+            }
+            Answer::Error(e, _) => return Err(self.rpc.err("tx", format!("node error `{e}`"))),
         };
         let Some(index) = r["ledger_index"].as_u64() else { return Ok(not_found) };
         let index = u32::try_from(index).map_err(|_| OicError::stale_evidence("ledger_index exceeds u32"))?;
@@ -386,6 +466,11 @@ impl XrplRpcClient {
             Some(_) => hash_field(&r, "ledger_hash")?,
             None => self.header(json!(index))?.0.hash,
         };
+        // At the view's own height the ledger must be the view's: a closed
+        // ledger replaced between the two reads is not the one the bundle names.
+        if index == view.index && ledger_hash != view.hash {
+            return Err(OicError::stale_evidence("the ledger at the view's height was replaced during the lookup; retry"));
+        }
         Ok(TxObservation {
             found: true,
             validated: r["validated"].as_bool() == Some(true),
@@ -433,9 +518,11 @@ impl ChainClient for XrplRpcClient {
         if tx_id(&hash) != signed.chain_tx_id {
             return Err(OicError::invalid_request("chain_tx_id is not the rippled hash of the signed blob"));
         }
+        // Recheck the served network before sending signed bytes.
+        self.server_state()?;
         let r = self.rpc.call("submit", json!({ "tx_blob": hex::encode_upper(bytes) }))?;
         let engine = str_field(&r, "engine_result")?;
-        match &engine[..3.min(engine.len())] {
+        match engine.get(..3).unwrap_or("") {
             "tes" | "ter" | "tec" => Ok(signed.chain_tx_id.clone()),
             "tem" | "tef" => Err(OicError::resource_conflict(format!("rippled refused the transaction: {engine}: {}", r["engine_result_message"].as_str().unwrap_or("")))),
             _ => Err(OicError::stale_evidence(format!("rippled answered {engine}: {}", r["engine_result_message"].as_str().unwrap_or("")))),
@@ -446,7 +533,7 @@ impl ChainClient for XrplRpcClient {
         self.check_source(source)?;
         let hash = tx_hash_from_display(tx.as_str())?;
         let (validated, ledger) = self.validated_ledger()?;
-        let view = if commitment == Commitment::Finalized { validated } else { self.closed()? };
+        let view = if commitment == Commitment::Finalized { validated } else { self.latest_from(&validated)? };
         let mut items = self.base_items(&ledger)?;
         items.insert(tx_key(&hash), canon(&self.observation(&view, &hash)?)?);
         self.bundle(&view, commitment, items)
@@ -457,7 +544,7 @@ impl ChainClient for XrplRpcClient {
     fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
         self.check_source(source)?;
         let (validated, ledger) = self.validated_ledger()?;
-        let view = if commitment == Commitment::Finalized { validated.clone() } else { self.closed()? };
+        let view = if commitment == Commitment::Finalized { validated.clone() } else { self.latest_from(&validated)? };
         let mut items = self.base_items(&ledger)?;
         for c in candidates {
             let bytes = c.signed.signed_bytes.as_slice();
@@ -541,9 +628,19 @@ impl BlockSource for XrplRpcClient {
 ///
 /// Verify: `cargo test -p oic-service-chain-rpc --test xrpl_testnet xrpl_ledger_effects`
 pub fn charged_fee(t: &Value) -> OicResult<u64> {
+    refuse_sponsored(t)?;
     let account = decode_classic(str_field(&t["tx_json"], "Account")?)?;
     let raw = xrp_deltas(&t["meta"])?.into_iter().find(|(a, _)| *a == account).map(|(_, d)| d).unwrap_or(0);
     Ok(charged_fee_from(drops_field(&t["tx_json"], "Fee")?, raw, str_field(&t["meta"], "TransactionResult")?))
+}
+
+/// `Unverifiable` for a transaction with a `Sponsor`: another account may
+/// pay its fee, and this client does not attribute sponsored fees.
+fn refuse_sponsored(t: &Value) -> OicResult<()> {
+    if t["tx_json"].get("Sponsor").is_some() {
+        return Err(OicError::unverifiable("sponsored XRPL transactions are not supported: the fee payer is not attributed"));
+    }
+    Ok(())
 }
 
 fn charged_fee_from(declared: u64, sender_delta: i128, result: &str) -> u64 {
@@ -582,6 +679,7 @@ fn charged_fee_from(declared: u64, sender_delta: i128, result: &str) -> u64 {
 pub fn ledger_effects(txs: &[Value]) -> OicResult<Vec<ChainEffect>> {
     let mut effects = Vec::new();
     for t in txs {
+        refuse_sponsored(t)?;
         let id = tx_id(&tx_hash_from_display(str_field(t, "hash")?)?);
         let tx = &t["tx_json"];
         let account = decode_classic(str_field(tx, "Account")?)?;
@@ -710,4 +808,19 @@ fn drops_field(v: &Value, key: &str) -> OicResult<u64> {
 fn hash_field(v: &Value, key: &str) -> OicResult<[u8; 32]> {
     let b = hex::decode(str_field(v, key)?).map_err(|_| OicError::stale_evidence(format!("rippled field `{key}` is not hex")))?;
     b.try_into().map_err(|_| OicError::stale_evidence(format!("rippled field `{key}` is not 32 bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xrpl_server_state_network_id_is_parsed_strictly() {
+        assert_eq!(served_network(&json!({ "state": { "network_id": 1 } })).unwrap(), Some(1));
+        assert_eq!(served_network(&json!({ "state": {} })).unwrap(), None, "mainnet servers omit it");
+        // Present but not a u32: refused, never read as mainnet's 0.
+        for bad in [json!(4_294_967_296u64), json!(-1), json!("1"), Value::Null] {
+            assert_eq!(served_network(&json!({ "state": { "network_id": bad } })).unwrap_err().code, ErrorCode::StaleEvidence, "{bad}");
+        }
+    }
 }

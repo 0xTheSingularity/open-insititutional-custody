@@ -390,7 +390,12 @@ impl Reconciler {
                 "an EVM profile scans from genesis: its allowance inventory is complete only with every Approval log",
             ));
         }
-        if height > source.finalized().height {
+        // One finality snapshot for the check and the cursor.
+        let finality = source.finalized();
+        if finality.hash.is_empty() {
+            return Err(OicError::stale_evidence("source finality is unavailable; retry"));
+        }
+        if height > finality.height {
             return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
         }
         let block = source.block(height)?;
@@ -406,7 +411,7 @@ impl Reconciler {
                 network_id: profile.network_id.clone(),
                 last_scanned_height: Some(height),
                 last_scanned_hash: Some(block.state.hash.clone()),
-                finalized_height: source.finalized().height,
+                finalized_height: finality.height,
                 monitored_addresses: s.enrollments.values().filter(|e| e.address.chain_profile_id == profile.chain_profile_id).count() as u64,
                 updated_at: now,
             };
@@ -424,16 +429,19 @@ impl Reconciler {
         backfill: Option<(u64, u64)>,
     ) -> OicResult<IndexCursor> {
         let profile = source.profile();
-        let head = source.head();
-        let finality = source.finalized();
-        // A live client reports an empty hash when it cannot read its head;
-        // treating that as height 0 would look like a rewind and reverse
-        // canonical movements.
-        if head.hash.is_empty() || finality.hash.is_empty() {
-            return Err(OicError::stale_evidence("source head or finality is unavailable; retry"));
-        }
         let now = source.now();
         self.store.transact(|s| {
+            // Read head and finality under the store lock: a head read
+            // before another scan committed a higher tip would make that
+            // scan's progress look like a fork and reverse its movements.
+            let head = source.head();
+            let finality = source.finalized();
+            // A live client reports an empty hash when it cannot read its
+            // head; treating that as height 0 would look like a rewind and
+            // reverse canonical movements.
+            if head.hash.is_empty() || finality.hash.is_empty() {
+                return Err(OicError::stale_evidence("source head or finality is unavailable; retry"));
+            }
             let previous = s
                 .scanned_blocks
                 .get(&profile.chain_profile_id)

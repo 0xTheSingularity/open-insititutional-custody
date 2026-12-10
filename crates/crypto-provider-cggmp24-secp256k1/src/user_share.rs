@@ -8,7 +8,8 @@
 //! exact cggmp24 0.7.0 release is done.
 //!
 //! A user's key for one scheme (`EcdsaSecp256k1Keccak256Prehashed` for EVM,
-//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH) is
+//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH,
+//! `EcdsaSecp256k1Sha256Prehashed` for Cosmos) is
 //! `X_u = A_u + X_net + tau_u*G`:
 //!
 //! * `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`, held only by
@@ -26,7 +27,7 @@
 //! [`oic_user_share::secp256k1`], which links no signing backend. A verifier
 //! outside OIC, such as ETO's registration checks, uses that crate and
 //! accepts exactly the registrations that [`Cggmp24Secp256k1Provider::register_user`]
-//! accepts. The curve id is `secp256k1` for both ECDSA schemes: a user has
+//! accepts. The curve id is `secp256k1` for every ECDSA scheme: a user has
 //! one share `a_u`, one point `A_u` and one proof. Each scheme has its own
 //! network key, so the user still has one `X_u` per scheme.
 //!
@@ -141,15 +142,17 @@ type P = Point<Curve>;
 // ---------------------------------------------------------------------------
 
 /// The label of one secp256k1 scheme in a rotation authorization:
-/// `secp256k1/keccak256` (EVM) or `secp256k1/sha256d` (Bitcoin P2WPKH), so
-/// an authorization for one scheme's deal is not valid for the other's.
+/// `secp256k1/keccak256` (EVM), `secp256k1/sha256d` (Bitcoin P2WPKH) or
+/// `secp256k1/sha256` (Cosmos SDK), so an authorization for one scheme's
+/// deal is not valid for another's.
 /// The share, the tweak and the registration proof do not use it: their
-/// curve id is [`oic_user_share::secp256k1::CURVE_ID`] for both schemes.
+/// curve id is [`oic_user_share::secp256k1::CURVE_ID`] for every scheme.
 /// Any other scheme is refused with `UnsupportedCapability`.
 pub fn curve_id(scheme: SchemeId) -> OicResult<&'static str> {
     match scheme {
         SchemeId::EcdsaSecp256k1Keccak256Prehashed => Ok("secp256k1/keccak256"),
         SchemeId::EcdsaSecp256k1Sha256dPrehashed => Ok("secp256k1/sha256d"),
+        SchemeId::EcdsaSecp256k1Sha256Prehashed => Ok("secp256k1/sha256"),
         other => Err(OicError::unsupported(format!("{} has no user share for {other:?}", crate::BACKEND_ID))),
     }
 }
@@ -358,7 +361,7 @@ impl UserShareKey {
     /// `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`
     /// ([`oic_user_share::secp256k1::UserShareKey::derive`]). The same secret
     /// always gives the same share, so the same address, and the same share
-    /// for both ECDSA schemes. Refuses a scheme other than the two secp256k1
+    /// for every ECDSA scheme. Refuses a scheme other than the three secp256k1
     /// ECDSA schemes and a zero result.
     pub fn derive(scheme: SchemeId, root_id: &RootId, secret: &ShareSecret) -> OicResult<UserShareKey> {
         curve_id(scheme)?;
@@ -445,11 +448,11 @@ pub struct UserRegistration {
 impl UserRegistration {
     /// Check the proof of knowledge with
     /// [`oic_user_share::secp256k1::verify_proof_of_knowledge`]. Refuses
-    /// (`UnsupportedCapability`) a scheme other than the two secp256k1 ECDSA
+    /// (`UnsupportedCapability`) a scheme other than the three secp256k1 ECDSA
     /// schemes, (`InvalidRequest`) a point that is not a 33-byte compressed
     /// SEC1 point on the curve, and (`InvalidSignature`) a proof that does
     /// not verify for this root id and point. The proof does not name the
-    /// scheme, so one registration is valid for both schemes.
+    /// scheme, so one registration is valid for every scheme.
     pub fn verify(&self) -> OicResult<()> {
         curve_id(self.scheme)?;
         oic_user_share::secp256k1::verify_proof_of_knowledge(&self.root_id, self.user_point.as_slice(), self.proof.as_slice())
@@ -1159,8 +1162,9 @@ impl Cggmp24UserSigner {
     }
 
     /// Combine every party's partial signature (each a signed round-4
-    /// message, after this signer released its own) into a 65-byte
-    /// `r || s || recid` low-s signature verified with `k256` under the
+    /// message, after this signer released its own) into a low-s signature
+    /// of [`crate::signature_len`] bytes (`r || s || recid`, or `r || s`
+    /// for Cosmos) verified with `k256` under the
     /// address key. As on a validator ([`CryptoProvider::aggregate`]), each
     /// partial is first checked against its sender's signed round-3 values;
     /// a bad one fails with `MisbehavingParticipant` naming exactly its
