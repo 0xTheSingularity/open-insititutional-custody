@@ -459,45 +459,56 @@ impl Stack {
         json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}})
     }
     fn enroll(&self) -> OicResult<()> {
-        for (i, wallet) in self.provisioned.wallets.iter().enumerate() {
-            let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
-            self.api.reconciler.enroll(
-                DepositAddress {
-                    deposit_address_id: id.clone(),
-                    institution_id: inst(),
-                    environment_id: environment(),
-                    vault_id: vault_id(),
-                    chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
-                    chain_profile_id: wallet.chain_profile_id.clone(),
-                    network_id: wallet.network_id.clone(),
-                    address: wallet.address.clone(),
-                    address_display: wallet.address_display.clone(),
-                    custody: AddressCustody::Controlled,
-                    supported_assets: vec![self.provisioned.assets[i].asset_id.clone()],
-                    routing_reference: None,
-                    state: DepositAddressState::Inactive,
-                    created_at: self.api.clock.now(),
-                    retired_at: None,
-                },
-                std::slice::from_ref(&self.provisioned.assets[i]),
-                Amount::ZERO,
-            )?;
-            let step = Some(ActivationStep {
-                committed_at: self.api.clock.now(),
-                commitment: oic_canonical_encoding::sha256(
-                    &serde_json::to_vec(wallet).map_err(io)?,
-                ),
-                actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony"
-                    .into(),
-            });
-            self.api.reconciler.activate(AddressActivation {
-                deposit_address_id: id,
-                public_key_agreement: step.clone(),
-                asset_network_configuration: step.clone(),
-                recovery_metadata: step.clone(),
-                monitoring_registration: step,
-            })?;
+        for (wallet, asset) in self.provisioned.wallets.iter().zip(&self.provisioned.assets) {
+            self.monitor(wallet, asset)?;
         }
+        Ok(())
+    }
+    /// Enroll `wallet`'s address with the reconciler for `asset` and
+    /// activate it, so deposits post to the journal and checkpoints include
+    /// it. Safe to repeat: an enrolled address is kept and an active one is
+    /// not activated again.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+    pub(crate) fn monitor(&self, wallet: &ChainWallet, asset: &Asset) -> OicResult<()> {
+        let id = DepositAddressId::unchecked(wallet.chain_wallet_id.to_string());
+        self.api.reconciler.enroll(
+            DepositAddress {
+                deposit_address_id: id.clone(),
+                institution_id: inst(),
+                environment_id: environment(),
+                vault_id: wallet.vault_id.clone(),
+                chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
+                chain_profile_id: wallet.chain_profile_id.clone(),
+                network_id: wallet.network_id.clone(),
+                address: wallet.address.clone(),
+                address_display: wallet.address_display.clone(),
+                custody: AddressCustody::Controlled,
+                supported_assets: vec![asset.asset_id.clone()],
+                routing_reference: None,
+                state: DepositAddressState::Inactive,
+                created_at: self.api.clock.now(),
+                retired_at: None,
+            },
+            std::slice::from_ref(asset),
+            Amount::ZERO,
+        )?;
+        let active = self.api.reconciler.export()?.enrollments.get(&id).is_some_and(|e| e.address.state == DepositAddressState::Active);
+        if active {
+            return Ok(());
+        }
+        let step = Some(ActivationStep {
+            committed_at: self.api.clock.now(),
+            commitment: oic_canonical_encoding::sha256(&serde_json::to_vec(wallet).map_err(io)?),
+            actor: "DEVELOPMENT single-machine bootstrap; not an independent-domain ceremony".into(),
+        });
+        self.api.reconciler.activate(AddressActivation {
+            deposit_address_id: id,
+            public_key_agreement: step.clone(),
+            asset_network_configuration: step.clone(),
+            recovery_metadata: step.clone(),
+            monitoring_registration: step,
+        })?;
         Ok(())
     }
     fn sync(&self) -> OicResult<Value> {

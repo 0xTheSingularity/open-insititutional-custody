@@ -2696,6 +2696,47 @@ fn a_sealed_deal_bad_for_one_validator_is_refused_by_the_check_before_any_commit
     assert!(vs[0].check_sealed_user_deal(&net(), &deal).is_err());
 }
 
+/// How a host registers one user with sealed recovery deals on several
+/// validators without a split (not audited; never use with real funds):
+/// `check_user_registration_with_sealed_recovery` on every validator first.
+/// A backup share tampered for v2 fails v2's check before any validator
+/// registers. A validator that already registered the root passes again only
+/// for the same enrollment; a regenerated backup deal (same factor, new
+/// commitment) or escrow deal is refused there.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[test]
+fn a_sealed_enrollment_is_checked_on_every_validator_and_resumed_only_unchanged() {
+    let (vs, _) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let ids = identities(&all);
+    let exit = ExitAuthority { primary_delay_seconds: 0, backup_delay_seconds: WEEK };
+    let deal = |seed| prf_key(1).backup_deal(&backup_key(), RecoveryFactor::SecondWallet, &exit, &root(), &committee(&vs), 2, &mut rng(seed)).unwrap().seal(&ids, &mut rng(seed + 1)).unwrap();
+    let backup = deal(50);
+    let escrow = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 2, &mut rng(52)).unwrap().seal(&ids, &mut rng(53)).unwrap();
+    let reg = prf_key(1).register(&root(), &mut rng(54)).unwrap();
+    let check = |v: &FrostEd25519Provider, e, b| v.check_user_registration_with_sealed_recovery(&net(), &reg, e, b);
+
+    let mut bad = backup.clone();
+    bad.sealed_shares.get_mut(vs[1].participant()).unwrap().0[40] ^= 1;
+    check(&vs[0], None, Some(&bad)).unwrap();
+    assert_eq!(check(&vs[1], None, Some(&bad)).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert!(all.iter().all(|v| v.user_view(&net(), &root()).is_err()), "a check registers nobody");
+
+    // v0 registered before an interruption; the same body resumes there.
+    let first = vs[0].register_user_with_sealed_recovery(&net(), &reg, Some(&escrow), Some(&backup)).unwrap();
+    assert_eq!(check(&vs[0], Some(&escrow), Some(&backup)).unwrap(), first);
+    // Regenerated deals (same backup factor and escrow holder) are refused on v0.
+    let conflict = |e, b| assert_eq!(check(&vs[0], e, b).unwrap_err().code, ErrorCode::ResourceConflict);
+    let other_escrow = prf_key(1).escrow_deal(&escrow_key(), &root(), &consent(), &committee(&vs), 2, &mut rng(55)).unwrap().seal(&ids, &mut rng(56)).unwrap();
+    let other_backup = deal(57);
+    conflict(Some(&escrow), Some(&other_backup));
+    conflict(Some(&other_escrow), Some(&backup));
+    conflict(None, None);
+    let rest: Vec<_> = all[1..].iter().map(|v| v.register_user_with_sealed_recovery(&net(), &reg, Some(&escrow), Some(&backup)).unwrap()).collect();
+    assert!(rest.iter().all(|v| *v == first));
+}
+
 /// A sealed share opens only for its validator, root id and deal kind, and
 /// not after any byte of its ciphertext changes; a small-order identity key
 /// is refused at seal time (not audited; never use with real funds).

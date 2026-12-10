@@ -2428,6 +2428,82 @@ impl FrostProvider {
         escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
         backup: Option<(&BackupEnrollment, &[u8; 32])>,
     ) -> OicResult<UserKeyView> {
+        let (key_epoch, rec) = self.prepare_registration(key_id, registration, escrow, backup)?;
+        self.update_users(|users| {
+            if rec.escrow.is_some() || rec.backup.is_some() {
+                self.refuse_during_refresh(key_id)?;
+            }
+            // `install` swaps the key before it takes `users` to move every
+            // view, so a view built from the loaded epoch is either moved by
+            // it or refused here; retry the registration on `ResourceConflict`.
+            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(key_epoch) {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", key_epoch)));
+            }
+            let slot = (key_id.clone(), registration.root_id);
+            if users.contains_key(&slot) {
+                return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
+            }
+            let out = rec.public_view();
+            users.insert(slot, rec);
+            Ok(out)
+        })
+    }
+
+    /// Check a registration with sealed recovery deals the way
+    /// [`Self::register_user_with_sealed_recovery`] would, without changing
+    /// any state, and return the view it would register (not audited; never
+    /// use with real funds). A host that registers one user on several
+    /// validators calls this on every validator first, so a sealed share
+    /// that does not open or check for one of them refuses the enrollment
+    /// everywhere. When this validator already registered the root (an
+    /// interrupted enrollment being resent), it returns the stored view only
+    /// if the stored enrollment is this one: same user point, and the same
+    /// escrow and backup points and commitments. Any other resend is refused
+    /// (`ResourceConflict`), so a regenerated deal cannot mix two
+    /// enrollments across validators. Otherwise the same refusals as the
+    /// registration.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn check_user_registration_with_sealed_recovery(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<&SealedEscrowDeal>,
+        backup: Option<&SealedBackupDeal>,
+    ) -> OicResult<UserKeyView> {
+        let escrow_share = escrow.map(|e| self.open_sealed_share(&e.sealed_shares, &e.public.root_id, SEAL_ESCROW, &e.public.commitment)).transpose()?;
+        let backup_share = backup.map(|b| self.open_sealed_share(&b.sealed_shares, &b.public.root_id, SEAL_BACKUP, &b.public.commitment)).transpose()?;
+        let (_, rec) = self.prepare_registration(
+            key_id,
+            registration,
+            escrow.zip(escrow_share.as_ref()).map(|(e, s)| (&e.public, &**s)),
+            backup.zip(backup_share.as_ref()).map(|(b, s)| (&b.public, &**s)),
+        )?;
+        if let Some(stored) = self.users.lock().get(&(key_id.clone(), registration.root_id)) {
+            let same = stored.view.user_point == rec.view.user_point
+                && stored.escrow.as_ref().map(|e| (&e.point, &e.commitment)) == rec.escrow.as_ref().map(|e| (&e.point, &e.commitment))
+                && stored.backup.as_ref().map(|b| (&b.point, &b.commitment)) == rec.backup.as_ref().map(|b| (&b.point, &b.commitment));
+            return if same {
+                Ok(stored.public_view())
+            } else {
+                Err(OicError::resource_conflict(format!("root {} is registered here with another enrollment", registration.root_id)))
+            };
+        }
+        if rec.escrow.is_some() || rec.backup.is_some() {
+            self.refuse_during_refresh(key_id)?;
+        }
+        Ok(rec.public_view())
+    }
+
+    /// Everything [`Self::register`] checks, as the record it would insert
+    /// and the key epoch it was built from; no state changes.
+    fn prepare_registration(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
+        backup: Option<(&BackupEnrollment, &[u8; 32])>,
+    ) -> OicResult<(Epoch, UserRecord)> {
         registration.verify()?;
         let (desc, pkp) = {
             let keys = self.keys.lock();
@@ -2522,25 +2598,7 @@ impl FrostProvider {
             pending_rotation: None,
             key_holders: Vec::new(),
         };
-        self.update_users(|users| {
-            if escrow.is_some() || backup.is_some() {
-                self.refuse_during_refresh(key_id)?;
-            }
-            // `install` swaps the key before it takes `users` to move every
-            // view, so a view built from the loaded epoch is either moved by
-            // it or refused here; retry the registration on `ResourceConflict`.
-            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(desc.key_epoch) {
-                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", desc.key_epoch)));
-            }
-            let slot = (key_id.clone(), registration.root_id);
-            if users.contains_key(&slot) {
-                return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
-            }
-            let rec = UserRecord::new(view, escrow, backup);
-            let out = rec.public_view();
-            users.insert(slot, rec);
-            Ok(out)
-        })
+        Ok((desc.key_epoch, UserRecord::new(view, escrow, backup)))
     }
 
     /// An escrow holder asks to recover a user who opted in. `signature`

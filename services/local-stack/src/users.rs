@@ -216,7 +216,7 @@ impl LocalUsers {
 
     /// Run `f` on each validator, load the user key into each signer, and
     /// enroll the user key descriptor.
-    fn on_each(&self, root: &RootId, f: impl Fn(&FrostEd25519Provider) -> OicResult<UserKeyView>) -> OicResult<Vec<UserKeyView>> {
+    fn on_each(&self, root: &RootId, mut f: impl FnMut(&FrostEd25519Provider) -> OicResult<UserKeyView>) -> OicResult<Vec<UserKeyView>> {
         let mut views = Vec::new();
         for (provider, signer) in &self.validators {
             let view = f(provider)?;
@@ -228,24 +228,12 @@ impl LocalUsers {
     }
 }
 
-/// An earlier, interrupted registration may have reached some validators:
-/// keep a view registered with the same point, register the rest.
-fn register_or_resume(provider: &FrostEd25519Provider, key: &KeyId, registration: &UserRegistration, register: impl Fn() -> OicResult<UserKeyView>) -> OicResult<UserKeyView> {
-    match provider.user_view(key, &registration.root_id) {
-        Ok(view) if view.user_point == registration.user_point => Ok(view),
-        Ok(_) => Err(OicError::new(ErrorCode::Conflict, "this root id is registered with another user point")),
-        Err(e) if e.code == ErrorCode::NotFound => register(),
-        Err(e) => Err(e),
-    }
-}
-
 impl UserRegistry for LocalUsers {
     fn register(&self, network_key_id: &KeyId, registration: &UserRegistration) -> OicResult<Vec<UserKeyView>> {
         if *network_key_id != self.network {
             return Err(OicError::new(ErrorCode::NotFound, "super wallet users run on the local Solana FROST key only"));
         }
-        let _one = self.lifecycle.lock().map_err(|_| OicError::internal("user lifecycle lock poisoned"))?;
-        self.on_each(&registration.root_id, |p| register_or_resume(p, network_key_id, registration, || p.register_user(network_key_id, registration)))
+        self.call(network_key_id, &UserCall::Register { registration: registration.clone(), escrow: None, backup: None })
     }
 
     fn call(&self, network_key_id: &KeyId, call: &UserCall) -> OicResult<Vec<UserKeyView>> {
@@ -254,8 +242,25 @@ impl UserRegistry for LocalUsers {
         }
         let _one = self.lifecycle.lock().map_err(|_| OicError::internal("user lifecycle lock poisoned"))?;
         match call {
-            UserCall::Register { registration, .. } => {
-                self.on_each(&registration.root_id, |p| register_or_resume(p, network_key_id, registration, || call.apply(p, network_key_id)))
+            UserCall::Register { registration, escrow, backup } => {
+                // Check the registration and every sealed share on every
+                // validator before any registers, so one bad share refuses
+                // the enrollment everywhere. A validator that registered the
+                // root in an interrupted earlier call passes only if it holds
+                // this very enrollment; it keeps it and the rest register.
+                let mut registered = Vec::new();
+                for (p, _) in &self.validators {
+                    p.check_user_registration_with_sealed_recovery(network_key_id, registration, escrow.as_ref(), backup.as_ref())?;
+                    registered.push(p.user_view(network_key_id, &registration.root_id).is_ok());
+                }
+                let mut held = registered.into_iter();
+                self.on_each(&registration.root_id, |p| {
+                    if held.next() == Some(true) {
+                        p.user_view(network_key_id, &registration.root_id)
+                    } else {
+                        call.apply(p, network_key_id)
+                    }
+                })
             }
             UserCall::AcceptDeal { deal, .. } => {
                 // Each validator opens its own sealed share. Check them all
@@ -296,8 +301,9 @@ fn wallet_id(root: &RootId) -> ChainWalletId {
 
 /// Enroll and activate `root`'s Solana wallet at `X_u` in vault `operating`
 /// as the local administrator credential and the two development admins,
-/// then add the user key and the wallet to every signer's material
-/// enrollment. Each step is idempotent.
+/// add the user key and the wallet to every signer's material enrollment,
+/// then enroll and activate the address with the reconciler. Each step is
+/// idempotent.
 fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
     let keys = s.dev_admin.as_ref().ok_or_else(|| {
         OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to enroll super wallet users' wallets")
@@ -329,6 +335,9 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
         return Err(OicError::policy_denied("the wallet enrollment is scheduled by the policy's privilege expansion delay; call again once it activates"));
     }
     let material_enrollment = s.users.enroll(&[key], std::slice::from_ref(&wallet))?;
+    // The reconciler watches the address for the network's native asset, so
+    // funding it shows in the journal and in reconciliation checkpoints.
+    s.monitor(&wallet, &s.provisioned.assets[1])?;
     Ok(UserWallet { wallet, material_enrollment })
 }
 

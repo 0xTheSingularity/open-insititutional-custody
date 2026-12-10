@@ -1188,6 +1188,10 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     s.ok("POST", "/local/v1/controls", &install.token("operator"), Some(json!({"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":to}))).await;
     s.control(&install, "solana", "fund-user-final", "advance", None).await;
     s.control(&install, "solana", "fund-user-final-next", "advance", None).await;
+    // The reconciler watches X_u, so the deposit reaches the journal.
+    let held = s.ok("GET", &format!("/v1/wallets/{}/balances", wallet.chain_wallet_id), &console, None).await;
+    let native = held["balances"].as_array().unwrap().iter().find(|b| b["asset_id"] == catalog["assets"][1]["asset_id"]).expect("native holdings");
+    assert_eq!(amount(&native["settled"]), 200_000_000);
 
     // 8. Pay from the user's wallet with the device answering the user side.
     let device = |view| {
