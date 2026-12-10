@@ -138,15 +138,33 @@ status() {
   return $ok
 }
 
+# Start `name` for this install unless its own process already runs. A
+# listener on its ports that this install did not start (another
+# OIC_NETWORK or OIC_HOME, or an orb service) is refused: the console would
+# otherwise drive that other installation.
 start_bg() {
-  local name=$1
+  local name=$1 port ports
   if [[ -f $home/run/$name.pid ]] && kill -0 "$(cat "$home/run/$name.pid")" 2>/dev/null; then return; fi
+  [[ $name == stack ]] && ports='8787 8788' || ports='4174'
+  for port in $ports; do
+    if up_now "http://127.0.0.1:$port/"; then
+      echo "Port $port already answers, but not for $home ($network). Stop the other installation first (OIC_NETWORK=<its network> scripts/oic-up.sh down, or amp orb service stop), then run this again." >&2
+      exit 1
+    fi
+  done
   setsid bash "$root/scripts/oic-up.sh" "$name" >"$home/run/$name.log" 2>&1 < /dev/null &
   echo $! >"$home/run/$name.pid"
 }
 
+# Wait until `url` answers while this install's `name` process still runs;
+# a process that exited (a port taken after the check, a build error) fails.
 wait_for() {
-  for _ in $(seq 90); do up_now "$2" && return; sleep 1; done
+  local pid; pid=$(cat "$home/run/$1.pid")
+  for _ in $(seq 90); do
+    kill -0 "$pid" 2>/dev/null || break
+    up_now "$2" && return
+    sleep 1
+  done
   echo "$1 did not start; see $home/run/$1.log" >&2; tail -20 "$home/run/$1.log" >&2; exit 1
 }
 
