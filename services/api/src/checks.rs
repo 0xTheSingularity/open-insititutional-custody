@@ -381,7 +381,16 @@ impl<S: AuthorityStore> Api<S> {
             (outcome, notes.join("; "))
         };
         let detail = truncate(detail);
-        authority.record_check(&record.intent, CheckVerdict { kind: CheckKind::Screening, outcome, config_hash, detail: detail.clone() })?;
+        let (outcome, detail) = match authority.record_check(&record.intent, CheckVerdict { kind: CheckKind::Screening, outcome, config_hash, detail: detail.clone() }) {
+            Ok(_) => (outcome, detail),
+            // A concurrent screening recorded first (a final Fail, or a Pass
+            // that an Unavailable may not undo): report the stored verdict.
+            Err(e) if e.code == ErrorCode::Conflict => {
+                let stored = authority.checks(id)?.into_iter().find(|c| c.verdict.kind == CheckKind::Screening && c.verdict.config_hash == config_hash).ok_or(e)?;
+                (stored.verdict.outcome, stored.verdict.detail)
+            }
+            Err(e) => return Err(e),
+        };
         match outcome {
             CheckOutcome::Pass => Ok(()),
             CheckOutcome::Fail => Err(OicError::policy_denied(format!("screening refused the destination: {detail}"))),

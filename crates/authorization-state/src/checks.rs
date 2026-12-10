@@ -159,6 +159,13 @@ pub(crate) fn record_check(
     if previous.is_some_and(|p| p.verdict.outcome == CheckOutcome::Fail) {
         return Err(OicError::new(ErrorCode::Conflict, "a failed check is final"));
     }
+    // A slower concurrent screening that timed out must not undo a Pass a
+    // dispatch may already rely on; a Fail still overrides it.
+    if verdict.outcome == CheckOutcome::Unavailable
+        && previous.is_some_and(|p| p.verdict.outcome == CheckOutcome::Pass && p.verdict.config_hash == verdict.config_hash)
+    {
+        return Err(OicError::new(ErrorCode::Conflict, "check already passed under this configuration"));
+    }
     state.commit_sequence = state.commit_sequence.checked_add(1).ok_or_else(|| OicError::internal("commit sequence exhausted"))?;
     let seq = state.commit_sequence;
     let event = AuthorityEvent::CheckRecorded {

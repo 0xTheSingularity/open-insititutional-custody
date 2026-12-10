@@ -286,7 +286,8 @@ fn provider_timeout_fails_closed() {
 }
 
 /// A verdict made under one screening configuration does not satisfy a
-/// changed one, and a verdict for a configuration not in the policy is stale.
+/// changed one, a verdict for a configuration not in the policy is stale,
+/// and an `Unavailable` cannot replace a `Pass` for the same configuration.
 #[test]
 fn screening_verdict_is_bound_to_its_configuration() {
     let entry = screening(&["chainalysis"]);
@@ -294,6 +295,9 @@ fn screening_verdict_is_bound_to_its_configuration() {
     let other = screening(&["elliptic"]);
     assert_eq!(w.screen(CheckOutcome::Pass, &other).unwrap_err().code, ErrorCode::StalePolicy);
     w.screen(CheckOutcome::Pass, &entry).unwrap();
+    // A slower concurrent screening that timed out does not undo the Pass.
+    assert_eq!(w.screen(CheckOutcome::Unavailable, &entry).unwrap_err().code, ErrorCode::Conflict);
+    w.authority.approve(&w.intent, w.human()).unwrap();
     w.authority.set_policy(&policy(2, vec![other.clone()], None)).unwrap();
     let e = w.reserve(vec![]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PolicyDenied, "{e:?}");
