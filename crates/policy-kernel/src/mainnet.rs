@@ -48,6 +48,7 @@ pub fn mainnet_default_rule(asset: &Asset, vault: VaultId, destinations: Vec<Des
         rolling_native_fee_limits: vec![],
         allowed_authenticator_aaguids: vec![],
         approval_tiers: vec![ApprovalTier { above_base_units: units(1)?, required_approvals: MAINNET_MIN_APPROVALS + 1 }],
+        cosigner: None,
     })
 }
 
@@ -117,6 +118,7 @@ mod tests {
             activation_epoch: Epoch(1),
             privilege_expansion_delay_seconds: delay,
             administrative_signatures: vec![],
+            screening: vec![],
         }
     }
 

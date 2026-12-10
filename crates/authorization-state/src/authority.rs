@@ -235,6 +235,35 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.ordered_approvals.as_ref().and_then(|a| a.grants.get(intent_id)).into_iter().flat_map(|g| g.values().cloned()).collect()))
     }
 
+    /// Record a pre-sign check verdict (screening or co-signer) for a
+    /// registered intent and return the commit sequence.
+    ///
+    /// How to use: screen the destination, then call this before collecting
+    /// approvals; see [`crate::CheckVerdict`] for the fields. From then on
+    /// [`Self::approve`] and [`Self::reserve`] refuse with `PolicyDenied` an
+    /// intent in a screened vault without a `Pass` verdict, and any intent
+    /// with a `Fail` verdict. Fails with `NotFound` for an unregistered
+    /// intent, `StalePolicy` when `config_hash` is not in the active policy,
+    /// and `Conflict` when a `Fail` verdict of that kind is already recorded.
+    /// Emits [`AuthorityEvent::CheckRecorded`] to the audit sink.
+    ///
+    /// Verify: `cargo test -p oic-authorization-state --test checks`.
+    pub fn record_check(&self, intent: &Intent, verdict: crate::CheckVerdict) -> OicResult<u64> {
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::RecordCheck { intent: Box::new(intent.clone()), verdict })? else {
+            unreachable!()
+        };
+        Ok(sequence)
+    }
+
+    /// Check verdicts recorded for `intent_id`, by kind.
+    ///
+    /// How to use: show them next to an intent's approvals.
+    ///
+    /// Verify: `cargo test -p oic-authorization-state --test checks`.
+    pub fn checks(&self, intent_id: &IntentId) -> OicResult<Vec<crate::RecordedCheck>> {
+        self.view(|state| Ok(state.checks.get(intent_id).into_iter().flat_map(|c| c.values().cloned()).collect()))
+    }
+
     /// Reserve exposure and native resource locks for one candidate and return
     /// the reservation with a signed reserve receipt. Refuses with the transition's
     /// error, such as `StalePolicy` for a stale epoch, `Frozen`, `BudgetExceeded`

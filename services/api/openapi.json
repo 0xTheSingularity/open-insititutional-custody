@@ -39,6 +39,14 @@
       "parameters": [{ "$ref": "#/components/parameters/Id" }],
       "post": { "operationId": "cancelIntent", "summary": "Cancel only before API dispatch (propose capability)", "description": "Idempotent after cancellation. Never revokes an already issued native signature; a started or ambiguous dispatch cannot be cancelled.", "responses": { "200": { "$ref": "#/components/responses/IntentRecord" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/v1/intents/{id}/checks": {
+      "parameters": [{ "$ref": "#/components/parameters/Id" }],
+      "get": { "operationId": "getIntentChecks", "summary": "Screening and co-signer verdicts the D1 authority recorded for an intent (read capability)", "description": "Each verdict is also an authority.check_recorded audit event. A fail verdict is final; unavailable (provider timeout, bad answer, missing endpoint) refuses like fail but rescreening may replace it. Not audited; never use with real funds.", "responses": { "200": { "description": "Recorded verdicts", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/RecordedCheck" } } } } }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/intents/{id}/screening": {
+      "parameters": [{ "$ref": "#/components/parameters/Id" }],
+      "post": { "operationId": "rescreenIntent", "summary": "Screen an intent's destination again (propose capability)", "description": "Runs the vault's deny-list and every screening provider the active policy names, records the verdict at the D1 authority and returns every verdict. POLICY_DENIED unless screening passes; a recorded fail is final.", "responses": { "200": { "description": "Recorded verdicts", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/RecordedCheck" } } } } }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
     "/v1/operations/{id}": {
       "parameters": [{ "$ref": "#/components/parameters/Id" }],
       "get": { "operationId": "getOperation", "summary": "Read operational lifecycle and submission evidence (read capability)", "responses": { "200": { "description": "Latest stored state; no RPC polling is implied", "content": { "application/json": { "schema": { "type": "object", "required": ["operation_family_id", "lifecycle", "issuance", "submission"], "properties": { "operation_family_id": { "type": "string" }, "lifecycle": { "$ref": "#/components/schemas/LifecycleState" }, "issuance": { "type": ["object", "null"], "description": "Coordinator transition summary, not a release receipt" }, "submission": { "type": ["object", "null"], "description": "Broadcaster record with attempts and observation evidence" } } } } } }, "default": { "$ref": "#/components/responses/Error" } } }
@@ -106,6 +114,7 @@
       "Error": { "description": "400 invalid input, 401 invalid bearer, 403 forbidden scope/signature, 404 absent resource, 409 conflict/policy/uncertainty, 503 storage/recovery unavailable, or 500 internal failure. Inspect operation evidence before retrying a mutation.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
     },
     "schemas": {
+      "RecordedCheck": { "type": "object", "required": ["verdict", "recorded_at", "commit_sequence"], "properties": { "verdict": { "type": "object", "required": ["kind", "outcome", "config_hash", "detail"], "properties": { "kind": { "type": "string", "enum": ["screening", "cosigner"] }, "outcome": { "type": "string", "enum": ["pass", "fail", "unavailable"] }, "config_hash": { "type": "string" }, "detail": { "type": "string" } } }, "recorded_at": { "type": "integer" }, "commit_sequence": { "type": "integer" } } },
       "Intent": { "$ref": "../../tests/golden-vectors/schemas/protocol-v1.json#/$defs/Intent" },
       "ApprovalGrant": { "$ref": "../../tests/golden-vectors/schemas/protocol-v1.json#/$defs/ApprovalGrant" },
       "LifecycleEvent": { "$ref": "../../tests/golden-vectors/schemas/protocol-v1.json#/$defs/LifecycleEvent" },

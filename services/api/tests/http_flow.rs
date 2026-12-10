@@ -117,6 +117,7 @@ fn api(
         clock: world.clock.clone(),
         users: None,
         tokens: Default::default(),
+        checks: PreSignChecks::default(),
     })
 }
 

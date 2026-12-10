@@ -128,6 +128,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/intents/{id}/approvals", post(approve::<S>))
         .route("/v1/intents/{id}/submit", post(submit::<S>))
         .route("/v1/intents/{id}/cancel", post(cancel::<S>))
+        .route("/v1/intents/{id}/checks", get(intent_checks::<S>))
+        .route("/v1/intents/{id}/screening", post(rescreen::<S>))
         .route("/v1/operations/{id}", get(operation::<S>))
         .route("/v1/operations/{id}/refresh", post(refresh::<S>))
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
@@ -448,6 +450,25 @@ async fn preview<S: AuthorityStore + 'static>(
             .package)
     })
     .await
+}
+/// `GET /v1/intents/{id}/checks` (read): recorded screening and co-signer verdicts.
+async fn intent_checks<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.checks(&p, &IntentId::unchecked(id))).await
+}
+/// `POST /v1/intents/{id}/screening` (propose): screen again after `Unavailable`.
+async fn rescreen<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Propose)?;
+    blocking(move || api.rescreen(&p, &IntentId::unchecked(id))).await
 }
 /// Accept a signed approval grant using the authenticated approver identity.
 async fn approve<S: AuthorityStore + 'static>(

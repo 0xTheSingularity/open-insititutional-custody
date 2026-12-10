@@ -407,6 +407,7 @@ fn policy(epoch: u64) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
@@ -485,6 +486,17 @@ fn authority_event_mapping_covers_every_variant() {
             "authority.observed",
             vec!["candidate", "operation_family"],
         ),
+        (
+            AuthorityEvent::CheckRecorded {
+                intent_id: IntentId::unchecked("intent-1"),
+                kind: oic_authorization_state::CheckKind::Screening,
+                outcome: oic_authorization_state::CheckOutcome::Fail,
+                detail: "deny-list".into(),
+                commit_sequence: 7,
+            },
+            "authority.check_recorded",
+            vec!["intent"],
+        ),
     ];
     for (ev, action, keys) in cases {
         let unknown = authority_event_entry(&ev, None).unwrap();
@@ -510,6 +522,22 @@ fn authority_event_mapping_covers_every_variant() {
     sink.record(&AuthorityEvent::Reserved { reservation_id: rid, commit_sequence: 2 });
     assert_eq!(sink.recorded_count(), 1);
     assert_eq!(log.events()[0].body.policy_epoch, Epoch(7));
+
+    // A provider reason with a secret marker is redacted, not dropped; an
+    // ordinary reason is kept.
+    for (id, reason, kept) in [("intent-1", "Share: reviewed by analyst", false), ("share:intent", "deny-list hit", true), ("intent-2", "deny-list hit", true)] {
+        sink.record(&AuthorityEvent::CheckRecorded {
+            intent_id: IntentId::unchecked(id),
+            kind: CheckKind::Screening,
+            outcome: CheckOutcome::Fail,
+            detail: reason.into(),
+            commit_sequence: 3,
+        });
+        let last = log.events().last().unwrap().body.detail.clone();
+        assert_eq!(last.contains(reason), kept, "{last}");
+        assert!(!last.to_ascii_lowercase().contains("share:"), "{last}");
+    }
+    assert_eq!(sink.recorded_count(), 4, "every check event is in the signed log");
 }
 
 /// An audit log whose storage is unavailable, to exercise the sink's
