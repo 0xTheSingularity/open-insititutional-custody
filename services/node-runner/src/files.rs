@@ -117,8 +117,9 @@ pub struct TeeSettings {
     pub max_age_seconds: u64,
 }
 
-/// The at-rest key of an authority or gateway directory: the node's token
-/// key when `node.json` has `key_protection`, else `<dir>/storage.key`.
+/// The at-rest key of an authority, gateway or signer directory: the node's
+/// token key when `node.json` has `key_protection`, else `<dir>/storage.key`.
+/// A signer seals its super wallet per-user state with it.
 pub fn at_rest_key(dir: &Path, config: &NodeConfig) -> OicResult<oic_at_rest::AtRestKey> {
     match &config.key_protection {
         Some(settings) => Ok(oic_at_rest::AtRestKey::protected(std::sync::Arc::new(settings.open()?))),

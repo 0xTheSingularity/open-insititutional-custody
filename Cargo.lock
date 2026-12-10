@@ -2656,7 +2656,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2927,6 +2927,20 @@ dependencies = [
  "frost-core",
  "hex",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "frost-secp256k1-tr"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff8a25b14bfd5d25deba5edce61ec99c3afb752a1d26630a196bba4cb1c4ca5e"
+dependencies = [
+ "document-features",
+ "frost-core",
+ "frost-rerandomized",
+ "k256 0.13.4",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4348,6 +4362,7 @@ name = "oic-adapter-bitcoin"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
+ "bitcoinconsensus",
  "bs58",
  "hex",
  "k256 0.13.4",
@@ -4652,6 +4667,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "oic-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "oic-adapter-api",
+ "oic-adapter-evm",
+ "oic-adapter-solana",
+ "oic-approval-verifier",
+ "oic-authorization-state",
+ "oic-canonical-encoding",
+ "oic-chain-simulator",
+ "oic-crypto-provider",
+ "oic-crypto-provider-dev",
+ "oic-crypto-provider-frost-ed25519",
+ "oic-domain-types",
+ "oic-one-time-state-ledger",
+ "oic-policy-kernel",
+ "oic-service-api",
+ "oic-service-broadcaster",
+ "oic-service-builder",
+ "oic-service-coordinator",
+ "oic-service-reconciler",
+ "oic-signer",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oic-crypto-provider"
 version = "0.1.0"
 dependencies = [
@@ -4691,6 +4738,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4720,12 +4768,17 @@ name = "oic-crypto-provider-frost-ed25519"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake2",
  "bs58",
  "chacha20poly1305 0.10.1",
  "curve25519-dalek 4.1.3",
  "ed25519-dalek",
  "frost-core",
  "frost-ed25519",
+ "oic-adapter-api",
+ "oic-adapter-aptos",
+ "oic-adapter-sui",
+ "oic-adapter-xrpl",
  "oic-at-rest",
  "oic-canonical-encoding",
  "oic-crypto-provider",
@@ -4736,8 +4789,39 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rand_core 0.6.4",
+ "ripemd 0.1.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "oic-crypto-provider-frost-secp256k1-tr"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "bitcoinconsensus",
+ "chacha20poly1305 0.10.1",
+ "ed25519-dalek",
+ "frost-core",
+ "frost-secp256k1-tr",
+ "hex",
+ "k256 0.13.4",
+ "oic-adapter-api",
+ "oic-adapter-bitcoin",
+ "oic-at-rest",
+ "oic-canonical-encoding",
+ "oic-crypto-provider",
+ "oic-domain-types",
+ "oic-one-time-state-ledger",
+ "oic-webauthn",
+ "parking_lot",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "serde",
  "sha2 0.10.9",
  "tempfile",
  "zeroize",
@@ -4962,6 +5046,7 @@ name = "oic-service-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "ed25519-dalek",
  "oic-adapter-api",
  "oic-adapter-evm",
@@ -4981,12 +5066,15 @@ dependencies = [
  "oic-service-coordinator",
  "oic-service-reconciler",
  "oic-signer",
+ "oic-webauthn",
+ "p256 0.13.2",
  "parking_lot",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -5068,6 +5156,7 @@ dependencies = [
  "hex",
  "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-canonical-encoding",
@@ -5091,6 +5180,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -5116,6 +5206,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tempfile",
  "uuid",
 ]
@@ -5251,6 +5342,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5288,6 +5380,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-utils",
  "ed25519-dalek",
+ "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
  "oic-adapter-solana",
@@ -5299,6 +5392,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5322,6 +5416,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tempfile",
  "tokio",
  "tower",
@@ -6104,7 +6199,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6641,7 +6736,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7788,7 +7883,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7955,9 +8050,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.0"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0c168a474b95bfecfe908a65d4bdffc523144b649a74c09c286afb35d53e0bc"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
@@ -8533,7 +8628,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

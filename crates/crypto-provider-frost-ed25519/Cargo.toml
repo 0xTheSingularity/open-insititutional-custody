@@ -32,3 +32,12 @@ base64 = "0.22"
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 curve25519-dalek = { workspace = true }
+# AC1 on Aptos, Sui and XRPL: the adapters' address derivation, and the
+# hashes to derive the same addresses independently.
+oic-adapter-api = { workspace = true }
+oic-adapter-aptos = { workspace = true }
+oic-adapter-sui = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+sha3 = { workspace = true }
+blake2 = { workspace = true }
+ripemd = { workspace = true }

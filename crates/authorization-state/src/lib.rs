@@ -55,6 +55,7 @@
 
 mod approvals;
 mod authority;
+mod checks;
 mod clock;
 mod config_change;
 mod receipts;
@@ -64,6 +65,7 @@ mod transition;
 
 pub use approvals::*;
 pub use authority::*;
+pub use checks::*;
 pub use clock::*;
 pub use config_change::*;
 pub use receipts::*;

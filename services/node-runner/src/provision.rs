@@ -93,7 +93,8 @@ fn public(key: &SigningKey) -> PublicKey {
 ///
 /// No chain key is generated here. The roster lists the `dev-chain-key`
 /// committee and grants `mpc.ceremony` (channel 21) between signers; each
-/// signer gets a sealing key and an empty private `keys/` store, and
+/// signer gets a sealing key, a `storage.key` for its sealed super wallet
+/// per-user state, and an empty private `keys/` store, and
 /// `roots.bin` enrolls no key yet. Generate the key among the running
 /// signers with `oic-node ceremony` (see `ceremony.rs`).
 ///
@@ -306,6 +307,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
                 }
                 files::write_secret(&dir.join("peer.key"), &peer_keys[index].to_bytes())?;
                 files::write_secret(&dir.join("audit.key"), &audit_keys[index].to_bytes())?;
+                // Seals the super wallet per-user state at rest.
+                if software_keys {
+                    oic_at_rest::AtRestKey::create(dir.join("storage.key"))?;
+                }
                 files::private_dir(&dir.join("keys"))?;
                 files::write_canonical(&dir.join("roots.bin"), &roots)?;
             }

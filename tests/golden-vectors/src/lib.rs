@@ -244,6 +244,9 @@ pub struct PolicyBundleUnsignedOwned {
     /// Omitted when zero, as in the kernel's signed view.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub privilege_expansion_delay_seconds: u64,
+    /// Omitted when empty, as in the kernel's signed view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screening: Vec<VaultScreening>,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -360,6 +363,7 @@ fn policy_view(b: &PolicyBundle) -> PolicyBundleUnsignedOwned {
         allowlist_version: b.allowlist_version,
         activation_epoch: b.activation_epoch,
         privilege_expansion_delay_seconds: b.privilege_expansion_delay_seconds,
+        screening: b.screening.clone(),
     }
 }
 
