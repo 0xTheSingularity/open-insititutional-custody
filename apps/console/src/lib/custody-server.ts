@@ -19,6 +19,7 @@ import {
   type Principal,
 } from "./auth";
 import { consoleRequestAllowed } from "./boundary";
+import { handleCustodyAdmin, isCustodyAdminPath } from "./custody-admin";
 import { openStore } from "./store";
 import {
   authorizeSuperWallet,
@@ -50,6 +51,7 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "catalog") return "/local/v1/catalog";
   if (method === "GET" && path === "status") return "/local/v1/status";
   if (method === "GET" && path === "intents") return "/local/v1/intents";
+  if (method === "GET" && path === "assets") return "/v1/assets";
   if (method === "POST" && path === "intents") return "/v1/intents";
   if (method === "POST" && path === "approval-credentials/retirements")
     return "/v1/approval-credentials/retirements";
@@ -75,7 +77,7 @@ function upstreamPath(path: string, method: string): string | null {
     (resource === "operations" &&
       ((method === "GET" && (!action || action === "evidence")) ||
         (method === "POST" && action === "refresh"))) ||
-    (resource === "wallets" && method === "GET" && action === "balances");
+    (resource === "wallets" && method === "GET" && (action === "balances" || action === "chain-balances"));
   if (!allowed) return null;
   return `/v1/${resource}/${encodeURIComponent(id)}${action ? `/${action}` : ""}`;
 }
@@ -198,6 +200,8 @@ async function scopeResponse(
     throw new AuthError(403, "This record belongs to a vault outside your scope.");
   };
   const [resource, , action] = path.split("/");
+  // The asset registry is institution-wide display data, like token symbols.
+  if (path === "assets") return text;
   if (path === "events" || path === "export")
     throw new AuthError(
       403,
@@ -312,6 +316,10 @@ export async function handleCustody(
   const prefix = "/custody-api/v1/";
   if (!url.pathname.startsWith(prefix)) return failure(404, "Route not found.");
   const path = url.pathname.slice(prefix.length);
+  if (isCustodyAdminPath(path)) {
+    if (url.search) return failure(400, "Invalid custody query parameters.");
+    return handleCustodyAdmin(request, path, env);
+  }
   const upstream = upstreamPath(path, request.method);
   if (!upstream)
     return failure(404, "Custody route or action is not available.");

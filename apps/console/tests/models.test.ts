@@ -77,6 +77,33 @@ test("token transfer over limit needs extra approvers: drafts keep approval tier
   assert.equal(change(tiered([]), tiered(five))?.expands, false);
 });
 
+test("policy drafts keep existing vault tiers, fee limits, authenticator allowlists and co-signers", () => {
+  const controls = {
+    vault_tiers: ["operating"],
+    rolling_native_fee_limits: [{ window_seconds: 86400, max_outflow_base_units: "900" }],
+    allowed_authenticator_aaguids: ["0x" + "ab".repeat(16)],
+    cosigner: "risk-engine",
+  };
+  const guarded = (over: Record<string, unknown> = {}) =>
+    ({ ...active, rules: [rule("evm", { ...controls, ...over })] }) as PolicyContent;
+  assert.deepEqual(validateDraft(guarded(), ctx), [], "an active bundle with these controls stays editable");
+  assert.ok(validateDraft(guarded({ vault_tiers: ["cold"] }), ctx).some((e) => e.includes("vault_tiers")));
+  assert.ok(validateDraft(guarded({ allowed_authenticator_aaguids: ["0xab"] }), ctx).some((e) => e.includes("aaguids")));
+  const change = (after: PolicyContent, field: string) =>
+    diffPolicies(guarded(), after).find((c) => c.field === field);
+  assert.equal(change(guarded({ vault_tiers: [] }), "vault_tiers")?.expands, true, "an empty tier list matches every tier");
+  assert.equal(change(guarded({ rolling_native_fee_limits: [] }), "rolling_native_fee_limits")?.expands, true);
+  assert.equal(change(guarded({ allowed_authenticator_aaguids: [] }), "allowed_authenticator_aaguids")?.expands, true);
+  assert.equal(change(guarded({ cosigner: "other-bot" }), "cosigner")?.expands, true, "a different co-signer is not the one admins approved");
+  const { cosigner: _dropped, ...rest } = controls;
+  assert.equal(
+    diffPolicies(guarded(), { ...active, rules: [rule("evm", rest)] } as PolicyContent).find((c) => c.field === "cosigner")?.expands,
+    true,
+    "removing the co-signer widens",
+  );
+  assert.equal(diffPolicies(guarded(), guarded()).length, 0);
+});
+
 test("policy diff marks privilege expansion and not narrowing", () => {
   const draft: PolicyContent = structuredClone(active);
   draft.rules[0].max_amount_per_operation = "999"; // narrower
