@@ -24,6 +24,7 @@ import {
   Menu,
   Users,
   ScrollText,
+  Coins,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
@@ -112,6 +113,7 @@ const navigation = [
     icon: PanelsTopLeft,
   },
   { href: "/vaults", label: "Vaults", icon: Wallet },
+  { href: "/tokens", label: "Tokens", icon: Coins },
   {
     href: "/transfers",
     label: "Transfers",
@@ -180,6 +182,7 @@ export default function Console() {
   const operator = [
     "/overview",
     "/vaults",
+    "/tokens",
     "/transfers",
     "/approvals",
     "/destinations",
@@ -281,6 +284,10 @@ export default function Console() {
             ? "Operational case"
             : pathname === "/search"
               ? "Search"
+            : pathname === "/tokens/add"
+              ? "Add a token"
+            : /^\/vaults\/[^/]+\/policy$/.test(pathname)
+              ? "Vault policy"
             : pathname.startsWith("/vaults/")
               ? "Vault details"
               : pathname === "/readiness"
@@ -295,7 +302,7 @@ export default function Console() {
     .filter((item) => item.href !== "/administration" || demo || canAdmin)
     // Every member manages their own passkeys on /team; the audit log needs admin.read.
     .filter((item) => item.href !== "/audit" || principal?.capabilities.includes("admin.read"))
-    .filter((item) => !["/team", "/audit"].includes(item.href) || !demo)
+    .filter((item) => !["/team", "/audit", "/tokens"].includes(item.href) || !demo)
     .map((item, index, shown) => (
     <Fragment key={item.href}>
       {(index === 0 || shown[index - 1]?.href === "/activity") && (
@@ -467,7 +474,11 @@ export default function Console() {
                 {title}
               </h1>
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                {[
+                {/^\/vaults\/[^/]+\/policy$/.test(pathname)
+                  ? "Who must approve at each amount, how much each token may move, and where it may go."
+                  : pathname === "/tokens/add"
+                    ? "Two admins approve each new token, each with a passkey, before anyone can send it."
+                  : [
                   "/overview",
                   "/vaults",
                   "/transfers",
@@ -490,6 +501,8 @@ export default function Console() {
                       : "Public addresses you watch. Your current custodian keeps control."
                     : pathname === "/readiness"
                       ? "What must be verified before real funds."
+                      : current.href === "/tokens"
+                        ? "Balances are read from chain when this page opens. A new token needs two admins before anyone can send it."
                       : current.href === "/team"
                         ? "Who can sign in, what each role may do, and which vaults each person reaches."
                         : current.href === "/audit"

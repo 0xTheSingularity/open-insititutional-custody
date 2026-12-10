@@ -12,11 +12,11 @@
  */
 import { parseDecimalUnits } from "./amount";
 import {
-  balanceFor,
   readIntent,
+  signerReady,
   type CustodyIntent,
   type LocalCatalog,
-  type LocalStatus,
+  type Holdings,
 } from "./custody-model";
 
 /** Prefix of the `localStorage` key (and Web Lock name) of each member's one
@@ -88,13 +88,17 @@ export function readPending(raw: string, catalog: LocalCatalog, proposer: string
  */
 export function prepareIntent(
   catalog: LocalCatalog,
-  status: LocalStatus,
+  /** The wallet's holdings from `GET wallets/{id}/balances`; token
+   * holdings are not in `GET status`. */
+  holdings: Holdings[],
   input: {
     walletId: string;
     destination: string;
     amount: string;
     fee: string;
     reference: string;
+    /** Asset to send; the wallet network's native coin when absent. */
+    assetId?: string;
   },
   existingReferences: string[],
   id: string,
@@ -104,7 +108,18 @@ export function prepareIntent(
   const wallet = catalog.wallets.find(
     (w) => w.chain_wallet_id === input.walletId && w.active,
   );
-  const asset = catalog.assets.find((a) => a.network_id === wallet?.network_id);
+  const native = catalog.assets.find(
+    (a) => a.network_id === wallet?.network_id && a.asset === "native",
+  );
+  const asset = input.assetId
+    ? catalog.assets.find(
+        (a) =>
+          a.asset_id === input.assetId &&
+          a.network_id === wallet?.network_id &&
+          a.behavior === "standard" &&
+          signerReady(catalog, a.asset_id),
+      )
+    : native;
   const destination = catalog.destinations.find(
     (d) =>
       `${d.destination_id}:${d.version}` === input.destination &&
@@ -113,6 +128,7 @@ export function prepareIntent(
   if (
     !wallet ||
     !asset ||
+    !native ||
     !destination ||
     (destination.allowed_assets.length &&
       !destination.allowed_assets.includes(asset.asset_id))
@@ -121,7 +137,8 @@ export function prepareIntent(
       "Select an active source and an enrolled destination on the same network.",
     );
   const amount = parseDecimalUnits(input.amount, asset.decimals);
-  const fee = parseDecimalUnits(input.fee, asset.decimals);
+  // Network fees are paid in the native coin, also for a token transfer.
+  const fee = parseDecimalUnits(input.fee, native.decimals);
   const max = 340282366920938463463374607431768211455n;
   if (
     amount === null ||
@@ -132,12 +149,27 @@ export function prepareIntent(
     BigInt(fee) > max
   )
     throw new Error(
-      `Enter positive exact amounts with at most ${asset.decimals} decimals, within u128. No rounding or exponents.`,
+      `Enter a positive exact amount with at most ${asset.decimals} decimals and a fee with at most ${native.decimals}, within u128. No rounding or exponents.`,
     );
-  const holdings = balanceFor(status, wallet, asset.asset_id)?.holdings;
-  if (!holdings || BigInt(amount) + BigInt(fee) > BigInt(holdings.available))
+  const available = (assetId: string) => {
+    const h = holdings.find(
+      (h) => h.chain_wallet_id === wallet.chain_wallet_id && h.asset_id === assetId,
+    );
+    return h ? BigInt(h.available) : null;
+  };
+  const sending = available(asset.asset_id);
+  const fees = available(native.asset_id);
+  if (
+    sending === null ||
+    fees === null ||
+    (asset.asset_id === native.asset_id
+      ? BigInt(amount) + BigInt(fee) > sending
+      : BigInt(amount) > sending || BigInt(fee) > fees)
+  )
     throw new Error(
-      "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first.",
+      asset.asset_id === native.asset_id
+        ? "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first."
+        : `The amount must fit the available ${asset.symbol} and the maximum fee the available ${native.symbol}. Refresh funding and reservations first.`,
     );
   const reference = input.reference.trim();
   if (

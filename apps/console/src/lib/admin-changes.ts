@@ -1,7 +1,7 @@
 /**
  * Admin-quorum changes: granting or removing the Admin (security_admin)
- * role, and turning on `mainnet_enabled`, wait for approval by other
- * admins before they apply.
+ * role, turning on `mainnet_enabled`, and signing a custody token or policy
+ * proposal wait for approval by other admins before they apply.
  *
  * How to use: {@link proposeAdminChange} records the change with the
  * proposer's approval. Every other active admin can then call
@@ -39,7 +39,8 @@ const now = () => Math.floor(Date.now() / 1000);
 /** What an admin change does once approved. */
 export type AdminChangeAction =
   | { kind: "role"; user_id: string; roles: Role[]; vaults: string[] }
-  | { kind: "setting"; key: "mainnet_enabled"; value: boolean };
+  | { kind: "setting"; key: "mainnet_enabled"; value: boolean }
+  | { kind: "custody"; proposal_id: string };
 
 /** One admin change and its votes, as the pending-changes screen shows it. */
 export type AdminChange = {
@@ -112,6 +113,10 @@ function apply(db: DatabaseSync, actor: Principal, change: AdminChange): AdminCh
   if (action.kind === "role") {
     // Re-run every person rule (last admin, own account) at apply time.
     updatePerson(db, actor, action.user_id, { roles: action.roles, vaults: action.vaults }, change.change_id);
+  } else if (action.kind === "custody") {
+    // The console quorum is met; `POST custody-api/v1/configuration-proposals/{id}/sign`
+    // now adds the custody admin signatures (custody-admin.ts).
+    audit(db, actor.username, "custody.quorum", action.proposal_id, `quorum=${change.change_id}`);
   } else {
     const saved = getRecord<boolean>(db, "setting", action.key);
     putRecord(db, "setting", action.key, action.value, saved?.revision ?? 0);
@@ -170,6 +175,55 @@ export function proposeAdminChange(db: DatabaseSync, actor: Principal, body: Rec
   audit(db, actor.username, "admin_change.propose", change.change_id, `${summary}; needs ${change.required} of ${eligible.length} admins`);
   const narrowing = action.kind === "setting" && !action.value;
   return liveApprovals(db, change) >= change.required || narrowing ? apply(db, actor, change) : change;
+}
+
+/**
+ * Open the console admin quorum for a custody configuration proposal (a
+ * token or policy change), with the proposer's approval. Requires
+ * `config.request`. Every active admin may vote; the proposer cannot
+ * approve again. Unlike a role change it never shrinks to the number of
+ * admins: it always needs {@link ADMIN_QUORUM} distinct admins, so one
+ * account alone can never sign custody configuration (callers check
+ * {@link custodyVoters} before proposing upstream). When the quorum is met, {@link custodyQuorumMet} lets the
+ * custody bridge sign the proposal. Repeating it for the same proposal
+ * returns the open change.
+ */
+export function proposeCustodyChange(db: DatabaseSync, actor: Principal, proposalId: string, summary: string): AdminChange {
+  requireCapability(actor, "config.request");
+  const open = listRecords<AdminChange>(db, "admin-change")
+    .map((r) => expire(db, r.value))
+    .find((c) => c.action.kind === "custody" && c.action.proposal_id === proposalId && c.status !== "rejected" && c.status !== "expired");
+  if (open) return open;
+  const action: AdminChangeAction = { kind: "custody", proposal_id: proposalId };
+  const eligible = voters(db, action);
+  const change: AdminChange = {
+    change_id: `chg-${randomBytes(6).toString("hex")}`,
+    action,
+    summary: summary.slice(0, 160),
+    status: "pending",
+    required: ADMIN_QUORUM,
+    approvals: [{ user_id: actor.user_id, at: now() }],
+    proposed_by: actor.user_id,
+    created_at: now(),
+    expires_at: now() + EXPIRY_SECONDS,
+    decided_at: null,
+    reason: null,
+  };
+  save(db, change);
+  audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; custody ${proposalId}; needs ${change.required} of ${eligible.length} admins`);
+  return liveApprovals(db, change) >= change.required ? apply(db, actor, change) : change;
+}
+
+/** How many active admins may vote on a custody change. */
+export function custodyVoters(db: DatabaseSync): number {
+  return voters(db, { kind: "custody", proposal_id: "" }).length;
+}
+
+/** Whether the console admin quorum approved custody proposal `proposalId`. */
+export function custodyQuorumMet(db: DatabaseSync, proposalId: string): boolean {
+  return listRecords<AdminChange>(db, "admin-change").some(
+    (r) => r.value.action.kind === "custody" && r.value.action.proposal_id === proposalId && r.value.status === "applied",
+  );
 }
 
 /**
