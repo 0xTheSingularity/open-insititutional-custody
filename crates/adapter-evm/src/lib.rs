@@ -154,6 +154,17 @@ pub enum EvmFeeModel {
     /// execution gas, priced by the `GasPriceOracle` predeploy. Evidence
     /// must carry `l1_fee_params`.
     OpStack,
+    /// Arbitrum Nitro: the L1 data cost is charged as extra L2 gas units
+    /// inside `gas_used` (NodeInterface `gasEstimateL1Component` reports
+    /// them), and `eth_estimateGas` already includes them. The worst-case
+    /// fee is therefore `gas_limit * max_fee_per_gas` with no separate L1
+    /// term, and [`l2_settlement`] applies as on OP Stack. If the L1 price
+    /// rises past the gas limit's 20% headroom before inclusion, the
+    /// sequencer rejects the transaction (no fee is charged); rebuild it
+    /// from fresh evidence.
+    ///
+    /// Verify: `cargo test -p oic-adapter-evm --test adapter fee_estimation_arbitrum`.
+    Arbitrum,
 }
 
 /// What `ChainProfile.network_binding` holds for an EVM profile: the chain id
@@ -266,7 +277,8 @@ fn signed_size_bound(tx: &EvmTx) -> u128 {
 }
 
 /// Worst-case L1 data fee of `tx` under the profile's fee model, in wei;
-/// zero for [`EvmFeeModel::L1`].
+/// zero for [`EvmFeeModel::L1`] and [`EvmFeeModel::Arbitrum`] (Arbitrum
+/// charges its L1 component as gas inside the gas limit).
 ///
 /// What it is for: on an OP Stack chain the sender pays an L1 data fee on
 /// top of `gas_used * effective_gas_price`, so the worst-case fee the
@@ -294,7 +306,7 @@ fn signed_size_bound(tx: &EvmTx) -> u128 {
 /// `op_stack_profile_adds_l1_data_fee_cap` in `tests/adapter.rs`.
 pub fn l1_data_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
     match binding.fee_model {
-        EvmFeeModel::L1 => Ok(0),
+        EvmFeeModel::L1 | EvmFeeModel::Arbitrum => Ok(0),
         EvmFeeModel::OpStack => {
             let p = get_l1_fee_params(evidence)?;
             let over = || OicError::unverifiable("L1 data fee bound overflows u128");
@@ -307,7 +319,7 @@ pub fn l1_data_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &Evide
 }
 
 /// Worst-case OP Stack operator fee of `tx`, in wei; zero for
-/// [`EvmFeeModel::L1`].
+/// [`EvmFeeModel::L1`] and [`EvmFeeModel::Arbitrum`].
 ///
 /// What it is for: from Isthmus on, an OP Stack chain charges the sender an
 /// operator fee on top of execution gas and the L1 data fee, and it charges
@@ -328,7 +340,7 @@ pub fn l1_data_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &Evide
 /// evidence block. Test: `op_stack_profile_adds_operator_fee_cap`.
 pub fn operator_fee_cap(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBundle) -> OicResult<u128> {
     match binding.fee_model {
-        EvmFeeModel::L1 => Ok(0),
+        EvmFeeModel::L1 | EvmFeeModel::Arbitrum => Ok(0),
         EvmFeeModel::OpStack => {
             let p = get_l1_fee_params(evidence)?;
             if p.operator_fee_gas < tx.gas_limit() {
@@ -353,7 +365,7 @@ fn max_native_fee(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBu
         .ok_or_else(|| OicError::unverifiable("worst-case native fee overflows u128"))
 }
 
-/// How far an OP Stack L2 block has settled on L1 (RFC 0001 §9.4 "L2
+/// How far an OP Stack or Arbitrum L2 block has settled on L1 (RFC 0001 §9.4 "L2
 /// inclusion versus L1 settlement as distinct fields").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum L2Settlement {
@@ -371,13 +383,13 @@ pub enum L2Settlement {
     FinalizedOnL1,
 }
 
-/// L1 settlement of an included transaction on an OP Stack profile,
-/// reported next to (not inside) the L2 inclusion `observe` reports.
+/// L1 settlement of an included transaction on an OP Stack or Arbitrum
+/// profile, reported next to (not inside) the L2 inclusion `observe` reports.
 ///
 /// How to use it: take evidence for the transaction (`tx:<hash>`) that
-/// also carries `l2_safety_heads` (the live client adds it under
-/// [`EvmFeeModel::OpStack`]), call `observe` for the lifecycle state and
-/// this function for the settlement level. On OP Stack the node's
+/// also carries `l2_safety_heads` (the live client adds it for every fee
+/// model except [`EvmFeeModel::L1`]), call `observe` for the lifecycle state and
+/// this function for the settlement level. On OP Stack and Arbitrum Nitro the node's
 /// `finalized` tag is itself the L1-finalized head, so `observe` reporting
 /// `Finalized` from `finalized`-commitment evidence and this function
 /// reporting `FinalizedOnL1` agree; the extra information is the `SafeOnL1`
@@ -830,8 +842,8 @@ impl ChainAdapter for EvmAdapter {
                 .to_string(),
             expiry_behavior: "none: EOA transactions never expire on-chain; envelope deadlines do not limit chain validity".to_string(),
             resource_lock_rules: "reserve (network_id, sender, nonce); nonce must be >= evidence `nonce:<sender>`".to_string(),
-            fee_accounting: "worst-case native fee = gas_limit * max_fee_per_gas (legacy: gas_price) + OP Stack L1 data-fee bound, \
-                checked u128; builder sets max_fee_per_gas = 2*base_fee + priority_fee and gas_limit = evidence estimate + 20%; \
+            fee_accounting: "worst-case native fee = gas_limit * max_fee_per_gas (legacy: gas_price) + OP Stack L1 data-fee bound \
+                (Arbitrum charges its L1 component as gas inside gas_limit), checked u128; builder sets max_fee_per_gas = 2*base_fee + priority_fee and gas_limit = evidence estimate + 20%; \
                 plus the OP Stack operator fee from GasPriceOracle.getOperatorFee(gas_limit); the L1 data fee has no on-chain cap"
                 .to_string(),
             replacement_rules: REPLACEMENT_RULE.to_string(),

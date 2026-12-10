@@ -39,9 +39,192 @@ const OP_GAS_PRICE_ORACLE: Address = [
     0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f,
 ];
 
+/// A public EVM network with pinned identity: the blocks `connect` checks
+/// the node against, and the fee model the network charges.
+///
+/// How to use it: call [`EvmRpcConfig::named`] with the chain id and an
+/// endpoint URL. `connect` then refuses a node that serves none of
+/// `anchors`, a node whose block at an anchor height has a different hash,
+/// and a configured `fee_model` other than this one.
+pub struct EvmChain {
+    /// EIP-155 chain id.
+    pub chain_id: u64,
+    /// Display name recorded in the profile.
+    pub name: &'static str,
+    /// Fee model the network charges; `connect` refuses any other.
+    pub fee_model: EvmFeeModel,
+    /// `(height, block hash)` pairs, each confirmed from at least two
+    /// independent providers except where the table notes otherwise. The
+    /// first entry's hash is bound into the profile as `genesis_hash`: block
+    /// 0 for every chain except HyperEVM testnet, where no public node
+    /// serves blocks below about 20,000,000.
+    pub anchors: &'static [(u64, [u8; 32])],
+}
+
+/// Decode a 64-digit hex block hash at compile time.
+const fn h32(s: &str) -> [u8; 32] {
+    const fn d(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("lowercase hex only"),
+        }
+    }
+    let b = s.as_bytes();
+    assert!(b.len() == 64, "block hash must be 64 hex digits");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 64 {
+        out[i / 2] = (d(b[i]) << 4) | d(b[i + 1]);
+        i += 2;
+    }
+    out
+}
+
+/// Named EVM networks, testnets and mainnets. Mainnets still need
+/// `mainnet_enabled`, which nothing in this repository sets.
+///
+/// Hashes were read on 2026-12-07 and agree across the providers listed
+/// in the comment on each entry. Pruned public nodes refuse old blocks
+/// (Ethereum mainnet and Base Sepolia public nodes start at blocks
+/// 15,500,000 and 55,000,000; HyperEVM's own RPC refuses block 0), so each
+/// chain also pins a later checkpoint those nodes serve.
+///
+/// Verify: `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --include-ignored --test-threads 1`.
+pub const EVM_CHAINS: &[EvmChain] = &[
+    // drpc, tenderly; publicnode serves the checkpoint.
+    EvmChain { chain_id: 11_155_111, name: "Ethereum Sepolia", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9")),
+        (9_000_000, h32("aba1149231ddd05aa12d2e9da610bd161de30f9f34085a8e3477010d4830a9db")),
+    ] },
+    // drpc; publicnode and drpc for the checkpoint.
+    EvmChain { chain_id: 1, name: "Ethereum", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")),
+        (16_000_000, h32("3dc4ef568ae2635db1419c5fec55c4a9322c05302ae527cd40bff380c1d465dd")),
+    ] },
+    // tenderly for block 0; tenderly and drpc for 55,000,000; sepolia.base.org, publicnode and tenderly for 70,000,000 (those two prune below 56,500,000 since Dec 2026).
+    EvmChain { chain_id: 84_532, name: "Base Sepolia", fee_model: EvmFeeModel::OpStack, anchors: &[
+        (0, h32("0dcc9e089e30b90ddfc55be9a37dd15bc551aeee999d2e2b51414c54eaf934e4")),
+        (55_000_000, h32("c870854f64a1250482724626ebb8e096857593c9ff8f156ce944be1741a5ad21")),
+        (70_000_000, h32("974a88ac84233afa97337eab8f109d7a58afe922c8bd075181b0ef35383991dc")),
+    ] },
+    // mainnet.base.org, drpc, tenderly.
+    EvmChain { chain_id: 8_453, name: "Base", fee_model: EvmFeeModel::OpStack, anchors: &[
+        (0, h32("f712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd")),
+        (30_000_000, h32("4153b494cd159df8d742381b13f0523d6f5620151b025cb62fcb2f4e5f898697")),
+    ] },
+    // sepolia-rollup.arbitrum.io, publicnode, drpc.
+    EvmChain { chain_id: 421_614, name: "Arbitrum Sepolia", fee_model: EvmFeeModel::Arbitrum, anchors: &[
+        (0, h32("77194da4010e549a7028a9c3c51c3e277823be6ac7d138d0bb8a70197b5c004c")),
+        (100_000_000, h32("53680bb969ba025d4893e32f30423e42611664c16f43315140b351f3f8cd52de")),
+    ] },
+    // arb1.arbitrum.io, publicnode, drpc.
+    EvmChain { chain_id: 42_161, name: "Arbitrum One", fee_model: EvmFeeModel::Arbitrum, anchors: &[
+        (0, h32("7ee576b35482195fc49205cec9af72ce14f003b9ae69f6ba0faef4514be8b442")),
+        (300_000_000, h32("cd596eb42e1004bed0f83993ef42849a4f065b84940241a65416f47a61f5a5b3")),
+    ] },
+    // sepolia.optimism.io, publicnode, drpc.
+    EvmChain { chain_id: 11_155_420, name: "OP Sepolia", fee_model: EvmFeeModel::OpStack, anchors: &[
+        (0, h32("102de6ffb001480cc9b8b548fd05c34cd4f46ae4aa91759393db90ea0409887d")),
+        (20_000_000, h32("2c9e89ab1c016ba83916d8c723cfea9915a0dac1ef580a42e00c62d54e3a3af5")),
+    ] },
+    // mainnet.optimism.io, publicnode, drpc.
+    EvmChain { chain_id: 10, name: "OP Mainnet", fee_model: EvmFeeModel::OpStack, anchors: &[
+        (0, h32("7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b")),
+        (120_000_000, h32("cad6bf99757384f6f16fac0974aa234bb9bc866d8c89d9a56addbd9a3f13dc13")),
+    ] },
+    // publicnode, drpc.
+    EvmChain { chain_id: 80_002, name: "Polygon Amoy", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("7202b2b53c5a0836e773e319d18922cc756dd67432f9a1f65352b61f4406c697")),
+        (20_000_000, h32("e3bf07daa030040d7409cc2138031ff77b1ae14bf50be138fd52df053ced6f2d")),
+    ] },
+    // publicnode, drpc.
+    EvmChain { chain_id: 137, name: "Polygon PoS", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("a9c28ce2141b56c474f1dc504bee9b01eb1bd7d1a507580d5519d4437a97de1b")),
+        (70_000_000, h32("6c1a30c6fc8bbf41e3be0e10a19c8c11a2e07f3b6718ae4ac30dc6a5225e0e95")),
+    ] },
+    // Single source: rpc.hyperliquid-testnet.xyz is the only public node
+    // found serving these heights, and it refuses every block below about
+    // 20,000,000, so there is no genesis to pin.
+    EvmChain { chain_id: 998, name: "HyperEVM testnet", fee_model: EvmFeeModel::L1, anchors: &[
+        (20_000_000, h32("d86a1b96d3326578cd86b77b5cfa320a2cc27c1e97bef79af1c7034221562f14")),
+        (30_000_000, h32("8fc1ba577f1c06072cf4f4dde6e1490a11291232f15725865649817f3eafe2f6")),
+    ] },
+    // drpc for block 0 (its block 1 names it as parent on both providers);
+    // rpc.hyperliquid.xyz refuses block 0 and serves the rest.
+    EvmChain { chain_id: 999, name: "HyperEVM", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("d8fcc13b6a195b88b7b2da3722ff6cad767b13a8c1e9ffb1c73aa9d216d895f0")),
+        (1, h32("de151843548b88d06f201d86e860e45fbf07d49612f1934fba5746abd942fb01")),
+        (10_000_000, h32("433762ce0777423d6bd8a0525aa4f7d5ecaf2cb03aa4bd36781ee2d4e5f6d629")),
+    ] },
+    // testnet-rpc.monad.xyz, rpc-testnet.monadinfra.com.
+    EvmChain { chain_id: 10_143, name: "Monad testnet", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("298034669ee44327d2da9744b9b2782848e2f2a6959756b7b0471b09a404f5c9")),
+        (10_000_000, h32("645b37d3a292ea02693beba80e9cea930fe4debb15c04879a276e4f7ce253732")),
+    ] },
+    // rpc.monad.xyz, rpc1.monad.xyz.
+    EvmChain { chain_id: 143, name: "Monad", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("0c47353304f22b1c15706367d739b850cda80b5c87bbc335014fef3d88deaac9")),
+        (10_000_000, h32("be3b433feba298f1654a37a6403abb181e6dd46746ede69bb9b9228c002dafa9")),
+    ] },
+];
+
+/// The pinned entry for `chain_id`, if [`EVM_CHAINS`] has one.
+pub fn evm_chain(chain_id: u64) -> Option<&'static EvmChain> {
+    EVM_CHAINS.iter().find(|c| c.chain_id == chain_id)
+}
+
+/// Check a node against a pinned chain and return the hash to bind as
+/// `genesis_hash` (the first anchor's).
+///
+/// `block_hash(height)` asks the node for its block at `height`: `Ok(None)`
+/// or `Err` when it does not serve that block (pruned, refused, timed out).
+/// Every anchor the node serves must match its pin, or this fails with
+/// `ScopeMismatch`; when it serves none, this fails with `StaleEvidence`.
+fn check_anchors(chain: &EvmChain, block_hash: impl Fn(u64) -> OicResult<Option<[u8; 32]>>) -> OicResult<[u8; 32]> {
+    let mut matched = false;
+    let mut unserved = Vec::new();
+    for (height, pinned) in chain.anchors {
+        match block_hash(*height) {
+            Ok(Some(hash)) if hash == *pinned => matched = true,
+            Ok(Some(hash)) => {
+                return Err(OicError::scope(format!(
+                    "{} block {height} is {} on this node, pinned {}: the endpoint serves a different network",
+                    chain.name,
+                    hex::encode(hash),
+                    hex::encode(pinned)
+                )))
+            }
+            Ok(None) => unserved.push(format!("{height}: not served")),
+            Err(e) => unserved.push(format!("{height}: {}", e.detail)),
+        }
+    }
+    if !matched {
+        return Err(OicError::stale_evidence(format!(
+            "the node serves none of the pinned {} blocks ({}); use an endpoint that keeps them",
+            chain.name,
+            unserved.join("; ")
+        )));
+    }
+    Ok(chain.anchors[0].1)
+}
+
+/// Refuse a node whose `eth_chainId` is not the configured one
+/// (`ScopeMismatch`); `None` accepts any.
+fn check_expected_chain_id(expected: Option<u64>, reported: u64) -> OicResult<()> {
+    match expected {
+        Some(id) if id != reported => Err(OicError::scope(format!(
+            "the endpoint reports EVM chain id {reported}, configured {id}: it serves a different network"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Configuration for [`EvmRpcClient::connect`].
 ///
-/// Start from [`EvmRpcConfig::development`] and override fields as needed.
+/// Start from [`EvmRpcConfig::development`] for a local node or
+/// [`EvmRpcConfig::named`] for a network in [`EVM_CHAINS`], and override
+/// fields as needed.
 pub struct EvmRpcConfig {
     /// JSON-RPC HTTP URL of the node. May embed an API key; errors redact it.
     pub url: String,
@@ -70,6 +253,13 @@ pub struct EvmRpcConfig {
     /// Must be `true` to connect to a chain id outside
     /// [`crate::network::EVM_TEST_CHAIN_IDS`]. Off by default.
     pub mainnet_enabled: bool,
+    /// The chain id the endpoint must report. [`EvmRpcConfig::named`] sets
+    /// it; `connect` refuses any other `eth_chainId` with `ScopeMismatch`,
+    /// so a Base Sepolia config pointed at an OP Sepolia URL fails instead
+    /// of binding OP Sepolia under the Base Sepolia name. `None` (the
+    /// [`EvmRpcConfig::development`] default) accepts whatever the node
+    /// reports.
+    pub expected_chain_id: Option<u64>,
 }
 
 impl EvmRpcConfig {
@@ -85,7 +275,21 @@ impl EvmRpcConfig {
             fee_model: EvmFeeModel::L1,
             trace_internal_transfers: false,
             mainnet_enabled: false,
+            expected_chain_id: None,
         }
+    }
+
+    /// Single-provider profile for the public network `chain_id` in
+    /// [`EVM_CHAINS`], with that network's name and fee model. `connect`
+    /// refuses an endpoint that reports another chain id, then checks the
+    /// node against the network's pinned blocks. Fails with
+    /// `InvalidRequest` for a chain id the table does not have. A mainnet
+    /// entry still needs `mainnet_enabled`, which stays off.
+    ///
+    /// Verify: `cargo test -p oic-service-chain-rpc --lib evm::tests`.
+    pub fn named(chain_id: u64, url: impl Into<String>) -> OicResult<Self> {
+        let chain = evm_chain(chain_id).ok_or_else(|| OicError::invalid_request(format!("EVM chain id {chain_id} has no named profile")))?;
+        Ok(EvmRpcConfig { display_name: chain.name.into(), fee_model: chain.fee_model, expected_chain_id: Some(chain_id), ..EvmRpcConfig::development(url) })
     }
 }
 
@@ -111,15 +315,39 @@ impl EvmRpcClient {
     /// genesis hash against a source you trust. Fails with `StaleEvidence`
     /// when the node does not answer or has no block 0, and with
     /// `InvalidRequest` for a mainnet chain id while `mainnet_enabled` is off.
+    ///
+    /// For a chain id in [`EVM_CHAINS`] the hash comes from the table
+    /// instead, so a pruned node that refuses block 0 still connects: the
+    /// node must serve at least one pinned block and every pinned block it
+    /// serves must match (`ScopeMismatch` otherwise), and `cfg.fee_model`
+    /// must be the network's (`InvalidRequest` otherwise; an OP Stack chain
+    /// bound as `L1` would under-count the worst-case fee).
+    ///
+    /// Verify: `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --include-ignored --test-threads 1`.
     pub fn connect(cfg: EvmRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let chain_id = quantity_u64(&rpc.call_value("eth_chainId", json!([]))?, "eth_chainId")?;
+        check_expected_chain_id(cfg.expected_chain_id, chain_id)?;
         crate::network::require_enabled(crate::network::evm_network_class(chain_id), cfg.mainnet_enabled, &format!("EVM chain id {chain_id}"))?;
-        let genesis = rpc.call_value("eth_getBlockByNumber", json!(["0x0", false]))?;
-        if genesis.is_null() {
-            return Err(OicError::stale_evidence("the node has no block 0"));
-        }
-        let genesis_hash: [u8; 32] = data_fixed(&genesis["hash"], "genesis block hash")?;
+        let block_hash = |height: u64| -> OicResult<Option<[u8; 32]>> {
+            let block = rpc.call_value("eth_getBlockByNumber", json!([format!("0x{height:x}"), false]))?;
+            if block.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(data_fixed(&block["hash"], "block hash")?))
+        };
+        let genesis_hash = match evm_chain(chain_id) {
+            Some(chain) => {
+                if cfg.fee_model != chain.fee_model {
+                    return Err(OicError::invalid_request(format!(
+                        "{} charges fees as {:?}, configured {:?}",
+                        chain.name, chain.fee_model, cfg.fee_model
+                    )));
+                }
+                check_anchors(chain, block_hash)?
+            }
+            None => block_hash(0)?.ok_or_else(|| OicError::stale_evidence("the node has no block 0"))?,
+        };
         let network_binding = network_binding(chain_id, genesis_hash, cfg.fee_model)?;
         Ok(EvmRpcClient { rpc, cfg, chain_id, genesis_hash, network_binding })
     }
@@ -421,7 +649,7 @@ impl ChainClient for EvmRpcClient {
         let mut items = self.base_items(&view)?;
         let obs = self.observation(&view, &hash, &BTreeMap::new())?;
         items.insert(tx_key(&hash), Bytes(oic_canonical_encoding::canonical_bytes(&obs)?));
-        if self.cfg.fee_model == EvmFeeModel::OpStack {
+        if self.cfg.fee_model != EvmFeeModel::L1 {
             // L1 settlement of the inclusion block (adapter `l2_settlement`).
             let safe = self.block_by_tag("safe")?;
             let finalized = self.block_by_tag("finalized")?;
@@ -774,6 +1002,67 @@ impl BlockHeader {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_sepolia() -> &'static EvmChain {
+        evm_chain(84_532).expect("Base Sepolia is pinned")
+    }
+
+    /// A pruned node that refuses block 0 but serves the checkpoint binds
+    /// the pinned genesis hash, not the checkpoint's.
+    #[test]
+    fn network_binding_base_sepolia_pruned_node_binds_pinned_genesis() {
+        let chain = base_sepolia();
+        // Like sepolia.base.org since Dec 2026: nothing below 56,500,000.
+        let checkpoint = *chain.anchors.last().unwrap();
+        let served = |h: u64| chain.anchors.iter().find(|(height, _)| *height == h && h >= 56_500_000).map(|(_, hash)| *hash);
+        let bound = check_anchors(chain, |h| served(h).map(Some).ok_or_else(|| OicError::stale_evidence("pruned"))).unwrap();
+        assert_eq!(bound, chain.anchors[0].1);
+        assert_ne!(bound, checkpoint.1);
+    }
+
+    /// Any served anchor that differs from its pin refuses the node, even
+    /// when another anchor matches; a node serving none is stale.
+    #[test]
+    fn network_binding_base_sepolia_wrong_or_missing_anchor_is_refused() {
+        let chain = base_sepolia();
+        let genesis = chain.anchors[0].1;
+        let err = check_anchors(chain, |h| Ok(Some(if h == 0 { genesis } else { [7u8; 32] }))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        let err = check_anchors(chain, |_| Ok(None)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleEvidence, "{}", err.detail);
+    }
+
+    /// Each chain id appears once, testnets are the ids `network` classes as
+    /// testnets, and the named config takes the pinned fee model.
+    #[test]
+    fn network_binding_named_profiles_are_consistent() {
+        for (i, c) in EVM_CHAINS.iter().enumerate() {
+            assert!(EVM_CHAINS[i + 1..].iter().all(|o| o.chain_id != c.chain_id), "{} listed twice", c.name);
+            let testnet = c.name.contains("testnet") || c.name.contains("Sepolia") || c.name.contains("Amoy");
+            assert_eq!(crate::network::evm_network_class(c.chain_id) == crate::network::NetworkClass::Testnet, testnet, "{}", c.name);
+            assert_eq!(EvmRpcConfig::named(c.chain_id, "http://x").unwrap().fee_model, c.fee_model);
+        }
+        assert_eq!(EvmRpcConfig::named(31_337, "http://x").err().map(|e| e.code), Some(ErrorCode::InvalidRequest));
+    }
+
+    /// A named Base Sepolia config pointed at an endpoint that reports OP
+    /// Sepolia (same fee model) is refused, not bound under the wrong name.
+    ///
+    /// Verify: `cargo test -p oic-service-chain-rpc --lib network_binding_named_config_refuses_another_chain_id`.
+    #[test]
+    fn network_binding_named_config_refuses_another_chain_id() {
+        let cfg = EvmRpcConfig::named(84_532, "http://x").unwrap();
+        assert_eq!(cfg.expected_chain_id, Some(84_532));
+        let err = check_expected_chain_id(cfg.expected_chain_id, 11_155_420).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+        check_expected_chain_id(cfg.expected_chain_id, 84_532).unwrap();
+        check_expected_chain_id(EvmRpcConfig::development("http://x").expected_chain_id, 11_155_420).unwrap();
+    }
+}
+
 impl EvmRpcClient {
     /// `eth_call` of a no-argument or one-address view function at `latest`.
     fn view_call(&self, contract: &Address, signature: &str, argument: Option<&Address>) -> OicResult<Vec<u8>> {
@@ -813,7 +1102,7 @@ fn decode_symbol(out: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod symbol_tests {
     use super::decode_symbol;
 
     fn word(n: u64) -> Vec<u8> {
