@@ -5166,6 +5166,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
  "oic-one-time-state-ledger",
