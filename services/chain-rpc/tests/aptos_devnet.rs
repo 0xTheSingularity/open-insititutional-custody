@@ -33,7 +33,7 @@ use oic_crypto_provider_frost_ed25519::{build_signing_package, run_dkg, FrostEd2
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
 use oic_service_broadcaster::{Broadcaster, ChainClient, Commitment, MemorySubmissionStore};
-use oic_service_chain_rpc::aptos::{transaction_effects, AptosNetwork, AptosRpcClient, AptosRpcConfig};
+use oic_service_chain_rpc::aptos::{storage_refund, transaction_effects, AptosNetwork, AptosRpcClient, AptosRpcConfig};
 use oic_service_reconciler::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -130,6 +130,30 @@ fn aptos_transaction_effects_net_the_faucet_mint_refunds_and_sponsored_fees() {
     let effects = transaction_effects(&failed, &[sponsored]).unwrap();
     let legs: Vec<_> = effects.iter().map(|e| (e.index, hex::encode(&e.address.0), e.direction, e.amount.0, e.kind.clone())).collect();
     assert_eq!(legs, vec![(0, r.to_string(), MovementDirection::Outbound, 1_057_400, EffectKind::Fee)]);
+
+    // The coin module's module events move APT like the other two forms.
+    let rows = [row(faucet, 7, "0x1::coin::CoinWithdraw"), row(recipient, 7, "0x1::coin::CoinDeposit")];
+    let legs: Vec<_> = transaction_effects(&tx, &rows).unwrap().into_iter().map(|e| (e.index, hex::encode(e.address.0), e.direction, e.amount.0)).collect();
+    assert_eq!(
+        legs,
+        vec![
+            (0, f.to_string(), MovementDirection::Outbound, 1_057_400),
+            (1, f.to_string(), MovementDirection::Outbound, 7),
+            (2, r.to_string(), MovementDirection::Inbound, 7),
+        ]
+    );
+}
+
+#[test]
+fn aptos_fee_statement_storage_refund_is_read_from_the_rest_transaction() {
+    // Event shape from devnet transfer 0xcda1…1578 (refund 0), with a refund.
+    let fee = |refund: &str| json!({ "type": "0x1::transaction_fee::FeeStatement", "data": { "storage_fee_octas": "1024000", "storage_fee_refund_octas": refund, "total_charge_gas_units": "10335" } });
+    let deposit = json!({ "type": "0x1::fungible_asset::Deposit", "data": { "amount": "10000000" } });
+    assert_eq!(storage_refund(&json!({ "events": [deposit.clone(), fee("0")] })).unwrap(), 0);
+    assert_eq!(storage_refund(&json!({ "events": [deposit.clone(), fee("57400")] })).unwrap(), 57_400);
+    assert_eq!(storage_refund(&json!({ "events": [deposit] })).unwrap(), 0, "no fee statement: no refund");
+    assert!(storage_refund(&json!({ "events": [fee("x")] })).is_err(), "a malformed refund is not read as 0");
+    assert!(storage_refund(&json!({})).is_err(), "a transaction without events is refused");
 }
 
 #[test]

@@ -248,11 +248,11 @@ fn observe_and_prove_invalidation() {
     assert!(matches!(AptosAdapter.prove_invalidation(&fam, one, &expired.profile, &expired.evidence).unwrap(), InvalidationEvidence::Definitive { .. }));
 
     // Committed and failed: Definitive. Committed and succeeded: never.
-    let failed = TxObservation { version: LEDGER_VERSION - 5, block_hash: Bytes(vec![3; 32]), success: false, gas_used: 10, gas_unit_price: GAS_PRICE };
+    let failed = TxObservation { version: LEDGER_VERSION - 5, block_hash: Bytes(vec![3; 32]), success: false, gas_used: 10, gas_unit_price: GAS_PRICE, storage_refund: 0 };
     tx_lookup(&mut fx, &s, &TxLookup::Committed(failed));
     assert!(matches!(AptosAdapter.prove_invalidation(&fam, one, &fx.profile, &fx.evidence).unwrap(), InvalidationEvidence::Definitive { .. }));
-    let ok = TxObservation { version: LEDGER_VERSION - 5, block_hash: Bytes(vec![3; 32]), success: true, gas_used: 12, gas_unit_price: GAS_PRICE };
-    tx_lookup(&mut fx, &s, &TxLookup::Committed(ok));
+    let ok = TxObservation { version: LEDGER_VERSION - 5, block_hash: Bytes(vec![3; 32]), success: true, gas_used: 12, gas_unit_price: GAS_PRICE, storage_refund: 0 };
+    tx_lookup(&mut fx, &s, &TxLookup::Committed(ok.clone()));
     assert_eq!(AptosAdapter.prove_invalidation(&fam, one, &fx.profile, &fx.evidence).unwrap(), InvalidationEvidence::Unknown);
     match AptosAdapter.observe(&s.chain_tx_id, &fx.profile, &fx.evidence).unwrap() {
         ChainObservation::Finalized { execution_success, fee_paid, state, .. } => {
@@ -262,6 +262,16 @@ fn observe_and_prove_invalidation() {
         }
         o => panic!("expected Finalized, got {o:?}"),
     }
+    // A storage refund lowers the fee paid; a refund above the charge
+    // leaves a fee of zero, not a negative one.
+    for (refund, fee) in [(5 * GAS_PRICE, 7 * GAS_PRICE as u128), (20 * GAS_PRICE, 0)] {
+        tx_lookup(&mut fx, &s, &TxLookup::Committed(TxObservation { storage_refund: refund, ..ok.clone() }));
+        match AptosAdapter.observe(&s.chain_tx_id, &fx.profile, &fx.evidence).unwrap() {
+            ChainObservation::Finalized { fee_paid, .. } => assert_eq!(fee_paid, Amount(fee), "refund {refund}"),
+            o => panic!("expected Finalized, got {o:?}"),
+        }
+    }
+    tx_lookup(&mut fx, &s, &TxLookup::Committed(ok));
     fx.evidence.state.commitment = COMMITMENT_LATEST.into();
     assert!(matches!(AptosAdapter.observe(&s.chain_tx_id, &fx.profile, &fx.evidence).unwrap(), ChainObservation::Included { .. }));
 
