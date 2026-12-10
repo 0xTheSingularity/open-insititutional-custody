@@ -30,10 +30,14 @@
 //! offline checks by default; its live signet and testnet4 tests are
 //! `#[ignore]`d because they need the public internet, as are all of
 //! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
-//! mainnet refusals).
+//! mainnet refusals). For a public EVM network use
+//! [`evm::EvmRpcConfig::named`], which pins the network's identity blocks
+//! and fee model; `tests/evm_l2_testnets.rs` checks the Base, OP,
+//! Arbitrum, Polygon, HyperEVM and Monad testnets (`#[ignore]`d).
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
-//! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
+//! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`
+//! and `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --ignored`.
 
 pub mod bitcoin;
 pub mod evm;
