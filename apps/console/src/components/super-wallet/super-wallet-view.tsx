@@ -1,0 +1,323 @@
+"use client";
+
+/**
+ * The `/wallet` screens: a FROST Ed25519 super wallet whose user share
+ * `a_u` stays in this browser (inside the WASM device) and whose other
+ * half is the validators' threshold share. Tabs: Enroll, Approve, Rotate,
+ * Backup, Escrow, Agent. Not audited; never use with real funds.
+ *
+ * The shell reads the catalog for the Solana network key, the user
+ * (`GET users/{root}`) every 5 s, and the `user.*` delay events from
+ * `GET events` every 5 s, and shows an alert with a one-tap cancel while a
+ * rotation or recovery delay runs. Writes go through {@link WalletContext.run},
+ * one at a time, and are gated by `canManageSuperWallet`.
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { CircleAlert, Info } from "lucide-react";
+import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import type { Principal } from "@/lib/auth";
+import { readEvent, type LifecycleEvent } from "@/lib/operations-model";
+import {
+  WALLET_TABS,
+  canManageSuperWallet,
+  isRootId,
+  readEnrolled,
+  runningDelays,
+  unavailable,
+  viewDelays,
+  walletRequest,
+  WalletRequestError,
+  type EnrolledUser,
+  type RunningDelays,
+  type Unavailable,
+  walletTab,
+} from "@/lib/super-wallet";
+import { cn } from "@/lib/utils";
+import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, type LocalWallet } from "./device";
+import { EnrollTab } from "./enroll";
+import { ApproveTab } from "./approve";
+import { BackupTab, DelayAlerts, EscrowTab, RotateTab } from "./lifecycle";
+import { AgentTab } from "./agent";
+import { EnrollLink, LoadingCard, StateCard, type WalletContext, type WalletNetwork } from "./shared";
+
+const POLL_MS = 5000;
+
+function pickNetwork(catalog: unknown): WalletNetwork | null {
+  const c = catalog as {
+    profiles?: { chain_profile_id: string; adapter_id: string; network_id: string; display_name: string }[];
+    wallets?: { chain_profile_id: string; key_id: string }[];
+  };
+  const profile = c.profiles?.find((p) => p.adapter_id === "solana");
+  const wallet = c.wallets?.find(
+    (w) => w.chain_profile_id === profile?.chain_profile_id && !w.key_id.startsWith("sw-user-key/"),
+  );
+  return profile && wallet
+    ? { keyId: wallet.key_id, networkId: profile.network_id, label: profile.display_name }
+    : null;
+}
+
+/** The super wallet screens for `pathname` (`/wallet[/<tab>]`). */
+export function SuperWalletView({
+  principal,
+  pathname,
+  demo,
+}: {
+  principal: Principal | null;
+  pathname: string;
+  demo: boolean;
+}) {
+  const tab = walletTab(pathname) ?? "";
+  const [local, setLocalState] = useState<LocalWallet | null>(null);
+  const [localRead, setLocalRead] = useState(false);
+  const [network, setNetwork] = useState<WalletNetwork | null>(null);
+  const [user, setUser] = useState<EnrolledUser | null>(null);
+  const [state, setState] = useState<"loading" | "ready" | Unavailable>("loading");
+  const [detail, setDetail] = useState("");
+  const [eventDelays, setEventDelays] = useState<RunningDelays>({ rotation: null, backup: null, escrow: null });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const flight = useRef(false);
+  const events = useRef<{ after: number; list: LifecycleEvent[]; failed: boolean }>({ after: 0, list: [], failed: false });
+
+  const setLocal = useCallback((value: LocalWallet | null) => {
+    saveLocalWallet(value);
+    setLocalState(value);
+  }, []);
+  useEffect(() => {
+    setLocalState(loadLocalWallet());
+    setLocalRead(true);
+  }, []);
+  const root = local?.root ?? null;
+
+  const reload = useCallback(async () => {
+    if (demo) return;
+    try {
+      const catalog = await walletRequest("catalog");
+      setNetwork(pickNetwork(catalog));
+      if (root) {
+        try {
+          setUser(readEnrolled(await walletRequest(`users/${root}`)));
+        } catch (e) {
+          if (unavailable(e) === "not-found") setUser(null);
+          throw e;
+        }
+      } else {
+        setUser(null);
+        if (pickNetwork(catalog)) await walletRequest(`user-networks/${encodeURIComponent(pickNetwork(catalog)!.keyId)}`);
+      }
+      setState("ready");
+      setDetail("");
+    } catch (e) {
+      setState(unavailable(e));
+      setDetail(e instanceof Error ? e.message : "");
+    }
+  }, [demo, root]);
+
+  // Delay events: replay once, then follow from the last sequence.
+  const pollEvents = useCallback(async () => {
+    if (demo || !root || events.current.failed) return;
+    try {
+      for (let page = 0; page < 100; page++) {
+        const value = await walletRequest(`events?after=${events.current.after}&limit=1000`);
+        if (!Array.isArray(value)) throw new Error("unreadable events");
+        const read = value.map(readEvent);
+        events.current.list.push(...read.filter((e) => e.kind.startsWith("user.")));
+        if (read.length) events.current.after = Math.max(events.current.after, ...read.map((e) => e.sequence));
+        if (read.length < 1000) break;
+      }
+      setEventDelays(runningDelays(events.current.list, root));
+    } catch (e) {
+      // Without the event log (for example a vault-scoped person), the
+      // view's own pending fields still drive the alerts.
+      if (e instanceof WalletRequestError && e.status === 403) events.current.failed = true;
+    }
+  }, [demo, root]);
+
+  useEffect(() => {
+    if (!localRead) return;
+    events.current = { after: 0, list: [], failed: false };
+    void reload();
+    void pollEvents();
+    const timer = setInterval(() => {
+      if (!flight.current) {
+        void reload();
+        void pollEvents();
+      }
+    }, POLL_MS);
+    return () => clearInterval(timer);
+  }, [localRead, reload, pollEvents]);
+
+  const run = useCallback<WalletContext["run"]>(
+    async (action) => {
+      if (flight.current) return false;
+      flight.current = true;
+      setBusy(true);
+      setError("");
+      setMessage("");
+      try {
+        const device = await loadDevice();
+        const done = await action(device);
+        if (done) setMessage(done);
+        return true;
+      } catch (e) {
+        // Device errors are JSON strings and WebAuthn errors DOMExceptions.
+        setError(
+          e instanceof DOMException || typeof e === "string"
+            ? deviceError(e).message
+            : e instanceof Error
+              ? e.message
+              : String(e),
+        );
+        return false;
+      } finally {
+        flight.current = false;
+        setBusy(false);
+        await reload();
+        await pollEvents();
+      }
+    },
+    [reload, pollEvents],
+  );
+
+  const viewed = user ? viewDelays(user.view) : { rotation: null, backup: null, escrow: null };
+  // The view is authoritative once read; events fill in between polls.
+  const delays: RunningDelays = {
+    rotation: viewed.rotation ?? (user ? null : eventDelays.rotation),
+    backup: viewed.backup ?? (user?.view.backup ? null : eventDelays.backup),
+    escrow: viewed.escrow ?? (user?.view.escrow ? null : eventDelays.escrow),
+  };
+  const ctx: WalletContext = {
+    principal,
+    canManage: canManageSuperWallet(principal),
+    canRelay: Boolean(principal?.capabilities.includes("transfer.propose")),
+    local,
+    setLocal,
+    user,
+    network,
+    delays,
+    busy,
+    run,
+    reload,
+  };
+
+  let body: React.ReactNode;
+  if (demo) body = <StateCard kind="sample" />;
+  else if (!localRead || (state === "loading" && (root || tab === "")))
+    body = <LoadingCard label="Reading the wallet from the custody service…" />;
+  else if (state !== "ready" && state !== "loading" && !(state === "not-found" && tab === ""))
+    body = (
+      <StateCard kind={state} detail={state === "forbidden" || state === "other" ? detail : undefined} onReload={() => void reload()}>
+        {state === "not-found" && (
+          <Button variant="outline" onClick={() => setLocal(null)}>
+            Forget this wallet on this browser
+          </Button>
+        )}
+      </StateCard>
+    );
+  else if (tab === "") body = <EnrollTab ctx={ctx} />;
+  else if (!root || !user) body = <NoWallet onOpen={(r) => setLocal({ root: r, factor: { kind: "passkey", credentialId: "" }, approvalCredentialId: null, address: null })} />;
+  else if (tab === "approve") body = <ApproveTab ctx={ctx} user={user} />;
+  else if (tab === "rotate") body = <RotateTab ctx={ctx} user={user} />;
+  else if (tab === "backup") body = <BackupTab ctx={ctx} user={user} />;
+  else if (tab === "escrow") body = <EscrowTab ctx={ctx} user={user} />;
+  else body = <AgentTab ctx={ctx} user={user} />;
+
+  return (
+    <section className="space-y-6" aria-labelledby="super-wallet-heading" aria-busy={busy}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="super-wallet-heading" className="sr-only">
+          Super wallet
+        </h2>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <NetworkBadge network={demo ? "sample" : "simulator"} detail={network?.label} />
+          <AuditNotice />
+        </div>
+      </div>
+      <nav aria-label="Super wallet" className="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1">
+        {WALLET_TABS.map((item) => (
+          <Button
+            key={item.slug}
+            asChild
+            size="sm"
+            variant={item.slug === tab ? "secondary" : "ghost"}
+            className={cn("h-9 shrink-0", item.slug === tab && "font-semibold")}
+          >
+            <Link href={item.slug ? `/wallet/${item.slug}` : "/wallet"} aria-current={item.slug === tab ? "page" : undefined}>
+              {item.label}
+            </Link>
+          </Button>
+        ))}
+      </nav>
+      {!ctx.canManage && !demo && (
+        <Alert>
+          <Info aria-hidden="true" />
+          <AlertTitle>Read and approve only</AlertTitle>
+          <AlertDescription>
+            Your roles do not include super wallet management (superwallet.manage), so enrolling,
+            rotating, recovery and agent changes are off for your account.
+          </AlertDescription>
+        </Alert>
+      )}
+      {user && <DelayAlerts ctx={ctx} user={user} />}
+      {error && (
+        <Alert variant="destructive">
+          <CircleAlert aria-hidden="true" />
+          <AlertTitle>Request not completed</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      <Alert
+        role="status"
+        aria-live="polite"
+        className={message ? "border-success-border bg-success-surface text-success" : "sr-only"}
+      >
+        <AlertDescription className="text-inherit">{message || (busy ? "Request in progress." : "")}</AlertDescription>
+      </Alert>
+      {body}
+    </section>
+  );
+}
+
+/** No wallet share on this browser: enroll one, or open one by root id. */
+function NoWallet({ onOpen }: { onOpen: (root: string) => void }) {
+  const [value, setValue] = useState("");
+  const valid = isRootId(value.trim());
+  return (
+    <StateCard kind="empty">
+      <div className="flex w-full flex-col gap-4">
+        <div>
+          <EnrollLink />
+        </div>
+        <form
+          className="flex flex-wrap items-end gap-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (valid) onOpen(value.trim());
+          }}
+        >
+          <div className="grid min-w-0 flex-1 gap-2">
+            <Label htmlFor="open-root">Root id</Label>
+            <Input
+              id="open-root"
+              placeholder="64 lowercase hex characters"
+              className="font-mono"
+              value={value}
+              maxLength={64}
+              onChange={(e) => setValue(e.target.value)}
+              aria-invalid={value !== "" && !valid}
+            />
+          </div>
+          <Button type="submit" variant="outline" disabled={!valid}>
+            Open wallet
+          </Button>
+        </form>
+      </div>
+    </StateCard>
+  );
+}

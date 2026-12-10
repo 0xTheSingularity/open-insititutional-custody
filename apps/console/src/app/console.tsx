@@ -44,6 +44,7 @@ import { TransferComposer } from "@/components/transfer-composer";
 import { AdministrationView, sectionsFor } from "@/components/administration";
 import { CustodyWorkspace } from "@/components/custody-workspace";
 import { SignIn } from "@/components/sign-in";
+import { SuperWalletView } from "@/components/super-wallet/super-wallet-view";
 import { Input } from "@/components/ui/input";
 import { useRouter } from "next/navigation";
 import { roleLabels } from "@/lib/roles";
@@ -114,6 +115,7 @@ const navigation = [
   { href: "/approvals", label: "Approvals", icon: ClipboardCheck },
   { href: "/destinations", label: "Destinations", icon: ContactRound },
   { href: "/operations", label: "Operations", icon: Workflow },
+  { href: "/wallet", label: "Super wallet", icon: LockKeyhole },
   { href: "/activity", label: "Activity", icon: History },
   { href: "/administration", label: "Administration", icon: Settings2 },
   {
@@ -654,6 +656,7 @@ export default function Console() {
                 />
               )}
               {pathname === "/readiness" && <ReadinessView snapshot={data} />}
+              {current.href === "/wallet" && <SuperWalletView principal={principal} pathname={pathname} demo={demo} />}
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
                 <span className="flex flex-wrap items-center gap-x-4 gap-y-2">

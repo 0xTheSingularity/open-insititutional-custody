@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleCustody } from "../src/lib/custody-server";
+import { superWalletUpstream } from "../src/lib/super-wallet-server";
 import { signIn } from "./session";
 
 async function backend(
@@ -341,4 +342,97 @@ test("creation and replay validate both sides of request limits without rounding
     200,
   );
   assert.equal(reached, 2);
+});
+
+test("super wallet routes: exact upstream paths, relay on transfer.propose, writes fail closed", async (t) => {
+  const root = "ab".repeat(32);
+  const seen: { url: string; auth: string; body: string }[] = [];
+  const { call, state } = await backend(t, async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    seen.push({ url: request.url!, auth: request.headers.authorization!, body });
+    if (request.url === `/v1/users/${"cd".repeat(32)}`) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(JSON.stringify({ code: "UNSUPPORTED_CAPABILITY", detail: "private desk detail" }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(request.url!.includes("/sessions/") ? "null" : "[]");
+  });
+  const env = { OIC_CONSOLE_CUSTODY_READ_TOKEN: "read-only-bearer" };
+  // Accepted reads and the device relay reach exactly these upstream paths.
+  for (const [path, method, body, upstream, bearer] of [
+    [`users/${root}`, "GET", undefined, `/v1/users/${root}`, "read-only-bearer"],
+    ["user-networks/solana-frost-key", "GET", undefined, "/v1/user-networks/solana-frost-key", "read-only-bearer"],
+    // Polling needs the operator bearer: the custody API wants `submit`.
+    [`users/${root}/sessions`, "GET", undefined, `/v1/users/${root}/sessions`, "test-only-console-capability"],
+    [`users/${root}/sessions/session-1`, "POST", '"aborted"', `/v1/users/${root}/sessions/session-1`, "test-only-console-capability"],
+  ] as const) {
+    const response = await call(path, method, body, {}, env);
+    assert.equal(response.status, 200, path);
+    const last = seen.at(-1)!;
+    assert.equal(last.url, upstream);
+    assert.equal(last.auth, `Bearer ${bearer}`);
+    if (body) assert.equal(last.body, body);
+  }
+  // A failed read names the custody code (for the "no user desk" state)
+  // but never reflects the backend's detail text.
+  const noDesk = await call(`users/${"cd".repeat(32)}`);
+  assert.equal(noDesk.status, 400);
+  const noDeskBody = await noDesk.json();
+  assert.equal(noDeskBody.code, "UNSUPPORTED_CAPABILITY");
+  assert.doesNotMatch(JSON.stringify(noDeskBody), /private desk detail/);
+  const reached = seen.length;
+
+  // Every user write is allowlisted, but no #74 role holds
+  // superwallet.manage, so each is refused before it is forwarded.
+  for (const action of [
+    "", "/passkeys", "/rotations", "/rotations/complete", "/rotations/cancel", "/network-delegation",
+    "/recoveries", "/recoveries/cancel", "/recoveries/complete", "/escrow/requests",
+    "/escrow/requests/cancel", "/escrow/requests/complete", "/escrow/withdraw", "/agent", "/agent/change", "/wallet",
+  ]) {
+    const path = action ? `users/${root}${action}` : "users";
+    const response = await call(path, "POST", "{}");
+    assert.equal(response.status, 403, path);
+    assert.match((await response.json()).error, /superwallet\.manage/);
+  }
+  // Rejected siblings: unknown actions, wrong methods, malformed root ids.
+  for (const [path, method] of [
+    [`users/${root}/rotations/abort`, "POST"],
+    [`users/${root}/escrow`, "POST"],
+    [`users/${root}/agent/change/now`, "POST"],
+    [`users/${root}/sessions/a/b`, "POST"],
+    [`users/${root}/wallet`, "GET"],
+    [`users/${root}/passkeys`, "GET"],
+    [`users/${root.toUpperCase()}`, "GET"],
+    [`users/${root.slice(2)}`, "GET"],
+    ["users/..%2Fcontrols", "GET"],
+    ["users", "GET"],
+    ["user-networks/a/b", "GET"],
+    ["user-networks/key", "POST"],
+  ] as const) {
+    assert.equal((await call(path, method, method === "POST" ? "{}" : undefined)).status, 404, `${method} ${path}`);
+  }
+  // The relay needs transfer.propose; super wallets need every vault.
+  const viewer = signIn(state, ["viewer"]);
+  assert.equal((await call(`users/${root}/sessions`, "GET", undefined, { cookie: viewer })).status, 403);
+  assert.equal((await call(`users/${root}/sessions/s`, "POST", '"aborted"', { cookie: viewer })).status, 403);
+  assert.equal((await call(`users/${root}`, "GET", undefined, { cookie: viewer })).status, 200);
+  const scoped = signIn(state, ["treasury_operator"], ["operating"]);
+  assert.equal((await call(`users/${root}/sessions`, "GET", undefined, { cookie: scoped })).status, 403);
+  assert.equal(seen.length, reached + 1, "only the viewer's allowed read was forwarded");
+});
+
+test("super wallet upstream map: every write goes to /v1, the wallet to /local/v1", () => {
+  const root = "ab".repeat(32);
+  assert.equal(superWalletUpstream("users", "POST"), "/v1/users");
+  for (const action of [
+    "passkeys", "rotations", "rotations/complete", "rotations/cancel", "network-delegation", "recoveries",
+    "recoveries/cancel", "recoveries/complete", "escrow/requests", "escrow/requests/cancel",
+    "escrow/requests/complete", "escrow/withdraw", "agent", "agent/change",
+  ])
+    assert.equal(superWalletUpstream(`users/${root}/${action}`, "POST"), `/v1/users/${root}/${action}`);
+  assert.equal(superWalletUpstream(`users/${root}/wallet`, "POST"), `/local/v1/users/${root}/wallet`);
+  assert.equal(superWalletUpstream(`users/${root}/sessions/s%2F1`, "POST"), `/v1/users/${root}/sessions/s%2F1`);
+  assert.equal(superWalletUpstream(`users/${root}/sessions/..`, "POST"), null);
 });

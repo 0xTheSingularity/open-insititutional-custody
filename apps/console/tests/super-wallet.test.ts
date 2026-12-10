@@ -1,0 +1,156 @@
+// Super wallet helpers (`src/lib/super-wallet.ts`): the authorization gate,
+// root ids, tab paths, session step parsing, countdowns from `ready_at`
+// and the `user.*` delay events. Run with `npm test` from `apps/console`.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { capabilitiesFor, roles } from "../src/lib/auth";
+import {
+  canManageSuperWallet,
+  cosigners,
+  formatCountdown,
+  formatDelay,
+  isRootId,
+  parseSteps,
+  readView,
+  runningDelays,
+  secondsUntil,
+  unavailable,
+  viewDelays,
+  walletTab,
+  WalletRequestError,
+} from "../src/lib/super-wallet";
+import type { LifecycleEvent } from "../src/lib/operations-model";
+
+const ROOT = "ab".repeat(32);
+
+test("super wallet management fails closed until a role holds superwallet.manage", () => {
+  // On #74 no role grants it, so nobody may write; #73 adds it to security_admin.
+  for (const role of roles) assert.equal(canManageSuperWallet({ capabilities: capabilitiesFor([role]) }), false);
+  assert.equal(canManageSuperWallet(null), false);
+  assert.equal(canManageSuperWallet(undefined), false);
+  assert.equal(
+    canManageSuperWallet({ capabilities: ["superwallet.manage"] as unknown as ReturnType<typeof capabilitiesFor> }),
+    true,
+  );
+});
+
+test("root ids are exactly 64 lowercase hex characters", () => {
+  assert.equal(isRootId(ROOT), true);
+  for (const bad of ["AB".repeat(32), "ab".repeat(31), `${ROOT}0`, `0x${ROOT.slice(2)}`, "g".repeat(64), "", 42, null])
+    assert.equal(isRootId(bad), false, String(bad));
+});
+
+test("wallet tabs: /wallet is Enroll, known tabs only, no trailing or nested segments", () => {
+  assert.equal(walletTab("/wallet"), "");
+  for (const tab of ["approve", "rotate", "backup", "escrow", "agent"]) assert.equal(walletTab(`/wallet/${tab}`), tab);
+  for (const bad of ["/wallet/", "/wallet/enroll", "/wallet/approve/x", "/wallets", "/overview"])
+    assert.equal(walletTab(bad), null, bad);
+});
+
+test("countdowns come from ready_at and never go negative", () => {
+  const now = 1_800_000_000_000;
+  assert.equal(secondsUntil(1_800_000_000 + 90, now), 90);
+  assert.equal(secondsUntil(1_800_000_000 + 90, now + 500), 90, "a partial second still counts");
+  assert.equal(secondsUntil(1_800_000_000 - 5, now), 0);
+  assert.equal(formatCountdown(0), "0s");
+  assert.equal(formatCountdown(12), "12s");
+  assert.equal(formatCountdown(245), "4m 05s");
+  assert.equal(formatCountdown(86_399), "23h 59m");
+  assert.equal(formatCountdown(7 * 86_400 - 1), "6d 23h");
+  assert.equal(formatCountdown(-3), "0s");
+  assert.equal(formatDelay(86_400), "24 hours");
+  assert.equal(formatDelay(2 * 86_400), "2 days");
+  assert.equal(formatDelay(7 * 86_400), "7 days");
+  assert.equal(formatDelay(36 * 3600), "36 hours");
+  assert.equal(cosigners(["val-1", "val-3"], 2, 3), "val-1, val-3 (2 of 3)");
+});
+
+test("session steps: open, release and abort parse; anything else is refused", () => {
+  const open = { session_id: "s1", step: { open: { envelope: {}, materials: {}, now: 1, statement: "aa" } } };
+  const release = { session_id: "s2", step: { release: { messages: [], release_receipt: {}, now: 2 } } };
+  const abort = { session_id: "s3", step: "abort" };
+  const steps = parseSteps([open, release, abort]);
+  assert.deepEqual(steps.map((s) => [s.session_id, s.kind]), [["s1", "open"], ["s2", "release"], ["s3", "abort"]]);
+  assert.equal(steps[0].raw, open, "the raw step is passed to the device unchanged");
+  for (const bad of [
+    {},
+    [{ session_id: "s", step: "open" }],
+    [{ session_id: "s", step: { open: { envelope: {}, materials: {} } } }],
+    [{ session_id: "s", step: { open: {}, release: {} } }],
+    [{ step: "abort" }],
+    [abort, abort],
+    [{ session_id: "s", step: { release: { now: 2 ** 60 } } }],
+  ])
+    assert.throws(() => parseSteps(bad), /unreadable/, JSON.stringify(bad));
+});
+
+const view = {
+  root_id: ROOT,
+  network_key_id: "solana-frost",
+  key_epoch: 1,
+  committee: ["val-1", "val-2", "val-3"],
+  threshold: 2,
+  network_public_package: "0x00",
+  user_point: "0x01",
+  address_key: "0x02",
+  addend_commitment: "0x",
+  network_delegated: false,
+  escrow: { holder: "Recovery desk", delay_seconds: 86_400, escrow_point: "0x03", next_attempt: 2, pending: { attempt: 1, ready_at: 500 } },
+  backup: null,
+  agent: null,
+  pending_rotation: { new_user_point: "0x04", ready_at: 700 },
+  key_holders: [],
+};
+
+test("a view validates and exposes its pending delays", () => {
+  const read = readView(view);
+  assert.deepEqual(viewDelays(read), {
+    rotation: { attempt: null, ready_at: 700, sequence: 0 },
+    backup: null,
+    escrow: { attempt: 1, ready_at: 500, sequence: 0 },
+  });
+  assert.throws(() => readView({ ...view, root_id: ROOT.toUpperCase() }));
+  assert.throws(() => readView({ ...view, escrow: { ...view.escrow, pending: { attempt: 1 } } }));
+  assert.throws(() => readView({ ...view, key_epoch: 2 ** 60 }));
+});
+
+const event = (sequence: number, kind: string, fields: Record<string, unknown>): LifecycleEvent => ({
+  sequence,
+  event_id: `e${sequence}`,
+  at: sequence,
+  kind,
+  fields,
+  signing_key_id: "k",
+});
+
+test("delay events: requested starts a delay, cancelled or completed for the same attempt ends it", () => {
+  const other = "cd".repeat(32);
+  const events = [
+    event(5, "user.backup_recovery_cancelled", { root_id: ROOT, attempt: 1, ready_at: 100 }),
+    event(1, "user.backup_recovery_requested", { root_id: ROOT, attempt: 1, ready_at: 100 }),
+    event(6, "user.backup_recovery_requested", { root_id: ROOT, attempt: 2, ready_at: 200 }),
+    event(7, "user.escrow_recovery_requested", { root_id: other, attempt: 1, ready_at: 300 }),
+    event(8, "user.rotation_pending", { root_id: ROOT, attempt: null, ready_at: 400 }),
+    event(9, "user.escrow_recovery_requested", { root_id: ROOT, attempt: 1, ready_at: 500 }),
+    event(10, "user.escrow_recovery_completed", { root_id: ROOT, attempt: 1, ready_at: 500 }),
+    event(11, "operation_state_changed", { root_id: ROOT }),
+  ];
+  assert.deepEqual(runningDelays(events, ROOT), {
+    rotation: { attempt: null, ready_at: 400, sequence: 8 },
+    backup: { attempt: 2, ready_at: 200, sequence: 6 },
+    escrow: null,
+  });
+  assert.deepEqual(runningDelays(events, other).escrow, { attempt: 1, ready_at: 300, sequence: 7 });
+  assert.throws(() => runningDelays([event(1, "user.rotation_pending", { root_id: ROOT, ready_at: "soon" })], ROOT));
+});
+
+test("request errors map to the screen states", () => {
+  const e = (status: number | null, code: string | null = null) => new WalletRequestError("x", status, code, false);
+  assert.equal(unavailable(e(403)), "forbidden");
+  assert.equal(unavailable(e(503)), "disconnected");
+  assert.equal(unavailable(e(502)), "disconnected");
+  assert.equal(unavailable(e(null)), "disconnected");
+  assert.equal(unavailable(e(400, "UNSUPPORTED_CAPABILITY")), "no-desk");
+  assert.equal(unavailable(e(404)), "not-found");
+  assert.equal(unavailable(new Error("x")), "other");
+});

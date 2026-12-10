@@ -18,6 +18,7 @@ import {
 } from "./auth";
 import { consoleRequestAllowed } from "./boundary";
 import { openStore } from "./store";
+import { authorizeSuperWallet, isSuperWalletPath, superWalletFailure, superWalletUpstream } from "./super-wallet-server";
 
 const MAX_BODY = 1024 * 1024;
 const TIMEOUT_MS = 30000;
@@ -37,6 +38,7 @@ function failure(status: number, error: string, outcomeUnknown = false) {
 // Keep this list narrower than the backend: no approval grant ingestion,
 // simulator controls, administrative updates, or caller-selected upstream URL.
 function upstreamPath(path: string, method: string): string | null {
+  if (isSuperWalletPath(path)) return superWalletUpstream(path, method);
   if (method === "GET" && path === "catalog") return "/local/v1/catalog";
   if (method === "GET" && path === "status") return "/local/v1/status";
   if (method === "GET" && path === "intents") return "/local/v1/intents";
@@ -281,7 +283,8 @@ async function familyAllowed(
  * when `OIC_CONSOLE_CUSTODY_READ_TOKEN` is set; create, submit and cancel use
  * the operator bearer and need `transfer.propose`; refresh needs
  * `operation.refresh`; events and export need `evidence.export` and
- * unrestricted vault scope. It is unavailable in hosted samples and never
+ * unrestricted vault scope; super wallet routes are checked by
+ * `super-wallet-server.ts`. It is unavailable in hosted samples and never
  * forwards approval grants, simulator controls or administrative updates.
  * Tests: `tests/custody.test.ts`.
  */
@@ -320,7 +323,8 @@ export async function handleCustody(
   try {
     db = openStore(env.OIC_CONSOLE_STATE_DIR);
     principal = authenticate(db, request);
-    requireCapability(
+    if (isSuperWalletPath(path)) authorizeSuperWallet(principal, path, request.method);
+    else requireCapability(
       principal,
       !mutation
         ? path === "events" || path === "export"
@@ -339,7 +343,8 @@ export async function handleCustody(
 
   const headers: Record<string, string> = {
     Accept: "application/json",
-    Authorization: `Bearer ${mutation ? config.write : config.read}`,
+    // The device relay's session poll needs the operator bearer's `submit`.
+    Authorization: `Bearer ${mutation || /^users\/[0-9a-f]{64}\/sessions$/.test(path) ? config.write : config.read}`,
   };
   let body: string | undefined;
   if (mutation) {
@@ -381,17 +386,17 @@ export async function handleCustody(
         }
       }
       if (size) {
-        if (path !== "intents") {
+        if (path !== "intents" && !isSuperWalletPath(path)) {
           return failure(400, "This custody action does not accept a body.");
         }
         body = new TextDecoder("utf-8", { fatal: true }).decode(
           Buffer.concat(chunks),
         );
         const value: unknown = JSON.parse(body);
+        // A super wallet session answer may be the JSON string "aborted".
         if (
-          value === null ||
-          typeof value !== "object" ||
-          Array.isArray(value)
+          !isSuperWalletPath(path) &&
+          (value === null || typeof value !== "object" || Array.isArray(value))
         ) {
           return failure(400, "An intent JSON object is required.");
         }
@@ -454,6 +459,7 @@ export async function handleCustody(
       );
     }
     if (!response.ok) {
+      if (isSuperWalletPath(path)) return await superWalletFailure(response, mutation);
       // A mutation refused with a known definitive error code did not happen:
       // report the backend's {code, detail} envelope (sanitized) instead of
       // the unknown-outcome message. Any other failure — ISSUANCE_UNCERTAIN,
