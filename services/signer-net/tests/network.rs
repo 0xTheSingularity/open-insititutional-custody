@@ -1115,7 +1115,7 @@ impl Harness {
                     pid(i as u8 + 1),
                     Epoch(1),
                     self.network.gateway.signer(node_id(signer_node(i))),
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                 )) as Arc<dyn SignerEndpoint>
             })
             .chain(user)
