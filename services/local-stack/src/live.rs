@@ -255,6 +255,19 @@ impl SolanaRpcEvidence {
         let v = self.rpc.call_value("getAccountInfo", json!([to_base58(account), { "encoding": "base64", "commitment": "finalized" }]))?;
         Ok(!v["value"].is_null())
     }
+
+    /// The wallet's associated token account for `mint`, the only account
+    /// transfers spend from. A wallet without one holds nothing it can
+    /// send: that is a request error (fund it first), not stale evidence.
+    fn source_token_account(&self, wallet: &Pubkey, mint: &Pubkey, program: &Pubkey) -> OicResult<Pubkey> {
+        let source = associated_token_address(wallet, mint, program)?;
+        if !self.exists(&source)? {
+            return Err(OicError::invalid_request(
+                "the wallet has no associated token account for this mint, so it holds none to send; fund it (tokens sent to the wallet address go there) and wait for the balance",
+            ));
+        }
+        Ok(source)
+    }
 }
 
 impl EvidenceSource for SolanaRpcEvidence {
@@ -271,7 +284,7 @@ impl EvidenceSource for SolanaRpcEvidence {
                 let owner = to_pubkey(req.destination.address.as_slice(), "destination address")?;
                 let mint = to_pubkey(mint.as_slice(), "asset mint")?;
                 let program = to_pubkey(token_program.as_slice(), "asset token program")?;
-                accounts.push(associated_token_address(&wallet, &mint, &program)?);
+                accounts.push(self.source_token_account(&wallet, &mint, &program)?);
                 let destination = associated_token_address(&owner, &mint, &program)?;
                 if self.exists(&destination)? {
                     accounts.push(destination);
@@ -936,6 +949,51 @@ mod tests {
         assert_eq!((tokens[0].direction, tokens[0].amount), (MovementDirection::Outbound, Amount(60)));
         let at = oic_domain_types::StateReference { height: 110, hash: Bytes(vec![5; 32]), commitment: "finalized".into() };
         assert_eq!(source.balance(&at, &Bytes(WALLET.to_vec()), &mint.asset).unwrap(), Amount(40));
+    }
+
+    /// CodeRabbit follow-up on PR #76: two sources over the same chain (a
+    /// restart rebuilds the index from the anchor) report the same hash for
+    /// every slot, and activity in a token account outside the watch set
+    /// (OTHER's history is never even requested) changes none of them.
+    #[test]
+    fn solana_block_hashes_survive_a_restart_and_ignore_other_accounts() {
+        let url = mock_rpc(|method, params| {
+            let ata = to_base58(&associated_token_address(&WALLET, &MINT, &TOKEN_PROGRAM_ID).unwrap());
+            finalized_view(method).unwrap_or_else(|| match method {
+                "getSignaturesForAddress" if params[0] == json!(ata) => json!([{ "slot": 105, "signature": "moved" }]),
+                "getSignaturesForAddress" if params[0] == json!(to_base58(&WALLET)) => json!([]),
+                "getBlock" if params[0] == json!(100) => json!({ "blockhash": to_base58(&[1; 32]) }),
+                "getBlock" => block_json(&ata),
+                other => panic!("unexpected RPC call {other} {params}"),
+            })
+        });
+        let hashes = |source: &SolanaWatchedBlocks| -> Vec<Bytes> {
+            assert_eq!(source.head().height, 110);
+            (100..=110).map(|h| source.block(h).unwrap().state.hash).collect()
+        };
+        let before = hashes(&source(url.clone(), &[spl()], 100));
+        let after = hashes(&source(url, &[spl()], 100));
+        assert_eq!(before, after);
+        assert_eq!(before[5], Bytes(vec![5; 32]), "slot 105 is the watched block");
+        assert!(before[6..].iter().all(|h| *h == before[5]), "later empty slots carry its hash");
+    }
+
+    /// CodeRabbit follow-up on PR #76: sending SPL tokens from a wallet with
+    /// no associated token account is refused as a request error (fund it
+    /// first), not as stale evidence to retry.
+    #[test]
+    fn an_spl_send_without_a_source_token_account_is_refused() {
+        let url = mock_rpc(|method, _| {
+            finalized_view(method).unwrap_or_else(|| match method {
+                "getAccountInfo" => json!({ "context": { "slot": 110 }, "value": null }),
+                other => panic!("unexpected RPC call {other}"),
+            })
+        });
+        let client = Arc::new(SolanaRpcClient::connect(SolanaRpcConfig::development(url.clone())).unwrap());
+        let evidence = SolanaRpcEvidence { client, rpc: Endpoint::new(url, Duration::from_secs(5)).unwrap() };
+        let err = evidence.source_token_account(&WALLET, &MINT, &TOKEN_PROGRAM_ID).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{}", err.detail);
+        assert!(err.detail.contains("no associated token account"), "{}", err.detail);
     }
 
     /// CodeRabbit follow-up on PR #76: a token account drained and closed
