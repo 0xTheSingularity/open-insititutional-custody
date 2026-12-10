@@ -77,7 +77,9 @@ const refused = (detail: string) => ({ refused: { error: { code: "APPROVAL_REQUI
 /** The Approve tab. */
 export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
   const [steps, setSteps] = useState<SessionStep[] | null>(null);
-  const [checks, setChecks] = useState<Record<string, Check | { error: string }>>({});
+  // Each open step as the device checked it, with the view it was checked
+  // against: a new view (say a key refresh moved the epoch) checks it again.
+  const [checks, setChecks] = useState<Record<string, { view: string; result: Check | { error: string } }>>({});
   const [results, setResults] = useState<Result[]>(() => (page.root === user.root_id ? page.results : []));
   const [state, setState] = useState<Unavailable | null>(null);
   const [working, setWorking] = useState<string | null>(null);
@@ -101,12 +103,14 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       for (const step of list) {
         if (step.kind !== "open" || page.answering.has(step.session_id)) continue;
         setChecks((c) => {
-          if (c[step.session_id]) return c;
+          if (c[step.session_id]?.view === viewJson) return c;
+          let result: Check | { error: string };
           try {
-            return { ...c, [step.session_id]: JSON.parse(device!.inspect_open(viewJson, JSON.stringify(step.raw))) as Check };
+            result = JSON.parse(device!.inspect_open(viewJson, JSON.stringify(step.raw))) as Check;
           } catch (e) {
-            return { ...c, [step.session_id]: { error: deviceError(e).message } };
+            result = { error: deviceError(e).message };
           }
+          return { ...c, [step.session_id]: { view: viewJson, result } };
         });
       }
       const failed = await relay(root, list);
@@ -258,7 +262,8 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
         </Card>
       )}
       {open.map((step) => {
-        const check = checks[step.session_id];
+        const cached = checks[step.session_id];
+        const check = cached?.view === viewJson ? cached.result : undefined;
         const pay = transfer(step.raw);
         const failed = check && "error" in check ? check.error : null;
         const ok = check && !("error" in check) ? check : null;
