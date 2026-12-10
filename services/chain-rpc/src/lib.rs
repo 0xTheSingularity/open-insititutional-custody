@@ -28,10 +28,12 @@
 //! print a skip notice and pass when their node binary is not installed; CI
 //! installs them and runs them for real. `tests/bitcoin_esplora.rs` runs its
 //! offline checks by default; its live signet and testnet4 tests are
-//! `#[ignore]`d because they need the public internet. For a public EVM
-//! network use [`evm::EvmRpcConfig::named`], which pins the network's
-//! identity blocks and fee model; `tests/evm_l2_testnets.rs` checks the
-//! Base, OP, Arbitrum, Polygon, HyperEVM and Monad testnets (`#[ignore]`d).
+//! `#[ignore]`d because they need the public internet, as are all of
+//! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
+//! mainnet refusals). For a public EVM network use
+//! [`evm::EvmRpcConfig::named`], which pins the network's identity blocks
+//! and fee model; `tests/evm_l2_testnets.rs` checks the Base, OP,
+//! Arbitrum, Polygon, HyperEVM and Monad testnets (`#[ignore]`d).
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
 //! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`
@@ -42,3 +44,4 @@ pub mod evm;
 pub mod jsonrpc;
 pub mod network;
 pub mod solana;
+pub mod tokens;

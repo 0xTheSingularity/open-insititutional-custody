@@ -102,10 +102,11 @@ pub const EVM_CHAINS: &[EvmChain] = &[
         (0, h32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")),
         (16_000_000, h32("3dc4ef568ae2635db1419c5fec55c4a9322c05302ae527cd40bff380c1d465dd")),
     ] },
-    // tenderly for block 0; sepolia.base.org, publicnode, tenderly for the checkpoint.
+    // tenderly for block 0; tenderly and drpc for 55,000,000; sepolia.base.org, publicnode and tenderly for 70,000,000 (those two prune below 56,500,000 since Dec 2026).
     EvmChain { chain_id: 84_532, name: "Base Sepolia", fee_model: EvmFeeModel::OpStack, anchors: &[
         (0, h32("0dcc9e089e30b90ddfc55be9a37dd15bc551aeee999d2e2b51414c54eaf934e4")),
         (55_000_000, h32("c870854f64a1250482724626ebb8e096857593c9ff8f156ce944be1741a5ad21")),
+        (70_000_000, h32("974a88ac84233afa97337eab8f109d7a58afe922c8bd075181b0ef35383991dc")),
     ] },
     // mainnet.base.org, drpc, tenderly.
     EvmChain { chain_id: 8_453, name: "Base", fee_model: EvmFeeModel::OpStack, anchors: &[
@@ -1014,8 +1015,10 @@ mod tests {
     #[test]
     fn network_binding_base_sepolia_pruned_node_binds_pinned_genesis() {
         let chain = base_sepolia();
-        let checkpoint = chain.anchors[1];
-        let bound = check_anchors(chain, |h| if h == 0 { Err(OicError::stale_evidence("pruned")) } else { Ok(Some(checkpoint.1)) }).unwrap();
+        // Like sepolia.base.org since Dec 2026: nothing below 56,500,000.
+        let checkpoint = *chain.anchors.last().unwrap();
+        let served = |h: u64| chain.anchors.iter().find(|(height, _)| *height == h && h >= 56_500_000).map(|(_, hash)| *hash);
+        let bound = check_anchors(chain, |h| served(h).map(Some).ok_or_else(|| OicError::stale_evidence("pruned"))).unwrap();
         assert_eq!(bound, chain.anchors[0].1);
         assert_ne!(bound, checkpoint.1);
     }
@@ -1057,5 +1060,114 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
         check_expected_chain_id(cfg.expected_chain_id, 84_532).unwrap();
         check_expected_chain_id(EvmRpcConfig::development("http://x").expected_chain_id, 11_155_420).unwrap();
+    }
+}
+
+impl EvmRpcClient {
+    /// `eth_call` of a no-argument or one-address view function at `latest`.
+    fn view_call(&self, contract: &Address, signature: &str, argument: Option<&Address>) -> OicResult<Vec<u8>> {
+        let mut data = keccak256(signature.as_bytes())[..4].to_vec();
+        if let Some(a) = argument {
+            data.extend_from_slice(&[0u8; 12]);
+            data.extend_from_slice(a);
+        }
+        let call = json!({ "to": to_hex(contract), "data": to_hex(&data) });
+        data_bytes(&self.rpc.call_value("eth_call", json!([call, LATEST_COMMITMENT]))?, signature)
+    }
+}
+
+/// A `0x`-prefixed, 20-byte hex address.
+fn parse_address(address: &str) -> OicResult<Address> {
+    let hex_part = address.trim().strip_prefix("0x").ok_or_else(|| OicError::invalid_request("an EVM address starts with 0x"))?;
+    let bytes = hex::decode(hex_part).map_err(|_| OicError::invalid_request("an EVM address is hex"))?;
+    bytes.try_into().map_err(|_| OicError::invalid_request("an EVM address is 20 bytes"))
+}
+
+/// The `symbol()` return: an ABI `string`, or a `bytes32` as older tokens
+/// such as MKR return.
+fn decode_symbol(out: &[u8]) -> Option<String> {
+    if out.len() == 32 {
+        return crate::tokens::clean_symbol(out);
+    }
+    let word = |i: usize| -> Option<usize> {
+        let w = out.get(i * 32..i * 32 + 32)?;
+        w[..24].iter().all(|b| *b == 0).then(|| u64::from_be_bytes(w[24..].try_into().expect("8 bytes")) as usize)
+    };
+    // Offsets come from the contract: every sum is checked, so malformed
+    // output is `None`, never a panic.
+    let offset = word(0)?;
+    let start = offset.checked_add(32)?;
+    let len = usize::try_from(u64::from_be_bytes(out.get(offset.checked_add(24)?..start)?.try_into().ok()?)).ok()?;
+    crate::tokens::clean_symbol(out.get(start..start.checked_add(len)?)?)
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::decode_symbol;
+
+    fn word(n: u64) -> Vec<u8> {
+        let mut w = vec![0u8; 24];
+        w.extend_from_slice(&n.to_be_bytes());
+        w
+    }
+
+    #[test]
+    fn symbol_decodes_strings_and_bytes32_and_refuses_malformed_offsets() {
+        let abi = [word(32), word(4), b"MEME".iter().copied().chain([0u8; 28]).collect()].concat();
+        assert_eq!(decode_symbol(&abi).as_deref(), Some("MEME"));
+        let bytes32: Vec<u8> = b"MKR".iter().copied().chain([0u8; 29]).collect();
+        assert_eq!(decode_symbol(&bytes32).as_deref(), Some("MKR"));
+        // An offset or length near u64::MAX is malformed output, not a panic.
+        assert_eq!(decode_symbol(&[word(u64::MAX), word(4)].concat()), None);
+        assert_eq!(decode_symbol(&[word(32), word(u64::MAX)].concat()), None);
+    }
+}
+
+impl crate::tokens::TokenDirectory for EvmRpcClient {
+    fn token_network(&self) -> NetworkId {
+        EvmRpcClient::network_id(self)
+    }
+
+    /// Reads `decimals()` (must fit a uint8) and `symbol()` from the
+    /// contract. The chain cannot say whether a token charges fees on
+    /// transfer, rebases, pauses or is upgradeable, so the note asks the
+    /// admins to check before they approve enrolling it.
+    fn token_facts(&self, address: &str) -> OicResult<crate::tokens::TokenFacts> {
+        let contract = parse_address(address)?;
+        let code = data_bytes(&self.rpc.call_value("eth_getCode", json!([to_hex(&contract), LATEST_COMMITMENT]))?, "eth_getCode")?;
+        if code.is_empty() {
+            return Err(OicError::invalid_request(format!("no contract at {} on this network", oic_adapter_evm::address::eip55(&contract))));
+        }
+        let decimals = self.view_call(&contract, "decimals()", None)?;
+        if decimals.len() != 32 || decimals[..31].iter().any(|b| *b != 0) {
+            return Err(OicError::invalid_request("decimals() did not return a uint8; this does not look like an ERC-20 contract"));
+        }
+        let symbol = self.view_call(&contract, "symbol()", None).ok().and_then(|out| decode_symbol(&out));
+        Ok(crate::tokens::TokenFacts {
+            network_id: EvmRpcClient::network_id(self),
+            asset: AssetKind::Erc20 { contract: Bytes(contract.to_vec()) },
+            decimals: decimals[31],
+            symbol,
+            behavior: AssetBehaviorProfile::Standard,
+            note: Some("Read from chain: decimals() and symbol() only. Check the contract for transfer fees, rebasing, pausing and upgrades before approving it".into()),
+        })
+    }
+
+    /// The native balance from `eth_getBalance`, or `balanceOf(owner)`, at
+    /// `latest`; refused above `u128`.
+    fn balance(&self, owner: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        let owner: Address = oic_adapter_evm::address::to_address(owner.as_slice(), "owner")?;
+        match asset {
+            AssetKind::Native => Ok(Amount(quantity_u128(&self.rpc.call_value("eth_getBalance", json!([to_hex(&owner), LATEST_COMMITMENT]))?, "eth_getBalance")?)),
+            AssetKind::Erc20 { contract } => {
+                let contract: Address = oic_adapter_evm::address::to_address(contract.as_slice(), "contract")?;
+                let word = self.view_call(&contract, "balanceOf(address)", Some(&owner))?;
+                if word.len() != 32 || word[..16].iter().any(|b| *b != 0) {
+                    return Err(OicError::stale_evidence("balanceOf did not return a uint256 that fits u128"));
+                }
+                Ok(Amount(u128::from_be_bytes(word[16..].try_into().expect("16 bytes"))))
+            }
+            AssetKind::SplToken { .. } => Err(OicError::scope("an SPL asset is not on an EVM network")),
+        }
     }
 }

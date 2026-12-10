@@ -128,6 +128,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/intents/{id}/approvals", post(approve::<S>))
         .route("/v1/intents/{id}/submit", post(submit::<S>))
         .route("/v1/intents/{id}/cancel", post(cancel::<S>))
+        .route("/v1/intents/{id}/checks", get(intent_checks::<S>))
+        .route("/v1/intents/{id}/screening", post(rescreen::<S>))
         .route("/v1/operations/{id}", get(operation::<S>))
         .route("/v1/operations/{id}/refresh", post(refresh::<S>))
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
@@ -144,6 +146,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/destinations/proposals", post(propose_destination::<S>))
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
+        .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
         .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
@@ -239,6 +242,15 @@ async fn propose_destination<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "destination", |a, p, d| a.propose_destination(p, d)).await
+}
+/// `POST /v1/approval-credentials/retirements` (administer on every vault):
+/// one proposal per active approval credential of `person_id`.
+async fn propose_approver_retirement<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "retirement", |a, p, r| a.propose_approver_retirement(p, r)).await
 }
 /// `POST /v1/policies/proposals` (administer on every vault).
 async fn propose_policy<S: AuthorityStore + 'static>(
@@ -406,6 +418,25 @@ async fn preview<S: AuthorityStore + 'static>(
             .package)
     })
     .await
+}
+/// `GET /v1/intents/{id}/checks` (read): recorded screening and co-signer verdicts.
+async fn intent_checks<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.checks(&p, &IntentId::unchecked(id))).await
+}
+/// `POST /v1/intents/{id}/screening` (propose): screen again after `Unavailable`.
+async fn rescreen<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Propose)?;
+    blocking(move || api.rescreen(&p, &IntentId::unchecked(id))).await
 }
 /// Accept a signed approval grant using the authenticated approver identity.
 async fn approve<S: AuthorityStore + 'static>(
