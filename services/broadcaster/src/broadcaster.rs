@@ -525,6 +525,9 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
             return self.put(rec);
         }
         let net = self.network(&rec.chain_profile_id)?;
+        if let Some(previous) = &rec.last_inclusion {
+            net.client.note_inclusion(&rec.signed.chain_tx_id, previous);
+        }
         let mut seen = self.observe_all(&net, &rec.signed.chain_tx_id)?;
         if seen == Ok(Seen::NotVisible) {
             // A replaced candidate shares the native resource (EVM nonce), so

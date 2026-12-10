@@ -1,4 +1,4 @@
-# Share refresh and lost-share repair (FROST Ed25519, A33)
+# Share refresh and lost-share repair (FROST Ed25519 and cggmp24 secp256k1, A33)
 
 > **Not audited; never use with real funds.** Both procedures run the
 > upstream `frost-core` 2.2.0 `keys::refresh` and `keys::repairable` code.
@@ -9,7 +9,9 @@
 RFC 0001 §6.1 allows `refresh_shares` and `recover_or_replace` only through
 a reviewed backend protocol, and §7.4 separates them from key replacement.
 This page covers what the FROST Ed25519 backend now does for acceptance id
-A33 ("removed signer retains old material") and what it still does not do.
+A33 ("removed signer retains old material") and what it still does not do,
+then the cggmp24 secp256k1 construction, which is this repository's own
+and awaits Naman's specialist review.
 
 ## What it does
 
@@ -19,7 +21,8 @@ A33 ("removed signer retains old material") and what it still does not do.
 | Repair | One lost member's share is rebuilt | Everything: same share, epoch and descriptor | `repair_part1..3`, `run_repair` (in process) | `CeremonyProcedure::Repair { helpers, target }` |
 
 `BackendDescriptor::supports_refresh` and `supports_recover_or_replace` are
-now `true` for FROST Ed25519 and stay `false` for cggmp24 and the
+now `true` for FROST Ed25519 and for cggmp24 secp256k1 (an unreviewed
+construction, see "cggmp24 secp256k1" below), and stay `false` for the
 development single-key backend. The single-instance trait methods
 `refresh_shares` and `recover_or_replace` still return
 `UnsupportedCapability`: both are multi-party protocols, so they run per
@@ -142,6 +145,125 @@ cargo test -p oic-service-signer-core --test ceremony
   (ceremony test); `store_key_publishes_whole_and_retries_over_an_empty_epoch_directory`
   (`cargo test -p oic-service-signer-core --lib`).
 
+## cggmp24 secp256k1 (EVM and Bitcoin): awaiting Naman's review
+
+> **Not audited; never use with real funds. Awaiting Naman's specialist
+> cryptography review.** cggmp21 and cggmp24 ship no share refresh:
+> cggmp24's `key_refresh` module only regenerates auxiliary info (Paillier
+> keys and ring-Pedersen parameters), not the secret shares. The procedure
+> below is this repository's own composition of the committee-change
+> reshare from `user_share.rs` (`reshare_deal`, `reshare_start`) and
+> cggmp24's aux info generation. RFC 0002 §3 decision 1 asks for an audited
+> ECDSA backend and no improvised wrappers, so this does not settle that
+> decision; it only makes refresh and repair available for review and for
+> testnets.
+
+### Construction
+
+A refresh is a reshare of the network key `X_net` at a higher key epoch
+onto the same committee or a subset of it, with the same threshold `t`:
+
+1. **Deal.** Each dealer `i` (at least `t` current members) deals its
+   Lagrange-weighted share `λ_i·x_i` with a fresh random degree `t − 1`
+   polynomial and Feldman commitments, at evaluation points `1..=n'` of the
+   refreshed committee. For every super wallet user with a per-user ECDSA
+   addend share `e_i` it deals `λ_i·e_i` the same way.
+2. **Check and sum.** Each member checks every dealer's constant
+   commitment against that dealer's public share (`λ_i·X_i`, and `λ_i·E_i`
+   per user), checks its sub-shares against the commitments, and sums them
+   into its new share `x'_j`. It then checks that the commitments sum to
+   `X_net` and that every user's `A_u + D_u + X_net + τ_u·G` still equals
+   the registered address key. `X_net`, every address and `t` stay the
+   same; every share, public share and addend share is a point on a new
+   random polynomial.
+3. **Aux info.** The refreshed committee runs a new cggmp24 aux info
+   generation (with its proofs), because a cggmp24 key share carries every
+   member's aux info by position.
+
+An old share lies on the old polynomial, so it does not combine with new
+shares, and a member left out of the refreshed committee keeps only
+material that no longer combines with anything (A33). `t` or more old
+shares together still sign for `X_net`: refresh does not help after a
+threshold theft (RFC 0001 §7.4 key replacement).
+
+**Repair** is a refresh whose committee includes a replacement instance for
+the lost member: it has an empty store, deals nothing, and receives
+sub-shares from `t` helpers like every other member. Unlike FROST's
+repairable scheme, every member's share changes and the epoch rises; the
+group key and the addresses stay the same.
+
+Questions for the review:
+
+- The reshare has no complaint round and no agreement on the dealer set: a
+  member that receives a bad sub-share aborts, and the ceremony is retried
+  with other dealers. A dealer that sends different deals to different
+  members is caught only by the checks in step 2.
+- Fresh aux info for the whole committee on every refresh, versus reusing
+  it for members that stay.
+- Lagrange weights are taken over the dealer set. Each deal names the
+  dealer set and the committee, and a member refuses deals that disagree,
+  but members do not confirm to each other that they received the same
+  deals (no echo or broadcast agreement).
+
+### Lifecycle (same rules as FROST, A33)
+
+| Step | Call (`Cggmp24Secp256k1Provider`) | Effect |
+|---|---|---|
+| Deal | `refresh_deal(key, dealers, committee)` | A reshare deal at the current threshold; refuses a committee member outside the current committee, a committee below `t`, and a key with a staged refresh |
+| Run | `refresh_start(ceremony, old_public, deals, primes)`, then drive the messages | The finished step **stages** the output: it returns the descriptor and a sealed staged blob (`STAGED_FORMAT`; share and per-user records) to store durably, and does not install it |
+| Freeze | (automatic) | From `refresh_start` until install or abort, user registrations, rotations and reshares under the key fail with `ResourceConflict`. The old epoch keeps signing |
+| Install | `install_refresh(key, epoch)` once every member reports the same descriptor | Seals the user records to the per-user state file (when `with_user_state` is set; a failed write installs nothing and keeps the output staged), installs the share and user records, aborts open sessions of older epochs, retires the old epoch and returns the share sealed in the ordinary format |
+| Abort | `abort_refresh(key)` | Drops a running refresh or a staged output and lifts the freeze |
+| Resume | after a restart: `load_share` of the old epoch, then `resume_refresh(descriptor, staged_blob)` and `install_refresh` | A member that stopped after staging joins the members that already moved. The blob records the user state the refresh re-shared; the install refuses (`ResourceConflict`) when the member's user records have changed since (a registration or rotation after an abort or restart), so it never undoes them. A blob the decoder could not read back is refused at staging |
+| Session start | (every signing session) | Rechecks the loaded epoch under the sessions lock, which the install holds while it swaps the key, so a session started during an install never signs with the retired share |
+| Epoch binding | (every install) | Records the newest epoch and a hash of its share material: an older epoch, or other material at the newest epoch, is refused with `ResourceConflict`; an exact reload is accepted |
+
+`staged_refresh(key)` reports the staged descriptor. `run_refresh` runs the
+whole procedure in one process (tests and development). The sealing key is
+derived from the instance seed, so a restarted instance must use its
+original seed to open its staged blob.
+
+`BackendDescriptor::supports_refresh` and `supports_recover_or_replace` are
+now `true` for cggmp24. Signed rosters embed that descriptor, so after
+upgrading, sign and activate a roster with the new descriptor before
+signing resumes (as for FROST).
+
+### Tests
+
+`cargo test --locked -p oic-crypto-provider-cggmp24-secp256k1 --test refresh`
+(about 7 minutes in debug; signatures are checked with `k256`, not the code
+under test):
+
+- `old_share_cannot_sign_after_refresh`: after a 2-of-3 refresh the new
+  shares sign for the same key, the old epoch is refused, and an old share
+  combined with a new one does not produce a valid signature.
+- `aborted_refresh_resumes_from_its_staged_share`: a member that stops
+  after staging restarts with its seed, reloads the old epoch, resumes from
+  the staged blob and signs with the members that moved.
+- `abort_refresh_lifts_the_freeze_and_a_new_refresh_completes`.
+- `refresh_reshares_the_user_addends_and_keeps_every_address`: per-user
+  addends are re-shared, every user address is unchanged, the user signs
+  with two refreshed validators once it runs a new per-user aux
+  generation, and the user share retired by an earlier rotation is still
+  refused.
+- `refresh_seals_the_reshared_user_records_and_a_restart_reloads_them`:
+  with the per-user state sealed at rest (`with_user_state`), the install
+  seals the re-shared records first, and a restarted validator reloads
+  them.
+- `lost_share_is_repaired_by_t_helpers_and_signs`.
+- `descriptor_declares_refresh_and_repair`.
+
+### Not built for cggmp24
+
+- **Signer core and node.** The signer-core refresh and repair ceremonies
+  are typed to the FROST provider, so cggmp24 runs only through the
+  provider API; `oic-node` has no command for it, and nothing stores the
+  staged blob for you.
+- **Durable epoch floor.** As for FROST, the retired-epoch record is in
+  memory: a fresh process restored from an old backup loads the old share.
+- **Removed members.** A dealer left out of the refreshed committee must
+  call `erase_key`; destroying its backups is up to the operator.
+
 ## What is still open
 
 - **Review.** Specialist cryptography review of `frost-core` 2.2.0
@@ -172,7 +294,10 @@ cargo test -p oic-service-signer-core --test ceremony
 - **Per-user state.** Keys whose validators hold rotation addends, escrow
   shares, backup shares or held pending-rotation shares refuse refresh; move
   them with the committee change (`reshare_deal` / `reshare_receive`).
-- **cggmp24 (EVM)** has neither refresh nor repair.
+- **cggmp24 (EVM, Bitcoin)** refresh and repair run through the provider
+  API only (see "cggmp24 secp256k1" above): no signer-core ceremony, node
+  command or durable epoch floor, and the construction awaits Naman's
+  specialist review.
 - **Partial completion across cores.** A refresh is not atomic across
   cores: a core erases its old epoch once it holds every result, while a
   peer that misses the last result aborts at the deadline (or crashes).
