@@ -64,10 +64,15 @@
 //!    over any other set, and a bump that reuses the candidate id of a
 //!    sibling that may be issued. Child-pays-for-parent is not built: it
 //!    would spend an unconfirmed change output to the wallet itself, and
-//!    this adapter refuses both. Also not built: if issuance stops after
-//!    the authority releases a bump and before the broadcaster records it,
-//!    the broadcaster cannot adopt the bump without submitting it; settle
-//!    the family from the original's outcome, or resubmit the bump.
+//!    this adapter refuses both. If issuance stops after the authority
+//!    releases a bump and before the broadcaster records it (a crash),
+//!    pass the bump to the broadcaster's `register_possibly_issued` after
+//!    the restart: it adopts the released bump without broadcasting it,
+//!    keeps watching the original, and returns the record unchanged when
+//!    called again; then `rebroadcast` sends the bump once, or the
+//!    original confirms and the authority invalidates the bump
+//!    (`oic-service-broadcaster`, test
+//!    `bitcoin_fee_bump_released_but_unrecorded_before_a_crash_is_adopted_once`).
 //!
 //! `tests/adapter.rs` shows the whole sequence and the A25/A26 rejections;
 //! `tests/differential.rs` checks the bytes against the `bitcoin` crate;
