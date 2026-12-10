@@ -35,10 +35,14 @@
 //! `#[ignore]`d because they need the public internet, as are all of
 //! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
 //! mainnet refusals) and the live tests in `tests/xrpl_testnet.rs` and
-//! `tests/aptos_devnet.rs`.
+//! `tests/aptos_devnet.rs`. For a public EVM network use
+//! [`evm::EvmRpcConfig::named`], which pins the network's identity blocks
+//! and fee model; `tests/evm_l2_testnets.rs` checks the Base, OP,
+//! Arbitrum, Polygon, HyperEVM and Monad testnets (`#[ignore]`d).
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
-//! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`.
+//! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`
+//! and `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --ignored`.
 
 pub mod aptos;
 pub mod bitcoin;

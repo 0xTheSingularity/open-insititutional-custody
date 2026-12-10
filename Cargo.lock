@@ -4730,6 +4730,7 @@ dependencies = [
  "oic-crypto-provider",
  "oic-domain-types",
  "oic-one-time-state-ledger",
+ "oic-user-share",
  "parking_lot",
  "rand 0.8.8",
  "rand_chacha 0.3.1",

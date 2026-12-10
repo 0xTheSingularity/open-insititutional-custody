@@ -64,11 +64,12 @@ use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::{ProjectivePoint, Scalar, WideBytes};
 use oic_crypto_provider::{RootId, ShareSecret};
 use oic_domain_types::{OicError, OicResult};
-use ripemd::Ripemd160;
 use sha2::{Digest, Sha256, Sha512};
-use sha3::Keccak256;
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
+
+pub use crate::address::HASH_ADDRESS_LEN;
+use crate::address::{evm_address, p2wpkh_program};
 
 /// Prefix of every exit key's HKDF info. The family string follows it.
 pub const EXIT_INFO_PREFIX: &str = "singularity/exit/v1/";
@@ -78,8 +79,6 @@ pub const FAMILY_EVM: &str = "evm";
 pub const FAMILY_BITCOIN: &str = "bitcoin";
 /// Family string of the Solana exit key.
 pub const FAMILY_SOLANA: &str = "solana";
-/// Length of an EVM address and of a P2WPKH witness program.
-pub const HASH_ADDRESS_LEN: usize = 20;
 
 /// The chain family of an exit key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,8 +190,8 @@ pub fn derive_exit_key(
             scalar.zeroize();
             let public_key = point.to_sec1_point(true).as_bytes().to_vec();
             let address = match family {
-                ExitFamily::Evm => evm_address(point.to_sec1_point(false).as_bytes()),
-                _ => p2wpkh_program(&public_key),
+                ExitFamily::Evm => evm_address(&public_key)?,
+                _ => p2wpkh_program(&public_key)?,
             };
             Ok(ExitKey {
                 family,
@@ -216,21 +215,6 @@ pub fn derive_exit_key(
     }
 }
 
-/// The EVM address of a 65-byte uncompressed SEC1 point: the last 20 bytes
-/// of Keccak-256 over its 64 coordinate bytes.
-fn evm_address(uncompressed: &[u8]) -> [u8; HASH_ADDRESS_LEN] {
-    let digest: [u8; 32] = Keccak256::digest(&uncompressed[1..]).into();
-    let mut address = [0u8; HASH_ADDRESS_LEN];
-    address.copy_from_slice(&digest[32 - HASH_ADDRESS_LEN..]);
-    address
-}
-
-/// The P2WPKH witness program of a 33-byte compressed point:
-/// RIPEMD-160(SHA-256(point)).
-fn p2wpkh_program(compressed: &[u8]) -> [u8; HASH_ADDRESS_LEN] {
-    Ripemd160::digest(Sha256::digest(compressed)).into()
-}
-
 /// The RFC 8032 public key of an Ed25519 seed: the low 32 bytes of
 /// SHA-512(seed), clamped, times the base point.
 fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
@@ -246,7 +230,6 @@ fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::secp256k1::UserShareKey;
-    use k256::elliptic_curve::PrimeField;
 
     /// Anvil account 0, an EVM wallet with a public private key.
     const EVM_WALLET: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
@@ -291,37 +274,11 @@ mod tests {
         }
     }
 
-    /// protects=the three address rules, against answers from outside OIC;
-    /// fails_when=the EVM address, the P2WPKH program or the Ed25519 public key rule changes.
+    /// protects=the Ed25519 public key rule, against answers from outside OIC (the two
+    /// secp256k1 address rules have theirs in `crate::address`);
+    /// fails_when=the Ed25519 public key rule changes.
     #[test]
-    fn address_rules_match_known_answers() {
-        let g = ProjectivePoint::GENERATOR.to_affine();
-        // The EVM address of private key 1.
-        assert_eq!(
-            hex::encode(evm_address(g.to_sec1_point(false).as_bytes())),
-            "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
-        );
-        // Anvil account 0: its published private key and address.
-        let anvil: [u8; 32] =
-            hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let anvil = Option::<Scalar>::from(Scalar::from_repr(anvil.into())).unwrap();
-        let anvil = (ProjectivePoint::GENERATOR * anvil).to_affine();
-        assert_eq!(
-            format!(
-                "0x{}",
-                hex::encode(evm_address(anvil.to_sec1_point(false).as_bytes()))
-            ),
-            EVM_WALLET
-        );
-        // The witness program of BIP173's P2WPKH example
-        // bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4, whose key is the generator.
-        assert_eq!(
-            hex::encode(p2wpkh_program(g.to_sec1_point(true).as_bytes())),
-            "751e76e8199196d454941c45d1b3a323f1433bd6"
-        );
+    fn ed25519_rule_matches_known_answers() {
         // RFC 8032, section 7.1, tests 1 and 2.
         for (seed, public) in [
             (

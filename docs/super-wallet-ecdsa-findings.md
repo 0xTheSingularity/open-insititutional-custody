@@ -212,6 +212,76 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
   members beyond each member's own Feldman check, and no agreement step on
   the set of accepted dealers.
 
+## 5. Related keys under ECDSA (found in review; the tweak now commits to the point)
+
+`X_u = A_u + X_net + tau_u*G`, and the user knows `w_u = a_u + tau_u`. ECDSA
+does not hash the public key into the signature. So one pair `(r, s)` is a
+valid signature under every key `Q + d*G` for a matching digest: if `(r, s)`
+is valid under `Q` on `z`, it is valid under `Q + d*G` on `z - r*d`.
+
+Two results follow. The tests are in `crates/user-share/src/secp256k1.rs`.
+
+### 5.1 A registrant who picks `a_u` after it sees a signature (fixed)
+
+The first version of the tweak was `tau_u = H_c("SW/tweak/v1" || c || root_id)`.
+The proof of knowledge at registration shows only that the registrant knows
+`a_u`. It does not show that `a_u` came from a share secret. A user with one
+co-signed signature `(r, s)` on `z_v` from a wallet `v` picked any digest
+`z_u` and then registered a second wallet `u` with
+
+```text
+a_u = a_v + tau_v - tau_u + (z_v - z_u) / r
+```
+
+The user knew every term, so the proof was honest and the registration was
+accepted. The old `(r, s)` was then valid under `X_u` on `z_u`. A signature
+under `X_net` gave the same result with `a_v + tau_v` replaced by 0.
+
+The digest of an EVM transaction, and the digest of an EIP-7702
+authorization, do not commit to the sender. So the user alone held one valid
+transaction, or one delegation of the account's code, from `X_u`. That broke
+"the user alone cannot sign" for EVM. The BIP-143 digest of a P2WPKH input
+commits to the hash of the key, and the Ed25519 challenge of the FROST
+backend commits to `X_u`, so Bitcoin segwit v0 and Ed25519 were not affected.
+
+**Fix: the tweak commits to the point.**
+
+```text
+tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)
+```
+
+`A_u` is the 33-byte point of the first registration, and the tweak is fixed
+then. Now `w_u = a_u + H(.., a_u*G)`, and a registrant cannot make `w_u` hit
+a chosen value. A rotation keeps `X_u`: the validators hold the difference
+between the first point and the current one, so the first point is the
+current point plus the constant term of the addend commitment
+(`UserKeyView::first_user_point`), and `tau_u` does not change. BIP-32 and
+BIP-341 hash the key into their additive tweaks for the same reason.
+
+Test `an_earlier_signature_is_not_valid_under_a_later_account_key_on_a_chosen_digest`
+runs the forgery twice: it succeeds under the version 1 tweak and fails
+under the tweak that `account_key` uses.
+
+The FROST Ed25519 backend keeps `SW/tweak/v1`. Its signature challenge
+hashes `X_u`, so a signature under one key is not valid under another.
+
+### 5.2 `X_u` and `X_net` (a rule for verifiers and validators)
+
+A signature under `X_u` on `z` is one under `X_net` on `z + r*w_u`, and a
+signature under `X_net` on `z'` is one under `X_u` on `z' - r*w_u`. The user
+computes both digests with no validator (test
+`a_signature_under_the_account_key_is_one_under_the_network_key_on_a_shifted_digest`).
+Nobody knows a message that hashes to the shifted digest, and after 5.1 the
+user cannot choose `w_u`. The rule that keeps this harmless is:
+
+* `X_net` never authorizes anything on a raw 32-byte digest.
+* Validators never sign a caller's raw digest under `X_net` alone.
+
+The provider does not enforce the second line: a validator-only session on
+a network key with registered users still signs. The ignored test
+`a_network_key_with_registered_users_refuses_a_validator_only_session`
+(`crates/crypto-provider-cggmp24-secp256k1/tests/user_share.rs`) states it.
+
 ## Still open
 
 * **ECDSA user share in the provider: implemented, not audited.**
@@ -219,16 +289,19 @@ committee: `n'` members with evaluation points `y_k` and threshold `t'`.
   the per-user aux run of section 2, rotation and resharing. See
   [the ECDSA user share](super-wallet-ecdsa-user-share.md) for how to use
   it, its tests, and what still differs from FROST.
-* **Two registration formats, to be made one.** `oic_user_share::secp256k1`
-  links no signing backend. It holds the share `a_u`, the point `A_u` and
-  the proof of knowledge in the format that ETO's consensus checks pin: the
-  curve id `secp256k1` for both ECDSA schemes, and a 64-byte proof
-  `c || s` under the tag `SW/pok/secp256k1/v1`. The provider's registration
-  (`Cggmp24Secp256k1Provider::register_user`) uses one curve id for each
-  scheme and a 65-byte proof `R || s` under the tag
-  `SW/schnorr/secp256k1/v1`. Each verifier refuses a registration made for
-  the other, so a wallet registered at ETO cannot yet be registered with
-  the provider.
+* **One registration format.** The provider takes the share `a_u`, the
+  public tweak and the proof of knowledge from `oic_user_share::secp256k1`,
+  which links no signing backend: the curve id `secp256k1` for both ECDSA
+  schemes, and a 64-byte proof `c || s` under the tag
+  `SW/pok/secp256k1/v1`. This is the format that ETO's consensus checks
+  pin, so a registration that ETO records is the one that
+  `Cggmp24Secp256k1Provider::register_user` accepts. A user has one share
+  and one point for both schemes. Before this change the provider used one
+  curve id for each scheme and a 65-byte proof `R || s`.
+* **Related keys (section 5).** The tweak now commits to the registered
+  point, which stops the forgery of section 5.1. This fix has had no
+  specialist review. Still open: the provider lets validators alone sign a
+  caller's digest under `X_net` (section 5.2).
 * **Identifiable abort (narrowed, gap 0001-15).** cggmp24 0.7.0 does not
   implement it. The provider now signs every round message and partial
   signature with the sender's Ed25519 identity key and names the sender of
