@@ -23,6 +23,9 @@
 //!    witness); `oic-node run --check` on the gateway exits 0 once the
 //!    topology converges.
 //! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key.
+//!    To add a super wallet user, stop the signers and run
+//!    `oic-node register-user --base <dir> --registration <file>` (see
+//!    `users.rs`; not audited, never use with real funds).
 //! 4. `halt` stops or resumes one signer; after a signer restart,
 //!    `readmit --base <dir>` stages the next roster epoch and the fleet
 //!    restarts onto it.
@@ -39,6 +42,7 @@ mod files;
 mod halt;
 mod provision;
 mod readmit;
+mod users;
 
 use clap::{Parser, Subcommand};
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as cruntime};
@@ -204,6 +208,18 @@ enum Cmd {
         #[arg(long)]
         tee_root_certificate: Option<PathBuf>,
     },
+    /// DEVELOPMENT ONLY (not audited; never use with real funds): register a
+    /// super wallet user with every stopped signer after the ceremony, and
+    /// enroll its user key. Prints the signers' common user view as JSON.
+    RegisterUser {
+        /// The topology directory `provision --out` created.
+        #[arg(long)]
+        base: PathBuf,
+        /// JSON `UserRegistration` (`root_id`, `user_point`, `proof`) from
+        /// `UserShareKey::register`.
+        #[arg(long)]
+        registration: PathBuf,
+    },
     /// Internal: the signer-core child entrypoint. Spawned by `run`.
     #[command(hide = true)]
     Core {
@@ -264,6 +280,13 @@ fn main() -> std::process::ExitCode {
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
         Cmd::Ceremony { base, budget, tee_root_certificate } => files::nitro_verifier(tee_root_certificate.as_deref())
             .and_then(|verifier| ceremony::generate(&base, wall_clock(), Duration::from_secs(budget), &verifier).map(|_| ())),
+        Cmd::RegisterUser { base, registration } => (|| {
+            let bytes = std::fs::read(&registration).map_err(|e| OicError::invalid_request(format!("registration file: {e}")))?;
+            let registration = serde_json::from_slice(&bytes).map_err(|e| OicError::invalid_request(format!("registration JSON: {e}")))?;
+            let view = users::register(&base, &registration)?;
+            println!("{}", serde_json::to_string_pretty(&view).map_err(|e| OicError::internal(e.to_string()))?);
+            Ok(())
+        })(),
         Cmd::Core { dir, halt_floor } => corerun::run(&dir, &halt_floor),
     };
     match result {

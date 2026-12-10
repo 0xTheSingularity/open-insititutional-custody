@@ -54,6 +54,11 @@ pub struct AuthorityState {
     /// privilege-expansion delay. Absent state keeps its original encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_policy: Option<ScheduledPolicy>,
+    /// Pre-sign check verdicts (screening, co-signer) per intent, recorded
+    /// with [`crate::Authority::record_check`]. Absent when none were
+    /// recorded, so older state keeps its encoding and hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<IntentId, BTreeMap<crate::CheckKind, crate::RecordedCheck>>,
 }
 
 /// A widening policy bundle the administrative quorum signed, held until

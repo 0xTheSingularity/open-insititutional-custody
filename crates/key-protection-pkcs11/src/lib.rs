@@ -33,7 +33,9 @@
 //! must seal fewer than 2^32 records (NIST SP 800-38D §8.3).
 //!
 //! The module is loaded and `C_Initialize`d once per process and path, and
-//! never finalized, so several handles in one process share it.
+//! several handles in one process share it. It is finalized and initialized
+//! again only while looking for a token and only when no handle of this
+//! process holds a session on it; see `login`.
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::error::{Error as P11Error, RvError};
@@ -49,7 +51,7 @@ use rand::RngCore as _;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
 /// Leading bytes of every record a [`Pkcs11KeyProtection`] seals.
@@ -110,64 +112,132 @@ pub struct Pkcs11KeyProtection {
     session: Mutex<Session>,
     key: ObjectHandle,
     description: String,
+    // Declared after `session` so the session closes before the lease drops.
+    _lease: Arc<()>,
 }
 
 fn p11(what: &str) -> impl Fn(P11Error) -> OicError + '_ {
     move |e| OicError::internal(format!("PKCS#11 {what} failed: {e}"))
 }
 
-/// The module at `path`, loaded and initialized once per process.
-fn module(path: &Path) -> OicResult<Pkcs11> {
-    static MODULES: OnceLock<Mutex<BTreeMap<PathBuf, Pkcs11>>> = OnceLock::new();
-    let mut modules = MODULES.get_or_init(Default::default).lock();
+/// A loaded module and the lease every session on it holds.
+struct Module {
+    pkcs11: Pkcs11,
+    lease: Arc<()>,
+    /// True when this crate's `C_Initialize` succeeded; false when other
+    /// code in the process had initialized the module first and owns it.
+    owned: bool,
+}
+
+fn modules() -> &'static Mutex<BTreeMap<PathBuf, Module>> {
+    static MODULES: OnceLock<Mutex<BTreeMap<PathBuf, Module>>> = OnceLock::new();
+    MODULES.get_or_init(Default::default)
+}
+
+/// `C_Initialize`; true when this call initialized the module, false when
+/// it already was.
+fn initialize(pkcs11: &Pkcs11) -> OicResult<bool> {
+    match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+        Ok(()) => Ok(true),
+        Err(P11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => Ok(false),
+        Err(e) => Err(p11("C_Initialize")(e)),
+    }
+}
+
+/// The module at `path`, loaded and initialized once per process, and a
+/// lease on it. Keep the lease as long as any session on the module.
+fn module(path: &Path) -> OicResult<(Pkcs11, Arc<()>)> {
+    let mut modules = modules().lock();
     if let Some(module) = modules.get(path) {
-        return Ok(module.clone());
+        return Ok((module.pkcs11.clone(), module.lease.clone()));
     }
-    let module = Pkcs11::new(path).map_err(|e| OicError::invalid_request(format!("PKCS#11 module {} did not load: {e}", path.display())))?;
-    match module.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-        Ok(()) | Err(P11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
-        Err(e) => return Err(p11("C_Initialize")(e)),
+    let pkcs11 = Pkcs11::new(path).map_err(|e| OicError::invalid_request(format!("PKCS#11 module {} did not load: {e}", path.display())))?;
+    let owned = initialize(&pkcs11)?;
+    let lease = Arc::new(());
+    modules.insert(path.to_path_buf(), Module { pkcs11: pkcs11.clone(), lease: lease.clone(), owned });
+    Ok((pkcs11, lease))
+}
+
+/// Finalize and initialize the module at `path` again, so that it reads
+/// its tokens afresh, when `lease` is the only lease outside the module
+/// table. Leaves the module alone when another handle of this process
+/// holds a lease (its sessions would not survive) or when other code in the
+/// process initialized the module.
+fn reinitialize(path: &Path, lease: &Arc<()>) -> OicResult<()> {
+    let modules = modules().lock();
+    let Some(module) = modules.get(path) else { return Ok(()) };
+    if !module.owned || Arc::strong_count(lease) != 2 {
+        return Ok(());
     }
-    modules.insert(path.to_path_buf(), module.clone());
-    Ok(module)
+    module.pkcs11.clone().finalize().map_err(p11("C_Finalize"))?;
+    initialize(&module.pkcs11)?;
+    Ok(())
+}
+
+fn slots_labelled(pkcs11: &Pkcs11, label: &str) -> OicResult<Vec<cryptoki::slot::Slot>> {
+    let mut matching = Vec::new();
+    for slot in pkcs11.get_slots_with_initialized_token().map_err(p11("C_GetSlotList"))? {
+        if pkcs11.get_token_info(slot).map_err(p11("C_GetTokenInfo"))?.label() == label {
+            matching.push(slot);
+        }
+    }
+    Ok(matching)
 }
 
 /// Open a read-write session on the one token labelled `config.token_label`
-/// and log in as its user.
-fn login(config: &Pkcs11Config) -> OicResult<Session> {
-    let module = module(&config.module)?;
-    // How to cope with a file-backed token (SoftHSM) that another process is
-    // writing: the slot scan can briefly miss it, so scan again for up to
-    // about 5 s before answering NotFound. A real HSM matches on the first
-    // scan. Verify: cargo test -p oic-service-node-runner --test topology -- --ignored
-    let mut matching = Vec::new();
-    for attempt in 0..20 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+/// and log in as its user. Returns the session and the module lease to keep
+/// with it.
+fn login(config: &Pkcs11Config) -> OicResult<(Session, Arc<()>)> {
+    let (module, lease) = module(&config.module)?;
+    // How to cope with a file-backed token (SoftHSM2) that other processes
+    // are logging in to: SoftHSM2 reads its token directory only in
+    // C_Initialize, and every C_Login rewrites the token's `token.object`.
+    // A process that initializes during a rewrite can skip the token for
+    // the life of that initialization (so scanning again never finds it),
+    // fail C_GetTokenInfo with CKR_GENERAL_ERROR, or read no user PIN
+    // (CKR_USER_PIN_NOT_INITIALIZED). So, after such a transient failure,
+    // finalize and initialize the module again (only when no other handle of
+    // this process has a session on it) and try again, for up to about 5 s,
+    // before answering with the last failure. A refused PIN is never retried.
+    // A real HSM succeeds on the first attempt.
+    // Verify: cargo test -p oic-key-protection-pkcs11 --test softhsm_processes
+    let mut attempt = 0;
+    loop {
+        match login_once(config, &module) {
+            Ok(session) => return Ok((session, lease)),
+            Err(Attempt::Final(e)) => return Err(e),
+            Err(Attempt::Transient(e)) if attempt == 20 => return Err(e),
+            Err(Attempt::Transient(_)) => {}
         }
-        for slot in module.get_slots_with_initialized_token().map_err(p11("C_GetSlotList"))? {
-            if module.get_token_info(slot).map_err(p11("C_GetTokenInfo"))?.label() == config.token_label {
-                matching.push(slot);
-            }
-        }
-        if !matching.is_empty() {
-            break;
-        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        reinitialize(&config.module, &lease)?;
     }
-    let slot = match matching.as_slice() {
+}
+
+/// Why one login attempt failed: worth another attempt after reading the
+/// token directory again, or not.
+enum Attempt {
+    Transient(OicError),
+    Final(OicError),
+}
+
+fn login_once(config: &Pkcs11Config, module: &Pkcs11) -> Result<Session, Attempt> {
+    let slot = match slots_labelled(module, &config.token_label).map_err(Attempt::Transient)?.as_slice() {
         [slot] => *slot,
-        [] => return Err(OicError::new(ErrorCode::NotFound, format!("no PKCS#11 token labelled {:?}", config.token_label))),
-        _ => return Err(OicError::invalid_request(format!("more than one PKCS#11 token labelled {:?}", config.token_label))),
+        [] => return Err(Attempt::Transient(OicError::new(ErrorCode::NotFound, format!("no PKCS#11 token labelled {:?}", config.token_label)))),
+        _ => return Err(Attempt::Final(OicError::invalid_request(format!("more than one PKCS#11 token labelled {:?}", config.token_label)))),
     };
-    let session = module.open_rw_session(slot).map_err(p11("C_OpenSession"))?;
+    let session = module.open_rw_session(slot).map_err(|e| Attempt::Transient(p11("C_OpenSession")(e)))?;
     let pin = AuthPin::from(config.user_pin.as_str().to_owned());
     match session.login(UserType::User, Some(&pin)) {
         // The login state is shared by every session of this process on the token.
         Ok(()) | Err(P11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Ok(session),
         Err(P11Error::Pkcs11(RvError::PinIncorrect | RvError::PinInvalid | RvError::PinLenRange, _)) => {
-            Err(OicError::invalid_request(format!("PKCS#11 login to token {:?} refused the PIN", config.token_label)))
+            Err(Attempt::Final(OicError::invalid_request(format!("PKCS#11 login to token {:?} refused the PIN", config.token_label))))
         }
-        Err(e) => Err(p11("C_Login")(e)),
+        Err(e @ P11Error::Pkcs11(RvError::UserPinNotInitialized | RvError::GeneralError, _)) => Err(Attempt::Transient(p11("C_Login")(e))),
+        Err(e) => Err(Attempt::Final(p11("C_Login")(e))),
     }
 }
 
@@ -185,7 +255,7 @@ impl Pkcs11KeyProtection {
     /// sensitive, not extractable, and usable only to encrypt and decrypt.
     /// Refuses (`Conflict`) when the token already holds a key with that label.
     pub fn generate(config: &Pkcs11Config) -> OicResult<Self> {
-        let session = login(config)?;
+        let (session, lease) = login(config)?;
         if !session.find_objects(&key_template(&config.key_label)).map_err(p11("C_FindObjects"))?.is_empty() {
             return Err(OicError::new(ErrorCode::Conflict, format!("token {:?} already holds a key labelled {:?}", config.token_label, config.key_label)));
         }
@@ -205,6 +275,7 @@ impl Pkcs11KeyProtection {
         ]);
         session.generate_key(&Mechanism::AesKeyGen, &template).map_err(p11("C_GenerateKey"))?;
         drop(session);
+        drop(lease);
         Self::open(config)
     }
 
@@ -215,7 +286,7 @@ impl Pkcs11KeyProtection {
     /// Errors: `NotFound` (no token or key), `InvalidRequest` (PIN refused,
     /// several keys with the label, or a key that fails the checks).
     pub fn open(config: &Pkcs11Config) -> OicResult<Self> {
-        let session = login(config)?;
+        let (session, lease) = login(config)?;
         let key = match session.find_objects(&key_template(&config.key_label)).map_err(p11("C_FindObjects"))?.as_slice() {
             [key] => *key,
             [] => return Err(OicError::new(ErrorCode::NotFound, format!("token {:?} holds no AES key labelled {:?}", config.token_label, config.key_label))),
@@ -256,7 +327,7 @@ impl Pkcs11KeyProtection {
                 failed.join(", ")
             )));
         }
-        Ok(Self { session: Mutex::new(session), key, description: description(config) })
+        Ok(Self { session: Mutex::new(session), key, description: description(config), _lease: lease })
     }
 }
 

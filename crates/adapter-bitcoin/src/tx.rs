@@ -6,8 +6,10 @@
 //! outputs, values above [`MAX_MONEY`], and a witness flag with all-empty
 //! witnesses). Re-encode with [`Transaction::encode`]; compare with the input
 //! to require canonical bytes. Compute signing digests with
-//! [`Transaction::p2wpkh_sighash_all`]; no other sighash type is implemented,
-//! so no code path can produce an `ANYONECANPAY`, `NONE` or `SINGLE` digest.
+//! [`Transaction::p2wpkh_sighash_all`] (BIP-143, SegWit v0) and
+//! [`Transaction::taproot_key_path_sighash_default`] (BIP-341 key path,
+//! `SIGHASH_DEFAULT`); no other sighash type is implemented, so no code path
+//! can produce an `ANYONECANPAY`, `NONE` or `SINGLE` digest.
 //!
 //! ```
 //! use oic_adapter_bitcoin::tx::*;
@@ -29,8 +31,13 @@ use oic_domain_types::{OicError, OicResult};
 pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
 /// Opt-in replace-by-fee sequence (BIP-125) with no relative lock-time.
 pub const SEQUENCE_RBF: u32 = 0xffff_fffd;
-/// `SIGHASH_ALL`: the only sighash type this adapter signs or accepts.
+/// `SIGHASH_ALL`: the only sighash type this adapter signs or accepts for
+/// P2WPKH inputs.
 pub const SIGHASH_ALL: u32 = 0x01;
+/// BIP-341 `SIGHASH_DEFAULT` (`0x00`): commits to the same data as
+/// `SIGHASH_ALL` and gives a 64-byte signature. The only type this adapter
+/// signs or accepts for P2TR inputs.
+pub const SIGHASH_DEFAULT: u32 = 0x00;
 /// Upper bound on inputs or outputs a candidate or observed transaction may carry.
 pub const MAX_IO: usize = 2_500;
 
@@ -286,6 +293,49 @@ impl Transaction {
         pre.extend_from_slice(&self.lock_time.to_le_bytes());
         pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
         Ok(sha256d(&pre))
+    }
+}
+
+impl Transaction {
+    /// BIP-341 signature message digest for a **key-path** spend of input
+    /// `index` under `SIGHASH_DEFAULT`, with no annex:
+    /// `hash_TapSighash(0x00 || 0x00 || nVersion || nLockTime || sha_prevouts ||
+    /// sha_amounts || sha_scriptpubkeys || sha_sequences || sha_outputs ||
+    /// spend_type=0x00 || input_index)`, every `sha_*` a single SHA-256.
+    ///
+    /// Use: `spent` is the output every input spends, in input order (value
+    /// and scriptPubKey from evidence, never from the PSBT alone), because
+    /// BIP-341 signs all of them. A BIP-340 signature of the result under the
+    /// output key is the whole witness. Fails with `InvalidRequest` when
+    /// `index` is out of range or `spent` has the wrong length.
+    ///
+    /// Verify: `cargo test --locked -p oic-adapter-bitcoin --test taproot p2tr_spend`
+    pub fn taproot_key_path_sighash_default(&self, index: usize, spent: &[TxOut]) -> OicResult<[u8; 32]> {
+        if index >= self.inputs.len() || spent.len() != self.inputs.len() {
+            return Err(OicError::invalid_request("taproot sighash needs one spent output per input and an index in range"));
+        }
+        let (mut prevouts, mut amounts, mut scripts, mut sequences, mut outputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, o) in self.inputs.iter().zip(spent) {
+            prevouts.extend_from_slice(&i.prevout.txid);
+            prevouts.extend_from_slice(&i.prevout.vout.to_le_bytes());
+            amounts.extend_from_slice(&o.value.to_le_bytes());
+            write_var_bytes(&mut scripts, &o.script_pubkey);
+            sequences.extend_from_slice(&i.sequence.to_le_bytes());
+        }
+        for o in &self.outputs {
+            o.encode_into(&mut outputs);
+        }
+        let mut msg = Vec::with_capacity(2 + 8 + 5 * 32 + 5);
+        msg.push(0x00); // epoch
+        msg.push(SIGHASH_DEFAULT as u8);
+        msg.extend_from_slice(&self.version.to_le_bytes());
+        msg.extend_from_slice(&self.lock_time.to_le_bytes());
+        for part in [&prevouts, &amounts, &scripts, &sequences, &outputs] {
+            msg.extend_from_slice(&sha256(part));
+        }
+        msg.push(0x00); // spend_type: key path, no annex
+        msg.extend_from_slice(&(index as u32).to_le_bytes());
+        Ok(tagged_hash(b"TapSighash", &msg))
     }
 }
 

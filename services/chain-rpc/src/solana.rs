@@ -14,8 +14,9 @@
 //!   item; the adapter's documented fallback to the bundle-wide key covers the
 //!   rest.
 //! - `lastValidBlockHeight` is a block height while evidence states carry
-//!   slots. On an unskipped development chain they coincide; this client is
-//!   not mainnet qualification.
+//!   slots, and public clusters skip slots. Every bundle therefore carries
+//!   the view's `block_height` (read before the blockhash), and the adapter
+//!   compares expiry against it, never against the slot.
 //! - Historical balances are not queryable over plain RPC. [`BlockSource::balance`]
 //!   answers only while the node still stands at the checkpoint's slot and
 //!   returns `StaleEvidence` otherwise.
@@ -27,7 +28,7 @@ use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_solana::address::{from_base58, to_base58, Pubkey, TOKEN_PROGRAM_ID};
 use oic_adapter_solana::evidence::{
     last_valid_height_key, mint_key, signed_tx_key, token_account_key, tx_key, MintEvidence, TokenAccountEvidence, TxObservation, COMMITMENT_CONFIRMED,
-    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
+    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_BLOCK_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
     KEY_RECENT_BLOCKHASH, KEY_RENT_TOKEN_ACCOUNT,
 };
 use oic_adapter_solana::message::Transaction;
@@ -43,6 +44,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Chain profile id for a live Solana endpoint.
 pub const CHAIN_PROFILE_ID: &str = "solana-rpc-v1";
+/// Highest transaction version this client asks the node to return. Public
+/// clusters already carry version-1 transactions; with a lower value the node
+/// refuses the whole block or transaction instead of returning it. Discovery
+/// and observation read only `meta` balances, `accountKeys` and
+/// `loadedAddresses`, which every version reports the same way.
+const MAX_TX_VERSION: u64 = 1;
 /// Version string recorded in produced evidence bundles.
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
 
@@ -65,6 +72,8 @@ pub struct SolanaRpcConfig {
     pub finality_depth: u64,
     /// Base fee reported as build evidence; verified against observations later.
     pub lamports_per_signature: u64,
+    /// Must be `true` to connect to Solana mainnet-beta. Off by default.
+    pub mainnet_enabled: bool,
 }
 
 impl SolanaRpcConfig {
@@ -78,6 +87,7 @@ impl SolanaRpcConfig {
             trust_level: EvidenceTrustLevel::SingleProvider,
             finality_depth: 4,
             lamports_per_signature: 5_000,
+            mainnet_enabled: false,
         }
     }
 }
@@ -94,10 +104,12 @@ impl SolanaRpcClient {
     /// Connect and bind to the node's genesis hash, the network identity the
     /// adapter re-checks on every verification. The network id is
     /// `solana-<first 8 base58 chars of the genesis hash>`. Fails with
-    /// `StaleEvidence` when the node does not answer.
+    /// `StaleEvidence` when the node does not answer, and with
+    /// `InvalidRequest` for mainnet-beta while `mainnet_enabled` is off.
     pub fn connect(cfg: SolanaRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let genesis: String = rpc.call("getGenesisHash", json!([]))?;
+        crate::network::require_enabled(crate::network::solana_network_class(&genesis), cfg.mainnet_enabled, "Solana mainnet-beta")?;
         let genesis_hash = from_base58(&genesis)?;
         let network_id = NetworkId::unchecked(format!("solana-{}", &to_base58(&genesis_hash)[..8]));
         Ok(SolanaRpcClient { rpc, cfg, genesis_hash, network_id })
@@ -193,6 +205,10 @@ impl SolanaRpcClient {
     }
 
     fn view_at(&self, c: &'static str) -> OicResult<View> {
+        // Block height first: the blockhash read after it is at least as new,
+        // so the reported height never overstates the view's and expiry is
+        // never claimed early.
+        let block_height: u64 = self.rpc.call("getBlockHeight", json!([{ "commitment": c }]))?;
         let v = self.rpc.call_value("getLatestBlockhash", json!([{ "commitment": c }]))?;
         let slot = v["context"]["slot"]
             .as_u64()
@@ -205,7 +221,7 @@ impl SolanaRpcClient {
         let last_valid = v["value"]["lastValidBlockHeight"]
             .as_u64()
             .ok_or_else(|| OicError::stale_evidence("getLatestBlockhash has no lastValidBlockHeight"))?;
-        Ok(View { slot, blockhash, last_valid, commitment: c })
+        Ok(View { slot, block_height, blockhash, last_valid, commitment: c })
     }
 
     fn base_items(&self, view: &View) -> OicResult<BTreeMap<String, Bytes>> {
@@ -214,6 +230,7 @@ impl SolanaRpcClient {
         items.insert(KEY_GENESIS_HASH.to_string(), Bytes(self.genesis_hash.to_vec()));
         items.insert(KEY_RECENT_BLOCKHASH.to_string(), Bytes(view.blockhash.to_vec()));
         items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), le(view.last_valid));
+        items.insert(KEY_BLOCK_HEIGHT.to_string(), le(view.block_height));
         items.insert(last_valid_height_key(&view.blockhash), le(view.last_valid));
         items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(self.cfg.lamports_per_signature));
         let rent: u64 = self.rpc.call("getMinimumBalanceForRentExemption", json!([TOKEN_ACCOUNT_LEN]))?;
@@ -260,7 +277,7 @@ impl SolanaRpcClient {
         // seen merely at `processed` is not yet evidence.
         let v = self
             .rpc
-            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0, "encoding": "json" }]))?;
+            .call_value("getTransaction", json!([sig, { "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION, "encoding": "json" }]))?;
         if v.is_null() {
             return Ok(None);
         }
@@ -278,7 +295,7 @@ impl SolanaRpcClient {
         // The inclusion block's blockhash anchors the observation.
         let block = self
             .rpc
-            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0 }]))?;
+            .call_value("getBlock", json!([slot, { "transactionDetails": "none", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]))?;
         let blockhash = from_base58(
             block["blockhash"]
                 .as_str()
@@ -304,6 +321,8 @@ impl SolanaRpcClient {
 /// The resolved anchor of one evidence bundle.
 struct View {
     slot: u64,
+    /// Block height read just before the blockhash, so never above the view's.
+    block_height: u64,
     blockhash: [u8; 32],
     last_valid: u64,
     commitment: &'static str,
@@ -436,12 +455,16 @@ impl BlockSource for SolanaRpcClient {
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         let block = self.rpc.call_value(
             "getBlock",
-            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": 0 }]),
+            json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]),
         );
         let block = match block {
             Ok(v) if !v.is_null() => v,
             // A skipped or not-yet-available slot is backfillable history.
-            _ => return Err(OicError::stale_evidence("missing block; backfill required")),
+            Ok(_) => return Err(OicError::stale_evidence("missing block; backfill required")),
+            // Any other node error keeps its reason (still StaleEvidence), so
+            // a refusal such as an unsupported transaction version is visible
+            // instead of looking like a skipped slot forever.
+            Err(e) => return Err(e),
         };
         let blockhash = from_base58(block["blockhash"].as_str().unwrap_or_default())?;
         let parent = from_base58(block["previousBlockhash"].as_str().unwrap_or_default())?;
@@ -675,4 +698,103 @@ fn decode_spl_token_account(data: &[u8]) -> OicResult<TokenAccountEvidence> {
         state: data[108],
         close_authority: coption_pubkey(129),
     })
+}
+
+/// Metaplex Token Metadata program, where most SPL mints keep their symbol.
+const METADATA_PROGRAM: &str = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+
+impl SolanaRpcClient {
+    /// Raw account at `confirmed`: owner program and data, `None` when absent.
+    fn account(&self, key: &Pubkey) -> OicResult<Option<(Pubkey, Vec<u8>)>> {
+        let v = self
+            .rpc
+            .call_value("getAccountInfo", json!([to_base58(key), { "encoding": "base64", "commitment": COMMITMENT_CONFIRMED }]))?;
+        let value = &v["value"];
+        if value.is_null() {
+            return Ok(None);
+        }
+        let owner = from_base58(value["owner"].as_str().ok_or_else(|| OicError::stale_evidence("account has no owner"))?)?;
+        Ok(Some((owner, account_data(value)?)))
+    }
+
+    /// The symbol in the mint's Metaplex metadata account, if it has one:
+    /// key (1), update authority (32), mint (32), then Borsh `name` and
+    /// `symbol` strings (u32 length + bytes).
+    fn metaplex_symbol(&self, mint: &Pubkey) -> OicResult<Option<String>> {
+        let program = from_base58(METADATA_PROGRAM)?;
+        let (pda, _) = oic_adapter_solana::address::find_program_address(&[b"metadata", &program, mint], &program)?;
+        let Some((owner, data)) = self.account(&pda)? else { return Ok(None) };
+        if owner != program || data.len() < 65 || data[33..65] != mint[..] {
+            return Ok(None);
+        }
+        let string_at = |at: usize| -> Option<(&[u8], usize)> {
+            let len = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+            Some((data.get(at + 4..at + 4 + len)?, at + 4 + len))
+        };
+        Ok(string_at(65).and_then(|(_, next)| string_at(next)).and_then(|(symbol, _)| crate::tokens::clean_symbol(symbol)))
+    }
+}
+
+impl crate::tokens::TokenDirectory for SolanaRpcClient {
+    fn token_network(&self) -> NetworkId {
+        self.network_id.clone()
+    }
+
+    /// Reads the mint account itself (not a token account): an SPL Token
+    /// mint is exactly 82 bytes; a Token-2022 mint is 82 bytes, or longer
+    /// with account type 1 at byte 165. Token-2022 mints come back watch
+    /// only.
+    fn token_facts(&self, address: &str) -> OicResult<crate::tokens::TokenFacts> {
+        let mint = from_base58(address.trim()).map_err(|_| OicError::invalid_request("a Solana mint address is 32 bytes of base58"))?;
+        let (program, data) = self.account(&mint)?.ok_or_else(|| OicError::invalid_request(format!("no account at {} on this network", to_base58(&mint))))?;
+        let is_mint = data.len() == MINT_LEN || (program == oic_adapter_solana::address::TOKEN_2022_PROGRAM_ID && data.len() > TOKEN_ACCOUNT_LEN && data[TOKEN_ACCOUNT_LEN] == 1);
+        let (behavior, note) = if program == TOKEN_PROGRAM_ID {
+            (AssetBehaviorProfile::Standard, None)
+        } else if program == oic_adapter_solana::address::TOKEN_2022_PROGRAM_ID {
+            (
+                AssetBehaviorProfile::Nonstandard,
+                Some("Token-2022 mint: extensions such as transfer hooks and transfer fees are not modelled, so it is watch only".to_string()),
+            )
+        } else {
+            return Err(OicError::invalid_request("this account is not owned by the SPL Token or Token-2022 program"));
+        };
+        if !is_mint {
+            return Err(OicError::invalid_request("this account is a token account, not a mint; paste the mint address"));
+        }
+        let parsed = MintData::unpack(&data[..MINT_LEN])?;
+        if !parsed.is_initialized {
+            return Err(OicError::invalid_request("this mint is not initialized"));
+        }
+        Ok(crate::tokens::TokenFacts {
+            network_id: self.network_id.clone(),
+            asset: AssetKind::SplToken { mint: Bytes(mint.to_vec()), token_program: Bytes(program.to_vec()) },
+            decimals: parsed.decimals,
+            symbol: self.metaplex_symbol(&mint)?,
+            behavior,
+            note,
+        })
+    }
+
+    /// SOL in lamports, or the SPL amount in the owner's associated token
+    /// account for the asset's program (zero when that account is absent).
+    fn balance(&self, owner: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        let owner = oic_adapter_solana::address::to_pubkey(owner.as_slice(), "owner")?;
+        match asset {
+            AssetKind::Native => {
+                let v = self.rpc.call_value("getBalance", json!([to_base58(&owner), { "commitment": COMMITMENT_CONFIRMED }]))?;
+                Ok(Amount(u128::from(v["value"].as_u64().ok_or_else(|| OicError::stale_evidence("getBalance has no value"))?)))
+            }
+            AssetKind::SplToken { mint, token_program } => {
+                let mint = oic_adapter_solana::address::to_pubkey(mint.as_slice(), "mint")?;
+                let program = oic_adapter_solana::address::to_pubkey(token_program.as_slice(), "token program")?;
+                let ata = oic_adapter_solana::address::associated_token_address(&owner, &mint, &program)?;
+                let Some((holder, data)) = self.account(&ata)? else { return Ok(Amount::ZERO) };
+                if holder != program || data.len() < 72 || data[0..32] != mint[..] || data[32..64] != owner[..] {
+                    return Err(OicError::stale_evidence(format!("{} is not the owner's token account for this mint", to_base58(&ata))));
+                }
+                Ok(Amount(u128::from(u64::from_le_bytes(data[64..72].try_into().expect("8 bytes")))))
+            }
+            AssetKind::Erc20 { .. } => Err(OicError::scope("an ERC-20 asset is not on a Solana network")),
+        }
+    }
 }

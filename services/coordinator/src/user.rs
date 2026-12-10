@@ -3,7 +3,9 @@
 //!
 //! A super wallet user key `sw-user-key/<scheme>/<root>` signs only when its
 //! user party `sw-user:<root>` co-signs with at least `t` validators.
-//! [`UserSignerEndpoint`] is that party as a [`SignerEndpoint`]: it wraps
+//! [`UserSignerEndpoint`] is that party as a [`SignerEndpoint`] for FROST
+//! Ed25519, and [`Cggmp24UserSignerEndpoint`] for threshold ECDSA (EVM and
+//! Bitcoin P2WPKH). The FROST endpoint wraps
 //! the user's [`FrostEd25519UserSigner`], re-verifies every envelope with
 //! its own [`PolicyVerifier`], asks the user's passkey for an approval of
 //! exactly that session through a [`PasskeyPrompt`], and claims the
@@ -27,6 +29,8 @@
 
 use crate::SignerEndpoint;
 use oic_crypto_provider::{user_session_approval_hash, OneTimeStateLedger, PeerMessage, ProtocolStep, UserParty};
+use oic_crypto_provider_cggmp24_secp256k1::user_share::Cggmp24UserSigner;
+use oic_crypto_provider_cggmp24_secp256k1::wire as cggmp24_wire;
 use oic_crypto_provider_frost_ed25519::user_share::{FrostEd25519UserSigner, UserApproval};
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
@@ -71,6 +75,45 @@ pub trait PasskeyPrompt: Send + Sync {
     /// bytes, or an error when the user declines or cannot be reached.
     fn approve(&self, request: &UserApprovalRequest) -> OicResult<Bytes>;
 }
+
+/// What the user side derives itself from a re-verified envelope.
+struct UserSession {
+    network_key_id: KeyId,
+    party: UserParty,
+    payload: NativeSigningPayload,
+    /// The validator part of the signing set, in envelope order.
+    validators: Vec<ParticipantId>,
+}
+
+/// The user side's own checks on an envelope, for either backend: the
+/// signer's checks 1 to 7 with `verifier` must `Allow` it, it must be for
+/// `me`'s user key, carry exactly one payload for it, and hold the user
+/// party once in its participant set.
+fn check_user_session(verifier: &PolicyVerifier, me: &ParticipantId, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<UserSession> {
+    let body = &envelope.body;
+    let evaluation = verifier.evaluate(body, materials, now)?;
+    if !matches!(evaluation.decision, Decision::Allow { .. }) {
+        return Err(OicError::policy_denied("the user's own policy check does not allow this envelope"));
+    }
+    let (network_key_id, party) =
+        user_party(body, &materials.key, &evaluation.verified)?.ok_or_else(|| OicError::scope("the envelope is not for a super wallet user key"))?;
+    if party.participant != *me {
+        return Err(OicError::scope("the envelope is for another user's key"));
+    }
+    let payload = match evaluation.verified.signing_payloads.iter().filter(|p| p.required_key_id == body.key_id).collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        _ => return Err(OicError::unsupported("the user co-signs exactly one payload per session")),
+    };
+    let validators: Vec<ParticipantId> = body.participant_set.iter().filter(|p| **p != party.participant).cloned().collect();
+    if validators.len() + 1 != body.participant_set.len() {
+        return Err(OicError::scope("the participant set lacks the user party"));
+    }
+    Ok(UserSession { network_key_id, party, payload, validators })
+}
+
+/// Share-round messages a cggmp24 user endpoint holds per session: one
+/// round-3 broadcast from each validator (at most 16 parties).
+const MAX_BUFFERED_USER_MESSAGES: usize = 16;
 
 struct UserSessionState {
     /// Share-round messages held until release.
@@ -117,23 +160,7 @@ impl UserSignerEndpoint {
 
     fn start(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<PeerMessage> {
         let body = &envelope.body;
-        let evaluation = self.verifier.evaluate(body, materials, now)?;
-        if !matches!(evaluation.decision, Decision::Allow { .. }) {
-            return Err(OicError::policy_denied("the user's own policy check does not allow this envelope"));
-        }
-        let (network_key_id, party) =
-            user_party(body, &materials.key, &evaluation.verified)?.ok_or_else(|| OicError::scope("the envelope is not for a super wallet user key"))?;
-        if party.participant != *self.signer.participant() {
-            return Err(OicError::scope("the envelope is for another user's key"));
-        }
-        let payload = match evaluation.verified.signing_payloads.iter().filter(|p| p.required_key_id == body.key_id).collect::<Vec<_>>().as_slice() {
-            [one] => (*one).clone(),
-            _ => return Err(OicError::unsupported("the user co-signs exactly one payload per session")),
-        };
-        let validators: Vec<ParticipantId> = body.participant_set.iter().filter(|p| **p != party.participant).cloned().collect();
-        if validators.len() + 1 != body.participant_set.len() {
-            return Err(OicError::scope("the participant set lacks the user party"));
-        }
+        let UserSession { network_key_id, party, payload, validators } = check_user_session(&self.verifier, self.signer.participant(), envelope, materials, now)?;
         let approval = match &self.prompt {
             None => None,
             Some(prompt) => {
@@ -184,6 +211,109 @@ impl SignerEndpoint for UserSignerEndpoint {
         let state = sessions.get_mut(session_id).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("unknown session {session_id}")))?;
         if message.round >= 2 && !state.released {
             if state.buffered.len() >= 4 {
+                return Err(OicError::invalid_request("too many buffered share-round messages for this session"));
+            }
+            state.buffered.push(message.clone());
+            return Ok(ProtocolStep::Waiting);
+        }
+        self.signer.advance(session_id, message, self.ledger.as_ref())
+    }
+
+    fn release(&self, session_id: &SigningSessionId, _release_receipt: &AuthorityReceipt, _now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        let buffered = {
+            let mut sessions = self.sessions.lock();
+            let state = sessions.get_mut(session_id).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("unknown session {session_id}")))?;
+            if state.released {
+                return Err(OicError::new(ErrorCode::Conflict, "session already released"));
+            }
+            state.released = true;
+            std::mem::take(&mut state.buffered)
+        };
+        buffered.iter().map(|m| self.signer.advance(session_id, m, self.ledger.as_ref())).collect()
+    }
+
+    fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.signer.aggregate(session_id, shares)
+    }
+
+    fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+        if let Some(state) = self.sessions.lock().get_mut(session_id) {
+            state.buffered.clear();
+            state.released = true;
+        }
+        self.signer.abort(session_id)
+    }
+}
+
+/// The user party of threshold ECDSA (cggmp24) super wallet sessions as a
+/// [`SignerEndpoint`] (not audited; never use with real funds).
+///
+/// Use: build it with [`Cggmp24UserSignerEndpoint::new`] from the user's
+/// [`Cggmp24UserSigner`] (with its identity key set, the validators'
+/// identities pinned and the per-user aux generation done) and give it to
+/// `SigningCoordinator::new` next to the validators' endpoints; put
+/// `sw-user:<root>` and exactly `t` validators in the job's participant set.
+/// Per session it:
+///
+/// 1. re-runs the signer's checks 1 to 7 on the envelope with its own
+///    `verifier` and requires `Allow`;
+/// 2. derives the user party itself (replay slot from its adapter's resource
+///    claims, operation from the envelope) and starts
+///    [`Cggmp24UserSigner::start_session`] with the envelope's participant
+///    set, returning the user's first round messages;
+/// 3. advances every earlier round as messages arrive, and holds the
+///    share-producing round-3 messages until [`SignerEndpoint::release`];
+///    the user signer then claims `(slot, operation)` in `ledger` before its
+///    partial signature leaves.
+///
+/// There is no passkey step for ECDSA yet (see
+/// `docs/super-wallet-ecdsa-user-share.md`). It does not check the
+/// authority's release receipt: the validators do, and the user's share
+/// alone signs nothing. Its generation is always 0.
+///
+/// Verify: `cargo test --locked -p oic-service-coordinator --test user_share_ecdsa`
+pub struct Cggmp24UserSignerEndpoint {
+    signer: Cggmp24UserSigner,
+    verifier: PolicyVerifier,
+    ledger: Arc<dyn OneTimeStateLedger>,
+    sessions: Mutex<BTreeMap<SigningSessionId, UserSessionState>>,
+}
+
+impl Cggmp24UserSignerEndpoint {
+    /// `ledger` is the user's own one-time ledger (for example a fenced
+    /// `oic_one_time_state_ledger::FileLedger` on the user's device), never
+    /// a validator's.
+    pub fn new(signer: Cggmp24UserSigner, verifier: PolicyVerifier, ledger: Arc<dyn OneTimeStateLedger>) -> Self {
+        Cggmp24UserSignerEndpoint { signer, verifier, ledger, sessions: Mutex::new(BTreeMap::new()) }
+    }
+}
+
+impl SignerEndpoint for Cggmp24UserSignerEndpoint {
+    fn participant_id(&self) -> ParticipantId {
+        self.signer.participant().clone()
+    }
+
+    fn generation(&self) -> Epoch {
+        Epoch(0)
+    }
+
+    fn open_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+        let body = &envelope.body;
+        let id = &body.signer_session_id;
+        if self.sessions.lock().contains_key(id) {
+            return Err(OicError::new(ErrorCode::Conflict, format!("session {id} was already opened")));
+        }
+        let checked = check_user_session(&self.verifier, self.signer.participant(), envelope, materials, now)?;
+        let step = self.signer.start_session(id, &checked.payload, &body.participant_set, &checked.party.nonce_slot, &checked.party.operation)?;
+        self.sessions.lock().insert(id.clone(), UserSessionState { buffered: Vec::new(), released: false });
+        Ok(step)
+    }
+
+    fn receive(&self, session_id: &SigningSessionId, message: &PeerMessage) -> OicResult<ProtocolStep> {
+        let mut sessions = self.sessions.lock();
+        let state = sessions.get_mut(session_id).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("unknown session {session_id}")))?;
+        if message.round >= cggmp24_wire::ROUND_3 && !state.released {
+            if state.buffered.len() >= MAX_BUFFERED_USER_MESSAGES {
                 return Err(OicError::invalid_request("too many buffered share-round messages for this session"));
             }
             state.buffered.push(message.clone());

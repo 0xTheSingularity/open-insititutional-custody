@@ -24,6 +24,16 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 import { capabilities, roles, type Capability, type Role } from "./roles";
+import {
+  migratePasskeys,
+  passkeyCounts,
+  passkeyOptions,
+  PasskeyError,
+  registerPasskey,
+  relyingParty,
+  revokePasskeys,
+  verifyPasskey,
+} from "./passkeys";
 export { capabilities, roleLabels, roles, type Capability, type Role } from "./roles";
 
 /** The signed-in person as every route handler sees them. */
@@ -75,6 +85,8 @@ export function migrateAuth(db: DatabaseSync, directory: string) {
   CREATE TABLE IF NOT EXISTS console_audit (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
     actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, detail TEXT NOT NULL);`);
+  migratePasskeys(db);
+  migrateAuditChain(db);
   const users = db.prepare("SELECT COUNT(*) AS n FROM users").get() as {
     n: number;
   };
@@ -83,7 +95,63 @@ export function migrateAuth(db: DatabaseSync, directory: string) {
     writeFileSync(file, `${token()}\n`, { mode: 0o600, flag: "wx" });
 }
 
-/** Append one console audit record. Never pass secrets or passwords in `detail`. */
+/** One console audit record as stored, with its place in the hash chain. */
+export type AuditRecord = {
+  sequence: number;
+  at: number;
+  actor: string;
+  action: string;
+  subject: string;
+  detail: string;
+  prev_hash: string;
+  hash: string;
+};
+
+const GENESIS = "0".repeat(64);
+
+/** `sha256(prev_hash || "\n" || JSON [sequence, at, actor, action, subject, detail])` in hex. */
+export function auditHash(record: Omit<AuditRecord, "hash">): string {
+  return digest(
+    `${record.prev_hash}\n${JSON.stringify([record.sequence, record.at, record.actor, record.action, record.subject, record.detail])}`,
+  );
+}
+
+/**
+ * Make `console_audit` an append-only hash chain: add the `prev_hash` and
+ * `hash` columns, chain any records written before they existed, then add
+ * triggers that abort every UPDATE and DELETE. Runs on every store open.
+ */
+function migrateAuditChain(db: DatabaseSync) {
+  // One transaction: an upgrade interrupted mid-backfill rolls back whole,
+  // so the next open retries it instead of locking null hashes in place.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const columns = (db.prepare("PRAGMA table_info(console_audit)").all() as { name: string }[]).map((c) => c.name);
+    if (!columns.includes("hash")) {
+      db.exec("ALTER TABLE console_audit ADD COLUMN prev_hash TEXT; ALTER TABLE console_audit ADD COLUMN hash TEXT;");
+      let prev = GENESIS;
+      for (const row of db.prepare("SELECT sequence, at, actor, action, subject, detail FROM console_audit ORDER BY sequence").all() as Omit<AuditRecord, "prev_hash" | "hash">[]) {
+        const hash = auditHash({ ...row, prev_hash: prev });
+        db.prepare("UPDATE console_audit SET prev_hash = ?, hash = ? WHERE sequence = ?").run(prev, hash, row.sequence);
+        prev = hash;
+      }
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS console_audit_append_only_update BEFORE UPDATE ON console_audit
+        BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS console_audit_append_only_delete BEFORE DELETE ON console_audit
+        BEGIN SELECT RAISE(ABORT, 'console audit log is append-only'); END;`);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * Append one console audit record to the hash chain. Never pass secrets or
+ * passwords in `detail`. Records cannot be changed or deleted afterwards;
+ * {@link verifyAuditChain} detects any edit made outside SQLite's triggers.
+ */
 export function audit(
   db: DatabaseSync,
   actor: string,
@@ -91,9 +159,29 @@ export function audit(
   subject: string,
   detail = "",
 ) {
+  const last = db.prepare("SELECT sequence, hash FROM console_audit ORDER BY sequence DESC LIMIT 1").get() as
+    | { sequence: number; hash: string }
+    | undefined;
+  const record = { sequence: (last?.sequence ?? 0) + 1, at: now(), actor, action, subject, detail, prev_hash: last?.hash ?? GENESIS };
   db.prepare(
-    "INSERT INTO console_audit (at, actor, action, subject, detail) VALUES (?, ?, ?, ?, ?)",
-  ).run(now(), actor, action, subject, detail);
+    "INSERT INTO console_audit (sequence, at, actor, action, subject, detail, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(record.sequence, record.at, actor, action, subject, detail, record.prev_hash, auditHash(record));
+}
+
+/**
+ * Recompute the whole chain. Returns `{ ok: true, records, head }` or the
+ * first sequence whose link or hash does not match.
+ */
+export function verifyAuditChain(db: DatabaseSync): { ok: boolean; records: number; head: string; broken_at: number | null } {
+  let prev = GENESIS;
+  let records = 0;
+  for (const row of db.prepare("SELECT * FROM console_audit ORDER BY sequence").all() as AuditRecord[]) {
+    if (row.prev_hash !== prev || row.hash !== auditHash(row))
+      return { ok: false, records, head: prev, broken_at: row.sequence };
+    prev = row.hash;
+    records += 1;
+  }
+  return { ok: true, records, head: prev, broken_at: null };
 }
 
 function hashPassword(password: string): string {
@@ -384,6 +472,193 @@ export function login(
   return { session: startSession(db, row.user_id) };
 }
 
+/**
+ * Passkey sign-in, step 1: a one-time challenge for `username` plus that
+ * person's active passkey IDs. Unknown or inactive usernames get a challenge
+ * with no IDs, so the reply does not reveal who exists.
+ */
+export function passkeyLoginOptions(db: DatabaseSync, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const username = typeof body.username === "string" ? body.username : "";
+  const row = db.prepare("SELECT user_id FROM users WHERE username = ? AND status = 'active'").get(username) as
+    | { user_id: string }
+    | undefined;
+  return {
+    ...passkeyOptions(db, `login:${username}`, row?.user_id ?? null),
+    rp_id: relyingParty(env).id,
+  };
+}
+
+/**
+ * Passkey sign-in, step 2: verify the assertion for `username` and open an
+ * 8-hour session. Shares the password lockout: five failures lock the
+ * account for 15 minutes. Offboarded (disabled) members' passkeys are
+ * revoked, so they are refused. Runs in autocommit, like {@link login}, so
+ * a refused attempt still counts and still uses up its challenge.
+ */
+export function passkeyLogin(db: DatabaseSync, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env): { session: string } {
+  const username = typeof body.username === "string" ? body.username : "";
+  const row = db
+    .prepare("SELECT user_id, status, failed_logins, locked_until FROM users WHERE username = ?")
+    .get(username) as { user_id: string; status: string; failed_logins: number; locked_until: number } | undefined;
+  if (row && row.locked_until > now())
+    throw new AuthError(429, "Too many failed sign-ins. Wait 15 minutes or ask a security administrator.");
+  try {
+    if (!row || row.status !== "active") throw new PasskeyError(401, "That passkey is not registered to this account.");
+    verifyPasskey(db, `login:${username}`, row.user_id, (body.credential ?? {}) as Record<string, unknown>, env);
+  } catch (error) {
+    if (!(error instanceof PasskeyError)) throw error;
+    if (row) {
+      const failures = row.failed_logins + 1;
+      db.prepare("UPDATE users SET failed_logins = ?, locked_until = ? WHERE user_id = ?").run(
+        failures >= MAX_FAILURES ? 0 : failures,
+        failures >= MAX_FAILURES ? now() + LOCK_SECONDS : 0,
+        row.user_id,
+      );
+      audit(db, username, "identity.passkey_login_failed", row.user_id, error.message);
+    }
+    throw new AuthError(error.status === 422 ? 422 : 401, error.message);
+  }
+  db.prepare("UPDATE users SET failed_logins = 0, locked_until = 0 WHERE user_id = ?").run(row.user_id);
+  audit(db, username, "identity.passkey_login", row.user_id);
+  return { session: startSession(db, row.user_id) };
+}
+
+function invitation(db: DatabaseSync, body: Record<string, unknown>) {
+  const username = checkUsername(body.username);
+  const code = typeof body.invite_code === "string" ? body.invite_code : "";
+  const row = db
+    .prepare(
+      "SELECT user_id, display_name, invite_hash, invite_expires_at FROM users WHERE username = ? AND status = 'invited'",
+    )
+    .get(username) as
+    | { user_id: string; display_name: string; invite_hash: string; invite_expires_at: number }
+    | undefined;
+  if (
+    !row ||
+    row.invite_expires_at <= now() ||
+    !timingSafeEqual(Buffer.from(row.invite_hash), Buffer.from(digest(code)))
+  )
+    throw new AuthError(403, "This invitation is not valid. Ask a security administrator for a new one.");
+  return { ...row, username };
+}
+
+/** WebAuthn `create` options for registering a passkey to `user_id`. */
+function registrationOptions(db: DatabaseSync, purpose: string, user: { user_id: string; username: string; display_name: string }, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const rp = relyingParty(env);
+  return {
+    ...passkeyOptions(db, purpose, user.user_id),
+    rp: { id: rp.id, name: rp.name },
+    user: { id: Buffer.from(user.user_id).toString("base64url"), name: user.username, display_name: user.display_name },
+  };
+}
+
+/**
+ * Accept an invitation with a passkey, step 1: check the username and code
+ * (without using it up) and return `create` options.
+ */
+export function passkeyEnrollOptions(db: DatabaseSync, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const invited = invitation(db, body);
+  return registrationOptions(db, `enroll:${invited.user_id}`, invited, env);
+}
+
+/**
+ * Accept an invitation with a passkey, step 2: register the passkey,
+ * activate the account without a password and open a session. The
+ * invitation code is used up.
+ */
+export function passkeyEnroll(db: DatabaseSync, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env): { session: string } {
+  const invited = invitation(db, body);
+  try {
+    registerPasskey(db, invited.user_id, `enroll:${invited.user_id}`, (body.credential ?? {}) as Record<string, unknown>, "Enrollment passkey", env);
+  } catch (error) {
+    if (error instanceof PasskeyError) throw new AuthError(error.status, error.message);
+    throw error;
+  }
+  db.prepare(
+    "UPDATE users SET status = 'active', invite_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE user_id = ?",
+  ).run(now(), invited.user_id);
+  audit(db, invited.username, "people.enroll_passkey", invited.user_id);
+  return { session: startSession(db, invited.user_id) };
+}
+
+/**
+ * Add a passkey to your own account, step 1: `create` options plus the proof
+ * step 2 needs. A person who already has a passkey must sign `proof.options`
+ * with one of them; a person without one (the bootstrap admin) must type
+ * their password. A stolen session alone cannot add a key.
+ */
+export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const proof = (passkeyCounts(db).get(actor.user_id) ?? 0) > 0
+    ? { kind: "passkey" as const, options: stepUpOptions(db, actor, "passkey-add", env) }
+    : { kind: "password" as const };
+  return { ...registrationOptions(db, `register:${actor.user_id}`, actor, env), proof };
+}
+
+/**
+ * Add a passkey to your own account, step 2: check the proof (`assertion`
+ * from an existing passkey, or `password` when there is none), then
+ * register `credential`. Refuses (403) a missing or wrong proof; wrong
+ * passwords count toward the sign-in lockout (429 while locked). Call it
+ * outside a transaction.
+ */
+export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const label = typeof body.label === "string" && body.label.trim() ? checkDisplayName(body.label) : "Passkey";
+  if ((passkeyCounts(db).get(actor.user_id) ?? 0) > 0) {
+    if (!body.assertion) throw new AuthError(403, "Confirm with one of your passkeys before adding another.");
+    stepUp(db, actor, "passkey-add", body.assertion, env);
+  } else {
+    // The same lockout as sign-in: a stolen session cannot guess the
+    // password here without limit.
+    const row = db.prepare("SELECT password_hash, failed_logins, locked_until FROM users WHERE user_id = ?").get(actor.user_id) as
+      | { password_hash: string | null; failed_logins: number; locked_until: number }
+      | undefined;
+    if (!row) throw new AuthError(403, "Confirm with your password before adding your first passkey.");
+    if (row.locked_until > now()) throw new AuthError(429, "Too many attempts. Try again later.");
+    if (typeof body.password !== "string" || !passwordMatches(body.password, row.password_hash)) {
+      const failures = row.failed_logins + 1;
+      db.prepare("UPDATE users SET failed_logins = ?, locked_until = ? WHERE user_id = ?").run(
+        failures >= MAX_FAILURES ? 0 : failures,
+        failures >= MAX_FAILURES ? now() + LOCK_SECONDS : 0,
+        actor.user_id,
+      );
+      throw new AuthError(403, "Confirm with your password before adding your first passkey.");
+    }
+    db.prepare("UPDATE users SET failed_logins = 0, locked_until = 0 WHERE user_id = ?").run(actor.user_id);
+  }
+  // The proof above runs in autocommit so a refused guess still counts;
+  // the registration and its audit record commit together.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = registerPasskey(db, actor.user_id, `register:${actor.user_id}`, (body.credential ?? {}) as Record<string, unknown>, label, env);
+    audit(db, actor.username, "identity.passkey_add", actor.user_id, label);
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    if (error instanceof PasskeyError) throw new AuthError(error.status, error.message);
+    throw error;
+  }
+}
+
+/**
+ * Step-up: verify a fresh passkey assertion from `actor` for one action,
+ * such as approving an admin-role change. The challenge must come from
+ * {@link stepUpOptions} with the same `action`.
+ */
+export function stepUp(db: DatabaseSync, actor: Principal, action: string, credential: unknown, env: Readonly<Record<string, string | undefined>> = process.env) {
+  try {
+    verifyPasskey(db, `step-up:${action}:${actor.user_id}`, actor.user_id, (credential ?? {}) as Record<string, unknown>, env);
+  } catch (error) {
+    if (error instanceof PasskeyError) throw new AuthError(error.status === 422 ? 422 : 403, error.message);
+    throw error;
+  }
+}
+
+/** Step-up, step 1: a challenge for `action` and the actor's passkey IDs. */
+export function stepUpOptions(db: DatabaseSync, actor: Principal, action: string, env: Readonly<Record<string, string | undefined>> = process.env) {
+  return { ...passkeyOptions(db, `step-up:${action}:${actor.user_id}`, actor.user_id), rp_id: relyingParty(env).id };
+}
+
 /** Revoke the request's own session. A missing session is not an error. */
 export function logout(db: DatabaseSync, request: Request) {
   const value = cookieValue(request);
@@ -411,6 +686,11 @@ export function invite(
   const code = token();
   const expires_at = now() + INVITE_SECONDS;
   const held = checkRoles(body.roles);
+  if (held.includes("security_admin") && activeAdministrators(db) > 1)
+    throw new AuthError(
+      422,
+      "Invite the person with another role, then propose Admin for them; granting Admin needs an admin quorum.",
+    );
   db.prepare(
     `INSERT INTO users (user_id, username, display_name, roles, vaults, status, invite_hash, invite_expires_at, created_by, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'invited', ?, ?, ?, ?, ?)`,
@@ -473,6 +753,8 @@ export type PersonView = {
   status: "invited" | "active" | "disabled";
   invite_expires_at: number | null;
   active_sessions: number;
+  /** Active (not revoked) sign-in passkeys. */
+  passkeys: number;
   locked_until: number;
   created_by: string | null;
   created_at: number;
@@ -489,12 +771,14 @@ export function listPeople(db: DatabaseSync, actor: Principal): PersonView[] {
               (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.user_id AND s.revoked_at IS NULL AND s.expires_at > ?) AS active_sessions
        FROM users u ORDER BY u.created_at, u.username`,
     )
-    .all(now()) as (Omit<PersonView, "roles" | "vaults"> & {
+    .all(now()) as (Omit<PersonView, "roles" | "vaults" | "passkeys"> & {
     roles: string;
     vaults: string;
   })[];
+  const passkeys = passkeyCounts(db);
   return rows.map((row) => ({
     ...row,
+    passkeys: passkeys.get(row.user_id) ?? 0,
     roles: JSON.parse(row.roles) as Role[],
     vaults: JSON.parse(row.vaults) as string[],
   }));
@@ -510,6 +794,7 @@ export function updatePerson(
   actor: Principal,
   userId: string,
   body: Record<string, unknown>,
+  approvedChange?: string,
 ) {
   requireCapability(actor, "people.manage");
   if (userId === actor.user_id)
@@ -523,6 +808,16 @@ export function updatePerson(
     .prepare("SELECT roles, status FROM users WHERE user_id = ?")
     .get(userId) as { roles: string; status: string } | undefined;
   if (!row) throw new AuthError(422, "No such person.");
+  // Granting or removing Admin goes through an admin quorum
+  // (`admin-changes.ts`); only an applied change may pass it here.
+  if (
+    !approvedChange &&
+    (JSON.parse(row.roles) as Role[]).includes("security_admin") !== held.includes("security_admin")
+  )
+    throw new AuthError(
+      409,
+      "Granting or removing Admin needs an admin quorum. Propose the change instead.",
+    );
   if (
     row.status === "active" &&
     (JSON.parse(row.roles) as Role[]).includes("security_admin") &&
@@ -541,11 +836,12 @@ export function updatePerson(
     actor.username,
     "people.update",
     userId,
-    `roles=${held.join(",")} vaults=${vaults.join(",")}`,
+    `roles=${held.join(",")} vaults=${vaults.join(",")}${approvedChange ? ` quorum=${approvedChange}` : ""}`,
   );
 }
 
-function activeAdministrators(db: DatabaseSync): number {
+/** Active people holding `security_admin`. */
+export function activeAdministrators(db: DatabaseSync): number {
   return (
     db
       .prepare("SELECT roles FROM users WHERE status = 'active'")
@@ -556,17 +852,22 @@ function activeAdministrators(db: DatabaseSync): number {
 }
 
 /**
- * Revoke every session of a person; with `disable`, also block future
- * sign-in. Requires `people.manage`. Refuses (403) disabling yourself and
- * (409) disabling the last active security administrator. Revoking console
- * sessions does not revoke approval, administrative, API or MPC authority.
+ * Revoke every session of a person; with `disable` (offboarding), also
+ * block future sign-in and revoke every console passkey, so the member's
+ * passkey is refused from then on. Requires `people.manage`. Refuses (403)
+ * disabling yourself and (409) disabling the last active security
+ * administrator. The member's custody approval credential is retired
+ * separately by the custody admin quorum (`CredentialChange` with no
+ * credential), which makes the authority refuse their approval passkey.
+ *
+ * Verify: `npm test -- --test-name-pattern "offboarded member"` in `apps/console`.
  */
 export function offboardLogin(
   db: DatabaseSync,
   actor: Principal,
   userId: string,
   disable: boolean,
-): { sessions_revoked: number } {
+): { sessions_revoked: number; passkeys_revoked: number } {
   requireCapability(actor, "people.manage");
   const row = db
     .prepare("SELECT roles, status FROM users WHERE user_id = ?")
@@ -589,33 +890,80 @@ export function offboardLogin(
       "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
     )
     .run(now(), userId);
-  if (disable)
+  let passkeys = 0;
+  if (disable) {
     db.prepare(
       "UPDATE users SET status = 'disabled', invite_hash = NULL, updated_at = ? WHERE user_id = ?",
     ).run(now(), userId);
+    passkeys = revokePasskeys(db, userId);
+  }
   audit(
     db,
     actor.username,
     disable ? "people.disable" : "people.revoke_sessions",
     userId,
-    `${Number(result.changes)} sessions`,
+    `${Number(result.changes)} sessions${disable ? `, ${passkeys} passkeys revoked` : ""}`,
   );
-  return { sessions_revoked: Number(result.changes) };
+  return { sessions_revoked: Number(result.changes), passkeys_revoked: passkeys };
 }
 
-/** The latest console audit records, newest first. Requires `admin.read`. */
-export function auditLog(db: DatabaseSync, actor: Principal, limit = 200) {
-  requireCapability(actor, "admin.read");
+/** Filters for {@link auditLog} and {@link exportAudit}; each is optional. */
+export type AuditFilter = { actor?: string; action?: string; since?: number };
+
+function auditRows(db: DatabaseSync, filter: AuditFilter, limit: number): AuditRecord[] {
+  const since = Number.isSafeInteger(filter.since) ? (filter.since as number) : 0;
   return db
     .prepare(
-      "SELECT sequence, at, actor, action, subject, detail FROM console_audit ORDER BY sequence DESC LIMIT ?",
+      `SELECT sequence, at, actor, action, subject, detail, prev_hash, hash FROM console_audit
+       WHERE (? = '' OR actor = ?) AND (? = '' OR action = ? OR action LIKE ? || '.%') AND at >= ?
+       ORDER BY sequence DESC LIMIT ?`,
     )
-    .all(limit) as {
-    sequence: number;
-    at: number;
-    actor: string;
-    action: string;
-    subject: string;
-    detail: string;
-  }[];
+    .all(filter.actor ?? "", filter.actor ?? "", filter.action ?? "", filter.action ?? "", filter.action ?? "", since, limit) as AuditRecord[];
+}
+
+/**
+ * The latest console audit records, newest first, with the chain check.
+ * Requires `admin.read`. `action` matches an exact action or a prefix such
+ * as `people` (every `people.*` action).
+ */
+export function auditLog(db: DatabaseSync, actor: Principal, limit = 200, filter: AuditFilter = {}) {
+  requireCapability(actor, "admin.read");
+  return { records: auditRows(db, filter, limit), chain: verifyAuditChain(db) };
+}
+
+/**
+ * Export matching audit records, oldest first, as JSON (records plus the
+ * chain check and head hash) or CSV (one row per record with its hashes).
+ * Requires `admin.read`. Anyone can re-check the export: each `hash` is
+ * {@link auditHash} of the record and the previous record's `hash`.
+ */
+export function exportAudit(db: DatabaseSync, actor: Principal, format: "json" | "csv", filter: AuditFilter = {}) {
+  requireCapability(actor, "admin.read");
+  const records = auditRows(db, filter, 1_000_000).reverse();
+  const chain = verifyAuditChain(db);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  if (format === "json")
+    return {
+      text: `${JSON.stringify({ kind: "oic-console-audit", exported_at: now(), exported_by: actor.username, filter, chain, records }, null, 2)}\n`,
+      content_type: "application/json",
+      filename: `console-audit-${stamp}.json`,
+      records: records.length,
+    };
+  const cell = (value: string | number) => {
+    const text = String(value);
+    // Quote every field; prefix a quote to text a spreadsheet would run as a formula.
+    return `"${(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text).replace(/"/g, '""')}"`;
+  };
+  const lines = [
+    ["sequence", "at_iso", "actor", "action", "subject", "detail", "prev_hash", "hash"].map(cell).join(","),
+    ...records.map((r) =>
+      [r.sequence, new Date(r.at * 1000).toISOString(), r.actor, r.action, r.subject, r.detail, r.prev_hash, r.hash].map(cell).join(","),
+    ),
+  ];
+  return {
+    text: `${lines.join("\r\n")}\r\n`,
+    content_type: "text/csv; charset=utf-8",
+    filename: `console-audit-${stamp}.csv`,
+    records: records.length,
+  };
 }

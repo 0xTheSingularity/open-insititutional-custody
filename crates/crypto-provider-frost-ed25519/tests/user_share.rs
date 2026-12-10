@@ -11,9 +11,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use frost_ed25519 as frost;
+use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::*;
 use oic_crypto_provider_frost_ed25519::user_share::*;
 use oic_crypto_provider_frost_ed25519::*;
+use oic_crypto_provider_frost_ed25519::suite::point_from_bytes;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
 use p256::ecdsa::signature::Signer as _;
@@ -642,9 +644,12 @@ fn wallet_secret(seed: u8) -> (ShareSecret, String) {
 
 fn bs58_encode(pk: &[u8; 32]) -> String {
     // Independent base58 (Bitcoin alphabet) for the test.
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    base58(b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", pk)
+}
+
+fn base58(alphabet: &[u8], bytes: &[u8]) -> String {
     let mut digits: Vec<u8> = Vec::new();
-    for &byte in pk {
+    for &byte in bytes {
         let mut carry = byte as u32;
         for d in digits.iter_mut() {
             carry += (*d as u32) << 8;
@@ -656,8 +661,8 @@ fn bs58_encode(pk: &[u8; 32]) -> String {
             carry /= 58;
         }
     }
-    let zeros = pk.iter().take_while(|b| **b == 0).count();
-    std::iter::repeat_n(b'1', zeros).chain(digits.iter().rev().map(|d| ALPHABET[*d as usize])).map(char::from).collect()
+    let zeros = bytes.iter().take_while(|b| **b == 0).count();
+    std::iter::repeat_n(alphabet[0], zeros).chain(digits.iter().rev().map(|d| alphabet[*d as usize])).map(char::from).collect()
 }
 
 #[test]
@@ -1492,6 +1497,77 @@ fn ac1_same_share_secret_yields_an_identical_solana_address() {
     assert_ne!(EdwardsPoint::mul_base(&other) + x_net + EdwardsPoint::mul_base(&tau), x_u);
 }
 
+/// How to check AC1 on another Ed25519 chain: the same share secret,
+/// derived again, signs for the address that the chain's adapter derives
+/// from `X_u`, and that address matches one this test derives from `X_u`
+/// on its own (`expected` returns the raw address and its display form).
+/// Not audited; never use with real funds.
+/// Verify: cargo test --locked -p oic-crypto-provider-frost-ed25519 --test user_share ac1_
+fn ac1_same_share_secret_yields_one_address_on<A: ChainAdapter>(adapter: A, expected: fn(&[u8; 32]) -> (Vec<u8>, String)) {
+    let (vs, dkg) = network(3, 2);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let (first, _) = wallet_secret(11);
+    let (again, _) = wallet_secret(11);
+    let k2 = UserShareKey::derive(&root(), &again).unwrap();
+    let view = enroll(&all, &UserShareKey::derive(&root(), &first).unwrap());
+
+    // Independent: X_u = a_u*G + X_net + tau_u*G.
+    let a = share_scalar(first.as_bytes());
+    let tau = h_c("SW/tweak/v1", &[root().as_bytes()]);
+    let x_net = point(dkg.descriptor.public_key.bytes.as_slice());
+    let x_u = (EdwardsPoint::mul_base(&a) + x_net + EdwardsPoint::mul_base(&tau)).compress().to_bytes();
+    assert_eq!(view.address_key.as_slice(), x_u);
+    let (raw, display) = expected(&x_u);
+    for v in &all {
+        let key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: v.user_view(&net(), &root()).unwrap().address_key };
+        let (got_raw, got_display) = adapter.derive_address(&key).unwrap();
+        assert_eq!((got_raw.0, got_display), (raw.clone(), display.clone()));
+    }
+    // The re-derived share signs for that address.
+    let mut ledgers = Ledgers::new();
+    let out = sign(&all[..2], Some(&signer(k2, &view, 1)), "again", b"m", &slot(0), &mut ledgers).unwrap();
+    assert!(dalek_verify(&x_u, b"m", &out.signature));
+    // The network key alone has another address.
+    let x_net_key = PublicKey { scheme: SchemeId::Ed25519Pure, bytes: dkg.descriptor.public_key.bytes.clone() };
+    assert_ne!(adapter.derive_address(&x_net_key).unwrap().1, display);
+}
+
+fn hex_0x(bytes: &[u8]) -> String {
+    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_aptos_address() {
+    // Aptos: SHA3-256(public key || 0x00), the Ed25519 authentication key.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_aptos::AptosAdapter, |x_u| {
+        let a = sha3::Sha3_256::digest([x_u.as_slice(), &[0x00]].concat()).to_vec();
+        let display = hex_0x(&a);
+        (a, display)
+    });
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_sui_address() {
+    // Sui: BLAKE2b-256(0x00 || public key), 0x00 being the Ed25519 flag.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_sui::SuiAdapter, |x_u| {
+        let a = blake2::Blake2b::<blake2::digest::consts::U32>::digest([&[0x00], x_u.as_slice()].concat()).to_vec();
+        let display = hex_0x(&a);
+        (a, display)
+    });
+}
+
+#[test]
+fn ac1_same_share_secret_yields_an_identical_xrpl_address() {
+    // XRPL: account id RIPEMD-160(SHA-256(0xED || public key)); the classic
+    // address is base58check (Ripple alphabet) of 0x00 || id.
+    ac1_same_share_secret_yields_one_address_on(oic_adapter_xrpl::XrplAdapter, |x_u| {
+        let id = ripemd::Ripemd160::digest(Sha256::digest([&[0xED], x_u.as_slice()].concat())).to_vec();
+        let mut payload = [&[0x00], id.as_slice()].concat();
+        payload.extend_from_slice(&Sha256::digest(Sha256::digest(&payload))[..4]);
+        (id, base58(b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz", &payload))
+    });
+}
+
 #[test]
 fn ac2_hedged_wallet_signer_is_refused_and_prf_or_delegation_is_offered() {
     // A hedged Ed25519 signer: one key, a fresh random nonce per signature.
@@ -2096,15 +2172,24 @@ fn agent_capability_is_lowered_or_revoked_only_with_the_backup_factor() {
     assert_eq!(vs[0].accept_user_deal(&net(), &lock.public, &lock.shares[vs[0].participant()]).unwrap_err().code, ErrorCode::PolicyDenied);
     assert!(!vs[0].user_view(&net(), &root()).unwrap().network_delegated);
 
-    // Only a backup recovery ends it, and the revoked agent's share cannot veto that recovery.
+    // Only a backup recovery ends it. The revoked share keeps its veto, because
+    // it is also W's share: a stolen backup must not revoke and then recover unopposed.
     let request = backup_key().sign_backup_request(&escaped, &mut rng(9)).unwrap();
     for v in &all {
         v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
     }
     let pending = vs[0].user_view(&net(), &root()).unwrap();
-    assert!(!holds(&pending, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
+    assert!(holds(&pending, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
     let veto = prf_key(5).sign_backup_cancel(&pending, &mut rng(10)).unwrap();
-    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::PolicyDenied);
+    for v in &all {
+        v.cancel_backup_recovery(&net(), &root(), &veto).unwrap();
+    }
+    // When the share holder does not cancel, the backup recovery completes.
+    let cancelled = vs[0].user_view(&net(), &root()).unwrap();
+    let request = backup_key().sign_backup_request(&cancelled, &mut rng(12)).unwrap();
+    for v in &all {
+        v.request_backup_recovery(&net(), &root(), &request, T0).unwrap();
+    }
     let mask = backup_key().backup_unseal_mask(&escaped).unwrap();
     let recovered: Vec<UserKeyView> = all.iter().map(|v| v.complete_backup_recovery(&net(), &root(), &mask, T0 + WEEK).unwrap()).collect();
     assert_eq!(recovered[0].agent, None);
@@ -2418,9 +2503,8 @@ fn ac20_backup_pending_rotation_and_revoked_agent_survive_a_restart() {
     let mut ledgers = Ledgers::new();
     let agent = signer(prf_key(2), &rotated, 5);
     assert_eq!(sign(&all[..2], Some(&agent), "revoked", b"m", &slot(0), &mut ledgers).err().unwrap().code, ErrorCode::PolicyDenied);
-    // ...and cannot veto the pending backup recovery.
-    let veto = prf_key(2).sign_backup_cancel(&rotated, &mut rng(6)).unwrap();
-    assert_eq!(vs[0].cancel_backup_recovery(&net(), &root(), &veto).unwrap_err().code, ErrorCode::PolicyDenied);
+    // ...but keeps its veto over the pending backup recovery, as W's share.
+    assert!(holds(&rotated, user_participant_id(&root()).as_str(), KeyPower::CancelRecovery));
     // The sealed backup share and its pending request survived: after the
     // backup delay the mask opens it and the backup signs for the same address.
     let mask = backup_key().backup_unseal_mask(&view).unwrap();

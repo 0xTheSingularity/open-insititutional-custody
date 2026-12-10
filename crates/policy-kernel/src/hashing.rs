@@ -34,6 +34,10 @@ pub struct PolicyBundleUnsigned<'a> {
     /// before this field existed keep their hash.
     #[serde(skip_serializing_if = "is_zero")]
     pub privilege_expansion_delay_seconds: u64,
+    /// Signed with the rest of the bundle; empty is omitted so bundles from
+    /// before this field existed keep their hash.
+    #[serde(skip_serializing_if = "<[VaultScreening]>::is_empty")]
+    pub screening: &'a [VaultScreening],
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -54,6 +58,7 @@ impl<'a> From<&'a PolicyBundle> for PolicyBundleUnsigned<'a> {
             allowlist_version: b.allowlist_version,
             activation_epoch: b.activation_epoch,
             privilege_expansion_delay_seconds: b.privilege_expansion_delay_seconds,
+            screening: &b.screening,
         }
     }
 }

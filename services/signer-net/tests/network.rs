@@ -70,6 +70,22 @@ const CORE_DIR: &str = "OIC_E2E_CORE_DIRECTORY";
 /// The key the roster's `dkg-key` committee generates over the network.
 const DKG_KEY: &str = "networked-dkg-key";
 
+/// Node index of signer core `core`. Cores 0 to 2 are nodes 0 to 2, the
+/// gateway and the authority stay nodes 3 and 4, and any further core runs
+/// from node 5 on, so the three-core layout every other test uses is
+/// unchanged when a test runs more cores.
+fn signer_node(core: usize) -> usize {
+    if core < GATEWAY { core } else { core + 2 }
+}
+/// The core a node index runs, or `None` for the gateway and the authority.
+fn signer_core(node: usize) -> Option<usize> {
+    match node {
+        GATEWAY | AUTHORITY => None,
+        n if n < GATEWAY => Some(n),
+        n => Some(n - 2),
+    }
+}
+
 fn node_id(index: usize) -> NodeId {
     NodeId::unchecked(format!("node-{index}"))
 }
@@ -94,7 +110,7 @@ fn private_write(path: &Path, bytes: &[u8]) {
 }
 
 // Public, out-of-band trust configuration. It contains no signing key.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PublicRoots {
     authority_id: KeyId,
     authority_key: [u8; 32],
@@ -181,6 +197,19 @@ struct ChildFixture {
     /// A super wallet user registered under `key`: the core seals its
     /// per-user state, sets its identity key and loads the user key.
     user: Option<UserRegistration>,
+    /// A threshold ECDSA (cggmp24) super wallet user enrolled under `key`:
+    /// the core runs the cggmp24 provider and the EVM adapter instead.
+    ecdsa_user: Option<EcdsaCoreUser>,
+}
+
+/// One core's enrolled cggmp24 super wallet user: the user's root, the
+/// user's identity public key, and this core's sealed per-user state file
+/// (view, addend and aux info) written by the offline enrollment.
+#[derive(Clone, Serialize, Deserialize)]
+struct EcdsaCoreUser {
+    root_id: RootId,
+    user_identity: Bytes,
+    state: Bytes,
 }
 
 /// Seed of signer `index`'s identity key (co-sign attestations).
@@ -214,6 +243,9 @@ fn signer_core_process() {
     let fixture: ChildFixture =
         from_canonical_bytes(&fs::read(dir.join("fixture")).unwrap()).unwrap();
     let clock = Arc::new(ManualClock::new(NOW)); // Local core clock, never gateway time.
+    if let Some(user) = fixture.ecdsa_user.clone() {
+        return ecdsa_core_process(dir, user, fixture, clock);
+    }
     let mut provider = FrostEd25519Provider::with_os_rng(
         pid(fixture.index as u8 + 1),
         [0x50 + fixture.index as u8; 32],
@@ -245,7 +277,7 @@ fn signer_core_process() {
                 institution_id: inst(),
                 environment_id: env_id(),
             },
-            fixture.roots.into_roots(),
+            fixture.roots.clone().into_roots(),
             BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
             provider.clone(),
             ledger.clone(),
@@ -259,7 +291,7 @@ fn signer_core_process() {
         // Per-user state sealed at rest and fenced by a mark kept apart
         // from it; the registration is applied once and reloaded after.
         provider.set_identity_key(identity_seed(fixture.index));
-        for peer in 0..3 {
+        for peer in 0..fixture.key.participants.len() {
             if peer != fixture.index {
                 let public = SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes();
                 provider.set_peer_identity(&pid(peer as u8 + 1), public).unwrap();
@@ -270,6 +302,20 @@ fn signer_core_process() {
         }
         signer.load_user_key(&fixture.key.key_id, &UserKeyId::new(registration.root_id, SchemeId::Ed25519Pure)).unwrap();
     }
+    serve_core(&dir, fixture, signer, clock, ledger, events, |core| core.with_ceremonies(provider, keys).unwrap());
+}
+
+/// The rest of a child core: its audit journal, `SignerCore`, IPC server,
+/// stop watcher and exit report. `extend` adds backend-specific capabilities.
+fn serve_core(
+    dir: &Path,
+    fixture: ChildFixture,
+    signer: Arc<Signer>,
+    clock: Arc<ManualClock>,
+    ledger: Arc<FileLedger>,
+    events: Arc<Mutex<Vec<SignerEvent>>>,
+    extend: impl FnOnce(SignerCore) -> SignerCore,
+) {
     let audit = Arc::new(
         FileAuditLog::open(
             dir.join("audit"),
@@ -282,10 +328,10 @@ fn signer_core_process() {
         )
         .unwrap(),
     );
-    let core = Arc::new(
+    let core = Arc::new(extend(
         SignerCore::open(
             CoreConfig {
-                node_id: node_id(fixture.index),
+                node_id: node_id(signer_node(fixture.index)),
                 committed_roster_hash: roster_hash(&fixture.roster.body).unwrap(),
                 roster: fixture.roster,
                 previous_roster: None,
@@ -301,10 +347,8 @@ fn signer_core_process() {
             key(80 + fixture.index as u8),
             clock,
         )
-        .unwrap()
-        .with_ceremonies(provider, keys)
         .unwrap(),
-    );
+    ));
     for name in ["ledger", "generation", "audit"] {
         fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -318,7 +362,10 @@ fn signer_core_process() {
         }
         flag.store(true, Ordering::Release);
     });
-    private_write(&dir.join("ready"), &std::process::id().to_be_bytes());
+    // The parent reads `ready` as soon as it exists, so it must appear with
+    // its content: write a temporary file, then rename it into place.
+    private_write(&dir.join("ready.tmp"), &std::process::id().to_be_bytes());
+    fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
     server.serve(&stop).unwrap();
     watcher.join().unwrap();
     private_write(
@@ -332,6 +379,54 @@ fn signer_core_process() {
         })
         .unwrap(),
     );
+}
+
+/// A child core for a cggmp24 super wallet user: its per-user state sealed
+/// at rest from the enrollment's file, its identity key, every other party's
+/// identity pinned, the network key share and the user key loaded.
+fn ecdsa_core_process(dir: PathBuf, user: EcdsaCoreUser, fixture: ChildFixture, clock: Arc<ManualClock>) {
+    use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
+    let index = fixture.index;
+    let marks = dir.join("marks");
+    fs::create_dir_all(&marks).unwrap();
+    private_write(&dir.join("user-state"), user.state.as_slice());
+    let provider = Cggmp24Secp256k1Provider::with_os_rng(pid(index as u8 + 1), ecdsa_provider_seed(index))
+        .with_user_state(
+            dir.join("user-state"),
+            oic_at_rest::AtRestKey::from_bytes([0x33; 32]),
+            Arc::new(oic_one_time_state_ledger::FileHighWater::new(marks.join("user-state.hwm"))),
+        )
+        .unwrap();
+    provider.set_identity_key(identity_seed(index));
+    for peer in (0..fixture.key.participants.len()).filter(|peer| *peer != index) {
+        provider.set_peer_identity(&pid(peer as u8 + 1), SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes()).unwrap();
+    }
+    provider.set_peer_identity(&user_participant_id(&user.root_id), user.user_identity.as_slice().try_into().unwrap()).unwrap();
+    let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0)).unwrap());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_evm::EvmAdapter);
+    let signer = Arc::new(
+        Signer::open(
+            SignerIdentity { participant_id: pid(index as u8 + 1), institution_id: inst(), environment_id: env_id() },
+            fixture.roots.clone().into_roots(),
+            BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
+            Arc::new(provider),
+            ledger.clone(),
+            Arc::new(FileGenerationStore::new(dir.join("generation"))),
+        )
+        .unwrap()
+        .with_event_sink(Arc::new(move |event| sink.lock().unwrap().push(event))),
+    );
+    signer.load_key(&fixture.key, &fixture.sealed).unwrap();
+    signer.load_user_key(&fixture.key.key_id, &UserKeyId::new(user.root_id.clone(), SchemeId::EcdsaSecp256k1Keccak256Prehashed)).unwrap();
+    serve_core(&dir, fixture, signer, clock, ledger, events, |core| core);
+}
+
+/// Seed of cggmp24 validator `index`'s provider (it derives the key that
+/// seals the validator's network key share).
+fn ecdsa_provider_seed(index: usize) -> [u8; 32] {
+    [0x61 + index as u8; 32]
 }
 
 struct CoreProcess {
@@ -435,15 +530,17 @@ enum Fault {
     LyingVerifier,
 }
 
-fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
-    let listeners: Vec<_> = (0..5)
+/// The roster of `signers` signer cores (see [`signer_node`]), the gateway
+/// and the authority.
+fn roster(world: &World, chain: &Chain, signers: usize) -> (SignedRoster, AdminTrust, Vec<TcpListener>) {
+    let listeners: Vec<_> = (0..signers + 2)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
-    let nodes = (0..5)
+    let nodes = (0..signers + 2)
         .map(|i| Node {
             node_id: node_id(i),
             domain_id: TrustDomainId::unchecked(format!("domain-{i}")),
-            roles: vec![if i < 3 {
+            roles: vec![if signer_core(i).is_some() {
                 Role::Signer
             } else if i == GATEWAY {
                 Role::Gateway
@@ -452,16 +549,15 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
             }],
             transport_key: public(120 + i as u8),
             consensus_key: None,
-            attestation_key: (i < 3).then(|| public(140 + i as u8)),
+            attestation_key: signer_core(i).is_some().then(|| public(140 + i as u8)),
             address: listeners[i].local_addr().unwrap(),
             peer_class: PeerClass::Primary,
-            participant_keys: if i < 3 {
-                BTreeMap::from([(pid(i as u8 + 1), public(80 + i as u8))])
-            } else {
-                BTreeMap::new()
+            participant_keys: match signer_core(i) {
+                Some(core) => BTreeMap::from([(pid(core as u8 + 1), public(80 + core as u8))]),
+                None => BTreeMap::new(),
             },
             required_attestation: None,
-            approved_build_hashes: if i < 3 {
+            approved_build_hashes: if signer_core(i).is_some() {
                 vec![chain.adapter.manifest().verifier_build_hash]
             } else {
                 vec![]
@@ -503,8 +599,8 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                     participants: chain.key.participants.clone(),
                     backend: chain.nodes[0].signer.backend().clone(),
                 },
-                members: (0..3).map(node_id).collect(),
-                threshold: 2,
+                members: (0..signers).map(|core| node_id(signer_node(core))).collect(),
+                threshold: chain.key.threshold,
             },
             Committee {
                 committee_id: CommitteeId::unchecked("verifiers"),
@@ -517,7 +613,7 @@ fn roster(world: &World, chain: &Chain) -> (SignedRoster, AdminTrust, Vec<TcpLis
                 kind: CommitteeKind::Key {
                     key_id: KeyId::unchecked(DKG_KEY),
                     key_epoch: Epoch(1),
-                    participants: chain.key.participants.clone(),
+                    participants: (1..=3).map(pid).collect(),
                     backend: chain.nodes[0].signer.backend().clone(),
                 },
                 members: (0..3).map(node_id).collect(),
@@ -627,6 +723,8 @@ struct Network {
     signer_senders: Vec<oic_node::SendHandle>,
     stats: Vec<oic_node::StatsReader>,
     runtime: tokio::runtime::Handle,
+    /// Node indices of the signer cores, in core order.
+    signer_nodes: Vec<usize>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -637,13 +735,14 @@ impl Network {
         roster: SignedRoster,
         admins: AdminTrust,
         placeholders: Vec<TcpListener>,
-        clients: Vec<ipc::Client>,
+        clients: BTreeMap<usize, ipc::Client>,
         content: Arc<ContentStore>,
         verifiers: Vec<VerifierHandler>,
         fault: Fault,
         calls: Arc<Mutex<Vec<&'static str>>>,
     ) -> Self {
         let authority = world.authority.clone();
+        let signer_nodes: Vec<usize> = clients.keys().copied().collect();
         let (ready, receive) = mpsc::sync_channel(1);
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
@@ -655,7 +754,7 @@ impl Network {
                 let mut signer_senders = Vec::new();
                 let mut gateway_parts = None;
                 let measured: Vec<(Epoch, Hash32)> = (0..placeholders.len())
-                    .map(|index| match clients.get(index) {
+                    .map(|index| match clients.get(&index) {
                         Some(core) => {
                             let status = core.status().unwrap();
                             (status.generation, status.build_hash)
@@ -697,7 +796,7 @@ impl Network {
                     .unwrap();
                     let send = transport.sender();
                     stats.push(transport.stats_reader());
-                    if index < 3 {
+                    if signer_core(index).is_some() {
                         signer_senders.push(send.clone());
                     }
                     let handler = if index == AUTHORITY {
@@ -740,7 +839,7 @@ impl Network {
                     // Deliberately discard this node's controls in one case.
                     // Its socket/roster remain live; its child still owns the key.
                     let core = clients
-                        .get(index)
+                        .get(&index)
                         .filter(|_| !(index == 1 && fault == Fault::DropSignerControl))
                         .cloned();
                     let (bridge, gateway) = Bridge::new(transport, 0, core, handler);
@@ -788,6 +887,7 @@ impl Network {
             signer_senders,
             stats,
             runtime,
+            signer_nodes,
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -798,7 +898,7 @@ impl Network {
         // attempts without changing admission checks or the mutation RPC deadline.
         let started = Instant::now();
         let deadline = started + Duration::from_secs(300);
-        for index in 0..3 {
+        for &index in &self.signer_nodes {
             let client = self.gateway.signer(node_id(index));
             loop {
                 let result = client.request(SessionControl::Status {
@@ -907,24 +1007,27 @@ impl Harness {
         fault: Fault,
     ) -> Self {
         let network = sol.chain.key.clone();
-        Self::start_with(world, sol, sealed, fault, network, None)
+        Self::start_with(world, &mut sol.chain, sealed, fault, network, None, None)
     }
     /// `network` is the key the cores hold shares of; for a user-share run
-    /// `sol.chain.key` is the user key under it and `user` its registration.
+    /// `chain.key` is the user key under it and `user` its FROST
+    /// registration, or `ecdsa` each core's enrolled cggmp24 user (in core
+    /// order).
     fn start_with(
         world: &World,
-        sol: &mut SolChain,
+        chain: &mut Chain,
         sealed: Vec<(ParticipantId, Bytes)>,
         fault: Fault,
         network: KeyDescriptor,
         user: Option<UserRegistration>,
+        ecdsa: Option<Vec<EcdsaCoreUser>>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let (roster, admins, placeholders) = roster(world, &sol.chain);
-        let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
-        roots.enrolled_materials = Some(world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination));
-        sol.chain.nodes.clear(); // No live participant provider in the network process.
+        let (roster, admins, placeholders) = roster(world, chain, sealed.len());
+        let mut roots = world.trust_roots(vec![chain.profile.clone()]);
+        roots.enrolled_materials = Some(world.enroll(&chain.asset, &chain.wallet, &chain.key, &chain.destination));
+        chain.nodes.clear(); // No live participant provider in the network process.
         let cores = sealed
             .into_iter()
             .enumerate()
@@ -940,6 +1043,7 @@ impl Harness {
                         sealed,
                         roots: PublicRoots::from(roots.clone()),
                         user: user.clone(),
+                        ecdsa_user: ecdsa.as_ref().map(|users| users[index].clone()),
                     },
                 )
             })
@@ -958,14 +1062,14 @@ impl Harness {
                 .unwrap(),
         );
         let verifiers = (0..3)
-            .map(|index| verifier(world, &roster, &roots, &sol.chain, index, fault))
+            .map(|index| verifier(world, &roster, &roots, chain, index, fault))
             .collect();
         let network = Network::start(
             world,
             roster.clone(),
             admins,
             placeholders,
-            cores.iter().map(CoreProcess::client).collect(),
+            cores.iter().enumerate().map(|(core, process)| (signer_node(core), process.client())).collect(),
             content,
             verifiers,
             fault,
@@ -1005,13 +1109,13 @@ impl Harness {
             )
             .unwrap(),
         );
-        let signers = (0..3)
+        let signers = (0..self.cores.len())
             .map(|i| {
                 Arc::new(RemoteSigner::new(
                     pid(i as u8 + 1),
                     Epoch(1),
-                    self.network.gateway.signer(node_id(i)),
-                    Duration::from_secs(5),
+                    self.network.gateway.signer(node_id(signer_node(i))),
+                    Duration::from_secs(30),
                 )) as Arc<dyn SignerEndpoint>
             })
             .chain(user)
@@ -1737,15 +1841,40 @@ impl oic_service_coordinator::PasskeyPrompt for TestPasskey {
 /// the Solana adapter verifies the signed transaction, `verify_strict`
 /// accepts it under `X_u`, the simulator executes it, and the co-sign
 /// record names the two cores. A plain `Open` for the user key, which
-/// carries no user commitment, is refused by signer-core. The harness runs
-/// three signer cores, so this is 2-of-3; the 5-of-7 run is in process
-/// (`ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`
-/// in `oic-service-coordinator`).
+/// carries no user commitment, is refused by signer-core. The user + 5-of-7
+/// run over seven core processes is
+/// `ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address`.
+///
+/// Verify: `cargo test -p oic-service-signer-net --test network ac04`
 #[test]
 fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
+    user_plus_signer_core_processes_sign(3, 2);
+}
+
+/// AC4 at ETO's committee size over real processes, not audited; never use
+/// with real funds: a super wallet user plus five of seven separate
+/// signer-core processes (a FROST 5-of-7 network key) sign a native Solana
+/// transfer from `X_u`, with the same checks as the 2-of-3 run: passkey
+/// approval, `verify_strict` under `X_u` and not `X_net`, the simulator
+/// executes it, the co-sign record names exactly the five cores, the two
+/// idle cores produce no share, and signer-core refuses a plain `Open` for
+/// the user key. Nine processes share 127.0.0.1, so the transport's per-IP
+/// handshake quota slows startup (about 70 s on two cores); CI runs it in
+/// the "Topology qualification" job.
+///
+/// Verify: `cargo test -p oic-service-signer-net --test network ac04_user_plus_five_of_seven -- --ignored`
+#[test]
+#[ignore = "about a minute: nine processes on one address; CI runs it in the topology qualification job (-- --ignored)"]
+fn ac04_user_plus_five_of_seven_signer_core_processes_sign_for_the_user_address() {
+    user_plus_signer_core_processes_sign(7, 5);
+}
+
+/// The user plus the first `threshold` of `signers` core processes sign for
+/// the user's address; see the two `ac04_*` tests.
+fn user_plus_signer_core_processes_sign(signers: u8, threshold: u16) {
     use oic_crypto_provider_frost_ed25519::user_share::{FrostEd25519UserSigner, PasskeyApprover, UserShareKey};
     let world = World::new();
-    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let (mut sol, sealed) = sol_chain_with_committee(&world, false, signers, threshold);
     let network = sol.chain.key.clone();
 
     // Offline enrollment: the user registers A_u; one validator's view
@@ -1768,7 +1897,7 @@ fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
     sol.chain.key = key;
     sol.chain.wallet = wallet;
 
-    let harness = Harness::start_with(&world, &mut sol, sealed, Fault::None, network.clone(), Some(registration));
+    let harness = Harness::start_with(&world, &mut sol.chain, sealed, Fault::None, network.clone(), Some(registration), None);
     let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
     roots.enrolled_materials = Some(world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination));
     let adapters = BTreeMap::from([(sol.chain.adapter.manifest().adapter_id, sol.chain.adapter.clone())]);
@@ -1786,7 +1915,8 @@ fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
 
     let store = Arc::new(InMemoryOperationStore::new());
     let mut job = signing_job(&world, &sol.chain, "user-share-network");
-    job.participant_set = vec![pid(1), pid(2), user_participant_id(&root)];
+    let validators: Vec<ParticipantId> = (1..=threshold as u8).map(pid).collect();
+    job.participant_set = validators.iter().cloned().chain([user_participant_id(&root)]).collect();
     let family = job.built.candidate.operation_family_id.clone();
     let materials = oic_service_builder::signing_materials(&job.built.package);
     let issued = harness.coordinator_with(&world, &sol.chain, store.clone(), Some(endpoint)).execute(job).unwrap();
@@ -1804,17 +1934,189 @@ fn ac04_user_plus_two_signer_core_processes_sign_for_the_user_address() {
     assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
     let co_sign = issued.co_sign.clone().expect("co-sign record");
     let identities: BTreeMap<ParticipantId, [u8; 32]> =
-        (0..3).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
-    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), [pid(1), pid(2)]);
+        (0..signers as usize).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
+    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), validators);
 
     // AC5: an Open (no user commitment) for the user key is refused by the core.
     let reply = harness
         .network
         .gateway
-        .signer(node_id(2))
+        .signer(node_id(signer_node(signers as usize - 1)))
         .request(SessionControl::Open { request_id: 77, envelope: issued.envelope.clone(), materials: MaterialRefs::of(&materials).unwrap() }, Some(&materials))
         .unwrap();
     assert_eq!(reply.result.unwrap_err().code, ErrorCode::ScopeMismatch);
+
+    let reports = harness.finish();
+    let expected: Vec<usize> = (0..signers as usize).map(|core| usize::from(core < threshold as usize)).collect();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), expected);
+}
+
+/// AC4 and AC28 (networked, threshold ECDSA) and AC5 (signer-core route),
+/// not audited; never use with real funds: a super wallet user plus two of
+/// three separate signer-core processes, over real sockets and private IPC,
+/// sign an ERC-20 transfer from the user's EVM address, the address of
+/// `X_u = A_u + X_net + tau_u*G`. The cores load their cggmp24 per-user
+/// state (view, addend, aux info) from the sealed files of an offline
+/// enrollment, exchange their own rounds over the network, and get every
+/// user message through the coordinator (`OpenUserRelay`, `UserRelay`).
+/// The EVM adapter verifies the signed transaction, the simulator executes
+/// it from `X_u`'s address (recomputed here with `k256` and `sha3`), and
+/// only the two chosen cores produced a share. A plain `Open` and a FROST
+/// `OpenUser` for the ECDSA user key are both refused by signer-core.
+///
+/// Verify: `cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa`
+#[test]
+#[ignore = "cggmp24 key generation, per-user aux generation and three core processes take minutes; CI runs it in the ECDSA user-share acceptance job"]
+fn ac04_ecdsa_user_plus_two_signer_core_processes_sign_for_the_user_evm_address() {
+    use k256::elliptic_curve::sec1::ToEncodedPoint as _;
+    use oic_chain_simulator::{SimClock, evm::{EvmSimConfig, EvmSimulator}};
+    use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes, run_dkg, user_share::{Cggmp24UserSigner, UserShareKey, run_user_aux}};
+    use rand::SeedableRng as _;
+    use sha3::Digest as _;
+    const EVM: SchemeId = SchemeId::EcdsaSecp256k1Keccak256Prehashed;
+    const AMOUNT: u128 = 1_000_000;
+    const DEST: [u8; 20] = [0xde; 20];
+    let identity_public = |seed: [u8; 32]| SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let evm_address = |key: &[u8]| {
+        let pk = k256::PublicKey::from_sec1_bytes(key).unwrap();
+        sha3::Keccak256::digest(&pk.to_encoded_point(false).as_bytes()[1..])[12..].to_vec()
+    };
+    let user_identity = [0x77; 32];
+    let world = World::new();
+    let sim = Arc::new(EvmSimulator::new(EvmSimConfig::with_seed([7; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+
+    // Offline enrollment: a cggmp24 2-of-3 network key, the user registered
+    // under it, and the per-user aux generation, each validator's per-user
+    // state sealed at rest in its own file.
+    let enrollment = tempfile::tempdir().unwrap();
+    let root = RootId::from_canonical_address("0x2222222222222222222222222222222222222222").unwrap();
+    let user_pid = user_participant_id(&root);
+    let providers: Vec<Arc<Cggmp24Secp256k1Provider>> = (0..3)
+        .map(|i| {
+            let provider = Cggmp24Secp256k1Provider::with_os_rng(pid(i as u8 + 1), ecdsa_provider_seed(i))
+                .with_user_state(
+                    enrollment.path().join(format!("{i}.state")),
+                    oic_at_rest::AtRestKey::from_bytes([0x33; 32]),
+                    Arc::new(oic_one_time_state_ledger::FileHighWater::new(enrollment.path().join(format!("{i}.hwm")))),
+                )
+                .unwrap();
+            provider.set_identity_key(identity_seed(i));
+            for j in (0..3).filter(|j| *j != i) {
+                provider.set_peer_identity(&pid(j as u8 + 1), identity_public(identity_seed(j))).unwrap();
+            }
+            provider.set_peer_identity(&user_pid, identity_public(user_identity)).unwrap();
+            Arc::new(provider)
+        })
+        .collect();
+    let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().map(|p| p.as_ref()).collect();
+    let primes: Vec<Primes> = serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+    let mut user_primes: Vec<Primes> = serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-user-128.json")).unwrap();
+    let dkg = run_dkg(
+        &refs,
+        &KeygenCeremony {
+            key_id: KeyId::unchecked("key-evm-net"),
+            key_epoch: Epoch(1),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: (1..=3).map(pid).collect(),
+            threshold: 2,
+            networks: vec![profile.network_id.clone()],
+            recovery_profile: "dkg".into(),
+        },
+        primes.clone(),
+    )
+    .unwrap();
+    let network = dkg.descriptor.clone();
+    let share = || UserShareKey::derive(EVM, &root, &ShareSecret::from_prf_output([9; 32])).unwrap();
+    let registration = share().register(&root, &mut rand::rngs::StdRng::seed_from_u64(7)).unwrap();
+    let views: Vec<_> = refs.iter().map(|p| p.register_user(&network.key_id, &registration).unwrap()).collect();
+    assert!(views.windows(2).all(|w| w[0] == w[1]), "every validator returns the same view");
+    let view = views[0].clone();
+    let user = Cggmp24UserSigner::new(share(), view.clone(), Box::new(rand::rngs::StdRng::seed_from_u64(8))).unwrap();
+    user.set_identity_key(user_identity);
+    for i in 0..3 {
+        user.set_peer_identity(&pid(i as u8 + 1), identity_public(identity_seed(i))).unwrap();
+    }
+    run_user_aux(&refs, &user, 1, primes, user_primes.swap_remove(21)).unwrap();
+    let ecdsa: Vec<EcdsaCoreUser> = (0..3)
+        .map(|i| EcdsaCoreUser {
+            root_id: root.clone(),
+            user_identity: Bytes(identity_public(user_identity).to_vec()),
+            state: Bytes(fs::read(enrollment.path().join(format!("{i}.state"))).unwrap()),
+        })
+        .collect();
+
+    // The user's EVM wallet at X_u's address, funded and holding the token.
+    let key = user_key_descriptor(&network, &UserKeyId::new(root.clone(), EVM), view.address_public_key()).unwrap();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_evm::EvmAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-evm-user");
+    assert_eq!(wallet.address.as_slice(), evm_address(view.address_key.as_slice()), "the wallet address is X_u's");
+    assert_ne!(evm_address(view.address_key.as_slice()), evm_address(network.public_key.bytes.as_slice()));
+    let sender: [u8; 20] = wallet.address.as_slice().try_into().unwrap();
+    sim.fund(sender, 10u128.pow(18)).unwrap();
+    let token = sim.deploy_erc20("USDC", 6, sender, 1_000_000_000_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-usdc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Erc20 { contract: Bytes(token.to_vec()) },
+        decimals: 6,
+        symbol: "USDC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = world.sign_destination(destination(&profile, "dest-evm", DEST.to_vec(), oic_adapter_evm::address::eip55(&DEST)));
+    let mut roots = world.trust_roots(vec![profile.clone()]);
+    roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &dest));
+    // The roster names the backend of this in-process signer; the harness
+    // drops it before any network reactor starts.
+    let backend = open_node(&pid(1), roots.clone(), adapter.clone(), providers[0].clone());
+    drop(refs);
+    drop(providers);
+    let mut chain = Chain {
+        profile,
+        adapter: adapter.clone(),
+        source: Arc::new(oic_service_builder::EvmSimulatorEvidence(sim.clone())),
+        key,
+        wallet,
+        asset,
+        destination: dest,
+        nodes: vec![backend],
+    };
+
+    let harness = Harness::start_with(&world, &mut chain, dkg.sealed_shares.clone(), Fault::None, network.clone(), None, Some(ecdsa));
+    let adapters = BTreeMap::from([(adapter.manifest().adapter_id, adapter.clone())]);
+    let endpoint: Arc<dyn SignerEndpoint> = Arc::new(oic_service_coordinator::Cggmp24UserSignerEndpoint::new(
+        user,
+        PolicyVerifier::new(inst(), env_id(), roots, adapters).unwrap(),
+        Arc::new(InMemoryLedger::new()),
+    ));
+
+    let intent = chain.intent("ecdsa-user-network", AMOUNT, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    let pol = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 100 * AMOUNT)]));
+    world.register(&pol, &intent);
+    let job = job(&world, &chain, &pol, &intent, "candidate-ecdsa-user-network", 1, vec![pid(1), pid(2), user_pid.clone()]);
+    let family = job.built.candidate.operation_family_id.clone();
+    let materials = oic_service_builder::signing_materials(&job.built.package);
+    let store = Arc::new(InMemoryOperationStore::new());
+    let issued = harness.coordinator_with(&world, &chain, store.clone(), Some(endpoint)).execute(job).unwrap();
+    assert!(issued.co_sign.is_none(), "cggmp24 user sessions carry no FROST co-sign record");
+
+    let id = sim.submit(issued.signed.signed.signed_bytes.as_slice()).unwrap();
+    sim.mine().unwrap();
+    assert!(sim.receipt(&id).unwrap().expect("mined").success);
+    assert_eq!(sim.erc20_balance(&token, &DEST).unwrap(), AMOUNT);
+    assert_eq!(sim.nonce(&sender), 1, "the transfer was sent from X_u's address");
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
+
+    // AC5: no other open control reaches signing for the ECDSA user key.
+    let client = harness.network.gateway.signer(node_id(2));
+    let refs = MaterialRefs::of(&materials).unwrap();
+    let open = client.request(SessionControl::Open { request_id: 77, envelope: issued.envelope.clone(), materials: refs.clone() }, Some(&materials)).unwrap();
+    assert_eq!(open.result.unwrap_err().code, ErrorCode::ScopeMismatch);
+    let frost = SessionControl::OpenUser { request_id: 78, envelope: issued.envelope.clone(), materials: refs, user_commitment: Bytes(vec![1]) };
+    assert_eq!(client.request(frost, Some(&materials)).unwrap().result.unwrap_err().code, ErrorCode::UnsupportedCapability);
 
     let reports = harness.finish();
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
