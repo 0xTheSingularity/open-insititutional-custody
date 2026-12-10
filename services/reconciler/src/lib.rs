@@ -370,10 +370,13 @@ impl Reconciler {
     /// `height + 1`. Effects at or below `height` are never discovered, so
     /// anchor before the wallet's first deposit.
     ///
-    /// The anchor must be at or below the source's finalized height: a
-    /// closed but unfinalized block can be replaced (XRPL allows competing
-    /// closed ledgers), and a replaced anchor would send the fork handling
-    /// back to genesis. Pass `source.finalized().height`.
+    /// The anchor must be the source's finalized checkpoint itself, so its
+    /// hash is checked against finality: a closed but unfinalized block can
+    /// be replaced (XRPL allows competing closed ledgers), and a lower
+    /// height served by number has no proven ancestry. Pass
+    /// `source.finalized().height`; when finality moved on meanwhile the
+    /// call is `StaleEvidence` and the profile stays fresh, so read it again
+    /// and retry.
     ///
     /// Enroll every address first: enrolling another address later makes
     /// `sync` rescan from genesis, which a pruned public node refuses. Refused
@@ -398,10 +401,13 @@ impl Reconciler {
         if height > finality.height {
             return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
         }
+        if height < finality.height {
+            return Err(OicError::stale_evidence(format!("anchor {height} is below the finalized checkpoint {}; anchor at the checkpoint", finality.height)));
+        }
         let block = source.block(height)?;
-        // At the finalized height the anchor must be the finalized block,
-        // not a competing closed one the source served by number.
-        if height == finality.height && block.state.hash != finality.hash {
+        // The anchor must be the finalized block, not a competing closed one
+        // the source served by number.
+        if block.state.hash != finality.hash {
             return Err(OicError::stale_evidence("anchor block is not the finalized block at that height; retry"));
         }
         let now = source.now();

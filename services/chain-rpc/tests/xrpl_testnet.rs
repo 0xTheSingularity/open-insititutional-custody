@@ -339,6 +339,11 @@ fn xrpl_restart_with_missing_inclusion_ledger_is_stale_evidence_not_a_reorg() {
     client.note_inclusion(&ahead, &StateReference { height: 121, ..included });
     assert_eq!(client.evidence_for_tx(&source, &ahead, Commitment::Latest).unwrap_err().code, ErrorCode::StaleEvidence);
     assert_eq!(*searched.lock().unwrap(), vec![105, 100, 100], "no absence search below the inclusion");
+    // The validated view may trail an unvalidated inclusion: it proves
+    // only "not validated yet" over its own window.
+    let fin = client.evidence_for_tx(&source, &ahead, Commitment::Finalized).unwrap();
+    assert!(matches!(XrplAdapter.observe(&ahead, &client.profile(), &fin).unwrap(), ChainObservation::Submitted { .. }));
+    assert_eq!(*searched.lock().unwrap(), vec![105, 100, 100, 105]);
 }
 
 fn testnet() -> XrplRpcClient {
@@ -541,7 +546,7 @@ fn xrpl_testnet_live_frost_2_of_3_payment_broadcast_confirmation_deposit_detecti
     let dir = tempfile::tempdir().unwrap();
     let r = Reconciler::open(Arc::new(OperationsStore::open(dir.path().join("ops.json")).unwrap()), inst(), env(), KeyId::unchecked("reconciler"), SigningKey::from_bytes(&[44; 32])).unwrap();
     enroll_wallet(&r, &t);
-    r.start_at(client.as_ref(), BlockSource::finalized(client.as_ref()).height).unwrap();
+    retry(60, || Ok(Some(r.start_at(client.as_ref(), BlockSource::finalized(client.as_ref()).height)?)));
     let funding = faucet(&custody);
     eprintln!("faucet deposit https://testnet.xrpl.org/transactions/{funding}");
     let deposit = retry(120, || Ok(Some(client.validated_balance(&custody)?).filter(|b| *b > 0)));

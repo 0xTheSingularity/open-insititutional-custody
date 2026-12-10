@@ -457,20 +457,26 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     source.behind.store(false, std::sync::atomic::Ordering::SeqCst);
 
     // A finality checkpoint whose hash is not the block the scan recorded at
-    // that height accepts nothing: the whole sync rolls back.
+    // that height accepts nothing: the whole sync rolls back. Finality
+    // advances during the scan (the first block read closes a ledger), so
+    // the post-scan check at a higher height does not catch it.
     let second = sim.fund(account, 3_000_000).unwrap();
     sim.close_ledgers(2).unwrap();
     source.forge_final();
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
     assert!(movement(&r, &second, MovementDirection::Inbound).is_empty(), "rolled back, not accepted");
     r.sync(&source).unwrap();
     assert_eq!(movement(&r, &second, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
 
     // The same for an anchor: a finalized height whose block the source
-    // serves with another hash is not anchored.
+    // serves with another hash is not anchored, nor is a final height below
+    // the checkpoint (its ancestry is unproven). Each refusal leaves the
+    // profile fresh, so a correct anchor still succeeds.
     let fresh = reconciler();
     enroll(&fresh, &source, &account, "xrpl-forged-anchor");
     source.forge_final();
     assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap_err().code, ErrorCode::StaleEvidence);
-    fresh.start_at(&source, sim.finalized().height).unwrap();
+    assert_eq!(fresh.start_at(&source, sim.finalized().height - 1).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap().last_scanned_height, Some(sim.finalized().height));
 }
