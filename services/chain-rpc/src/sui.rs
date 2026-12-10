@@ -395,8 +395,12 @@ impl SuiRpcClient {
             return Ok(TxLookup::NotFound);
         }
         let sequence = u64_field(cp, "sequenceNumber")?;
+        // Executed in a checkpoint above the view (the cached tip, or a
+        // backend behind the one that answered): an executed transaction is
+        // final, so this is `StaleEvidence`, never "not found", which would
+        // read as a reorg.
         if sequence > view.sequence {
-            return Ok(TxLookup::NotFound);
+            return Err(OicError::stale_evidence(format!("transaction executed in checkpoint {sequence}, above the view's {}; retry", view.sequence)));
         }
         Ok(TxLookup::Executed(TxObservation {
             checkpoint: sequence,
