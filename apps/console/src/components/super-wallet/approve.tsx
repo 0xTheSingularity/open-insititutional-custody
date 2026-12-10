@@ -177,17 +177,19 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
         assertion = (await getPasskey({ challenge, credentialId: local.approvalCredentialId })).assertion;
         secret = (await secretFromWallet(device, root, ctx.network?.networkId ?? "solana")).secret;
       }
-      // A rotation or recovery since the last approval changed the share:
-      // open new sessions with it; the old device session stays only for
-      // the sessions it opened.
-      if (page.session && page.point !== user.view.user_point) {
+      // A rotation or recovery (new user point) or a network key refresh
+      // (new key epoch) since the last approval changed the signing view:
+      // open new sessions with the current one; the old device session
+      // stays only for the sessions it opened.
+      const version = `${user.view.user_point}:${user.view.key_epoch}`;
+      if (page.session && page.point !== version) {
         const old = page.session;
         page.session = null;
         retire(old);
       }
       if (!page.session) {
         page.session = new device.DeviceSession(secret, viewJson);
-        page.point = user.view.user_point;
+        page.point = version;
       }
       secret.free();
       secret = null;

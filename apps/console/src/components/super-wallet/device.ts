@@ -362,7 +362,9 @@ export type LocalWallet = {
   /** Display label for the agent; the custody API keeps only its cap. */
   agentName?: string;
 };
-const STORAGE = "oic-super-wallet";
+/** The localStorage key of {@link LocalWallet}; other tabs of the same
+ * console see changes to it as `storage` events. */
+export const STORAGE = "oic-super-wallet";
 
 /**
  * Whether this browser knows which factor holds the current share. A

@@ -48,6 +48,7 @@ import {
   settleApproval,
   settleRegistration,
   settleRotation,
+  STORAGE,
   using,
   type LocalWallet,
 } from "./device";
@@ -105,6 +106,13 @@ export function SuperWalletView({
   useEffect(() => {
     setLocalState(loadLocalWallet());
     setLocalRead(true);
+    // Another tab rotated, recovered or replaced the approval passkey:
+    // use the factor and credentials it saved.
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE || event.key === null) setLocalState(loadLocalWallet());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
   const root = local?.root ?? null;
 
@@ -124,6 +132,8 @@ export function SuperWalletView({
               enrolled.passkey?.public_key_sec1,
             );
             if (settled !== stored) setLocal(settled);
+            // Also take what another tab saved, when it differs from this tab's copy.
+            else setLocalState((current) => (JSON.stringify(current) === JSON.stringify(stored) ? current : stored));
           }
         } catch (e) {
           if (unavailable(e) === "not-found") setUser(null);

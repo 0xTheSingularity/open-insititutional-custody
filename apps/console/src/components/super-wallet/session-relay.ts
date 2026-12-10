@@ -13,8 +13,8 @@ import { deviceError, type DeviceSession } from "./device";
 
 export type Result = { session_id: string; outcome: "Signed" | "Refused" | "Aborted"; at: number; note?: string };
 
-// The page's device session for the current share (`point`, its user
-// point): new sessions open in it. `owner` maps each session this page
+// The page's device session for the current signing view (`point`, its
+// user point and key epoch): new sessions open in it. `owner` maps each session this page
 // answered "open" for to the device session holding its nonces, so its
 // release still works after a rotation or recovery replaced `session`.
 // Release steps of any other session belong to another page and are left
