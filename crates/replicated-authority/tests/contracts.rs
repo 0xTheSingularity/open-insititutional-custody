@@ -14,7 +14,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{TestRng, non_empty};
 use oic_authorization_state::{
-    AuthorityCommand, AuthorityOutput, BudgetKey, ReservationState, apply,
+    AuthorityCommand, AuthorityOutput, BudgetKey, CheckKind, CheckOutcome, CheckVerdict, ReservationState, apply,
 };
 use oic_canonical_encoding::canonical_bytes;
 use oic_domain_types::*;
@@ -1164,6 +1164,20 @@ fn reserve_rejects_an_intent_body_that_was_not_registered() {
                 .code,
             ErrorCode::ScopeMismatch
         );
+    }
+}
+
+/// D2 refuses a raw pre-sign check verdict: nothing in it is signed, so a
+/// Byzantine proposer could otherwise order a fabricated screening `Pass`.
+#[test]
+fn replicated_execution_refuses_unauthenticated_check_verdicts() {
+    let fixture = Fixture::new(Chain::Evm, 0);
+    let state = ready(&fixture);
+    for outcome in [CheckOutcome::Pass, CheckOutcome::Fail] {
+        let verdict = CheckVerdict { kind: CheckKind::Screening, outcome, config_hash: Hash32([1; 32]), detail: "fabricated".into() };
+        let command = Command::Authority(Box::new(AuthorityCommand::RecordCheck { intent: Box::new(fixture.built.package.intent.clone()), verdict }));
+        let e = fixture.executor.execute(state.clone(), &[command], now()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest, "{e:?}");
     }
 }
 

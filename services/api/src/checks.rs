@@ -85,11 +85,15 @@ impl CheckTransport for HttpCheckTransport {
         }
         let response = req.send().map_err(unavailable)?;
         let status = response.status().as_u16();
-        let bytes = response.bytes().map_err(unavailable)?;
+        // Read at most one byte past the limit, so an oversized answer fails
+        // closed without being buffered whole.
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(response, 65_537), &mut bytes)
+            .map_err(|e| OicError::new(ErrorCode::AuthorityUnavailable, format!("check endpoint: {e}")))?;
         if bytes.len() > 65_536 {
             return Err(OicError::new(ErrorCode::AuthorityUnavailable, "check response larger than 64 KiB"));
         }
-        Ok((status, bytes.to_vec()))
+        Ok((status, bytes))
     }
 }
 

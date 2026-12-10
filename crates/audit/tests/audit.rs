@@ -522,6 +522,21 @@ fn authority_event_mapping_covers_every_variant() {
     sink.record(&AuthorityEvent::Reserved { reservation_id: rid, commit_sequence: 2 });
     assert_eq!(sink.recorded_count(), 1);
     assert_eq!(log.events()[0].body.policy_epoch, Epoch(7));
+
+    // A provider reason with a secret marker is redacted, not dropped; an
+    // ordinary reason is kept.
+    for (reason, kept) in [("Share: reviewed by analyst", false), ("deny-list hit", true)] {
+        sink.record(&AuthorityEvent::CheckRecorded {
+            intent_id: IntentId::unchecked("intent-1"),
+            kind: CheckKind::Screening,
+            outcome: CheckOutcome::Fail,
+            detail: reason.into(),
+            commit_sequence: 3,
+        });
+        let last = log.events().last().unwrap().body.detail.clone();
+        assert_eq!(last.contains(reason), kept, "{last}");
+    }
+    assert_eq!(sink.recorded_count(), 3, "both check events are in the signed log");
 }
 
 /// An audit log whose storage is unavailable, to exercise the sink's

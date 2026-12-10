@@ -33,28 +33,34 @@ interface Stack {
 async function startStack(): Promise<Stack> {
   assert.ok(existsSync(stack) && existsSync(approveCli), `build the binaries first: cargo build --locked -p oic-service-local-stack -p oic-approval-client (looked in ${bin})`);
   const dir = mkdtempSync(join(tmpdir(), "oic-sdk-"));
-  const env = { ...process.env, OIC_SDK_PASS: PASSPHRASE };
-  execFileSync(approveCli, ["keygen", "--out", join(dir, "approver.json"), "--credential-id", "independent-approver", "--role", "treasury_approver", "--passphrase-env", "OIC_SDK_PASS"], { env });
-  const publicKey = JSON.parse(readFileSync(join(dir, "approver.json"), "utf8")).public_key_hex as string;
-  execFileSync(stack, ["bootstrap", "--state", join(dir, "state"), "--handoff", join(dir, "handoff"), "--approver-public-key", publicKey]);
-  const ready = join(dir, "ready.json");
-  const child = spawn(stack, ["start", "--state", join(dir, "state"), "--listen", "127.0.0.1:0", "--ready-file", ready], { stdio: "ignore" });
-  const deadline = Date.now() + 60_000;
-  while (!existsSync(ready)) {
-    assert.ok(child.exitCode === null, "oic-local-stack exited during startup");
-    assert.ok(Date.now() < deadline, "oic-local-stack did not become ready");
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  let address = "";
-  while (!address) {
-    try {
-      address = JSON.parse(readFileSync(ready, "utf8")).address;
-    } catch {
-      await new Promise((r) => setTimeout(r, 20));
+  let child: ChildProcess | undefined;
+  try {
+    const env = { ...process.env, OIC_SDK_PASS: PASSPHRASE };
+    execFileSync(approveCli, ["keygen", "--out", join(dir, "approver.json"), "--credential-id", "independent-approver", "--role", "treasury_approver", "--passphrase-env", "OIC_SDK_PASS"], { env });
+    const publicKey = JSON.parse(readFileSync(join(dir, "approver.json"), "utf8")).public_key_hex as string;
+    execFileSync(stack, ["bootstrap", "--state", join(dir, "state"), "--handoff", join(dir, "handoff"), "--approver-public-key", publicKey]);
+    const ready = join(dir, "ready.json");
+    const started = spawn(stack, ["start", "--state", join(dir, "state"), "--listen", "127.0.0.1:0", "--ready-file", ready], { stdio: "ignore" });
+    child = started;
+    const deadline = Date.now() + 60_000;
+    let address = "";
+    while (!address) {
+      assert.ok(started.exitCode === null, "oic-local-stack exited during startup");
+      assert.ok(Date.now() < deadline, "oic-local-stack did not become ready");
+      try {
+        address = JSON.parse(readFileSync(ready, "utf8")).address;
+      } catch {
+        await new Promise((r) => setTimeout(r, 50));
+      }
     }
+    const token = (name: string) => JSON.parse(readFileSync(join(dir, "handoff", `${name}.json`), "utf8")).token as string;
+    return { dir, child: started, url: `http://${address}`, token };
+  } catch (e) {
+    // The caller's cleanup only runs after a successful start.
+    child?.kill();
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
   }
-  const token = (name: string) => JSON.parse(readFileSync(join(dir, "handoff", `${name}.json`), "utf8")).token as string;
-  return { dir, child, url: `http://${address}`, token };
 }
 
 /** The simulator controls are a local development extension, not part of the SDK. */

@@ -363,6 +363,9 @@ impl<S: AuthorityStore> Api<S> {
                     ));
                 }
                 self.publish_operation(&existing)?;
+                // A replay reports the same screening result as the first
+                // create, and retries a screening that did not complete.
+                self.screen(&existing)?;
                 return Ok(existing);
             }
             Err(e) if e.code == ErrorCode::NotFound => (),

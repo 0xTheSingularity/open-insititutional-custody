@@ -907,6 +907,10 @@ impl Transition<'_> {
                 return Err(OicError::stale_evidence("caller freshness context disagrees with authority clock"));
             }
             crate::approvals::require_recorded_grants(st, &rec.recorded_grants, now)?;
+            // A screening or co-signer `Fail` recorded after the reservation
+            // (a concurrent screening request) still stops the first issuance.
+            let policy = st.policy.as_ref().ok_or_else(|| err(ErrorCode::StalePolicy, "no active policy"))?;
+            crate::checks::require_checks(st, policy, &rec.intent_id, &rec.reservation.vault_id)?;
             // A replacement that is not provably mutually exclusive with a
             // possibly issued sibling could be a second live payment (§3.4).
             let fam_id = rec.reservation.operation_family_id.clone();

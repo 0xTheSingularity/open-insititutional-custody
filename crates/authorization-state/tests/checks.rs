@@ -243,6 +243,31 @@ fn screening_deny_refuses() {
     assert_eq!(w.checks_in_audit(), vec![(CheckKind::Screening, CheckOutcome::Fail)]);
 }
 
+/// A screening `Fail` that lands after the reservation (a concurrent
+/// screening request) refuses the release, so no issuance is committed.
+#[test]
+fn screening_deny_after_reservation_refuses_release() {
+    let entry = screening(&["chainalysis"]);
+    let w = World::new(policy(1, vec![entry.clone()], None));
+    w.screen(CheckOutcome::Pass, &entry).unwrap();
+    w.authority.approve(&w.intent, w.human()).unwrap();
+    let (reservation, _) = w.reserve(vec![w.human()]).unwrap();
+    w.screen(CheckOutcome::Fail, &entry).unwrap();
+    let e = w
+        .authority
+        .release(ReleaseRequest {
+            reservation_id: reservation.reservation_id.clone(),
+            reservation_version: reservation.reservation_version,
+            envelope_body_hash: Hash32([0x42; 32]),
+            signer_session_id: SigningSessionId::unchecked("session-1"),
+            expected_policy_epoch: reservation.policy_epoch,
+            freshness: FreshnessContext { now: UnixSeconds(NOW) },
+        })
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PolicyDenied, "{e:?}");
+    assert!(w.authority.releases_before(u64::MAX).unwrap().is_empty(), "no issuance committed");
+}
+
 /// No verdict and an `Unavailable` verdict (what the API records on a
 /// provider timeout) both refuse; a later `Pass` lets approvals count.
 #[test]

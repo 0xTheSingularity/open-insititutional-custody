@@ -150,6 +150,10 @@ fn cosigner_answers_verify_against_the_enrolled_key() {
         });
         let proposer = Client::new(&origin, "proposer").unwrap();
         let approver = Client::new(&origin, "approver").unwrap();
+        for remote in ["http://custody.example", "http://localhost:pw@custody.example", "ftp://127.0.0.1"] {
+            assert_eq!(Client::new(remote, "t").err().map(|e| e.code), Some(ErrorCode::InvalidRequest), "{remote}");
+        }
+        assert_eq!(proposer.transfer(&IntentId::unchecked("..")).unwrap_err().code, ErrorCode::InvalidRequest, "dot segment");
         assert_eq!(proposer.wallet(c.wallet.chain_wallet_id.as_str()).unwrap(), c.wallet);
         let intent = c.intent("client-1", 123_456, 10_000_000_000_000_000, mode);
         let id = intent.intent_id.clone();

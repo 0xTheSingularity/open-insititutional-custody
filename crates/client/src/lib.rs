@@ -53,6 +53,15 @@ fn unavailable(e: reqwest::Error) -> OicError {
     OicError::new(ErrorCode::AuthorityUnavailable, format!("custody API: {e}"))
 }
 
+/// `.` and `..` are valid identifiers, but URL parsers resolve them (even
+/// percent-encoded) as dot segments, so a route built from one would miss.
+fn refuse_dot_segment(id: &str) -> OicResult<()> {
+    if id == "." || id == ".." {
+        return Err(OicError::invalid_request(format!("identifier `{id}` cannot be used in an API route")));
+    }
+    Ok(())
+}
+
 /// Percent-encode one path segment.
 fn seg(s: &str) -> String {
     s.bytes()
@@ -66,11 +75,19 @@ fn seg(s: &str) -> String {
 impl Client {
     /// A client with a 30-second request timeout that follows no redirects.
     ///
-    /// How to use: pass the API origin, such as `http://127.0.0.1:8787`, and
-    /// the bearer token whose scopes cover the calls you make.
+    /// How to use: pass the API origin, such as `https://custody.example` or,
+    /// for local development only, `http://127.0.0.1:8787`, and the bearer
+    /// token whose scopes cover the calls you make. A plain `http://` origin
+    /// other than `localhost`, `127.0.0.1` or `[::1]` is refused so the token
+    /// never crosses a network in cleartext.
     ///
     /// Verify: `cargo test -p oic-client`.
     pub fn new(base_url: &str, token: &str) -> OicResult<Self> {
+        let origin = reqwest::Url::parse(base_url).map_err(|e| OicError::invalid_request(format!("API origin: {e}")))?;
+        let local = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !origin.username().is_empty() || origin.password().is_some() || !(origin.scheme() == "https" || origin.scheme() == "http" && local) {
+            return Err(OicError::invalid_request("API origin must be https://, or http:// on localhost, 127.0.0.1 or [::1], without userinfo"));
+        }
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
@@ -80,6 +97,9 @@ impl Client {
     }
 
     fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Option<&impl Serialize>, key: Option<&str>) -> OicResult<T> {
+        for segment in path.split('?').next().unwrap_or_default().split('/') {
+            refuse_dot_segment(segment)?;
+        }
         let mut req = self.http.request(method, format!("{}{path}", self.base_url)).bearer_auth(&self.token);
         if let Some(body) = body {
             req = req.json(body);
@@ -124,6 +144,7 @@ impl Client {
     /// ERC-20, an SPL token or any other adapter's asset. The same intent
     /// and key return the same candidate.
     pub fn create_transfer(&self, intent: &Intent, idempotency_key: &str) -> OicResult<IntentRecord> {
+        refuse_dot_segment(intent.intent_id.as_str())?;
         self.call(reqwest::Method::POST, "/v1/intents", Some(intent), Some(idempotency_key))
     }
 
@@ -194,6 +215,9 @@ impl Client {
 /// Verify: `cargo test -p oic-client cosigner_answers_verify_against_the_enrolled_key`.
 pub fn cosigner_approve(request: &CosignerRequest, key: &SigningKey, grant_id: &str, now: UnixSeconds, ttl_seconds: u64) -> OicResult<CosignerResponse> {
     let i = &request.package.intent;
+    if ttl_seconds == 0 {
+        return Err(OicError::invalid_request("grant lifetime must be at least one second"));
+    }
     let expires = now.0.checked_add(ttl_seconds).ok_or_else(|| OicError::invalid_request("grant expiry overflows"))?;
     let grant = oic_approval_verifier::sign_grant(
         key,

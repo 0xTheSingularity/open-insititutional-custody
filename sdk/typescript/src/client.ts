@@ -57,7 +57,11 @@ export class OicApiError extends Error {
 }
 
 export interface OicClientOptions {
-  /** Origin of the API, such as `http://127.0.0.1:8787`. */
+  /**
+   * Origin of the API: `https://...`, or `http://` only on `localhost`,
+   * `127.0.0.1` or `[::1]` for local development, so the token never crosses
+   * a network in cleartext.
+   */
   baseUrl: string;
   /** Bearer token; its scopes decide which calls succeed. */
   token: string;
@@ -71,12 +75,17 @@ export class OicClient {
   private readonly options: OicClientOptions;
 
   constructor(options: OicClientOptions) {
+    const origin = new URL(options.baseUrl);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
+    if (origin.username || origin.password || !(origin.protocol === "https:" || (origin.protocol === "http:" && local))) {
+      throw new TypeError("baseUrl must be https://, or http:// on localhost, 127.0.0.1 or [::1], without userinfo");
+    }
     this.options = options;
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.fetchImpl = options.fetch ?? fetch;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, idempotencyKey?: string): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, idempotencyKey?: string, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.options.token}` };
     if (body !== undefined) headers["content-type"] = "application/json";
     if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
@@ -84,6 +93,7 @@ export class OicClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
     const text = await response.text();
     let parsed: unknown = null;
@@ -100,7 +110,9 @@ export class OicClient {
     return parsed as T;
   }
 
+  /** `.` and `..` are valid ids, but URL parsing resolves them (even as `%2E`), so a route built from one would miss. */
   private static id(value: string): string {
+    if (value === "." || value === "..") throw new TypeError(`identifier "${value}" cannot be used in an API route`);
     return encodeURIComponent(value);
   }
 
@@ -130,6 +142,7 @@ export class OicClient {
 
   /** `POST /v1/intents` (propose): build a transfer. Repeating the same intent and key returns the same candidate. */
   createTransfer(intent: Intent, idempotencyKey: string): Promise<IntentRecord> {
+    OicClient.id(intent.intent_id);
     return this.request("POST", "/v1/intents", intent, idempotencyKey);
   }
 
@@ -178,18 +191,23 @@ export class OicClient {
   }
 
   /** `POST /v1/operations/{family}/refresh` (broadcast or submit): poll chain evidence once. */
-  refresh(operationFamilyId: string): Promise<LifecycleState> {
-    return this.request("POST", `/v1/operations/${OicClient.id(operationFamilyId)}/refresh`);
+  refresh(operationFamilyId: string, signal?: AbortSignal): Promise<LifecycleState> {
+    return this.request("POST", `/v1/operations/${OicClient.id(operationFamilyId)}/refresh`, undefined, undefined, signal);
   }
 
-  /** Refresh until the operation reaches a final state or `timeoutMs` passes. */
+  /**
+   * Refresh until the operation reaches a final state. Rejects once
+   * `timeoutMs` passes, including while a refresh request is still pending.
+   */
   async waitForFinal(operationFamilyId: string, { timeoutMs = 60_000, intervalMs = 500 } = {}): Promise<LifecycleState> {
     const deadline = Date.now() + timeoutMs;
+    let state: LifecycleState | undefined;
     for (;;) {
-      const state = await this.refresh(operationFamilyId);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`operation ${operationFamilyId} not final after ${timeoutMs} ms (last state ${state ?? "unknown"})`);
+      state = await this.refresh(operationFamilyId, AbortSignal.timeout(remaining));
       if (FINAL_STATES.includes(state)) return state;
-      if (Date.now() >= deadline) throw new Error(`operation ${operationFamilyId} still ${state} after ${timeoutMs} ms`);
-      await new Promise((r) => setTimeout(r, intervalMs));
+      await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(0, deadline - Date.now()))));
     }
   }
 

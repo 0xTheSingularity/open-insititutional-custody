@@ -261,6 +261,8 @@ async fn http_screening_deny_refuses() {
         assert_eq!(status, StatusCode::CONFLICT, "{kind}: {error}");
         assert_eq!(error["code"], "POLICY_DENIED");
         assert!(error["detail"].as_str().unwrap().contains("sanctioned counterparty"), "{error}");
+        let (status, replay) = t.create().await;
+        assert_eq!((status, &replay["code"]), (StatusCode::CONFLICT, &serde_json::json!("POLICY_DENIED")), "{kind}: an idempotent replay reports the refusal too");
         assert_eq!(t.approve().await.0, StatusCode::CONFLICT, "{kind}: approvals must not count");
         assert_eq!(t.submit().await.0, StatusCode::CONFLICT);
         assert_eq!(call(&t.app, "POST", "/v1/intents/checks-1/screening", "proposer", None).await.0, StatusCode::CONFLICT, "a failed screening is final");
@@ -493,6 +495,8 @@ fn endpoints_come_from_environment_variables() {
     assert_eq!(checks.screening["chain-screen"], CheckEndpoint { url: "https://screen.example/v1".into(), token: Some("t".into()) });
     assert_eq!(checks.cosigners[&CredentialId::unchecked("risk-engine")].token, None);
     assert_eq!(BTreeMap::from_iter(checks.screening.keys().map(|k| (k.clone(), ()))).len(), 1);
-    let refused = PreSignChecks::from_vars(vars(&[("OIC_SCREENING_X_URL", "http://screen.example/")])).err().unwrap();
-    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    for remote in ["http://screen.example/", "http://localhost:pw@screen.example/check", "http://127.0.0.1.screen.example/", "https://user@screen.example/"] {
+        let refused = PreSignChecks::from_vars(vars(&[("OIC_SCREENING_X_URL", remote)])).err().unwrap_or_else(|| panic!("{remote} accepted"));
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    }
 }

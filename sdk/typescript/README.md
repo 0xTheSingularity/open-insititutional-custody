@@ -24,10 +24,12 @@ const oic = new OicClient({ baseUrl: "http://127.0.0.1:8787", token: process.env
 const wallet = await oic.getWallet("wallet-evm");
 const record = await oic.createTransfer(transferIntent({
   intentId: "invoice-42", institutionId: "local-institution", environmentId: "dev", wallet,
-  assetId: "usdc-sepolia", amountBaseUnits: 1_500_000n, destinationId: "beneficiary-evm",
+  assetId: "native-evm", amountBaseUnits: 1_500_000n, destinationId: "beneficiary-evm",
   destinationVersion: 1, maxNetworkFeeBaseUnits: 10n ** 16n,
   proposerCredentialId: "local-proposer", externalReference: "invoice-42",
 }), "invoice-42");
+// An ERC-20 or SPL transfer is the same call with that token's asset id,
+// once the token and a destination for it are enrolled.
 // An approver signs the preview with its own client, then posts the grant:
 // await approverClient.approve("invoice-42", grant);
 const signed = await oic.submit("invoice-42");

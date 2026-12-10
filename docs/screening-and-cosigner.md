@@ -54,13 +54,25 @@ The authority refuses `approve` and `reserve` for an intent in a screened
 vault without a `pass` verdict for the vault's current screening
 configuration. A verdict made under an older configuration does not count.
 `GET /v1/intents/{id}/checks` lists the verdicts, and each one is an
-`authority.check_recorded` event in the signed audit log.
+`authority.check_recorded` event in the signed audit log. A verdict that
+lands after the reservation (a second screening request) still stops the
+release.
+
+Verdicts are recorded only by an API that runs in-process with the D1
+authority, as `oic-local-stack` does. A verdict is not signed by the
+provider, so a remote gateway over the authority RPC and the D2 replicated
+authority have no way to record one, and D2 refuses a raw `RecordCheck`.
+In those deployments a screened vault fails closed: reserve refuses for want
+of a `pass`. A co-signer still works, because its approval is a signed grant
+recorded through the normal approval path; its reject cannot be recorded as
+final, but without its grant the reservation is refused anyway.
 
 ## Require an automated co-signer for a rule
 
-1. Enroll an Ed25519 approval credential with role `Automated` through the
-   admin quorum (`Authority::change_credential`, or the API's configuration
-   proposals).
+1. Enroll an Ed25519 approval credential with role `Automated`: a
+   `CredentialChange` signed by the administrative quorum and applied with
+   `Authority::change_credential`. The HTTP API has no enrollment route; it
+   only proposes retirements.
 2. Name it in the rule: `"cosigner": "risk-engine"`. Removing or swapping it
    is a widening change.
 3. Point the API at the callback:
