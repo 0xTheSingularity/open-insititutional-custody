@@ -480,3 +480,117 @@ fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
     assert_eq!(fresh.start_at(&source, sim.finalized().height - 1).unwrap_err().code, ErrorCode::StaleEvidence);
     assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap().last_scanned_height, Some(sim.finalized().height));
 }
+
+/// A live profile anchored at a block never observes history at or below it,
+/// rescans stay above it, and an anchor from another chain fails closed.
+#[test]
+fn anchored_scan_skips_history_and_refuses_a_foreign_anchor() {
+    let sim = Arc::new(bitcoin::BitcoinSimulator::new(bitcoin::BitcoinSimConfig::with_seed([8; 32]), SimClock::default()).unwrap());
+    let source = BitcoinBlocks(sim.clone());
+    let script = bitcoin::script_of(&BtcKey::from_bytes(&[0x22; 32].into()).unwrap());
+    let before = sim.fund(&script, 50_000).unwrap();
+    sim.mine().unwrap();
+    let head = source.head();
+    let r = reconciler();
+    let profile = source.profile().chain_profile_id;
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    assert_eq!(r.anchor(&profile, head.height, Bytes(vec![9; 32])).unwrap_err().code, ErrorCode::ResourceConflict);
+    let (wallet, asset) = enroll(&r, &source, &script, "btc-anchored");
+    let after = sim.fund(&script, 30_000).unwrap();
+    for _ in 0..=bitcoin::DEFAULT_FINALITY_DEPTH {
+        sim.mine().unwrap();
+    }
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(movement(&r, &after, MovementDirection::Inbound).len(), 1);
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+    // Enrolling another address rescans, but only from the anchor.
+    enroll(&r, &source, &bitcoin::script_of(&BtcKey::from_bytes(&[0x23; 32].into()).unwrap()), "btc-second");
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+
+    let foreign = reconciler();
+    foreign.anchor(&profile, head.height, Bytes(vec![7; 32])).unwrap();
+    assert_eq!(foreign.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    // A foreign anchor at the source's own head height is refused too, and
+    // stays refused: the first sync must not prune it and commit.
+    let tip = source.head();
+    let at_tip = reconciler();
+    at_tip.anchor(&profile, tip.height, Bytes(vec![6; 32])).unwrap();
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    let matching = reconciler();
+    matching.anchor(&profile, tip.height, tip.hash.clone()).unwrap();
+    matching.sync(&source).unwrap();
+    let late = reconciler();
+    late.sync(&source).unwrap();
+    assert_eq!(late.anchor(&profile, head.height, head.hash).unwrap_err().code, ErrorCode::ResourceConflict);
+}
+
+/// A source that refuses to serve the anchor block's transactions but still
+/// names its hash, as a pruned or rate-limited live endpoint can.
+struct NoAnchorBody {
+    inner: BitcoinBlocks,
+    anchor: u64,
+}
+
+impl BlockSource for NoAnchorBody {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.inner.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        self.inner.source_id()
+    }
+    fn now(&self) -> UnixSeconds {
+        self.inner.now()
+    }
+    fn head(&self) -> StateReference {
+        self.inner.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.inner.finalized()
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        if height == self.anchor {
+            return Err(OicError::stale_evidence("anchor block body is not served"));
+        }
+        self.inner.block(height)
+    }
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        self.inner.block(height).map(|b| b.state.hash)
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.inner.balance(state, address, asset)
+    }
+}
+
+/// CodeRabbit finding on PR #76: the anchor is compared by hash only, in
+/// the explicit anchor check, the first sync's tip check and the fork walk,
+/// so an endpoint that no longer serves the anchor's transactions still
+/// syncs and still detects a reorg.
+#[test]
+fn anchored_sync_and_fork_walk_read_only_the_anchor_hash() {
+    let sim = Arc::new(bitcoin::BitcoinSimulator::new(bitcoin::BitcoinSimConfig::with_seed([9; 32]), SimClock::default()).unwrap());
+    sim.mine().unwrap();
+    let anchor = sim_head(&sim);
+    let source = NoAnchorBody { inner: BitcoinBlocks(sim.clone()), anchor: anchor.height };
+    let r = reconciler();
+    let profile = source.profile().chain_profile_id;
+    r.anchor(&profile, anchor.height, anchor.hash).unwrap();
+    let script = bitcoin::script_of(&BtcKey::from_bytes(&[0x24; 32].into()).unwrap());
+    let (wallet, asset) = enroll(&r, &source.inner, &script, "btc-headers");
+    let funded = sim.fund(&script, 40_000).unwrap();
+    sim.mine().unwrap();
+    r.sync(&source).unwrap();
+    assert_eq!(movement(&r, &funded, MovementDirection::Inbound).len(), 1);
+    // Replace the funding block: the fork walk starts at the anchor.
+    sim.reorg(1, &[funded.clone()]).unwrap();
+    r.sync(&source).unwrap();
+    assert_eq!(settled(&r, &wallet, &asset), 0, "the reorged deposit is reversed");
+}
+
+fn sim_head(sim: &Arc<bitcoin::BitcoinSimulator>) -> StateReference {
+    BitcoinBlocks(sim.clone()).head()
+}

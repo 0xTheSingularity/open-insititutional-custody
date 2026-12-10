@@ -19,7 +19,7 @@
 use clap::{Parser, Subcommand};
 use oic_authorization_state::{Clock, SystemClock};
 use oic_domain_types::*;
-use oic_service_local_stack::{bootstrap, Stack, PROFILE};
+use oic_service_local_stack::{bootstrap, Stack};
 use std::{io::Write, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 #[derive(Parser)]
@@ -37,12 +37,23 @@ enum Command {
         handoff: PathBuf,
         #[arg(long)]
         approver_public_key: String,
+        /// `simulator` (local chains, CI) or `testnet` (Sepolia, Solana
+        /// devnet, Bitcoin signet; run `keys` first). `mainnet` is refused
+        /// unless the compiled, reviewed gate enables it.
+        #[arg(long, default_value = "simulator", value_parser = ["simulator", "testnet", "mainnet"])]
+        network: String,
+    },
+    /// Run (once) the testnet 2-of-3 key ceremonies and print the funding
+    /// addresses as JSON. Later runs print the same addresses.
+    Keys {
+        #[arg(long)]
+        state: PathBuf,
     },
     /// Write an unsigned native transfer intent from the enrolled public catalog.
     Intent {
         #[arg(long)]
         catalog: PathBuf,
-        #[arg(long, value_parser = ["evm", "solana"])]
+        #[arg(long, value_parser = ["evm", "solana", "bitcoin"])]
         chain: String,
         #[arg(long)]
         id: String,
@@ -82,12 +93,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             state,
             handoff,
             approver_public_key,
+            network,
         } => {
+            use oic_service_local_stack::{bootstrap_live, profile_label, NetworkKind};
             let key: [u8; 32] = hex::decode(approver_public_key)?
                 .try_into()
                 .map_err(|_| "approver public key must be 32 bytes")?;
-            bootstrap(&state, &handoff, key)?;
-            println!("{PROFILE}\nProvisioned; credentials written to separate private handoff files. Approval private key was not received.");
+            let kind = match network.as_str() {
+                "testnet" => NetworkKind::Testnet,
+                "mainnet" => NetworkKind::Mainnet,
+                _ => NetworkKind::Simulator,
+            };
+            tokio::task::spawn_blocking(move || {
+                if kind == NetworkKind::Simulator {
+                    bootstrap(&state, &handoff, key)
+                } else {
+                    bootstrap_live(&state, &handoff, key, kind)
+                }
+            })
+            .await??;
+            println!("{}\nProvisioned; credentials written to separate private handoff files. Approval private key was not received.", profile_label(kind));
+        }
+        Command::Keys { state } => {
+            use oic_service_local_stack::{live, testnet, NetworkKind};
+            // The live RPC clients block; keep them off the async runtime.
+            let addresses = tokio::task::spawn_blocking(move || {
+                let record = testnet::key_ceremony(&state)?;
+                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false))?;
+                testnet::scan_anchors(&state, &chains)?;
+                testnet::addresses(&record)
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&addresses)?);
         }
         Command::Intent {
             catalog,
@@ -98,11 +135,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             out,
         } => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(catalog)?)?;
-            let i = if chain == "evm" { 0 } else { 1 };
-            let wallet: ChainWallet = serde_json::from_value(c["wallets"][i].clone())?;
-            let asset: Asset = serde_json::from_value(c["assets"][i].clone())?;
-            let destination: CounterpartyDestination =
-                serde_json::from_value(c["destinations"][i].clone())?;
+            // Select by network, not position: the catalog lists each
+            // chain's tokens right after its native asset.
+            let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+            let networks: Vec<_> = list("profiles")
+                .into_iter()
+                .filter(|p| p["adapter_id"] == chain.as_str())
+                .map(|p| p["network_id"].clone())
+                .collect();
+            let wallet = list("wallets")
+                .into_iter()
+                .find(|w| networks.contains(&w["network_id"]))
+                .ok_or("catalog has no wallet on that chain")?;
+            let network = wallet["network_id"].clone();
+            let wallet: ChainWallet = serde_json::from_value(wallet)?;
+            let asset: Asset = serde_json::from_value(
+                list("assets")
+                    .into_iter()
+                    .find(|a| a["network_id"] == network && a["asset"] == "native")
+                    .ok_or("catalog has no native asset on that chain")?,
+            )?;
+            let destination: CounterpartyDestination = serde_json::from_value(
+                list("destinations")
+                    .into_iter()
+                    .find(|d| d["network_id"] == network)
+                    .ok_or("catalog has no destination on that chain")?,
+            )?;
             let intent = Intent {
                 schema_version: 1,
                 intent_id: IntentId::new(id).ok_or("invalid intent ID")?,
@@ -148,7 +206,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if !listen.ip().is_loopback() {
                 return Err("development server binds loopback only".into());
             }
-            let stack = Stack::open(&state, enable_faults, fail_after_release)?;
+            let stack = tokio::task::spawn_blocking(move || Stack::open(&state, enable_faults, fail_after_release)).await??;
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let addr = listener.local_addr()?;
             if let Some(path) = ready_file {
@@ -159,9 +217,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?,
                 )?;
             }
-            println!(
-                "{PROFILE}\nListening at http://{addr}; all routes require scoped credentials."
-            );
+            println!("Listening at http://{addr}; all routes require scoped credentials. {}", oic_service_local_stack::AUDIT_NOTICE);
             axum::serve(listener, stack.router())
                 .with_graceful_shutdown(async {
                     let mut term =

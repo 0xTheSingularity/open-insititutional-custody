@@ -324,6 +324,37 @@ release packaging or complete RFC004 setup/migration UI is claimed. Simulator
 journal limits are 20,000 commands and approximately 60 MiB; each new mutation
 replays prior commands, so this is a bounded trial, not a scalable chain store.
 
+### Testnet profile limits
+
+**Not audited; never use with real funds.** `bootstrap --network testnet`
+reads Sepolia, Solana devnet and Bitcoin signet. Fund its wallets the way the
+monitor can see:
+
+- **Ethereum Sepolia: send ETH directly** from a faucet or wallet to the
+  vault address. ETH that a contract forwards to the wallet (an internal
+  transfer) changes the balance but is not indexed, because public RPCs do
+  not trace internal calls; it opens a reconciliation-difference case. ERC-20
+  `Transfer` logs are indexed either way.
+- **Solana SPL tokens: send to the wallet's associated token account.**
+  Custody holdings, monitoring and transfers all use that one account per
+  mint. Tokens in any other token account the wallet owns are not counted;
+  moving tokens out of the associated account counts as an outflow. Move
+  tokens held elsewhere into the associated account to use them.
+- **An SPL token enrolled later is watched from the next scan.** Once its
+  admin quorum activates it, the stack adds the token's associated account
+  to the Solana watch set and records the slot it joined at in
+  `state/solana-watch.json`. Deposits after that slot reach the journal.
+  A balance the account already held shows as a reconciliation difference
+  until a signed correction posts it, so fund a new token after enrolling
+  it.
+- Provider URLs (`OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
+  `OIC_BITCOIN_SIGNET_ESPLORA_URL`) must be `https://`; plain `http://` is
+  accepted only for a node on this machine (a loopback address or
+  `localhost`).
+
+Verify: `cargo test -p oic-service-local-stack --lib` (the `live::tests`
+cover the Solana watch source and the URL check).
+
 Continue with the [independent approval client](approval-client.md),
 [network integration contracts](signer-network.md), or
 [development checks](development.md).
