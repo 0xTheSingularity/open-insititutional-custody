@@ -18,9 +18,10 @@
 //!    the profile binds the one read at connect.
 //! 2. Enroll `client.profile()`, derive the wallet with the Sui adapter
 //!    (FROST Ed25519 key, 32-byte address), and build with
-//!    `client.build_evidence(&[wallet], Commitment::Latest)`: every SUI coin
-//!    the wallet owns at one checkpoint becomes an `object:` item, which the
-//!    builder spends as gas.
+//!    `client.build_evidence(&[wallet], Commitment::Latest)`: the first 50
+//!    SUI coins the wallet owns at one checkpoint become `object:` items,
+//!    which the builder spends as gas. A wallet whose first 50 coins do not
+//!    cover payment and gas cannot build a transfer; merge its coins first.
 //! 3. `client.watch(wallet)` for every address the reconciler monitors,
 //!    then pass the client to `Broadcaster::register_network` and to the
 //!    reconciler (`Reconciler::start_at` at `BlockSource::finalized`, then
@@ -83,6 +84,10 @@ const CHECKPOINT_BATCH: u64 = 50;
 
 /// How long one read of the indexed tip is reused, so `sync` and the
 /// `reconcile` after it see the same tip.
+/// Checkpoints kept in memory (four batches); the reconciler keeps its own
+/// scan history, so older ones are only refetched if asked for again.
+const CACHED_CHECKPOINTS: u64 = 4 * CHECKPOINT_BATCH;
+
 const TIP_TTL: Duration = Duration::from_secs(5);
 
 /// Fields of an object the evidence needs.
@@ -90,7 +95,7 @@ const OBJECT_FIELDS: &str = "address version digest owner { __typename ... on Ad
     ... on ObjectOwner { address { address } } ... on Shared { initialSharedVersion } } contents { json type { repr } }";
 
 /// Fields of a transaction the effects need.
-const TX_FIELDS: &str = "digest sender { address } gasInput { gasSponsor { address } } effects { status checkpoint { sequenceNumber } \
+const TX_FIELDS: &str = "digest sender { address } gasInput { gasSponsor { address } } effects { status checkpoint { sequenceNumber digest } \
     gasEffects { gasSummary { computationCost storageCost storageRebate } } balanceChanges(first: 50) { pageInfo { hasNextPage endCursor } nodes { owner { address } amount coinType { repr } } } }";
 
 /// A public Sui network.
@@ -283,13 +288,13 @@ impl SuiRpcClient {
         Ok(SuiRpcClient { gql, cfg, chain_identifier, watched: Mutex::new((0, BTreeSet::new())), blocks: Mutex::new(BTreeMap::new()), tip: Mutex::new(None), seen: Mutex::new(BTreeSet::new()) })
     }
 
-    /// The profile id: devnet's includes the first 4 bytes of the chain
-    /// identifier, since every reset starts a new chain whose checkpoints
+    /// The profile id: devnet's includes the whole chain identifier (hex),
+    /// since every reset starts a new chain whose checkpoints
     /// must not share the old scan history (`sui-devnet-<hex>-v1`); testnet
     /// and mainnet keep theirs.
     pub fn chain_profile_id(&self) -> ChainProfileId {
         match self.cfg.network {
-            SuiNetwork::Devnet => ChainProfileId::unchecked(format!("sui-devnet-{}-v1", hex::encode(&self.chain_identifier[..4]))),
+            SuiNetwork::Devnet => ChainProfileId::unchecked(format!("sui-devnet-{}-v1", hex::encode(self.chain_identifier))),
             n => ChainProfileId::unchecked(n.chain_profile_id()),
         }
     }
@@ -329,7 +334,8 @@ impl SuiRpcClient {
 
     /// Build evidence at the newest indexed checkpoint: chain identifier,
     /// epoch, reference gas price, gas budget, and an `object:` item for
-    /// every SUI coin each of `owners` holds there.
+    /// each of the first 50 SUI coins each of `owners` holds there (one
+    /// page; see the module walkthrough).
     pub fn build_evidence(&self, owners: &[[u8; 32]], commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.view(true)?;
         let mut items = self.base_items(&view);
@@ -338,8 +344,8 @@ impl SuiRpcClient {
                 &format!("query($a: SuiAddress!, $c: UInt53!, $t: String!) {{ address(address: $a, atCheckpoint: $c) {{ objects(first: 50, filter: {{type: $t}}) {{ nodes {{ {OBJECT_FIELDS} }} }} }} }}"),
                 json!({ "a": addr(o), "c": view.sequence, "t": SUI_COIN_TYPE }),
             )?;
-            for n in d["address"]["objects"]["nodes"].as_array().into_iter().flatten() {
-                let (id, ev) = object_evidence(n)?;
+            for n in nodes(&d["address"]["objects"])? {
+                let (id, ev) = object_evidence(&n)?;
                 items.insert(object_key(&id), canon(&ev)?);
             }
         }
@@ -349,7 +355,7 @@ impl SuiRpcClient {
     /// MIST of SUI `owner` holds at the newest indexed checkpoint.
     pub fn balance_now(&self, owner: &[u8; 32]) -> OicResult<u64> {
         let d = self.gql.query("query($a: SuiAddress!) { address(address: $a) { balance(coinType: \"0x2::sui::SUI\") { totalBalance } } }", json!({ "a": addr(owner) }))?;
-        Ok(as_u64(&d["address"]["balance"]["totalBalance"]).unwrap_or(0))
+        total_balance(&d)
     }
 
     /// The newest indexed checkpoint, reused for [`TIP_TTL`] unless `fresh`.
@@ -372,7 +378,7 @@ impl SuiRpcClient {
             epoch: u64_field(&c["epoch"], "epochId")?,
             reference_gas_price: u64_field(&c["epoch"], "referenceGasPrice")?,
         };
-        Ok(keep_newer(&mut lock(&self.tip), v))
+        keep_newer(&mut lock(&self.tip), v)
     }
 
     fn base_items(&self, view: &View) -> BTreeMap<String, Bytes> {
@@ -414,6 +420,9 @@ impl SuiRpcClient {
             return Ok(TxLookup::NotFound);
         }
         let sequence = u64_field(cp, "sequenceNumber")?;
+        // Certified execution is final: remember it before anything else, so
+        // a later miss at a lagging backend is never read as absence.
+        lock(&self.seen).insert(*d);
         // Executed in a checkpoint above the view (the cached tip, or a
         // backend behind the one that answered): an executed transaction is
         // final, so this is `StaleEvidence`, never "not found", which would
@@ -421,11 +430,15 @@ impl SuiRpcClient {
         if sequence > view.sequence {
             return Err(OicError::stale_evidence(format!("transaction executed in checkpoint {sequence}, above the view's {}; retry", view.sequence)));
         }
-        lock(&self.seen).insert(*d);
+        let success = match e["status"].as_str() {
+            Some("SUCCESS") => true,
+            Some("FAILURE") => false,
+            other => return Err(OicError::stale_evidence(format!("transaction status {other:?} is neither SUCCESS nor FAILURE"))),
+        };
         Ok(TxLookup::Executed(TxObservation {
             checkpoint: sequence,
             checkpoint_digest: Bytes(digest_field(cp, "digest")?.to_vec()),
-            success: e["status"].as_str() == Some("SUCCESS"),
+            success,
             gas_charged: u64::try_from(gas_charged(&e["gasEffects"]["gasSummary"])?).map_err(|_| OicError::stale_evidence("gas charged exceeds u64"))?,
         }))
     }
@@ -489,6 +502,7 @@ impl SuiRpcClient {
         };
         for w in watched {
             let mut cursor: Option<String> = None;
+            let mut cursors = BTreeSet::new();
             loop {
                 let r = self.gql.query(
                     &format!(
@@ -506,10 +520,19 @@ impl SuiRpcClient {
                     }
                     let mut t = t.clone();
                     self.complete_balance_changes(&mut t, &d)?;
+                    // Bind the transaction to the checkpoints read above: a
+                    // backend switch between the two queries cannot attach
+                    // another chain's effects to these digests.
                     let cp = u64_field(&t["effects"]["checkpoint"], "sequenceNumber")?;
+                    match cps.get(&cp) {
+                        Some((digest, _)) if *digest == digest_field(&t["effects"]["checkpoint"], "digest")? => {}
+                        Some(_) => return Err(OicError::stale_evidence(format!("transaction names another checkpoint {cp} than the one read; retry"))),
+                        None => return Err(OicError::stale_evidence(format!("transaction checkpoint {cp} is outside {from}..={to}"))),
+                    }
                     by_cp.entry(cp).or_default().extend(transaction_effects(&t)?);
                 }
                 match next_cursor(page)? {
+                    Some(c) if !cursors.insert(c.clone()) => return Err(OicError::stale_evidence("a page repeated its continuation cursor")),
                     Some(c) => cursor = Some(c),
                     None => break,
                 }
@@ -532,7 +555,11 @@ impl SuiRpcClient {
     /// a transaction with many coin types never reports a partial set.
     fn complete_balance_changes(&self, t: &mut Value, d: &[u8; 32]) -> OicResult<()> {
         let mut cursor = next_cursor(&t["effects"]["balanceChanges"])?;
+        let mut cursors = BTreeSet::new();
         while let Some(c) = cursor {
+            if !cursors.insert(c.clone()) {
+                return Err(OicError::stale_evidence("a balance change page repeated its continuation cursor"));
+            }
             let r = self.gql.query(
                 "query($d: String!, $c: String) { transaction(digest: $d) { effects { balanceChanges(first: 50, after: $c) { \
                  pageInfo { hasNextPage endCursor } nodes { owner { address } amount coinType { repr } } } } } }",
@@ -547,17 +574,25 @@ impl SuiRpcClient {
     }
 }
 
-/// Cache the tip `read` unless `slot` holds a higher checkpoint, and
-/// return the tip to use, so a slower concurrent read never moves the head
-/// back. An equal checkpoint refreshes the cache time.
-fn keep_newer(slot: &mut Option<(Instant, View)>, read: View) -> View {
+/// Cache the tip `read` and return it, unless `slot` holds a higher
+/// checkpoint: then the read came from a backend behind the cached one, and
+/// is `StaleEvidence` (the cache is kept), so the head never moves back and
+/// an old view is never stamped as freshly observed. An equal checkpoint
+/// refreshes the cache time.
+fn keep_newer(slot: &mut Option<(Instant, View)>, read: View) -> OicResult<View> {
     if let Some((_, cached)) = slot.as_ref() {
         if cached.sequence > read.sequence {
-            return cached.clone();
+            return Err(OicError::stale_evidence(format!("tip read {} is behind the {} already seen; retry", read.sequence, cached.sequence)));
         }
     }
     *slot = Some((Instant::now(), read.clone()));
-    read
+    Ok(read)
+}
+
+/// `totalBalance` of `address.balance`; an unfunded address reports "0",
+/// so a missing or malformed amount is `StaleEvidence`, never zero.
+fn total_balance(d: &Value) -> OicResult<u64> {
+    as_u64(&d["address"]["balance"]["totalBalance"]).ok_or_else(|| OicError::stale_evidence("balance has no valid totalBalance"))
 }
 
 /// The `nodes` of a GraphQL connection; `StaleEvidence` when they are
@@ -570,8 +605,10 @@ fn nodes(connection: &Value) -> OicResult<Vec<Value>> {
 /// The cursor of a GraphQL connection's next page, `None` on the last page.
 fn next_cursor(connection: &Value) -> OicResult<Option<String>> {
     let info = &connection["pageInfo"];
-    if info["hasNextPage"].as_bool() != Some(true) {
-        return Ok(None);
+    match info["hasNextPage"].as_bool() {
+        Some(false) => return Ok(None),
+        Some(true) => {}
+        None => return Err(OicError::stale_evidence("a page has no boolean hasNextPage")),
     }
     info["endCursor"].as_str().map(|c| Some(c.to_string())).ok_or_else(|| OicError::stale_evidence("a page reports more but no end cursor"))
 }
@@ -602,7 +639,10 @@ impl ChainClient for SuiRpcClient {
             "mutation($tx: Base64!, $sigs: [Base64!]!) { executeTransaction(transactionDataBcs: $tx, signatures: $sigs) { effects { status } } }",
             json!({ "tx": b64.encode(&st.tx_bcs), "sigs": sigs }),
         )? {
-            Answer::Ok(_) => Ok(signed.chain_tx_id.clone()),
+            // Acknowledged only with executed effects; a bare success with
+            // no result leaves the outcome unknown.
+            Answer::Ok(d) if d["executeTransaction"]["effects"]["status"].is_string() => Ok(signed.chain_tx_id.clone()),
+            Answer::Ok(_) => Err(self.gql.err("executeTransaction returned no effects".into())),
             Answer::Errors(e) => Err(OicError::resource_conflict(format!("the node refused the transaction: {e}"))),
         }
     }
@@ -695,7 +735,12 @@ impl BlockSource for SuiRpcClient {
             for b in fetched {
                 cache.insert(b.state.height, b);
             }
-            return cache.get(&height).cloned().ok_or_else(|| OicError::stale_evidence(format!("checkpoint {height} was not fetched")));
+            let found = cache.get(&height).cloned();
+            // Keep only the newest batches; an evicted one is fetched again.
+            while cache.len() as u64 > CACHED_CHECKPOINTS {
+                cache.pop_first();
+            }
+            return found.ok_or_else(|| OicError::stale_evidence(format!("checkpoint {height} was not fetched")));
         }
     }
 
@@ -713,7 +758,7 @@ impl BlockSource for SuiRpcClient {
         if d["checkpoint"].is_null() || digest_field(&d["checkpoint"], "digest")?.as_slice() != state.hash.as_slice() {
             return Err(OicError::stale_evidence("checkpoint digest does not match the state reference"));
         }
-        Ok(Amount(u128::from(as_u64(&d["address"]["balance"]["totalBalance"]).unwrap_or(0))))
+        Ok(Amount(u128::from(total_balance(&d)?)))
     }
 }
 
@@ -881,21 +926,39 @@ mod tests {
         View { sequence, digest: [sequence as u8; 32], epoch: 1, reference_gas_price: 1000 }
     }
 
-    /// Two tip reads finish in either order; the newer one wins both times.
+    /// Partial or malformed answers are `StaleEvidence`, never "the end"
+    /// or "zero": the scan and the reconciler would accept them as complete.
+    #[test]
+    fn sui_pages_and_balances_are_parsed_strictly() {
+        assert_eq!(next_cursor(&json!({ "pageInfo": { "hasNextPage": false } })).unwrap(), None);
+        assert_eq!(next_cursor(&json!({ "pageInfo": { "hasNextPage": true, "endCursor": "c" } })).unwrap(), Some("c".into()));
+        assert_eq!(next_cursor(&json!({ "pageInfo": {} })).unwrap_err().code, ErrorCode::StaleEvidence, "no hasNextPage");
+        assert_eq!(nodes(&json!({ "nodes": [] })).unwrap(), Vec::<Value>::new(), "an empty page is valid");
+        assert_eq!(nodes(&json!({ "nodes": null })).unwrap_err().code, ErrorCode::StaleEvidence);
+        // An unfunded devnet address answers totalBalance "0".
+        assert_eq!(total_balance(&json!({ "address": { "balance": { "totalBalance": "0" } } })).unwrap(), 0);
+        for bad in [json!({ "address": { "balance": {} } }), json!({ "address": { "balance": { "totalBalance": "x" } } }), json!({ "address": null })] {
+            assert_eq!(total_balance(&bad).unwrap_err().code, ErrorCode::StaleEvidence, "{bad}");
+        }
+    }
+
+    /// Two tip reads finish in either order; the newer one is kept both
+    /// times, and a late older read is stale rather than re-stamped.
     #[test]
     fn sui_tip_cache_keeps_the_newer_read_in_either_completion_order() {
         let mut slot = None;
-        assert_eq!(keep_newer(&mut slot, view(10)).sequence, 10);
-        assert_eq!(keep_newer(&mut slot, view(9)).digest, [10; 32], "a late older read returns the cached newer tip");
-        assert_eq!(slot.as_ref().map(|(_, v)| v.sequence), Some(10), "and leaves it cached");
+        assert_eq!(keep_newer(&mut slot, view(10)).unwrap().sequence, 10);
+        let cached_at = slot.as_ref().unwrap().0;
+        assert_eq!(keep_newer(&mut slot, view(9)).unwrap_err().code, ErrorCode::StaleEvidence, "a late older read is stale, not re-stamped");
+        assert_eq!(slot.as_ref().map(|(at, v)| (*at, v.sequence)), Some((cached_at, 10)), "and leaves the cached tip and its time");
 
         let mut slot = None;
-        assert_eq!(keep_newer(&mut slot, view(9)).sequence, 9);
-        assert_eq!(keep_newer(&mut slot, view(10)).digest, [10; 32], "a later newer read replaces the older tip");
+        assert_eq!(keep_newer(&mut slot, view(9)).unwrap().sequence, 9);
+        assert_eq!(keep_newer(&mut slot, view(10)).unwrap().digest, [10; 32], "a later newer read replaces the older tip");
         assert_eq!(slot.as_ref().map(|(_, v)| v.sequence), Some(10));
 
         let before = slot.as_ref().unwrap().0;
-        keep_newer(&mut slot, view(10));
+        keep_newer(&mut slot, view(10)).unwrap();
         assert!(slot.as_ref().unwrap().0 >= before, "an equal checkpoint refreshes the cache time");
     }
 }
