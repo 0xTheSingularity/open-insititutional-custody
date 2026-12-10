@@ -35,6 +35,13 @@ const DELEGATION_WARNING =
   "The validators will hold your share and sign without you. Rotation and recovery are refused afterwards. This cannot be undone.";
 
 /** The Agent tab. */
+// The custody API refuses network delegation until validators can sign a
+// delegated user's sessions without the user party (`users.rs`,
+// `delegate_user_to_network`); delegating now would leave the wallet unable
+// to spend through the API.
+const DELEGATION_REFUSED =
+  "Not available yet: the custody service refuses network delegation until the validators can sign without you. Nothing can be sent.";
+
 export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
   const view = user.view;
   const agent = view.agent;
@@ -58,7 +65,7 @@ export function AgentTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUser
           : null;
   const grantReason = manage ?? delegated ?? (!mine ? "This browser does not hold the share for this wallet." : null);
   const changeReason = manage ?? (view.backup ? null : NO_BACKUP);
-  const delegateReason = manage ?? delegated ?? (!mine ? "This browser does not hold the share for this wallet." : null);
+  const delegateReason = manage ?? delegated ?? DELEGATION_REFUSED;
 
   const backupSecret = async (device: DeviceModule) => {
     const known = mine ? ctx.local!.backup : null;

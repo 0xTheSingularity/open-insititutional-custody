@@ -104,8 +104,17 @@ export type EnrolledUser = {
   network_key_id: string;
   view: UserKeyView;
   passkey: { public_key_sec1: string; rp_id: string; allowed_origins: string[] } | null;
+  /** The user point in force when `passkey` was registered. The custody
+   * API lets the current share replace the passkey once the point differs. */
+  passkey_user_point?: string | null;
   validator_identities: Record<string, string>;
 };
+
+/** Whether the share changed (rotation or recovery) since the approval
+ * passkey was registered, so the current share may replace it. */
+export function canReplaceApprovalPasskey(user: EnrolledUser): boolean {
+  return Boolean(user.passkey && user.passkey_user_point && user.passkey_user_point !== user.view.user_point);
+}
 /** `UserNetwork` (`GET /v1/user-networks/{key}`). */
 export type UserNetwork = {
   network_key_id: string;

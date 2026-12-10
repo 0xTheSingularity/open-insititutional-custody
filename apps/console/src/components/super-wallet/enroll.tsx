@@ -19,13 +19,16 @@ import {
   BACKUP_DELAY_SECONDS,
   MIN_ESCROW_DELAY_SECONDS,
   PRIMARY_DELAY_SECONDS,
+  canReplaceApprovalPasskey,
   formatDelay,
   readNetwork,
   walletRequest,
+  type EnrolledUser,
 } from "@/lib/super-wallet";
 import { cn } from "@/lib/utils";
 import {
   createPasskey,
+  currentSecret,
   secretFromPasskey,
   secretFromWallet,
   using,
@@ -35,6 +38,89 @@ import {
 import { Reason, WalletCard, manageReason, type WalletContext } from "./shared";
 
 type Method = "wallet" | "passkey";
+
+/**
+ * Finish or repair the user's setup on an enrolled wallet: register the
+ * approval passkey or enroll the Solana wallet when an earlier enrollment
+ * stopped after `POST users`, and replace the approval passkey once a
+ * rotation or recovery changed the share (the current share signs the new
+ * passkey; the custody API refuses a replacement before the share changes).
+ * Each step is idempotent, so a lost reply can be repeated after a reload.
+ */
+function SetupCard({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
+  const local = ctx.local?.root === user.root_id ? ctx.local : null;
+  const missingPasskey = !user.passkey;
+  const missingWallet = Boolean(local && !local.address);
+  const replace = canReplaceApprovalPasskey(user);
+  if (!missingPasskey && !missingWallet && !replace) return null;
+  const blocked = manageReason(ctx) ?? (!local ? "This browser does not hold the share for this wallet." : null);
+  const chain = ctx.network?.networkId ?? "solana";
+
+  const registerPasskey = (sign: boolean) =>
+    void ctx.run(async (device) => {
+      // A stored key from the interrupted enrollment is registered as is;
+      // otherwise (or to replace) a new passkey is created here.
+      const reuse = !sign && local!.approvalPublicKeySec1 && local!.approvalCredentialId;
+      const approval = reuse
+        ? { credentialId: local!.approvalCredentialId!, publicKeySec1: local!.approvalPublicKeySec1! }
+        : await createPasskey(`Super wallet approvals ${user.root_id.slice(0, 8)}`);
+      let signature: string | undefined;
+      if (sign) {
+        const { secret } = await currentSecret(device, local!, chain);
+        signature = await using([secret], () => secret.sign_approval_passkey(JSON.stringify(user.view), approval.publicKeySec1));
+      }
+      await walletRequest(`users/${user.root_id}/passkeys`, {
+        method: "POST",
+        body: { public_key_sec1: approval.publicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin], signature },
+      });
+      ctx.setLocal({ ...local!, approvalCredentialId: approval.credentialId, approvalPublicKeySec1: approval.publicKeySec1 });
+      return sign ? "Approval passkey replaced. Approve signatures with the new passkey." : "Approval passkey registered.";
+    });
+  const enrollWallet = () =>
+    void ctx.run(async () => {
+      const reply = (await walletRequest(`users/${user.root_id}/wallet`, { method: "POST" })) as {
+        wallet?: { address_display?: string };
+      };
+      ctx.setLocal({ ...local!, address: reply.wallet?.address_display ?? null });
+      return "Your Solana wallet is enrolled.";
+    });
+
+  return (
+    <Card>
+      <CardHeader>
+        <KeyRound className="size-5 text-muted-foreground" aria-hidden="true" />
+        <CardTitle>
+          <h2>{replace ? "Replace your approval passkey" : "Finish setting up"}</h2>
+        </CardTitle>
+        <CardDescription>
+          {replace
+            ? "Your share changed since the approval passkey was registered. If that passkey was lost, create a new one; your current share signs it."
+            : "Enrollment stopped before every step finished. Each step below is safe to repeat."}
+        </CardDescription>
+      </CardHeader>
+      <CardFooter className="flex flex-col items-start gap-3">
+        <div className="flex flex-wrap gap-3">
+          {missingPasskey && (
+            <Button disabled={ctx.busy || Boolean(blocked)} onClick={() => registerPasskey(false)}>
+              Register approval passkey
+            </Button>
+          )}
+          {missingWallet && (
+            <Button variant="outline" disabled={ctx.busy || Boolean(blocked)} onClick={enrollWallet}>
+              Enroll Solana wallet
+            </Button>
+          )}
+          {replace && (
+            <Button disabled={ctx.busy || Boolean(blocked)} onClick={() => registerPasskey(true)}>
+              Create and register a new approval passkey
+            </Button>
+          )}
+        </div>
+        {blocked && <Reason>{blocked}</Reason>}
+      </CardFooter>
+    </Card>
+  );
+}
 
 function Choice({
   selected,
@@ -113,7 +199,13 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
   const [hours, setHours] = useState("24");
   const [step, setStep] = useState("");
 
-  if (ctx.user) return <WalletCard ctx={ctx} user={ctx.user} />;
+  if (ctx.user)
+    return (
+      <div className="space-y-6">
+        <WalletCard ctx={ctx} user={ctx.user} />
+        <SetupCard ctx={ctx} user={ctx.user} />
+      </div>
+    );
 
   const delaySeconds = Number(hours) * 3600;
   const escrowError = !escrowOn
@@ -193,7 +285,14 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
       });
       setStep("Registering your share with the validators");
       await walletRequest("users", { method: "POST", body });
-      const local: LocalWallet = { root: root!, factor: factor!, approvalCredentialId: approval!.credentialId, address: null, backup: backupFactor };
+      const local: LocalWallet = {
+        root: root!,
+        factor: factor!,
+        approvalCredentialId: approval!.credentialId,
+        approvalPublicKeySec1: approval!.publicKeySec1,
+        address: null,
+        backup: backupFactor,
+      };
       ctx.setLocal(local);
       setStep("Registering your approval passkey");
       await walletRequest(`users/${root!}/passkeys`, {

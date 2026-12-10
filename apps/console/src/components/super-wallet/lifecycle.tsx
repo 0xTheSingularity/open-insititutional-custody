@@ -188,13 +188,13 @@ function RotationButtons({
   const complete = () =>
     void ctx.run(async () => {
       await walletRequest(`users/${user.root_id}/rotations/complete`, { method: "POST", body: {} });
-      if (ctx.local?.pendingFactor) ctx.setLocal({ ...ctx.local, factor: ctx.local.pendingFactor, pendingFactor: null });
+      if (ctx.local?.pendingFactor) ctx.setLocal({ ...ctx.local, factor: ctx.local.pendingFactor, pendingFactor: null, pendingPoint: null });
       return "Rotation completed. The new factor now holds your share; the address is unchanged.";
     });
   const cancel = () =>
     void ctx.run(async (device) => {
       await signWithShare(ctx, device, user, (s, v) => s.sign_rotation_cancel!(v), "rotations/cancel");
-      if (ctx.local) ctx.setLocal({ ...ctx.local, pendingFactor: null });
+      if (ctx.local) ctx.setLocal({ ...ctx.local, pendingFactor: null, pendingPoint: null });
       return "Rotation cancelled. Your current factor keeps the share.";
     });
   return (
@@ -232,15 +232,17 @@ export function RotateTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
         secret.free();
         throw e;
       });
-      const deal = await using([secret, next.secret], () =>
-        JSON.parse(secret.rotation(next.secret, JSON.stringify(view), JSON.stringify(user.validator_identities))),
-      );
+      const { deal, point } = await using([secret, next.secret], () => ({
+        deal: JSON.parse(secret.rotation(next.secret, JSON.stringify(view), JSON.stringify(user.validator_identities))),
+        point: next.secret.user_point(),
+      }));
+      // Save the new factor before sending: if the reply is lost after the
+      // validators rotated, the next load finds it by its user point.
+      const saved = { ...ctx.local!, pendingFactor: next.factor, pendingPoint: point };
+      ctx.setLocal(saved);
       const after = readView(await walletRequest(`users/${user.root_id}/rotations`, { method: "POST", body: { deal } }));
-      if (after.pending_rotation) {
-        ctx.setLocal({ ...ctx.local!, pendingFactor: next.factor });
-        return "Rotation held for the primary delay. Your current factor keeps the share until it completes.";
-      }
-      ctx.setLocal({ ...ctx.local!, factor: next.factor, pendingFactor: null });
+      if (after.pending_rotation) return "Rotation held for the primary delay. Your current factor keeps the share until it completes.";
+      ctx.setLocal({ ...saved, factor: next.factor, pendingFactor: null, pendingPoint: null });
       return "Rotated. The new factor holds your share; the address is unchanged.";
     });
   return (

@@ -456,6 +456,38 @@ export class UserSecret {
         }
     }
     /**
+     * `0x` signature binding a new approval passkey (`passkey_sec1_hex`,
+     * `0x` SEC1 public key) to the current share, for `signature` in
+     * `POST /v1/users/{root}/passkeys` after a rotation or recovery.
+     *
+     * Verify: `node apps/super-wallet-device/web/smoke.mjs /tmp/sw-web/pkg`
+     * @param {string} view_json
+     * @param {string} passkey_sec1_hex
+     * @returns {string}
+     */
+    sign_approval_passkey(view_json, passkey_sec1_hex) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(view_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(passkey_sec1_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.usersecret_sign_approval_passkey(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * `0x` signature cancelling the pending backup recovery.
      *
      * Verify: `cargo test -p oic-super-wallet-device --test device lifecycle_signatures_reach_the_validators`

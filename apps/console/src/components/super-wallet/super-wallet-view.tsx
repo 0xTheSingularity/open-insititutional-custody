@@ -38,7 +38,7 @@ import {
   walletTab,
 } from "@/lib/super-wallet";
 import { cn } from "@/lib/utils";
-import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, type LocalWallet } from "./device";
+import { deviceError, loadDevice, loadLocalWallet, saveLocalWallet, settleRotation, type LocalWallet } from "./device";
 import { EnrollTab } from "./enroll";
 import { ApproveTab } from "./approve";
 import { BackupTab, DelayAlerts, EscrowTab, RotateTab } from "./lifecycle";
@@ -102,7 +102,13 @@ export function SuperWalletView({
       setNetwork(pickNetwork(catalog));
       if (root) {
         try {
-          setUser(readEnrolled(await walletRequest(`users/${root}`)));
+          const enrolled = readEnrolled(await walletRequest(`users/${root}`));
+          setUser(enrolled);
+          const stored = loadLocalWallet();
+          if (stored?.root === root) {
+            const settled = settleRotation(stored, enrolled.view);
+            if (settled !== stored) setLocal(settled);
+          }
         } catch (e) {
           if (unavailable(e) === "not-found") setUser(null);
           throw e;
@@ -117,7 +123,7 @@ export function SuperWalletView({
       setState(unavailable(e));
       setDetail(e instanceof Error ? e.message : "");
     }
-  }, [demo, root]);
+  }, [demo, root, setLocal]);
 
   // Delay events: replay once, then follow from the last sequence.
   const pollEvents = useCallback(async () => {

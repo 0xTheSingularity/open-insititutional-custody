@@ -30,6 +30,7 @@ import {
   fromHex,
   getPasskey,
   loadDevice,
+  secretFromPasskey,
   secretFromWallet,
   type Assertion,
   type DeviceModule,
@@ -49,7 +50,14 @@ type Result = { session_id: string; outcome: "Signed" | "Refused" | "Aborted"; a
 
 // One device session per page and root: release steps need the nonces the
 // open step left inside it. Freed when the page goes away.
-const page: { root: string | null; session: DeviceSession | null } = { root: null, session: null };
+// `opened`: the sessions this page answered "open" for. Release steps of
+// any other session belong to another page and are left unanswered, so a
+// second Approve tab cannot refuse (and end) a session it did not open.
+const page: { root: string | null; session: DeviceSession | null; opened: Set<string> } = {
+  root: null,
+  session: null,
+  opened: new Set(),
+};
 if (typeof window !== "undefined")
   window.addEventListener("pagehide", () => {
     page.session?.free();
@@ -109,6 +117,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       if (page.root !== root) {
         page.session?.free();
         page.session = null;
+        page.opened = new Set();
         page.root = root;
       }
       const device = list.length ? await loadDevice() : null;
@@ -125,16 +134,19 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
           });
           continue;
         }
+        // Another page opened this session: its release is that page's to answer.
+        if (step.kind !== "abort" && !page.opened.has(step.session_id)) continue;
         // Release and abort steps are answered without asking again.
         answering.current.add(step.session_id);
         try {
           if (step.kind === "abort") {
-            const reply = page.session ? JSON.parse(page.session.abort(step.session_id)) : "aborted";
+            const reply = page.session && page.opened.has(step.session_id) ? JSON.parse(page.session.abort(step.session_id)) : "aborted";
+            page.opened.delete(step.session_id);
             await answer(step.session_id, reply);
             record({ session_id: step.session_id, outcome: "Aborted" });
           } else if (!page.session) {
-            await answer(step.session_id, refused("This page did not open the session."));
-            record({ session_id: step.session_id, outcome: "Refused", note: "Opened on another page" });
+            await answer(step.session_id, refused("This page lost the session it opened."));
+            record({ session_id: step.session_id, outcome: "Refused", note: "Session lost on this page" });
           } else {
             let reply: unknown;
             try {
@@ -144,6 +156,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
               reply = { refused: { error: { code: err.code, detail: err.message } } };
             }
             await answer(step.session_id, reply);
+            page.opened.delete(step.session_id);
             record({
               session_id: step.session_id,
               outcome: (reply as { released?: unknown }).released ? "Signed" : "Refused",
@@ -178,7 +191,13 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       const device: DeviceModule = await loadDevice();
       const challenge = fromHex(check.statement);
       let assertion: Assertion;
-      if (local.factor.kind === "passkey") {
+      const approvalId = local.approvalCredentialId;
+      if (local.factor.kind === "passkey" && approvalId && approvalId !== local.factor.credentialId) {
+        // After a rotation or recovery the share's passkey differs from the
+        // registered approval passkey: approve with that one, then derive.
+        assertion = (await getPasskey({ challenge, credentialId: approvalId })).assertion;
+        secret = (await secretFromPasskey(device, root, local.factor.credentialId)).secret;
+      } else if (local.factor.kind === "passkey") {
         // One prompt: the assertion over the statement and the PRF output.
         const got = await getPasskey({ challenge, credentialId: local.factor.credentialId, salt: device.prf_salt(root) });
         assertion = got.assertion;
@@ -195,6 +214,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       secret.free();
       secret = null;
       const opened = JSON.parse(page.session.open(JSON.stringify(step.raw))) as { round1: unknown };
+      page.opened.add(step.session_id);
       const reply = device.opened_reply(
         JSON.stringify(opened.round1),
         assertion.authenticatorData,

@@ -26,6 +26,7 @@ export interface UserSecret {
   sign_backup_request(view: string): string;
   sign_escrow_cancel(view: string): string;
   sign_escrow_withdrawal(view: string): string;
+  sign_approval_passkey(view: string, passkeySec1: string): string;
   backup_unseal_mask(view: string): string;
   rotation(next: UserSecret, view: string, identities: string): string;
   network_delegation(view: string, identities: string): string;
@@ -295,15 +296,35 @@ export type LocalWallet = {
   factor: { kind: "passkey"; credentialId: string } | { kind: "wallet"; wallet: string };
   /** The passkey registered with the custody service for approvals. */
   approvalCredentialId: string | null;
+  /** Its SEC1 public key, kept so an interrupted enrollment can register it. */
+  approvalPublicKeySec1?: string | null;
   address: string | null;
   /** The backup factor enrolled with the share, if it was set up here. */
   backup?: LocalWallet["factor"] | null;
-  /** A rotation dealt to this factor, waiting for its delay. */
+  /** A rotation dealt to this factor: saved before the rotation is sent,
+   * kept while it is held, and reconciled against `pendingPoint`. */
   pendingFactor?: LocalWallet["factor"] | null;
+  /** The user point of `pendingFactor`'s share (public). */
+  pendingPoint?: string | null;
   /** Display label for the agent; the custody API keeps only its cap. */
   agentName?: string;
 };
 const STORAGE = "oic-super-wallet";
+
+/**
+ * `local` with its saved rotation settled against the validators' `view`:
+ * the new factor becomes current once `view.user_point` is its point, stays
+ * pending while the held rotation names it, and is dropped otherwise (the
+ * rotation was refused or cancelled). Returns `local` itself when nothing
+ * changes.
+ */
+export function settleRotation(local: LocalWallet, view: { user_point: string; pending_rotation: { new_user_point: string } | null }): LocalWallet {
+  if (!local.pendingFactor || !local.pendingPoint) return local;
+  if (view.user_point === local.pendingPoint)
+    return { ...local, factor: local.pendingFactor, pendingFactor: null, pendingPoint: null };
+  if (view.pending_rotation?.new_user_point === local.pendingPoint) return local;
+  return { ...local, pendingFactor: null, pendingPoint: null };
+}
 
 /** The wallet share this browser last used, if any. */
 export function loadLocalWallet(): LocalWallet | null {

@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
+import { settleRotation, type LocalWallet } from "../src/components/super-wallet/device";
 import {
   canManageSuperWallet,
+  canReplaceApprovalPasskey,
   cosigners,
   formatCountdown,
   formatDelay,
@@ -28,6 +30,37 @@ test("super wallet management needs superwallet.manage, which only security_admi
     assert.equal(canManageSuperWallet({ capabilities: capabilitiesFor([role]) }), role === "security_admin", role);
   assert.equal(canManageSuperWallet(null), false);
   assert.equal(canManageSuperWallet(undefined), false);
+});
+
+test("a saved rotation settles by user point: promoted, kept while held, or dropped", () => {
+  const old = { kind: "passkey" as const, credentialId: "old" };
+  const next = { kind: "passkey" as const, credentialId: "new" };
+  const local: LocalWallet = { root: ROOT, factor: old, approvalCredentialId: "old", address: null, pendingFactor: next, pendingPoint: "0xnew" };
+  // The validators rotated (the reply may have been lost): the new factor is current.
+  const applied = settleRotation(local, { user_point: "0xnew", pending_rotation: null });
+  assert.deepEqual([applied.factor, applied.pendingFactor, applied.pendingPoint], [next, null, null]);
+  // Held for the delay: unchanged, the very same object.
+  assert.equal(settleRotation(local, { user_point: "0xold", pending_rotation: { new_user_point: "0xnew" } }), local);
+  // Refused, cancelled, or another rotation held: the saved factor is dropped, the old one stays.
+  for (const pending of [null, { new_user_point: "0xother" }]) {
+    const dropped = settleRotation(local, { user_point: "0xold", pending_rotation: pending });
+    assert.deepEqual([dropped.factor, dropped.pendingFactor], [old, null]);
+  }
+  const plain: LocalWallet = { root: ROOT, factor: old, approvalCredentialId: "old", address: null };
+  assert.equal(settleRotation(plain, { user_point: "0xnew", pending_rotation: null }), plain);
+});
+
+test("the approval passkey is replaceable only after the share changed", () => {
+  const user = (passkey_user_point: string | null | undefined, registered = true) =>
+    ({
+      passkey: registered ? { public_key_sec1: "0x02", rp_id: "localhost", allowed_origins: [] } : null,
+      passkey_user_point,
+      view: { user_point: "0xnow" },
+    }) as unknown as Parameters<typeof canReplaceApprovalPasskey>[0];
+  assert.equal(canReplaceApprovalPasskey(user("0xbefore")), true);
+  assert.equal(canReplaceApprovalPasskey(user("0xnow")), false);
+  assert.equal(canReplaceApprovalPasskey(user(undefined)), false, "unknown registration point: the API refuses too");
+  assert.equal(canReplaceApprovalPasskey(user("0xbefore", false)), false, "nothing registered: register instead");
 });
 
 test("root ids are exactly 64 lowercase hex characters", () => {

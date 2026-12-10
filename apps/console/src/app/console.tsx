@@ -289,14 +289,24 @@ export default function Console() {
         </p>
       )}
       <Button asChild variant="ghost" className="console-nav-link">
-        <Link
-          href={item.href}
-          onClick={() => setMenuOpen(false)}
-          aria-current={current.href === item.href ? "page" : undefined}
-        >
-          <item.icon className="size-4" aria-hidden="true" />
-          {item.label}
-        </Link>
+        {/* Only /wallet's CSP allows compiling the WASM device, and a client
+            navigation keeps the current document's CSP: cross that boundary
+            with a full page load. */}
+        {(item.href === "/wallet") !== (current.href === "/wallet") ? (
+          <a href={item.href} aria-current={current.href === item.href ? "page" : undefined}>
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </a>
+        ) : (
+          <Link
+            href={item.href}
+            onClick={() => setMenuOpen(false)}
+            aria-current={current.href === item.href ? "page" : undefined}
+          >
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </Link>
+        )}
       </Button>
     </Fragment>
   ));
