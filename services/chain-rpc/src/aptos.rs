@@ -404,6 +404,9 @@ impl AptosRpcClient {
     }
 
     /// Status of `hash` as of `view`: committed only at or below its version.
+    /// Committed above the view means the view came from a backend behind
+    /// the one that answered (a committed transaction is final), so that is
+    /// `StaleEvidence`, never "not found", which would read as a reorg.
     fn observation(&self, view: &View, hash: &[u8; 32]) -> OicResult<TxLookup> {
         let Some(t) = self.http.get(&format!("/transactions/by_hash/0x{}", hex::encode(hash)))? else { return Ok(TxLookup::NotFound) };
         if t["type"].as_str() != Some("user_transaction") {
@@ -411,7 +414,7 @@ impl AptosRpcClient {
         }
         let version = u64_field(&t, "version")?;
         if version > view.version {
-            return Ok(TxLookup::NotFound);
+            return Err(OicError::stale_evidence(format!("transaction committed at version {version}, above the view's {}; retry", view.version)));
         }
         let block = self.http.need(&format!("/blocks/by_version/{version}"))?;
         Ok(TxLookup::Committed(TxObservation {
