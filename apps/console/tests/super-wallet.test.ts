@@ -171,6 +171,12 @@ test("a cached reply is dropped once its session leaves the list", async () => {
   page.replies.set("gone", { kind: "release", reply: { released: {} } });
   assert.equal(await relay(ROOT, []), null);
   assert.deepEqual([page.owner.size, page.replies.size, freed], [0, 0, 1]);
+  // An accepted open whose session is briefly unlisted keeps its owner for the release.
+  page.owner.set("opened", session);
+  page.replies.set("opened", { kind: "open", reply: { opened: {} } });
+  assert.equal(await relay(ROOT, []), null);
+  assert.deepEqual([page.owner.get("opened"), page.replies.size, freed], [session, 0, 1]);
+  page.owner.clear();
 });
 
 test("the approval passkey is replaceable only after the share changed", () => {

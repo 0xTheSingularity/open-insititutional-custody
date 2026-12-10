@@ -81,8 +81,14 @@ export async function relay(root: string, list: SessionStep[]): Promise<string |
   }
   // A cached reply whose session left the list was delivered (only its
   // answer was lost) or the session ended: nothing will ask for it again.
+  // After an open reply the session can drop off the list until its
+  // release step is published, so its owner (holding the nonces) stays.
   const listed = new Set(list.map((s) => s.session_id));
-  for (const id of [...page.replies.keys()]) if (!listed.has(id) && !page.answering.has(id)) settle(id);
+  for (const [id, cached] of [...page.replies]) {
+    if (listed.has(id) || page.answering.has(id)) continue;
+    if (cached.kind === "open") page.replies.delete(id);
+    else settle(id);
+  }
   let error: string | null = null;
   for (const step of list) {
     const id = step.session_id;
