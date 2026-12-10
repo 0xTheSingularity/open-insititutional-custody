@@ -91,8 +91,28 @@
 //! [`crate::FrostProvider::complete_backup_recovery`] unseals the
 //! shares, retires the old point and makes `A_backup` the user point. The
 //! address does not change.
+//!
+//! ## Delivering dealt shares through a relay
+//!
+//! Not audited; never use with real funds. A relay that sees `t` plaintext
+//! shares of a deal rebuilds the dealt secret, so a device that sends deals
+//! through the API seals them first: [`UserDeal::seal`],
+//! [`BackupDeal::seal`] and [`EscrowDeal::seal`] encrypt each share to its
+//! validator's identity key (ECIES on Edwards25519, [`SEAL_CONTEXT`]),
+//! bound to the validator, root id, deal kind and commitment. Validators
+//! open their own share in
+//! [`crate::FrostEd25519Provider::accept_sealed_user_deal_at`] and
+//! [`crate::FrostEd25519Provider::register_user_with_sealed_recovery`].
+//!
+//! Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
 
 use crate::{frost_err, not_found, participant_identifier, FrostProvider, SessionState};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+// Validator identity keys are Ed25519 on every signing curve, so sealing a
+// share to one uses curve25519 directly, apart from the signing suite.
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar as IdentityScalar;
 use frost::keys::{KeyPackage, PublicKeyPackage, SecretShare, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare};
 use frost::round1::{SigningCommitments, SigningNonces};
 use frost::{Identifier, SigningKey, SigningPackage, VerifyingKey};
@@ -127,6 +147,10 @@ pub const ESCROW_CANCEL_CONTEXT: &str = "SW/escrow-cancel/v1";
 pub const ESCROW_WITHDRAW_CONTEXT: &str = "SW/escrow-withdraw/v1";
 /// Context of the primary's (`W`'s) cancellation of a pending backup recovery.
 pub const BACKUP_CANCEL_CONTEXT: &str = "SW/backup-cancel/v1";
+/// Context of the current share's cancellation of a held primary rotation.
+pub const ROTATION_CANCEL_CONTEXT: &str = "SW/rotation-cancel/v1";
+/// Context of the current share's binding of a new approval passkey.
+pub const APPROVAL_PASSKEY_CONTEXT: &str = "SW/approval-passkey/v1";
 
 // ---------------------------------------------------------------------------
 // Scalar and point helpers (public data travels as 32-byte encodings)
@@ -547,6 +571,35 @@ impl UserShareKey {
         self.sign(&change.statement(&view.root_id, b.backup_point.as_slice(), &agent.capability), rng)
     }
 
+    /// Cancel the primary rotation `view` shows as pending (not audited;
+    /// never use with real funds). `self` is the current user share, the
+    /// one the rotation would retire; the signature covers
+    /// [`rotation_cancel_statement`] for this root id, network key, current
+    /// user point and the pending rotation's new point and `ready_at`, so it
+    /// cancels only that rotation. Send it to every validator's
+    /// [`crate::FrostEd25519Provider::cancel_user_rotation`] (over the API:
+    /// `POST /v1/users/{root}/rotations/cancel`). Refuses a view with no
+    /// pending rotation (`NotFound`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share rotation_cancel`
+    pub fn sign_rotation_cancel<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, rng: &mut R) -> OicResult<Bytes> {
+        let p = view.pending_rotation.as_ref().ok_or_else(|| not_found("no primary rotation is pending"))?;
+        self.sign(&rotation_cancel_statement(&view.root_id, &view.network_key_id, &view.user_point, &p.new_user_point, p.ready_at), rng)
+    }
+
+    /// The current share's binding of a new approval passkey (not audited;
+    /// never use with real funds): a signature over
+    /// [`approval_passkey_statement`] for this root id, the current user
+    /// point and the passkey's SEC1 public key. A host that gates user
+    /// sessions on an approval passkey checks it with
+    /// [`verify_approval_passkey`] before replacing the passkey, for example
+    /// after a recovery that lost the old one (`POST /v1/users/{root}/passkeys`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share approval_passkey`
+    pub fn sign_approval_passkey<R: CryptoRngCore + ?Sized>(&self, view: &UserKeyView, passkey_sec1: &[u8], rng: &mut R) -> OicResult<Bytes> {
+        self.sign(&approval_passkey_statement(&view.root_id, &view.user_point, passkey_sec1), rng)
+    }
+
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
     /// address: deals `d = a_old - a_new` t-of-n to `view.committee` with
     /// FROST `split`, registers `new` with a fresh proof, and authorizes both
@@ -703,6 +756,46 @@ fn backup_user_statement(root_id: &RootId, factor: RecoveryFactor, exit: &ExitAu
 fn backup_cancel_statement(root_id: &RootId, backup_point: &Bytes, attempt: u64) -> Vec<u8> {
     let attempt = attempt.to_be_bytes();
     length_prefixed(&[BACKUP_CANCEL_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), backup_point.as_slice(), &attempt])
+}
+
+/// The statement [`UserShareKey::sign_approval_passkey`] signs:
+/// `"SW/approval-passkey/v1" || curve || root_id || user_point || passkey_sec1`,
+/// length-prefixed.
+pub fn approval_passkey_statement(root_id: &RootId, user_point: &Bytes, passkey_sec1: &[u8]) -> Vec<u8> {
+    length_prefixed(&[APPROVAL_PASSKEY_CONTEXT.as_bytes(), CURVE_ID.as_bytes(), root_id.as_bytes(), user_point.as_slice(), passkey_sec1])
+}
+
+/// Check that the share behind `view.user_point` signed `passkey_sec1` as
+/// this user's approval passkey ([`UserShareKey::sign_approval_passkey`]).
+/// Refuses any other signer, root id, user point or passkey
+/// (`InvalidSignature`). Not audited; never use with real funds.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share approval_passkey`
+pub fn verify_approval_passkey(view: &UserKeyView, passkey_sec1: &[u8], signature: &[u8]) -> OicResult<()> {
+    verify_user_signature(view.user_point.as_slice(), &approval_passkey_statement(&view.root_id, &view.user_point, passkey_sec1), signature)
+}
+
+/// Bytes the current user share signs to cancel a held primary rotation:
+/// `lp("SW/rotation-cancel/v1") || lp("ed25519") || lp(root_id) ||
+/// lp(network key id) || lp(current A_u) || lp(pending new A_u) || lp(u64be(ready_at))`.
+///
+/// Use: [`UserShareKey::sign_rotation_cancel`] signs it and
+/// [`crate::FrostEd25519Provider::cancel_user_rotation`] rebuilds it from
+/// its own record, so a cancellation of one pending rotation does not
+/// cancel a later one with another point or another `ready_at`.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share rotation_cancel`
+pub fn rotation_cancel_statement(root_id: &RootId, network_key_id: &KeyId, current_user_point: &Bytes, new_user_point: &Bytes, ready_at: u64) -> Vec<u8> {
+    let ready_at = ready_at.to_be_bytes();
+    length_prefixed(&[
+        ROTATION_CANCEL_CONTEXT.as_bytes(),
+        CURVE_ID.as_bytes(),
+        root_id.as_bytes(),
+        network_key_id.as_str().as_bytes(),
+        current_user_point.as_slice(),
+        new_user_point.as_slice(),
+        &ready_at,
+    ])
 }
 
 /// Bytes the backup factor signs to request a backup recovery:
@@ -893,6 +986,204 @@ pub struct UserDeal {
 impl fmt::Debug for UserDeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("UserDeal([REDACTED])")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sealed deal delivery (ECIES on Edwards25519). Not audited; never use with
+// real funds.
+// ---------------------------------------------------------------------------
+
+/// Label of the sealed-share key derivation.
+pub const SEAL_CONTEXT: &str = "SW/seal/v1";
+/// Length of one sealed share: `E` (32) || ChaCha20-Poly1305 ciphertext (32) and tag (16).
+const SEALED_SHARE_LEN: usize = 32 + 32 + 16;
+const SEAL_ROTATION: &str = "rotation";
+const SEAL_NETWORK_DELEGATION: &str = "network_delegation";
+const SEAL_BACKUP: &str = "backup";
+const SEAL_ESCROW: &str = "escrow";
+
+fn user_deal_tag(kind: &UserDealKind) -> &'static str {
+    match kind {
+        UserDealKind::Rotation { .. } => SEAL_ROTATION,
+        UserDealKind::NetworkDelegation => SEAL_NETWORK_DELEGATION,
+    }
+}
+
+/// What a sealed share is bound to: `lp(recipient) || lp(root_id) ||
+/// lp(kind) || lp(commitment)`. It is the AEAD's associated data and part
+/// of the key derivation, so a sealed share opens only for its validator,
+/// user, deal and deal kind.
+fn seal_context(recipient: &ParticipantId, root_id: &RootId, kind: &str, commitment: &Bytes) -> Vec<u8> {
+    length_prefixed(&[recipient.as_str().as_bytes(), root_id.as_bytes(), kind.as_bytes(), commitment.as_slice()])
+}
+
+/// `SHA-256(lp("SW/seal/v1") || lp("ed25519") || lp(E) || lp(V) || lp(S) || lp(context))`.
+fn seal_key(ephemeral: &[u8], recipient: &[u8], shared: &[u8], context: &[u8]) -> Zeroizing<[u8; 32]> {
+    let input = Zeroizing::new(length_prefixed(&[SEAL_CONTEXT.as_bytes(), b"ed25519", ephemeral, recipient, shared, context]));
+    Zeroizing::new(sha2::Sha256::digest(input.as_slice()).into())
+}
+
+/// Seal one 32-byte share to the validator identity key `identity`:
+/// fresh `e`, `E = e*B`, `S = e*V`, ChaCha20-Poly1305 under [`seal_key`]
+/// with an all-zero nonce (the key is unique per `e`) and `context` as AAD.
+/// Returns `E || ciphertext`. Refuses an identity key that is not canonical,
+/// is the identity or has a small-order component (`InvalidRequest`).
+fn seal_share<R: CryptoRngCore + ?Sized>(identity: &[u8; 32], context: &[u8], share: &[u8; 32], rng: &mut R) -> OicResult<Bytes> {
+    let v = identity_point(identity).map_err(|e| OicError::invalid_request(format!("validator identity key: {}", e.detail)))?;
+    let mut wide = Zeroizing::new([0u8; 64]);
+    rng.fill_bytes(wide.as_mut());
+    let mut e = IdentityScalar::from_bytes_mod_order_wide(&wide);
+    let ephemeral = EdwardsPoint::mul_base(&e).compress().to_bytes();
+    let shared = Zeroizing::new((v * e).compress().to_bytes());
+    e.zeroize();
+    let key = seal_key(&ephemeral, identity, shared.as_slice(), context);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: share.as_slice(), aad: context })
+        .map_err(|_| OicError::internal("share sealing failed"))?;
+    Ok(Bytes([ephemeral.as_slice(), &ct].concat()))
+}
+
+/// An Ed25519 identity point for sealing: canonical, not the identity and
+/// torsion-free, so a small-order key cannot force a known shared secret.
+fn identity_point(bytes: &[u8]) -> OicResult<EdwardsPoint> {
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| OicError::invalid_request("an Ed25519 point is 32 bytes"))?;
+    let p = CompressedEdwardsY(arr).decompress().ok_or_else(|| OicError::invalid_request("not an Ed25519 point"))?;
+    if p.compress().to_bytes() != arr || p.is_small_order() || !p.is_torsion_free() {
+        return Err(OicError::invalid_request("not a canonical prime-order Ed25519 point"));
+    }
+    Ok(p)
+}
+
+/// Open a share sealed by [`seal_share`] with the recipient's identity key:
+/// `S = v*E`, `v` the identity key's expanded secret scalar. Refuses a
+/// malformed or small-order `E` (`InvalidRequest`) and a ciphertext that
+/// does not authenticate under this key and `context` (`InvalidSignature`).
+fn open_share(identity: &ed25519_dalek::SigningKey, context: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<[u8; 32]>> {
+    if sealed.len() != SEALED_SHARE_LEN {
+        return Err(OicError::invalid_request(format!("a sealed share is {SEALED_SHARE_LEN} bytes")));
+    }
+    let ephemeral = identity_point(&sealed[..32]).map_err(|e| OicError::invalid_request(format!("sealed share ephemeral point: {}", e.detail)))?;
+    let mut v = identity.to_scalar();
+    let shared = Zeroizing::new((ephemeral * v).compress().to_bytes());
+    v.zeroize();
+    let key = seal_key(&sealed[..32], identity.verifying_key().as_bytes(), shared.as_slice(), context);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: &sealed[32..], aad: context })
+            .map_err(|_| OicError::invalid_signature("sealed share does not open for this validator, user, deal and deal kind"))?,
+    );
+    let share: [u8; 32] = plain.as_slice().try_into().map_err(|_| OicError::invalid_request("sealed share is not 32 bytes"))?;
+    Ok(Zeroizing::new(share))
+}
+
+fn seal_shares<R: CryptoRngCore + ?Sized>(
+    shares: &DealtShares,
+    identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    root_id: &RootId,
+    kind: &str,
+    commitment: &Bytes,
+    rng: &mut R,
+) -> OicResult<BTreeMap<ParticipantId, Bytes>> {
+    let mut out = BTreeMap::new();
+    for (p, share) in shares {
+        let identity = identities.get(p).ok_or_else(|| OicError::invalid_request(format!("no identity key for validator {p}; seal needs one per dealt share")))?;
+        out.insert(p.clone(), seal_share(identity, &seal_context(p, root_id, kind, commitment), share, rng)?);
+    }
+    Ok(out)
+}
+
+/// A [`UserDeal`] whose shares are each sealed to their validator's
+/// identity key, safe to send through the API. Not audited; never use with
+/// real funds.
+///
+/// How to use: the device calls [`UserDeal::seal`] with the committee's
+/// identity keys (`GET /v1/users/{root}` lists them as
+/// `validator_identities`) and posts the result; each validator opens its
+/// own share with
+/// [`crate::FrostEd25519Provider::accept_sealed_user_deal_at`].
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedUserDeal {
+    /// The deal's public part, unchanged.
+    pub public: UserDealPublic,
+    /// Per validator: `E || ChaCha20-Poly1305(share)`, 80 bytes.
+    pub sealed_shares: BTreeMap<ParticipantId, Bytes>,
+}
+
+/// A [`BackupDeal`] with each share sealed to its validator. Not audited;
+/// never use with real funds.
+///
+/// How to use: the device calls [`BackupDeal::seal`] and sends the result
+/// with the registration; each validator opens its own share with
+/// [`crate::FrostEd25519Provider::register_user_with_sealed_recovery`].
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBackupDeal {
+    /// The enrollment's public part, unchanged.
+    pub public: BackupEnrollment,
+    /// Per validator: `E || ChaCha20-Poly1305(share)`, 80 bytes.
+    pub sealed_shares: BTreeMap<ParticipantId, Bytes>,
+}
+
+/// An [`EscrowDeal`] with each share sealed to its validator. Not audited;
+/// never use with real funds.
+///
+/// How to use: the device calls [`EscrowDeal::seal`] and sends the result
+/// with the registration; each validator opens its own share with
+/// [`crate::FrostEd25519Provider::register_user_with_sealed_recovery`]. The
+/// API never sees a plaintext share, so an operator who is also the escrow
+/// holder cannot pool `t` of them to rebuild `a_u - a_esc`.
+///
+/// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedEscrowDeal {
+    /// The enrollment's public part, unchanged.
+    pub public: EscrowEnrollment,
+    /// Per validator: `E || ChaCha20-Poly1305(share)`, 80 bytes.
+    pub sealed_shares: BTreeMap<ParticipantId, Bytes>,
+}
+
+impl UserDeal {
+    /// Seal each share to its validator's Ed25519 identity key (ECIES on
+    /// Edwards25519, label `SW/seal/v1`; not audited, never use with real
+    /// funds). `identities` maps every dealt validator to its 32-byte
+    /// identity public key. Each sealed share is bound to its validator,
+    /// the root id, the deal kind (`rotation` or `network_delegation`) and
+    /// the commitment. Refuses a missing identity and an identity key that
+    /// is non-canonical, small-order or the identity (`InvalidRequest`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn seal<R: CryptoRngCore + ?Sized>(&self, identities: &BTreeMap<ParticipantId, [u8; 32]>, rng: &mut R) -> OicResult<SealedUserDeal> {
+        let p = &self.public;
+        let sealed_shares = seal_shares(&self.shares, identities, &p.root_id, user_deal_tag(&p.kind), &p.commitment, rng)?;
+        Ok(SealedUserDeal { public: p.clone(), sealed_shares })
+    }
+}
+
+impl BackupDeal {
+    /// [`UserDeal::seal`] for a backup enrollment (deal kind `backup`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn seal<R: CryptoRngCore + ?Sized>(&self, identities: &BTreeMap<ParticipantId, [u8; 32]>, rng: &mut R) -> OicResult<SealedBackupDeal> {
+        let p = &self.public;
+        let sealed_shares = seal_shares(&self.shares, identities, &p.root_id, SEAL_BACKUP, &p.commitment, rng)?;
+        Ok(SealedBackupDeal { public: p.clone(), sealed_shares })
+    }
+}
+
+impl EscrowDeal {
+    /// [`UserDeal::seal`] for a company escrow enrollment (deal kind `escrow`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn seal<R: CryptoRngCore + ?Sized>(&self, identities: &BTreeMap<ParticipantId, [u8; 32]>, rng: &mut R) -> OicResult<SealedEscrowDeal> {
+        let p = &self.public;
+        let sealed_shares = seal_shares(&self.shares, identities, &p.root_id, SEAL_ESCROW, &p.commitment, rng)?;
+        Ok(SealedEscrowDeal { public: p.clone(), sealed_shares })
     }
 }
 
@@ -2137,6 +2428,82 @@ impl FrostProvider {
         escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
         backup: Option<(&BackupEnrollment, &[u8; 32])>,
     ) -> OicResult<UserKeyView> {
+        let (key_epoch, rec) = self.prepare_registration(key_id, registration, escrow, backup)?;
+        self.update_users(|users| {
+            if rec.escrow.is_some() || rec.backup.is_some() {
+                self.refuse_during_refresh(key_id)?;
+            }
+            // `install` swaps the key before it takes `users` to move every
+            // view, so a view built from the loaded epoch is either moved by
+            // it or refused here; retry the registration on `ResourceConflict`.
+            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(key_epoch) {
+                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", key_epoch)));
+            }
+            let slot = (key_id.clone(), registration.root_id);
+            if users.contains_key(&slot) {
+                return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
+            }
+            let out = rec.public_view();
+            users.insert(slot, rec);
+            Ok(out)
+        })
+    }
+
+    /// Check a registration with sealed recovery deals the way
+    /// [`Self::register_user_with_sealed_recovery`] would, without changing
+    /// any state, and return the view it would register (not audited; never
+    /// use with real funds). A host that registers one user on several
+    /// validators calls this on every validator first, so a sealed share
+    /// that does not open or check for one of them refuses the enrollment
+    /// everywhere. When this validator already registered the root (an
+    /// interrupted enrollment being resent), it returns the stored view only
+    /// if the stored enrollment is this one: same user point, and the same
+    /// escrow and backup points and commitments. Any other resend is refused
+    /// (`ResourceConflict`), so a regenerated deal cannot mix two
+    /// enrollments across validators. Otherwise the same refusals as the
+    /// registration.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn check_user_registration_with_sealed_recovery(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<&SealedEscrowDeal>,
+        backup: Option<&SealedBackupDeal>,
+    ) -> OicResult<UserKeyView> {
+        let escrow_share = escrow.map(|e| self.open_sealed_share(&e.sealed_shares, &e.public.root_id, SEAL_ESCROW, &e.public.commitment)).transpose()?;
+        let backup_share = backup.map(|b| self.open_sealed_share(&b.sealed_shares, &b.public.root_id, SEAL_BACKUP, &b.public.commitment)).transpose()?;
+        let (_, rec) = self.prepare_registration(
+            key_id,
+            registration,
+            escrow.zip(escrow_share.as_ref()).map(|(e, s)| (&e.public, &**s)),
+            backup.zip(backup_share.as_ref()).map(|(b, s)| (&b.public, &**s)),
+        )?;
+        if let Some(stored) = self.users.lock().get(&(key_id.clone(), registration.root_id)) {
+            let same = stored.view.user_point == rec.view.user_point
+                && stored.escrow.as_ref().map(|e| (&e.point, &e.commitment)) == rec.escrow.as_ref().map(|e| (&e.point, &e.commitment))
+                && stored.backup.as_ref().map(|b| (&b.point, &b.commitment)) == rec.backup.as_ref().map(|b| (&b.point, &b.commitment));
+            return if same {
+                Ok(stored.public_view())
+            } else {
+                Err(OicError::resource_conflict(format!("root {} is registered here with another enrollment", registration.root_id)))
+            };
+        }
+        if rec.escrow.is_some() || rec.backup.is_some() {
+            self.refuse_during_refresh(key_id)?;
+        }
+        Ok(rec.public_view())
+    }
+
+    /// Everything [`Self::register`] checks, as the record it would insert
+    /// and the key epoch it was built from; no state changes.
+    fn prepare_registration(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<(&EscrowEnrollment, &[u8; 32])>,
+        backup: Option<(&BackupEnrollment, &[u8; 32])>,
+    ) -> OicResult<(Epoch, UserRecord)> {
         registration.verify()?;
         let (desc, pkp) = {
             let keys = self.keys.lock();
@@ -2231,25 +2598,7 @@ impl FrostProvider {
             pending_rotation: None,
             key_holders: Vec::new(),
         };
-        self.update_users(|users| {
-            if escrow.is_some() || backup.is_some() {
-                self.refuse_during_refresh(key_id)?;
-            }
-            // `install` swaps the key before it takes `users` to move every
-            // view, so a view built from the loaded epoch is either moved by
-            // it or refused here; retry the registration on `ResourceConflict`.
-            if self.keys.lock().get(key_id).map(|k| k.descriptor.key_epoch) != Some(desc.key_epoch) {
-                return Err(OicError::resource_conflict(format!("key {key_id} moved off epoch {} during registration; retry", desc.key_epoch)));
-            }
-            let slot = (key_id.clone(), registration.root_id);
-            if users.contains_key(&slot) {
-                return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
-            }
-            let rec = UserRecord::new(view, escrow, backup);
-            let out = rec.public_view();
-            users.insert(slot, rec);
-            Ok(out)
-        })
+        Ok((desc.key_epoch, UserRecord::new(view, escrow, backup)))
     }
 
     /// An escrow holder asks to recover a user who opted in. `signature`
@@ -2577,6 +2926,102 @@ impl FrostProvider {
     /// Any other deal applies at once, as with `accept_user_deal`.
     pub fn accept_user_deal_at(&self, key_id: &KeyId, deal: &UserDealPublic, share: &[u8; 32], now: u64) -> OicResult<UserKeyView> {
         self.accept_deal(key_id, deal, share, Some(now))
+    }
+
+    /// Open this validator's share of a [`SealedUserDeal`] with its identity
+    /// key, then run [`Self::accept_user_deal_at`] (not audited; never use
+    /// with real funds). Use it when the deal came through an untrusted
+    /// relay such as the API. Refuses: no identity key
+    /// (`UnsupportedCapability`); no sealed share for this validator or a
+    /// malformed one (`InvalidRequest`); a share sealed to another
+    /// validator, root id, deal kind or commitment, or a tampered ciphertext
+    /// (`InvalidSignature`); then everything `accept_user_deal_at` refuses.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn accept_sealed_user_deal_at(&self, key_id: &KeyId, deal: &SealedUserDeal, now: u64) -> OicResult<UserKeyView> {
+        let p = &deal.public;
+        let share = self.open_sealed_share(&deal.sealed_shares, &p.root_id, user_deal_tag(&p.kind), &p.commitment)?;
+        self.accept_user_deal_at(key_id, p, &share, now)
+    }
+
+    /// Check a [`SealedUserDeal`] the way [`Self::accept_sealed_user_deal_at`]
+    /// would, without changing any state (not audited; never use with real
+    /// funds). A host that applies one deal to several validators calls this
+    /// on every validator first, so a share that does not open or check for
+    /// one of them refuses the deal everywhere instead of rotating some
+    /// validators and not others. Same refusals as `accept_sealed_user_deal_at`,
+    /// except the clock-dependent hold.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn check_sealed_user_deal(&self, key_id: &KeyId, deal: &SealedUserDeal) -> OicResult<()> {
+        let p = &deal.public;
+        let share = self.open_sealed_share(&deal.sealed_shares, &p.root_id, user_deal_tag(&p.kind), &p.commitment)?;
+        self.refuse_during_refresh(key_id)?;
+        let users = self.users.lock();
+        let rec = users.get(&(key_id.clone(), p.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", p.root_id)))?;
+        if rec.pending_rotation.is_some() {
+            return Err(OicError::resource_conflict("a primary rotation is pending; complete it first"));
+        }
+        rec.check_deal(self.identifier, p, &share)?.zeroize();
+        Ok(())
+    }
+
+    /// [`Self::register_user_with_recovery`] with sealed deals: opens this
+    /// validator's share of each given deal with its identity key, then
+    /// registers (not audited; never use with real funds). Same refusals as
+    /// [`Self::accept_sealed_user_deal_at`] for each sealed share, then
+    /// those of `register_user_with_recovery`.
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share sealed`
+    pub fn register_user_with_sealed_recovery(
+        &self,
+        key_id: &KeyId,
+        registration: &UserRegistration,
+        escrow: Option<&SealedEscrowDeal>,
+        backup: Option<&SealedBackupDeal>,
+    ) -> OicResult<UserKeyView> {
+        let escrow_share = escrow.map(|e| self.open_sealed_share(&e.sealed_shares, &e.public.root_id, SEAL_ESCROW, &e.public.commitment)).transpose()?;
+        let backup_share = backup.map(|b| self.open_sealed_share(&b.sealed_shares, &b.public.root_id, SEAL_BACKUP, &b.public.commitment)).transpose()?;
+        self.register_user_with_recovery(
+            key_id,
+            registration,
+            escrow.zip(escrow_share.as_ref()).map(|(e, s)| (&e.public, &**s)),
+            backup.zip(backup_share.as_ref()).map(|(b, s)| (&b.public, &**s)),
+        )
+    }
+
+    fn open_sealed_share(&self, sealed: &BTreeMap<ParticipantId, Bytes>, root_id: &RootId, kind: &str, commitment: &Bytes) -> OicResult<Zeroizing<[u8; 32]>> {
+        let mine = sealed.get(&self.participant).ok_or_else(|| OicError::invalid_request(format!("the deal carries no sealed share for {}", self.participant)))?;
+        let identity = self.identity.lock();
+        let identity = identity.as_ref().ok_or_else(|| OicError::unsupported("no identity key set; sealed deals open with it"))?;
+        open_share(identity, &seal_context(&self.participant, root_id, kind, commitment), mine.as_slice())
+    }
+
+    /// Cancel a primary rotation held by [`Self::accept_user_deal_at`]
+    /// before it completes (not audited; never use with real funds).
+    /// `signature` comes from [`UserShareKey::sign_rotation_cancel`] by the
+    /// current user share over [`rotation_cancel_statement`], rebuilt here
+    /// from this validator's record. The held deal and its share are
+    /// dropped and the change is written to the sealed per-user state. A
+    /// stolen share that queued a rotation cannot complete it once the user
+    /// cancels; the user then rotates or recovers as usual. Refuses: no
+    /// rotation pending (`NotFound`); a signature by any other key (the new
+    /// share included) or over another pending rotation
+    /// (`InvalidSignature`).
+    ///
+    /// Verify: `cargo test -p oic-crypto-provider-frost-ed25519 --test user_share rotation_cancel`
+    pub fn cancel_user_rotation(&self, key_id: &KeyId, root_id: &RootId, signature: &Bytes) -> OicResult<UserKeyView> {
+        self.update_users(|users| {
+            let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+            let p = rec.pending_rotation.as_ref().ok_or_else(|| not_found("no primary rotation is pending"))?;
+            let UserDealKind::Rotation { new_registration } = &p.deal.kind else {
+                return Err(OicError::internal("a held deal that is not a rotation"));
+            };
+            let statement = rotation_cancel_statement(root_id, key_id, &rec.view.user_point, &new_registration.user_point, p.ready_at);
+            verify_user_signature(rec.view.user_point.as_slice(), &statement, signature.as_slice())?;
+            rec.pending_rotation = None;
+            Ok(rec.public_view())
+        })
     }
 
     /// Apply a primary rotation held by [`Self::accept_user_deal_at`] once

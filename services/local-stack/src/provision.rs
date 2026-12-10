@@ -372,7 +372,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     stack.enroll()?;
     write_new(
         &handoff.join("console.json"),
-        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","submit"]}),
+        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","submit","manage_users"]}),
     )?;
     write_new_bytes(
         &handoff.join("console.env"),
@@ -411,7 +411,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
         &handoff.join("trust.json"),
         &json!({"schema_version":1,"admin_keys":p.admins.iter().map(|(id,k)|json!({"credential_id":id,"public_key_hex":hex::encode(k.as_slice())})).collect::<Vec<_>>(),"admin_quorum":2,"chain_profiles":p.profiles,"accepted_verifier_builds":builds()}),
     )?;
-    write_new(&handoff.join("catalog.json"), &stack.catalog())?;
+    write_new(&handoff.join("catalog.json"), &stack.catalog()?)?;
     write_new(
         &state.join("ready.json"),
         &json!({"schema_version":1,"profile":PROFILE}),
