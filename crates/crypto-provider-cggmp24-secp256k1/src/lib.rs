@@ -931,9 +931,33 @@ impl Cggmp24Secp256k1Provider {
     fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
         self.check_share(descriptor, &share)?;
         let material = share_material(&share)?;
-        let key_id = &descriptor.key_id;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// [`Self::install`] together with the per-user records the same change
+    /// re-shared (a reshare or refresh): check the share and its epoch
+    /// floor, seal and install `users`, then install the share, all under
+    /// the floors lock, so a concurrent `load_share` cannot install a newer
+    /// epoch in between and leave older user records beside it. A failure
+    /// before the records are sealed installs nothing and leaves `users` as
+    /// they were.
+    pub(crate) fn install_with_users(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>, users: &mut Vec<(RootId, user_share::UserRecord)>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = share_material(&share)?;
+        let mut floors = self.floors.lock();
+        check_epoch_floor(&floors, descriptor, &material)?;
+        self.install_users(&descriptor.key_id, users)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// Record the epoch floor, retire older sessions and load the share.
+    /// The caller holds the floors lock and has checked the floor.
+    fn install_locked(&self, floors: &mut BTreeMap<KeyId, (Epoch, Hash32)>, descriptor: &KeyDescriptor, share: KeyShare<Suite>, material: Hash32) {
+        let key_id = &descriptor.key_id;
         floors.insert(key_id.clone(), (descriptor.key_epoch, material));
         // A newer epoch retires the older one: its open sessions end here.
         // The key is replaced under the sessions lock, and session starts
@@ -944,7 +968,6 @@ impl Cggmp24Secp256k1Provider {
             s.abort(format!("key {key_id} moved to epoch {}", descriptor.key_epoch.0));
         }
         self.keys.lock().insert(key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
-        Ok(())
     }
 
     /// Refuse (`ResourceConflict`) a session start whose copied key epoch is
@@ -955,13 +978,6 @@ impl Cggmp24Secp256k1Provider {
             Some(k) if k.descriptor.key_epoch == epoch => Ok(()),
             _ => Err(OicError::resource_conflict(format!("key {key_id} left epoch {} while the session started", epoch.0))),
         }
-    }
-
-    /// [`Self::install`]'s checks without installing, so a caller can seal
-    /// per-user records first and still install nothing when they fail.
-    pub(crate) fn check_install(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
-        self.check_share(descriptor, share)?;
-        check_epoch_floor(&self.floors.lock(), descriptor, &share_material(share)?)
     }
 
     // -----------------------------------------------------------------------
@@ -1144,11 +1160,9 @@ impl Cggmp24Secp256k1Provider {
             return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source, snapshot);
         }
         let sealed = self.seal_share(&descriptor, &share)?;
-        self.check_install(&descriptor, &share)?;
         // The per-user records are sealed first; if that write fails,
         // neither the share nor the records are installed.
-        self.install_users(&descriptor.key_id, &mut c.users)?;
-        self.install(&descriptor, share)?;
+        self.install_with_users(&descriptor, share, &mut c.users)?;
         Ok((descriptor, sealed))
     }
 

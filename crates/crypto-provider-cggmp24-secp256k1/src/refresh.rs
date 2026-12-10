@@ -228,11 +228,10 @@ impl Cggmp24Secp256k1Provider {
         }
         self.check_refresh_users(key_id, &s.snapshot, &s.users)?;
         let sealed = self.seal_share(&s.descriptor, &s.share)?;
-        self.check_install(&s.descriptor, &s.share)?;
-        // The user records are sealed first; if that write fails, nothing
-        // is installed and the output stays staged for a retry.
-        self.install_users(key_id, &mut s.users)?;
-        self.install(&s.descriptor, s.share.clone())?;
+        // The user records are sealed first and the epoch floor is held
+        // until the share is loaded; if either check or the write fails,
+        // nothing is installed and the output stays staged for a retry.
+        self.install_with_users(&s.descriptor, s.share.clone(), &mut s.users)?;
         staged.remove(key_id);
         Ok(sealed)
     }
