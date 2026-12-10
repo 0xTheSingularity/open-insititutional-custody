@@ -71,8 +71,10 @@ backend gained share refresh and lost-share repair as signer-core ceremonies
 (`docs/share-refresh-and-repair.md`). Its citing tests show that a refresh
 keeps the key, that a removed member's old share no longer combines with new
 ones, and that `t` old shares still sign, which is why migration stays the
-answer to a stolen threshold; that decision is not automated, and cggmp24
-(EVM) has neither procedure.
+answer to a stolen threshold; that decision is not automated. cggmp24
+(EVM, Bitcoin) now has both through the provider API only, as this
+repository's own construction awaiting Naman's specialist review
+(`crates/crypto-provider-cggmp24-secp256k1/tests/refresh.rs`).
 
 A32 and A38 left this list the same way A35 did: the
 `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` tests now cite

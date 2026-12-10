@@ -49,6 +49,7 @@ members = [
     "apps/independent-approval-client",
     "apps/approver-client",
     "apps/approval-web",
+    "apps/super-wallet-device",
     "cli/oic",
     "crates/client",
 ]

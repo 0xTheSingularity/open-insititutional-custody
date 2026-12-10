@@ -64,6 +64,13 @@ pub trait ChainClient: Send + Sync {
     fn head(&self) -> StateReference;
     /// The newest state at the profile's finality commitment.
     fn finalized(&self) -> StateReference;
+    /// Called before each poll of a transaction the submission store last
+    /// saw included at `state`, also after a restart, so a client whose
+    /// "not found" must cover that inclusion (XRPL) can prove it rather
+    /// than report a reorg. Default: nothing.
+    ///
+    /// Verify: `cargo test -p oic-service-broadcaster --test bitcoin_xrpl xrpl_restart`
+    fn note_inclusion(&self, _tx_id: &ChainTxId, _state: &StateReference) {}
 }
 
 fn check_source(sources: &[EvidenceSourceId], source: &EvidenceSourceId) -> OicResult<()> {

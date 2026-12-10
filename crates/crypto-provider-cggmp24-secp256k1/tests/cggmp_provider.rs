@@ -233,7 +233,7 @@ fn sealed_shares_bind_participant_and_sealing_key() {
     let caps = alice.capabilities();
     assert!(caps.security_note.starts_with("NOT AUDITED; NEVER USE WITH REAL FUNDS"));
     assert_eq!(caps.share_producing_round, wire::ROUND_3);
-    assert!(!caps.supports_refresh && !caps.supports_recover_or_replace);
+    assert!(caps.supports_refresh && caps.supports_recover_or_replace, "refresh and repair: tests/refresh.rs");
 }
 
 #[test]
