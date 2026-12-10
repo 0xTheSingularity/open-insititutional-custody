@@ -348,7 +348,8 @@ fn bindings_and_registration_are_checked() {
     let mut other_signed = f.verified.clone();
     other_signed.signed.candidate_id = other_candidate.candidate_id.clone();
     assert_eq!(b.submit(&f.t.family(), &other_candidate, &other_signed, &prof).unwrap_err().code, ErrorCode::Conflict);
-    assert_eq!(b.register_possibly_issued(&f.t.family(), &other_candidate, &other_signed.signed, &prof).unwrap_err().code, ErrorCode::Conflict);
+    // Recording it as possibly issued needs the authority to have released it.
+    assert_eq!(b.register_possibly_issued(&f.t.family(), &other_candidate, &other_signed.signed, &prof).unwrap_err().code, ErrorCode::NotFound);
     // Same candidate again is an idempotent re-registration / rebroadcast.
     assert_eq!(b.register_possibly_issued(&f.t.family(), &f.candidate, &f.verified.signed, &prof).unwrap().attempts.len(), 1);
     let again = b.submit(&f.t.family(), &f.candidate, &f.verified, &prof).unwrap();
