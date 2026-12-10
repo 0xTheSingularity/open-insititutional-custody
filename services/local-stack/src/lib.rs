@@ -394,6 +394,7 @@ impl Stack {
         .chain(secrets.administrator.as_ref().map(|token| {
             (token, administrator(), vec![Scope::Read, Scope::Administer, Scope::Recover])
         }))
+        .chain(secrets.auditor.as_ref().map(|token| (token, auditor(), vec![Scope::Read, Scope::Audit])))
         .map(|(token, id, scopes)| ApiCredential {
             token_hash: oic_canonical_encoding::sha256(token.as_bytes()),
             credential_id: id,

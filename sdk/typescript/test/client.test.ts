@@ -1,0 +1,65 @@
+/**
+ * How the client maps calls to routes without a server: each method sends
+ * the right method, path, bearer and idempotency key, transfer intents keep
+ * native, ERC-20 and SPL amounts exact, and refusals become `OicApiError`.
+ * Not audited; never use with real funds.
+ *
+ * Verify: `cd sdk/typescript && npm test`.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { OicApiError, OicClient, transferIntent } from "../src/index.ts";
+
+function recorder(status = 200, body: unknown = {}) {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify(body), { status });
+  }) as unknown as typeof fetch;
+  return { calls, client: new OicClient({ baseUrl: "http://api.test/", token: "t0k", fetch: fetchImpl }) };
+}
+
+test("transfer intents keep exact base units for native, ERC-20 and SPL assets", () => {
+  const wallet = { vault_id: "ops", chain_wallet_id: "w", chain_profile_id: "p" };
+  for (const [assetId, amount] of [["native-eth", 10n ** 18n + 1n], ["usdc-erc20", 1_234_567n], ["usdc-spl", 340282366920938463463374607431768211455n]] as const) {
+    const i = transferIntent({ intentId: `i-${assetId}`, institutionId: "inst", environmentId: "testnet", wallet, assetId, amountBaseUnits: amount, destinationId: "d", destinationVersion: 2, maxNetworkFeeBaseUnits: 5n, proposerCredentialId: "p", externalReference: "r", createdAt: 7 });
+    assert.equal(i.operation.asset_transfer.amount_base_units, amount.toString());
+    assert.equal(i.operation.asset_transfer.asset_id, assetId);
+    assert.equal(i.constraints.approval_mode, "exact_candidate");
+    assert.equal(i.created_at, 7);
+  }
+});
+
+test("methods hit their documented routes with bearer and idempotency key", async () => {
+  const { calls, client } = recorder();
+  await client.createTransfer({} as never, "idem-1");
+  await client.approve("a/b", {} as never);
+  await client.submit("x");
+  await client.getChecks("x");
+  await client.rescreen("x");
+  await client.getBalances("w");
+  await client.subscribeWebhook({ subscription_id: "s", url: "https://h.example/", kinds: [] });
+  await client.events(5, 10);
+  await client.exportAudit();
+  const seen = calls.map((c) => `${c.init.method} ${c.url}`);
+  assert.deepEqual(seen, [
+    "POST http://api.test/v1/intents",
+    "POST http://api.test/v1/intents/a%2Fb/approvals",
+    "POST http://api.test/v1/intents/x/submit",
+    "GET http://api.test/v1/intents/x/checks",
+    "POST http://api.test/v1/intents/x/screening",
+    "GET http://api.test/v1/wallets/w/balances",
+    "POST http://api.test/v1/webhooks",
+    "GET http://api.test/v1/events?after=5&limit=10",
+    "GET http://api.test/v1/export",
+  ]);
+  const headers = calls[0].init.headers as Record<string, string>;
+  assert.equal(headers.authorization, "Bearer t0k");
+  assert.equal(headers["idempotency-key"], "idem-1");
+  assert.equal((calls[2].init.headers as Record<string, string>)["idempotency-key"], undefined);
+});
+
+test("a refusal becomes OicApiError with the server's code", async () => {
+  const { client } = recorder(409, { code: "POLICY_DENIED", detail: "screening refused the destination" });
+  await assert.rejects(client.submit("x"), (e: unknown) => e instanceof OicApiError && e.status === 409 && e.code === "POLICY_DENIED" && e.detail.includes("screening"));
+});

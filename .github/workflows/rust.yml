@@ -23,6 +23,15 @@ jobs:
       run: cargo build --workspace --locked
     - name: Run tests
       run: cargo test --workspace --locked
+    # The TypeScript SDK test drives the oic-local-stack and oic-approve
+    # binaries built above. Not audited; never use with real funds.
+    # Verify: `cd sdk/typescript && npm ci && npm run typecheck && npm test`.
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: "22"
+    - name: TypeScript SDK against the local stack
+      working-directory: sdk/typescript
+      run: npm ci && npm run typecheck && npm test
     - name: Reject ALPHA APIs in the production network
       env:
         RUSTFLAGS: --cfg commonware_stability_BETA
