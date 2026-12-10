@@ -99,6 +99,7 @@ import {
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
 import type { AdminChange } from "@/lib/admin-changes";
+import { CustodyProposalDetails, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 import type { PolicyDraft } from "@/lib/console-routes";
 
@@ -475,7 +476,50 @@ function AdminChanges({
   const manage = can(principal, "people.manage");
   const pending = changes.data?.filter((c) => c.status === "pending") ?? [];
   const recent = changes.data?.filter((c) => c.status !== "pending").slice(0, 3) ?? [];
+  // Every custody change the console quorum approved, however old: until
+  // its custody proposal is in force or rejected, it needs signing or
+  // activation from here, so it never drops off with the recent history.
+  const followUp = changes.data?.filter((c) => c.status === "applied" && c.action.kind === "custody") ?? [];
+  const finished = (state: unknown) =>
+    state === "active" || (!!state && typeof state === "object" && ("active" in state || "rejected" in state));
   const name = (id: string) => names.get(id) ?? id;
+  // Custody proposals read so far, by proposal id; approving needs one.
+  const [proposals, setProposals] = useState<Record<string, CustodyProposal | null>>({});
+  const [proposalRefresh, setProposalRefresh] = useState(0);
+  const loaded = (id: string) => (p: CustodyProposal | null) => setProposals((all) => ({ ...all, [id]: p }));
+  // A custody token or policy change: once the console quorum applied it,
+  // the custody admin signatures go on. Repeating a signature is harmless.
+  const signCustody = async (change: AdminChange) => {
+    if (change.action.kind !== "custody") return "";
+    const signed = (await custodyRequest(`configuration-proposals/${encodeURIComponent(change.action.proposal_id)}/sign`, {
+      method: "POST",
+    })) as { state?: unknown };
+    const state = signed.state;
+    return state === "active" || (state && typeof state === "object" && "active" in state)
+      ? " The custody service signed it and it is in force."
+      : state && typeof state === "object" && "scheduled" in state
+        ? ` The custody service signed it; activate it here after ${new Date((scheduledAt(state) ?? 0) * 1000).toLocaleString()}, when the policy's widening delay has passed.`
+        : state && typeof state === "object" && "rejected" in state
+          ? ` The custody service rejected it: ${String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "propose it again")}.`
+          : " The custody service recorded the signatures.";
+  };
+  const activateCustody = (change: AdminChange) =>
+    void action.run(async () => {
+      if (change.action.kind !== "custody") return "";
+      // The bridge answers 409 with the reason when the custody service
+      // rejected the change (for example a newer policy went first), so only
+      // a reported `active` state reaches this line.
+      try {
+        const result = (await custodyRequest(`configuration-proposals/${encodeURIComponent(change.action.proposal_id)}/activate`, {
+          method: "POST",
+        })) as { state?: unknown };
+        if (!(result.state && typeof result.state === "object" && "active" in result.state))
+          throw new Error("The custody service did not report the change in force. Activate again.");
+      } finally {
+        setProposalRefresh((n) => n + 1);
+      }
+      return `${change.summary}: in force.`;
+    });
   const approve = (change: AdminChange) =>
     void action.run(async () => {
       const options = await consoleApi<GetOptions>(`admin-changes/${change.change_id}/challenge`, "POST");
@@ -484,9 +528,10 @@ function AdminChanges({
       changes.reload();
       settings.reload();
       onApplied();
-      return result.status === "applied"
-        ? `${result.summary}: applied and recorded in the audit log.`
-        : `Approved (${result.approvals.length} of ${result.required}).`;
+      if (result.status !== "applied") return `Approved (${result.approvals.length} of ${result.required}).`;
+      const signed = await signCustody(result);
+      setProposalRefresh((n) => n + 1);
+      return `${result.summary}: approved and recorded in the audit log.${signed}`;
     });
   const reject = (change: AdminChange) =>
     void action.run(async () => {
@@ -502,8 +547,9 @@ function AdminChanges({
       <CardHeader>
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
-          Granting or removing Admin and turning mainnet on take effect only
-          after 2 admins approve, each with a fresh passkey prompt. The
+          Granting or removing Admin, turning mainnet on, adding a token and
+          changing a vault policy take effect only after 2 admins approve,
+          each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed
           cannot approve. Unapproved changes expire after 48 hours.
         </CardDescription>
@@ -527,6 +573,13 @@ function AdminChanges({
                   {change.approvals.length} of {change.required}
                 </Badge>
               </div>
+              {change.action.kind === "custody" && (
+                <CustodyProposalDetails
+                  proposalId={change.action.proposal_id}
+                  refreshKey={proposalRefresh}
+                  onLoaded={loaded(change.action.proposal_id)}
+                />
+              )}
               <ul className="text-sm">
                 {change.approvals.map((a) => (
                   <li key={a.user_id}>
@@ -536,7 +589,13 @@ function AdminChanges({
               </ul>
               {manage && (
                 <div className="flex flex-wrap items-center gap-3">
-                  <Button size="sm" disabled={action.busy || voted || subject} onClick={() => approve(change)}>
+                  <Button
+                    size="sm"
+                    disabled={
+                      action.busy || voted || subject || (change.action.kind === "custody" && !proposals[change.action.proposal_id])
+                    }
+                    onClick={() => approve(change)}
+                  >
                     Approve with passkey
                   </Button>
                   <Button size="sm" variant="outline" disabled={action.busy} onClick={() => reject(change)}>
@@ -556,13 +615,57 @@ function AdminChanges({
             </div>
           );
         })}
+        {followUp.length > 0 && (
+          <div className="space-y-3">
+            <p className="text-sm font-medium">Custody changes to finish</p>
+            {followUp.map((c) => {
+              if (c.action.kind !== "custody") return null;
+              const id = c.action.proposal_id;
+              // Mounted until read, so the state is known; hidden once done.
+              const done = finished(proposals[id]?.state);
+              return (
+                <div key={c.change_id} hidden={done} className="space-y-3 rounded-lg border p-4">
+                  <p className="text-sm">
+                    {c.summary}: approved by the console quorum {c.decided_at ? time(c.decided_at) : ""}
+                  </p>
+                  <CustodyProposalDetails proposalId={id} refreshKey={proposalRefresh} onLoaded={loaded(id)} />
+                  {manage && (
+                    <div className="flex flex-wrap gap-3">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={action.busy}
+                        onClick={() =>
+                          void action.run(async () => {
+                            const signed = await signCustody(c);
+                            setProposalRefresh((n) => n + 1);
+                            return `${c.summary}:${signed}`;
+                          })
+                        }
+                      >
+                        Sign custody proposal again
+                      </Button>
+                      {scheduledAt(proposals[id]?.state) !== null && (
+                        <Button size="sm" disabled={action.busy} onClick={() => activateCustody(c)}>
+                          Activate custody change
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {recent.length > 0 && (
           <ul className="space-y-1 text-sm text-muted-foreground">
             {recent.map((c) => (
-              <li key={c.change_id}>
-                {c.summary}: {c.status}
-                {c.decided_at ? ` ${time(c.decided_at)}` : ""}
-                {c.reason ? ` (${c.reason})` : ""}
+              <li key={c.change_id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  {c.summary}: {c.status}
+                  {c.decided_at ? ` ${time(c.decided_at)}` : ""}
+                  {c.reason ? ` (${c.reason})` : ""}
+                </span>
               </li>
             ))}
           </ul>

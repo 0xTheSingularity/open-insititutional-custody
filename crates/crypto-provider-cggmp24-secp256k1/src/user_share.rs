@@ -1233,11 +1233,18 @@ pub fn run_user_aux(validators: &[&Cggmp24Secp256k1Provider], user: &Cggmp24User
 // ---------------------------------------------------------------------------
 
 /// Refuse (`ResourceConflict`) a user change under `key_id` while a reshare
-/// of it runs here; it ends when the ceremony finishes, fails or is
-/// aborted ([`Cggmp24Secp256k1Provider::ceremony_abort`]).
-fn refuse_during_reshare(ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
+/// of it runs here, or while a refresh of it is staged; it ends when the
+/// ceremony finishes, fails or is aborted
+/// ([`Cggmp24Secp256k1Provider::ceremony_abort`]), and for a staged
+/// refresh when it is installed or aborted
+/// ([`Cggmp24Secp256k1Provider::install_refresh`],
+/// [`Cggmp24Secp256k1Provider::abort_refresh`]).
+fn refuse_during_reshare(provider: &Cggmp24Secp256k1Provider, ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
     if ceremonies.get(key_id).is_some_and(|c| c.reshare_snapshot.is_some()) {
         return Err(OicError::resource_conflict(format!("a reshare of {key_id} is running; retry after it finishes")));
+    }
+    if provider.staged.lock().contains_key(key_id) {
+        return Err(OicError::resource_conflict(format!("a refresh of {key_id} is staged; retry after it is installed or aborted")));
     }
     Ok(())
 }
@@ -1261,6 +1268,51 @@ impl UserRecord {
 /// The written form of every record in `users` except the one at `skip`.
 fn persisted_except<'a>(users: &'a BTreeMap<(KeyId, RootId), UserRecord>, skip: &(KeyId, RootId)) -> Vec<Persisted<'a>> {
     users.iter().filter(|(k, _)| *k != skip).map(|(_, r)| r.persisted()).collect()
+}
+
+/// One user's record in a staged refresh, as sealed with the staged share
+/// ([`crate::refresh`]): the view at the new epoch, this validator's new
+/// addend share, and the retired user points. Per-user aux info is not
+/// kept: every user runs a new per-user aux generation after a refresh.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StagedUser {
+    view: UserKeyView,
+    addend: Option<Bytes>,
+    retired: Vec<Bytes>,
+}
+
+impl Drop for StagedUser {
+    fn drop(&mut self) {
+        if let Some(a) = self.addend.as_mut() {
+            a.0.zeroize();
+        }
+    }
+}
+
+/// The sealable form of staged user records.
+pub(crate) fn staged_users(records: &[(RootId, UserRecord)]) -> Vec<StagedUser> {
+    records
+        .iter()
+        .map(|(_, r)| StagedUser { view: r.view.clone(), addend: r.addend.as_ref().map(|a| Bytes(a.to_vec())), retired: r.retired.iter().cloned().collect() })
+        .collect()
+}
+
+/// Staged user records back from their sealed form; refuses (`ScopeMismatch`)
+/// a view for another key or epoch.
+pub(crate) fn records_from_staged(users: &[StagedUser], key_id: &KeyId, epoch: Epoch) -> OicResult<Vec<(RootId, UserRecord)>> {
+    users
+        .iter()
+        .map(|u| {
+            if u.view.network_key_id != *key_id || u.view.key_epoch != epoch {
+                return Err(OicError::scope("a staged user record is for another key or epoch"));
+            }
+            let addend = match &u.addend {
+                Some(b) => Some(Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| OicError::invalid_request("staged addend is not 32 bytes"))?)),
+                None => None,
+            };
+            Ok((u.view.root_id, UserRecord { view: u.view.clone(), addend, retired: u.retired.iter().cloned().collect(), aux: AuxSlot::default() }))
+        })
+        .collect()
 }
 
 /// The public state of a network key that new committee members need for
@@ -1351,6 +1403,10 @@ fn mine<'a>(d: &'a ReshareDeal, me: &ParticipantId) -> OicResult<&'a ReshareShar
 /// address key, retired points (sorted) and addend commitment.
 pub(crate) type UserState = (RootId, Bytes, Bytes, Vec<Bytes>, Vec<Bytes>);
 
+fn user_state(root: &RootId, r: &UserRecord) -> UserState {
+    (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone())
+}
+
 impl ReshareUser {
     fn state(&self) -> UserState {
         (self.root_id, self.user_point.clone(), self.address_key.clone(), self.retired.clone(), self.old_addend_commitment.clone())
@@ -1390,7 +1446,7 @@ impl Cggmp24Secp256k1Provider {
     /// user then runs the per-user aux generation with every validator.
     pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
         let ceremonies = self.ceremonies.lock();
-        refuse_during_reshare(&ceremonies, key_id)?;
+        refuse_during_reshare(self, &ceremonies, key_id)?;
         if registration.scheme != self.scheme {
             return Err(OicError::unsupported(format!("this instance serves {:?} keys, not {:?}", self.scheme, registration.scheme)));
         }
@@ -1507,7 +1563,7 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies, sessions, then users (as in
         // `dkg_receive` and `advance_protocol`).
         let ceremonies = self.ceremonies.lock();
-        refuse_during_reshare(&ceremonies, key_id)?;
+        refuse_during_reshare(self, &ceremonies, key_id)?;
         let mut sessions = self.sessions.lock();
         let mut users = self.users.lock();
         let slot = (key_id.clone(), deal.root_id);
@@ -1609,6 +1665,7 @@ impl Cggmp24Secp256k1Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.require_loaded_epoch(key_id, key_epoch)?;
         let record = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let s = Session { generation: signer_generation, roster, record_id: record.record_id, ..prepared.session };
         crate::launch(&self.participant, &self.rng, &self.live, &mut sessions, session_id, s, prepared.eid, prepared.i, prepared.indexes, prepared.share, prepared.digest)
@@ -1745,6 +1802,13 @@ impl Cggmp24Secp256k1Provider {
     /// registrations under the key are refused (`ResourceConflict`), and the
     /// finished step installs nothing if the records changed anyway.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
+        self.reshare_start_staged(ceremony, old, deals, primes, None)
+    }
+
+    /// [`Self::reshare_start`]; with `stage = Some(source epoch)` the
+    /// finished step stages its output for [`Self::install_refresh`]
+    /// instead of installing it.
+    pub(crate) fn reshare_start_staged(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes, stage: Option<Epoch>) -> OicResult<Vec<CeremonyMessage>> {
         let i = self.validate_ceremony(ceremony)?;
         let od = &old.descriptor;
         if od.scheme != self.scheme || od.backend_id != crate::BACKEND_ID {
@@ -1866,7 +1930,7 @@ impl Cggmp24Secp256k1Provider {
         let secret = NonZero::from_secret_scalar(SecretScalar::new(&mut xs)).ok_or_else(|| OicError::invalid_request("reshared share is zero"));
         let core = IncompleteKeyShare::<Curve>::from_parts((i, key_info, secret?)).map_err(|e| OicError::scope(format!("reshared share is inconsistent: {}", e.error())))?;
         let snapshot = first.users.iter().map(ReshareUser::state).collect();
-        crate::start_aux_ceremony(self, ceremony, i, core, records, snapshot, primes)
+        crate::start_aux_ceremony(self, ceremony, i, core, records, snapshot, primes, stage)
     }
 
     /// Refuse (`ResourceConflict`) when this instance holds user records
@@ -1875,21 +1939,37 @@ impl Cggmp24Secp256k1Provider {
     /// would be undone by installing the reshared records. An instance
     /// without records for the key (a new member) has nothing to compare.
     pub(crate) fn check_user_snapshot(&self, key_id: &KeyId, snapshot: &[UserState]) -> OicResult<()> {
-        let users = self.users.lock();
-        let local: Vec<UserState> = users
-            .iter()
-            .filter(|((k, _), _)| k == key_id)
-            .map(|((_, root), r)| (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone()))
-            .collect();
+        let local = self.local_user_states(key_id);
         if !local.is_empty() && local != snapshot {
             return Err(OicError::resource_conflict("this instance's user records changed since the reshare deals; deal again"));
         }
         Ok(())
     }
 
+    /// Before installing a staged refresh: refuse (`ResourceConflict`) when
+    /// this instance's user records under `key_id` are neither the state the
+    /// refresh re-shared (`snapshot`) nor the refreshed records themselves
+    /// (`staged`, already sealed by an install that stopped before it
+    /// loaded the share). The freeze lives in memory, so after an abort or a
+    /// restart a registration or rotation can land first, and installing
+    /// would undo it.
+    pub(crate) fn check_refresh_users(&self, key_id: &KeyId, snapshot: &[UserState], staged: &[(RootId, UserRecord)]) -> OicResult<()> {
+        let local = self.local_user_states(key_id);
+        let mut refreshed: Vec<UserState> = staged.iter().map(|(root, r)| user_state(root, r)).collect();
+        refreshed.sort_by_key(|u| u.0);
+        if local.is_empty() || local == snapshot || local == refreshed {
+            return Ok(());
+        }
+        Err(OicError::resource_conflict("this instance's user records changed since the refresh deals; abort it and refresh again"))
+    }
+
+    fn local_user_states(&self, key_id: &KeyId) -> Vec<UserState> {
+        self.users.lock().iter().filter(|((k, _), _)| k == key_id).map(|((_, root), r)| user_state(root, r)).collect()
+    }
+
     /// Erase a network key's share and every per-user record for it from
-    /// this instance, drop any key ceremony (key generation or reshare)
-    /// running for it, so it cannot install the key again, and abort its
+    /// this instance, drop any key ceremony (key generation, reshare or
+    /// refresh) running for it and any staged refresh, so it cannot install the key again, and abort its
     /// open sessions. A departing validator calls this after a committee
     /// change; sealed copies held elsewhere must be destroyed by the
     /// operator. `NotFound` if neither a share nor a ceremony exists for the
@@ -1898,7 +1978,8 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies, sessions, users.
         let mut ceremonies = self.ceremonies.lock();
         let mut sessions = self.sessions.lock();
-        if !self.keys.lock().contains_key(key_id) && !ceremonies.contains_key(key_id) {
+        let has_staged = self.staged.lock().contains_key(key_id);
+        if !self.keys.lock().contains_key(key_id) && !ceremonies.contains_key(key_id) && !has_staged {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
         // Seal the records' removal first: if that write fails, the key
@@ -1911,6 +1992,7 @@ impl Cggmp24Secp256k1Provider {
             users.retain(|(k, _), _| k != key_id);
         }
         ceremonies.remove(key_id);
+        self.staged.lock().remove(key_id);
         self.keys.lock().remove(key_id);
         for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
             s.abort("key erased".into());
@@ -1919,8 +2001,9 @@ impl Cggmp24Secp256k1Provider {
     }
 
     /// Replace every user record under `key_id` with `records` (a finished
-    /// reshare), sealed first; a write failure installs nothing.
-    pub(crate) fn install_users(&self, key_id: &KeyId, records: Vec<(RootId, UserRecord)>) -> OicResult<()> {
+    /// reshare or refresh), sealed first; a write failure installs nothing
+    /// and leaves `records` as they were, so a staged refresh stays staged.
+    pub(crate) fn install_users(&self, key_id: &KeyId, records: &mut Vec<(RootId, UserRecord)>) -> OicResult<()> {
         let mut users = self.users.lock();
         {
             let mut written: Vec<Persisted<'_>> = users.iter().filter(|((k, _), _)| k != key_id).map(|(_, r)| r.persisted()).collect();
@@ -1928,7 +2011,7 @@ impl Cggmp24Secp256k1Provider {
             self.persist_users(&written)?;
         }
         users.retain(|(k, _), _| k != key_id);
-        for (root, rec) in records {
+        for (root, rec) in records.drain(..) {
             users.insert((key_id.clone(), root), rec);
         }
         Ok(())

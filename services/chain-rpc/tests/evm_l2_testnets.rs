@@ -32,6 +32,8 @@
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --ignored --test-threads 1`.
 
+mod live_retry;
+
 use oic_adapter_api::ChainAdapter;
 use oic_adapter_evm::evidence::{GasEstimate, KEY_BASE_FEE, KEY_GAS_ESTIMATE, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE};
 use oic_adapter_evm::{l2_settlement, network_binding_from_profile, EvmAdapter, EvmFeeModel, L2Settlement};
@@ -148,26 +150,6 @@ fn mainnet_refused(chain_id: u64, url: &str) {
     assert!(err.detail.contains("mainnet_enabled"), "{}", err.detail);
 }
 
-/// Runs one live check up to three times, 5 s apart, when it fails on a
-/// public-RPC hiccup: a rate limit (HTTP 429), a pruned or lagging node
-/// (StaleEvidence), or a load-balanced node that has not seen a height
-/// another node just reported. Any other failure fails at once, so a real
-/// assertion still fails on the first try.
-///
-/// Verify: `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --ignored --test-threads 2`.
-fn retry_transient(check: impl Fn() + std::panic::RefUnwindSafe) {
-    const TRANSIENT: [&str; 5] = ["StaleEvidence", "HTTP 429", "invalid block height", "rate limit", "Too Many Requests"];
-    for attempt in 1..=3 {
-        let Err(panic) = std::panic::catch_unwind(&check) else { return };
-        let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-        if attempt == 3 || !TRANSIENT.iter().any(|t| message.contains(t)) {
-            std::panic::resume_unwind(panic);
-        }
-        eprintln!("transient public-RPC failure (attempt {attempt} of 3), retrying in 5 s: {message}");
-        std::thread::sleep(std::time::Duration::from_secs(5));
-    }
-}
-
 macro_rules! chain_tests {
     ($chain:ident, $var:literal, $id:expr, $url:literal, $mainnet_id:expr, $mainnet_url:literal) => {
         mod $chain {
@@ -178,25 +160,25 @@ macro_rules! chain_tests {
             #[test]
             #[ignore = "talks to a public testnet"]
             fn network_binding() {
-                super::retry_transient(|| super::network_binding($id, &url()));
+                crate::live_retry::retry_transient(|| super::network_binding($id, &url()));
             }
 
             #[test]
             #[ignore = "talks to a public testnet"]
             fn fee_estimation() {
-                super::retry_transient(|| super::fee_estimation($id, &url()));
+                crate::live_retry::retry_transient(|| super::fee_estimation($id, &url()));
             }
 
             #[test]
             #[ignore = "talks to a public testnet"]
             fn confirmation_finality() {
-                super::retry_transient(|| super::confirmation_finality($id, &url()));
+                crate::live_retry::retry_transient(|| super::confirmation_finality($id, &url()));
             }
 
             #[test]
             #[ignore = "talks to a public testnet"]
             fn block_effects() {
-                super::retry_transient(|| super::block_effects($id, &url()));
+                crate::live_retry::retry_transient(|| super::block_effects($id, &url()));
             }
 
             #[test]
@@ -204,13 +186,13 @@ macro_rules! chain_tests {
             fn wrong_endpoint_refused() {
                 // Base Sepolia's endpoint for every other chain; OP Sepolia's for Base Sepolia.
                 let other = if $id == 84_532 { "https://optimism-sepolia-rpc.publicnode.com" } else { "https://sepolia.base.org" };
-                super::retry_transient(|| super::wrong_endpoint_refused($id, other));
+                crate::live_retry::retry_transient(|| super::wrong_endpoint_refused($id, other));
             }
 
             #[test]
             #[ignore = "reads the chain id of a public mainnet endpoint"]
             fn mainnet_refused() {
-                super::retry_transient(|| super::mainnet_refused($mainnet_id, $mainnet_url));
+                crate::live_retry::retry_transient(|| super::mainnet_refused($mainnet_id, $mainnet_url));
             }
         }
     };

@@ -6,6 +6,29 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**cggmp24 share refresh and repair (secp256k1).** `refresh_deal`,
+`refresh_start`, `install_refresh`, `resume_refresh` and `abort_refresh` on
+`Cggmp24Secp256k1Provider` re-share `X_net` and every per-user ECDSA addend
+at a higher key epoch onto the same committee or a subset, with new aux
+info: the key and addresses stay, old shares stop combining, the output is
+staged and user changes are frozen until it is installed, and an older
+epoch is refused afterwards. Repair is a refresh that includes a
+replacement instance. The backend descriptor now sets `supports_refresh`
+and `supports_recover_or_replace`, so sign a roster with it after
+upgrading. cggmp24 has no built-in refresh; this construction is the
+repository's own and awaits Naman's specialist review
+(`docs/share-refresh-and-repair.md`). Not audited; never use with real
+funds.
+
+**Broadcaster adopts a released fee bump after a crash.**
+`Broadcaster::register_possibly_issued` on a family that already has a
+record now adopts another candidate the authority released (for example a
+Bitcoin fee bump whose issuance stopped before `submit` recorded it)
+without broadcasting it: the higher revision becomes current, the original
+stays watched, and calling it again changes nothing. A candidate the
+authority never released is `NotFound` (it was `Conflict`). Not audited;
+never use with real funds.
+
 **Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
 replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
 same inputs. The authority releases it beside the original

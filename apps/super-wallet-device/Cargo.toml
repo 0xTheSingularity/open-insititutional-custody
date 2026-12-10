@@ -1,0 +1,39 @@
+[package]
+name = "oic-super-wallet-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "User side of a FROST Ed25519 super wallet for the browser (WASM) and native tests. Not audited; never use with real funds."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oic-domain-types.workspace = true
+oic-canonical-encoding.workspace = true
+oic-crypto-provider.workspace = true
+oic-crypto-provider-frost-ed25519.workspace = true
+oic-one-time-state-ledger.workspace = true
+oic-policy-kernel.workspace = true
+oic-webauthn.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bs58.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.117"
+# rand_core's OsRng uses getrandom 0.2; `js` selects the browser's
+# crypto.getRandomValues, never a dummy entropy backend.
+getrandom = { version = "=0.2.17", features = ["js"] }
+
+[dev-dependencies]
+# The API's wire types: the tests check that the device's mirrors match them.
+oic-service-api.workspace = true
+oic-signer.workspace = true
+ed25519-dalek.workspace = true
+curve25519-dalek.workspace = true
+sha2.workspace = true
+rand.workspace = true

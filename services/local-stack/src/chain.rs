@@ -51,10 +51,17 @@ pub enum Action {
 /// One simulator control, posted as JSON to `/local/v1/controls` with the
 /// operator bearer, for example
 /// `{"id":"fund-1","chain":"evm","action":"receive","amount":"1000"}`.
+/// To fund a super wallet user's wallet, name its address in `to`:
+/// `{"id":"fund-user","chain":"solana","action":"receive","amount":"200000000","to":"0x<X_u hex>"}`
+/// (`X_u` is the `address` of `POST /local/v1/users/{root}/wallet`'s
+/// `wallet`). A console asks its operator to post it; the console bearer
+/// holds no simulator control.
 ///
 /// Controls are journaled durably and replayed on restart. Reusing an `id`
 /// with the same contents returns the recorded [`Outcome`]; reusing it with
 /// different contents is `Conflict`.
+///
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Control {
     /// Caller-chosen idempotency id.
@@ -64,6 +71,11 @@ pub struct Control {
     /// The action, flattened into the same JSON object.
     #[serde(flatten)]
     pub action: Action,
+    /// Solana `receive`/`fund_fees` only: pay this 32-byte address instead
+    /// of the provisioned wallet, for example a super wallet user's `X_u`
+    /// (`"to":"0x<hex>"`). Absent pays the provisioned wallet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Bytes>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +142,9 @@ impl Pair {
         self.solana.clock().set(at)?;
         let mut result = Outcome::default();
         match mutation {
+            Mutation::Control(c) if c.to.is_some() && !matches!(c.action, Action::Receive { .. } | Action::FundFees { .. }) => {
+                return Err(OicError::invalid_request("\"to\" names whom a funding control pays"));
+            }
             Mutation::Control(c) => match c.action {
                 Action::Receive { amount } | Action::FundFees { amount } => {
                     if amount.0 == 0 || amount.0 > 100_000_000_000_000_000_000u128 {
@@ -138,9 +153,15 @@ impl Pair {
                         ));
                     }
                     result.tx_id = Some(match c.chain {
+                        Chain::Evm if c.to.is_some() => {
+                            return Err(OicError::invalid_request("\"to\" is for Solana funding only"))
+                        }
                         Chain::Evm => self.evm.fund(self.evm_wallet, amount.0)?,
                         Chain::Solana => self.solana.airdrop(
-                            &self.solana_wallet,
+                            &match &c.to {
+                                Some(to) => to.as_slice().try_into().map_err(|_| OicError::invalid_request("\"to\" must be 32 bytes"))?,
+                                None => self.solana_wallet,
+                            },
                             amount
                                 .0
                                 .try_into()

@@ -68,7 +68,7 @@ impl Signer {
         if log.anchor() != authority.config.anchor {
             return Err(OicError::invalid_signature("finalized history differs from independently pinned genesis or committee"));
         }
-        if log.timestamp().0 > now.0.saturating_add(self.roots.max_clock_skew_seconds)
+        if log.timestamp().0 > now.0.saturating_add(self.roots().max_clock_skew_seconds)
             || now.0 > log.timestamp().0.saturating_add(authority.config.max_age_seconds)
         {
             return Err(OicError::stale_evidence("finalized log view exceeds freshness bound"));

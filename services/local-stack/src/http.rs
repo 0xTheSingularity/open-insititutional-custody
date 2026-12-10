@@ -66,6 +66,7 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
         .route("/local/v1/halt", post(halt))
         .route("/local/v1/halt/lift", post(lift_halt))
+        .route("/local/v1/users/{root}/wallet", post(crate::users::enroll_wallet))
         .with_state(stack.clone());
     oic_service_api::router(stack.api.clone())
         .merge(extensions)
@@ -80,7 +81,7 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
-    Ok(Json(s.catalog()))
+    Ok(Json(s.catalog()?))
 }
 async fn intents(
     State(s): State<Arc<Stack>>,
