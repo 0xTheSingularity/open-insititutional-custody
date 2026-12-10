@@ -27,7 +27,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -345,33 +345,37 @@ async fn http_provider_timeout_fails_closed() {
     assert!(signed["issuance"].is_object());
 }
 
+/// The co-signer's exact-candidate grant for `req`, issued at `issued_at`.
+fn cosigner_grant(req: &CosignerRequest, issued_at: u64) -> ApprovalGrant {
+    let i = &req.package.intent;
+    oic_approval_verifier::sign_grant(
+        &cosigner_key(),
+        ApprovalGrantBody {
+            grant_id: GrantId::unchecked("grant-cosigner"),
+            institution_id: i.institution_id.clone(),
+            environment_id: i.environment_id.clone(),
+            vault_id: i.vault_id.clone(),
+            intent_id: i.intent_id.clone(),
+            intent_hash: req.intent_hash,
+            policy_id: req.package.policy.policy_id.clone(),
+            policy_epoch: req.package.policy.policy_epoch,
+            scope: GrantScope::ExactCandidate { candidate_id: req.candidate_id.clone(), candidate_revision: req.candidate_revision, preview_hash: req.preview_hash },
+            approver_credential_id: req.cosigner.clone(),
+            approver_role: ApprovalRole::Automated,
+            issued_at: UnixSeconds(issued_at),
+            expires_at: UnixSeconds(NOW + 3600),
+        },
+    )
+    .unwrap()
+}
+
 /// A co-signer that answers `approve` with a grant signed by its enrolled
 /// key lets the submit sign; the grant is recorded beside the human one.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_cosigner_approve_lets_submit_sign() {
     let url = serve(|_, body| {
         let req: CosignerRequest = serde_json::from_slice(body).unwrap();
-        let i = &req.package.intent;
-        let grant = oic_approval_verifier::sign_grant(
-            &cosigner_key(),
-            ApprovalGrantBody {
-                grant_id: GrantId::unchecked("grant-cosigner"),
-                institution_id: i.institution_id.clone(),
-                environment_id: i.environment_id.clone(),
-                vault_id: i.vault_id.clone(),
-                intent_id: i.intent_id.clone(),
-                intent_hash: req.intent_hash,
-                policy_id: req.package.policy.policy_id.clone(),
-                policy_epoch: req.package.policy.policy_epoch,
-                scope: GrantScope::ExactCandidate { candidate_id: req.candidate_id, candidate_revision: req.candidate_revision, preview_hash: req.preview_hash },
-                approver_credential_id: req.cosigner,
-                approver_role: ApprovalRole::Automated,
-                issued_at: UnixSeconds(T0),
-                expires_at: UnixSeconds(NOW + 3600),
-            },
-        )
-        .unwrap();
-        (200, json(serde_json::json!({"decision": "approve", "grant": grant})), Duration::ZERO)
+        (200, json(serde_json::json!({"decision": "approve", "grant": cosigner_grant(&req, T0)})), Duration::ZERO)
     });
     let mut checks = PreSignChecks::default();
     checks.cosigners.insert(CredentialId::unchecked(COSIGNER), CheckEndpoint { url, token: None });
@@ -384,6 +388,45 @@ async fn http_cosigner_approve_lets_submit_sign() {
     assert!(record.issuance.is_some());
     let approvers: Vec<_> = record.approvals.iter().map(|g| g.body.approver_credential_id.as_str()).collect();
     assert_eq!(approvers, vec!["approver-1", COSIGNER]);
+}
+
+/// D1 holds the co-signer's grant but the API store lost its write (a crash
+/// after `approve`): the submit recovers the recorded grant and signs
+/// without asking the callback, whose fresh answer would conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_cosigner_grant_recorded_at_d1_is_recovered() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let url = serve(move |_, body| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let req: CosignerRequest = serde_json::from_slice(body).unwrap();
+        (200, json(serde_json::json!({"decision": "approve", "grant": cosigner_grant(&req, T0 + 1)})), Duration::ZERO)
+    });
+    let mut checks = PreSignChecks::default();
+    checks.cosigners.insert(CredentialId::unchecked(COSIGNER), CheckEndpoint { url, token: None });
+    let t = case("evm", None, true, checks);
+    let (status, created) = t.create().await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let record: IntentRecord = serde_json::from_value(created).unwrap();
+    assert_eq!(t.approve().await.0, StatusCode::OK);
+    let request = CosignerRequest {
+        cosigner: CredentialId::unchecked(COSIGNER),
+        rule_id: String::new(),
+        intent_hash: oic_policy_kernel::intent_hash(&record.intent).unwrap(),
+        candidate_id: record.built.candidate.candidate_id.clone(),
+        candidate_revision: record.built.candidate.candidate_revision,
+        preview_hash: record.built.preview_hash,
+        package: record.built.package.clone(),
+        template: None,
+    };
+    let ordered = cosigner_grant(&request, T0);
+    t.world.authority.approve(&record.intent, ordered.clone()).unwrap();
+    let (status, signed) = t.submit().await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let signed: IntentRecord = serde_json::from_value(signed).unwrap();
+    assert!(signed.issuance.is_some());
+    assert!(signed.approvals.contains(&ordered));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the callback was not asked again");
 }
 
 /// A reject whose signature does not verify fails closed but is not final;

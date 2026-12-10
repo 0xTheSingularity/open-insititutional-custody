@@ -401,6 +401,15 @@ impl<S: AuthorityStore> Api<S> {
             return Ok(record);
         }
         let authority = self.coordinator.authority();
+        // D1 may hold the co-signer's grant although the API store lost its
+        // write (a crash after `approve`); recover it rather than ask again,
+        // since a fresh answer would conflict with the recorded one.
+        let ordered = authority.recorded_approvals(&record.intent.intent_id)?.into_iter().find(|r| r.grant.body.approver_credential_id == cosigner);
+        if let Some(ordered) = ordered {
+            if let Ok(recovered) = self.record_grant(record.clone(), ordered.grant) {
+                return Ok(recovered);
+            }
+        }
         if let Some(failed) = authority.checks(&record.intent.intent_id)?.into_iter().find(|c| c.verdict.kind == CheckKind::Cosigner && c.verdict.outcome == CheckOutcome::Fail) {
             return Err(OicError::policy_denied(format!("the co-signer rejected the operation: {}", failed.verdict.detail)));
         }
