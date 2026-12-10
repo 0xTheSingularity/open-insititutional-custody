@@ -235,10 +235,11 @@ impl Rpc {
 }
 
 /// The `network_id` a `server_state` answer reports: `None` when omitted
-/// (mainnet's servers omit it), `StaleEvidence` when present but not a u32.
+/// (mainnet's servers omit it), `StaleEvidence` when present but not a u32,
+/// `null` included.
 fn served_network(state: &Value) -> OicResult<Option<u32>> {
     match state["state"].get("network_id") {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| OicError::stale_evidence(format!("server_state network_id {n} is not a u32"))),
     }
 }
@@ -818,7 +819,7 @@ mod tests {
         assert_eq!(served_network(&json!({ "state": { "network_id": 1 } })).unwrap(), Some(1));
         assert_eq!(served_network(&json!({ "state": {} })).unwrap(), None, "mainnet servers omit it");
         // Present but not a u32: refused, never read as mainnet's 0.
-        for bad in [json!(4_294_967_296u64), json!(-1), json!("1")] {
+        for bad in [json!(4_294_967_296u64), json!(-1), json!("1"), Value::Null] {
             assert_eq!(served_network(&json!({ "state": { "network_id": bad } })).unwrap_err().code, ErrorCode::StaleEvidence, "{bad}");
         }
     }
