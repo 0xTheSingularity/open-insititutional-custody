@@ -39,7 +39,8 @@
 //! * The block source reports only transactions that affect a watched
 //!   address ([`SuiRpcClient::watch`]); devnet makes about five checkpoints
 //!   a second. It reads 50 checkpoints per request (the page cap) and
-//!   reuses the indexed tip for 5 seconds.
+//!   reuses the indexed tip for 5 seconds. It pages through watched
+//!   transactions and each transaction's balance changes, 50 at a time.
 //! * Effects are native SUI only; see [`transaction_effects`]. At most 50
 //!   SUI coins per wallet become evidence.
 //!
@@ -88,7 +89,7 @@ const OBJECT_FIELDS: &str = "address version digest owner { __typename ... on Ad
 
 /// Fields of a transaction the effects need.
 const TX_FIELDS: &str = "digest sender { address } gasInput { gasSponsor { address } } effects { status checkpoint { sequenceNumber } \
-    gasEffects { gasSummary { computationCost storageCost storageRebate } } balanceChanges(first: 50) { nodes { owner { address } amount coinType { repr } } } }";
+    gasEffects { gasSummary { computationCost storageCost storageRebate } } balanceChanges(first: 50) { pageInfo { hasNextPage endCursor } nodes { owner { address } amount coinType { repr } } } }";
 
 /// A public Sui network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,21 +452,30 @@ impl SuiRpcClient {
         let mut by_cp: BTreeMap<u64, Vec<ChainEffect>> = BTreeMap::new();
         let watched: Vec<[u8; 32]> = lock(&self.watched).iter().copied().collect();
         for w in watched {
-            let r = self.gql.query(
-                &format!("query($a: SuiAddress!, $after: UInt53, $before: UInt53) {{ transactions(first: 50, filter: {{affectedAddress: $a, afterCheckpoint: $after, beforeCheckpoint: $before}}) {{ pageInfo {{ hasNextPage }} nodes {{ {TX_FIELDS} }} }} }}"),
-                json!({ "a": addr(&w), "after": after, "before": to + 1 }),
-            )?;
-            let page = &r["transactions"];
-            if page["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-                return Err(OicError::stale_evidence("more than 50 watched transactions in one checkpoint batch"));
-            }
-            for t in page["nodes"].as_array().into_iter().flatten() {
-                let d = digest_field(t, "digest")?;
-                if !seen.insert(d) {
-                    continue;
+            let mut cursor: Option<String> = None;
+            loop {
+                let r = self.gql.query(
+                    &format!(
+                        "query($a: SuiAddress!, $after: UInt53, $before: UInt53, $cursor: String) {{ transactions(first: 50, after: $cursor, \
+                         filter: {{affectedAddress: $a, afterCheckpoint: $after, beforeCheckpoint: $before}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {TX_FIELDS} }} }} }}"
+                    ),
+                    json!({ "a": addr(&w), "after": after, "before": to + 1, "cursor": cursor }),
+                )?;
+                let page = &r["transactions"];
+                for t in page["nodes"].as_array().into_iter().flatten() {
+                    let d = digest_field(t, "digest")?;
+                    if !seen.insert(d) {
+                        continue;
+                    }
+                    let mut t = t.clone();
+                    self.complete_balance_changes(&mut t, &d)?;
+                    let cp = u64_field(&t["effects"]["checkpoint"], "sequenceNumber")?;
+                    by_cp.entry(cp).or_default().extend(transaction_effects(&t)?);
                 }
-                let cp = u64_field(&t["effects"]["checkpoint"], "sequenceNumber")?;
-                by_cp.entry(cp).or_default().extend(transaction_effects(t)?);
+                match next_cursor(page)? {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
             }
         }
         Ok((from..=to)
@@ -477,6 +487,35 @@ impl SuiRpcClient {
             })
             .collect())
     }
+}
+
+impl SuiRpcClient {
+    /// Append every further page of `t`'s `balanceChanges` (50 per page), so
+    /// a transaction with many coin types never reports a partial set.
+    fn complete_balance_changes(&self, t: &mut Value, d: &[u8; 32]) -> OicResult<()> {
+        let mut cursor = next_cursor(&t["effects"]["balanceChanges"])?;
+        while let Some(c) = cursor {
+            let r = self.gql.query(
+                "query($d: String!, $c: String) { transaction(digest: $d) { effects { balanceChanges(first: 50, after: $c) { \
+                 pageInfo { hasNextPage endCursor } nodes { owner { address } amount coinType { repr } } } } } }",
+                json!({ "d": bs58::encode(d).into_string(), "c": c }),
+            )?;
+            let page = &r["transaction"]["effects"]["balanceChanges"];
+            let more = page["nodes"].as_array().cloned().unwrap_or_default();
+            t["effects"]["balanceChanges"]["nodes"].as_array_mut().ok_or_else(|| OicError::stale_evidence("balance changes are not a list"))?.extend(more);
+            cursor = next_cursor(page)?;
+        }
+        Ok(())
+    }
+}
+
+/// The cursor of a GraphQL connection's next page, `None` on the last page.
+fn next_cursor(connection: &Value) -> OicResult<Option<String>> {
+    let info = &connection["pageInfo"];
+    if info["hasNextPage"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    info["endCursor"].as_str().map(|c| Some(c.to_string())).ok_or_else(|| OicError::stale_evidence("a page reports more but no end cursor"))
 }
 
 impl ChainClient for SuiRpcClient {
