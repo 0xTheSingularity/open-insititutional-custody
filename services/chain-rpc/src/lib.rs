@@ -19,6 +19,8 @@
 //! (`development(url)` for a local node), or a [`bitcoin::BitcoinRpcConfig`]
 //! (`public(network)` for public signet or testnet4 over Esplora), or an
 //! [`xrpl::XrplRpcConfig`] (`public(network)` for the public XRPL testnet),
+//! or an [`aptos::AptosRpcConfig`] (`public(network)` for Aptos devnet;
+//! call `watch` for each monitored address),
 //! `connect`, enroll the client's
 //! `profile()`, and pass the client to `Broadcaster::register_network` (it is
 //! a `ChainClient`) and to the reconciler (it is a `BlockSource`). Node
@@ -32,16 +34,17 @@
 //! offline checks by default; its live signet and testnet4 tests are
 //! `#[ignore]`d because they need the public internet, as are all of
 //! `tests/public_testnets.rs` (Ethereum Sepolia, Solana devnet, and the
-//! mainnet refusals) and the live tests in `tests/xrpl_testnet.rs`. For a
-//! public EVM network use [`evm::EvmRpcConfig::named`], which pins the
-//! network's identity blocks and fee model; `tests/evm_l2_testnets.rs`
-//! checks the Base, OP, Arbitrum, Polygon, HyperEVM and Monad testnets
-//! (`#[ignore]`d).
+//! mainnet refusals) and the live tests in `tests/xrpl_testnet.rs` and
+//! `tests/aptos_devnet.rs`. For a public EVM network use
+//! [`evm::EvmRpcConfig::named`], which pins the network's identity blocks
+//! and fee model; `tests/evm_l2_testnets.rs` checks the Base, OP,
+//! Arbitrum, Polygon, HyperEVM and Monad testnets (`#[ignore]`d).
 //!
 //! Verify: `cargo test -p oic-service-chain-rpc`, then
 //! `cargo test -p oic-service-chain-rpc --test bitcoin_esplora -- --ignored`
 //! and `cargo test -p oic-service-chain-rpc --test evm_l2_testnets -- --ignored`.
 
+pub mod aptos;
 pub mod bitcoin;
 pub mod evm;
 pub mod jsonrpc;
