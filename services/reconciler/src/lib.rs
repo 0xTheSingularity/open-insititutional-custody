@@ -399,6 +399,11 @@ impl Reconciler {
             return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
         }
         let block = source.block(height)?;
+        // At the finalized height the anchor must be the finalized block,
+        // not a competing closed one the source served by number.
+        if height == finality.height && block.state.hash != finality.hash {
+            return Err(OicError::stale_evidence("anchor block is not the finalized block at that height; retry"));
+        }
         let now = source.now();
         self.store.transact(|s| {
             if s.scanned_blocks.get(&profile.chain_profile_id).is_some_and(|b| !b.is_empty()) {
@@ -441,6 +446,11 @@ impl Reconciler {
             // reverse canonical movements.
             if head.hash.is_empty() || finality.hash.is_empty() {
                 return Err(OicError::stale_evidence("source head or finality is unavailable; retry"));
+            }
+            // A head below finality comes from a lagging backend, not a
+            // rewind: finalized blocks are never replaced.
+            if head.height < finality.height {
+                return Err(OicError::stale_evidence("source head is below its finalized height; retry"));
             }
             let previous = s
                 .scanned_blocks
@@ -548,6 +558,18 @@ impl Reconciler {
                     .or_default()
                     .insert(height, block.state.hash);
             }
+            // Accept only below a finality checkpoint the recorded blocks
+            // contain: a recorded block at that height with another hash is
+            // a competing block the source served by number. A checkpoint
+            // above the recorded range (a bounded backfill) accepts nothing
+            // yet; the next ordinary sync does.
+            let accept_through = match s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&finality.height)) {
+                Some(hash) if *hash == finality.hash => Some(finality.height),
+                Some(_) => {
+                    return Err(OicError::stale_evidence("the recorded block at the finalized height is not the finalized block; retry"));
+                }
+                None => None,
+            };
             let ids: Vec<_> = s
                 .movements
                 .values()
@@ -555,7 +577,7 @@ impl Reconciler {
                     r.movement.chain_profile_id == profile.chain_profile_id
                         && r.movement.canonicality == Canonicality::Canonical
                         && r.movement.acceptance == MovementAcceptance::Observed
-                        && r.movement.observed_state.height <= finality.height
+                        && accept_through.is_some_and(|f| r.movement.observed_state.height <= f)
                 })
                 .map(|r| r.movement.movement_id.clone())
                 .collect();

@@ -362,9 +362,10 @@ impl XrplRpcClient {
         Ok((view, ledger, closed_at))
     }
 
-    fn header(&self, selector: Value) -> OicResult<(View, [u8; 32])> {
+    /// A ledger header by `key` (`ledger_index` or `ledger_hash`).
+    fn header(&self, key: &str, selector: Value) -> OicResult<(View, [u8; 32])> {
         let mut params = json!({ "transactions": false });
-        params["ledger_index"] = selector;
+        params[key] = selector;
         let r = self.rpc.call("ledger", params)?;
         let l = &r["ledger"];
         Ok((View { index: u32_field(l, "ledger_index")?, hash: hash_field(l, "ledger_hash")? }, hash_field(l, "parent_hash")?))
@@ -372,7 +373,7 @@ impl XrplRpcClient {
 
     /// The last closed ledger (`Latest` view).
     fn closed(&self) -> OicResult<View> {
-        Ok(self.header(json!("closed"))?.0)
+        Ok(self.header("ledger_index", json!("closed"))?.0)
     }
 
     /// The `Latest` view for evidence built on `validated`: the last closed
@@ -466,8 +467,14 @@ impl XrplRpcClient {
         let r = match self.rpc.answer("tx", json!({ "transaction": tx_hash_display(hash), "binary": false }))? {
             Answer::Ok(r) => r,
             Answer::Error(e, _) if e == "txnNotFound" => {
+                let recorded = lock(&self.seen).get(hash).copied();
+                // A view below the recorded inclusion cannot prove absence
+                // there (a lagging server answered the view).
+                if let Some(at) = recorded.filter(|at| *at > view.index) {
+                    return Err(self.rpc.err("tx", format!("view {} is below the recorded inclusion at ledger {at}; retry", view.index)));
+                }
                 let recent = view.index.saturating_sub(TX_SEARCH_LEDGERS - 1);
-                let min = lock(&self.seen).get(hash).map_or(recent, |seen| recent.min(*seen)).max(1);
+                let min = recorded.map_or(recent, |seen| recent.min(seen)).max(1);
                 // rippled searches at most 1000 ledgers per request.
                 if view.index - min >= 1000 {
                     return Err(self.rpc.err("tx", format!("cannot prove absence since ledger {min}, where it was included")));
@@ -483,8 +490,18 @@ impl XrplRpcClient {
             }
             Answer::Error(e, _) => return Err(self.rpc.err("tx", format!("node error `{e}`"))),
         };
-        let Some(index) = r["ledger_index"].as_u64() else { return Ok(not_found) };
-        let index = u32::try_from(index).map_err(|_| OicError::stale_evidence("ledger_index exceeds u32"))?;
+        // API v2 gives the top-level `ledger_index` only for a validated
+        // transaction; a closed, unvalidated one still names its ledger by
+        // hash. With neither it is in no ledger yet, unless this client saw
+        // it included, in which case the answer is inconclusive.
+        let index = match (r["ledger_index"].as_u64(), r.get("ledger_hash").and_then(Value::as_str)) {
+            (Some(index), _) => u32::try_from(index).map_err(|_| OicError::stale_evidence("ledger_index exceeds u32"))?,
+            (None, Some(h)) => self.header("ledger_hash", json!(h))?.0.index,
+            (None, None) if lock(&self.seen).contains_key(hash) => {
+                return Err(self.rpc.err("tx", "transaction seen included is now in no ledger; retry".into()));
+            }
+            (None, None) => return Ok(not_found),
+        };
         if index > view.index && commitment == Commitment::Latest {
             return Err(self.rpc.err("tx", format!("found in ledger {index}, above the latest view {}; retry", view.index)));
         }
@@ -493,7 +510,7 @@ impl XrplRpcClient {
         }
         let ledger_hash = match r.get("ledger_hash").and_then(Value::as_str) {
             Some(_) => hash_field(&r, "ledger_hash")?,
-            None => self.header(json!(index))?.0.hash,
+            None => self.header("ledger_index", json!(index))?.0.hash,
         };
         // At the view's own height the ledger must be the view's: a closed
         // ledger replaced between the two reads is not the one the bundle names.
