@@ -169,6 +169,16 @@ fn xrpl_ledger_effects_match_the_simulator_source() {
         ] },
     });
     assert_eq!(charged_fee(&insuff).unwrap(), 50, "the tx: evidence item settles the same charge");
+
+    // A sponsored transaction: the sponsor pays the fee and the sender's
+    // XRP is unchanged. Refused rather than charged to the sender.
+    let sponsored = json!({
+        "hash": "56".repeat(32),
+        "tx_json": { "TransactionType": "Payment", "Account": encode_classic(&me), "Destination": encode_classic(&other), "Fee": "10", "DeliverMax": "1", "Sponsor": encode_classic(&maker) },
+        "meta": { "TransactionResult": "tesSUCCESS", "AffectedNodes": [account_root(&maker, 100, 90), account_root(&me, 50, 49), account_root(&other, 1, 2)] },
+    });
+    assert_eq!(charged_fee(&sponsored).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+    assert_eq!(ledger_effects(std::slice::from_ref(&sponsored)).unwrap_err().code, ErrorCode::UnverifiableTransaction);
     let more = ledger_effects(&[insuff, amm_create]).unwrap();
     assert_eq!(
         more.iter().map(|e| (e.index, e.address.as_slice().to_vec(), e.kind.clone(), e.amount.0)).collect::<Vec<_>>(),
@@ -252,7 +262,8 @@ fn tick(clock: &SimClock) {
 }
 
 /// Retry `f` while it fails with `StaleEvidence` (a live head moved, a
-/// ledger not closed yet), up to `secs`.
+/// ledger not closed yet), up to `secs`. No attempt starts after the
+/// deadline; one already running is not cut short.
 fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -262,8 +273,10 @@ fn retry<T>(secs: u64, mut f: impl FnMut() -> OicResult<Option<T>>) -> T {
             Err(e) if e.code == ErrorCode::StaleEvidence => eprintln!("retrying: {}", e.detail),
             Err(e) => panic!("{e}"),
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out after {secs}s");
+        std::thread::sleep(left.min(Duration::from_secs(3)));
         assert!(Instant::now() < deadline, "timed out after {secs}s");
-        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
