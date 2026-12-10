@@ -18,6 +18,7 @@ oic-crypto-provider = { workspace = true }
 cggmp24 = { workspace = true, features = ["insecure-assume-preimage-known"] }
 ed25519-dalek = { workspace = true }
 oic-at-rest = { workspace = true }
+oic-one-time-state-ledger = { workspace = true }
 k256 = { workspace = true }
 rand_core = { workspace = true }
 rand_chacha = { workspace = true }
@@ -30,6 +31,7 @@ sha2 = { workspace = true }
 generic-ec-zkp = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-bitcoin = { workspace = true }
 bitcoin = { workspace = true }
@@ -37,5 +39,4 @@ bitcoinconsensus = { workspace = true }
 sha3 = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }
-oic-one-time-state-ledger = { workspace = true }
 rand = { workspace = true }

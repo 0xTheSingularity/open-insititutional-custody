@@ -8,7 +8,10 @@ description = "Pure bounded WebAuthn ES256 approval assertion verification"
 
 [dependencies]
 oic-canonical-encoding.workspace = true
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+# Turns on `Signature::from_der` (ecdsa's `der` feature); no p256 0.14 feature
+# enables it short of the whole `pkcs8` stack.
+ecdsa = { version = "0.17", default-features = false, features = ["der"] }
 base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true

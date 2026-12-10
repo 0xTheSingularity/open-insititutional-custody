@@ -86,6 +86,17 @@ impl SignedPeerMessage {
         self.message.round
     }
 
+    /// Untrusted routing hint: the sequence number the message claims.
+    ///
+    /// Use it as [`ExpectedPeerMessage::sequence`] only for a protocol whose
+    /// backend enforces per-sender sequence order itself (cggmp24 does,
+    /// and its senders number every message they emit, so a recipient
+    /// cannot predict the number); the caller still refuses a second
+    /// message for the same sender and round.
+    pub fn sequence(&self) -> u64 {
+        self.message.sequence
+    }
+
     /// Untrusted routing hint: the key and key epoch the message claims.
     ///
     /// Use it only to build the [`ExpectedPeerMessage`] for a message that

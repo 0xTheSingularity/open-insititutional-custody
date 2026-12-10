@@ -281,6 +281,7 @@ fn rule() -> PolicyRule {
         rolling_native_fee_limits: vec![],
         allowed_authenticator_aaguids: vec![],
         approval_tiers: vec![],
+        cosigner: None,
     }
 }
 
@@ -310,6 +311,7 @@ fn authority(clock: &SimClock) -> Authority<InMemoryAuthorityStore> {
         activation_epoch: Epoch(1),
         privilege_expansion_delay_seconds: 0,
         administrative_signatures: vec![],
+        screening: vec![],
     };
     let h = policy_hash(&b).unwrap();
     b.administrative_signatures = [1u8, 2]

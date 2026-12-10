@@ -74,7 +74,7 @@ fn rule() -> PolicyRule {
         operating_window: None,
         vault_tiers: vec![],
         rolling_native_fee_limits: vec![],
-        allowed_authenticator_aaguids: vec![], approval_tiers: vec![],
+        allowed_authenticator_aaguids: vec![], approval_tiers: vec![], cosigner: None,
     }
 }
 
@@ -91,6 +91,7 @@ fn policy(epoch: u64, signers: &[u8]) -> PolicyBundle {
         allowlist_version: 1,
         activation_epoch: Epoch(epoch),
         privilege_expansion_delay_seconds: 0,
+        screening: vec![],
         administrative_signatures: vec![],
     };
     let h = policy_hash(&b).unwrap();
