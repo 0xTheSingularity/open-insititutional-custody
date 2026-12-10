@@ -81,7 +81,7 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
-    Ok(Json(s.catalog()))
+    Ok(Json(s.catalog()?))
 }
 async fn intents(
     State(s): State<Arc<Stack>>,

@@ -1192,6 +1192,14 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let held = s.ok("GET", &format!("/v1/wallets/{}/balances", wallet.chain_wallet_id), &console, None).await;
     let native = held["balances"].as_array().unwrap().iter().find(|b| b["asset_id"] == catalog["assets"][1]["asset_id"]).expect("native holdings");
     assert_eq!(amount(&native["settled"]), 200_000_000);
+    // The console's read models list the wallet and its holdings, so it can send from it.
+    let listed = s.ok("GET", "/local/v1/catalog", &console, None).await;
+    let ids: Vec<&Value> = listed["wallets"].as_array().unwrap().iter().map(|w| &w["chain_wallet_id"]).collect();
+    assert_eq!((ids[0], ids[1]), (&catalog["wallets"][0]["chain_wallet_id"], &catalog["wallets"][1]["chain_wallet_id"]), "provisioned wallets stay first");
+    assert!(ids.contains(&&json!(wallet.chain_wallet_id)));
+    let status = s.status(&install).await;
+    let mine = status["balances"].as_array().unwrap().iter().find(|b| b["holdings"]["chain_wallet_id"] == json!(wallet.chain_wallet_id)).expect("status lists the user wallet");
+    assert_eq!((mine["chain"].as_str(), amount(&mine["wallet_balance"]), amount(&mine["holdings"]["available"])), (Some("solana"), 200_000_000, 200_000_000));
 
     // 8. Pay from the user's wallet with the device answering the user side.
     let device = |view| {

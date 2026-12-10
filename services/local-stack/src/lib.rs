@@ -452,11 +452,19 @@ impl Stack {
     /// signing share, approver private key, or optimistic local custody truth.
     /// `policy` is the policy in force now: the provisioned one until an
     /// admin-quorum policy proposal activates, then that one, so a console
-    /// policy editor builds on the current rules.
-    pub fn catalog(&self) -> Value {
+    /// policy editor builds on the current rules. `wallets` lists the
+    /// provisioned wallets and every API-enrolled one, such as a super
+    /// wallet user's, so the console can send from it.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
+    pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
-        json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":p.wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}})
+        // Provisioned wallets first, in provisioning order (the console's
+        // default source is the first active one), then enrolled ones.
+        let mut wallets = p.wallets.clone();
+        wallets.extend(self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)));
+        Ok(json!({"schema_version":1,"profile":PROFILE,"institution_id":inst(),"environment_id":environment(),"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault()],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":{"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}}))
     }
     fn enroll(&self) -> OicResult<()> {
         for (wallet, asset) in self.provisioned.wallets.iter().zip(&self.provisioned.assets) {
@@ -562,10 +570,22 @@ impl Stack {
                 Err(e) => return Err(e),
             }
         }
+        // The provisioned wallets first (one per chain, in source order),
+        // then API-enrolled wallets such as a super wallet user's; the
+        // console finds each by `holdings.chain_wallet_id`.
+        let p = &self.provisioned;
+        let mut listed: Vec<(usize, ChainWallet)> = p.wallets.iter().cloned().enumerate().collect();
+        for w in self.api.wallets()? {
+            if p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id) {
+                if let Some(i) = p.wallets.iter().position(|x| x.network_id == w.network_id) {
+                    listed.push((i, w));
+                }
+            }
+        }
         let mut balances = Vec::new();
-        for (i, source) in sources.iter().enumerate() {
-            let p = &self.provisioned;
-            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"head":source.head(),"wallet_balance":source.balance(&source.head(),&p.wallets[i].address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&p.wallets[i].chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(p.wallets[i].chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
+        for (i, wallet) in listed {
+            let source = &sources[i];
+            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
     }
