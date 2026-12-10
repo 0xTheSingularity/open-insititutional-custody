@@ -407,6 +407,8 @@ export type LocalStatus = {
     /** `null` when the reconciler refused it; see `holdings_error`. */
     holdings: Holdings | null;
     // Live (testnet) stacks also report these; simulator stacks may not.
+    /** The wallet this row is for; a network can list several. */
+    chain_wallet_id?: string;
     network_id?: string;
     asset_id?: string;
     symbol?: string;
@@ -756,8 +758,11 @@ export function readCatalog(value: unknown): LocalCatalog {
   return catalog;
 }
 /**
- * The status row for one wallet and asset. A refused row has no holdings,
- * so it is matched by the wallet's network instead.
+ * How to find the status row for one wallet and asset: by its holdings'
+ * wallet, or for a refused row (no holdings) by the row's own
+ * `chain_wallet_id`, falling back to the network on stacks that omit it.
+ *
+ * Verify: `npm test -- --test-name-pattern balanceFor`
  */
 export function balanceFor(
   status: LocalStatus,
@@ -767,7 +772,11 @@ export function balanceFor(
   return status.balances.find((b) =>
     b.holdings
       ? b.holdings.chain_wallet_id === wallet.chain_wallet_id && b.holdings.asset_id === assetId
-      : b.network_id === wallet.network_id && b.asset_id === assetId,
+      : // A refused row matches by its own wallet when it names one, so
+        // a user wallet never shows the provisioned wallet's row.
+        (b.chain_wallet_id ?? wallet.chain_wallet_id) === wallet.chain_wallet_id &&
+        b.network_id === wallet.network_id &&
+        b.asset_id === assetId,
   );
 }
 /** What the console shell shows about the connected install. */
