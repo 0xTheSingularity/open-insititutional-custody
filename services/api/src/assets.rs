@@ -1,0 +1,339 @@
+//! Token registry over the API: look a token up on chain, propose enrolling
+//! it, and list what is enrolled, with chain balances per wallet.
+//!
+//! How to use: give [`Api::tokens`] one [`TokenDirectory`] per network and
+//! install the deployment's admin-signed [`MaterialEnrollment`] once with
+//! [`Api::install_material_enrollment`]. An `administer` credential then
+//! calls `POST /v1/assets/lookup` with a mint or contract address, shows the
+//! decimals and symbol the chain returned, and posts the same address to
+//! `POST /v1/assets/proposals`. The proposal's `signed_hash` is the hash of
+//! the next material enrollment (one epoch up, plus this asset), so the
+//! administrative quorum's signatures enroll the asset at the signers too.
+//! When the quorum signs, the asset is usable for new intents, the
+//! reconciler journals it, and `GET /v1/material-enrollment` returns the
+//! signed enrollment the signers load on their next start. Signers keep
+//! refusing envelopes for the asset until they restart with it.
+//!
+//! Verify: `cargo test -p oic-service-api --test governance token`.
+
+use crate::*;
+use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
+use oic_policy_kernel::{asset_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
+pub use oic_service_chain_rpc::tokens::{TokenDirectory, TokenFacts};
+
+/// Body of `POST /v1/assets/lookup` and `POST /v1/assets/proposals`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenAddress {
+    /// Network the token lives on, such as `solana-devnet`.
+    pub network_id: NetworkId,
+    /// SPL mint (base58) or ERC-20 contract (0x hex).
+    pub address: String,
+    /// Registry id to enroll it under (proposals only), such as `meme-devnet`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<AssetId>,
+    /// Ticker to show when the chain has none (proposals only); ignored when
+    /// the chain returns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+/// What `POST /v1/assets/lookup` returns: the chain's facts and, when the
+/// same token is already enrolled, its registry id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenLookup {
+    /// Facts read from the network's node just now.
+    pub facts: TokenFacts,
+    /// The enrolled asset with this chain identity, if any.
+    pub enrolled_as: Option<AssetId>,
+}
+
+/// One entry of `GET /v1/assets`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetEntry {
+    /// The registry entry.
+    pub asset: Asset,
+    /// `active` when intents may use it, `pending` while its proposal
+    /// collects signatures or waits for its delay.
+    pub state: String,
+    /// The configuration proposal that enrolled it; `None` for assets the
+    /// deployment was provisioned with.
+    pub proposal_id: Option<String>,
+}
+
+/// An asset enrolled through the API and the material enrollment that
+/// enrolled it. Stored under kind `asset` when its proposal activates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EnrolledAsset {
+    pub asset: Asset,
+    pub proposal_id: String,
+}
+
+const ENROLLMENT: (&str, &str) = ("material_enrollment", "current");
+
+impl ApiStore {
+    /// The newest material enrollment installed with
+    /// [`Api::install_material_enrollment`], or `None`. A stack opens its
+    /// signers with the newer of this and its provisioned enrollment, so a
+    /// token enrolled by an asset proposal signs after a restart.
+    pub fn material_enrollment(&self) -> OicResult<Option<MaterialEnrollment>> {
+        self.record(ENROLLMENT.0, ENROLLMENT.1)
+    }
+}
+
+impl<S: AuthorityStore> Api<S> {
+    /// A registry asset from the catalog or an activated asset proposal;
+    /// `NotFound` otherwise (a pending proposal is not usable yet).
+    pub fn asset(&self, id: &AssetId) -> OicResult<Asset> {
+        if let Some(a) = self.catalog.assets.get(id) {
+            return Ok(a.clone());
+        }
+        let e: EnrolledAsset = self.store.record("asset", id.as_str())?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "asset"))?;
+        Ok(e.asset)
+    }
+
+    /// Every asset (`GET /v1/assets`): the catalog, activated asset
+    /// proposals, and asset proposals still collecting signatures. Requires
+    /// `read` on at least one vault: a proposer limited to one vault still
+    /// picks tokens from this list.
+    pub fn list_assets(&self, principal: &ApiCredential) -> OicResult<Vec<AssetEntry>> {
+        self.authorize_any_vault(principal, Scope::Read)?;
+        self.asset_entries()
+    }
+
+    /// Read a token's decimals, symbol and program from its network
+    /// (`POST /v1/assets/lookup`), requiring `administer` on every vault.
+    /// `UnsupportedCapability` when no [`TokenDirectory`] serves the network.
+    pub fn lookup_token(&self, principal: &ApiCredential, request: TokenAddress) -> OicResult<TokenLookup> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let facts = self.directory(&request.network_id)?.token_facts(request.address.trim())?;
+        let enrolled_as = self.enrolled_identity(&facts.network_id, &facts.asset)?;
+        Ok(TokenLookup { facts, enrolled_as })
+    }
+
+    /// Propose enrolling a token (`POST /v1/assets/proposals`), requiring
+    /// `administer` on every vault.
+    ///
+    /// Reads the token from chain again (the request's decimals or program
+    /// are never trusted) and refuses a watch-only token (Token-2022,
+    /// `Nonstandard`), a token already enrolled or proposed, an id in use,
+    /// a network no chain profile serves, and a token without a symbol when
+    /// none was typed, and (on a mainnet network) a token the active policy
+    /// would cover below the mainnet floor. The change always widens, so it
+    /// waits for the active policy's `privilege_expansion_delay_seconds`
+    /// after the quorum signs.
+    pub fn propose_asset(&self, principal: &ApiCredential, request: TokenAddress) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        if !self.catalog.profiles.values().any(|p| p.network_id == request.network_id) {
+            return Err(OicError::invalid_request("no chain profile serves this network"));
+        }
+        let asset_id = request.asset_id.clone().filter(|id| AssetId::new(id.to_string()).is_some()).ok_or_else(|| OicError::invalid_request("asset_id is required"))?;
+        let facts = self.directory(&request.network_id)?.token_facts(request.address.trim())?;
+        if facts.behavior != AssetBehaviorProfile::Standard {
+            return Err(OicError::policy_denied(format!(
+                "this token is watch only and cannot be sent: {}",
+                facts.note.as_deref().unwrap_or("nonstandard transfer behavior")
+            )));
+        }
+        let symbol = match facts.symbol.clone().or_else(|| request.symbol.as_ref().map(|s| s.trim().to_string())) {
+            Some(s) if !s.is_empty() && s.len() <= 32 && !s.chars().any(char::is_control) => s,
+            _ => return Err(OicError::invalid_request("the chain has no symbol for this token; type one (1 to 32 characters)")),
+        };
+        let asset = Asset { asset_id: asset_id.clone(), network_id: facts.network_id.clone(), asset: facts.asset.clone(), decimals: facts.decimals, symbol, behavior: facts.behavior };
+        if let Some(active) = self.coordinator.authority().active_policy()? {
+            self.check_mainnet_floor(&active, Some(&asset))?;
+        }
+        // Read the enrollment before the uniqueness checks: an asset that
+        // activates after this read moves the epoch, so this proposal is
+        // rejected at activation instead of enrolling a duplicate.
+        let mut next = self.material_enrollment()?;
+        if let Some(existing) = self.enrolled_identity(&asset.network_id, &asset.asset)? {
+            return Err(OicError::new(ErrorCode::Conflict, format!("this token is already enrolled as {existing}")));
+        }
+        if self.asset_entries()?.iter().any(|e| e.asset.asset_id == asset_id || (e.asset.network_id == asset.network_id && e.asset.asset == asset.asset)) {
+            return Err(OicError::new(ErrorCode::Conflict, "an asset with this id or chain identity is enrolled or proposed"));
+        }
+        next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
+        next.assets.insert(asset_hash(&asset)?);
+        next.administrative_signatures.clear();
+        let diff = ConfigDiff {
+            entries: vec![DiffEntry {
+                path: format!("assets[{asset_id}]"),
+                before: None,
+                after: Some(format!("{} on {} ({} decimals, {})", asset.symbol, asset.network_id, asset.decimals, request.address.trim())),
+                widens: true,
+            }],
+            direction: ChangeDirection::Widening,
+        };
+        let hash = material_enrollment_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::Asset { asset, enrollment: next }, hash, diff)
+    }
+
+    /// Install the deployment's admin-signed material enrollment, the one its
+    /// signers load. Call it at every start with the provisioned enrollment;
+    /// an enrollment at or below the stored epoch is ignored, so a newer one
+    /// an asset proposal produced stays. Refuses (`InvalidSignature`) one the
+    /// authority's administrative quorum did not sign, and (`ScopeMismatch`)
+    /// one for another institution or environment.
+    pub fn install_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
+        let config = self.coordinator.authority().config();
+        if enrollment.institution_id != config.institution_id || enrollment.environment_id != config.environment_id {
+            return Err(OicError::scope("material enrollment belongs to another institution or environment"));
+        }
+        verify_material_enrollment_admin_signatures(enrollment, &config.admin_keys, config.admin_quorum)?;
+        loop {
+            let current: Option<MaterialEnrollment> = self.store.record(ENROLLMENT.0, ENROLLMENT.1)?;
+            match current {
+                None => {
+                    if self.store.insert_record(ENROLLMENT.0, ENROLLMENT.1, enrollment)? == *enrollment {
+                        return Ok(enrollment.clone());
+                    }
+                }
+                Some(c) if c.enrollment_epoch >= enrollment.enrollment_epoch => return Ok(c),
+                Some(c) => match self.store.replace_record(ENROLLMENT.0, ENROLLMENT.1, &c, enrollment) {
+                    Ok(()) => return Ok(enrollment.clone()),
+                    // Another writer moved it first: read it again.
+                    Err(e) if e.code == ErrorCode::Conflict => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
+
+    /// The newest admin-signed material enrollment
+    /// (`GET /v1/material-enrollment`, `administer` on every vault through
+    /// the route). Restart signers with it after an asset proposal activates.
+    /// `UnsupportedCapability` before one is installed.
+    pub fn material_enrollment(&self) -> OicResult<MaterialEnrollment> {
+        self.store
+            .material_enrollment()?
+            .ok_or_else(|| OicError::unsupported("no material enrollment is installed; the stack installs it at start"))
+    }
+
+    /// Chain balances of every active asset on a wallet's network
+    /// (`GET /v1/wallets/{id}/chain-balances`), read from the node now,
+    /// requiring `read` on the wallet's vault. Journal holdings stay at
+    /// `GET /v1/wallets/{id}/balances`; this view also covers a token the
+    /// reconciler started watching only recently. `UnsupportedCapability`
+    /// when no [`TokenDirectory`] serves the network.
+    pub fn chain_balances(&self, principal: &ApiCredential, wallet_id: &ChainWalletId) -> OicResult<serde_json::Value> {
+        let (wallet, _) = self.wallet(wallet_id)?;
+        self.authorize(principal, &wallet.vault_id, Scope::Read)?;
+        let directory = self.directory(&wallet.network_id)?;
+        let mut balances = Vec::new();
+        for e in self.asset_entries()? {
+            if e.asset.network_id != wallet.network_id || e.state != "active" {
+                continue;
+            }
+            let amount = directory.balance(&wallet.address, &e.asset.asset)?;
+            balances.push(serde_json::json!({ "asset_id": e.asset.asset_id, "amount_base_units": amount }));
+        }
+        Ok(serde_json::json!({ "chain_wallet_id": wallet.chain_wallet_id, "network_id": wallet.network_id, "balances": balances }))
+    }
+
+    /// Put an activated asset proposal in force. In one store transaction it
+    /// extends the stored enrollment to this proposal's signed one and
+    /// records the asset, so the signers' asset set and the registry never
+    /// disagree; then the reconciler journals the asset. A repeat after a
+    /// lost acknowledgement finds the asset recorded by this proposal and
+    /// completes; a proposal built on an enrollment that has since moved is
+    /// rejected (propose the asset again), as is one whose token is already
+    /// enrolled under another asset id, and one whose asset the active
+    /// policy would cover below the mainnet floor. The caller persists the
+    /// returned state.
+    pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+        let mut signed = enrollment.clone();
+        signed.administrative_signatures = proposal.signatures.clone();
+        let record = EnrolledAsset { asset: asset.clone(), proposal_id: proposal.proposal_id.clone() };
+        loop {
+            match self.store.record::<EnrolledAsset>("asset", asset.asset_id.as_str())? {
+                Some(done) if done == record => break,
+                Some(_) => return Ok(ProposalState::Rejected { reason: "another proposal enrolled this asset id".into() }),
+                None => {}
+            }
+            let current = self.material_enrollment()?;
+            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || !current.assets.is_subset(&enrollment.assets) {
+                return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose the asset again", current.enrollment_epoch.0) });
+            }
+            // Every activation replaces the enrollment in the same commit as
+            // its asset record, so the records read after `current` are the
+            // ones the conditional commit below is checked against.
+            if let Some(existing) = self.enrolled_identity(&asset.network_id, &asset.asset)? {
+                return Ok(ProposalState::Rejected { reason: format!("this token is already enrolled as {existing}") });
+            }
+            if let Some(active) = self.coordinator.authority().active_policy()? {
+                if let Err(e) = self.check_mainnet_floor(&active, Some(asset)) {
+                    return Ok(ProposalState::Rejected { reason: e.detail });
+                }
+            }
+            match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("asset", asset.asset_id.as_str(), &record)) {
+                Ok(()) => break,
+                // A concurrent writer moved one of them: look again.
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.reconciler.support_asset(asset)?;
+        Ok(ProposalState::Active { at: now, commit_sequence: None })
+    }
+
+    /// Refuse (`PolicyDenied`) `bundle` when it is weaker than the mainnet
+    /// floor for this deployment's mainnet assets, plus `adding` when it is
+    /// on a mainnet network. While any mainnet network is configured, an
+    /// asset id a rule names that this deployment does not know counts as a
+    /// mainnet asset, so a weak rule cannot wait for its token to be enrolled.
+    pub(crate) fn check_mainnet_floor(&self, bundle: &PolicyBundle, adding: Option<&Asset>) -> OicResult<()> {
+        if self.catalog.mainnet_networks.is_empty() {
+            return Ok(());
+        }
+        let entries = self.asset_entries()?;
+        let mut mainnet: Vec<AssetId> = entries.iter().filter(|e| self.catalog.mainnet_networks.contains(&e.asset.network_id)).map(|e| e.asset.asset_id.clone()).collect();
+        mainnet.extend(adding.filter(|a| self.catalog.mainnet_networks.contains(&a.network_id)).map(|a| a.asset_id.clone()));
+        mainnet.extend(bundle.rules.iter().flat_map(|r| &r.assets).filter(|id| !entries.iter().any(|e| &e.asset.asset_id == *id) && adding.is_none_or(|a| &a.asset_id != *id)).cloned());
+        let weaker = oic_policy_kernel::mainnet_floor_violations(bundle, &mainnet);
+        if weaker.is_empty() {
+            Ok(())
+        } else {
+            Err(OicError::policy_denied(format!("policy is weaker than the mainnet floor: {}", weaker.join("; "))))
+        }
+    }
+
+    fn directory(&self, network: &NetworkId) -> OicResult<Arc<dyn TokenDirectory>> {
+        self.tokens.get(network).cloned().ok_or_else(|| OicError::unsupported(format!("no token directory serves {network}")))
+    }
+
+    fn enrolled_identity(&self, network: &NetworkId, kind: &AssetKind) -> OicResult<Option<AssetId>> {
+        Ok(self
+            .asset_entries()?
+            .into_iter()
+            .find(|e| e.state == "active" && &e.asset.network_id == network && &e.asset.asset == kind)
+            .map(|e| e.asset.asset_id))
+    }
+
+    pub(crate) fn asset_entries(&self) -> OicResult<Vec<AssetEntry>> {
+        let mut out: BTreeMap<AssetId, AssetEntry> = self
+            .catalog
+            .assets
+            .values()
+            .map(|a| (a.asset_id.clone(), AssetEntry { asset: a.clone(), state: "active".into(), proposal_id: None }))
+            .collect();
+        for e in self.store.records::<EnrolledAsset>("asset")? {
+            out.entry(e.asset.asset_id.clone()).or_insert(AssetEntry { asset: e.asset, state: "active".into(), proposal_id: Some(e.proposal_id) });
+        }
+        for p in self.store.records::<ConfigurationProposal>("proposal")? {
+            if let (ConfigurationChange::Asset { asset, .. }, ProposalState::PendingApprovals | ProposalState::Scheduled { .. }) = (&p.change, &p.state) {
+                out.entry(asset.asset_id.clone()).or_insert(AssetEntry { asset: asset.clone(), state: "pending".into(), proposal_id: Some(p.proposal_id.clone()) });
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    fn authorize_any_vault(&self, principal: &ApiCredential, scope: Scope) -> OicResult<()> {
+        let vaults = self.vaults()?;
+        if vaults.keys().any(|v| self.authorize(principal, v, scope).is_ok()) {
+            Ok(())
+        } else {
+            Err(OicError::scope("no vault access"))
+        }
+    }
+}

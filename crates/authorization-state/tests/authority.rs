@@ -790,6 +790,102 @@ fn abort_before_issuance_releases_locks_and_exposure() {
     e.auth.reserve(e.request(&f2, "c2", 1, evm_claims(9, 800, 1))).unwrap();
 }
 
+fn btc_claims(outpoints: &[(u8, u32)], amount: u128, fee: u128) -> ResourceClaims {
+    let btc = NetworkId::unchecked("bitcoin-signet");
+    ResourceClaims {
+        resources: outpoints.iter().map(|(t, v)| NativeResource::BitcoinUtxo { network_id: btc.clone(), txid: Bytes(vec![*t; 32]), vout: *v }).collect(),
+        asset_outflows: vec![AssetOutflow { asset_id: usdc(), amount_base_units: Amount(amount) }],
+        native_fees: vec![NativeFee { network_id: btc, amount_base_units: Amount(fee) }],
+    }
+}
+
+/// The owner's ruling, at the authority: once-only binding is per
+/// operation. A BIP-125 fee bump of the same operation over the same input
+/// set (in any order) is released while the original may be issued and is
+/// charged once; the same operation over a different input set (an added,
+/// dropped or swapped input) is refused while a sibling may be issued.
+#[test]
+fn rbf_to_a_different_input_set_is_refused_and_the_same_set_is_one_exposure() {
+    let e = setup();
+    let f = e.register(1);
+    let orig = e.request(&f, "btc-orig", 1, btc_claims(&[(0xa1, 0), (0xb2, 3)], 600, 10));
+    e.auth.reserve(orig.clone()).unwrap();
+    e.auth.release(e.release_req(&orig)).unwrap();
+    let rid_orig = reservation_id_for(&f.operation_family_id, &orig.candidate_id, 1).unwrap();
+    // Stored as `Additive`, so an older binary still opens the snapshot;
+    // the authority derives the input-set mode from the claims.
+    let rec = e.auth.reservation(&rid_orig).unwrap();
+    assert_eq!(rec.claim_mode, ExposureClaimMode::Additive);
+    assert!(matches!(rec.effective_claim_mode(), ExposureClaimMode::MutuallyExclusiveInputSet { .. }));
+
+    // Another input set: a superset, a subset, and a swapped input. Each
+    // reserves (same-family locks) but is never released.
+    for (n, set) in [vec![(0xa1, 0), (0xb2, 3), (0xc3, 1)], vec![(0xa1, 0)], vec![(0xa1, 0), (0xc3, 1)]].iter().enumerate() {
+        let other = e.request(&f, &format!("btc-other-{n}"), 1, btc_claims(set, 300, 20));
+        e.auth.reserve(other.clone()).unwrap();
+        assert_eq!(code(e.auth.release(e.release_req(&other))), ErrorCode::IssuanceUncertain, "input set {set:?}");
+        e.auth.abort_before_issuance(&reservation_id_for(&f.operation_family_id, &other.candidate_id, 1).unwrap()).unwrap();
+    }
+
+    // The same set, listed in another order, with a higher fee: released.
+    let bump = e.request(&f, "btc-bump", 1, btc_claims(&[(0xb2, 3), (0xa1, 0)], 600, 30));
+    e.auth.reserve(bump.clone()).unwrap();
+    e.auth.release(e.release_req(&bump)).unwrap();
+    assert_eq!(e.exposure(), Amount(600), "max(600, 600), not 1200");
+    assert_eq!(e.auth.exposure(&vault(), &BudgetKey::NativeFee { network_id: NetworkId::unchecked("bitcoin-signet") }, DAY).unwrap(), Amount(30));
+    // Another family cannot spend those inputs.
+    let g = e.register(2);
+    assert_eq!(code(e.auth.reserve(e.request(&g, "btc-g", 1, btc_claims(&[(0xa1, 0)], 1, 1)))), ErrorCode::ResourceConflict);
+    // A bump under a possibly issued sibling's candidate id (a higher
+    // revision) is refused: settlement finds the issued candidate by id.
+    let reused = e.request(&f, "btc-orig", 2, btc_claims(&[(0xa1, 0), (0xb2, 3)], 600, 40));
+    e.auth.reserve(reused.clone()).unwrap();
+    assert_eq!(code(e.auth.release(e.release_req(&reused))), ErrorCode::Conflict);
+    e.auth.abort_before_issuance(&reservation_id_for(&f.operation_family_id, &reused.candidate_id, 2).unwrap()).unwrap();
+
+    // The bump confirms: the original can never confirm, and the inputs are free.
+    e.auth
+        .record_observation(
+            &f.operation_family_id,
+            &bump.candidate_id,
+            ChainObservation::Finalized {
+                tx_id: ChainTxId::unchecked("bump"),
+                state: StateReference { height: 2, hash: Bytes(vec![2; 32]), commitment: "finalized".into() },
+                execution_success: true,
+                fee_paid: Amount(30),
+                effects_hash: Hash32::ZERO,
+            },
+        )
+        .unwrap();
+    assert!(matches!(e.auth.reservation(&rid_orig).unwrap().state, ReservationState::Invalidated { issuance_id: Some(_) }));
+    assert_eq!(e.view(), (Amount(600), Amount(0)));
+    assert!(e.store.snapshot().resource_locks.is_empty());
+}
+
+/// Review finding on #80: a Bitcoin reservation persisted before
+/// `MutuallyExclusiveInputSet` existed carries `Additive`. After the
+/// upgrade its fee bump over the same inputs is still released and charged
+/// once, because the authority derives the mode from the claims.
+#[test]
+fn rbf_of_a_bitcoin_reservation_stored_before_the_upgrade_is_released() {
+    let e = setup();
+    let f = e.register(1);
+    let orig = e.request(&f, "btc-legacy", 1, btc_claims(&[(0xa1, 0)], 600, 10));
+    e.auth.reserve(orig.clone()).unwrap();
+    e.auth.release(e.release_req(&orig)).unwrap();
+    let rid_orig = reservation_id_for(&f.operation_family_id, &orig.candidate_id, 1).unwrap();
+    // The state as the previous release persisted it.
+    let mut state = e.store.snapshot();
+    state.reservations.get_mut(&rid_orig).unwrap().claim_mode = ExposureClaimMode::Additive;
+    let store = Arc::new(InMemoryAuthorityStore::from_state(state));
+    let auth = Authority::open(store, e.auth.fence_token(), config(), authority_key(), e.clock.clone()).unwrap();
+    let e = Env { clock: e.clock.clone(), store: Arc::new(InMemoryAuthorityStore::new()), auth };
+    let bump = e.request(&f, "btc-legacy-bump", 1, btc_claims(&[(0xa1, 0)], 600, 30));
+    e.auth.reserve(bump.clone()).unwrap();
+    e.auth.release(e.release_req(&bump)).unwrap();
+    assert_eq!(e.exposure(), Amount(600), "max(600, 600), not 1200");
+}
+
 #[test]
 fn evm_nonce_replacements_reserve_max_not_sum() {
     let e = setup();
