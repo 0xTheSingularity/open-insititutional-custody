@@ -73,7 +73,7 @@ function SetupCard({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
       }
       // Save it before sending: if the reply is lost after the custody
       // service registered it, the next load finds it by its public key.
-      const pendingApproval = { credentialId: approval.credentialId, publicKeySec1: approval.publicKeySec1 };
+      const pendingApproval = { credentialId: approval.credentialId, publicKeySec1: approval.publicKeySec1, at: Date.now() };
       ctx.setLocal({ ...local!, pendingApproval });
       await walletRequest(`users/${user.root_id}/passkeys`, {
         method: "POST",

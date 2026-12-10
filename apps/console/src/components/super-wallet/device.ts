@@ -350,7 +350,7 @@ export type LocalWallet = {
   approvalPublicKeySec1?: string | null;
   /** An approval passkey being registered: saved before the request and
    * settled against the custody record ({@link settleApproval}). */
-  pendingApproval?: { credentialId: string; publicKeySec1: string } | null;
+  pendingApproval?: { credentialId: string; publicKeySec1: string; at?: number } | null;
   address: string | null;
   /** The backup factor enrolled with the share, if it was set up here. */
   backup?: LocalWallet["factor"] | null;
@@ -380,8 +380,8 @@ export function factorKnown(local: LocalWallet): boolean {
   return local.factor.kind === "wallet" || local.factor.credentialId !== "";
 }
 
-/** How long a saved rotation or recovery factor outlives a view that does
- * not show it: longer than a request's 35 s timeout, so a read that raced
+/** How long a saved rotation or recovery factor, or a pending approval
+ * passkey, outlives a view that does not show it: longer than a request's 35 s timeout, so a read that raced
  * the request (in this tab or another) cannot drop the factor. */
 export const PENDING_GRACE_MS = 120_000;
 
@@ -421,16 +421,19 @@ export function settleRegistration(local: LocalWallet, enrolled: boolean): Local
 
 /**
  * `local` with its pending approval passkey settled against the key the
- * custody service has registered (`registeredSec1`): it becomes the
- * approval passkey when the keys match, and is dropped otherwise (the
- * request was refused or never arrived, so it can be repeated). Returns
- * `local` itself when nothing changes.
+ * custody service has registered (`registeredSec1`) at `now` (Unix ms): it
+ * becomes the approval passkey when the keys match, stays pending while it
+ * was saved less than {@link PENDING_GRACE_MS} ago (the request may still
+ * be in flight, and a read that raced it shows the old key), and is
+ * dropped otherwise (the request was refused or never arrived, so it can
+ * be repeated). Returns `local` itself when nothing changes.
  */
-export function settleApproval(local: LocalWallet, registeredSec1: string | null | undefined): LocalWallet {
+export function settleApproval(local: LocalWallet, registeredSec1: string | null | undefined, now: number = Date.now()): LocalWallet {
   const pending = local.pendingApproval;
   if (!pending) return local;
   if (registeredSec1 && registeredSec1.toLowerCase() === pending.publicKeySec1.toLowerCase())
     return { ...local, approvalCredentialId: pending.credentialId, approvalPublicKeySec1: pending.publicKeySec1, pendingApproval: null };
+  if (pending.at && now - pending.at < PENDING_GRACE_MS) return local;
   return { ...local, pendingApproval: null };
 }
 

@@ -81,6 +81,13 @@ test("a pending approval passkey settles against the registered key", () => {
   }
   const plain: LocalWallet = { ...local, pendingApproval: null };
   assert.equal(settleApproval(plain, "0x04bb"), plain);
+  // Saved moments ago: a read that raced the request (old key) keeps it;
+  // after the grace period the same read drops it; a match still promotes.
+  const saved = 1_000_000;
+  const inFlight: LocalWallet = { ...local, pendingApproval: { ...local.pendingApproval!, at: saved } };
+  assert.equal(settleApproval(inFlight, "0x04aa", saved + 5_000), inFlight);
+  assert.equal(settleApproval(inFlight, "0x04aa", saved + PENDING_GRACE_MS).pendingApproval, null);
+  assert.equal(settleApproval(inFlight, "0x04bb", saved + 1).approvalCredentialId, "new");
 });
 
 test("a saved enrollment is kept until the root is enrolled, so a lost reply is resent", () => {
