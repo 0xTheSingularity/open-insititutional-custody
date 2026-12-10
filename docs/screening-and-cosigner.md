@@ -62,7 +62,11 @@ replacement under a new name, such as `chain-screen-v2`, in a signed policy
 change. Adding a provider is narrowing, so it applies at quorum and every
 earlier pass stops counting; intents are rescreened with
 `POST /v1/intents/{id}/screening`. Removing the old name later is a
-widening change and waits out the privilege-expansion delay.
+widening change and waits out the privilege-expansion delay. Until that
+removal activates, every rescreen still asks both providers and needs both
+to allow, so keep the old endpoint running for the whole delay; while it is
+down, screening records `unavailable` and transfers in that vault are
+refused.
 `GET /v1/intents/{id}/checks` lists the verdicts, and each one is an
 `authority.check_recorded` event in the signed audit log. A verdict that
 lands after the reservation (a second screening request) still stops the
