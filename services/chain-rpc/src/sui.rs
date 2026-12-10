@@ -38,9 +38,11 @@
 //!   `Finalized` evidence share one view: the newest indexed checkpoint.
 //! * The block source reports only transactions that affect a watched
 //!   address ([`SuiRpcClient::watch`]); devnet makes about five checkpoints
-//!   a second. It reads 50 checkpoints per request (the page cap) and
-//!   reuses the indexed tip for 5 seconds. It pages through watched
-//!   transactions and each transaction's balance changes, 50 at a time.
+//!   a second. A batch of up to 50 checkpoints (the page cap) costs one
+//!   request for the checkpoints, then for each watched address one request
+//!   per 50 transactions affecting it, rounded down, plus one, and for each
+//!   such transaction with more than 50 balance changes one more request
+//!   per further 50. The tip is one request, reused for 5 seconds.
 //! * Effects are native SUI only; see [`transaction_effects`]. At most 50
 //!   SUI coins per wallet become evidence.
 //!
@@ -354,15 +356,7 @@ impl SuiRpcClient {
             epoch: u64_field(&c["epoch"], "epochId")?,
             reference_gas_price: u64_field(&c["epoch"], "referenceGasPrice")?,
         };
-        let mut tip = lock(&self.tip);
-        // A slower concurrent read must not replace a newer tip.
-        if let Some((_, cached)) = tip.as_ref() {
-            if cached.sequence > v.sequence {
-                return Ok(cached.clone());
-            }
-        }
-        *tip = Some((Instant::now(), v.clone()));
-        Ok(v)
+        Ok(keep_newer(&mut lock(&self.tip), v))
     }
 
     fn base_items(&self, view: &View) -> BTreeMap<String, Bytes> {
@@ -437,8 +431,8 @@ impl SuiRpcClient {
     }
 
     /// Checkpoints `from..` (up to [`CHECKPOINT_BATCH`], not past the tip)
-    /// with the effects of every transaction affecting a watched address:
-    /// one request for the checkpoints and one per watched address.
+    /// with the effects of every transaction affecting a watched address;
+    /// the module doc counts its requests.
     fn fetch_checkpoints(&self, from: u64) -> OicResult<(u64, Vec<IndexedBlock>)> {
         let tip = self.view(false)?.sequence;
         if from > tip {
@@ -527,6 +521,19 @@ impl SuiRpcClient {
         }
         Ok(())
     }
+}
+
+/// Cache the tip `read` unless `slot` holds a higher checkpoint, and
+/// return the tip to use, so a slower concurrent read never moves the head
+/// back. An equal checkpoint refreshes the cache time.
+fn keep_newer(slot: &mut Option<(Instant, View)>, read: View) -> View {
+    if let Some((_, cached)) = slot.as_ref() {
+        if cached.sequence > read.sequence {
+            return cached.clone();
+        }
+    }
+    *slot = Some((Instant::now(), read.clone()));
+    read
 }
 
 /// The `nodes` of a GraphQL connection; `StaleEvidence` when they are
@@ -826,4 +833,31 @@ fn canon<T: serde::Serialize>(v: &T) -> OicResult<Bytes> {
 
 fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(sequence: u64) -> View {
+        View { sequence, digest: [sequence as u8; 32], epoch: 1, reference_gas_price: 1000 }
+    }
+
+    /// Two tip reads finish in either order; the newer one wins both times.
+    #[test]
+    fn sui_tip_cache_keeps_the_newer_read_in_either_completion_order() {
+        let mut slot = None;
+        assert_eq!(keep_newer(&mut slot, view(10)).sequence, 10);
+        assert_eq!(keep_newer(&mut slot, view(9)).digest, [10; 32], "a late older read returns the cached newer tip");
+        assert_eq!(slot.as_ref().map(|(_, v)| v.sequence), Some(10), "and leaves it cached");
+
+        let mut slot = None;
+        assert_eq!(keep_newer(&mut slot, view(9)).sequence, 9);
+        assert_eq!(keep_newer(&mut slot, view(10)).digest, [10; 32], "a later newer read replaces the older tip");
+        assert_eq!(slot.as_ref().map(|(_, v)| v.sequence), Some(10));
+
+        let before = slot.as_ref().unwrap().0;
+        keep_newer(&mut slot, view(10));
+        assert!(slot.as_ref().unwrap().0 >= before, "an equal checkpoint refreshes the cache time");
+    }
 }
