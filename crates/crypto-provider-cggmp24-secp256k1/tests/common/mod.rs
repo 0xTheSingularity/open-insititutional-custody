@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub const EVM: SchemeId = SchemeId::EcdsaSecp256k1Keccak256Prehashed;
 pub const BTC: SchemeId = SchemeId::EcdsaSecp256k1Sha256dPrehashed;
+pub const COSMOS: SchemeId = SchemeId::EcdsaSecp256k1Sha256Prehashed;
 /// The wallet `W` whose canonical address gives the root id.
 pub const WALLET: &str = "0x8ba1f109551bd432803012645ac136ddd64dba72";
 
@@ -276,7 +277,7 @@ pub fn h_c(tag: &str, c: &str, fields: &[&[u8]]) -> Scalar {
 }
 
 /// The curve id of the share, the tweak and the registration statement:
-/// `secp256k1` for both ECDSA schemes (`oic_user_share::secp256k1::CURVE_ID`).
+/// `secp256k1` for every ECDSA scheme (`oic_user_share::secp256k1::CURVE_ID`).
 pub fn curve_tag(_scheme: SchemeId) -> &'static str {
     "secp256k1"
 }
@@ -298,13 +299,21 @@ pub fn expected_address(scheme: SchemeId, secret_byte: u8, x_net: &[u8]) -> Vec<
 }
 
 /// `k256` check of a 65-byte `r || s || recid` signature: low s, verifies,
-/// and the recovery id recovers `key`.
+/// and the recovery id recovers `key`. A Cosmos signature must instead be
+/// exactly 64 bytes `r || s`, low s.
 pub fn k256_verify(key: &[u8], digest: &[u8; 32], sig: &SignatureBytes) -> bool {
     let b = sig.bytes.as_slice();
+    let want = if sig.scheme == COSMOS { 64 } else { 65 };
+    if b.len() != want {
+        return false;
+    }
     let Ok(vk) = VerifyingKey::from_sec1_bytes(key) else { return false };
     let Ok(s) = EcdsaSignature::from_slice(&b[..64]) else { return false };
     if s.normalize_s().is_some() || vk.verify_prehash(digest, &s).is_err() {
         return false;
+    }
+    if want == 64 {
+        return true;
     }
     let Some(recid) = RecoveryId::from_byte(b[64]) else { return false };
     VerifyingKey::recover_from_prehash(digest, &s, recid).is_ok_and(|k| k == vk)
