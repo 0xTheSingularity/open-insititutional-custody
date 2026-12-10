@@ -11,6 +11,16 @@
  * Amounts stay decimal base-unit strings. Tests:
  * `tests/custody-model.test.ts`.
  */
+import {
+  defaultFreshness,
+  freshnessOf,
+  type FreshnessPolicy,
+} from "./freshness";
+
+/** The chain family a catalog profile, wallet balance or status row is on. */
+export type ChainFamily = "evm" | "solana" | "bitcoin";
+/** Environments the local stack provisions; each matches `network`. */
+export const environments = ["dev", "testnet", "mainnet"] as const;
 /** Chain identity of an asset, as the custody API serializes `AssetKind`:
  * the native coin, an ERC-20 contract, or an SPL mint with its token
  * program. Byte strings are `0x` hex. */
@@ -47,8 +57,6 @@ export type TokenLookup = {
   };
   enrolled_as: string | null;
 };
-/** Journal holdings of one asset in one wallet, after reservations. */
-export type Holdings = LocalStatus["balances"][number]["holdings"];
 /** `GET wallets/{id}/balances`: reconciled holdings of every asset enrolled
  * on the wallet's network, tokens included. `GET status` lists only the
  * stack's provisioned native coins, so token holdings come from here. */
@@ -84,6 +92,8 @@ export type LocalDestination = {
 type Policy = {
   policy_id: string;
   policy_epoch: number;
+  /** How old a candidate's chain evidence may be when it is signed. */
+  max_evidence_age_seconds?: number;
   rules: {
     vaults: string[];
     assets: string[];
@@ -103,7 +113,12 @@ export type LocalCatalog = {
   schema_version: 1;
   profile: string;
   institution_id: string;
-  environment_id: "dev";
+  environment_id: (typeof environments)[number];
+  /** Which networks this install runs against. Absent on older stacks,
+   * which are always simulators. */
+  network?: "simulator" | "testnet" | "mainnet";
+  mainnet?: boolean;
+  audit_notice?: string;
   proposer_credential_id: string;
   event_verifying_key: string;
   vaults: { vault_id: string; display_name: string; policy_id: string }[];
@@ -112,7 +127,7 @@ export type LocalCatalog = {
   destinations: LocalDestination[];
   profiles: {
     chain_profile_id: string;
-    adapter_id: "evm" | "solana";
+    adapter_id: ChainFamily;
     network_id: string;
     display_name: string;
     network_binding: string;
@@ -135,7 +150,7 @@ export type CustodyIntent = {
   schema_version: 1;
   intent_id: string;
   institution_id: string;
-  environment_id: "dev";
+  environment_id: (typeof environments)[number];
   vault_id: string;
   chain_wallet_id: string;
   chain_profile_id: string;
@@ -216,26 +231,36 @@ export function needsApproval(
   );
 }
 
-/** Checkpoints older than this are reported as stale, not as a current match. */
-export const CHECKPOINT_STALE_SECONDS = 120;
 /** How {@link checkpointView} labels one reconciliation checkpoint. */
 export type CheckpointView = {
   tone: "success" | "attention" | "danger";
   label: string;
   ageSeconds: number;
 };
-/** RFC 004 §9: a reconciliation result is shown as current only while fresh. */
+/**
+ * RFC 004 §9: a reconciliation result is shown as current only while fresh.
+ * The threshold is the saved freshness policy's `checkpoint` value for the
+ * checkpoint's chain profile, so the Administration › Freshness setting
+ * takes effect.
+ */
 export function checkpointView(
   body: LocalStatus["checkpoints"][number]["body"],
   now: number,
+  policy: FreshnessPolicy = defaultFreshness,
 ): CheckpointView {
-  const ageSeconds = Math.max(0, now - body.at);
+  const { age_seconds: ageSeconds, stale } = freshnessOf(
+    policy,
+    "checkpoint",
+    body.chain_profile_id,
+    body.at,
+    now,
+  );
   const consistent =
     body.balances.every((b) => b.chain_balance === b.journal_balance) &&
     body.cases_opened.length === 0;
   if (!consistent)
     return { tone: "danger", label: "Reconciliation exception", ageSeconds };
-  if (ageSeconds > CHECKPOINT_STALE_SECONDS)
+  if (stale)
     return {
       tone: "attention",
       label: `Matched ${Math.round(ageSeconds / 60)} min ago; stale`,
@@ -364,24 +389,44 @@ export type CustodyOperation = {
 type State = { height: number; hash: string; commitment: string };
 /** `GET status`: balances per wallet and asset, and reconciliation
  * checkpoints. */
+/** Journal holdings of one wallet in one asset. */
+/** Journal holdings of one asset in one wallet, after reservations. */
+export type Holdings = {
+  chain_wallet_id: string;
+  asset_id: string;
+  settled: string;
+  reserved: string;
+  available: string;
+  pending_inbound: string;
+  as_of_sequence: number;
+};
 export type LocalStatus = {
   balances: {
-    chain: "evm" | "solana";
+    chain: ChainFamily;
     head: State;
-    holdings: {
-      chain_wallet_id: string;
-      asset_id: string;
-      settled: string;
-      reserved: string;
-      available: string;
-      pending_inbound: string;
-      as_of_sequence: number;
-    };
+    /** `null` when the reconciler refused it; see `holdings_error`. */
+    holdings: Holdings | null;
+    // Live (testnet) stacks also report these; simulator stacks may not.
+    network_id?: string;
+    asset_id?: string;
+    symbol?: string;
+    decimals?: number;
+    caught_up?: boolean;
+    /** The chain's own balance in base units, when it could be read. */
+    wallet_balance?: string | null;
+    /** A scan or RPC problem on this network. */
+    error?: string | null;
+    /** A holdings refusal, such as RecoveryRequired. */
+    holdings_error?: string | null;
   }[];
+  /** Unix seconds of the last background scan (live stacks). */
+  scanned_at?: number;
   checkpoints: {
     body: {
       checkpoint_id: string;
       chain_profile_id: string;
+      /** Live stacks name the network; simulator checkpoints may not. */
+      network_id?: string;
       /** Unix seconds the reconciler took this checkpoint. */
       at: number;
       state: State;
@@ -480,6 +525,16 @@ function asset(value: unknown) {
     Number(v.decimals) <= 38 &&
       (v.behavior === "standard" || v.behavior === "nonstandard"),
   );
+  if (v.asset !== "native") {
+    const kind = object(v.asset);
+    const hex = (x: unknown) => require(typeof x === "string" && /^0x[0-9a-f]{2,128}$/i.test(x));
+    if ("erc20" in kind) hex(object(kind.erc20).contract);
+    else {
+      const spl = object(kind.spl_token);
+      hex(spl.mint);
+      hex(spl.token_program);
+    }
+  }
 }
 function destination(value: unknown) {
   const v = fields(value, [
@@ -528,7 +583,7 @@ function intent(value: unknown) {
   ]);
   require(
     v.schema_version === 1 &&
-      v.environment_id === "dev" &&
+      environments.includes(v.environment_id as never) &&
       v.purpose === "settlement",
   );
   integer(v.created_at);
@@ -646,10 +701,15 @@ export function readCatalog(value: unknown): LocalCatalog {
     "event_verifying_key",
   ]);
   require(/^[0-9a-f]{64}$/.test(String(v.event_verifying_key)));
+  const network = v.network ?? "simulator";
   require(
     v.schema_version === 1 &&
-      v.environment_id === "dev" &&
-      String(v.profile).startsWith("DEVELOPMENT-ONLY"),
+      // The environment and the network kind must agree, so a mainnet
+      // catalog can never be read as a simulator one.
+      v.environment_id ===
+        ({ simulator: "dev", testnet: "testnet", mainnet: "mainnet" } as Record<string, string>)[String(network)] &&
+      (v.mainnet === undefined || v.mainnet === (network === "mainnet")) &&
+      (v.audit_notice === undefined || typeof v.audit_notice === "string"),
   );
   list(v.vaults).forEach((vault) => {
     fields(vault, ["vault_id", "display_name", "policy_id"]);
@@ -664,7 +724,7 @@ export function readCatalog(value: unknown): LocalCatalog {
       "display_name",
       "network_binding",
     ]);
-    require(p.adapter_id === "evm" || p.adapter_id === "solana");
+    require(["evm", "solana", "bitcoin"].includes(String(p.adapter_id)));
   });
   policy(v.policy);
   Object.values(object(v.backend_limits)).forEach(text);
@@ -695,16 +755,50 @@ export function readCatalog(value: unknown): LocalCatalog {
   );
   return catalog;
 }
+/**
+ * The status row for one wallet and asset. A refused row has no holdings,
+ * so it is matched by the wallet's network instead.
+ */
+export function balanceFor(
+  status: LocalStatus,
+  wallet: Pick<LocalWallet, "chain_wallet_id" | "network_id">,
+  assetId: string,
+) {
+  return status.balances.find((b) =>
+    b.holdings
+      ? b.holdings.chain_wallet_id === wallet.chain_wallet_id && b.holdings.asset_id === assetId
+      : b.network_id === wallet.network_id && b.asset_id === assetId,
+  );
+}
+/** What the console shell shows about the connected install. */
+export type CustodyConnection = {
+  network: "simulator" | "testnet" | "mainnet";
+  /** Human network names, such as "Ethereum Sepolia". */
+  names: string[];
+};
+/** The network kind an install runs against. */
+export function catalogNetwork(catalog: LocalCatalog) {
+  return catalog.network ?? "simulator";
+}
 /** Validate a status reply. */
 export function readStatus(value: unknown): LocalStatus {
   safeNumbers(value);
   const v = object(value);
   list(v.balances).forEach((balance) => {
     const b = object(balance);
-    require(b.chain === "evm" || b.chain === "solana");
+    require(["evm", "solana", "bitcoin"].includes(String(b.chain)));
     state(b.head);
+    for (const key of ["error", "holdings_error"] as const)
+      require(b[key] === undefined || b[key] === null || typeof b[key] === "string");
+    if (b.wallet_balance !== undefined && b.wallet_balance !== null) amount(b.wallet_balance);
+    if (b.holdings === null) {
+      // A refused row must still say which wallet and asset it is about.
+      fields(b, ["network_id", "asset_id"]);
+      return;
+    }
     holdings(b.holdings);
   });
+  if (v.scanned_at !== undefined) integer(v.scanned_at);
   list(v.checkpoints).forEach((checkpoint) => {
     const c = object(checkpoint);
     const b = fields(c.body, ["checkpoint_id", "chain_profile_id"]);

@@ -335,9 +335,10 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
         return Err(OicError::policy_denied("the wallet enrollment is scheduled by the policy's privilege expansion delay; call again once it activates"));
     }
     let material_enrollment = s.users.enroll(&[key], std::slice::from_ref(&wallet))?;
-    // The reconciler watches the address for the network's native asset, so
+    // The reconciler watches the address for the network's native coin, so
     // funding it shows in the journal and in reconciliation checkpoints.
-    s.monitor(&wallet, &s.provisioned.assets[1])?;
+    let native: Vec<Asset> = s.provisioned.assets.iter().filter(|a| a.network_id == wallet.network_id && a.asset == AssetKind::Native).cloned().collect();
+    s.monitor(&wallet, &native)?;
     Ok(UserWallet { wallet, material_enrollment })
 }
 

@@ -350,6 +350,35 @@ impl Reconciler {
         })
     }
 
+    /// Start a live chain profile's scan after the block at `height` with
+    /// `hash`, instead of at genesis.
+    ///
+    /// How to use it: record the chain's head when the wallet keys are
+    /// generated, before any funding, and anchor each profile once before its
+    /// first [`Self::sync`]. Every later scan, rescan and backfill stays above
+    /// the anchor, and the next block must name `hash` as its parent, so a
+    /// source on another chain fails closed with `StaleEvidence`. Movements
+    /// before the anchor are never observed: anchor only addresses that held
+    /// nothing at that block. Repeating the same anchor is a no-op; another
+    /// anchor, or one after scanning began, is `ResourceConflict`.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl anchored_scan_skips_history_and_refuses_a_foreign_anchor`.
+    pub fn anchor(&self, chain_profile_id: &ChainProfileId, height: u64, hash: Bytes) -> OicResult<()> {
+        self.store.transact(|s| {
+            match s.anchors.get(chain_profile_id) {
+                Some(existing) if *existing == (height, hash.clone()) => return Ok(()),
+                Some(_) => return Err(OicError::resource_conflict("chain profile already has another scan anchor")),
+                None => {}
+            }
+            if s.scanned_blocks.get(chain_profile_id).is_some_and(|b| !b.is_empty()) {
+                return Err(OicError::resource_conflict("chain profile was scanned before it was anchored"));
+            }
+            s.anchors.insert(chain_profile_id.clone(), (height, hash.clone()));
+            s.scanned_blocks.entry(chain_profile_id.clone()).or_default().insert(height, hash);
+            Ok(())
+        })
+    }
+
     /// Scan all missed heights in one atomic commit. Re-check the source's
     /// head before commit, so a moving fork cannot splice two histories.
     ///
@@ -458,6 +487,16 @@ impl Reconciler {
             if head.height < finality.height {
                 return Err(OicError::stale_evidence("source head is below its finalized height; retry"));
             }
+            // Check the source against the durable anchor before fork
+            // cleanup can prune it: a source below the anchor, or one that
+            // disagrees at the anchor height, changes nothing.
+            if let Some((height, hash)) = s.anchors.get(&profile.chain_profile_id) {
+                if head.height < *height || source.block_hash(*height)? != *hash {
+                    return Err(OicError::stale_evidence(
+                        "the source does not contain this profile's scan anchor",
+                    ));
+                }
+            }
             let previous = s
                 .scanned_blocks
                 .get(&profile.chain_profile_id)
@@ -471,13 +510,13 @@ impl Reconciler {
             let tip_changed = match previous.last_key_value() {
                 None => false,
                 Some((height, hash)) => {
-                    *height > head.height || source.block(*height)?.state.hash != *hash
+                    *height > head.height || source.block_hash(*height)? != *hash
                 }
             };
             let mut fork = None;
             if tip_changed {
                 for (height, hash) in &previous {
-                    if *height > head.height || source.block(*height)?.state.hash != *hash {
+                    if *height > head.height || source.block_hash(*height)? != *hash {
                         fork = Some(*height);
                         break;
                     }
@@ -511,20 +550,21 @@ impl Reconciler {
                 .values()
                 .filter(|e| e.address.chain_profile_id == profile.chain_profile_id)
                 .count() as u64;
+            let first = s.anchors.get(&profile.chain_profile_id).map(|(h, _)| h + 1).unwrap_or(0);
             let start = if s
                 .cursors
                 .get(&profile.chain_profile_id)
                 .is_some_and(|c| c.monitored_addresses != monitored)
             {
-                0
+                first
             } else {
                 s.scanned_blocks
                     .get(&profile.chain_profile_id)
                     .and_then(|b| b.last_key_value())
                     .map(|(h, _)| h + 1)
-                    .unwrap_or(0)
+                    .unwrap_or(first)
             };
-            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start);
+            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start).max(first);
             // A bounded backfill scans only its requested range; its durable
             // side effects must match the recorded job.
             let end = backfill
@@ -1642,9 +1682,7 @@ pub fn outstanding_reservations<S: AuthorityStore>(
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
             let claims = &r.reservation.claims;
-            let wallet = wallets
-                .iter()
-                .find(|w| {
+            let mut matches = wallets.iter().filter(|w| {
                     claims.resources.iter().any(|resource| match resource {
                         NativeResource::EvmNonce {
                             network_id, sender, ..
@@ -1654,12 +1692,23 @@ pub fn outstanding_reservations<S: AuthorityStore>(
                             fee_payer,
                             ..
                         } => network_id == &w.network_id && fee_payer == &w.address,
+                        // A UTXO names no owner: attribute it to the
+                        // reservation's vault wallet on that network, and
+                        // refuse below if more than one wallet matches.
+                        NativeResource::BitcoinUtxo { network_id, .. } => {
+                            network_id == &w.network_id && r.reservation.vault_id == w.vault_id
+                        }
                         _ => false,
                     })
-                })
-                .ok_or_else(|| {
-                    OicError::scope("active reservation has no enrolled source wallet")
-                })?;
+                });
+            let wallet = matches.next().ok_or_else(|| {
+                OicError::scope("active reservation has no enrolled source wallet")
+            })?;
+            if matches.next().is_some() {
+                return Err(OicError::scope(
+                    "active reservation matches more than one enrolled source wallet",
+                ));
+            }
             for outflow in &claims.asset_outflows {
                 let total = totals
                     .entry((wallet.chain_wallet_id.clone(), outflow.asset_id.clone()))

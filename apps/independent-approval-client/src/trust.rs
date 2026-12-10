@@ -77,8 +77,8 @@ pub struct TrustRoots {
     pub accepted_verifier_builds: BTreeMap<AdapterId, Vec<Hash32>>,
 }
 
-/// The chain adapters compiled into this binary, keyed by adapter id: EVM
-/// and Solana. A profile for any other adapter is refused by
+/// The chain adapters compiled into this binary, keyed by adapter id: EVM,
+/// Solana and Bitcoin. A profile for any other adapter is refused by
 /// [`TrustRoots::validate`] with `UnsupportedCapability`. Callers normally
 /// go through [`TrustRoots::accepted_adapter`], which also checks the
 /// pinned build.
@@ -86,6 +86,7 @@ pub fn pinned_adapters() -> BTreeMap<AdapterId, Arc<dyn ChainAdapter>> {
     let mut adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>> = BTreeMap::new();
     adapters.insert(AdapterId::unchecked(oic_adapter_evm::ADAPTER_ID), Arc::new(oic_adapter_evm::EvmAdapter::new()));
     adapters.insert(AdapterId::unchecked(oic_adapter_solana::ADAPTER_ID), Arc::new(oic_adapter_solana::SolanaAdapter::new()));
+    adapters.insert(AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID), Arc::new(oic_adapter_bitcoin::BitcoinAdapter::new()));
     adapters
 }
 
@@ -96,6 +97,7 @@ pub fn compiled_verifier_builds() -> BTreeMap<AdapterId, Vec<Hash32>> {
     let mut builds = BTreeMap::new();
     builds.insert(AdapterId::unchecked(oic_adapter_evm::ADAPTER_ID), vec![oic_adapter_evm::verifier_build_hash()]);
     builds.insert(AdapterId::unchecked(oic_adapter_solana::ADAPTER_ID), vec![oic_adapter_solana::verifier_build_hash()]);
+    builds.insert(AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID), vec![oic_adapter_bitcoin::verifier_build_hash()]);
     builds
 }
 
@@ -240,6 +242,15 @@ impl TrustRoots {
     /// (exit 5); invalid contents are refusals (exit 3).
     pub fn load(path: &Path) -> ClientResult<TrustRoots> {
         let t: TrustRoots = crate::read_json(path)?;
+        t.validate()?;
+        Ok(t)
+    }
+
+    /// Parse and validate trust roots from JSON bytes, such as the file the
+    /// browser approver loads from its own origin. Same checks as
+    /// [`TrustRoots::load`].
+    pub fn parse(bytes: &[u8]) -> ClientResult<TrustRoots> {
+        let t: TrustRoots = serde_json::from_slice(bytes).map_err(|e| ClientError::Io(format!("cannot parse trust roots: {e}")))?;
         t.validate()?;
         Ok(t)
     }

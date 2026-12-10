@@ -22,8 +22,16 @@
 //! | `inspect-envelope` | [`inspect_envelope`] | nothing | exit 3 for any mismatched field, exit 4 destination mismatch |
 //!
 //! `tests/approval_client.rs` covers each row.
+//!
+//! For a caller without files, such as the browser approver, use
+//! [`parse_package`], [`TrustRoots::parse`], [`review`] and [`sign_grant`]:
+//! the same checks [`approve`] runs, without the terminal prompt.
 
-use crate::keyfile::{parse_role, role_name, ApproverKeyFile, MIN_PBKDF2_ITERATIONS};
+// Without the `envelope` feature (wasm32 builds), helpers used only by
+// `inspect_envelope` are unused.
+#![cfg_attr(not(feature = "envelope"), allow(unused_imports, dead_code))]
+
+use crate::keyfile::{parse_role, role_name, ApproverKeyFile, UnlockedApproverKey, MIN_PBKDF2_ITERATIONS};
 use crate::trust::{parse_admin_key_arg, parse_credential_id, parse_verifying_key, TrustRoots};
 use crate::{out_err, read_json, write_new_json, ClientError, ClientResult};
 use ed25519_dalek::SigningKey;
@@ -61,7 +69,17 @@ pub fn resolve_now(now: Option<u64>) -> ClientResult<UnixSeconds> {
 /// else is checked here: the verifier checks signatures and bytes when it
 /// renders.
 pub fn load_package(path: &Path) -> ClientResult<ApprovalPackage> {
-    let p: ApprovalPackage = read_json(path)?;
+    check_package_schema(read_json(path)?)
+}
+
+/// Parse an approval package from JSON bytes, such as a preview fetched by
+/// the browser approver, with the same checks as [`load_package`].
+pub fn parse_package(bytes: &[u8]) -> ClientResult<ApprovalPackage> {
+    let p = serde_json::from_slice(bytes).map_err(|e| ClientError::Io(format!("cannot parse approval package: {e}")))?;
+    check_package_schema(p)
+}
+
+fn check_package_schema(p: ApprovalPackage) -> ClientResult<ApprovalPackage> {
     if p.schema_version != ApprovalPackage::SCHEMA_VERSION {
         return Err(ClientError::Refused(OicError::invalid_request(format!(
             "unsupported approval package schema version {} (expected {})",
@@ -148,6 +166,38 @@ fn approvable(trust: &TrustRoots, p: &ApprovalPackage, display: &ApprovalDisplay
     }
     check_freshness(trust, p, now)?;
     Ok(())
+}
+
+/// Recompute the approval card from the package bytes and refuse it unless
+/// it can be approved now: a destination mismatch is exit 4, stale evidence
+/// exit 3. Used by [`approve`] and by the browser approver, which shows the
+/// returned display and never a card the console sent.
+pub fn review(trust: &TrustRoots, p: &ApprovalPackage, now: UnixSeconds) -> ClientResult<ApprovalDisplay> {
+    let display = trust.verifier()?.render(&package_inputs(p), now)?;
+    approvable(trust, p, &display, now)?;
+    Ok(display)
+}
+
+/// Sign an approval grant for exactly `display` (from [`review`]) with an
+/// unlocked key, then check the signature against that key before
+/// returning it. The caller confirms with the person first and posts the
+/// grant to `POST /v1/intents/{id}/approvals`.
+pub fn sign_grant(
+    trust: &TrustRoots,
+    p: &ApprovalPackage,
+    display: &ApprovalDisplay,
+    key: &UnlockedApproverKey,
+    grant_id: GrantId,
+    now: UnixSeconds,
+    ttl_seconds: u64,
+) -> ClientResult<ApprovalGrant> {
+    if ttl_seconds == 0 {
+        return Err(ClientError::Usage("grant TTL must be positive".into()));
+    }
+    let grant = trust.verifier()?.approve(display, &package_inputs(p), (key.credential_id.clone(), key.role, &key.signing_key), grant_id, now, ttl_seconds)?;
+    let self_roster = [ApproverCredential { credential_id: key.credential_id.clone(), person_id: key.credential_id.clone(), verifying_key: key.verifying_key().into(), role: key.role }];
+    verify_grant_signature(&grant, &self_roster, now)?;
+    Ok(grant)
 }
 
 /// The bounded template [`oic_approval_verifier::IndependentVerifier`]
@@ -391,10 +441,7 @@ pub fn approve(args: &ApproveArgs, passphrase: &[u8], confirm: &mut dyn BufRead,
         }
     }
 
-    let verifier = trust.verifier()?;
-    let grant = verifier.approve(&display, &package_inputs(&package), (key.credential_id.clone(), key.role, &key.signing_key), grant_id, now, args.ttl_seconds)?;
-    let self_roster = [ApproverCredential { credential_id: key.credential_id.clone(), person_id: key.credential_id.clone(), verifying_key: key.verifying_key().into(), role: key.role }];
-    verify_grant_signature(&grant, &self_roster, now)?;
+    let grant = sign_grant(&trust, &package, &display, &key, grant_id, now, args.ttl_seconds)?;
     write_new_json(&args.out, &grant, 0o644)?;
     writeln!(out, "grant {} written to {}", s(&grant.body.grant_id), s(args.out.display())).map_err(out_err)?;
     write_scope(out, &grant.body.scope)?;
@@ -585,9 +632,11 @@ impl EnvelopeReport {
     }
 }
 
+#[cfg(feature = "envelope")]
 #[derive(Default)]
 struct Checks(Vec<FieldCheck>);
 
+#[cfg(feature = "envelope")]
 impl Checks {
     fn eq(&mut self, field: impl Into<String>, envelope: impl std::fmt::Display, expected: impl std::fmt::Display) {
         let (envelope, expected) = (envelope.to_string(), expected.to_string());
@@ -629,6 +678,7 @@ fn scope_summary(scope: &GrantScope) -> OicResult<String> {
 /// every signer checks it. `inspect_envelope_matches_and_names_altered_fields`
 /// and `inspect_envelope_flags_grants_for_another_candidate_and_mismatched_destination`
 /// show it.
+#[cfg(feature = "envelope")]
 pub fn inspect_envelope(args: &InspectEnvelopeArgs, out: &mut dyn Write) -> ClientResult<EnvelopeReport> {
     let trust = TrustRoots::load(&args.trust)?;
     let p = load_package(&args.package)?;

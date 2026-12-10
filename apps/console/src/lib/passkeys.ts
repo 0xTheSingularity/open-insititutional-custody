@@ -17,7 +17,8 @@
  *
  * The RP ID is `localhost` and the origin `http://localhost:<port>`, so open
  * the console at `http://localhost:4174`; browsers refuse passkeys on a bare
- * IP origin such as `127.0.0.1`.
+ * IP origin such as `127.0.0.1`. With an https `OIC_CONSOLE_PUBLIC_ORIGIN`
+ * the RP is that host instead ({@link relyingParty}).
  *
  * Verify: `npm test -- --test-name-pattern passkey` in `apps/console`.
  */
@@ -44,10 +45,27 @@ const unb64 = (value: unknown, field: string, max = 4096): Buffer => {
 };
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest();
 
-/** The relying party this console runs as. */
+/**
+ * How to know which site console passkeys belong to. A console served at a
+ * public https origin (`OIC_CONSOLE_PUBLIC_ORIGIN`, such as an Amp portal)
+ * runs as that host, so passkeys work there and only there; otherwise it
+ * runs as `localhost` on the console port. A passkey is bound to one site:
+ * moving an install to another public origin means enrolling passkeys
+ * again (password sign-in still works).
+ *
+ * Verify: `npm test -- --test-name-pattern "relying party"` in `apps/console`.
+ */
 export function relyingParty(env: Readonly<Record<string, string | undefined>> = process.env) {
+  const name = "OIC custody console";
+  const configured = env.OIC_CONSOLE_PUBLIC_ORIGIN;
+  if (configured) {
+    // Browsers allow passkeys only on https (or localhost); a plain-http
+    // public origin keeps the local relying party.
+    const url = URL.canParse(configured) ? new URL(configured) : null;
+    if (url?.protocol === "https:") return { id: url.hostname, name, origin: url.origin };
+  }
   const port = new URL(env.OIC_CONSOLE_ORIGIN ?? "http://127.0.0.1:4174").port || "80";
-  return { id: "localhost", name: "OIC custody console", origin: `http://localhost:${port}` };
+  return { id: "localhost", name, origin: `http://localhost:${port}` };
 }
 
 /** Create the passkey and challenge tables. Called by `migrateAuth`. */

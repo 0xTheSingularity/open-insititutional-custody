@@ -23,6 +23,18 @@ The browser is neither a consensus voter nor a chain signer.
 - A gateway acknowledgement is not confirmation. Only the exact submitted
   grant, found in reexecuted certificate-verified state under the same ordered
   credential enrollment, produces **Approval recorded**.
+- Verifying again after that shows **Approval already recorded at height N**
+  with the operation details and a disabled Approve button. `prepare` returns
+  `recorded: true` only for this credential's own grant for the same intent
+  hash, policy epoch, candidate and preview hash under its current enrollment
+  in replayed state; it creates no challenge and leaves nothing to sign.
+  Self-approval, another credential's repeat and a different grant by this
+  credential are still refused with `PolicyDenied`.
+- The card shows the intent hash and evidence age, both computed in WASM from
+  the package bytes, the installed chain profile's `network_id` as a badge, and an
+  "Evidence expires in N s" countdown to the earliest of grant expiry, view
+  expiry and evidence expiry (observation time plus the smaller of the
+  policy's `max_evidence_age_seconds` and the bundle's `max_staleness_seconds`).
 - The bounded WebAuthn parser accepts Chromium's optional
   `other_keys_can_be_added_here` marker only with its exact emitted string.
   Other unknown/duplicate fields remain unsupported; the signature still covers
@@ -171,11 +183,33 @@ institutions must choose independent witnesses. Neither source can inject a
 verified snapshot or a trusted `verified` flag.
 
 The package endpoint returns the existing `ApprovalPackage` JSON including
-native candidate/evidence bytes. The gateway receives `POST` of the existing
+native candidate/evidence bytes. `oic-service-api` serves it as
+`GET /v1/intents/{intent_id}/preview` (read scope, `Authorization: Bearer`
+only, no CORS headers), so the browser reaches it only through an
+institution-operated same-origin or CORS-enabled proxy that supplies that
+credential. The D2 node API does not hold packages. The gateway receives `POST` of the existing
 serialized `Command::Authority(AuthorityCommand::Approve { intent, grant })`
 with `Content-Type: application/json`. A successful HTTP response means only
 accepted for processing. The UI polls witnesses and confirms only after
 verified ordering; timeout means reconcile the log before retrying.
+
+### Open in approver client links
+
+To send an approver to the installed page with the form filled in, build a
+link from the installed origin and these URL-encoded query parameters:
+
+```text
+https://<installed-origin>/?log=<witness-log-url>&witness=<second-witness-log-url>
+  &package=<approval-package-url>&gateway=<approval-gateway-url>&credential=<approval-identity>
+```
+
+Each parameter is optional. The page only fills the form; it never verifies or
+approves on load, and the approver still presses both buttons. URL parameters
+must be HTTPS, same-origin, or `http://localhost` from a localhost page
+(development); URLs with user names or passwords are refused. `credential`
+must be 1 to 128 printable ASCII characters without spaces. Any refused value
+is left empty and named in a visible notice. Never put session tokens in the
+link. `tests/browser.mjs` checks both the filled and the refused case.
 
 `oic-service-signer-net::http::NodeApi` implements these log/approval routes at
 `/v1/node/log` and `/v1/node/approvals`. The host embeds the router and provisions
@@ -208,7 +242,7 @@ PLAYWRIGHT_MODULE=/absolute/path/to/playwright/index.mjs \
 Repeat with `solana` and matching directories. Use an installed Playwright and
 Chromium; the harness starts a temporary localhost server on port 4317, fixes
 the clock to the fixture epoch and imports an explicitly insecure fixture ES256
-key into a virtual authenticator. It captures desktop/mobile, pending, recorded
+key into a virtual authenticator. It captures desktop/mobile, pending, recorded, re-verified recorded
 and blocked states and writes JSON evidence. Its gateway executes the real
 native authority transition and creates real 3-of-4 Commonware Finalizations.
 The approval is an ancestor at height 2, delivered without its own certificate;

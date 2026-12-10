@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Check, LockKeyhole } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,68 @@ import { Input } from "@/components/ui/input";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import type { Snapshot } from "@/lib/contracts";
+import { custodyRequest } from "@/lib/custody-client";
+import {
+  readIntentIds,
+  readIntentRecord,
+  readOperation,
+  readStatus,
+} from "@/lib/custody-model";
+
+/**
+ * Whether the connected custody stack holds test funds and has finished a
+ * transfer. Reads status and the 20 newest intents; `null` until read or
+ * when no custody API is connected.
+ */
+function useCustodyProgress(enabled: boolean) {
+  const [progress, setProgress] = useState<{ funded: boolean; settled: boolean } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    (async () => {
+      const status = readStatus(await custodyRequest("status"));
+      const funded = status.balances.some((b) => b.holdings && BigInt(b.holdings.settled) > 0n);
+      let settled = false;
+      for (const id of readIntentIds(await custodyRequest("intents")).slice(-20)) {
+        const record = readIntentRecord(await custodyRequest(`intents/${encodeURIComponent(id)}`));
+        const family = record.built.candidate.operation_family_id;
+        const operation = readOperation(await custodyRequest(`operations/${encodeURIComponent(family)}`));
+        if (operation.lifecycle === "FINALIZED_SUCCESS") {
+          settled = true;
+          break;
+        }
+      }
+      if (live) setProgress({ funded, settled });
+    })().catch(() => live && setProgress(null));
+    return () => {
+      live = false;
+    };
+  }, [enabled]);
+  return progress;
+}
+
+/** The one thing to do next, as a card with a single action. */
+function NextStep({ title, detail, href, action }: { title: string; detail: string; href: string; action: string }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardDescription>Next step</CardDescription>
+        <CardTitle>
+          <h2 className="max-w-md text-2xl leading-tight tracking-tight">{title}</h2>
+        </CardTitle>
+        <CardDescription>{detail}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <Button asChild className="h-11">
+          <Link href={href}>
+            {action}
+            <ArrowRight aria-hidden="true" />
+          </Link>
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
 
 /** First-run setup checklist: name the workspace with `onCreate`, then
  * follow the step links, such as the address inventory. `disabled` blocks
@@ -33,6 +95,8 @@ export function SetupView({
   const [name, setName] = useState("");
   const { setup, preflight } = snapshot;
   const demo = snapshot.mode === "demo";
+  const connected = preflight.custody_bridge === "configured";
+  const progress = useCustodyProgress(connected && !demo);
   const steps = [
     {
       title: demo ? "Console service" : "Local preflight",
@@ -51,31 +115,36 @@ export function SetupView({
       href: "/setup",
     },
     {
-      title: "Read-only inventory",
+      title: "Fund a test wallet",
+      detail: !connected
+        ? demo
+          ? "Unavailable in hosted samples"
+          : "Connect the custody stack: set OIC_CONSOLE_CUSTODY_TOKEN on the console server"
+        : progress?.funded
+          ? "Test funds settled"
+          : "Send faucet funds to a vault address",
+      complete: Boolean(progress?.funded),
+      href: connected ? "/funding" : null,
+    },
+    {
+      title: "Send a test transfer",
+      detail: progress?.settled
+        ? "A transfer finalized and reconciled"
+        : "Propose, approve in the approver client, sign and reconcile one",
+      complete: Boolean(progress?.settled),
+      href: connected ? "/transfers/new" : null,
+    },
+    {
+      title: "Import watch-only addresses (optional)",
       detail: setup.inventory.length
         ? `${setup.inventory.length} ${demo ? "sample public identifiers" : "public addresses saved"}`
-        : "Observe existing addresses",
+        : "Observe addresses your current custodian holds",
       complete: setup.inventory.length > 0,
       href: "/inventory",
-    },
-    {
-      title: "Local test transfer",
-      detail:
-        preflight.custody_bridge === "configured"
-          ? "Custody API configured. Send one from Transfers; this checklist does not track it."
-          : preflight.custody_bridge === "disabled"
-            ? "Unavailable in hosted samples"
-            : "Set the local custody API bearer (OIC_CONSOLE_CUSTODY_TOKEN) on the console server",
-      complete: false,
-      href: null,
-    },
-    {
-      title: "Production readiness",
-      detail: "Required controls not verified",
-      complete: false,
-      href: "/readiness",
+      optional: true,
     },
   ];
+  const required = steps.filter((step) => !("optional" in step));
   return (
     <div className="grid items-start gap-6 lg:grid-cols-[minmax(260px,.85fr)_minmax(0,1.5fr)]">
       <Card>
@@ -83,7 +152,7 @@ export function SetupView({
           <CardTitle className="flex items-center justify-between">
             <h2>Your setup</h2>
             <span className="text-sm font-normal text-muted-foreground">
-              {steps.filter((step) => step.complete).length} of 5
+              {required.filter((step) => step.complete).length} of {required.length}
             </span>
           </CardTitle>
           <CardDescription>
@@ -123,13 +192,15 @@ export function SetupView({
                     {step.detail}
                   </span>
                 </div>
-                {!step.href && <Badge variant="outline">Blocked</Badge>}
+                {!step.href && !step.complete && <Badge variant="outline">Blocked</Badge>}
               </li>
             ))}
           </ol>
           <p className="mt-5 border-t pt-4 text-xs leading-relaxed text-muted-foreground">
-            No funds have moved. Public-address imports do not enroll an
-            identity or approval credential.
+            Finishing setup is not production readiness.{" "}
+            <Link href="/readiness" className="underline underline-offset-4">
+              See what is still unverified
+            </Link>
           </p>
         </CardContent>
       </Card>
@@ -184,41 +255,35 @@ export function SetupView({
             </CardContent>
           </Card>
         ) : (
-          <Card>
-            <CardHeader>
-              <CardDescription>
-                {setup.inventory.length
-                  ? "Your next milestone"
-                  : "Next: read-only discovery"}
-              </CardDescription>
-              <CardTitle>
-                <h2 className="max-w-sm text-2xl leading-tight tracking-tight">
-                  {setup.inventory.length
-                    ? demo
-                      ? "Explore a watch-only treasury."
-                      : "The inventory is saved. Signing stays separate."
-                    : "Bring your public addresses. Nothing else."}
-                </h2>
-              </CardTitle>
-              <CardDescription>
-                {setup.inventory.length
-                  ? "The local money loop is blocked until its API and verifier are connected. Your source custodian retains control."
-                  : "Preview a CSV of existing addresses. Inspect duplicate, invalid and unsupported rows before you save."}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Button asChild className="h-11">
-                <Link href="/inventory">
-                  {setup.inventory.length
-                    ? demo
-                      ? "Open sample inventory"
-                      : "Open saved inventory"
-                    : "Preview address inventory"}
-                  <ArrowRight aria-hidden="true" />
-                </Link>
-              </Button>
-            </CardContent>
-          </Card>
+          <NextStep
+            {...(connected && !demo
+              ? !progress?.funded
+                ? {
+                    title: "Fund a test wallet.",
+                    detail: "Copy a vault address, use the faucet, and watch the balance arrive.",
+                    href: "/funding",
+                    action: "Open funding",
+                  }
+                : !progress.settled
+                  ? {
+                      title: "Send your first test transfer.",
+                      detail: "Propose it here, approve it in the approver client, then watch it sign, broadcast and reconcile.",
+                      href: "/transfers/new",
+                      action: "New transfer",
+                    }
+                  : {
+                      title: "Your first transfer reconciled.",
+                      detail: "Invite your team and set who can propose and approve.",
+                      href: "/overview",
+                      action: "Open overview",
+                    }
+              : {
+                  title: demo ? "Explore a watch-only treasury." : "Bring your public addresses. Nothing else.",
+                  detail: "Preview a CSV of existing addresses before you save it. Your current custodian keeps control.",
+                  href: "/inventory",
+                  action: demo ? "Open sample inventory" : "Preview address inventory",
+                })}
+          />
         )}
         <Card>
           <CardHeader>

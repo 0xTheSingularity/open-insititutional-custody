@@ -4482,10 +4482,12 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "clap",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",
  "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
@@ -4519,6 +4521,17 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "oic-approval-web"
+version = "0.1.0"
+dependencies = [
+ "oic-approval-client",
+ "oic-domain-types",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]
@@ -5231,7 +5244,9 @@ dependencies = [
  "ed25519-dalek",
  "fs2",
  "hex",
+ "k256 0.13.4",
  "oic-adapter-api",
+ "oic-adapter-bitcoin",
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
@@ -5240,6 +5255,7 @@ dependencies = [
  "oic-canonical-encoding",
  "oic-chain-simulator",
  "oic-crypto-provider",
+ "oic-crypto-provider-cggmp24-secp256k1",
  "oic-crypto-provider-dev",
  "oic-crypto-provider-frost-ed25519",
  "oic-domain-types",
@@ -5248,6 +5264,7 @@ dependencies = [
  "oic-service-api",
  "oic-service-broadcaster",
  "oic-service-builder",
+ "oic-service-chain-rpc",
  "oic-service-coordinator",
  "oic-service-reconciler",
  "oic-signer",

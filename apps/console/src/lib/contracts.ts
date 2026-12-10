@@ -40,6 +40,9 @@ export type Snapshot = {
     durable_state: boolean;
     /** Whether the server holds the local custody API origin and bearer. Not a reachability check. */
     custody_bridge: "configured" | "not_configured" | "disabled";
+    /** Origin of the stack's browser approver, from OIC_CONSOLE_APPROVER_ORIGIN
+     * (an Amp portal or other public URL), else the loopback default. */
+    approver_origin: string;
     release_signature_verified: false;
   };
   production_ready: false;

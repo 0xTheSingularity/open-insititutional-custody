@@ -934,6 +934,30 @@ fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
     assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
 }
 
+/// Opening a state directory without provisioned.json gives advice that
+/// matches what is in it: any store means restore, the key ceremony alone
+/// means keep it and rerun bootstrap, nothing at all means bootstrap.
+#[test]
+fn unprovisioned_state_advice_matches_what_the_directory_holds() {
+    use std::os::unix::fs::PermissionsExt;
+    let advice = |files: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for f in files {
+            fs::write(dir.path().join(f), b"{}").unwrap();
+        }
+        let err = oic_service_local_stack::Stack::open(dir.path(), false, false).err().expect("must not open");
+        err.detail
+    };
+    for store in ["ledger-1", "generation-0.json", "evm-simulator.json", "secrets.json"] {
+        let detail = advice(&[store, "key-ceremony.json"]);
+        assert!(detail.contains("restore the complete state directory"), "{store}: {detail}");
+    }
+    let detail = advice(&["key-ceremony.json", "scan-anchors.json"]);
+    assert!(detail.contains("keep this directory") && !detail.contains("delete this directory"), "{detail}");
+    assert!(advice(&[]).contains("was never provisioned"));
+}
+
 // ---------------------------------------------------------------------------
 // Super wallet users on the local stack (FROST Ed25519). Not audited; never
 // use with real funds.
