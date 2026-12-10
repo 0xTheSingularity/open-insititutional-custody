@@ -21,6 +21,7 @@ import {
   PRIMARY_DELAY_SECONDS,
   canReplaceApprovalPasskey,
   formatDelay,
+  readEnrolled,
   readNetwork,
   walletRequest,
   type EnrolledUser,
@@ -199,22 +200,34 @@ function Toggle({
  */
 async function finishEnrollment(ctx: WalletContext, local: LocalWallet, setStep: (step: string) => void) {
   setStep("Registering your share with the validators");
-  await walletRequest("users", { method: "POST", body: local.pendingRegistration });
-  const registered: LocalWallet = { ...local, pendingRegistration: null };
+  const existing = readEnrolled(await walletRequest("users", { method: "POST", body: local.pendingRegistration }));
+  // A wallet-derived share enrolled before (another browser) returns its
+  // existing record. When that record already has another approval passkey,
+  // this browser's new one is never registered: forget it, so Approve asks
+  // for the registered passkey and checks it (`assertionMatches`).
+  const theirs = existing.passkey?.public_key_sec1;
+  const foreign = Boolean(theirs && theirs !== local.approvalPublicKeySec1);
+  const registered: LocalWallet = foreign
+    ? { ...local, pendingRegistration: null, approvalCredentialId: null, approvalPublicKeySec1: null }
+    : { ...local, pendingRegistration: null };
   ctx.setLocal(registered);
-  if (!registered.approvalCredentialId || !registered.approvalPublicKeySec1)
+  if (!foreign && (!registered.approvalCredentialId || !registered.approvalPublicKeySec1))
     return "Your share is registered. Register an approval passkey next.";
-  setStep("Registering your approval passkey");
-  await walletRequest(`users/${local.root}/passkeys`, {
-    method: "POST",
-    body: { public_key_sec1: registered.approvalPublicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin] },
-  });
+  if (!foreign) {
+    setStep("Registering your approval passkey");
+    await walletRequest(`users/${local.root}/passkeys`, {
+      method: "POST",
+      body: { public_key_sec1: registered.approvalPublicKeySec1, rp_id: location.hostname, allowed_origins: [location.origin] },
+    });
+  }
   setStep("Enrolling your Solana wallet");
   const reply = (await walletRequest(`users/${local.root}/wallet`, { method: "POST" })) as {
     wallet?: { address_display?: string };
   };
   ctx.setLocal({ ...registered, address: reply.wallet?.address_display ?? null });
-  return "Your wallet share is ready. It stays on this device; the validators hold the other half.";
+  return foreign
+    ? "This wallet was already enrolled with another approval passkey. Approve signatures with that passkey; this browser asks for it the first time."
+    : "Your wallet share is ready. It stays on this device; the validators hold the other half.";
 }
 
 const randomLabel = () =>
