@@ -45,12 +45,13 @@ import {
 } from "./device";
 import { consoleApi } from "@/lib/console-client";
 import { getPasskey, type GetOptions } from "@/lib/passkey-client";
+import { factorKnown } from "./device";
 import { Countdown, Facts, Reason, factorLabel, manageReason, useReady, type WalletContext } from "./shared";
 
 /** Why the screen cannot use the share on this browser, or null. */
 function shareReason(ctx: WalletContext, user: EnrolledUser): string | null {
-  return manageReason(ctx) ?? (ctx.local?.root === user.root_id && ctx.local.factor.kind === "passkey" && !ctx.local.factor.credentialId
-    ? "This browser opened the wallet by root id and does not know which passkey holds the share."
+  return manageReason(ctx) ?? (ctx.local?.root === user.root_id && !factorKnown(ctx.local)
+    ? "This browser opened the wallet for recovery and does not hold the current share."
     : ctx.local?.root !== user.root_id
       ? "This browser does not hold the share for this wallet."
       : null);

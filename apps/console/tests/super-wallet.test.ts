@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, roles } from "../src/lib/auth";
-import { settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
+import { factorKnown, settleApproval, settleRegistration, settleRotation, type DeviceSession, type LocalWallet } from "../src/components/super-wallet/device";
 import { page, relay } from "../src/components/super-wallet/session-relay";
 import {
   canManageSuperWallet,
@@ -122,6 +122,45 @@ test("a release reply whose POST failed is resent as computed, never released tw
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("an approval whose reply was lost is resent from the cache without opening the session again", async () => {
+  const bodies: unknown[] = [];
+  let fail = true;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)));
+    if (fail) throw new TypeError("network down");
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  let opens = 0;
+  const session = { open: () => String(++opens), release: () => "{}", abort: () => '"aborted"', free: () => {} } as DeviceSession;
+  try {
+    page.root = ROOT;
+    page.owner.set("o1", session);
+    page.replies.set("o1", { kind: "open", reply: { opened: { n: 1 } } });
+    const step = { session_id: "o1", kind: "open", raw: { session_id: "o1" } } as const;
+    // An open step nobody approved on this page is left for the user.
+    const other = { session_id: "o2", kind: "open", raw: { session_id: "o2" } } as const;
+    assert.match((await relay(ROOT, [step, other])) ?? "", /did not acknowledge/);
+    fail = false;
+    assert.equal(await relay(ROOT, [step, other]), null);
+    assert.deepEqual(bodies, [{ opened: { n: 1 } }, { opened: { n: 1 } }]);
+    assert.equal(opens, 0);
+    // Delivered: the reply is dropped but the session stays for its release.
+    assert.equal(page.replies.has("o1"), false);
+    assert.equal(page.owner.get("o1"), session);
+  } finally {
+    globalThis.fetch = realFetch;
+    page.owner.clear();
+  }
+});
+
+test("a wallet opened for recovery does not know its current factor", () => {
+  const base = { root: ROOT, approvalCredentialId: null, address: null };
+  assert.equal(factorKnown({ ...base, factor: { kind: "passkey", credentialId: "" } }), false);
+  assert.equal(factorKnown({ ...base, factor: { kind: "passkey", credentialId: "p" } }), true);
+  assert.equal(factorKnown({ ...base, factor: { kind: "wallet", wallet: "w" } }), true);
 });
 
 test("a cached reply is dropped once its session leaves the list", async () => {

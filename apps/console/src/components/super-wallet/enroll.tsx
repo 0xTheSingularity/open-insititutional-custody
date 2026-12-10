@@ -29,6 +29,7 @@ import { cn } from "@/lib/utils";
 import {
   createPasskey,
   currentSecret,
+  factorKnown,
   secretFromPasskey,
   secretFromWallet,
   using,
@@ -53,7 +54,8 @@ function SetupCard({ ctx, user }: { ctx: WalletContext; user: EnrolledUser }) {
   const missingWallet = Boolean(local && !local.address);
   const replace = canReplaceApprovalPasskey(user);
   if (!missingPasskey && !missingWallet && !replace) return null;
-  const blocked = manageReason(ctx) ?? (!local ? "This browser does not hold the share for this wallet." : null);
+  const blocked =
+    manageReason(ctx) ?? (!local || !factorKnown(local) ? "This browser does not hold the share for this wallet." : null);
   const chain = ctx.network?.networkId ?? "solana";
 
   const registerPasskey = (sign: boolean) =>

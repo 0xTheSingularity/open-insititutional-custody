@@ -23,7 +23,7 @@ import {
   type RunningDelays,
   type Unavailable,
 } from "@/lib/super-wallet";
-import type { DeviceModule, LocalWallet } from "./device";
+import { factorKnown, type DeviceModule, type LocalWallet } from "./device";
 
 /** The Solana network the user's wallet lives on, from the catalog. */
 export type WalletNetwork = { keyId: string; networkId: string; label: string };
@@ -238,7 +238,13 @@ export function WalletCard({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
             ["Committee", `${view.threshold} of ${view.committee.length} validators`],
             [
               "Your factor",
-              local ? (local.factor.kind === "passkey" ? "Passkey on this device" : `Wallet ${short(local.factor.wallet)}`) : "Not on this browser",
+              !local
+                ? "Not on this browser"
+                : !factorKnown(local)
+                  ? "Not on this browser (opened for recovery)"
+                  : local.factor.kind === "passkey"
+                    ? "Passkey on this device"
+                    : `Wallet ${short(local.factor.wallet)}`,
             ],
             [
               "Backup",

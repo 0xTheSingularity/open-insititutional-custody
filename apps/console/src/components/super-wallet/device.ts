@@ -323,6 +323,17 @@ export type LocalWallet = {
 const STORAGE = "oic-super-wallet";
 
 /**
+ * Whether this browser knows which factor holds the current share. A
+ * wallet opened for recovery only (with its backup factor, after losing
+ * the primary) records the primary as a passkey with an empty credential
+ * id: the Backup tab works, and every screen that needs the current share
+ * stays off until the recovery completes.
+ */
+export function factorKnown(local: LocalWallet): boolean {
+  return local.factor.kind === "wallet" || local.factor.credentialId !== "";
+}
+
+/**
  * `local` with its saved rotation settled against the validators' `view`:
  * the new factor becomes current once `view.user_point` is its point, stays
  * pending while the held rotation names it, and is dropped otherwise (the

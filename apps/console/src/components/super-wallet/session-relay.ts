@@ -20,9 +20,10 @@ export type Result = { session_id: string; outcome: "Signed" | "Refused" | "Abor
 // Release steps of any other session belong to another page and are left
 // unanswered, so a second Approve tab cannot refuse (and end) a session it
 // did not open. Every device session is freed once nothing uses it.
-// `replies` keeps each computed release or abort reply until the custody
-// service accepts it: `release` uses the session's nonces once, so a POST
-// that fails is retried with the same reply. `answering` holds the
+// `replies` keeps each computed open, release or abort reply until the
+// custody service accepts it: the device opens a session once and
+// `release` uses its nonces once, so a POST that fails is retried with the
+// same reply. `answering` holds the
 // sessions being answered and `results` the outcomes this page saw; both
 // live here so the shell's relay ({@link useReleaseRelay}) shares them.
 export const page: {
@@ -30,7 +31,7 @@ export const page: {
   session: DeviceSession | null;
   point: string | null;
   owner: Map<string, DeviceSession>;
-  replies: Map<string, { kind: "release" | "abort"; reply: unknown }>;
+  replies: Map<string, { kind: "open" | "release" | "abort"; reply: unknown }>;
   answering: Set<string>;
   results: Result[];
 } = {
@@ -68,10 +69,10 @@ export const post = (root: string, id: string, reply: unknown) =>
   walletRequest(`users/${root}/sessions/${encodeURIComponent(id)}`, { method: "POST", body: reply });
 
 /**
- * Answer the `release` and `abort` steps in `list` (from
- * `GET users/{root}/sessions`) without asking: releases only for sessions
- * this page opened, with the cached reply when an earlier POST failed.
- * Returns the last error, or null.
+ * Answer the steps in `list` (from `GET users/{root}/sessions`) that need
+ * no prompt: `abort` steps, `release` steps of sessions this page opened,
+ * and `open` steps this page approved whose reply did not arrive (resent
+ * as cached). Returns the last error, or null.
  */
 export async function relay(root: string, list: SessionStep[]): Promise<string | null> {
   if (page.root !== root) {
@@ -85,7 +86,22 @@ export async function relay(root: string, list: SessionStep[]): Promise<string |
   let error: string | null = null;
   for (const step of list) {
     const id = step.session_id;
-    if (step.kind === "open" || page.answering.has(id)) continue;
+    if (page.answering.has(id)) continue;
+    if (step.kind === "open") {
+      // Approved here, but the reply did not arrive: send the same one.
+      const opened = page.replies.get(id);
+      if (opened?.kind !== "open") continue;
+      page.answering.add(id);
+      try {
+        await post(root, id, opened.reply);
+        page.replies.delete(id);
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      } finally {
+        page.answering.delete(id);
+      }
+      continue;
+    }
     // Another page opened this session: its release is that page's to answer.
     const owner = page.owner.get(id);
     if (step.kind !== "abort" && !owner) continue;

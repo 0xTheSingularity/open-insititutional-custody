@@ -312,10 +312,13 @@ export function SuperWalletView({
 
 /**
  * No wallet share on this browser: enroll one, or open one by root id. To
- * open, the user picks the factor that holds the share (a passkey or a
- * Solana wallet); it derives the share once, and the browser records that
- * factor only when the share's user point matches the custody record, so
- * later screens prompt the identity that actually answered.
+ * open, the user picks a factor (a passkey or a Solana wallet); it derives
+ * a share once. When its point is the custody record's user point, the
+ * browser records it as the current factor, so later screens prompt the
+ * identity that actually answered. When it is the enrolled backup's point
+ * (the primary was lost), the wallet opens for recovery only: the factor
+ * is recorded as the backup and the Backup tab can request and complete
+ * the recovery.
  */
 function NoWallet({ ctx }: { ctx: WalletContext }) {
   const [value, setValue] = useState("");
@@ -335,14 +338,19 @@ function NoWallet({ ctx }: { ctx: WalletContext }) {
               factor: { kind: "wallet", wallet: w.wallet } as LocalWallet["factor"],
             }));
       const point = await using([derived.secret], () => derived.secret.user_point());
-      if (point !== enrolled.view.user_point)
-        throw new Error(
-          kind === "passkey"
-            ? "This passkey does not hold the share for this wallet. Pick the passkey that holds it now."
-            : "This wallet does not hold the share for this wallet. Connect the wallet that holds it now.",
-        );
-      ctx.setLocal({ root, factor: derived.factor, approvalCredentialId: null, address: null });
-      return "Wallet opened on this browser.";
+      if (point === enrolled.view.user_point) {
+        ctx.setLocal({ root, factor: derived.factor, approvalCredentialId: null, address: null });
+        return "Wallet opened on this browser.";
+      }
+      if (point === enrolled.view.backup?.backup_point) {
+        ctx.setLocal({ root, factor: { kind: "passkey", credentialId: "" }, backup: derived.factor, approvalCredentialId: null, address: null });
+        return "Opened for recovery with your backup factor. Use the Backup tab to recover the wallet.";
+      }
+      throw new Error(
+        kind === "passkey"
+          ? "This passkey holds neither this wallet's share nor its backup. Pick the passkey that holds one of them."
+          : "This wallet holds neither this wallet's share nor its backup. Connect the wallet that holds one of them.",
+      );
     });
   return (
     <StateCard kind="empty">
@@ -379,7 +387,8 @@ function NoWallet({ ctx }: { ctx: WalletContext }) {
           </Button>
         </form>
         <p className="text-xs text-muted-foreground">
-          Use the passkey or wallet that holds your share now. It derives the share once to check it.
+          Use the passkey or wallet that holds your share now, or your backup factor to recover the wallet. It
+          derives a share once to check it.
         </p>
       </div>
     </StateCard>

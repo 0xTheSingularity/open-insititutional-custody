@@ -28,6 +28,7 @@ import {
 } from "@/lib/super-wallet";
 import {
   deviceError,
+  factorKnown,
   fromHex,
   getPasskey,
   loadDevice,
@@ -130,6 +131,14 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
     page.answering.add(step.session_id);
     let secret: UserSecret | null = null;
     try {
+      // Approved earlier on this page, but the reply did not arrive: the
+      // device session is already open, so send the same reply again.
+      const sent = page.replies.get(step.session_id);
+      if (sent?.kind === "open") {
+        await answer(step.session_id, sent.reply);
+        page.replies.delete(step.session_id);
+        return;
+      }
       const device: DeviceModule = await loadDevice();
       const challenge = fromHex(check.statement);
       let assertion: Assertion;
@@ -169,13 +178,13 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
       const session = page.session;
       const opened = JSON.parse(session.open(JSON.stringify(step.raw))) as { round1: unknown };
       page.owner.set(step.session_id, session);
-      const reply = device.opened_reply(
-        JSON.stringify(opened.round1),
-        assertion.authenticatorData,
-        assertion.clientDataJSON,
-        assertion.signature,
+      const reply = JSON.parse(
+        device.opened_reply(JSON.stringify(opened.round1), assertion.authenticatorData, assertion.clientDataJSON, assertion.signature),
       );
-      await answer(step.session_id, JSON.parse(reply));
+      // Kept until the custody service accepts it; the relay resends it.
+      page.replies.set(step.session_id, { kind: "open", reply });
+      await answer(step.session_id, reply);
+      page.replies.delete(step.session_id);
     } catch (e) {
       const err = deviceError(e);
       setError(e instanceof Error && !(e instanceof DOMException) ? e.message : err.message);
@@ -211,7 +220,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
   if (state) return <StateCard kind={state} detail={state === "forbidden" ? error : undefined} onReload={() => void poll()} />;
   if (!steps) return <LoadingCard label="Waiting for signing sessions…" />;
   const open = steps.filter((s) => s.kind === "open");
-  const onThisBrowser = ctx.local?.root === root;
+  const onThisBrowser = ctx.local?.root === root && factorKnown(ctx.local);
 
   return (
     <div className="space-y-6">
