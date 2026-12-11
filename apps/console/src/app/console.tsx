@@ -17,12 +17,17 @@ import {
   ClipboardCheck,
   ContactRound,
   Workflow,
+  Globe,
+  HandCoins,
   History,
   Settings2,
   Menu,
+  Users,
+  ScrollText,
+  Coins,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -32,6 +37,8 @@ import { InventoryView } from "@/components/inventory";
 import { ReadinessView } from "@/components/readiness";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { TreasuryView, CustodyUnavailable } from "@/components/treasury";
+import { SampleSearchView } from "@/components/sample-search";
+import type { CustodyConnection } from "@/lib/custody-model";
 import { TransferListView, TransferDetailView } from "@/components/transfers";
 import {
   VaultsView,
@@ -41,9 +48,10 @@ import {
   ActivityView,
 } from "@/components/workbench";
 import { TransferComposer } from "@/components/transfer-composer";
-import { AdministrationView, sectionsFor } from "@/components/administration";
+import { AdministrationView, AuditSection, TeamView, sectionsFor } from "@/components/administration";
 import { CustodyWorkspace } from "@/components/custody-workspace";
 import { SignIn } from "@/components/sign-in";
+import { SuperWalletView } from "@/components/super-wallet/super-wallet-view";
 import { Input } from "@/components/ui/input";
 import { useRouter } from "next/navigation";
 import { roleLabels } from "@/lib/roles";
@@ -106,6 +114,7 @@ const navigation = [
     icon: PanelsTopLeft,
   },
   { href: "/vaults", label: "Vaults", icon: Wallet },
+  { href: "/tokens", label: "Tokens", icon: Coins },
   {
     href: "/transfers",
     label: "Transfers",
@@ -114,7 +123,12 @@ const navigation = [
   { href: "/approvals", label: "Approvals", icon: ClipboardCheck },
   { href: "/destinations", label: "Destinations", icon: ContactRound },
   { href: "/operations", label: "Operations", icon: Workflow },
+  { href: "/wallet", label: "Super wallet", icon: LockKeyhole },
   { href: "/activity", label: "Activity", icon: History },
+  { href: "/team", label: "Team & access", icon: Users },
+  { href: "/audit", label: "Audit log", icon: ScrollText },
+  { href: "/funding", label: "Funding", icon: HandCoins },
+  { href: "/setup/networks", label: "Networks", icon: Globe },
   { href: "/administration", label: "Administration", icon: Settings2 },
   {
     href: "/setup",
@@ -144,7 +158,11 @@ const navigation = [
  */
 export default function Console() {
   const pathname = usePathname();
+  // Search has no navigation entry, so no nav link is marked current there.
   const current =
+    (pathname === "/search"
+      ? { href: "/search", label: "Search", icon: Search }
+      : undefined) ??
     navigation.find(
       (item) =>
         item.href === pathname ||
@@ -160,17 +178,21 @@ export default function Console() {
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [search, setSearch] = useState("");
-  const [custodyConnected, setCustodyConnected] = useState(false);
+  const [connection, setConnection] = useState<CustodyConnection | null>(null);
   const [custodyRefresh, setCustodyRefresh] = useState(0);
   const demo = data?.mode === "demo";
   const operator = [
     "/overview",
     "/vaults",
+    "/tokens",
     "/transfers",
     "/approvals",
     "/destinations",
     "/operations",
     "/activity",
+    "/search",
+    "/funding",
+    "/setup/networks",
   ].includes(current.href);
   const treasury = data?.sample_treasury;
   const transfer = treasury?.transfers.find(
@@ -239,6 +261,8 @@ export default function Console() {
   }, [perform]);
   const principal = session?.principal ?? null;
   const canAdmin = sectionsFor(principal).length > 0;
+  const canImport =
+    demo || Boolean(principal?.capabilities.includes("migration.manage"));
 
   useEffect(() => {
     void reload();
@@ -262,16 +286,25 @@ export default function Console() {
             ? "Operational case"
             : pathname === "/search"
               ? "Search"
+            : pathname === "/tokens/add"
+              ? "Add a token"
+            : /^\/vaults\/[^/]+\/policy$/.test(pathname)
+              ? "Vault policy"
             : pathname.startsWith("/vaults/")
               ? "Vault details"
               : pathname === "/readiness"
                 ? "Production readiness"
+                : pathname === "/funding"
+                  ? "Fund test wallets"
                 : pathname === "/setup"
                   ? "Workspace setup"
                   : current.label;
 
   const links = navigation
     .filter((item) => item.href !== "/administration" || demo || canAdmin)
+    // Every member manages their own passkeys on /team; the audit log needs admin.read.
+    .filter((item) => item.href !== "/audit" || principal?.capabilities.includes("admin.read"))
+    .filter((item) => !["/team", "/audit", "/tokens"].includes(item.href) || !demo)
     .map((item, index, shown) => (
     <Fragment key={item.href}>
       {(index === 0 || shown[index - 1]?.href === "/activity") && (
@@ -280,14 +313,24 @@ export default function Console() {
         </p>
       )}
       <Button asChild variant="ghost" className="console-nav-link">
-        <Link
-          href={item.href}
-          onClick={() => setMenuOpen(false)}
-          aria-current={current.href === item.href ? "page" : undefined}
-        >
-          <item.icon className="size-4" aria-hidden="true" />
-          {item.label}
-        </Link>
+        {/* Only /wallet's CSP allows compiling the WASM device, and a client
+            navigation keeps the current document's CSP: cross that boundary
+            with a full page load. */}
+        {(item.href === "/wallet") !== (current.href === "/wallet") ? (
+          <a href={item.href} aria-current={current.href === item.href ? "page" : undefined}>
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </a>
+        ) : (
+          <Link
+            href={item.href}
+            onClick={() => setMenuOpen(false)}
+            aria-current={current.href === item.href ? "page" : undefined}
+          >
+            <item.icon className="size-4" aria-hidden="true" />
+            {item.label}
+          </Link>
+        )}
       </Button>
     </Fragment>
   ));
@@ -333,13 +376,6 @@ export default function Console() {
               <LockKeyhole className="size-3.5" aria-hidden="true" />
               No signing authority
             </p>
-            <p className="leading-relaxed">
-              {demo
-                ? "Read-only examples. No saving, approvals or fund movement."
-                : custodyConnected
-                  ? "Local test-money proposals and submission. Independent approval stays outside the console."
-                  : "Setup metadata and optional local simulator connection. No approval authority."}
-            </p>
           </div>
         </div>
       </aside>
@@ -371,24 +407,19 @@ export default function Console() {
               </nav>
             </SheetContent>
           </Sheet>
-          <span className="mr-auto min-w-0 text-muted-foreground">
-            Custody <span className="px-2">/</span>
+          <span className="mr-auto min-w-0 truncate text-muted-foreground">
+            <span className="hidden sm:inline">
+              Custody <span className="px-2">/</span>
+            </span>
             <span className="text-foreground">{current.label}</span>
           </span>
-          <Badge
-            variant="outline"
-            className="hidden gap-2 px-3 py-1 sm:inline-flex"
-          >
-            <span
-              className="size-1.5 rounded-full border border-current"
-              aria-hidden="true"
+          {(demo || connection) && (
+            <NetworkBadge
+              className="hidden sm:inline-flex"
+              network={demo ? "sample" : connection!.network}
+              detail={demo ? undefined : connection!.names.join(" · ")}
             />
-            {demo
-              ? "Read-only sample"
-              : custodyConnected
-                ? "Local simulators"
-                : "Local test"}
-          </Badge>
+          )}
           {!demo && principal && (
             <form
               role="search"
@@ -439,13 +470,27 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            <AuditNotice />
+            <span className="text-muted-foreground">
+              {demo
+                ? "Sample data only."
+                : connection?.network === "mainnet"
+                  ? "Mainnet: real funds are at risk."
+                  : "Test networks and simulators only."}
+            </span>
+          </p>
           <div className="flex flex-wrap items-start justify-between gap-5">
             <div className="max-w-2xl">
               <h1 className="font-heading text-[32px] leading-tight font-normal tracking-[-0.02em] sm:text-4xl">
                 {title}
               </h1>
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                {[
+                {/^\/vaults\/[^/]+\/policy$/.test(pathname)
+                  ? "Who must approve at each amount, how much each token may move, and where it may go."
+                  : pathname === "/tokens/add"
+                    ? "Two admins approve each new token, each with a passkey, before anyone can send it."
+                  : [
                   "/overview",
                   "/vaults",
                   "/transfers",
@@ -453,19 +498,30 @@ export default function Console() {
                   "/destinations",
                   "/operations",
                   "/activity",
+                  "/search",
                 ].includes(current.href)
                   ? demo
-                    ? "Historical treasury examples. Balances, approvals and chain outcomes are unverified."
-                    : "Local simulator records require the private server handoff. Watch-only imports remain separate from custody enrollment."
+                    ? "Fixed sample records. Nothing here is live."
+                    : "Vaults, transfers and evidence from your local custody stack."
+                  : pathname === "/funding"
+                    ? "Send test funds to your vault. Balances update on their own."
+                    : pathname === "/setup/networks"
+                      ? "The networks this install reads, and the mainnet lock."
                   : pathname === "/inventory"
                     ? demo
-                      ? "Sample public identifiers. Balances and ownership are not verified."
-                      : "Read-only inventory. Your current custodian keeps control."
+                      ? "Sample public addresses."
+                      : "Public addresses you watch. Your current custodian keeps control."
                     : pathname === "/readiness"
-                      ? "Setup progress is not production permission. Every missing control stays visible."
+                      ? "What must be verified before real funds."
+                      : current.href === "/tokens"
+                        ? "Balances are read from chain when this page opens. A new token needs two admins before anyone can send it."
+                      : current.href === "/team"
+                        ? "Who can sign in, what each role may do, and which vaults each person reaches."
+                        : current.href === "/audit"
+                          ? "Append-only record of every member, role, policy, proposal, approval and signing request in this console."
                       : demo
-                        ? "Sample setup and administration requirements. No custody service is connected."
-                        : "A local test workspace today. Independently verified custody before real funds."}
+                        ? "Sample setup and administration."
+                        : "Name the workspace, import addresses, send a test transfer."}
               </p>
             </div>
             <Button
@@ -475,7 +531,7 @@ export default function Console() {
               disabled={busy}
             >
               <RotateCw aria-hidden="true" />
-              {demo ? "Reload sample data" : "Reload saved state"}
+              Reload
             </Button>
           </div>
           {demo && (
@@ -496,25 +552,25 @@ export default function Console() {
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
-          <Alert
-            role="status"
-            aria-live="polite"
-            className={
-              message
-                ? "border-success-border bg-success-surface text-success"
-                : "sr-only"
-            }
-          >
-            <AlertDescription className="text-inherit">
-              {message || (busy ? "Request in progress." : "")}
-            </AlertDescription>
-          </Alert>
+          {/* One live region that stays mounted, so announcements are read;
+              it takes no space until there is a message to show. */}
+          <div role="status" aria-live="polite" className={message ? undefined : "sr-only"}>
+            <Alert
+              className={
+                message ? "border-success-border bg-success-surface text-success" : undefined
+              }
+            >
+              <AlertDescription className="text-inherit">
+                {message || (busy ? "Request in progress." : "")}
+              </AlertDescription>
+            </Alert>
+          </div>
           {stale && data && (
             <Alert className="border-warning-border bg-warning-surface">
               <LockKeyhole aria-hidden="true" />
               <AlertTitle>Last-known state; actions are paused.</AlertTitle>
               <AlertDescription>
-                {demo ? "Reload sample data" : "Reload saved state"} to
+                Reload to
                 establish the latest outcome. Unsaved CSV content is not stored.
               </AlertDescription>
             </Alert>
@@ -534,10 +590,11 @@ export default function Console() {
             <>
               {!demo && operator && (
                 <CustodyWorkspace
+                  approverOrigin={data.preflight.approver_origin}
                   principal={principal}
                   pathname={pathname}
                   refreshKey={custodyRefresh}
-                  onConnection={setCustodyConnected}
+                  onConnection={setConnection}
                 />
               )}
               {demo && (
@@ -606,7 +663,19 @@ export default function Console() {
                     ) : (
                       <CustodyUnavailable />
                     ))}
+                  {pathname === "/search" &&
+                    (treasury ? (
+                      <SampleSearchView treasury={treasury} />
+                    ) : (
+                      <CustodyUnavailable />
+                    ))}
                 </>
+              )}
+              {current.href === "/team" && principal && !demo && (
+                <TeamView principal={principal} pending={pathname === "/team/pending"} />
+              )}
+              {current.href === "/audit" && principal && !demo && (
+                <AuditSection />
               )}
               {current.href === "/administration" && (
                 <AdministrationView
@@ -640,7 +709,12 @@ export default function Console() {
               {pathname === "/inventory" && (
                 <InventoryView
                   snapshot={data}
-                  disabled={busy || stale}
+                  disabled={busy || stale || !canImport}
+                  readOnlyReason={
+                    canImport
+                      ? undefined
+                      : "Your role can view this inventory. Importing addresses needs a treasury operator or security administrator."
+                  }
                   onPreview={(csv) =>
                     perform(() =>
                       api<Preview>("inventory/preview", "POST", { csv }),
@@ -662,11 +736,11 @@ export default function Console() {
                 />
               )}
               {pathname === "/readiness" && <ReadinessView snapshot={data} />}
+              {current.href === "/wallet" && <SuperWalletView principal={principal} pathname={pathname} demo={demo} />}
               <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
-                <span className="flex items-center gap-2">
-                  <ShieldCheck className="size-4" aria-hidden="true" />
-                  No private keys. No implicit approval authority.
+                <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                  <span>No private keys or approval authority in this console.</span>
                 </span>
                 <span>
                   {demo

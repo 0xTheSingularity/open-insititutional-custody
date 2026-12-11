@@ -1,6 +1,6 @@
 *.log
-.amp/
-.amp/portals/*
+.amp/*
+!.amp/services.yaml
 dist/
 node_modules/
 target/

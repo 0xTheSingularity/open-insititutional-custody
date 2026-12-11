@@ -34,6 +34,9 @@ impl Endpoint {
         let http = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
+            // Never follow a redirect: it could carry a provider key in
+            // the URL (and Referer) to another origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| OicError::internal(format!("building the RPC HTTP client failed: {e}")))?;
         Ok(Endpoint { url, redacted, http, next_id: AtomicU64::new(1) })
@@ -83,7 +86,7 @@ fn rpc_error(redacted: &str, method: &str, detail: String) -> OicError {
 }
 
 /// Scheme and host(:port) only: no userinfo, path or query.
-fn redact(url: &str) -> String {
+pub(crate) fn redact(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);

@@ -27,8 +27,17 @@ oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
 [dev-dependencies]
 tempfile = { workspace = true }
 rand = { workspace = true }
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 base64 = "0.22"
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 curve25519-dalek = { workspace = true }
+# AC1 on Aptos, Sui and XRPL: the adapters' address derivation, and the
+# hashes to derive the same addresses independently.
+oic-adapter-api = { workspace = true }
+oic-adapter-aptos = { workspace = true }
+oic-adapter-sui = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+sha3 = { workspace = true }
+blake2 = { workspace = true }
+ripemd = { workspace = true }

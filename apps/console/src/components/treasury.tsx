@@ -81,7 +81,7 @@ export function TreasuryView({ treasury }: { treasury: SampleTreasury }) {
   return (
     <div className="space-y-8">
       <div className="grid items-start gap-8 xl:grid-cols-[minmax(0,1fr)_20rem]">
-        <Card className="border-0 bg-transparent py-0">
+        <Card className="overflow-visible border-0 bg-transparent py-0 shadow-none ring-0">
           <CardHeader className="px-0">
             <CardTitle className="flex items-center justify-between gap-4">
               <h2>Needs attention</h2>
@@ -175,7 +175,7 @@ export function TreasuryView({ treasury }: { treasury: SampleTreasury }) {
         </Card>
       </div>
       <SampleFreshness treasury={treasury} />
-      <Card className="border-0 bg-transparent py-0">
+      <Card className="overflow-visible border-0 bg-transparent py-0 shadow-none ring-0">
         <CardHeader className="px-0">
           <CardTitle>
             <h2>Sample holdings by vault</h2>

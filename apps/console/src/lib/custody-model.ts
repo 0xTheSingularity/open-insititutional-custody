@@ -11,13 +11,64 @@
  * Amounts stay decimal base-unit strings. Tests:
  * `tests/custody-model.test.ts`.
  */
+import {
+  defaultFreshness,
+  freshnessOf,
+  type FreshnessPolicy,
+} from "./freshness";
+
+/** The chain family a catalog profile, wallet balance or status row is on. */
+export type ChainFamily = "evm" | "solana" | "bitcoin";
+/** Environments the local stack provisions; each matches `network`. */
+export const environments = ["dev", "testnet", "mainnet"] as const;
+/** Chain identity of an asset, as the custody API serializes `AssetKind`:
+ * the native coin, an ERC-20 contract, or an SPL mint with its token
+ * program. Byte strings are `0x` hex. */
+export type AssetKind =
+  | "native"
+  | { erc20: { contract: string } }
+  | { spl_token: { mint: string; token_program: string } };
+/** A registry asset. `behavior` is `nonstandard` for watch-only tokens
+ * (Token-2022 and other tokens with transfer hooks or fees). */
 export type LocalAsset = {
   asset_id: string;
   network_id: string;
-  asset: "native";
+  asset: AssetKind;
   decimals: number;
   symbol: string;
-  behavior: "standard";
+  behavior: "standard" | "nonstandard";
+};
+/** One entry of `GET assets`: `active` assets are usable in intents;
+ * `pending` ones wait for their admin quorum. */
+export type AssetEntry = {
+  asset: LocalAsset;
+  state: "active" | "pending";
+  proposal_id: string | null;
+};
+/** `POST assets/lookup`: what the chain says about a token address. */
+export type TokenLookup = {
+  facts: {
+    network_id: string;
+    asset: AssetKind;
+    decimals: number;
+    symbol: string | null;
+    behavior: "standard" | "nonstandard";
+    note: string | null;
+  };
+  enrolled_as: string | null;
+};
+/** `GET wallets/{id}/balances`: reconciled holdings of every asset enrolled
+ * on the wallet's network, tokens included. `GET status` lists only the
+ * stack's provisioned native coins, so token holdings come from here. */
+export type WalletBalances = {
+  chain_wallet_id: string;
+  balances: Holdings[];
+};
+/** `GET wallets/{id}/chain-balances`: balances read from chain now. */
+export type ChainBalances = {
+  chain_wallet_id: string;
+  network_id: string;
+  balances: { asset_id: string; amount_base_units: string }[];
 };
 /** An enrolled chain wallet from the catalog. */
 export type LocalWallet = {
@@ -41,12 +92,16 @@ export type LocalDestination = {
 type Policy = {
   policy_id: string;
   policy_epoch: number;
+  /** How old a candidate's chain evidence may be when it is signed. */
+  max_evidence_age_seconds?: number;
   rules: {
     vaults: string[];
     assets: string[];
     destinations: string[];
     purposes: string[];
     required_approvals: number;
+    /** Higher quorums above amounts in base units; absent when none. */
+    approval_tiers?: { above_base_units: string; required_approvals: number }[];
     max_amount_per_operation: string;
     max_native_fee_per_operation: string;
     exclude_proposer: boolean;
@@ -58,7 +113,12 @@ export type LocalCatalog = {
   schema_version: 1;
   profile: string;
   institution_id: string;
-  environment_id: "dev";
+  environment_id: (typeof environments)[number];
+  /** Which networks this install runs against. Absent on older stacks,
+   * which are always simulators. */
+  network?: "simulator" | "testnet" | "mainnet";
+  mainnet?: boolean;
+  audit_notice?: string;
   proposer_credential_id: string;
   event_verifying_key: string;
   vaults: { vault_id: string; display_name: string; policy_id: string }[];
@@ -67,20 +127,30 @@ export type LocalCatalog = {
   destinations: LocalDestination[];
   profiles: {
     chain_profile_id: string;
-    adapter_id: "evm" | "solana";
+    adapter_id: ChainFamily;
     network_id: string;
     display_name: string;
     network_binding: string;
   }[];
   policy: Policy;
   backend_limits: Record<string, string>;
+  /** Asset IDs the running signers can sign for. The local stack's signers
+   * load the token list once at start, so a token enrolled since is missing
+   * until the stack restarts. Absent when the backend does not report it. */
+  signer_assets?: string[];
 };
+
+/** Whether the running signers can sign `assetId` (true when the backend
+ * does not report its signers' assets). */
+export function signerReady(catalog: Pick<LocalCatalog, "signer_assets">, assetId: string): boolean {
+  return !catalog.signer_assets || catalog.signer_assets.includes(assetId);
+}
 /** A transfer intent as the custody API accepts and returns it. */
 export type CustodyIntent = {
   schema_version: 1;
   intent_id: string;
   institution_id: string;
-  environment_id: "dev";
+  environment_id: (typeof environments)[number];
   vault_id: string;
   chain_wallet_id: string;
   chain_profile_id: string;
@@ -102,9 +172,11 @@ export type CustodyIntent = {
   proposer_credential_id: string;
   created_at: number;
 };
-/** Approvals the first matching policy rule requires, mirroring the kernel's
- * `match_rule` (empty scope lists match everything). Explanation only: the
- * custody service decides. `null` when no rule matches. */
+/** Approvals the first matching policy rule requires for this transfer's
+ * amount, mirroring the kernel's `match_rule` (empty scope lists match
+ * everything) and `required_approvals_for` (the largest of the base count
+ * and every tier the amount exceeds). Explanation only: the custody service
+ * decides. `null` when no rule matches. */
 export function requiredApprovals(record: CustodyIntentRecord): number | null {
   const { intent } = record;
   const transfer = intent.operation.asset_transfer;
@@ -117,7 +189,11 @@ export function requiredApprovals(record: CustodyIntentRecord): number | null {
       matches(r.destinations, transfer.destination_id) &&
       matches(r.purposes, intent.purpose),
   );
-  return rule ? rule.required_approvals : null;
+  if (!rule) return null;
+  const amount = BigInt(transfer.amount_base_units);
+  return (rule.approval_tiers ?? [])
+    .filter((tier) => amount > BigInt(tier.above_base_units))
+    .reduce((most, tier) => Math.max(most, tier.required_approvals), rule.required_approvals);
 }
 
 const preDispatchStates = new Set<string>([
@@ -155,26 +231,36 @@ export function needsApproval(
   );
 }
 
-/** Checkpoints older than this are reported as stale, not as a current match. */
-export const CHECKPOINT_STALE_SECONDS = 120;
 /** How {@link checkpointView} labels one reconciliation checkpoint. */
 export type CheckpointView = {
   tone: "success" | "attention" | "danger";
   label: string;
   ageSeconds: number;
 };
-/** RFC 004 §9: a reconciliation result is shown as current only while fresh. */
+/**
+ * RFC 004 §9: a reconciliation result is shown as current only while fresh.
+ * The threshold is the saved freshness policy's `checkpoint` value for the
+ * checkpoint's chain profile, so the Administration › Freshness setting
+ * takes effect.
+ */
 export function checkpointView(
   body: LocalStatus["checkpoints"][number]["body"],
   now: number,
+  policy: FreshnessPolicy = defaultFreshness,
 ): CheckpointView {
-  const ageSeconds = Math.max(0, now - body.at);
+  const { age_seconds: ageSeconds, stale } = freshnessOf(
+    policy,
+    "checkpoint",
+    body.chain_profile_id,
+    body.at,
+    now,
+  );
   const consistent =
     body.balances.every((b) => b.chain_balance === b.journal_balance) &&
     body.cases_opened.length === 0;
   if (!consistent)
     return { tone: "danger", label: "Reconciliation exception", ageSeconds };
-  if (ageSeconds > CHECKPOINT_STALE_SECONDS)
+  if (stale)
     return {
       tone: "attention",
       label: `Matched ${Math.round(ageSeconds / 60)} min ago; stale`,
@@ -303,24 +389,46 @@ export type CustodyOperation = {
 type State = { height: number; hash: string; commitment: string };
 /** `GET status`: balances per wallet and asset, and reconciliation
  * checkpoints. */
+/** Journal holdings of one wallet in one asset. */
+/** Journal holdings of one asset in one wallet, after reservations. */
+export type Holdings = {
+  chain_wallet_id: string;
+  asset_id: string;
+  settled: string;
+  reserved: string;
+  available: string;
+  pending_inbound: string;
+  as_of_sequence: number;
+};
 export type LocalStatus = {
   balances: {
-    chain: "evm" | "solana";
+    chain: ChainFamily;
     head: State;
-    holdings: {
-      chain_wallet_id: string;
-      asset_id: string;
-      settled: string;
-      reserved: string;
-      available: string;
-      pending_inbound: string;
-      as_of_sequence: number;
-    };
+    /** `null` when the reconciler refused it; see `holdings_error`. */
+    holdings: Holdings | null;
+    // Live (testnet) stacks also report these; simulator stacks may not.
+    /** The wallet this row is for; a network can list several. */
+    chain_wallet_id?: string;
+    network_id?: string;
+    asset_id?: string;
+    symbol?: string;
+    decimals?: number;
+    caught_up?: boolean;
+    /** The chain's own balance in base units, when it could be read. */
+    wallet_balance?: string | null;
+    /** A scan or RPC problem on this network. */
+    error?: string | null;
+    /** A holdings refusal, such as RecoveryRequired. */
+    holdings_error?: string | null;
   }[];
+  /** Unix seconds of the last background scan (live stacks). */
+  scanned_at?: number;
   checkpoints: {
     body: {
       checkpoint_id: string;
       chain_profile_id: string;
+      /** Live stacks name the network; simulator checkpoints may not. */
+      network_id?: string;
       /** Unix seconds the reconciler took this checkpoint. */
       at: number;
       state: State;
@@ -391,14 +499,44 @@ function wallet(value: unknown) {
   ]);
   require(typeof v.active === "boolean");
 }
+function hex(value: unknown) {
+  require(typeof value === "string" && /^0x([0-9a-f]{2}){1,64}$/.test(value));
+}
+function assetKind(value: unknown) {
+  if (value === "native") return;
+  const v = object(value);
+  const keys = Object.keys(v);
+  require(keys.length === 1);
+  if (keys[0] === "erc20") {
+    const e = object(v.erc20);
+    require(Object.keys(e).length === 1);
+    hex(e.contract);
+  } else {
+    require(keys[0] === "spl_token");
+    const t = object(v.spl_token);
+    require(Object.keys(t).length === 2);
+    hex(t.mint);
+    hex(t.token_program);
+  }
+}
 function asset(value: unknown) {
   const v = fields(value, ["asset_id", "network_id", "symbol"]);
   integer(v.decimals);
+  assetKind(v.asset);
   require(
     Number(v.decimals) <= 38 &&
-      v.asset === "native" &&
-      v.behavior === "standard",
+      (v.behavior === "standard" || v.behavior === "nonstandard"),
   );
+  if (v.asset !== "native") {
+    const kind = object(v.asset);
+    const hex = (x: unknown) => require(typeof x === "string" && /^0x[0-9a-f]{2,128}$/i.test(x));
+    if ("erc20" in kind) hex(object(kind.erc20).contract);
+    else {
+      const spl = object(kind.spl_token);
+      hex(spl.mint);
+      hex(spl.token_program);
+    }
+  }
 }
 function destination(value: unknown) {
   const v = fields(value, [
@@ -420,6 +558,12 @@ function policy(value: unknown) {
       strings(r[key]),
     );
     integer(r.required_approvals);
+    if (r.approval_tiers !== undefined)
+      list(r.approval_tiers).forEach((tier) => {
+        const t = object(tier);
+        amount(t.above_base_units);
+        integer(t.required_approvals);
+      });
     amount(r.max_amount_per_operation);
     amount(r.max_native_fee_per_operation);
     require(typeof r.exclude_proposer === "boolean");
@@ -441,7 +585,7 @@ function intent(value: unknown) {
   ]);
   require(
     v.schema_version === 1 &&
-      v.environment_id === "dev" &&
+      environments.includes(v.environment_id as never) &&
       v.purpose === "settlement",
   );
   integer(v.created_at);
@@ -459,6 +603,96 @@ function intent(value: unknown) {
   );
 }
 
+/** Validate a `GET assets` reply. */
+export function readAssetEntries(value: unknown): AssetEntry[] {
+  safeNumbers(value);
+  list(value).forEach((entry) => {
+    const e = object(entry);
+    asset(e.asset);
+    require(e.state === "active" || e.state === "pending");
+    require(e.proposal_id === null || typeof e.proposal_id === "string");
+  });
+  const entries = value as AssetEntry[];
+  require(new Set(entries.map((e) => e.asset.asset_id)).size === entries.length);
+  return entries;
+}
+/** Validate a `POST assets/lookup` reply. */
+export function readTokenLookup(value: unknown): TokenLookup {
+  safeNumbers(value);
+  const v = object(value);
+  const f = fields(v.facts, ["network_id"]);
+  assetKind(f.asset);
+  integer(f.decimals);
+  require(Number(f.decimals) <= 38);
+  require(f.symbol === null || typeof f.symbol === "string");
+  require(f.behavior === "standard" || f.behavior === "nonstandard");
+  require(f.note === null || typeof f.note === "string");
+  require(v.enrolled_as === null || typeof v.enrolled_as === "string");
+  return value as TokenLookup;
+}
+function holdings(value: unknown) {
+  const h = fields(value, ["chain_wallet_id", "asset_id"]);
+  ["settled", "reserved", "available", "pending_inbound"].forEach((key) =>
+    amount(h[key]),
+  );
+  integer(h.as_of_sequence);
+  require(
+    BigInt(String(h.available)) ===
+      (BigInt(String(h.settled)) > BigInt(String(h.reserved))
+        ? BigInt(String(h.settled)) - BigInt(String(h.reserved))
+        : 0n),
+  );
+}
+/** Validate a `GET wallets/{id}/balances` reply: every entry belongs to the
+ * wallet asked for. */
+export function readWalletBalances(value: unknown): WalletBalances {
+  safeNumbers(value);
+  const v = fields(value, ["chain_wallet_id"]);
+  list(v.balances).forEach((b) => {
+    holdings(b);
+    require((b as Holdings).chain_wallet_id === v.chain_wallet_id);
+  });
+  return value as WalletBalances;
+}
+/** Validate a `GET wallets/{id}/chain-balances` reply. */
+export function readChainBalances(value: unknown): ChainBalances {
+  const v = fields(value, ["chain_wallet_id", "network_id"]);
+  list(v.balances).forEach((b) => {
+    const e = fields(b, ["asset_id"]);
+    amount(e.amount_base_units);
+  });
+  return value as ChainBalances;
+}
+
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** Base58 text of `0x` hex bytes, as Solana shows mints and programs. */
+export function base58(hexText: string): string {
+  const bytes = hexText.slice(2).match(/../g)?.map((b) => parseInt(b, 16)) ?? [];
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = BASE58[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  for (const b of bytes) {
+    if (b !== 0) break;
+    out = "1" + out;
+  }
+  return out;
+}
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+/** How a person reads an asset's chain identity: its standard and the
+ * address to check on an explorer (`null` for a native coin). */
+export function assetIdentity(kind: AssetKind): { standard: string; address: string | null } {
+  if (kind === "native") return { standard: "Native", address: null };
+  if ("erc20" in kind) return { standard: "ERC-20", address: kind.erc20.contract };
+  return {
+    standard: base58(kind.spl_token.token_program) === TOKEN_2022 ? "SPL Token-2022" : "SPL",
+    address: base58(kind.spl_token.mint),
+  };
+}
+
 /** Validate a catalog reply. */
 export function readCatalog(value: unknown): LocalCatalog {
   safeNumbers(value);
@@ -469,10 +703,15 @@ export function readCatalog(value: unknown): LocalCatalog {
     "event_verifying_key",
   ]);
   require(/^[0-9a-f]{64}$/.test(String(v.event_verifying_key)));
+  const network = v.network ?? "simulator";
   require(
     v.schema_version === 1 &&
-      v.environment_id === "dev" &&
-      String(v.profile).startsWith("DEVELOPMENT-ONLY"),
+      // The environment and the network kind must agree, so a mainnet
+      // catalog can never be read as a simulator one.
+      v.environment_id ===
+        ({ simulator: "dev", testnet: "testnet", mainnet: "mainnet" } as Record<string, string>)[String(network)] &&
+      (v.mainnet === undefined || v.mainnet === (network === "mainnet")) &&
+      (v.audit_notice === undefined || typeof v.audit_notice === "string"),
   );
   list(v.vaults).forEach((vault) => {
     fields(vault, ["vault_id", "display_name", "policy_id"]);
@@ -487,10 +726,11 @@ export function readCatalog(value: unknown): LocalCatalog {
       "display_name",
       "network_binding",
     ]);
-    require(p.adapter_id === "evm" || p.adapter_id === "solana");
+    require(["evm", "solana", "bitcoin"].includes(String(p.adapter_id)));
   });
   policy(v.policy);
   Object.values(object(v.backend_limits)).forEach(text);
+  if (v.signer_assets !== undefined) list(v.signer_assets).forEach(text);
   require(list(v.wallets).length > 0 && list(v.assets).length > 0);
   const catalog = value as LocalCatalog;
   require(
@@ -517,26 +757,57 @@ export function readCatalog(value: unknown): LocalCatalog {
   );
   return catalog;
 }
+/**
+ * How to find the status row for one wallet and asset: by its holdings'
+ * wallet, or for a refused row (no holdings) by the row's own
+ * `chain_wallet_id`, falling back to the network on stacks that omit it.
+ *
+ * Verify: `npm test -- --test-name-pattern balanceFor`
+ */
+export function balanceFor(
+  status: LocalStatus,
+  wallet: Pick<LocalWallet, "chain_wallet_id" | "network_id">,
+  assetId: string,
+) {
+  return status.balances.find((b) =>
+    b.holdings
+      ? b.holdings.chain_wallet_id === wallet.chain_wallet_id && b.holdings.asset_id === assetId
+      : // A refused row matches by its own wallet when it names one, so
+        // a user wallet never shows the provisioned wallet's row.
+        (b.chain_wallet_id ?? wallet.chain_wallet_id) === wallet.chain_wallet_id &&
+        b.network_id === wallet.network_id &&
+        b.asset_id === assetId,
+  );
+}
+/** What the console shell shows about the connected install. */
+export type CustodyConnection = {
+  network: "simulator" | "testnet" | "mainnet";
+  /** Human network names, such as "Ethereum Sepolia". */
+  names: string[];
+};
+/** The network kind an install runs against. */
+export function catalogNetwork(catalog: LocalCatalog) {
+  return catalog.network ?? "simulator";
+}
 /** Validate a status reply. */
 export function readStatus(value: unknown): LocalStatus {
   safeNumbers(value);
   const v = object(value);
   list(v.balances).forEach((balance) => {
     const b = object(balance);
-    require(b.chain === "evm" || b.chain === "solana");
+    require(["evm", "solana", "bitcoin"].includes(String(b.chain)));
     state(b.head);
-    const h = fields(b.holdings, ["chain_wallet_id", "asset_id"]);
-    ["settled", "reserved", "available", "pending_inbound"].forEach((key) =>
-      amount(h[key]),
-    );
-    integer(h.as_of_sequence);
-    require(
-      BigInt(String(h.available)) ===
-        (BigInt(String(h.settled)) > BigInt(String(h.reserved))
-          ? BigInt(String(h.settled)) - BigInt(String(h.reserved))
-          : 0n),
-    );
+    for (const key of ["error", "holdings_error"] as const)
+      require(b[key] === undefined || b[key] === null || typeof b[key] === "string");
+    if (b.wallet_balance !== undefined && b.wallet_balance !== null) amount(b.wallet_balance);
+    if (b.holdings === null) {
+      // A refused row must still say which wallet and asset it is about.
+      fields(b, ["network_id", "asset_id"]);
+      return;
+    }
+    holdings(b.holdings);
   });
+  if (v.scanned_at !== undefined) integer(v.scanned_at);
   list(v.checkpoints).forEach((checkpoint) => {
     const c = object(checkpoint);
     const b = fields(c.body, ["checkpoint_id", "chain_profile_id"]);

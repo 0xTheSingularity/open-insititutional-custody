@@ -21,7 +21,7 @@
 
 use crate::*;
 use oic_authorization_state::{
-    destination_diff, policy_diff, ChangeDirection, ConfigDiff, DiffEntry, FreezeProposal, FreezeScope, PolicyChangeOutcome, UnfreezeProposal,
+    CredentialChange, destination_diff, policy_diff, ChangeDirection, ConfigDiff, DiffEntry, FreezeProposal, FreezeScope, PolicyChangeOutcome, UnfreezeProposal,
 };
 use oic_canonical_encoding::domain_hash;
 use oic_policy_kernel::{count_quorum_signatures, destination_hash, policy_hash};
@@ -64,6 +64,24 @@ pub struct RecoveryCeremony {
     pub reason: String,
 }
 
+/// A request to retire every active custody approval credential of one
+/// person, for example when they are offboarded.
+///
+/// How to use: post `{ "person_id": "...", "reason": "..." }` to
+/// `POST /v1/approval-credentials/retirements`. Each credential becomes one
+/// narrowing configuration proposal whose `signed_hash` is the
+/// `CredentialChange` hash; when the administrative quorum signs it, the
+/// authority retires the credential and refuses its later grants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverRetirement {
+    /// The person whose approval credentials to retire (`person_id` of the
+    /// enrolled `ApproverCredential`, the console member's user id).
+    pub person_id: CredentialId,
+    /// Why, recorded in each proposal's diff.
+    pub reason: String,
+}
+
 /// One privileged configuration change awaiting or past its quorum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +94,12 @@ pub enum ConfigurationChange {
     Wallet { wallet: ChainWallet, key: Box<KeyDescriptor> },
     /// Authorization to run a key ceremony.
     RecoveryCeremony { ceremony: RecoveryCeremony },
+    /// Retirement of one custody approval credential; the authority applies
+    /// it with the collected admin signatures.
+    ApprovalCredential { change: CredentialChange },
+    /// A token to enroll and the next material enrollment that lists it;
+    /// administrators sign the enrollment's hash (see `assets.rs`).
+    Asset { asset: Asset, enrollment: MaterialEnrollment },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -247,12 +271,20 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// The signing participants for a key: the catalog's enrolled set, else
-    /// the first `threshold` participants of an API-enrolled key.
+    /// the first `threshold` participants of an API-enrolled key. For a
+    /// super wallet user key (`POST /v1/users`) the user party
+    /// `sw-user:<root>` follows the validators, so a newly enrolled user
+    /// signs without a catalog entry.
+    /// Verify: cargo test -p oic-service-api --test http_flow user_key
     pub(crate) fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
         if let Some(p) = self.catalog.participants.get(&key.key_id) {
             return Ok(p.clone());
         }
-        Ok(key.participants.iter().take(usize::from(key.threshold)).cloned().collect())
+        let mut participants: Vec<ParticipantId> = key.participants.iter().take(usize::from(key.threshold)).cloned().collect();
+        if oic_crypto_provider::user_key_network(key).is_some() {
+            participants.push(oic_crypto_provider::user_participant_id(&oic_crypto_provider::UserKeyId::parse(&key.key_id)?.root_id));
+        }
+        Ok(participants)
     }
 
     /// Require `scope` on every vault this deployment knows, for
@@ -377,7 +409,7 @@ impl<S: AuthorityStore> Api<S> {
             || destination.version == 0
             || newest.is_some_and(|n| destination.version <= n.version)
             || !self.catalog.profiles.values().any(|p| p.network_id == destination.network_id)
-            || destination.allowed_assets.iter().any(|a| self.catalog.assets.get(a).is_none_or(|asset| asset.network_id != destination.network_id))
+            || destination.allowed_assets.iter().any(|a| self.asset(a).map_or(true, |asset| asset.network_id != destination.network_id))
             || destination.address_display.trim().is_empty()
             || destination.display_name.trim().is_empty()
         {
@@ -397,6 +429,9 @@ impl<S: AuthorityStore> Api<S> {
     /// newer than the active policy, and carry no signatures. Administrators
     /// sign `policy_hash`. The diff is against the active policy; the
     /// authority makes the final widening decision when the quorum is met.
+    /// On a deployment with [`Catalog::mainnet_networks`], a bundle weaker
+    /// than the mainnet floor for their assets is refused (`PolicyDenied`).
+    /// Verify: `cargo test -p oic-service-api --test governance mainnet`.
     pub fn propose_policy(&self, principal: &ApiCredential, bundle: PolicyBundle) -> OicResult<ConfigurationProposal> {
         self.authorize_institution(principal, Scope::Administer)?;
         let authority = self.coordinator.authority();
@@ -408,6 +443,7 @@ impl<S: AuthorityStore> Api<S> {
         if bundle.policy_epoch <= authority.current_policy()?.0 {
             return Err(OicError::new(ErrorCode::StalePolicy, "policy epoch is not newer than the active policy"));
         }
+        self.check_mainnet_floor(&bundle, None)?;
         let diff = policy_diff(active.as_ref(), &bundle);
         let hash = policy_hash(&bundle)?;
         self.new_proposal(principal, ConfigurationChange::Policy { bundle }, hash, diff)
@@ -449,6 +485,49 @@ impl<S: AuthorityStore> Api<S> {
         self.new_proposal(principal, ConfigurationChange::RecoveryCeremony { ceremony }, hash, ConfigDiff { entries, direction: ChangeDirection::Widening })
     }
 
+    /// Propose retiring every active approval credential of one person
+    /// (`POST /v1/approval-credentials/retirements`), requiring `administer`
+    /// on every vault. Returns one narrowing proposal per credential, so it
+    /// applies as soon as the administrative quorum signs; `NotFound` when
+    /// the person has no active credential, `InvalidRequest` for a blank
+    /// reason. Proposing again returns the same proposals.
+    pub fn propose_approver_retirement(&self, principal: &ApiCredential, request: ApproverRetirement) -> OicResult<Vec<ConfigurationProposal>> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        if request.reason.trim().is_empty() {
+            return Err(OicError::invalid_request("a retirement needs a reason"));
+        }
+        let authority = self.coordinator.authority();
+        let config = authority.config();
+        let mut proposals = Vec::new();
+        for (credential_id, enrolled) in authority.approval_enrollments()? {
+            if enrolled.person_id != request.person_id || enrolled.credential.is_none() {
+                continue;
+            }
+            let change = CredentialChange {
+                institution_id: config.institution_id.clone(),
+                environment_id: config.environment_id.clone(),
+                credential_id: credential_id.clone(),
+                previous_change: enrolled.commit_sequence,
+                credential: None,
+            };
+            let diff = ConfigDiff {
+                entries: vec![DiffEntry {
+                    path: format!("approval_credentials[{credential_id}]"),
+                    before: Some(format!("active for {}", request.person_id)),
+                    after: Some(format!("retired: {}", request.reason.trim())),
+                    widens: false,
+                }],
+                direction: ChangeDirection::Narrowing,
+            };
+            let hash = change.hash()?;
+            proposals.push(self.new_proposal(principal, ConfigurationChange::ApprovalCredential { change }, hash, diff)?);
+        }
+        if proposals.is_empty() {
+            return Err(missing("active approval credential for this person"));
+        }
+        Ok(proposals)
+    }
+
     fn key(&self, key_id: &KeyId) -> OicResult<KeyDescriptor> {
         if let Some(k) = self.catalog.keys.get(key_id) {
             return Ok(k.clone());
@@ -470,7 +549,7 @@ impl<S: AuthorityStore> Api<S> {
     /// Vaults whose access governs a proposal; `None` means institution-wide.
     fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
         Ok(match change {
-            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } => None,
+            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -483,7 +562,7 @@ impl<S: AuthorityStore> Api<S> {
         }
     }
 
-    fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
+    pub(crate) fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
         let proposal = ConfigurationProposal {
             proposal_id: proposal_id_for(&signed_hash),
             change,
@@ -570,6 +649,10 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 match &proposal.change {
                     ConfigurationChange::Policy { bundle } => {
+                        // Mainnet tokens enrolled since the proposal count too.
+                        if let Err(e) = self.check_mainnet_floor(bundle, None) {
+                            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
+                        }
                         let mut signed = bundle.clone();
                         signed.administrative_signatures = proposal.signatures.clone();
                         match authority.propose_policy(&signed) {
@@ -612,8 +695,13 @@ impl<S: AuthorityStore> Api<S> {
             },
             _ => return Ok(proposal),
         };
+        self.settle(proposal, next)
+    }
+
+    /// Persist `proposal` moved to `state`.
+    fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
         let mut new = proposal.clone();
-        new.state = next;
+        new.state = state;
         self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
         Ok(new)
     }
@@ -649,6 +737,23 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
+            ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
+            ConfigurationChange::ApprovalCredential { change } => {
+                let authority = self.coordinator.authority();
+                // A retry after a lost acknowledgement: the authority already
+                // retired the credential, so record that instead of replaying
+                // a change whose `previous_change` is now stale.
+                if let Some(done) = authority.approval_enrollments()?.get(&change.credential_id) {
+                    if done.credential.is_none() && done.commit_sequence > change.previous_change {
+                        return Ok(ProposalState::Active { at: now, commit_sequence: Some(done.commit_sequence) });
+                    }
+                }
+                return match authority.change_credential(change.clone(), proposal.signatures.clone()) {
+                    Ok(seq) => Ok(ProposalState::Active { at: now, commit_sequence: Some(seq) }),
+                    Err(e) if is_final(&e) => Ok(ProposalState::Rejected { reason: e.to_string() }),
+                    Err(e) => Err(e),
+                };
+            }
             ConfigurationChange::Policy { .. } => return Err(OicError::internal("policy changes apply through the authority")),
         }
         Ok(ProposalState::Active { at: now, commit_sequence: None })

@@ -24,6 +24,10 @@ oic-signer.workspace = true
 oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true
 oic-crypto-provider-frost-ed25519.workspace = true
+oic-crypto-provider-cggmp24-secp256k1.workspace = true
+oic-adapter-bitcoin.workspace = true
+oic-service-chain-rpc.workspace = true
+oic-at-rest.workspace = true
 oic-one-time-state-ledger.workspace = true
 oic-service-builder.workspace = true
 oic-service-coordinator.workspace = true
@@ -35,6 +39,7 @@ serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 hex.workspace = true
+k256.workspace = true
 clap.workspace = true
 tokio.workspace = true
 axum.workspace = true
@@ -43,4 +48,8 @@ fs2 = "=0.4.3"
 
 [dev-dependencies]
 tempfile.workspace = true
+oic-webauthn.workspace = true
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+base64 = "0.22"
+sha2.workspace = true
 tower = { workspace = true, features = ["util"] }

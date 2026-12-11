@@ -1,0 +1,32 @@
+[package]
+name = "oic-user-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Super wallet user share pieces that need no signing backend: secp256k1 share and registration proof, EVM wallet signature check, per-family exit keys; not audited, never use with real funds"
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-crypto-provider = { workspace = true }
+# The RustCrypto 0.14 line (crypto-bigint 0.7.11), not the workspace's k256
+# 0.13, which links crypto-bigint 0.5.5 (RUSTSEC-2026-0387).
+k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
+sha2 = "0.11"
+sha3 = "0.11"
+# Exit keys: HKDF-SHA256 and RIPEMD-160 on the same digest 0.11 line as sha2
+# 0.11, and Ed25519 public keys from curve25519-dalek 5.1, the release with
+# the RUSTSEC-2026-0620 fix (not the workspace's 4.1.3).
+hkdf = "0.13"
+ripemd = "0.2"
+curve25519-dalek = "5.1"
+rand_core = { workspace = true }
+serde = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Signs with a chosen nonce in tests (`hazmat::sign_prehashed`), as a signer
+# that draws fresh nonces does; the same ecdsa 0.17 that k256 0.14 uses.
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
+hex = { workspace = true }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true }

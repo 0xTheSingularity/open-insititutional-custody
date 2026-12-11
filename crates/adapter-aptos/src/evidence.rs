@@ -90,6 +90,11 @@ pub struct TxObservation {
     pub gas_used: u64,
     /// Octas charged per gas unit.
     pub gas_unit_price: u64,
+    /// Octas refunded for freed storage (`storage_fee_refund_octas` of the
+    /// transaction's `FeeStatement`), paid back to the fee payer; the net
+    /// fee is `gas_used * gas_unit_price - storage_refund`, never below 0.
+    #[serde(default)]
+    pub storage_refund: u64,
 }
 
 /// Raw bytes of item `key`, or `StaleEvidence` when absent.

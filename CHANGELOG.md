@@ -13,6 +13,39 @@ authz `MsgGrant` of `MsgSend` to the user's exit address with no
 `MsgExec` sweep that the exit key signs. The adapter's `ChainAdapter` path
 still refuses every authz message (A27).
 
+**cggmp24 share refresh and repair (secp256k1).** `refresh_deal`,
+`refresh_start`, `install_refresh`, `resume_refresh` and `abort_refresh` on
+`Cggmp24Secp256k1Provider` re-share `X_net` and every per-user ECDSA addend
+at a higher key epoch onto the same committee or a subset, with new aux
+info: the key and addresses stay, old shares stop combining, the output is
+staged and user changes are frozen until it is installed, and an older
+epoch is refused afterwards. Repair is a refresh that includes a
+replacement instance. The backend descriptor now sets `supports_refresh`
+and `supports_recover_or_replace`, so sign a roster with it after
+upgrading. cggmp24 has no built-in refresh; this construction is the
+repository's own and awaits Naman's specialist review
+(`docs/share-refresh-and-repair.md`). Not audited; never use with real
+funds.
+
+**Broadcaster adopts a released fee bump after a crash.**
+`Broadcaster::register_possibly_issued` on a family that already has a
+record now adopts another candidate the authority released (for example a
+Bitcoin fee bump whose issuance stopped before `submit` recorded it)
+without broadcasting it: the higher revision becomes current, the original
+stays watched, and calling it again changes nothing. A candidate the
+authority never released is `NotFound` (it was `Conflict`). Not audited;
+never use with real funds.
+
+**Bitcoin fee bump (BIP-125).** `BitcoinAdapter::build_fee_replacement`
+replaces a stuck P2WPKH or P2TR payment with a higher-fee version over exactly the
+same inputs. The authority releases it beside the original
+(`ExposureClaimMode::MutuallyExclusiveInputSet`, charged once) and refuses
+the same operation over a different input set while a sibling may be
+issued. `BitcoinRpcClient::fee_bump_evidence` reads the replaced inputs
+that Esplora hides because its mempool spends them. Reservations store the
+pre-upgrade `Additive` mode, so an older binary still opens the authority
+snapshot. Not audited; never use with real funds.
+
 **Compatibility break.** The authorization envelope moved to
 `OIC/AUTHORIZATION/v2`: it now commits to the enrolled asset, wallet, vault,
 and key descriptor by hash, and signers verify those commitments (see
@@ -39,6 +72,33 @@ it. Each signer keeps the highest enrollment epoch and halt sequence it has
 reached as floors in its one-time-state ledger: an older enrollment, or a
 deleted or restored halt file, is refused with `RecoveryRequired`.
 
+- Sui on a public network (not audited; never use with real funds):
+  `oic_service_chain_rpc::sui::SuiRpcClient` reads evidence from, submits
+  to and finds deposits through the Sui GraphQL RPC, for the addresses
+  passed to `watch`. Mainnet is refused unless `mainnet_enabled` is on. A
+  FROST 2-of-3 wallet funded by the devnet faucet pays a fresh account to
+  `FinalizedSuccess` and reconciles in `tests/sui_devnet.rs`, which the
+  "Public testnets (live)" CI job runs.
+- Aptos on a public network (not audited; never use with real funds):
+  `oic_service_chain_rpc::aptos::AptosRpcClient` reads evidence from and
+  submits to an Aptos fullnode's REST API, and finds deposits through the
+  indexer GraphQL API for the addresses passed to `watch`. Mainnet (chain id
+  1) is refused unless `mainnet_enabled` is on. A FROST 2-of-3 wallet funded
+  by the devnet faucet pays a fresh account to `FinalizedSuccess` and
+  reconciles in `tests/aptos_devnet.rs`, which the "Public testnets (live)"
+  CI job runs. `IndexedBlock` now derives `Clone` and `Debug`.
+- Bitcoin Taproot (not audited; never use with real funds): a threshold
+  BIP340 backend, `oic-crypto-provider-frost-secp256k1-tr`
+  (`FrostTaprootProvider`, over `frost-secp256k1-tr` 2.2.0) on its own
+  network key, with the super wallet user share (`X_u` with even-Y handling
+  and the BIP341 key-path tweak); `oic-adapter-bitcoin` adds `rawtr()` P2TR
+  wallets (bech32m `tb1p`/`bc1p`, BIP341 `SIGHASH_DEFAULT`, 64-byte
+  witnesses, `max_vsize_taproot`, RBF) beside P2WPKH, and
+  `network::chain_profile` for signet, testnet4, regtest and mainnet, which
+  is refused unless `mainnet_enabled` is on. The FROST Ed25519 provider's
+  source moved to `crates/crypto-provider-frost/src`, shared by both
+  backends; its public API is unchanged. Bitcoin's verifier build id
+  changed, so the `native-bitcoin` golden vector was regenerated.
 - Super wallet user share on threshold ECDSA (cggmp24; not audited; never
   use with real funds): `Cggmp24Secp256k1Provider` implements
   `start_user_signing_session` for EVM and Bitcoin P2WPKH, with user
@@ -51,6 +111,17 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   `#[ignore]`d in the default run and run in the new CI job "ECDSA
   user-share acceptance". See
   `docs/super-wallet-ecdsa-user-share.md`.
+- ECDSA super wallet user keys (cggmp24; not audited; never use with real
+  funds): call `Cggmp24Secp256k1Provider::with_user_state(path, key,
+  high_water)` to seal each validator's per-user state at rest; a restored
+  older copy is refused with `RecoveryRequired`. The coordinator signs
+  ECDSA user keys with `Cggmp24Secp256k1UserDriver` and
+  `Cggmp24UserSignerEndpoint` (the user plus exactly `t` validators).
+  Networked cores open them with the new `SessionControl::OpenUserRelay`,
+  and the coordinator relays the user's messages with `UserRelay` and
+  `SessionResult::ToUser`; signer-core refuses an ECDSA user key through
+  any other open. The "ECDSA user-share acceptance" CI job also runs the
+  networked test.
 - Signer network: a local emergency halt is signed by an administrator of
   the signer's own trust domain, not a separate operator key; `operator.pub`
   is gone. `oic-node halt --base <topology> --node N [--unhalt]` issues one
@@ -121,6 +192,75 @@ deleted or restored halt file, is refused with `RecoveryRequired`.
   (`openapi.json`). New scopes: `broadcast`, `administer`, `audit`,
   `reconcile`, `recover`. `POST /v1/operations/{id}/refresh` now needs
   `broadcast`; `submit` credentials still qualify.
+- Dependencies: the lockfile moves `curve25519-dalek` 5.0.0 to 5.1.0
+  (RUSTSEC-2026-0620) and `crypto-bigint` 0.7.5 to 0.7.11 with
+  `elliptic-curve` 0.14.3 (RUSTSEC-2026-0387). `oic-webauthn` moves to
+  `p256` 0.14, so it no longer links `crypto-bigint` 0.5.5. No advisory is
+  ignored. Still affected: `curve25519-dalek` 4.1.3, which every
+  `frost-ed25519` release (3.0.0 included) pins and `ed25519-dalek` 2.2 uses,
+  and `crypto-bigint` 0.5.5 under `k256`/`p256` 0.13, which cggmp24 0.7.0
+  needs through `generic-ec-curves` 0.3. In 4.1.3 the AVX-512 IFMA backend
+  that RUSTSEC-2026-0620 concerns compiles only with a nightly compiler, and
+  OIC builds with stable 1.95.0. No crate in the set that ETO links
+  (`oic-domain-types`, `oic-canonical-encoding`, `oic-crypto-provider`,
+  `oic-crypto-provider-frost-ed25519`, `oic-one-time-state-ledger`,
+  `oic-webauthn`) reaches `crypto-bigint` 0.5.5 now.
+- Super wallet: a network key with a registered user no longer signs alone.
+  The cggmp24 provider refuses `start_signing_session` (`ScopeMismatch`) for
+  a key with a user registered on that instance, and the `Signer` refuses an
+  envelope for a network key whose user key it has loaded, for every
+  backend. A signature under `X_net` is one under `X_u` on a digest that the
+  user computes (ECDSA findings section 5.2). **Network-owned funds need a
+  separate DKG key.** The guard stops misrouted honest software, not `t`
+  validators that collude.
+- Super wallet: `oic_crypto_provider_frost_ed25519::user_share::point_from_bytes`
+  is public. It is the Ed25519 point check for user points: 32 bytes, a
+  canonical encoding, not the identity, and in the prime-order subgroup.
+- Super wallet: new crate `oic-user-share` with the user's secp256k1 share
+  (`a_u` and `A_u`, for EVM and Bitcoin P2WPKH) and its registration, a
+  Schnorr proof of knowledge `c || s` under `SW/pok/secp256k1/v1` that is
+  bound to the root id. It needs no signing backend, so a verifier outside
+  OIC can link it without cggmp24. `tests/vectors/secp256k1_registration.json`
+  pins 17 registration verdicts, and `reference.py` checks them
+  independently. Not audited.
+- Super wallet: `oic_user_share::eip191` checks an EVM wallet's
+  `personal_sign` signature (`verify_personal_sign`): `v` must be 27 or 28
+  and `s` must be low (EIP-2), so a signature has one accepted encoding.
+  `share_secret_from_evm_wallet` is the wallet share source for an EVM
+  wallet, and `evm_root_id` gives its root id. Smart-contract wallets
+  (ERC-1271, ERC-6492) are not covered. `tests/vectors/eip191.json` pins 19
+  signature verdicts, and `reference.py` checks them independently. Not
+  audited.
+- Super wallet: `oic_user_share::exit::derive_exit_key` derives an exit key
+  for the `evm`, `bitcoin` and `solana` families from the share secret `s`:
+  HKDF-SHA256 with `s`, the root id as salt and `singularity/exit/v1/`
+  followed by the family as info. Delegates and network key shares never
+  carry `s`. `tests/vectors/exit_keys.json` pins 9 keys, and `reference.py`
+  checks them independently. Not audited.
+- Super wallet (cggmp24): the provider now takes the user share, the
+  public tweak and the registration proof from `oic_user_share::secp256k1`.
+  **This changes every ECDSA user key from the earlier unreleased format:**
+  the curve id is `secp256k1` for both schemes (it was
+  `secp256k1/keccak256` and `secp256k1/sha256d`), so a user has one share
+  and one point, and the proof is 64 bytes `c || s` under
+  `SW/pok/secp256k1/v1` (it was 65 bytes `R || s`). ETO's registration
+  checks pin this format. Not audited.
+- **Security fix, secp256k1 super wallet keys.** The public tweak is now
+  `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, with the
+  `A_u` of the first registration. With the earlier tweak (root id only), a
+  user who held one co-signed ECDSA signature could register a second
+  wallet whose key accepted that signature on a digest of the user's
+  choice, which on EVM is one transaction with no validator
+  (`docs/super-wallet-ecdsa-findings.md` section 5).
+  `oic_user_share::secp256k1::public_tweak` and the provider's
+  `public_tweak_point` take the registered point, and
+  `tests/vectors/secp256k1_account_keys.json` has new values. Every
+  secp256k1 `X_u` changes. Ed25519 keys do not change.
+- Super wallet: `oic_user_share::secp256k1::account_key` gives a user's
+  secp256k1 key `X_u = A_u + X_net + tau_u*G` from public points, and
+  `oic_user_share::address` gives its EVM address and Bitcoin P2WPKH
+  program. `tests/vectors/secp256k1_account_keys.json` pins 4 accounts.
+  Not audited.
 
 ## v0.1.3 — 2026-10-22
 

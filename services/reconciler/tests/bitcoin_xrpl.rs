@@ -345,3 +345,252 @@ fn xrpl_source_refuses_unclosed_ledgers_and_bad_addresses() {
         ErrorCode::InvalidRequest
     );
 }
+
+/// A source whose chain closes one more ledger while a scan is running, as
+/// a live network does: the first `block()` read of each scan closes a
+/// ledger, so the head moves under the reconciler. While `down` is set its
+/// head is unreadable: height 0 and an empty hash, as a live client reports
+/// an outage. While `behind` is set its head is one ledger below finality,
+/// as a lagging backend behind a load balancer answers. A `forged_final`
+/// is returned by the next `finalized()` read instead of the real one.
+struct MovingHead {
+    inner: XrplBlocks,
+    armed: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+    behind: std::sync::atomic::AtomicBool,
+    forged_final: std::sync::Mutex<Option<StateReference>>,
+}
+
+impl MovingHead {
+    fn new(inner: XrplBlocks) -> Self {
+        MovingHead { inner, armed: Default::default(), down: Default::default(), behind: Default::default(), forged_final: Default::default() }
+    }
+
+    /// The finalized height with a hash no block has.
+    fn forge_final(&self) {
+        let real = self.inner.finalized();
+        *self.forged_final.lock().unwrap() = Some(StateReference { hash: Bytes(vec![0xee; 32]), ..real });
+    }
+}
+
+impl BlockSource for MovingHead {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.inner.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        self.inner.source_id()
+    }
+    fn now(&self) -> UnixSeconds {
+        self.inner.now()
+    }
+    fn head(&self) -> StateReference {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return StateReference { height: 0, hash: Bytes(Vec::new()), commitment: "current".into() };
+        }
+        if self.behind.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.block(self.inner.finalized().height - 1).unwrap().state;
+        }
+        self.inner.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.forged_final.lock().unwrap().take().unwrap_or_else(|| self.inner.finalized())
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.0.close_ledger().unwrap();
+        }
+        self.inner.block(height)
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.inner.balance(state, address, asset)
+    }
+}
+
+/// Live networks have long histories and never stop: the reconciler starts
+/// at an anchor ledger (nothing below it is read), and a head that moves
+/// during a scan no longer fails the scan; a replaced scanned tip still does.
+#[test]
+fn xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head() {
+    let sim = Arc::new(xrpl::XrplSimulator::new(xrpl::XrplSimConfig::with_seed([10; 32]), SimClock::default()).unwrap());
+    let sk = EdKey::from_bytes(&[0x32; 32]);
+    let account = xrpl::account_of(&sk);
+    // History before the anchor, including a deposit the anchor skips.
+    let early = sim.fund(account, 7_000_000).unwrap();
+    sim.close_ledgers(5).unwrap();
+    let source = MovingHead::new(XrplBlocks(sim.clone()));
+    let r = reconciler();
+    let (wallet, asset) = enroll(&r, &source, &account, "xrpl-anchored");
+    // A closed but unvalidated ledger can still be replaced: not an anchor.
+    assert!(sim.head().height > sim.finalized().height);
+    assert_eq!(r.start_at(&source, sim.head().height).unwrap_err().code, ErrorCode::InvalidRequest, "anchor must be final");
+    let anchor = sim.finalized().height;
+    let cursor = r.start_at(&source, anchor).unwrap();
+    assert_eq!(cursor.last_scanned_height, Some(anchor));
+    assert_eq!(r.start_at(&source, anchor).unwrap_err().code, ErrorCode::InvalidRequest, "anchor only a fresh profile");
+
+    let deposit = sim.fund(account, 50_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let head_before = sim.head().height;
+    let cursor = r.sync(&source).unwrap();
+    assert!(sim.head().height > head_before, "the head moved during the scan");
+    assert_eq!(cursor.last_scanned_height, Some(head_before), "scanned to the head it started from");
+    assert!(movement(&r, &early, MovementDirection::Inbound).is_empty(), "below the anchor is never read");
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
+    r.sync(&source).unwrap();
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+
+    // An unreadable head is an outage, not a rewind to height 0: the sync
+    // fails and the deposit stays canonical and settled.
+    source.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].canonicality, Canonicality::Canonical);
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+    source.down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A readable head below finality is a lagging backend, not a rewind:
+    // the sync fails and nothing is reversed.
+    source.behind.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(movement(&r, &deposit, MovementDirection::Inbound)[0].canonicality, Canonicality::Canonical);
+    assert_eq!(settled(&r, &wallet, &asset), 50_000_000);
+    source.behind.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A finality checkpoint whose hash is not the block the scan recorded at
+    // that height accepts nothing: the whole sync rolls back. Finality
+    // advances during the scan (the first block read closes a ledger), so
+    // the post-scan check at a higher height does not catch it.
+    let second = sim.fund(account, 3_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    source.forge_final();
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert!(movement(&r, &second, MovementDirection::Inbound).is_empty(), "rolled back, not accepted");
+    r.sync(&source).unwrap();
+    assert_eq!(movement(&r, &second, MovementDirection::Inbound)[0].acceptance, MovementAcceptance::Accepted);
+
+    // The same for an anchor: a finalized height whose block the source
+    // serves with another hash is not anchored, nor is a final height below
+    // the checkpoint (its ancestry is unproven). Each refusal leaves the
+    // profile fresh, so a correct anchor still succeeds.
+    let fresh = reconciler();
+    enroll(&fresh, &source, &account, "xrpl-forged-anchor");
+    source.forge_final();
+    assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(fresh.start_at(&source, sim.finalized().height - 1).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(fresh.start_at(&source, sim.finalized().height).unwrap().last_scanned_height, Some(sim.finalized().height));
+}
+
+/// A live profile anchored at a block never observes history at or below it,
+/// rescans stay above it, and an anchor from another chain fails closed.
+#[test]
+fn anchored_scan_skips_history_and_refuses_a_foreign_anchor() {
+    let sim = Arc::new(bitcoin::BitcoinSimulator::new(bitcoin::BitcoinSimConfig::with_seed([8; 32]), SimClock::default()).unwrap());
+    let source = BitcoinBlocks(sim.clone());
+    let script = bitcoin::script_of(&BtcKey::from_bytes(&[0x22; 32].into()).unwrap());
+    let before = sim.fund(&script, 50_000).unwrap();
+    sim.mine().unwrap();
+    let head = source.head();
+    let r = reconciler();
+    let profile = source.profile().chain_profile_id;
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    r.anchor(&profile, head.height, head.hash.clone()).unwrap();
+    assert_eq!(r.anchor(&profile, head.height, Bytes(vec![9; 32])).unwrap_err().code, ErrorCode::ResourceConflict);
+    let (wallet, asset) = enroll(&r, &source, &script, "btc-anchored");
+    let after = sim.fund(&script, 30_000).unwrap();
+    for _ in 0..=bitcoin::DEFAULT_FINALITY_DEPTH {
+        sim.mine().unwrap();
+    }
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(movement(&r, &after, MovementDirection::Inbound).len(), 1);
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+    // Enrolling another address rescans, but only from the anchor.
+    enroll(&r, &source, &bitcoin::script_of(&BtcKey::from_bytes(&[0x23; 32].into()).unwrap()), "btc-second");
+    r.sync(&source).unwrap();
+    assert!(movement(&r, &before, MovementDirection::Inbound).is_empty());
+    assert_eq!(settled(&r, &wallet, &asset), 30_000);
+
+    let foreign = reconciler();
+    foreign.anchor(&profile, head.height, Bytes(vec![7; 32])).unwrap();
+    assert_eq!(foreign.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    // A foreign anchor at the source's own head height is refused too, and
+    // stays refused: the first sync must not prune it and commit.
+    let tip = source.head();
+    let at_tip = reconciler();
+    at_tip.anchor(&profile, tip.height, Bytes(vec![6; 32])).unwrap();
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    assert_eq!(at_tip.sync(&source).unwrap_err().code, ErrorCode::StaleEvidence);
+    let matching = reconciler();
+    matching.anchor(&profile, tip.height, tip.hash.clone()).unwrap();
+    matching.sync(&source).unwrap();
+    let late = reconciler();
+    late.sync(&source).unwrap();
+    assert_eq!(late.anchor(&profile, head.height, head.hash).unwrap_err().code, ErrorCode::ResourceConflict);
+}
+
+/// A source that refuses to serve the anchor block's transactions but still
+/// names its hash, as a pruned or rate-limited live endpoint can.
+struct NoAnchorBody {
+    inner: BitcoinBlocks,
+    anchor: u64,
+}
+
+impl BlockSource for NoAnchorBody {
+    fn profile(&self) -> oic_adapter_api::ChainProfile {
+        self.inner.profile()
+    }
+    fn source_id(&self) -> EvidenceSourceId {
+        self.inner.source_id()
+    }
+    fn now(&self) -> UnixSeconds {
+        self.inner.now()
+    }
+    fn head(&self) -> StateReference {
+        self.inner.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.inner.finalized()
+    }
+    fn block(&self, height: u64) -> OicResult<IndexedBlock> {
+        if height == self.anchor {
+            return Err(OicError::stale_evidence("anchor block body is not served"));
+        }
+        self.inner.block(height)
+    }
+    fn block_hash(&self, height: u64) -> OicResult<Bytes> {
+        self.inner.block(height).map(|b| b.state.hash)
+    }
+    fn balance(&self, state: &StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        self.inner.balance(state, address, asset)
+    }
+}
+
+/// CodeRabbit finding on PR #76: the anchor is compared by hash only, in
+/// the explicit anchor check, the first sync's tip check and the fork walk,
+/// so an endpoint that no longer serves the anchor's transactions still
+/// syncs and still detects a reorg.
+#[test]
+fn anchored_sync_and_fork_walk_read_only_the_anchor_hash() {
+    let sim = Arc::new(bitcoin::BitcoinSimulator::new(bitcoin::BitcoinSimConfig::with_seed([9; 32]), SimClock::default()).unwrap());
+    sim.mine().unwrap();
+    let anchor = sim_head(&sim);
+    let source = NoAnchorBody { inner: BitcoinBlocks(sim.clone()), anchor: anchor.height };
+    let r = reconciler();
+    let profile = source.profile().chain_profile_id;
+    r.anchor(&profile, anchor.height, anchor.hash).unwrap();
+    let script = bitcoin::script_of(&BtcKey::from_bytes(&[0x24; 32].into()).unwrap());
+    let (wallet, asset) = enroll(&r, &source.inner, &script, "btc-headers");
+    let funded = sim.fund(&script, 40_000).unwrap();
+    sim.mine().unwrap();
+    r.sync(&source).unwrap();
+    assert_eq!(movement(&r, &funded, MovementDirection::Inbound).len(), 1);
+    // Replace the funding block: the fork walk starts at the anchor.
+    sim.reorg(1, &[funded.clone()]).unwrap();
+    r.sync(&source).unwrap();
+    assert_eq!(settled(&r, &wallet, &asset), 0, "the reorged deposit is reversed");
+}
+
+fn sim_head(sim: &Arc<bitcoin::BitcoinSimulator>) -> StateReference {
+    BitcoinBlocks(sim.clone()).head()
+}

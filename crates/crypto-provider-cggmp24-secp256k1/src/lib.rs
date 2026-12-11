@@ -7,12 +7,13 @@
 //! [`CryptoProvider`] on top of the pinned `cggmp24` 0.7.0 crate
 //! (LFDT-Lockness). Use it as the backend of an `oic_signer::Signer` for
 //! keys with scheme `EcdsaSecp256k1Keccak256Prehashed` (EVM, from
-//! [`Cggmp24Secp256k1Provider::new`]) or `EcdsaSecp256k1Sha256dPrehashed`
-//! (Bitcoin P2WPKH, from [`Cggmp24Secp256k1Provider::for_scheme`]); the
-//! coordinator moves its messages with
-//! `oic_service_coordinator::Cggmp24Secp256k1Driver`. Both schemes sign a
-//! caller-supplied 32-byte digest the same way; an instance serves one
-//! scheme, so each scheme has its own key and key ceremony.
+//! [`Cggmp24Secp256k1Provider::new`]), `EcdsaSecp256k1Sha256dPrehashed`
+//! (Bitcoin P2WPKH) or `EcdsaSecp256k1Sha256Prehashed` (Cosmos SDK
+//! `SIGN_MODE_DIRECT`, the SHA-256 of the sign doc), both from
+//! [`Cggmp24Secp256k1Provider::for_scheme`]; the coordinator moves its
+//! messages with `oic_service_coordinator::Cggmp24Secp256k1Driver`. Every
+//! scheme signs a caller-supplied 32-byte digest the same way; an instance
+//! serves one scheme, so each scheme has its own key and key ceremony.
 //!
 //! ## Audit status
 //!
@@ -70,7 +71,10 @@
 //!   `r ‖ s ‖ recid` with low `s`, verified with `k256` against the key, the
 //!   format the EVM adapter and the dev backend use. For
 //!   `EcdsaSecp256k1Sha256dPrehashed` the same 65 bytes are returned; a
-//!   Bitcoin adapter DER-encodes `r ‖ s` and ignores `recid`.
+//!   Bitcoin adapter DER-encodes `r ‖ s` and ignores `recid`. For
+//!   `EcdsaSecp256k1Sha256Prehashed` it returns the 64 bytes `r ‖ s` with
+//!   low `s` that a Cosmos `TxRaw` carries and the Cosmos SDK ante handler
+//!   accepts ([`signature_len`]).
 //!
 //! ## What it does not do
 //!
@@ -116,10 +120,14 @@
 //!   session's participant list (envelope order).
 
 pub mod attribution;
+pub mod refresh;
 mod seal;
 pub mod user_share;
+mod user_state;
 pub mod wire;
 mod worker;
+
+pub use user_state::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
 
 use cggmp24::generic_ec::Scalar;
 use cggmp24::key_share::{AnyKeyShare, AuxInfo, IncompleteKeyShare};
@@ -162,13 +170,25 @@ pub const AUDIT_LABEL: &str = "not audited; never use with real funds";
 /// status, and what the backend does not support.
 pub const SECURITY_NOTE: &str = "NOT AUDITED; NEVER USE WITH REAL FUNDS. Threshold secp256k1 ECDSA via cggmp24 0.7.0 \
 (LFDT-Lockness, num-bigint backend). cggmp24 has no published audit: Kudelski's 2023-09-21 report covered cggmp21 commit \
-d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer, share refresh, or recover/replace. \
+d2b8494a, before cggmp21 0.1.0. Exactly t signers per session; no trusted dealer. Share refresh and lost-share repair are a Feldman-checked reshare at a \
+higher epoch (this repository's construction, awaiting specialist review). \
 Identifiable abort is partial: bad partial signatures and failed round proofs are attributed through identity-signed \
 round messages, a bad round-3 delta is not. Requires authenticated broadcast and encrypted point-to-point transport.";
 /// Format tag inside a sealed share's plaintext.
 pub const SHARE_FORMAT: &str = "oic-cggmp24-secp256k1-share/v1";
 /// The secp256k1 prehashed schemes an instance can be created for.
-pub const SCHEMES: [SchemeId; 2] = [SchemeId::EcdsaSecp256k1Keccak256Prehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed];
+pub const SCHEMES: [SchemeId; 3] =
+    [SchemeId::EcdsaSecp256k1Keccak256Prehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed, SchemeId::EcdsaSecp256k1Sha256Prehashed];
+
+/// Length of this backend's signature for `scheme`: 64 bytes `r ‖ s` for
+/// `EcdsaSecp256k1Sha256Prehashed` (Cosmos carries no recovery id), 65
+/// bytes `r ‖ s ‖ recid` for the other schemes.
+///
+/// Verify: `cargo test -p oic-crypto-provider-cggmp24-secp256k1 cosmos_sha256_key_signs_a_64_byte_low_s_signature_and_stays_separate`
+pub fn signature_len(scheme: SchemeId) -> usize {
+    if scheme == SchemeId::EcdsaSecp256k1Sha256Prehashed { 64 } else { 65 }
+}
+
 /// Signing sessions that may hold a protocol thread at once (see the crate docs).
 pub const MAX_LIVE_SESSIONS: usize = 64;
 
@@ -615,6 +635,7 @@ fn launch(
 
 /// Start only the aux phase of a ceremony whose key share `core` already
 /// exists (a reshare), and register it so `dkg_receive` finishes it.
+#[allow(clippy::too_many_arguments)]
 fn start_aux_ceremony(
     provider: &Cggmp24Secp256k1Provider,
     ceremony: &KeygenCeremony,
@@ -623,11 +644,15 @@ fn start_aux_ceremony(
     users: Vec<(RootId, user_share::UserRecord)>,
     snapshot: Vec<user_share::UserState>,
     primes: Primes,
+    stage: Option<Epoch>,
 ) -> OicResult<Vec<CeremonyMessage>> {
     let n = ceremony.participants.len() as u16;
     let mut ceremonies = provider.ceremonies.lock();
     if ceremonies.contains_key(&ceremony.key_id) {
         return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
+    }
+    if provider.staged.lock().contains_key(&ceremony.key_id) {
+        return Err(OicError::resource_conflict(format!("a refresh of {} is staged; install or abort it first", ceremony.key_id)));
     }
     // Checked under the ceremonies lock, which user changes also take, so
     // nothing changes between this check and the freeze below.
@@ -639,7 +664,7 @@ fn start_aux_ceremony(
         driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
     })?;
     let first = aux.start();
-    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users, reshare_snapshot: Some(snapshot) };
+    let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: Some(aux), incomplete: Some(core), aux_info: None, next_incoming_id: 0, users, reshare_snapshot: Some(snapshot), stage };
     let mut out = Vec::new();
     provider.absorb_aux(&mut c, first, &mut out)?;
     ceremonies.insert(ceremony.key_id.clone(), c);
@@ -659,6 +684,9 @@ struct Ceremony {
     /// set, user changes under this key are refused, and the records are
     /// installed only if this instance's state still equals it.
     reshare_snapshot: Option<Vec<user_share::UserState>>,
+    /// In a refresh, the key epoch it re-shares: the finished step stages
+    /// the output instead of installing it (see [`refresh`]).
+    stage: Option<Epoch>,
 }
 
 /// One participant's cggmp24 threshold-ECDSA provider instance. See the
@@ -678,6 +706,14 @@ pub struct Cggmp24Secp256k1Provider {
     peer_identities: Mutex<BTreeMap<ParticipantId, IdentityPublicKey>>,
     /// Super wallet users per network key (see [`user_share`]).
     users: Mutex<BTreeMap<(KeyId, RootId), user_share::UserRecord>>,
+    /// Refresh outputs waiting for [`Self::install_refresh`] (see [`refresh`]).
+    staged: Mutex<BTreeMap<KeyId, refresh::Staged>>,
+    /// Per key, the newest epoch this instance installed and the hash of
+    /// its share material: older epochs are retired, and other material at
+    /// that epoch is refused.
+    floors: Mutex<BTreeMap<KeyId, (Epoch, Hash32)>>,
+    /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
+    user_store: Mutex<Option<user_state::UserStateFile>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -687,7 +723,7 @@ impl Cggmp24Secp256k1Provider {
     /// nonces) and the sealing nonces.
     ///
     /// The instance signs `EcdsaSecp256k1Keccak256Prehashed` (EVM); use
-    /// [`Self::for_scheme`] for Bitcoin.
+    /// [`Self::for_scheme`] for Bitcoin or Cosmos.
     pub fn new(participant: ParticipantId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> Self {
         Self::build(participant, SealingKey::new(sealing_key), rng)
     }
@@ -729,11 +765,15 @@ impl Cggmp24Secp256k1Provider {
             identity: Mutex::new(None),
             peer_identities: Mutex::new(BTreeMap::new()),
             users: Mutex::new(BTreeMap::new()),
+            staged: Mutex::new(BTreeMap::new()),
+            floors: Mutex::new(BTreeMap::new()),
+            user_store: Mutex::new(None),
         }
     }
 
-    /// [`Self::new`] for another secp256k1 prehashed scheme:
-    /// `EcdsaSecp256k1Keccak256Prehashed` or `EcdsaSecp256k1Sha256dPrehashed`.
+    /// [`Self::new`] for another secp256k1 prehashed scheme in [`SCHEMES`]:
+    /// `EcdsaSecp256k1Keccak256Prehashed`, `EcdsaSecp256k1Sha256dPrehashed`
+    /// or `EcdsaSecp256k1Sha256Prehashed`.
     /// Any other scheme is refused with `UnsupportedCapability`. Keys made by
     /// this instance carry `scheme`, and it loads and signs only such keys.
     /// The test `bitcoin_sha256d_key_signs_and_stays_separate` uses it.
@@ -867,8 +907,8 @@ impl Cggmp24Secp256k1Provider {
         u16::try_from(i).map_err(|_| OicError::invalid_request("too many participants"))
     }
 
-    /// Validate a completed key share against a descriptor and install it.
-    fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+    /// Refuse a key share that does not belong to this participant's slot of `descriptor`.
+    pub(crate) fn check_share(&self, descriptor: &KeyDescriptor, share: &KeyShare<Suite>) -> OicResult<()> {
         let expected_i = descriptor.participants.iter().position(|p| *p == self.participant).ok_or_else(|| OicError::scope("this participant is not in the key"))?;
         if usize::from(share.core.i) != expected_i {
             return Err(OicError::scope("key share index does not match this participant's position in the descriptor"));
@@ -876,11 +916,68 @@ impl Cggmp24Secp256k1Provider {
         if usize::from(share.n()) != descriptor.participants.len() || share.min_signers() != descriptor.threshold || share.core.vss_setup.is_none() {
             return Err(OicError::scope("key share participant count or threshold does not match the descriptor"));
         }
-        if public_key_of(self.scheme, &share) != descriptor.public_key {
+        if public_key_of(self.scheme, share) != descriptor.public_key {
             return Err(OicError::scope("key share does not match the descriptor public key"));
         }
-        self.keys.lock().insert(descriptor.key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
         Ok(())
+    }
+
+    /// Validate a completed key share against a descriptor and install it.
+    ///
+    /// Epoch binding: refuses (`ResourceConflict`) an epoch below the newest
+    /// one this instance installed for the key, and other share material at
+    /// that newest epoch (an exact reload is accepted). Installing a newer
+    /// epoch aborts the key's open sessions of older epochs.
+    fn install(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = share_material(&share)?;
+        let mut floors = self.floors.lock();
+        check_epoch_floor(&floors, descriptor, &material)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// [`Self::install`] together with the per-user records the same change
+    /// re-shared (a reshare or refresh): check the share and its epoch
+    /// floor, seal and install `users`, then install the share, all under
+    /// the floors lock, so a concurrent `load_share` cannot install a newer
+    /// epoch in between and leave older user records beside it. A failure
+    /// before the records are sealed installs nothing and leaves `users` as
+    /// they were.
+    pub(crate) fn install_with_users(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>, users: &mut Vec<(RootId, user_share::UserRecord)>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = share_material(&share)?;
+        let mut floors = self.floors.lock();
+        check_epoch_floor(&floors, descriptor, &material)?;
+        self.install_users(&descriptor.key_id, users)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// Record the epoch floor, retire older sessions and load the share.
+    /// The caller holds the floors lock and has checked the floor.
+    fn install_locked(&self, floors: &mut BTreeMap<KeyId, (Epoch, Hash32)>, descriptor: &KeyDescriptor, share: KeyShare<Suite>, material: Hash32) {
+        let key_id = &descriptor.key_id;
+        floors.insert(key_id.clone(), (descriptor.key_epoch, material));
+        // A newer epoch retires the older one: its open sessions end here.
+        // The key is replaced under the sessions lock, and session starts
+        // recheck the epoch under it (`require_loaded_epoch`), so no session
+        // copied before this point registers afterwards.
+        let mut sessions = self.sessions.lock();
+        for s in sessions.values_mut().filter(|s| s.key_id == *key_id && s.key_epoch < descriptor.key_epoch) {
+            s.abort(format!("key {key_id} moved to epoch {}", descriptor.key_epoch.0));
+        }
+        self.keys.lock().insert(key_id.clone(), LoadedKey { descriptor: descriptor.clone(), share: Arc::new(share) });
+    }
+
+    /// Refuse (`ResourceConflict`) a session start whose copied key epoch is
+    /// no longer the loaded one. Call it holding the sessions lock, which
+    /// [`Self::install`] and `erase_key` also hold while they change keys.
+    pub(crate) fn require_loaded_epoch(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        match self.keys.lock().get(key_id) {
+            Some(k) if k.descriptor.key_epoch == epoch => Ok(()),
+            _ => Err(OicError::resource_conflict(format!("key {key_id} left epoch {} while the session started", epoch.0))),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -918,7 +1015,7 @@ impl Cggmp24Secp256k1Provider {
             let eid = ExecutionId::new(&aux_eid.0);
             driver.run(cggmp24::aux_info_gen(eid, i, n, primes).into_state_machine(&mut aux_rng));
         })?;
-        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new(), reshare_snapshot: None };
+        let mut c = Ceremony { ceremony: ceremony.clone(), keygen: None, aux: None, incomplete: None, aux_info: None, next_incoming_id: 0, users: Vec::new(), reshare_snapshot: None, stage: None };
         let mut out = Vec::new();
         let first_keygen = keygen.start();
         let first_aux = aux.start();
@@ -1058,9 +1155,14 @@ impl Cggmp24Secp256k1Provider {
         if let Some(snapshot) = &c.reshare_snapshot {
             self.check_user_snapshot(&descriptor.key_id, snapshot)?;
         }
+        if let Some(source) = c.stage {
+            let snapshot = c.reshare_snapshot.take().unwrap_or_default();
+            return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source, snapshot);
+        }
         let sealed = self.seal_share(&descriptor, &share)?;
-        self.install(&descriptor, share)?;
-        self.install_users(&descriptor.key_id, std::mem::take(&mut c.users));
+        // The per-user records are sealed first; if that write fails,
+        // neither the share nor the records are installed.
+        self.install_with_users(&descriptor, share, &mut c.users)?;
         Ok((descriptor, sealed))
     }
 
@@ -1071,6 +1173,26 @@ impl Cggmp24Secp256k1Provider {
         Ok(Bytes(seal::seal(&self.sealing, &mut **rng, &self.seal_ctx(&descriptor.key_id, descriptor.key_epoch, &self.participant), &bytes)?))
     }
 
+}
+
+/// Hash of a key share's material, bound to its epoch by [`check_epoch_floor`].
+fn share_material(share: &KeyShare<Suite>) -> OicResult<Hash32> {
+    Ok(sha256(&wire::encode(share)?.0))
+}
+
+/// Refuse (`ResourceConflict`) an epoch below the key's floor, and other
+/// share material at the floor epoch.
+fn check_epoch_floor(floors: &BTreeMap<KeyId, (Epoch, Hash32)>, descriptor: &KeyDescriptor, material: &Hash32) -> OicResult<()> {
+    let key_id = &descriptor.key_id;
+    match floors.get(key_id) {
+        Some((floor, _)) if descriptor.key_epoch < *floor => {
+            Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (it installed epoch {floor})", descriptor.key_epoch.0)))
+        }
+        Some((floor, bound)) if descriptor.key_epoch == *floor && bound != material => {
+            Err(OicError::resource_conflict(format!("key {key_id} epoch {floor} is bound to other share material on this instance")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Compressed SEC1 bytes of the key share's group public key.
@@ -1107,7 +1229,15 @@ pub fn run_dkg(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremon
 
 /// Deliver ceremony messages among in-process instances until every one
 /// finishes; see [`run_dkg`].
-fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, mut queue: VecDeque<CeremonyMessage>) -> OicResult<DistributedKeyResult> {
+fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, queue: VecDeque<CeremonyMessage>) -> OicResult<DistributedKeyResult> {
+    let (descriptor, sealed_shares) = drive_ceremony_outputs(providers, ceremony, queue)?;
+    Ok(DistributedKeyResult { descriptor, sealed_shares })
+}
+
+/// Deliver ceremony messages until every participant finishes; return the
+/// descriptor they all agree on and each one's sealed output, in
+/// ceremony order.
+fn drive_ceremony_outputs(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCeremony, mut queue: VecDeque<CeremonyMessage>) -> OicResult<(KeyDescriptor, Vec<(ParticipantId, Bytes)>)> {
     let mut finished: BTreeMap<ParticipantId, (KeyDescriptor, Bytes)> = BTreeMap::new();
     while let Some(m) = queue.pop_front() {
         for p in providers.iter().filter(|p| p.participant != m.from && m.to.as_ref().is_none_or(|to| *to == p.participant)) {
@@ -1129,19 +1259,21 @@ fn drive_ceremony(providers: &[&Cggmp24Secp256k1Provider], ceremony: &KeygenCere
         sealed_shares.push((p.clone(), sealed));
     }
     let descriptor = descriptor.ok_or_else(|| OicError::invalid_request("no participants"))?;
-    Ok(DistributedKeyResult { descriptor, sealed_shares })
+    Ok((descriptor, sealed_shares))
 }
 
-/// Verify a 65-byte `r ‖ s ‖ recid` secp256k1 signature over a 32-byte
-/// digest: low `s`, a valid signature under `public_key`, and a recovery id
-/// that recovers exactly that key.
+/// Verify a secp256k1 signature over a 32-byte digest: low `s`, a valid
+/// signature under `public_key`, and, for the 65-byte `r ‖ s ‖ recid` form,
+/// a recovery id that recovers exactly that key. The length must be
+/// [`signature_len`] of the scheme.
 fn verify_native(public_key: &PublicKey, digest: &[u8], signature: &SignatureBytes) -> OicResult<()> {
     if !SCHEMES.contains(&public_key.scheme) || signature.scheme != public_key.scheme {
         return Err(OicError::unsupported(format!("{BACKEND_ID} verifies {SCHEMES:?} signatures under a key of the same scheme")));
     }
     let b = signature.bytes.as_slice();
-    if b.len() != 65 {
-        return Err(OicError::invalid_signature("secp256k1 signature must be 65 bytes r||s||recid"));
+    let want = signature_len(public_key.scheme);
+    if b.len() != want {
+        return Err(OicError::invalid_signature(format!("{:?} signature must be {want} bytes", public_key.scheme)));
     }
     if digest.len() != 32 {
         return Err(OicError::invalid_request("prehashed secp256k1 message must be 32 bytes"));
@@ -1150,10 +1282,13 @@ fn verify_native(public_key: &PublicKey, digest: &[u8], signature: &SignatureByt
     if sig.normalize_s().is_some() {
         return Err(OicError::invalid_signature("high-s signature rejected"));
     }
-    let recid = RecoveryId::from_byte(b[64]).filter(|r| r.to_byte() <= 1).ok_or_else(|| OicError::invalid_signature("recovery id must be 0 or 1"))?;
     let vk = EcdsaVerifyingKey::from_sec1_bytes(public_key.bytes.as_slice()).map_err(|_| OicError::invalid_request("public key is not a valid secp256k1 point"))?;
     use k256::ecdsa::signature::hazmat::PrehashVerifier;
     vk.verify_prehash(digest, &sig).map_err(|_| OicError::invalid_signature("ECDSA verification failed"))?;
+    if want == 64 {
+        return Ok(());
+    }
+    let recid = RecoveryId::from_byte(b[64]).filter(|r| r.to_byte() <= 1).ok_or_else(|| OicError::invalid_signature("recovery id must be 0 or 1"))?;
     let recovered = EcdsaVerifyingKey::recover_from_prehash(digest, &sig, recid).map_err(|_| OicError::invalid_signature("public key recovery failed"))?;
     if recovered != vk {
         return Err(OicError::invalid_signature("recovery id does not recover the signing key"));
@@ -1162,11 +1297,15 @@ fn verify_native(public_key: &PublicKey, digest: &[u8], signature: &SignatureByt
 }
 
 /// `r ‖ s ‖ recid` of a cggmp24 signature, with the recovery id that
-/// recovers `public_key`.
+/// recovers `public_key`, or `r ‖ s` alone for a scheme whose
+/// [`signature_len`] is 64.
 fn native_signature(public_key: &PublicKey, digest: &[u8], sig: &Signature<Suite>) -> OicResult<SignatureBytes> {
     let sig = sig.normalize_s();
     let mut rs = [0u8; 64];
     sig.write_to_slice(&mut rs);
+    if signature_len(public_key.scheme) == 64 {
+        return Ok(SignatureBytes { scheme: public_key.scheme, bytes: Bytes(rs.to_vec()) });
+    }
     let vk = EcdsaVerifyingKey::from_sec1_bytes(public_key.bytes.as_slice()).map_err(|_| OicError::invalid_request("public key is not a valid secp256k1 point"))?;
     let ecdsa = EcdsaSignature::from_slice(&rs).map_err(|_| OicError::invalid_signature("r or s out of range"))?;
     for y_odd in [false, true] {
@@ -1189,8 +1328,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
             scheme: self.scheme,
             message_convention: MessageConvention::Prehashed32,
             topology: ThresholdTopology::Threshold { max_participants: MAX_PARTICIPANTS, min_threshold: MIN_THRESHOLD },
-            supports_refresh: false,
-            supports_recover_or_replace: false,
+            supports_refresh: true,
+            supports_recover_or_replace: true,
             native_verifier_compatible: true,
             has_one_time_state: true,
             share_producing_round: wire::ROUND_3,
@@ -1235,11 +1374,26 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     /// Returns `Send` with this participant's round-1a broadcast and round-1b
     /// point-to-point messages.
     ///
-    /// Refuses (`ScopeMismatch`) a payload for another key, a signer outside the key
-    /// or a set without this participant; (`UnsupportedCapability`) another
+    /// Refuses (`ScopeMismatch`) a payload for another key, a signer outside the key,
+    /// a set without this participant, or a key that is the network key of a
+    /// user registered on this instance; (`UnsupportedCapability`) another
     /// scheme; (`InvalidRequest`) a digest that is not 32 bytes, duplicates,
     /// or a set whose size is not exactly the threshold; (`NotFound`) an
     /// unloaded key; (`ResourceConflict`) a reused session id.
+    ///
+    /// A network key with a registered user signs only in user sessions
+    /// ([`CryptoProvider::start_user_signing_session`]). A signature under
+    /// `X_net` on `z` is one under the user's `X_u` on `z - r*w_u`, so
+    /// validators alone never sign under `X_net` once a user depends on it
+    /// (`docs/super-wallet-ecdsa-findings.md`, section 5.2). Network-owned
+    /// funds use a separate key. The check reads this instance's user
+    /// records: it stops misrouted honest software, not `t` validators that
+    /// collude. A provider with [`Cggmp24Secp256k1Provider::with_user_state`]
+    /// reloads those records when it opens, so it refuses again at once
+    /// after a restart. Without that state file the records are in memory
+    /// only, and a restarted validator does not refuse until its users are
+    /// registered again. A session that started before the first
+    /// registration runs to its end.
     fn start_signing_session(
         &self,
         session_id: &SigningSessionId,
@@ -1284,6 +1438,13 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        // Lock order: sessions, then users.
+        if self.users.lock().keys().any(|(k, _)| k == key_id) {
+            return Err(OicError::scope(format!(
+                "{key_id} is the network key of a registered user; validators alone never sign under it (docs/super-wallet-ecdsa-findings.md, section 5.2)"
+            )));
+        }
+        self.require_loaded_epoch(key_id, descriptor.key_epoch)?;
         let eid = wire::signing_execution_id(session_id, key_id, descriptor.key_epoch, participants, &payload.message_or_digest)?;
         let record = ledger.allocate(key_id, descriptor.key_epoch, signer_generation, session_id)?;
         let s = Session {
@@ -1367,8 +1528,9 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         })
     }
 
-    /// Combine the session's partial signatures into a 65-byte
-    /// `r ‖ s ‖ recid` signature (low `s`) and verify it with `k256`.
+    /// Combine the session's partial signatures into a low-`s` signature of
+    /// [`signature_len`] bytes (`r ‖ s ‖ recid`, or `r ‖ s` for Cosmos) and
+    /// verify it with `k256`.
     ///
     /// Call it on one signing participant whose session released its share,
     /// with every signer's `ProtocolStep::Share` bytes (a signed round-4
@@ -1397,8 +1559,9 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
         s.aggregate(&self.participant, session_id, shares)
     }
 
-    /// Verify a 65-byte `r ‖ s ‖ recid` signature over the payload's 32-byte
-    /// digest (low `s`; the recovery id must recover `public_key`).
+    /// Verify a signature of [`signature_len`] bytes over the payload's
+    /// 32-byte digest (low `s`; a recovery id, when present, must recover
+    /// `public_key`).
     fn verify_result(&self, public_key: &PublicKey, payload: &NativeSigningPayload, signature: &SignatureBytes) -> OicResult<()> {
         if payload.scheme_id != self.scheme {
             return Err(OicError::unsupported(format!("this {BACKEND_ID} instance verifies only {:?} payloads", self.scheme)));

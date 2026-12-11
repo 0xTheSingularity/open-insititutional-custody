@@ -7,21 +7,44 @@ const unhex = text => {
   if (typeof text !== 'string' || !/^(?:[0-9a-f]{2})+$/i.test(text)) throw new Error('Invalid verified byte encoding');
   return Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
 };
-let client, prepared, expiryTimer, busy = false;
+let client, prepared, expiryTimer, countdownTimer, busy = false;
 function status(text, state = '') { $('status').textContent = text; $('status').dataset.state = state; }
+function stopTimers() { clearTimeout(expiryTimer); clearInterval(countdownTimer); $('countdown').hidden = true; }
 function blocked(error) {
-  clearTimeout(expiryTimer);
+  stopTimers();
   prepared = undefined;
   $('approve').disabled = true;
   $('operation').hidden = true;
   status(`Approval blocked: ${String(error)}. Refresh verified records or contact your institution.`, 'blocked');
 }
+// The same rule as the CSP's connect-src: HTTPS, same origin, or localhost
+// HTTP from a localhost page (development only). No credentials in URLs.
+function permitted(url) {
+  return !url.username && !url.password && (url.protocol === 'https:' || url.origin === location.origin
+    || (url.protocol === 'http:' && url.hostname === 'localhost' && location.hostname === 'localhost'));
+}
 function endpoint(id) {
   const url = new URL($(id).value);
-  if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === 'localhost' && location.hostname === 'localhost'))) {
-    throw new Error('Endpoints require HTTPS (localhost HTTP is development only)');
-  }
+  if (!permitted(url)) throw new Error('Endpoints require HTTPS (localhost HTTP is development only)');
   return url;
+}
+// Deep link: ?log=&witness=&package=&gateway=&credential= only pre-fills the
+// form. It never verifies or approves; the approver presses each button.
+function prefill() {
+  const params = new URLSearchParams(location.search), rejected = [];
+  for (const [name, id] of [['log', 'log-url'], ['witness', 'witness-url'], ['package', 'package-url'], ['gateway', 'gateway-url']]) {
+    const value = params.get(name);
+    if (value === null) continue;
+    let url;
+    try { url = new URL(value); } catch { url = undefined; }
+    if (url && permitted(url)) $(id).value = url.href; else rejected.push(name);
+  }
+  const identity = params.get('credential');
+  if (identity !== null) {
+    if (/^[\x21-\x7e]{1,128}$/.test(identity)) $('credential').value = identity; else rejected.push('credential');
+  }
+  $('link-notice').hidden = rejected.length === 0;
+  $('link-notice').textContent = rejected.length ? `Link values ignored: ${rejected.join(', ')}. Only HTTPS URLs (or localhost HTTP in development) and a plain approval identity are accepted. Check the link with your institution.` : '';
 }
 async function read(url) {
   const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000) });
@@ -76,9 +99,11 @@ function show(result) {
     ['Beneficiary', d.recipient_address_display], ['Registry destination', `${d.destination_display_name} / ${d.destination_id} v${d.destination_version}`],
     ['From wallet', d.wallet_address_display], ['Maximum native fee', `${d.max_native_fee_base_units} base units`],
     ['Authority changes', 'None; pinned adapters admit direct transfers only'], ['Purpose', d.purpose],
-    ['Intent', d.intent_id], ['Candidate', `${d.candidate_id} / revision ${d.candidate_revision}`],
+    ['Intent', d.intent_id], ['Intent hash', d.intent_hash], ['Candidate', `${d.candidate_id} / revision ${d.candidate_revision}`],
     ['Policy', `${d.policy_id} / epoch ${d.policy_epoch}`], ['Log at review', `Height ${result.floor.height}; ${result.view_age_seconds}s old at review`],
-    ['Approvals at review', String(result.recorded_approvals)], ['Preview hash', d.preview_hash], ['Grant challenge', result.challenge],
+    ['Evidence age', `${d.evidence_age_seconds}s at review; policy limit ${result.max_evidence_age_seconds}s`],
+    ['Approvals at review', String(result.recorded_approvals)], ['Preview hash', d.preview_hash],
+    ...(result.recorded ? [] : [['Grant challenge', result.challenge]]),
   ];
   $('details').replaceChildren(...fields.flatMap(([label, value]) => {
     const dt = document.createElement('dt'), dd = document.createElement('dd');
@@ -86,22 +111,34 @@ function show(result) {
   }));
   $('mode').textContent = result.development ? 'Development installation. Simulator evidence and virtual authenticators are not valid for production funds.' : 'Institution-provisioned installation. Review every field before approving.';
   $('warnings').textContent = d.warnings.join('\n');
+  $('network').textContent = d.network_id;
   $('operation').hidden = false;
+  if (result.recorded) return;
   $('approve').disabled = false;
-  const deadline = BigInt(Math.min(result.expires_at, result.view_expires_at));
-  expiryTimer = setTimeout(() => blocked('Displayed grant or verified view expired'), Math.max(0, Number(deadline - now())) * 1000);
+  const deadline = BigInt(Math.min(result.expires_at, result.view_expires_at, result.evidence_expires_at));
+  expiryTimer = setTimeout(() => blocked('Displayed grant, verified view or evidence expired'), Math.max(0, Number(deadline - now())) * 1000);
+  const tick = () => { $('countdown').textContent = `Evidence expires in ${Math.max(0, Number(deadline - now()))} s`; };
+  tick(); $('countdown').hidden = false;
+  countdownTimer = setInterval(tick, 1000);
 }
 $('load').addEventListener('submit', async event => {
   event.preventDefault();
   if (busy) return;
   busy = true; $('verify').disabled = true;
   try {
-    prepared = undefined; clearTimeout(expiryTimer); $('approve').disabled = true; $('operation').hidden = true;
+    prepared = undefined; stopTimers(); $('approve').disabled = true; $('operation').hidden = true;
     status('Verifying certificates and reexecuting finalized records…');
     endpoint('gateway-url');
     await refresh();
-    prepared = JSON.parse(client.prepare(await read(endpoint('package-url')), $('credential').value, now()));
-    show(prepared);
+    const result = JSON.parse(client.prepare(await read(endpoint('package-url')), $('credential').value, now()));
+    show(result);
+    // WASM sets `recorded` only from this credential's own grant for exactly
+    // this operation in replayed, certificate-verified state. Nothing to sign.
+    if (result.recorded) {
+      status(`Approval already recorded at height ${result.floor.height}. Your passkey grant for this exact operation is in the certificate-verified finalized log; there is nothing to sign.`, 'recorded');
+      return;
+    }
+    prepared = result;
     status('Operation verified. Approval has not been signed or recorded.');
   } catch (error) { blocked(error); }
   finally { busy = false; $('verify').disabled = false; }
@@ -110,6 +147,10 @@ $('approve').addEventListener('click', async () => {
   if (busy || !prepared) return;
   busy = true; $('approve').disabled = true; $('verify').disabled = true;
   const deadline = BigInt(Math.min(prepared.expires_at, prepared.view_expires_at));
+  // Once signing starts, WASM refuses stale evidence itself; the page keeps
+  // waiting for the ordered grant until the grant or verified view expires.
+  stopTimers();
+  expiryTimer = setTimeout(() => blocked('Displayed grant or verified view expired'), Math.max(0, Number(deadline - now())) * 1000);
   try {
     // Never use a server-supplied challenge, role, grant body, RP or key.
     const credential = await navigator.credentials.get({ publicKey: {
@@ -144,6 +185,7 @@ try {
   if (!isSecureContext || !navigator.credentials || !globalThis.PublicKeyCredential) throw new Error('Secure context and WebAuthn-capable browser required');
   await init();
   client = new BrowserClient(location.origin, now());
+  prefill();
   $('verify').disabled = false;
   status('Installed verifier loaded. Fetch verified records to begin.');
 } catch (error) { blocked(error); }

@@ -12,6 +12,39 @@ The profile's institution is `local-institution`, environment is `dev`, vault
 is `operating`, proposer is `local-proposer`, and independent approver is
 `independent-approver`. No production roots should be reused here.
 
+## Start everything with one command
+
+**Not audited; never use with real funds.** From the repository root:
+
+```bash
+scripts/oic-up.sh
+```
+
+It installs the pinned Rust toolchain, wasm-bindgen and the console's
+packages when missing, builds everything, and on the first run asks once,
+at a hidden prompt, for a new approver passphrase. It then runs the key
+ceremony and bootstrap, starts the custody API (127.0.0.1:8787), the browser
+approver on its own origin (127.0.0.1:8788) and the console
+(127.0.0.1:4174), prints the console's one-time administrator code, and
+opens `http://localhost:4174/setup` (use `localhost`, not `127.0.0.1`:
+console passkeys belong to `localhost`). Later runs skip what is done and take
+a few seconds. `scripts/oic-up.sh status` and `scripts/oic-up.sh down`
+report and stop it.
+
+- `OIC_NETWORK=testnet` (default) uses Sepolia, Solana devnet and Bitcoin
+  signet; `OIC_NETWORK=simulator` uses local chains, for CI and offline work.
+- Without a terminal (CI, Amp orbs, Codespaces), set the
+  `OIC_APPROVAL_PASSPHRASE` secret for the first run. The passphrase is
+  never stored; you type it again only in the approver page.
+- In an Amp orb, `amp orb services ensure` runs the same thing from
+  `.amp/services.yaml` and prints portal URLs for the console and the
+  approver.
+
+Verify: `scripts/oic-up.sh status` prints `custody API: up`, `approver: up`
+and `console: up`.
+
+The rest of this page is the manual recipe the script automates.
+
 ## Build, bootstrap and start
 
 Prerequisites: Linux, Rust 1.95.0, mold, Bash, curl, jq, a native C/C++ toolchain
@@ -70,6 +103,7 @@ Bootstrap creates private mode-0600 handoff files in `$INSTALL/handoff`:
 | `reader.json` | Read only |
 | `approval.json` | Read and ingest signed approval grants; not a signing key |
 | `administrator.json` | Read, Administer, Recover for the local vault: configuration proposals, vaults, wallet enrollment, freeze/halt routes; not an admin signature |
+| `auditor.json` | Read and Audit for the local vault: event replay, audit export, webhook subscriptions |
 | `operator.json` | Local simulator mutation only; not an API approval/admin vote |
 | `trust.json`, `catalog.json` | Public trust configuration and enrolled catalog |
 
@@ -322,6 +356,37 @@ distributed signer administration, supported FROST recovery ceremony, SSO,
 release packaging or complete RFC004 setup/migration UI is claimed. Simulator
 journal limits are 20,000 commands and approximately 60 MiB; each new mutation
 replays prior commands, so this is a bounded trial, not a scalable chain store.
+
+### Testnet profile limits
+
+**Not audited; never use with real funds.** `bootstrap --network testnet`
+reads Sepolia, Solana devnet and Bitcoin signet. Fund its wallets the way the
+monitor can see:
+
+- **Ethereum Sepolia: send ETH directly** from a faucet or wallet to the
+  vault address. ETH that a contract forwards to the wallet (an internal
+  transfer) changes the balance but is not indexed, because public RPCs do
+  not trace internal calls; it opens a reconciliation-difference case. ERC-20
+  `Transfer` logs are indexed either way.
+- **Solana SPL tokens: send to the wallet's associated token account.**
+  Custody holdings, monitoring and transfers all use that one account per
+  mint. Tokens in any other token account the wallet owns are not counted;
+  moving tokens out of the associated account counts as an outflow. Move
+  tokens held elsewhere into the associated account to use them.
+- **An SPL token enrolled later is watched from the next scan.** Once its
+  admin quorum activates it, the stack adds the token's associated account
+  to the Solana watch set and records the slot it joined at in
+  `state/solana-watch.json`. Deposits after that slot reach the journal.
+  A balance the account already held shows as a reconciliation difference
+  until a signed correction posts it, so fund a new token after enrolling
+  it.
+- Provider URLs (`OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
+  `OIC_BITCOIN_SIGNET_ESPLORA_URL`) must be `https://`; plain `http://` is
+  accepted only for a node on this machine (a loopback address or
+  `localhost`).
+
+Verify: `cargo test -p oic-service-local-stack --lib` (the `live::tests`
+cover the Solana watch source and the URL check).
 
 Continue with the [independent approval client](approval-client.md),
 [network integration contracts](signer-network.md), or

@@ -286,7 +286,9 @@ pub enum SchemeId {
     /// Approval-only WebAuthn ES256 assertion over a grant-hash challenge.
     /// Signature bytes carry canonical CBOR, never a chain-native signature.
     WebAuthnEs256,
-    /// BIP-340 Schnorr over secp256k1 (Bitcoin Taproot). Named, not supported.
+    /// BIP-340 Schnorr over secp256k1 (Bitcoin Taproot key-path spends).
+    /// `oic-crypto-provider-frost-secp256k1-tr` signs it; `oic-adapter-bitcoin`
+    /// derives the BIP-341 payloads for `rawtr()` wallets.
     SchnorrBip340,
     /// secp256k1 ECDSA over a 32-byte SHA-256d digest supplied by the caller
     /// (Bitcoin SegWit v0, BIP-143). `oic-adapter-bitcoin` derives and verifies

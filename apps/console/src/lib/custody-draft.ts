@@ -13,12 +13,15 @@
 import { parseDecimalUnits } from "./amount";
 import {
   readIntent,
+  signerReady,
   type CustodyIntent,
   type LocalCatalog,
-  type LocalStatus,
+  type Holdings,
 } from "./custody-model";
 
-/** `localStorage` key of the one pending, possibly unacknowledged intent. */
+/** Prefix of the `localStorage` key (and Web Lock name) of each member's one
+ * pending, possibly unacknowledged intent; the composer appends
+ * `:<user_id>`, so members sharing a browser never block each other. */
 export const pendingStorageKey = "oic-local-custody-pending-v1";
 /** An intent the browser sent or will send, bound to the installation's
  * event verifying key and its idempotency key (the intent id). */
@@ -49,8 +52,9 @@ export function sameIntent(
 
 /** Parse a stored pending record and refuse one from another installation,
  * with a malformed idempotency key, or scoped to another institution,
- * environment, or proposer. */
-export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
+ * environment, or proposer. `proposer` is the signed-in member's user ID,
+ * so one member's pending request never resumes under another member. */
+export function readPending(raw: string, catalog: LocalCatalog, proposer: string): PendingIntent {
   const value = JSON.parse(raw) as PendingIntent;
   if (
     !value ||
@@ -66,7 +70,7 @@ export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
   if (
     value.intent.institution_id !== catalog.institution_id ||
     value.intent.environment_id !== catalog.environment_id ||
-    value.intent.proposer_credential_id !== catalog.proposer_credential_id
+    value.intent.proposer_credential_id !== proposer
   )
     throw new Error(
       "Pending request scope differs from the connected installation. Actions are paused.",
@@ -84,22 +88,38 @@ export function readPending(raw: string, catalog: LocalCatalog): PendingIntent {
  */
 export function prepareIntent(
   catalog: LocalCatalog,
-  status: LocalStatus,
+  /** The wallet's holdings from `GET wallets/{id}/balances`; token
+   * holdings are not in `GET status`. */
+  holdings: Holdings[],
   input: {
     walletId: string;
     destination: string;
     amount: string;
     fee: string;
     reference: string;
+    /** Asset to send; the wallet network's native coin when absent. */
+    assetId?: string;
   },
   existingReferences: string[],
   id: string,
   now: number,
+  proposer: string,
 ): PendingIntent {
   const wallet = catalog.wallets.find(
     (w) => w.chain_wallet_id === input.walletId && w.active,
   );
-  const asset = catalog.assets.find((a) => a.network_id === wallet?.network_id);
+  const native = catalog.assets.find(
+    (a) => a.network_id === wallet?.network_id && a.asset === "native",
+  );
+  const asset = input.assetId
+    ? catalog.assets.find(
+        (a) =>
+          a.asset_id === input.assetId &&
+          a.network_id === wallet?.network_id &&
+          a.behavior === "standard" &&
+          signerReady(catalog, a.asset_id),
+      )
+    : native;
   const destination = catalog.destinations.find(
     (d) =>
       `${d.destination_id}:${d.version}` === input.destination &&
@@ -108,6 +128,7 @@ export function prepareIntent(
   if (
     !wallet ||
     !asset ||
+    !native ||
     !destination ||
     (destination.allowed_assets.length &&
       !destination.allowed_assets.includes(asset.asset_id))
@@ -116,7 +137,8 @@ export function prepareIntent(
       "Select an active source and an enrolled destination on the same network.",
     );
   const amount = parseDecimalUnits(input.amount, asset.decimals);
-  const fee = parseDecimalUnits(input.fee, asset.decimals);
+  // Network fees are paid in the native coin, also for a token transfer.
+  const fee = parseDecimalUnits(input.fee, native.decimals);
   const max = 340282366920938463463374607431768211455n;
   if (
     amount === null ||
@@ -127,19 +149,27 @@ export function prepareIntent(
     BigInt(fee) > max
   )
     throw new Error(
-      `Enter positive exact amounts with at most ${asset.decimals} decimals, within u128. No rounding or exponents.`,
+      `Enter a positive exact amount with at most ${asset.decimals} decimals and a fee with at most ${native.decimals}, within u128. No rounding or exponents.`,
     );
-  const balance = status.balances.find(
-    (b) =>
-      b.holdings.chain_wallet_id === wallet.chain_wallet_id &&
-      b.holdings.asset_id === asset.asset_id,
-  );
+  const available = (assetId: string) => {
+    const h = holdings.find(
+      (h) => h.chain_wallet_id === wallet.chain_wallet_id && h.asset_id === assetId,
+    );
+    return h ? BigInt(h.available) : null;
+  };
+  const sending = available(asset.asset_id);
+  const fees = available(native.asset_id);
   if (
-    !balance ||
-    BigInt(amount) + BigInt(fee) > BigInt(balance.holdings.available)
+    sending === null ||
+    fees === null ||
+    (asset.asset_id === native.asset_id
+      ? BigInt(amount) + BigInt(fee) > sending
+      : BigInt(amount) > sending || BigInt(fee) > fees)
   )
     throw new Error(
-      "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first.",
+      asset.asset_id === native.asset_id
+        ? "Amount plus maximum fee exceeds observed available holdings. Refresh funding and reservations first."
+        : `The amount must fit the available ${asset.symbol} and the maximum fee the available ${native.symbol}. Refresh funding and reservations first.`,
     );
   const reference = input.reference.trim();
   if (
@@ -181,7 +211,7 @@ export function prepareIntent(
     },
     purpose: "settlement",
     external_reference: reference,
-    proposer_credential_id: catalog.proposer_credential_id,
+    proposer_credential_id: proposer,
     created_at: now,
   };
   readIntent(intent);

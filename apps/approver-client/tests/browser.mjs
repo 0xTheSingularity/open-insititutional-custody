@@ -17,7 +17,7 @@ const credential = readJson('virtual-credential.json');
 const initial = live ? undefined : readJson('initial.json'), pkg = readJson('package.json');
 const upstream = live ? readJson('endpoints.json') : undefined;
 let entries = [initial], publishApproval = false, submitted;
-let frozenTip, latestTip, paginationAttack, forwarded = 0, pages = 0, continuedPages = 0, pageLimitStops = 0, ackStatus;
+let frozenTip, latestTip, paginationAttack, forwarded = 0, pages = 0, continuedPages = 0, pageLimitStops = 0, ackStatus, logReads = 0;
 mkdirSync(artifactDir, { recursive: true });
 async function forward(url, method = 'GET', body) {
   const response = await fetch(url, { method, body, headers: {
@@ -51,6 +51,7 @@ const server = createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json'); res.end('{"accepted":true}'); return;
     }
     if (url.pathname === '/log' || url.pathname === '/witness') {
+      logReads++;
       if (paginationAttack) {
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ entries: [], tip: latestTip, more: true })); return;
@@ -105,14 +106,32 @@ try {
     privateKey: createPrivateKey({ key: credential.jwk, format: 'jwk' }).export({ type: 'pkcs8', format: 'der' }).toString('base64'),
     signCount: 0,
   } });
-  await page.goto('http://localhost:4317');
+  // A deep link with a non-HTTPS remote URL, a script URL and a malformed
+  // identity fills nothing and says so.
+  const hostile = new URLSearchParams({ log: 'http://witness.example/log', package: 'javascript:alert(1)', credential: 'two words' });
+  await page.goto(`http://localhost:4317/?${hostile}`);
+  await page.waitForFunction(() => !document.getElementById('verify').disabled);
+  assert.ok(await page.locator('#link-notice').isVisible());
+  assert.ok((await page.locator('#link-notice').innerText()).includes('Link values ignored: log, package, credential'));
+  for (const id of ['log-url', 'package-url', 'credential']) assert.equal(await page.locator(`#${id}`).inputValue(), '');
+  assert.equal(await page.locator('.banner').innerText(), 'Not audited; never use with real funds');
+  await page.screenshot({ path: join(artifactDir, `${chain}-link-rejected.png`), fullPage: true });
+  // The README's link format pre-fills the form only: no read, no approval.
+  const link = new URL('http://localhost:4317/');
+  const fields = [['log', 'log-url', '/log'], ['witness', 'witness-url', '/witness'], ['package', 'package-url', '/package'], ['gateway', 'gateway-url', '/approve']];
+  for (const [name, , path] of fields) link.searchParams.set(name, `http://localhost:4317${path}`);
+  link.searchParams.set('credential', credential.identity);
+  await page.goto(link.href);
   await page.waitForFunction(() => !document.getElementById('verify').disabled);
   assert.ok(await page.evaluate(() => window.entropyCalls > 0), 'WASM seeded from real browser CSPRNG');
+  for (const [, id, path] of fields) assert.equal(await page.locator(`#${id}`).inputValue(), `http://localhost:4317${path}`);
+  assert.equal(await page.locator('#credential').inputValue(), credential.identity);
+  assert.ok(await page.locator('#link-notice').isHidden());
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(logReads, 0, 'a deep link never verifies by itself');
+  assert.ok(await page.locator('#operation').isHidden());
+  assert.ok(await page.locator('#approve').isDisabled());
   await page.screenshot({ path: join(artifactDir, `${chain}-initial.png`), fullPage: true });
-  for (const [id, path] of [['log-url', '/log'], ['witness-url', '/witness'], ['package-url', '/package'], ['gateway-url', '/approve']]) {
-    await page.locator(`#${id}`).fill(`http://localhost:4317${path}`);
-  }
-  await page.locator('#credential').fill(credential.identity);
   // A cold live installation can have >64 certified pages already. Exercise
   // the UI's explicit bounded-resume action instead of raising/removing its cap.
   for (let attempt = 0; attempt < 128; attempt++) {
@@ -127,6 +146,10 @@ try {
   const displayed = await page.locator('#details').innerText();
   assert.ok(displayed.includes(pkg.intent.intent_id));
   assert.ok(displayed.includes(pkg.asset.symbol));
+  assert.ok(/Intent hash\s+(?:0x)?[0-9a-f]{64}\b/.test(displayed), displayed);
+  assert.ok(/Evidence age\s+\d+s at review; policy limit \d+s/.test(displayed), displayed);
+  assert.ok(/^Evidence expires in \d+ s$/.test(await page.locator('#countdown').innerText()));
+  assert.equal(await page.locator('#network').innerText(), pkg.evidence.network_id);
   assert.ok(!await page.locator('#status').innerText().then(s => s.includes('Approval recorded')));
   await page.screenshot({ path: join(artifactDir, `${chain}-verified.png`), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -162,12 +185,21 @@ try {
   assert.equal(command.authority.approve.grant.body.scope.exact_candidate.candidate_id, pkg.candidate.candidate_id);
   assert.ok((await page.locator('#status').innerText()).includes(live ? 'certificate-verified finalized log at height' : 'finalized log at height 4'));
   assert.ok((await page.locator('#details').innerText()).includes('Approvals at review'));
+  assert.ok(await page.locator('#countdown').isHidden());
   await page.screenshot({ path: join(artifactDir, `${chain}-recorded.png`), fullPage: true });
+  // Verifying again finds this credential's own finalized grant: recorded, not refused.
   await page.locator('#verify').click();
-  await page.waitForFunction(() => document.getElementById('status').dataset.state === 'blocked');
-  assert.ok(await page.locator('#operation').isHidden());
+  await page.waitForFunction(() => /Approval already recorded at height \d+/.test(document.getElementById('status').textContent)
+    || document.getElementById('status').dataset.state === 'blocked');
+  assert.equal(await page.locator('#status').getAttribute('data-state'), 'recorded', await page.locator('#status').innerText());
+  if (!live) assert.ok((await page.locator('#status').innerText()).startsWith('Approval already recorded at height 4.'));
+  assert.ok(await page.locator('#operation').isVisible());
   assert.ok(await page.locator('#approve').isDisabled());
-  await page.screenshot({ path: join(artifactDir, `${chain}-blocked.png`), fullPage: true });
+  assert.ok(await page.locator('#countdown').isHidden());
+  const reverified = await page.locator('#details').innerText();
+  assert.ok(reverified.includes(pkg.intent.intent_id) && reverified.includes('Intent hash') && !reverified.includes('Grant challenge'), reverified);
+  assert.equal(await page.locator('#network').innerText(), pkg.evidence.network_id);
+  await page.screenshot({ path: join(artifactDir, `${chain}-reverified.png`), fullPage: true });
   // Test the actual WASM public boundary, not a parallel JS implementation.
   const checks = live ? {} : await page.evaluate(async ({ initial, checkpoint, pkg, now, identity }) => {
     const { BrowserClient } = await import('./pkg/oic_approver_client.js');
@@ -196,12 +228,15 @@ try {
   paginationAttack = true;
   await page.locator('#verify').click();
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('pagination did not advance'));
+  assert.equal(await page.locator('#status').getAttribute('data-state'), 'blocked');
   assert.ok(await page.locator('#operation').isHidden());
   assert.ok(await page.locator('#approve').isDisabled());
+  await page.screenshot({ path: join(artifactDir, `${chain}-blocked.png`), fullPage: true });
   assert.deepEqual(errors, []);
   const evidence = { chain, browser: browser.version(), realWasm: true, realBrowserEntropy: true, virtualWebAuthn: true, gatewayAckDidNotConfirm: true,
     realSimplex: live, actualHttpResponses: live ? forwarded : 0, verifiedPages: pages, continuedPages, pageLimitStops, noProgressPaginationRejected: true,
-    nativeExecutorAccepted: true, verifiedFinalizationConfirmed: true, ...checks, errors };
+    nativeExecutorAccepted: true, verifiedFinalizationConfirmed: true, deepLinkPrefillOnly: true, hostileLinkRejected: true,
+    reverifyShowsRecorded: true, ...checks, errors };
   writeFileSync(join(artifactDir, `${chain}-evidence.json`), JSON.stringify(evidence, null, 2));
   console.log(JSON.stringify(evidence));
 } catch (error) {

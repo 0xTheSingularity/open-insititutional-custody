@@ -177,7 +177,7 @@ async fn run_demo(check: bool) -> Result<()> {
     let stack = Stack::open(&state, false, false).map_err(|e| anyhow!("stack open failed: {e}"))?;
 
     // Fail-closed dev guard (see guard_dev_only).
-    let catalog = stack.catalog();
+    let catalog = stack.catalog().map_err(|e| anyhow!("catalog failed: {e}"))?;
     guard_dev_only(&catalog)?;
 
     // Serve the stack router on an ephemeral loopback port in a background task

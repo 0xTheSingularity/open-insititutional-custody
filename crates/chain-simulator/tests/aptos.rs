@@ -244,7 +244,7 @@ fn lying_source_is_scoped_and_honest_source_refuses_to_lie() {
     let (_, s) = build_and_sign(&sim, &clock, &transfer(&sim, &sk, [0x42; 32], APT), &sk, "cand-1");
     let h = parse_tx_id(&s.chain_tx_id).unwrap();
     let liar = EvidenceSourceId::unchecked("liar");
-    let fake = TxLookup::Committed(TxObservation { version: 1, block_hash: Bytes(vec![7; 32]), success: true, gas_used: 1, gas_unit_price: 1 });
+    let fake = TxLookup::Committed(TxObservation { version: 1, block_hash: Bytes(vec![7; 32]), success: true, gas_used: 1, gas_unit_price: 1, storage_refund: 0 });
     assert!(sim.set_lie(&EvidenceSourceId::unchecked(SOURCE_ID), h, fake.clone()).is_err());
     sim.set_lie(&liar, h, fake).unwrap();
     let q = AptosEvidenceQuery::latest().tx(h);

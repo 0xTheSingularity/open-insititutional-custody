@@ -1,0 +1,35 @@
+[package]
+name = "oic-crypto-provider-frost-secp256k1-tr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FROST(secp256k1, SHA-256) t-of-n threshold crypto provider with BIP340 signatures and the BIP341 key-path tweak (Bitcoin Taproot), over frost-secp256k1-tr (RFC 0001 §6). Not audited; never use with real funds."
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+oic-crypto-provider = { workspace = true }
+oic-at-rest = { workspace = true }
+oic-webauthn = { workspace = true }
+oic-one-time-state-ledger = { path = "../one-time-state-ledger" }
+frost-secp256k1-tr = { workspace = true }
+frost-core = { workspace = true }
+k256 = { workspace = true, features = ["schnorr"] }
+ed25519-dalek = { workspace = true }
+rand_core = { workspace = true }
+chacha20poly1305 = { workspace = true }
+# Sealing user deals to validator identity keys, which are Ed25519.
+curve25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+oic-adapter-api = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+bitcoin = { workspace = true }
+bitcoinconsensus = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }
+hex = { workspace = true }

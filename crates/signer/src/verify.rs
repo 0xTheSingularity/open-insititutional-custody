@@ -61,7 +61,8 @@ impl Signer {
     /// `issued_at` only; expiry is never extended).
     pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, want: &ReceiptBinding<'_>, now: UnixSeconds) -> OicResult<()> {
         let rb = &r.body;
-        ensure(r.authority_key_id == self.roots.authority_key_id, || {
+        let roots = self.roots();
+        ensure(r.authority_key_id == roots.authority_key_id, || {
             OicError::invalid_signature(format!("receipt issued by authority key {} which is not the enrolled authority key", r.authority_key_id))
         })?;
         // A receipt over a different envelope body is a signature that does not
@@ -71,7 +72,7 @@ impl Signer {
         })?;
         let effective_now = if rb.issued_at > now {
             ensure(
-                rb.issued_at.0 <= now.0.saturating_add(self.roots.max_clock_skew_seconds),
+                rb.issued_at.0 <= now.0.saturating_add(roots.max_clock_skew_seconds),
                 scope("receipt issued in the future beyond the permitted clock skew"),
             )?;
             rb.issued_at
@@ -80,7 +81,7 @@ impl Signer {
         };
         verify_receipt(
             r,
-            &self.roots.authority_pubkey,
+            &roots.authority_pubkey,
             &ReceiptExpectation {
                 kind: want.kind,
                 envelope_body_hash: want.envelope_body_hash,
@@ -118,7 +119,8 @@ impl Signer {
         if self.finalized.is_some() {
             return Err(OicError::new(ErrorCode::SessionRejected, "D2 signer requires locally finalized authorization, not a D1 receipt"));
         }
-        self.verify_body(&env.body, m, now, &self.roots.approvers, |derived| {
+        let roots = self.roots();
+        self.verify_body(&env.body, m, now, &roots.approvers, |derived| {
             let b = &env.body;
             self.check_receipt(
                 &env.authorization_state_receipt,
@@ -156,8 +158,19 @@ impl Signer {
             scope("envelope is for another institution or environment"),
         )?;
         ensure(b.key_id == m.key.key_id && b.key_epoch == m.key.key_epoch, scope("envelope key id/epoch does not match the key descriptor"))?;
-        let loaded = self.keys.lock().get(&b.key_id).cloned();
+        let (loaded, has_users) = {
+            let keys = self.keys.lock();
+            (keys.get(&b.key_id).cloned(), keys.values().any(|d| user_key_network(d).as_ref() == Some(&b.key_id)))
+        };
         let loaded = loaded.ok_or_else(|| OicError::scope(format!("key {} is not loaded in this signer", b.key_id)))?;
+        // A network key whose user key is loaded here signs only for that
+        // user key, with the user party: a signature under X_net on z' is one
+        // under X_u on a digest the user computes (ECDSA findings, section
+        // 5.2). Network-owned funds use a separate key.
+        ensure(
+            !has_users,
+            code(ErrorCode::ScopeMismatch, "the key is the network key of a loaded user key; validators alone never sign under it"),
+        )?;
         ensure(loaded == m.key, scope("key descriptor differs from the descriptor loaded in this signer"))?;
         ensure(b.participant_set.contains(&id.participant_id), scope("this signer is not in the envelope participant set"))?;
         let distinct: BTreeSet<&ParticipantId> = b.participant_set.iter().collect();
@@ -179,8 +192,9 @@ impl Signer {
         ensure(validators.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
 
         // ---- 1 to 7. The checks an independent verifier also runs -------------
+        let roots = self.roots();
         let Derived { verified, decision, approvers, intent_hash: ih } =
-            derive((&id.institution_id, &id.environment_id), &self.roots, &self.adapters, b, m, now, enrolled)?;
+            derive((&id.institution_id, &id.environment_id), &roots, &self.adapters, b, m, now, enrolled)?;
         let rule_id = match &decision {
             Decision::Allow { rule_id } => rule_id.clone(),
             Decision::RequireApprovals { required, satisfied, .. } => {

@@ -9,7 +9,7 @@
 //! any pending backup recovery, and a primary rotation held for its delay
 //! with its dealt share) is as important as the network share: losing it loses rotated
 //! users, and an old copy re-enables a retired user share. Turn persistence
-//! on with [`FrostEd25519Provider::with_user_state`]; from then on every
+//! on with [`FrostProvider::with_user_state`]; from then on every
 //! change to that state is written to one sealed file before the call that
 //! made it returns, and a restarted provider reloads it.
 //!
@@ -22,23 +22,22 @@
 //! load below the mark is refused, so restoring an older copy is detected.
 
 use crate::user_share::{AgentState, BackupState, EscrowState, PendingRotation, UserRecord};
-use crate::{FrostEd25519Provider, frost_err};
+use crate::suite::{USER_STATE_FORMAT, USER_STATE_PURPOSE};
+use crate::FrostProvider;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
 use oic_crypto_provider::*;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::ExternalHighWater;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Purpose label authenticated with every sealed per-user state file.
-pub const USER_STATE_PURPOSE: &str = "OIC/AT_REST/frost-ed25519-user-state/v1";
-/// Format tag inside the sealed per-user state plaintext.
-pub const USER_STATE_FORMAT: &str = "oic-frost-ed25519-user-state/v2";
 
 pub(crate) type Users = BTreeMap<(KeyId, RootId), UserRecord>;
 
@@ -163,7 +162,7 @@ impl UserStateFile {
         for u in &stored.users {
             let mut retired = BTreeSet::new();
             for p in &u.retired {
-                retired.insert(<[u8; 32]>::try_from(p.as_slice()).map_err(|_| recovery("retired point is not 32 bytes"))?);
+                retired.insert(crate::suite::PointBytes::try_from(p.as_slice()).map_err(|_| recovery("retired point has the wrong length"))?);
             }
             let escrow = match &u.escrow {
                 None => None,
@@ -262,6 +261,16 @@ impl UserStateFile {
     }
 }
 
+/// Per-user state needs a private (0600) file, so off Unix (for example
+/// wasm32, where the super wallet device links this crate but never stores
+/// state) the write refuses instead of creating a readable file.
+/// Verify: cargo build -p oic-super-wallet-device --target wasm32-unknown-unknown
+#[cfg(not(unix))]
+fn write_atomically(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "per-user state files need a Unix file system"))
+}
+
+#[cfg(unix)]
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -276,12 +285,12 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-impl FrostEd25519Provider {
+impl FrostProvider {
     /// Seal this validator's per-user state at `path` under `key`, fenced
     /// by `high_water`, and reload what an earlier instance sealed there.
     ///
-    /// Use: call it once, right after [`FrostEd25519Provider::new`] and
-    /// before [`FrostEd25519Provider::register_user`] or any other per-user
+    /// Use: call it once, right after [`FrostProvider::new`] and
+    /// before [`FrostProvider::register_user`] or any other per-user
     /// call; load the network share with `CryptoProvider::load_share` as
     /// before (the network share has its own sealing). Keep `key` apart from
     /// every signing key (load it with `oic_at_rest::AtRestKey::load`), and
@@ -294,8 +303,8 @@ impl FrostEd25519Provider {
     /// revocation, escrow enrollments, withdrawals, requests, cancellations
     /// and completions, backup enrollments, requests, cancellations and
     /// completions, committee changes
-    /// ([`FrostEd25519Provider::reshare_receive`]) and
-    /// [`FrostEd25519Provider::erase_key`] are written before they return,
+    /// ([`FrostProvider::reshare_receive`]) and
+    /// [`FrostProvider::erase_key`] are written before they return,
     /// each at a sequence one higher than the last, and the mark is raised
     /// to it; a write failure leaves memory unchanged and returns
     /// `RecoveryRequired`.
@@ -348,18 +357,18 @@ impl FrostEd25519Provider {
         Ok(out)
     }
 
-    /// The address key `X_u` of a registered user, for
+    /// The key the chain sees for a registered user (see
+    /// `UserKeyView::address_public_key`), for
     /// `CryptoProvider::user_address_key`.
     pub(crate) fn registered_address_key(&self, network_key_id: &KeyId, user: &UserKeyId) -> OicResult<PublicKey> {
-        if user.scheme != SchemeId::Ed25519Pure {
-            return Err(OicError::unsupported(format!("{} holds only Ed25519Pure user keys", crate::BACKEND_ID)));
+        if user.scheme != crate::suite::SCHEME {
+            return Err(OicError::unsupported(format!("{} holds only {:?} user keys", crate::BACKEND_ID, crate::suite::SCHEME)));
         }
         let users = self.users.lock();
         let rec = users
             .get(&(network_key_id.clone(), user.root_id))
             .ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("root {} is not registered under {network_key_id}", user.root_id)))?;
-        let key = rec.view.address_public_key();
-        frost_ed25519::VerifyingKey::deserialize(key.bytes.as_slice()).map_err(|e| frost_err("address key", e))?;
-        Ok(key)
+        crate::suite::point_from_bytes(rec.view.address_key.as_slice())?;
+        Ok(rec.view.address_public_key())
     }
 }

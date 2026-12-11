@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CHECKPOINT_STALE_SECONDS,
+  balanceFor,
   checkpointView,
   readCatalog,
   readIntentRecord,
@@ -15,8 +15,10 @@ import {
   matchesQuery,
   needsApproval,
   readStatus,
+  readWalletBalances,
   requiredApprovals,
 } from "../src/lib/custody-model";
+import { defaultFreshness } from "../src/lib/freshness";
 import {
   prepareIntent,
   readPending,
@@ -140,11 +142,11 @@ function fixture() {
     ],
     checkpoints: [],
   });
-  return { catalog, status };
+  return { catalog, status, holdings: status.balances.flatMap((b) => (b.holdings ? [b.holdings] : [])) };
 }
 
 test("local native requests preserve exact quantities, source/version binding and available exposure", () => {
-  const { catalog, status } = fixture();
+  const { catalog, status, holdings } = fixture();
   const input = {
     walletId: "evm-wallet",
     destination: "evm-payee:7",
@@ -155,11 +157,12 @@ test("local native requests preserve exact quantities, source/version binding an
   const prepare = (changes = {}) =>
     prepareIntent(
       catalog,
-      status,
+      holdings,
       { ...input, ...changes },
       [],
       "intent-42",
       1792550000,
+      "user-member-1",
     );
   const pending = prepare();
   assert.equal(
@@ -184,11 +187,12 @@ test("local native requests preserve exact quantities, source/version binding an
     () =>
       prepareIntent(
         catalog,
-        status,
+        holdings,
         input,
         ["invoice-42"],
         "intent-43",
         1792550000,
+        "user-member-1",
       ),
     /already exists/,
   );
@@ -205,11 +209,56 @@ test("local native requests preserve exact quantities, source/version binding an
   assert.equal(sol.intent.constraints.max_network_fee_base_units, "20000");
 });
 
-test("retained intent identity survives JSON reload and fails closed on changed installation or request", () => {
+test("token transfer: amount in token decimals, fee in the native coin, each against its own balance", () => {
   const { catalog, status } = fixture();
+  catalog.assets.push(
+    { asset_id: "meme", network_id: "sol-test", asset: { spl_token: { mint: "0x" + "4d".repeat(32), token_program: "0x" + "06".repeat(32) } }, decimals: 6, symbol: "MEME", behavior: "standard" },
+    { asset_id: "hooked", network_id: "sol-test", asset: { spl_token: { mint: "0x" + "4e".repeat(32), token_program: "0x" + "07".repeat(32) } }, decimals: 6, symbol: "HOOK", behavior: "nonstandard" },
+  );
+  catalog.destinations.find((d) => d.destination_id === "sol-payee")!.allowed_assets = ["sol", "meme"];
+  // Token holdings come from `GET wallets/{id}/balances`: the stack's
+  // `GET status` lists only its provisioned native coins.
+  const sol = status.balances[1].holdings;
+  const reply = { chain_wallet_id: "sol-wallet", balances: [sol, { ...sol, asset_id: "meme", settled: "2500000", available: "2500000" }], cursor: null };
+  const { balances: holdings } = readWalletBalances(reply);
+  assert.throws(() => readWalletBalances({ ...reply, balances: [{ ...sol, chain_wallet_id: "evm-wallet" }] }), "a holding for another wallet is refused");
+  assert.throws(() => prepareIntent(catalog, status.balances.flatMap((b) => (b.holdings ? [b.holdings] : [])), { walletId: "sol-wallet", destination: "sol-payee:2", amount: "1", fee: "0.00002", reference: "Meme-0", assetId: "meme" }, [], "intent-0", 1792550000, "user-member-1"), /available MEME/, "status alone has no token holdings");
+  const prepare = (changes = {}) =>
+    prepareIntent(
+      catalog,
+      holdings,
+      { walletId: "sol-wallet", destination: "sol-payee:2", amount: "2.5", fee: "0.000020001", reference: "Meme-1", assetId: "meme", ...changes },
+      [],
+      "intent-meme",
+      1792550000,
+      "user-member-1",
+    );
+  // The stack's signers load the token list at start: until a restart puts
+  // MEME in it, MEME cannot be sent; native coins still can.
+  catalog.signer_assets = catalog.assets.filter((a) => a.asset_id !== "meme").map((a) => a.asset_id);
+  assert.throws(() => prepare(), /Select an active source/, "a token the signers have not loaded is refused");
+  assert.equal(prepare({ assetId: undefined, amount: "0.5" }).intent.operation.asset_transfer.asset_id, "sol");
+  catalog.signer_assets.push("meme");
+  const sent = prepare();
+  assert.equal(sent.intent.operation.asset_transfer.asset_id, "meme");
+  assert.equal(sent.intent.operation.asset_transfer.amount_base_units, "2500000");
+  // Nine native decimals, which a token-decimals parse (six) would refuse.
+  assert.equal(sent.intent.constraints.max_network_fee_base_units, "20001");
+  assert.throws(() => prepare({ amount: "2.500001" }), /available MEME/);
+  // The whole SOL balance as fee still fits: the token amount does not draw on it.
+  assert.equal(prepare({ fee: "1" }).intent.constraints.max_network_fee_base_units, "1000000000");
+  assert.throws(() => prepare({ fee: "1.000000001" }), /available DEV-SOL/);
+  assert.throws(() => prepare({ amount: "0.0000001" }), /6 decimals/);
+  assert.throws(() => prepare({ assetId: "hooked" }), /Select an active source/);
+  catalog.destinations.find((d) => d.destination_id === "sol-payee")!.allowed_assets = ["sol"];
+  assert.throws(() => prepare(), /Select an active source/);
+});
+
+test("retained intent identity survives JSON reload and fails closed on changed installation or request", () => {
+  const { catalog, status, holdings } = fixture();
   const pending = prepareIntent(
     catalog,
-    status,
+    holdings,
     {
       walletId: "sol-wallet",
       destination: "sol-payee:2",
@@ -220,8 +269,9 @@ test("retained intent identity survives JSON reload and fails closed on changed 
     [],
     "intent-42",
     1792550000,
+    "user-member-1",
   );
-  const recovered = readPending(JSON.stringify(pending), catalog);
+  const recovered = readPending(JSON.stringify(pending), catalog, "user-member-1");
   assert.deepEqual(recovered, pending);
   assert.equal(sameIntent(pending.intent, recovered.intent), true);
   const changed = structuredClone(recovered.intent);
@@ -232,7 +282,7 @@ test("retained intent identity survives JSON reload and fails closed on changed 
       readPending(JSON.stringify(pending), {
         ...catalog,
         event_verifying_key: "cd".repeat(32),
-      }),
+      }, "user-member-1"),
     /another installation/,
   );
   assert.throws(
@@ -243,14 +293,15 @@ test("retained intent identity survives JSON reload and fails closed on changed 
           intent: { ...pending.intent, proposer_credential_id: "someone-else" },
         }),
         catalog,
+        "user-member-1",
       ),
     /scope/,
   );
-  assert.throws(() => readPending("{partial", catalog));
+  assert.throws(() => readPending("{partial", catalog, "user-member-1"));
 });
 
 test("read models reject rounded sequences, invalid holdings, unsupported lifecycles and mismatched candidate identity", () => {
-  const { catalog, status } = fixture();
+  const { catalog, status, holdings } = fixture();
   for (const value of [
     "01",
     "-1",
@@ -258,14 +309,14 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     "340282366920938463463374607431768211456",
   ]) {
     const bad = structuredClone(status);
-    bad.balances[0].holdings.settled = value;
+    bad.balances[0].holdings!.settled = value;
     assert.throws(() => readStatus(bad));
   }
   const unsafe = structuredClone(status);
-  unsafe.balances[0].holdings.as_of_sequence = 9007199254740992;
+  unsafe.balances[0].holdings!.as_of_sequence = 9007199254740992;
   assert.throws(() => readStatus(unsafe));
   const wrongAvailable = structuredClone(status);
-  wrongAvailable.balances[0].holdings.available = "2000000000000000000";
+  wrongAvailable.balances[0].holdings!.available = "2000000000000000000";
   assert.throws(() => readStatus(wrongAvailable));
   assert.throws(() => readCatalog({ ...catalog, environment_id: "prod" }));
   assert.throws(() =>
@@ -298,7 +349,7 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
   );
   const pending = prepareIntent(
     catalog,
-    status,
+    holdings,
     {
       walletId: "evm-wallet",
       destination: "evm-payee:7",
@@ -309,6 +360,7 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     [],
     "intent-42",
     1792550000,
+    "user-member-1",
   );
   const record = {
     intent: pending.intent,
@@ -358,6 +410,15 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
     requiredApprovals(withRules([rule(["other-vault"], 5), rule([], 2), rule([], 3)])),
     2,
   );
+  // Approval tiers: a rule with no base approvals still queues a transfer
+  // whose amount is above a tier, and only strictly above it.
+  const amountOf = BigInt(record.intent.operation.asset_transfer.amount_base_units);
+  const tiered = (above: bigint) =>
+    withRules([{ ...rule([], 0), approval_tiers: [{ above_base_units: String(above), required_approvals: 2 }] }]);
+  assert.equal(requiredApprovals(tiered(amountOf - 1n)), 2);
+  assert.equal(needsApproval(tiered(amountOf - 1n), "AWAITING_APPROVAL"), true);
+  assert.equal(requiredApprovals(tiered(amountOf)), 0, "at the threshold the base count applies");
+  assert.equal(needsApproval(tiered(amountOf), "AWAITING_APPROVAL"), false);
   // Approval queue: before dispatch, unissued, and a rule that requires
   // approvals. The local grant count is shown, never used to hide a transfer.
   const two = withRules([rule([], 2)]);
@@ -453,13 +514,33 @@ test("reconciliation is shown as a current match only while the checkpoint is fr
   const now = 10_000;
   const fresh = status(checkpoint(now - 10)).checkpoints[0].body;
   assert.equal(checkpointView(fresh, now).tone, "success");
-  const stale = status(checkpoint(now - CHECKPOINT_STALE_SECONDS - 1)).checkpoints[0].body;
+  const stale = status(checkpoint(now - defaultFreshness.defaults.checkpoint - 1)).checkpoints[0].body;
   assert.equal(checkpointView(stale, now).tone, "attention");
   assert.match(checkpointView(stale, now).label, /stale/);
+  // The saved freshness policy sets the threshold: 300 s old is stale by
+  // default (120 s) but current under a 600 s checkpoint policy.
+  const relaxed = {
+    ...defaultFreshness,
+    defaults: { ...defaultFreshness.defaults, checkpoint: 600 },
+  };
+  const older = status(checkpoint(now - 300)).checkpoints[0].body;
+  assert.equal(checkpointView(older, now).tone, "attention");
+  assert.equal(checkpointView(older, now, relaxed).tone, "success");
   const mismatch = status(checkpoint(now - 10, "4")).checkpoints[0].body;
   assert.equal(checkpointView(mismatch, now).tone, "danger");
   // A checkpoint without its timestamp is not accepted at all.
   const undated = checkpoint(now) as { body: Record<string, unknown> };
   delete undated.body.at;
   assert.throws(() => status(undated));
+});
+
+// Codex finding on PR #83: a live network lists the provisioned wallet and
+// wallets enrolled later; a refused row matches only its own wallet.
+test("balanceFor finds a refused row by its own wallet, not another wallet on the network", () => {
+  const head = { height: 1, hash: "00", commitment: "finalized" };
+  const row = (chain_wallet_id: string) => ({ chain: "solana" as const, head, holdings: null, chain_wallet_id, network_id: "solana-devnet", asset_id: "sol", error: "refused" });
+  const status = { balances: [row("ops"), row("user")], checkpoints: [] } as unknown as Parameters<typeof balanceFor>[0];
+  assert.equal(balanceFor(status, { chain_wallet_id: "user", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "user");
+  assert.equal(balanceFor(status, { chain_wallet_id: "ops", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "ops");
+  assert.equal(balanceFor(status, { chain_wallet_id: "other", network_id: "solana-devnet" }, "sol"), undefined);
 });

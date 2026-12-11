@@ -11,13 +11,23 @@ import { Buffer } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {
   AuthError,
+  audit,
   authenticate,
   requireCapability,
+  stepUp,
   vaultAllowed,
   type Principal,
 } from "./auth";
 import { consoleRequestAllowed } from "./boundary";
+import { handleCustodyAdmin, isCustodyAdminPath } from "./custody-admin";
 import { openStore } from "./store";
+import {
+  authorizeSuperWallet,
+  isSuperWalletPath,
+  superWalletFailure,
+  superWalletStepUp,
+  superWalletUpstream,
+} from "./super-wallet-server";
 
 const MAX_BODY = 1024 * 1024;
 const TIMEOUT_MS = 30000;
@@ -37,10 +47,14 @@ function failure(status: number, error: string, outcomeUnknown = false) {
 // Keep this list narrower than the backend: no approval grant ingestion,
 // simulator controls, administrative updates, or caller-selected upstream URL.
 function upstreamPath(path: string, method: string): string | null {
+  if (isSuperWalletPath(path)) return superWalletUpstream(path, method);
   if (method === "GET" && path === "catalog") return "/local/v1/catalog";
   if (method === "GET" && path === "status") return "/local/v1/status";
   if (method === "GET" && path === "intents") return "/local/v1/intents";
+  if (method === "GET" && path === "assets") return "/v1/assets";
   if (method === "POST" && path === "intents") return "/v1/intents";
+  if (method === "POST" && path === "approval-credentials/retirements")
+    return "/v1/approval-credentials/retirements";
   if (method === "GET" && ["events", "export"].includes(path)) {
     return `/v1/${path}`;
   }
@@ -63,7 +77,7 @@ function upstreamPath(path: string, method: string): string | null {
     (resource === "operations" &&
       ((method === "GET" && (!action || action === "evidence")) ||
         (method === "POST" && action === "refresh"))) ||
-    (resource === "wallets" && method === "GET" && action === "balances");
+    (resource === "wallets" && method === "GET" && (action === "balances" || action === "chain-balances"));
   if (!allowed) return null;
   return `/v1/${resource}/${encodeURIComponent(id)}${action ? `/${action}` : ""}`;
 }
@@ -167,7 +181,7 @@ function safeJson(text: string): unknown {
   return value;
 }
 
-type Wallet = { chain_wallet_id: string; vault_id: string };
+type Wallet = { chain_wallet_id: string; vault_id: string; network_id: string };
 
 /**
  * Narrow a read response to the person's vaults. Returns the original bytes
@@ -186,6 +200,8 @@ async function scopeResponse(
     throw new AuthError(403, "This record belongs to a vault outside your scope.");
   };
   const [resource, , action] = path.split("/");
+  // The asset registry is institution-wide display data, like token symbols.
+  if (path === "assets") return text;
   if (path === "events" || path === "export")
     throw new AuthError(
       403,
@@ -209,12 +225,22 @@ async function scopeResponse(
   }
   if (path === "status") {
     const value = safeJson(text) as {
-      balances: { holdings: { chain_wallet_id: string } }[];
+      balances: { holdings: { chain_wallet_id: string } | null; network_id?: string }[];
       checkpoints: { body: { balances: { chain_wallet_id: string }[] } }[];
     };
+    // A refused row has no holdings and names only its network, so it is
+    // kept only when every wallet on that network is in scope.
+    const scopedNetwork = (network: string | undefined) =>
+      network !== undefined &&
+      catalog.wallets.some((w) => w.network_id === network) &&
+      catalog.wallets
+        .filter((w) => w.network_id === network)
+        .every((w) => wallets.has(w.chain_wallet_id));
     return JSON.stringify({
       ...value,
-      balances: value.balances.filter((b) => wallets.has(b.holdings.chain_wallet_id)),
+      balances: value.balances.filter((b) =>
+        b.holdings ? wallets.has(b.holdings.chain_wallet_id) : scopedNetwork(b.network_id),
+      ),
       checkpoints: value.checkpoints.filter((c) =>
         c.body.balances.every((b) => wallets.has(b.chain_wallet_id)),
       ),
@@ -281,7 +307,8 @@ async function familyAllowed(
  * when `OIC_CONSOLE_CUSTODY_READ_TOKEN` is set; create, submit and cancel use
  * the operator bearer and need `transfer.propose`; refresh needs
  * `operation.refresh`; events and export need `evidence.export` and
- * unrestricted vault scope. It is unavailable in hosted samples and never
+ * unrestricted vault scope; super wallet routes are checked by
+ * `super-wallet-server.ts`. It is unavailable in hosted samples and never
  * forwards approval grants, simulator controls or administrative updates.
  * Tests: `tests/custody.test.ts`.
  */
@@ -299,6 +326,10 @@ export async function handleCustody(
   const prefix = "/custody-api/v1/";
   if (!url.pathname.startsWith(prefix)) return failure(404, "Route not found.");
   const path = url.pathname.slice(prefix.length);
+  if (isCustodyAdminPath(path)) {
+    if (url.search) return failure(400, "Invalid custody query parameters.");
+    return handleCustodyAdmin(request, path, env);
+  }
   const upstream = upstreamPath(path, request.method);
   if (!upstream)
     return failure(404, "Custody route or action is not available.");
@@ -320,15 +351,18 @@ export async function handleCustody(
   try {
     db = openStore(env.OIC_CONSOLE_STATE_DIR);
     principal = authenticate(db, request);
-    requireCapability(
+    if (isSuperWalletPath(path)) authorizeSuperWallet(principal, path, request.method);
+    else requireCapability(
       principal,
       !mutation
         ? path === "events" || path === "export"
           ? "evidence.export"
           : "funds.read"
-        : action === "refresh"
-          ? "operation.refresh"
-          : "transfer.propose",
+        : path === "approval-credentials/retirements"
+          ? "people.manage"
+          : action === "refresh"
+            ? "operation.refresh"
+            : "transfer.propose",
     );
   } catch (error) {
     if (error instanceof AuthError) return failure(error.status, error.message);
@@ -339,7 +373,8 @@ export async function handleCustody(
 
   const headers: Record<string, string> = {
     Accept: "application/json",
-    Authorization: `Bearer ${mutation ? config.write : config.read}`,
+    // The device relay's session poll needs the operator bearer's `submit`.
+    Authorization: `Bearer ${mutation || /^users\/[0-9a-f]{64}\/sessions$/.test(path) ? config.write : config.read}`,
   };
   let body: string | undefined;
   if (mutation) {
@@ -380,27 +415,50 @@ export async function handleCustody(
           reader.releaseLock();
         }
       }
-      if (size) {
-        if (path !== "intents") {
+      if (path === "approval-credentials/retirements") {
+        // Only `{ person_id, reason }` for a console member who is offboarded
+        // goes upstream; the bridge rebuilds the body from those two fields.
+        const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as {
+          person_id?: unknown;
+          reason?: unknown;
+        };
+        if (typeof value.person_id !== "string" || typeof value.reason !== "string" || !value.reason.trim())
+          return failure(400, "Name the person_id and a reason.");
+        let person: { status: string } | undefined;
+        const people = openStore(env.OIC_CONSOLE_STATE_DIR);
+        try {
+          person = people.prepare("SELECT status FROM users WHERE user_id = ?").get(value.person_id) as { status: string } | undefined;
+        } finally {
+          people.close();
+        }
+        if (person?.status !== "disabled")
+          return failure(409, "Offboard the person in the console before retiring their approval key.");
+        body = JSON.stringify({ person_id: value.person_id, reason: value.reason.trim() });
+        headers["Content-Type"] = "application/json";
+      } else if (size) {
+        if (path !== "intents" && !isSuperWalletPath(path)) {
           return failure(400, "This custody action does not accept a body.");
         }
         body = new TextDecoder("utf-8", { fatal: true }).decode(
           Buffer.concat(chunks),
         );
         const value: unknown = JSON.parse(body);
-        if (
-          value === null ||
-          typeof value !== "object" ||
-          Array.isArray(value)
-        ) {
-          return failure(400, "An intent JSON object is required.");
+        // Super wallet bodies are not intents (a session answer may be the
+        // JSON string "aborted"); their routes need every vault already.
+        if (!isSuperWalletPath(path)) {
+          if (value === null || typeof value !== "object" || Array.isArray(value))
+            return failure(400, "An intent JSON object is required.");
+          const vault = (value as { vault_id?: unknown }).vault_id;
+          if (
+            !principal.vaults.includes("*") &&
+            (typeof vault !== "string" || !vaultAllowed(principal, vault))
+          )
+            return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
+          // The intent names the signed-in member as proposer, so the custody
+          // authority refuses that member's own approval of it.
+          if ((value as { proposer_credential_id?: unknown }).proposer_credential_id !== principal.user_id)
+            return failure(403, "An intent must name you as its proposer. No intent was created.");
         }
-        const vault = (value as { vault_id?: unknown }).vault_id;
-        if (
-          !principal.vaults.includes("*") &&
-          (typeof vault !== "string" || !vaultAllowed(principal, vault))
-        )
-          return failure(403, "You cannot propose from a vault outside your scope. No intent was created.");
         headers["Content-Type"] = "application/json";
       } else if (path === "intents") {
         return failure(400, "An intent JSON object is required.");
@@ -411,9 +469,41 @@ export async function handleCustody(
         "The custody request body could not be read as JSON.",
       );
     }
+    // Escrow withdrawal and network delegation are permanent: check the
+    // person's passkey step-up for this user and action, record it, and
+    // forward the body without it. A refused step-up sends nothing.
+    const stepUpFor = superWalletStepUp(path, request.method);
+    if (stepUpFor) {
+      const value: unknown = body ? JSON.parse(body) : null;
+      const { step_up, ...rest } = (
+        value && typeof value === "object" && !Array.isArray(value) ? value : {}
+      ) as Record<string, unknown>;
+      if (!step_up)
+        return failure(403, "This permanent change needs a fresh passkey step-up. Nothing was sent.");
+      let checked: DatabaseSync | undefined;
+      try {
+        checked = openStore(env.OIC_CONSOLE_STATE_DIR);
+        checked.exec("BEGIN IMMEDIATE");
+        try {
+          stepUp(checked, principal, stepUpFor, step_up, env);
+          audit(checked, principal.username, "superwallet.step_up", stepUpFor, "passkey step-up");
+          checked.exec("COMMIT");
+        } catch (error) {
+          checked.exec("ROLLBACK");
+          throw error;
+        }
+      } catch (error) {
+        if (error instanceof AuthError) return failure(error.status, `${error.message} Nothing was sent.`);
+        return failure(500, "Console identity storage is unavailable. Nothing was sent.");
+      } finally {
+        checked?.close();
+      }
+      body = JSON.stringify(rest);
+      headers["Content-Type"] = "application/json";
+    }
     // Submit, cancel and refresh act on an existing record: check its vault
     // with the read bearer before forwarding the mutation.
-    if (path !== "intents" && !principal.vaults.includes("*")) {
+    if (path !== "intents" && path !== "approval-credentials/retirements" && !principal.vaults.includes("*")) {
       try {
         const [resource, encoded] = path.split("/");
         const id = decodeURIComponent(encoded);
@@ -431,6 +521,28 @@ export async function handleCustody(
       } catch {
         return failure(502, "Scope could not be checked against the custody service. Nothing was sent.");
       }
+    }
+  }
+
+  // Record every forwarded proposal, submission, cancellation and refresh
+  // in the console audit log before it is sent, so an unknown outcome is
+  // still on record. The custody event log records what the authority did.
+  if (mutation) {
+    let audited: DatabaseSync | undefined;
+    try {
+      audited = openStore(env.OIC_CONSOLE_STATE_DIR);
+      const intentId = path === "intents" && body ? String((JSON.parse(body) as { intent_id?: unknown }).intent_id ?? "") : "";
+      audit(
+        audited,
+        principal.username,
+        path === "intents" ? "custody.intent_propose" : `custody.${path.split("/")[0]}_${action}`,
+        path === "intents" ? intentId : decodeURIComponent(path.split("/")[1] ?? ""),
+        "sent to the custody service",
+      );
+    } catch {
+      return failure(500, "Console audit storage is unavailable. Nothing was sent.");
+    } finally {
+      audited?.close();
     }
   }
 
@@ -454,6 +566,7 @@ export async function handleCustody(
       );
     }
     if (!response.ok) {
+      if (isSuperWalletPath(path)) return await superWalletFailure(response, mutation);
       // A mutation refused with a known definitive error code did not happen:
       // report the backend's {code, detail} envelope (sanitized) instead of
       // the unknown-outcome message. Any other failure — ISSUANCE_UNCERTAIN,

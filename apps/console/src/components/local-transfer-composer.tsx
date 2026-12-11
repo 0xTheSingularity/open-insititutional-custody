@@ -23,9 +23,13 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Amount } from "@/components/amount";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  assetIdentity,
   readIntentIds,
   readIntentRecord,
+  readWalletBalances,
+  signerReady,
   type CustodyIntentRecord,
+  type Holdings,
   type LocalCatalog,
   type LocalStatus,
 } from "@/lib/custody-model";
@@ -45,21 +49,79 @@ import {
  * `records` supplies existing references so duplicates are refused.
  */
 export function LocalTransferComposer({
+  proposer,
+  initialWallet,
+  initialAsset,
   catalog,
   status,
   records,
   disabled,
 }: {
+  /** The signed-in member's user ID; the intent names them as proposer. */
+  proposer: string;
+  /** Wallet and asset to preselect, such as from a Tokens row's Send link. */
+  initialWallet?: string;
+  initialAsset?: string;
   catalog: LocalCatalog;
   status: LocalStatus;
   records: CustodyIntentRecord[];
   disabled: boolean;
 }) {
   const [walletId, setWalletId] = useState(
-    catalog.wallets.find((w) => w.active)?.chain_wallet_id ?? "",
+    catalog.wallets.find(
+      (w) => w.active && w.chain_wallet_id === initialWallet,
+    )?.chain_wallet_id ??
+      catalog.wallets.find((w) => w.active)?.chain_wallet_id ??
+      "",
   );
   const wallet = catalog.wallets.find((w) => w.chain_wallet_id === walletId);
-  const asset = catalog.assets.find((a) => a.network_id === wallet?.network_id);
+  // Sendable assets on the wallet's network, native coin first; watch-only
+  // tokens, and tokens the running signers have not loaded yet, are never
+  // offered.
+  const assets = catalog.assets
+    .filter(
+      (a) =>
+        a.network_id === wallet?.network_id &&
+        a.behavior === "standard" &&
+        signerReady(catalog, a.asset_id),
+    )
+    .sort((a, b) => Number(b.asset === "native") - Number(a.asset === "native"));
+  const native = assets.find((a) => a.asset === "native");
+  const [assetId, setAssetId] = useState(initialAsset ?? "");
+  const asset = assets.find((a) => a.asset_id === assetId) ?? assets[0];
+  // The wallet's holdings of every enrolled asset, tokens included, from
+  // `wallets/{id}/balances`; `status` lists only the native coins. Re-read
+  // whenever the workspace refreshes status. Until the read returns, or if
+  // it fails, only the native holdings in `status` count.
+  const [walletHoldings, setWalletHoldings] = useState<Holdings[]>([]);
+  useEffect(() => {
+    let live = true;
+    setWalletHoldings([]);
+    if (walletId)
+      custodyRequest(`wallets/${encodeURIComponent(walletId)}/balances`)
+        .then((value) => {
+          if (live) setWalletHoldings(readWalletBalances(value).balances);
+        })
+        .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [walletId, status]);
+  const holdings = [
+    ...walletHoldings,
+    // A row the reconciler refused (holdings null) has nothing to spend.
+    ...status.balances
+      .flatMap((b) => (b.holdings ? [b.holdings] : []))
+      .filter(
+        (h) =>
+          !walletHoldings.some(
+            (w) => w.chain_wallet_id === h.chain_wallet_id && w.asset_id === h.asset_id,
+          ),
+      ),
+  ];
+  const availableOf = (id: string | undefined) =>
+    holdings.find((h) => h.chain_wallet_id === walletId && h.asset_id === id)
+      ?.available;
   const destinations = catalog.destinations.filter(
     (d) =>
       d.network_id === wallet?.network_id &&
@@ -82,18 +144,35 @@ export function LocalTransferComposer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const flight = useRef(false);
+  // One retained request per member: another member's record in this
+  // browser stays put and does not block this member's composer.
+  const storageKey = `${pendingStorageKey}:${proposer}`;
+  // A record the console kept before team sign-in, under the unsuffixed key
+  // and the installation's shared proposer. Its outcome may be unknown, so it
+  // is shown to every member and blocks new requests until it is reconciled;
+  // it is never rewritten to a member's identity.
+  const [legacy, setLegacy] = useState(false);
+  const retainedKey = legacy ? pendingStorageKey : storageKey;
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     try {
-      const raw = localStorage.getItem(pendingStorageKey);
-      setPending(raw ? readPending(raw, catalog) : null);
+      const raw = localStorage.getItem(storageKey);
+      const old = raw ? null : localStorage.getItem(pendingStorageKey);
+      setLegacy(Boolean(old));
+      setPending(
+        raw
+          ? readPending(raw, catalog, proposer)
+          : old
+            ? readPending(old, catalog, catalog.proposer_credential_id)
+            : null,
+      );
       setAccepted(false);
       setLoaded(true);
     } catch (e) {
       setStorageFailed(true);
       setError((e as Error).message);
     }
-  }, [catalog]);
+  }, [catalog, proposer, storageKey]);
   const saved =
     pending && records.find((r) => sameIntent(pending.intent, r.intent));
 
@@ -108,14 +187,18 @@ export function LocalTransferComposer({
         throw new Error(
           "This browser cannot safely coordinate local requests across tabs. Use a browser with Web Locks on loopback.",
         );
-      await navigator.locks.request(pendingStorageKey, async () => {
-        const raw = localStorage.getItem(pendingStorageKey);
+      await navigator.locks.request(storageKey, async () => {
+        const raw = localStorage.getItem(storageKey);
         if (raw) {
-          setPending(readPending(raw, catalog));
+          setPending(readPending(raw, catalog, proposer));
           throw new Error(
             "Another tab already prepared a request. Inspect the retained intent; no new request was sent.",
           );
         }
+        if (localStorage.getItem(pendingStorageKey))
+          throw new Error(
+            "This browser retains a request from the previous console version. Reload and reconcile it; no new request was sent.",
+          );
         // The rendered list may predate another tab's completed request.
         const ids = readIntentIds(await custodyRequest("intents"));
         for (const id of ids) {
@@ -132,8 +215,8 @@ export function LocalTransferComposer({
         }
         // Persist before the mutating request. A saved request is never
         // automatically sent or retried, even after an unacknowledged response.
-        localStorage.setItem(pendingStorageKey, JSON.stringify(review));
-        if (localStorage.getItem(pendingStorageKey) !== JSON.stringify(review))
+        localStorage.setItem(storageKey, JSON.stringify(review));
+        if (localStorage.getItem(storageKey) !== JSON.stringify(review))
           throw new Error(
             "The request identity could not be retained. No request was sent.",
           );
@@ -162,16 +245,18 @@ export function LocalTransferComposer({
   async function clearAccepted() {
     if (!pending || (!saved && !accepted) || busy) return;
     try {
-      await navigator.locks.request(pendingStorageKey, () => {
-        const raw = localStorage.getItem(pendingStorageKey);
+      await navigator.locks.request(retainedKey, () => {
+        const raw = localStorage.getItem(retainedKey);
+        const owner = legacy ? catalog.proposer_credential_id : proposer;
         if (
           !raw ||
-          !sameIntent(pending.intent, readPending(raw, catalog).intent)
+          !sameIntent(pending.intent, readPending(raw, catalog, owner).intent)
         )
           throw new Error(
             "The retained request changed in another tab. Reload before acting.",
           );
-        localStorage.removeItem(pendingStorageKey);
+        localStorage.removeItem(retainedKey);
+        setLegacy(false);
         setPending(null);
         setReview(null);
         setAccepted(false);
@@ -211,6 +296,8 @@ export function LocalTransferComposer({
               </h2>
             </CardTitle>
             <CardDescription>
+              {legacy &&
+                "Kept by the previous console version under the installation's shared proposer; new requests from this browser wait until it is reconciled. "}
               No automatic retry or replacement is offered. Reload custody state
               to find this exact intent, including after a process restart.
             </CardDescription>
@@ -273,7 +360,7 @@ export function LocalTransferComposer({
                   setReview(
                     prepareIntent(
                       catalog,
-                      status,
+                      holdings,
                       {
                         walletId,
                         destination: destination
@@ -282,10 +369,12 @@ export function LocalTransferComposer({
                         amount,
                         fee,
                         reference,
+                        assetId: asset?.asset_id,
                       },
                       records.map((r) => r.intent.external_reference),
                       `console-${crypto.randomUUID()}`,
                       Math.floor(Date.now() / 1000),
+                      proposer,
                     ),
                   );
                   requestAnimationFrame(() => heading.current?.focus());
@@ -302,6 +391,7 @@ export function LocalTransferComposer({
                     disabled={disabled}
                     onValueChange={(value) => {
                       setWalletId(value);
+                      setAssetId("");
                       setDestinationId("");
                       setAmount("");
                       setFee("");
@@ -360,6 +450,47 @@ export function LocalTransferComposer({
                 </div>
               </div>
               <div className="space-y-2">
+                <Label htmlFor="local-asset">Token</Label>
+                <Select
+                  value={asset?.asset_id ?? ""}
+                  disabled={disabled}
+                  onValueChange={(value) => {
+                    setAssetId(value);
+                    setDestinationId("");
+                    setAmount("");
+                  }}
+                >
+                  <SelectTrigger id="local-asset" className="w-full sm:w-1/2">
+                    <SelectValue placeholder="No enrolled asset" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {assets.map((a) => (
+                      <SelectItem key={a.asset_id} value={a.asset_id}>
+                        {a.symbol} · {assetIdentity(a.asset).standard} ·{" "}
+                        {a.decimals} decimals
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {asset && (
+                  <p className="text-xs text-muted-foreground">
+                    {availableOf(asset.asset_id) !== undefined ? (
+                      <>
+                        <Amount
+                          units={availableOf(asset.asset_id)!}
+                          asset={asset}
+                        />{" "}
+                        available.
+                      </>
+                    ) : (
+                      "No reconciled holding yet."
+                    )}
+                    {asset.asset !== "native" &&
+                      ` Fees are paid in ${native?.symbol ?? "the native coin"}.`}
+                  </p>
+                )}
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="local-reference">Business reference</Label>
                 <Input
                   id="local-reference"
@@ -389,7 +520,7 @@ export function LocalTransferComposer({
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="local-fee">
-                    Maximum network fee ({asset?.symbol})
+                    Maximum network fee ({native?.symbol})
                   </Label>
                   <Input
                     id="local-fee"
@@ -401,7 +532,8 @@ export function LocalTransferComposer({
                     required
                   />
                   <p className="text-xs text-muted-foreground">
-                    A ceiling, not an estimate. Fees come from the native
+                    A ceiling, not an estimate, in {native?.symbol} with at most{" "}
+                    {native?.decimals} decimals. Fees come from the native
                     balance.
                   </p>
                 </div>
@@ -450,6 +582,17 @@ export function LocalTransferComposer({
                 [
                   "Beneficiary / version",
                   `${shown.intent.operation.asset_transfer.destination_id} / v${shown.intent.operation.asset_transfer.destination_version}`,
+                ],
+                [
+                  "Token",
+                  shownAsset &&
+                    [
+                      shownAsset.symbol,
+                      assetIdentity(shownAsset.asset).standard,
+                      assetIdentity(shownAsset.asset).address,
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
                 ],
                 ["Reference", shown.intent.external_reference],
                 [

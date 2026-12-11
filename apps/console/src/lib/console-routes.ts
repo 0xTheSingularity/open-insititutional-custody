@@ -17,8 +17,13 @@
  * |---|---|
  * | GET session; POST session/{bootstrap,login,enroll,logout} | none |
  * | GET people/directory (active names and roles only) | funds.read |
- * | GET people, GET audit | admin.read |
+ * | POST session/passkey/{options,login,enroll-options,enroll} | none (passkey sign-in and invitation) |
+ * | POST passkeys/options, POST passkeys (add your own passkey) | signed in |
+ * | GET people, GET audit, GET audit/export?format=json\|csv, GET admin-changes | admin.read |
  * | POST people, PUT people/{id}, POST people/{id}/{revoke-sessions,disable} | people.manage |
+ * | POST admin-changes, POST admin-changes/{id}/{challenge,approve,reject} | people.manage; approve needs a passkey step-up and another admin |
+ * | POST super-wallet/{root}/step-up/{escrow-withdraw,network-delegation} (challenge for the bridge's permanent writes) | superwallet.manage and every vault |
+ * | GET settings (`mainnet_enabled`) | funds.read |
  * | GET freshness / PUT freshness | funds.read / freshness.configure |
  * | GET cases / PUT cases/{ref} | funds.read / case.assign |
  * | GET policy-drafts / POST, PUT, POST …/withdraw | admin.read / config.request |
@@ -28,9 +33,17 @@
 import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  addPasskey,
+  addPasskeyOptions,
   AuthError,
   audit,
   auditLog,
+  exportAudit,
+  passkeyEnroll,
+  passkeyEnrollOptions,
+  passkeyLogin,
+  passkeyLoginOptions,
+  stepUpOptions,
   authenticate,
   bootstrapAdministrator,
   enroll,
@@ -46,7 +59,17 @@ import {
   vaultAllowed,
   type Principal,
 } from "./auth";
+import {
+  approveAdminChange,
+  listAdminChanges,
+  mainnetEnabled,
+  proposeAdminChange,
+  rejectAdminChange,
+} from "./admin-changes";
 import { custodyConfig, readCustody } from "./custody-server";
+import { passkeyCounts } from "./passkeys";
+import { canManageSuperWallet } from "./super-wallet";
+import { stepUpAction } from "./super-wallet-server";
 import { readCatalog, type LocalCatalog } from "./custody-model";
 import {
   defaultFreshness,
@@ -69,14 +92,25 @@ import {
 import { getRecord, listRecords, openStore, putRecord } from "./store";
 import type { Setup } from "./contracts";
 
-/** A route outcome; `cookie` sets or clears the session cookie. */
-export type RouteResult = { status: number; body: unknown; cookie?: string };
+/**
+ * A route outcome; `cookie` sets or clears the session cookie, and
+ * `download` answers with that file instead of JSON (audit export).
+ */
+export type RouteResult = {
+  status: number;
+  body: unknown;
+  cookie?: string;
+  download?: { text: string; content_type: string; filename: string };
+};
 
 const ROUTES: [string, RegExp][] = [
   ["GET", /^session$/],
   ["POST", /^session\/(bootstrap|login|enroll|logout)$/],
-  ["GET", /^(people|people\/directory|audit|freshness|cases|policy-drafts|migrations)$/],
-  ["POST", /^(people|policy-drafts|migrations)$/],
+  ["POST", /^session\/passkey\/(options|login|enroll-options|enroll)$/],
+  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys)$/],
+  ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options)$/],
+  ["POST", /^admin-changes\/chg-[0-9a-f]{12}\/(challenge|approve|reject)$/],
+  ["POST", /^super-wallet\/[0-9a-f]{64}\/step-up\/(escrow-withdraw|network-delegation)$/],
   ["PUT", /^people\/[A-Za-z0-9-]{1,64}$/],
   ["POST", /^people\/[A-Za-z0-9-]{1,64}\/(revoke-sessions|disable)$/],
   ["PUT", /^freshness$/],
@@ -236,6 +270,14 @@ async function route(
     }
     return { status: 200, body: { bootstrap_required: needsBootstrap(db), principal } };
   }
+  if (parts[0] === "session" && parts[1] === "passkey") {
+    if (parts[2] === "options") return { status: 200, body: write(db, () => passkeyLoginOptions(db, body, env)) };
+    if (parts[2] === "enroll-options") return { status: 200, body: write(db, () => passkeyEnrollOptions(db, body, env)) };
+    // Passkey login runs in autocommit, like password login, so a refused
+    // attempt still counts toward the lockout and uses up its challenge.
+    const result = parts[2] === "login" ? passkeyLogin(db, body, env) : write(db, () => passkeyEnroll(db, body, env));
+    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(result.session) };
+  }
   if (parts[0] === "session") {
     if (parts[1] === "logout") {
       write(db, () => logout(db, request));
@@ -279,7 +321,44 @@ async function route(
       status: 200,
       body: write(db, () => offboardLogin(db, principal, parts[1], parts[2] === "disable")),
     };
-  if (path === "audit") return { status: 200, body: auditLog(db, principal) };
+  if (path === "audit" || path === "audit/export") {
+    const query = new URL(request.url).searchParams;
+    const filter = {
+      actor: query.get("actor") ?? undefined,
+      action: query.get("action") ?? undefined,
+      since: query.has("since") ? Number(query.get("since")) : undefined,
+    };
+    if (path === "audit") return { status: 200, body: auditLog(db, principal, 500, filter) };
+    const exported = exportAudit(db, principal, query.get("format") === "csv" ? "csv" : "json", filter);
+    write(db, () => audit(db, principal.username, "audit.export", exported.filename, `${exported.records} records`));
+    return { status: 200, body: null, download: exported };
+  }
+  if (path === "passkeys/options") return { status: 200, body: write(db, () => addPasskeyOptions(db, principal, env)) };
+  if (path === "passkeys" && method === "GET")
+    return { status: 200, body: { count: passkeyCounts(db).get(principal.user_id) ?? 0 } };
+  // Autocommit, like sign-in: a refused password proof still counts toward the lockout.
+  if (path === "passkeys") return { status: 201, body: addPasskey(db, principal, body, env) };
+  if (path === "settings") {
+    requireCapability(principal, "funds.read");
+    return { status: 200, body: { mainnet_enabled: mainnetEnabled(db) } };
+  }
+  if (path === "admin-changes" && method === "GET") return { status: 200, body: listAdminChanges(db, principal) };
+  if (path === "admin-changes") return { status: 201, body: write(db, () => proposeAdminChange(db, principal, body)) };
+  if (parts[0] === "admin-changes") {
+    requireCapability(principal, "people.manage");
+    if (parts[2] === "challenge") return { status: 200, body: write(db, () => stepUpOptions(db, principal, `admin-change:${parts[1]}`, env)) };
+    if (parts[2] === "approve")
+      return { status: 200, body: write(db, () => approveAdminChange(db, principal, parts[1], body.credential, env)) };
+    return { status: 200, body: write(db, () => rejectAdminChange(db, principal, parts[1], body)) };
+  }
+
+  if (parts[0] === "super-wallet") {
+    // The challenge for a permanent super wallet write; the custody bridge
+    // (`super-wallet-server.ts`) checks the answer before forwarding.
+    if (!canManageSuperWallet(principal) || !principal.vaults.includes("*"))
+      throw new AuthError(403, "Super wallet management needs superwallet.manage on every vault.");
+    return { status: 200, body: write(db, () => stepUpOptions(db, principal, stepUpAction(parts[1], parts[3]), env)) };
+  }
 
   if (path === "freshness") {
     if (method === "GET") {

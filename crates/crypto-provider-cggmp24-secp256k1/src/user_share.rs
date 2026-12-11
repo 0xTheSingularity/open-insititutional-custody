@@ -8,20 +8,28 @@
 //! exact cggmp24 0.7.0 release is done.
 //!
 //! A user's key for one scheme (`EcdsaSecp256k1Keccak256Prehashed` for EVM,
-//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH) is
+//! `EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH,
+//! `EcdsaSecp256k1Sha256Prehashed` for Cosmos) is
 //! `X_u = A_u + X_net + tau_u*G`:
 //!
-//! * `a_u = H_c("SW/share/v1" || c || root_id || s)`, held only by the user
-//!   ([`UserShareKey::derive`]); `A_u = a_u*G`.
+//! * `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`, held only by
+//!   the user ([`UserShareKey::derive`]); `A_u = a_u*G`.
 //! * `x_net`, shared t-of-n among the validators by the cggmp24 key
 //!   ceremony ([`crate::run_dkg`]); one network key per scheme.
-//! * `tau_u = H_c("SW/tweak/v1" || c || root_id)`, public.
+//! * `tau_u = H_c("SW/tweak/v2" || "secp256k1" || root_id || A_u)`, public,
+//!   with the `A_u` of the first registration
+//!   ([`UserKeyView::first_user_point`]). A rotation does not change it.
+//!   The tweak hashes `A_u` so that a registrant cannot choose
+//!   `a_u + tau_u`; `docs/super-wallet-ecdsa-findings.md` section 5 says
+//!   why that matters under ECDSA.
 //!
-//! `H_c` is SHA-512 over `lp(tag) || lp(c) || lp(field)...`
-//! ([`oic_crypto_provider::length_prefixed`]) reduced mod the group order,
-//! and `c` is [`curve_id`] of the scheme (`secp256k1/keccak256` or
-//! `secp256k1/sha256d`), so the two ECDSA schemes get different user shares
-//! and tweaks from the same share secret.
+//! The share, the tweak and the registration proof are those of
+//! [`oic_user_share::secp256k1`], which links no signing backend. A verifier
+//! outside OIC, such as ETO's registration checks, uses that crate and
+//! accepts exactly the registrations that [`Cggmp24Secp256k1Provider::register_user`]
+//! accepts. The curve id is `secp256k1` for every ECDSA scheme: a user has
+//! one share `a_u`, one point `A_u` and one proof. Each scheme has its own
+//! network key, so the user still has one `X_u` per scheme.
 //!
 //! ## Signing: cggmp24 n-of-n signing over an ad-hoc additive set
 //!
@@ -99,6 +107,7 @@
 //! [`Cggmp24Secp256k1Provider::reshare_start`]) keep every address.
 
 use crate::wire::{AuxMsg, Curve, Level, Suite, UserSigningContext};
+use crate::user_state::Persisted;
 use crate::worker::{Progress, Worker};
 use crate::{fresh_rng, not_found, Cggmp24Secp256k1Provider, CeremonyMessage, IdentityKey, IdentityPublicKey, LoadedKey, Primes, Session};
 use cggmp24::generic_ec::serde::CurveName;
@@ -112,7 +121,7 @@ use parking_lot::Mutex;
 use rand_chacha::ChaCha20Rng;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -132,25 +141,20 @@ type P = Point<Curve>;
 // Scalar and point helpers (public data travels as SEC1 / big-endian bytes)
 // ---------------------------------------------------------------------------
 
-/// The curve id `c` of the derivations for one secp256k1 scheme:
-/// `secp256k1/keccak256` (EVM) or `secp256k1/sha256d` (Bitcoin P2WPKH).
+/// The label of one secp256k1 scheme in a rotation authorization:
+/// `secp256k1/keccak256` (EVM), `secp256k1/sha256d` (Bitcoin P2WPKH) or
+/// `secp256k1/sha256` (Cosmos SDK), so an authorization for one scheme's
+/// deal is not valid for another's.
+/// The share, the tweak and the registration proof do not use it: their
+/// curve id is [`oic_user_share::secp256k1::CURVE_ID`] for every scheme.
 /// Any other scheme is refused with `UnsupportedCapability`.
 pub fn curve_id(scheme: SchemeId) -> OicResult<&'static str> {
     match scheme {
         SchemeId::EcdsaSecp256k1Keccak256Prehashed => Ok("secp256k1/keccak256"),
         SchemeId::EcdsaSecp256k1Sha256dPrehashed => Ok("secp256k1/sha256d"),
+        SchemeId::EcdsaSecp256k1Sha256Prehashed => Ok("secp256k1/sha256"),
         other => Err(OicError::unsupported(format!("{} has no user share for {other:?}", crate::BACKEND_ID))),
     }
-}
-
-fn hash_to_scalar(tag: &str, c: &str, fields: &[&[u8]]) -> S {
-    let mut all: Vec<&[u8]> = vec![tag.as_bytes(), c.as_bytes()];
-    all.extend_from_slice(fields);
-    let input = Zeroizing::new(length_prefixed(&all));
-    let mut wide: [u8; 64] = Sha512::digest(input.as_slice()).into();
-    let s = S::from_be_bytes_mod_order(wide);
-    wide.zeroize();
-    s
 }
 
 fn point_bytes(p: &P) -> Bytes {
@@ -182,17 +186,18 @@ fn scalar_from_bytes(bytes: &[u8]) -> OicResult<S> {
     S::from_be_bytes(bytes).map_err(|_| OicError::invalid_request("scalar is not canonical"))
 }
 
-fn public_tweak(scheme: SchemeId, root_id: &RootId) -> OicResult<S> {
-    let tau = hash_to_scalar(TWEAK_TAG, curve_id(scheme)?, &[root_id.as_bytes()]);
-    if tau.is_zero() {
-        return Err(OicError::invalid_request("public tweak is zero for this root id"));
-    }
-    Ok(tau)
+/// `tau_u` ([`oic_user_share::secp256k1::public_tweak`]) for the user whose
+/// first registered point is `first_point`.
+fn public_tweak(scheme: SchemeId, root_id: &RootId, first_point: &P) -> OicResult<S> {
+    curve_id(scheme)?;
+    scalar_from_bytes(&oic_user_share::secp256k1::public_tweak(root_id, point_bytes(first_point).as_slice())?)
 }
 
 /// `tau_u * G` for `root_id` under `scheme`, 33-byte compressed. Public.
-pub fn public_tweak_point(scheme: SchemeId, root_id: &RootId) -> OicResult<Bytes> {
-    Ok(point_bytes(&(P::generator() * public_tweak(scheme, root_id)?)))
+/// `first_user_point` is the `A_u` of the user's first registration
+/// ([`UserKeyView::first_user_point`]), 33-byte compressed.
+pub fn public_tweak_point(scheme: SchemeId, root_id: &RootId, first_user_point: &[u8]) -> OicResult<Bytes> {
+    Ok(point_bytes(&(P::generator() * public_tweak(scheme, root_id, &point_from_bytes(first_user_point)?)?)))
 }
 
 fn schnorr_challenge(r: &P, a: &P, statement: &[u8]) -> S {
@@ -335,6 +340,9 @@ fn reshare_point(k: usize) -> S {
 pub struct UserShareKey {
     scheme: SchemeId,
     a: S,
+    /// The same share in the backend-free crate, which makes the
+    /// registration proof. Zeroized on its own drop.
+    pure: oic_user_share::secp256k1::UserShareKey,
 }
 
 impl Drop for UserShareKey {
@@ -350,15 +358,16 @@ impl fmt::Debug for UserShareKey {
 }
 
 impl UserShareKey {
-    /// `a_u = H_c("SW/share/v1" || c || root_id || s)` with `c = curve_id(scheme)`.
-    /// The same secret always gives the same share, so the same address.
-    /// Refuses a scheme other than the two secp256k1 ECDSA schemes and a zero result.
+    /// `a_u = H_c("SW/share/v1" || "secp256k1" || root_id || s)`
+    /// ([`oic_user_share::secp256k1::UserShareKey::derive`]). The same secret
+    /// always gives the same share, so the same address, and the same share
+    /// for every ECDSA scheme. Refuses a scheme other than the three secp256k1
+    /// ECDSA schemes and a zero result.
     pub fn derive(scheme: SchemeId, root_id: &RootId, secret: &ShareSecret) -> OicResult<UserShareKey> {
-        let a = hash_to_scalar(SHARE_TAG, curve_id(scheme)?, &[root_id.as_bytes(), secret.as_bytes()]);
-        if a.is_zero() {
-            return Err(OicError::invalid_request("derived user share is zero"));
-        }
-        Ok(UserShareKey { scheme, a })
+        curve_id(scheme)?;
+        let pure = oic_user_share::secp256k1::UserShareKey::derive(root_id, secret)?;
+        let a = scalar_from_bytes(pure.expose_secret().as_slice())?;
+        Ok(UserShareKey { scheme, a, pure })
     }
 
     /// The scheme this share signs for.
@@ -371,14 +380,18 @@ impl UserShareKey {
         point_bytes(&(P::generator() * self.a))
     }
 
-    /// The registration: `A_u` plus a Schnorr proof of knowledge of `a_u`
-    /// over `lp("SW/register/v1") || lp(c) || lp(root_id) || lp(A_u)`. The
-    /// proof stops a rogue point such as `A_u = Y - X_net - tau_u*G`, whose
-    /// discrete log the registrant does not know.
+    /// The registration: `A_u` plus the 64-byte Schnorr proof of knowledge
+    /// `c || s` of `a_u` over
+    /// `lp("SW/register/v1") || lp("secp256k1") || lp(root_id) || lp(A_u)`
+    /// ([`oic_user_share::secp256k1::UserShareKey::register`]). The proof
+    /// stops a rogue point such as `A_u = Y - X_net - tau_u*G`, whose
+    /// discrete log the registrant does not know. A registrant who knows
+    /// `a_u` and chose it from an earlier signature is stopped by the
+    /// tweak, which hashes `A_u`: see `docs/super-wallet-ecdsa-findings.md`,
+    /// section 5.
     pub fn register<R: CryptoRngCore + ?Sized>(&self, root_id: &RootId, rng: &mut R) -> OicResult<UserRegistration> {
-        let point = self.user_point();
-        let proof = schnorr_sign(&self.a, &registration_statement(self.scheme, root_id, &point)?, rng);
-        Ok(UserRegistration { scheme: self.scheme, root_id: *root_id, user_point: point, proof })
+        let reg = self.pure.register(root_id, rng)?;
+        Ok(UserRegistration { scheme: self.scheme, root_id: reg.root_id, user_point: reg.user_point, proof: reg.proof })
     }
 
     /// Rotation from this share (`a_old`) to `new` (`a_new`), keeping the
@@ -412,10 +425,6 @@ impl UserShareKey {
     }
 }
 
-fn registration_statement(scheme: SchemeId, root_id: &RootId, point: &Bytes) -> OicResult<Vec<u8>> {
-    Ok(length_prefixed(&[REGISTER_CONTEXT.as_bytes(), curve_id(scheme)?.as_bytes(), root_id.as_bytes(), point.as_slice()]))
-}
-
 fn rotation_statement(scheme: SchemeId, root_id: &RootId, new_point: &Bytes, commitment: &[Bytes]) -> Vec<u8> {
     let c = curve_id(scheme).unwrap_or("unsupported");
     let mut fields: Vec<&[u8]> = vec![ROTATE_CONTEXT.as_bytes(), c.as_bytes(), root_id.as_bytes(), new_point.as_slice()];
@@ -432,16 +441,21 @@ pub struct UserRegistration {
     pub root_id: RootId,
     /// `A_u`, 33-byte compressed SEC1.
     pub user_point: Bytes,
-    /// Schnorr proof of knowledge of `a_u`, 65 bytes.
+    /// Schnorr proof of knowledge of `a_u`: `c || s`, 64 bytes.
     pub proof: Bytes,
 }
 
 impl UserRegistration {
-    /// Check the proof of knowledge. Refuses (`InvalidRequest`) a point that
-    /// does not decode or is the identity, and (`InvalidSignature`) a proof
-    /// that does not verify for this scheme, root id and point.
+    /// Check the proof of knowledge with
+    /// [`oic_user_share::secp256k1::verify_proof_of_knowledge`]. Refuses
+    /// (`UnsupportedCapability`) a scheme other than the three secp256k1 ECDSA
+    /// schemes, (`InvalidRequest`) a point that is not a 33-byte compressed
+    /// SEC1 point on the curve, and (`InvalidSignature`) a proof that does
+    /// not verify for this root id and point. The proof does not name the
+    /// scheme, so one registration is valid for every scheme.
     pub fn verify(&self) -> OicResult<()> {
-        schnorr_verify(self.user_point.as_slice(), &registration_statement(self.scheme, &self.root_id, &self.user_point)?, self.proof.as_slice())
+        curve_id(self.scheme)?;
+        oic_user_share::secp256k1::verify_proof_of_knowledge(&self.root_id, self.user_point.as_slice(), self.proof.as_slice())
     }
 }
 
@@ -505,7 +519,8 @@ pub struct UserKeyView {
     pub evaluation_points: Vec<Bytes>,
     /// Current `A_u`.
     pub user_point: Bytes,
-    /// `X_u = A_u(at registration) + X_net + tau_u*G`; it never changes.
+    /// `X_u = A_u(at registration) + X_net + tau_u*G`, with `tau_u` a hash of
+    /// the root id and of that first `A_u`; it never changes.
     pub address_key: Bytes,
     /// Feldman commitment of the validators' per-user addend (sum of
     /// rotation deltas); empty when there is none.
@@ -518,6 +533,28 @@ impl UserKeyView {
     /// Bitcoin: its P2WPKH script is `OP_0 <HASH160(address_key)>`.
     pub fn address_public_key(&self) -> PublicKey {
         PublicKey { scheme: self.scheme, bytes: self.address_key.clone() }
+    }
+
+    /// `A_u` of the first registration, 33-byte compressed: the current
+    /// point plus the constant term of the addend commitment, which is the
+    /// sum of every rotation's `A_old - A_new`. The public tweak `tau_u`
+    /// hashes this point, so it does not change with a rotation or a
+    /// reshare.
+    pub fn first_user_point(&self) -> OicResult<Bytes> {
+        Ok(point_bytes(&self.first_point()?))
+    }
+
+    fn first_point(&self) -> OicResult<P> {
+        let current = point_from_bytes(self.user_point.as_slice())?;
+        match self.addend_commitment.first() {
+            Some(d0) => Ok(current + P::from_bytes(d0.as_slice()).map_err(|_| OicError::invalid_request("commitment point does not decode"))?),
+            None => Ok(current),
+        }
+    }
+
+    /// `tau_u` of this user.
+    fn tweak(&self) -> OicResult<S> {
+        public_tweak(self.scheme, &self.root_id, &self.first_point()?)
     }
 
     /// The per-user key id (`required_key_id` of this user's payloads).
@@ -606,7 +643,7 @@ fn adhoc_share(view: &UserKeyView, set: &SigningSet, participants: &[Participant
     let result = (|| {
         let xs = view.points()?;
         let addend = if view.addend_commitment.is_empty() { None } else { Some(decode_commitment(&view.addend_commitment)?) };
-        let tau = public_tweak(view.scheme, &view.root_id)?;
+        let tau = view.tweak()?;
         let mut shares = Vec::new();
         for (m, l) in set.members.iter().zip(&set.lambdas) {
             let w = match (m, l) {
@@ -751,10 +788,33 @@ pub(crate) struct AuxSlot {
 }
 
 impl AuxSlot {
+    /// A slot holding the completed aux info read back from sealed state.
+    pub(crate) fn restored(done: Option<(u64, AuxInfo<Level>)>) -> AuxSlot {
+        AuxSlot { done, run: None }
+    }
+
+    /// The completed aux info and its aux epoch, if any.
+    pub(crate) fn done(&self) -> Option<(u64, &AuxInfo<Level>)> {
+        self.done.as_ref().map(|(e, a)| (*e, a))
+    }
+
+    /// The output of a run that finished but is not installed yet.
+    fn pending(&self) -> Option<(u64, &AuxInfo<Level>)> {
+        self.run.as_ref().and_then(|r| r.output.as_ref().map(|o| (r.aux_epoch, o)))
+    }
+
     /// Start a run at `aux_epoch`. An unfinished run at a lower aux epoch
     /// is superseded: it is dropped first, which closes its worker's inbox,
     /// so the thread exits and drops its primes and partial state.
     fn start(&mut self, view: &UserKeyView, me: &ParticipantId, aux_epoch: u64, primes: Primes, rng: ChaCha20Rng) -> OicResult<Vec<UserAuxMessage>> {
+        let out = self.start_pending(view, me, aux_epoch, primes, rng)?;
+        self.finish();
+        Ok(out)
+    }
+
+    /// [`Self::start`] without installing a run that finished at once; see
+    /// [`Self::pending`].
+    fn start_pending(&mut self, view: &UserKeyView, me: &ParticipantId, aux_epoch: u64, primes: Primes, rng: ChaCha20Rng) -> OicResult<Vec<UserAuxMessage>> {
         if self.run.as_ref().is_some_and(|r| r.aux_epoch >= aux_epoch) {
             return Err(OicError::resource_conflict("a per-user aux run at this or a higher aux epoch is already in progress"));
         }
@@ -764,17 +824,21 @@ impl AuxSlot {
         self.run = None;
         let (run, out) = AuxRun::start(view, me, aux_epoch, primes, rng)?;
         self.run = Some(run);
-        self.finish();
         Ok(out)
     }
 
     fn receive(&mut self, m: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
+        let out = self.receive_pending(m)?;
+        self.finish();
+        Ok(out)
+    }
+
+    /// [`Self::receive`] without installing a run that just finished; see
+    /// [`Self::pending`].
+    fn receive_pending(&mut self, m: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
         let run = self.run.as_mut().ok_or_else(|| not_found("no per-user aux run in progress"))?;
         match run.receive(m) {
-            Ok(out) => {
-                self.finish();
-                Ok(out)
-            }
+            Ok(out) => Ok(out),
             Err(e) => {
                 if e.code != ErrorCode::ScopeMismatch {
                     self.run = None;
@@ -1069,7 +1133,7 @@ impl Cggmp24UserSigner {
         let party = UserParty::new(self.view.user_key_id(), slot.clone(), operation.clone());
         check_party(self.view.scheme, payload, &party)?;
         let set = signing_set(&self.view, participants)?;
-        let tau = public_tweak(self.view.scheme, &self.view.root_id)?;
+        let tau = self.view.tweak()?;
         let identities = self.session_identities(participants)?;
         let prepared = {
             let aux = self.aux.lock();
@@ -1098,8 +1162,9 @@ impl Cggmp24UserSigner {
     }
 
     /// Combine every party's partial signature (each a signed round-4
-    /// message, after this signer released its own) into a 65-byte
-    /// `r || s || recid` low-s signature verified with `k256` under the
+    /// message, after this signer released its own) into a low-s signature
+    /// of [`crate::signature_len`] bytes (`r || s || recid`, or `r || s`
+    /// for Cosmos) verified with `k256` under the
     /// address key. As on a validator ([`CryptoProvider::aggregate`]), each
     /// partial is first checked against its sender's signed round-3 values;
     /// a bad one fails with `MisbehavingParticipant` naming exactly its
@@ -1108,6 +1173,19 @@ impl Cggmp24UserSigner {
         let mut sessions = self.sessions.lock();
         let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
         s.aggregate(&self.participant, session_id, shares)
+    }
+
+    /// Abort one of the user's sessions, for example when the coordinator
+    /// gives up on it before release: its protocol thread stops and the
+    /// session never releases a partial signature afterwards. `NotFound` for
+    /// an unknown session.
+    ///
+    /// Verify: `cargo test --locked -p oic-service-coordinator --test user_share_ecdsa ac05`
+    pub fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+        let mut sessions = self.sessions.lock();
+        let s = sessions.get_mut(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
+        s.abort("aborted by the user side".into());
+        Ok(())
     }
 
     /// The signed round-2 and round-3 messages one of the user's sessions
@@ -1155,22 +1233,86 @@ pub fn run_user_aux(validators: &[&Cggmp24Secp256k1Provider], user: &Cggmp24User
 // ---------------------------------------------------------------------------
 
 /// Refuse (`ResourceConflict`) a user change under `key_id` while a reshare
-/// of it runs here; it ends when the ceremony finishes, fails or is
-/// aborted ([`Cggmp24Secp256k1Provider::ceremony_abort`]).
-fn refuse_during_reshare(ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
+/// of it runs here, or while a refresh of it is staged; it ends when the
+/// ceremony finishes, fails or is aborted
+/// ([`Cggmp24Secp256k1Provider::ceremony_abort`]), and for a staged
+/// refresh when it is installed or aborted
+/// ([`Cggmp24Secp256k1Provider::install_refresh`],
+/// [`Cggmp24Secp256k1Provider::abort_refresh`]).
+fn refuse_during_reshare(provider: &Cggmp24Secp256k1Provider, ceremonies: &BTreeMap<KeyId, crate::Ceremony>, key_id: &KeyId) -> OicResult<()> {
     if ceremonies.get(key_id).is_some_and(|c| c.reshare_snapshot.is_some()) {
         return Err(OicError::resource_conflict(format!("a reshare of {key_id} is running; retry after it finishes")));
+    }
+    if provider.staged.lock().contains_key(key_id) {
+        return Err(OicError::resource_conflict(format!("a refresh of {key_id} is staged; retry after it is installed or aborted")));
     }
     Ok(())
 }
 
 /// One user's state at one validator, per network key.
 pub(crate) struct UserRecord {
-    view: UserKeyView,
+    pub(crate) view: UserKeyView,
     /// This validator's share `e_i` of the per-user addend.
-    addend: Option<Zeroizing<[u8; 32]>>,
-    retired: BTreeSet<Bytes>,
-    aux: AuxSlot,
+    pub(crate) addend: Option<Zeroizing<[u8; 32]>>,
+    pub(crate) retired: BTreeSet<Bytes>,
+    pub(crate) aux: AuxSlot,
+}
+
+impl UserRecord {
+    /// What [`crate::user_state`] writes for this record.
+    pub(crate) fn persisted(&self) -> Persisted<'_> {
+        Persisted { view: &self.view, addend: self.addend.as_deref(), retired: &self.retired, aux: self.aux.done() }
+    }
+}
+
+/// The written form of every record in `users` except the one at `skip`.
+fn persisted_except<'a>(users: &'a BTreeMap<(KeyId, RootId), UserRecord>, skip: &(KeyId, RootId)) -> Vec<Persisted<'a>> {
+    users.iter().filter(|(k, _)| *k != skip).map(|(_, r)| r.persisted()).collect()
+}
+
+/// One user's record in a staged refresh, as sealed with the staged share
+/// ([`crate::refresh`]): the view at the new epoch, this validator's new
+/// addend share, and the retired user points. Per-user aux info is not
+/// kept: every user runs a new per-user aux generation after a refresh.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StagedUser {
+    view: UserKeyView,
+    addend: Option<Bytes>,
+    retired: Vec<Bytes>,
+}
+
+impl Drop for StagedUser {
+    fn drop(&mut self) {
+        if let Some(a) = self.addend.as_mut() {
+            a.0.zeroize();
+        }
+    }
+}
+
+/// The sealable form of staged user records.
+pub(crate) fn staged_users(records: &[(RootId, UserRecord)]) -> Vec<StagedUser> {
+    records
+        .iter()
+        .map(|(_, r)| StagedUser { view: r.view.clone(), addend: r.addend.as_ref().map(|a| Bytes(a.to_vec())), retired: r.retired.iter().cloned().collect() })
+        .collect()
+}
+
+/// Staged user records back from their sealed form; refuses (`ScopeMismatch`)
+/// a view for another key or epoch.
+pub(crate) fn records_from_staged(users: &[StagedUser], key_id: &KeyId, epoch: Epoch) -> OicResult<Vec<(RootId, UserRecord)>> {
+    users
+        .iter()
+        .map(|u| {
+            if u.view.network_key_id != *key_id || u.view.key_epoch != epoch {
+                return Err(OicError::scope("a staged user record is for another key or epoch"));
+            }
+            let addend = match &u.addend {
+                Some(b) => Some(Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| OicError::invalid_request("staged addend is not 32 bytes"))?)),
+                None => None,
+            };
+            Ok((u.view.root_id, UserRecord { view: u.view.clone(), addend, retired: u.retired.iter().cloned().collect(), aux: AuxSlot::default() }))
+        })
+        .collect()
 }
 
 /// The public state of a network key that new committee members need for
@@ -1261,6 +1403,10 @@ fn mine<'a>(d: &'a ReshareDeal, me: &ParticipantId) -> OicResult<&'a ReshareShar
 /// address key, retired points (sorted) and addend commitment.
 pub(crate) type UserState = (RootId, Bytes, Bytes, Vec<Bytes>, Vec<Bytes>);
 
+fn user_state(root: &RootId, r: &UserRecord) -> UserState {
+    (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone())
+}
+
 impl ReshareUser {
     fn state(&self) -> UserState {
         (self.root_id, self.user_point.clone(), self.address_key.clone(), self.retired.clone(), self.old_addend_commitment.clone())
@@ -1300,7 +1446,7 @@ impl Cggmp24Secp256k1Provider {
     /// user then runs the per-user aux generation with every validator.
     pub fn register_user(&self, key_id: &KeyId, registration: &UserRegistration) -> OicResult<UserKeyView> {
         let ceremonies = self.ceremonies.lock();
-        refuse_during_reshare(&ceremonies, key_id)?;
+        refuse_during_reshare(self, &ceremonies, key_id)?;
         if registration.scheme != self.scheme {
             return Err(OicError::unsupported(format!("this instance serves {:?} keys, not {:?}", self.scheme, registration.scheme)));
         }
@@ -1308,7 +1454,7 @@ impl Cggmp24Secp256k1Provider {
         let public = self.network_public(key_id)?;
         let x_net = point_from_bytes(public.descriptor.public_key.bytes.as_slice())?;
         let a = point_from_bytes(registration.user_point.as_slice())?;
-        let address = a + x_net + P::generator() * public_tweak(self.scheme, &registration.root_id)?;
+        let address = a + x_net + P::generator() * public_tweak(self.scheme, &registration.root_id, &a)?;
         if address.is_zero() {
             return Err(OicError::invalid_request("address key would be the identity"));
         }
@@ -1331,7 +1477,12 @@ impl Cggmp24Secp256k1Provider {
         if users.contains_key(&slot) {
             return Err(OicError::resource_conflict(format!("root {} is already registered under {key_id}; rotate instead", registration.root_id)));
         }
-        users.insert(slot, UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), aux: AuxSlot::default() });
+        let record = UserRecord { view: view.clone(), addend: None, retired: BTreeSet::new(), aux: AuxSlot::default() };
+        let mut written = persisted_except(&users, &slot);
+        written.push(record.persisted());
+        self.persist_users(&written)?;
+        drop(written);
+        users.insert(slot, record);
         Ok(view)
     }
 
@@ -1349,17 +1500,48 @@ impl Cggmp24Secp256k1Provider {
     pub fn user_aux_start(&self, key_id: &KeyId, root_id: &RootId, aux_epoch: u64, primes: Primes) -> OicResult<Vec<UserAuxMessage>> {
         let rng = fresh_rng(&self.rng);
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), *root_id)).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
+        let slot = (key_id.clone(), *root_id);
+        let rec = users.get_mut(&slot).ok_or_else(|| not_found(format!("root {root_id} is not registered")))?;
         let view = rec.view.clone();
-        rec.aux.start(&view, &self.participant, aux_epoch, primes, rng)
+        let out = rec.aux.start_pending(&view, &self.participant, aux_epoch, primes, rng)?;
+        self.install_aux(&mut users, &slot)?;
+        Ok(out)
     }
 
     /// Feed one per-user aux message addressed to this validator (or
     /// broadcast). A cggmp24 failure ends the run (`InvalidRequest`).
     pub fn user_aux_receive(&self, key_id: &KeyId, message: &UserAuxMessage) -> OicResult<Vec<UserAuxMessage>> {
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), message.user_key.root_id)).ok_or_else(|| not_found("user is not registered"))?;
-        rec.aux.receive(message)
+        let slot = (key_id.clone(), message.user_key.root_id);
+        let rec = users.get_mut(&slot).ok_or_else(|| not_found("user is not registered"))?;
+        let out = rec.aux.receive_pending(message)?;
+        self.install_aux(&mut users, &slot)?;
+        Ok(out)
+    }
+
+    /// Seal and install the aux info of a run under `slot` that just
+    /// finished; nothing when it has not. If the write fails, the finished
+    /// run is dropped and the previous aux info stays (`RecoveryRequired`):
+    /// run the aux generation again with a higher aux epoch.
+    fn install_aux(&self, users: &mut BTreeMap<(KeyId, RootId), UserRecord>, slot: &(KeyId, RootId)) -> OicResult<()> {
+        let written = {
+            let Some(rec) = users.get(slot) else { return Ok(()) };
+            let Some(aux) = rec.aux.pending() else { return Ok(()) };
+            let mut written = persisted_except(users, slot);
+            written.push(Persisted { aux: Some(aux), ..rec.persisted() });
+            self.persist_users(&written)
+        };
+        let rec = users.get_mut(slot).ok_or_else(|| OicError::internal("user record vanished"))?;
+        match written {
+            Ok(()) => {
+                rec.aux.finish();
+                Ok(())
+            }
+            Err(e) => {
+                rec.aux.run = None;
+                Err(e)
+            }
+        }
     }
 
     /// Accept a user's rotation deal. `share` is this validator's entry of
@@ -1381,10 +1563,11 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies, sessions, then users (as in
         // `dkg_receive` and `advance_protocol`).
         let ceremonies = self.ceremonies.lock();
-        refuse_during_reshare(&ceremonies, key_id)?;
+        refuse_during_reshare(self, &ceremonies, key_id)?;
         let mut sessions = self.sessions.lock();
         let mut users = self.users.lock();
-        let rec = users.get_mut(&(key_id.clone(), deal.root_id)).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
+        let slot = (key_id.clone(), deal.root_id);
+        let rec = users.get(&slot).ok_or_else(|| not_found(format!("root {} is not registered", deal.root_id)))?;
         let view = &rec.view;
         schnorr_verify(
             view.user_point.as_slice(),
@@ -1415,11 +1598,22 @@ impl Cggmp24Secp256k1Provider {
         };
         d.zeroize();
         let new_commitment = if view.addend_commitment.is_empty() { deal.commitment.clone() } else { add_commitments(&view.addend_commitment, &deal.commitment)? };
-        rec.addend = Some(scalar_bytes(&e));
+        let addend = scalar_bytes(&e);
         e.zeroize();
-        rec.retired.insert(rec.view.user_point.clone());
-        rec.view.addend_commitment = new_commitment;
-        rec.view.user_point = reg.user_point.clone();
+        let mut retired = rec.retired.clone();
+        retired.insert(rec.view.user_point.clone());
+        let mut next = rec.view.clone();
+        next.addend_commitment = new_commitment;
+        next.user_point = reg.user_point.clone();
+        // Sealed before anything changes in memory.
+        let mut written = persisted_except(&users, &slot);
+        written.push(Persisted { view: &next, addend: Some(&*addend), retired: &retired, aux: rec.aux.done() });
+        self.persist_users(&written)?;
+        drop(written);
+        let rec = users.get_mut(&slot).ok_or_else(|| OicError::internal("user record vanished"))?;
+        rec.addend = Some(addend);
+        rec.retired = retired;
+        rec.view = next;
         for s in sessions.values_mut() {
             if s.key_id == *key_id && s.state == crate::SessionState::Running && s.user.as_ref().is_some_and(|c| c.party.key.root_id == deal.root_id) {
                 s.abort("the user rotated their share".into());
@@ -1471,6 +1665,7 @@ impl Cggmp24Secp256k1Provider {
         if sessions.contains_key(session_id) {
             return Err(OicError::resource_conflict(format!("session {session_id} already exists")));
         }
+        self.require_loaded_epoch(key_id, key_epoch)?;
         let record = ledger.allocate(key_id, key_epoch, signer_generation, session_id)?;
         let s = Session { generation: signer_generation, roster, record_id: record.record_id, ..prepared.session };
         crate::launch(&self.participant, &self.rng, &self.live, &mut sessions, session_id, s, prepared.eid, prepared.i, prepared.indexes, prepared.share, prepared.digest)
@@ -1607,6 +1802,13 @@ impl Cggmp24Secp256k1Provider {
     /// registrations under the key are refused (`ResourceConflict`), and the
     /// finished step installs nothing if the records changed anyway.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
+        self.reshare_start_staged(ceremony, old, deals, primes, None)
+    }
+
+    /// [`Self::reshare_start`]; with `stage = Some(source epoch)` the
+    /// finished step stages its output for [`Self::install_refresh`]
+    /// instead of installing it.
+    pub(crate) fn reshare_start_staged(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes, stage: Option<Epoch>) -> OicResult<Vec<CeremonyMessage>> {
         let i = self.validate_ceremony(ceremony)?;
         let od = &old.descriptor;
         if od.scheme != self.scheme || od.backend_id != crate::BACKEND_ID {
@@ -1695,9 +1897,10 @@ impl Cggmp24Secp256k1Provider {
                 )?;
                 (Some(e), c)
             };
-            let tau = public_tweak(self.scheme, &u.root_id)?;
             let d0 = addend_commitment.first().copied().unwrap_or_else(P::zero);
-            if point_from_bytes(u.user_point.as_slice())? + d0 + x_net + P::generator() * tau != point_from_bytes(u.address_key.as_slice())? {
+            let first = point_from_bytes(u.user_point.as_slice())? + d0;
+            let tau = public_tweak(self.scheme, &u.root_id, &first)?;
+            if first + x_net + P::generator() * tau != point_from_bytes(u.address_key.as_slice())? {
                 return Err(OicError::scope(format!("user {} does not add up to its address key after the reshare", u.root_id)));
             }
             let view = UserKeyView {
@@ -1727,7 +1930,7 @@ impl Cggmp24Secp256k1Provider {
         let secret = NonZero::from_secret_scalar(SecretScalar::new(&mut xs)).ok_or_else(|| OicError::invalid_request("reshared share is zero"));
         let core = IncompleteKeyShare::<Curve>::from_parts((i, key_info, secret?)).map_err(|e| OicError::scope(format!("reshared share is inconsistent: {}", e.error())))?;
         let snapshot = first.users.iter().map(ReshareUser::state).collect();
-        crate::start_aux_ceremony(self, ceremony, i, core, records, snapshot, primes)
+        crate::start_aux_ceremony(self, ceremony, i, core, records, snapshot, primes, stage)
     }
 
     /// Refuse (`ResourceConflict`) when this instance holds user records
@@ -1736,21 +1939,37 @@ impl Cggmp24Secp256k1Provider {
     /// would be undone by installing the reshared records. An instance
     /// without records for the key (a new member) has nothing to compare.
     pub(crate) fn check_user_snapshot(&self, key_id: &KeyId, snapshot: &[UserState]) -> OicResult<()> {
-        let users = self.users.lock();
-        let local: Vec<UserState> = users
-            .iter()
-            .filter(|((k, _), _)| k == key_id)
-            .map(|((_, root), r)| (*root, r.view.user_point.clone(), r.view.address_key.clone(), r.retired.iter().cloned().collect(), r.view.addend_commitment.clone()))
-            .collect();
+        let local = self.local_user_states(key_id);
         if !local.is_empty() && local != snapshot {
             return Err(OicError::resource_conflict("this instance's user records changed since the reshare deals; deal again"));
         }
         Ok(())
     }
 
+    /// Before installing a staged refresh: refuse (`ResourceConflict`) when
+    /// this instance's user records under `key_id` are neither the state the
+    /// refresh re-shared (`snapshot`) nor the refreshed records themselves
+    /// (`staged`, already sealed by an install that stopped before it
+    /// loaded the share). The freeze lives in memory, so after an abort or a
+    /// restart a registration or rotation can land first, and installing
+    /// would undo it.
+    pub(crate) fn check_refresh_users(&self, key_id: &KeyId, snapshot: &[UserState], staged: &[(RootId, UserRecord)]) -> OicResult<()> {
+        let local = self.local_user_states(key_id);
+        let mut refreshed: Vec<UserState> = staged.iter().map(|(root, r)| user_state(root, r)).collect();
+        refreshed.sort_by_key(|u| u.0);
+        if local.is_empty() || local == snapshot || local == refreshed {
+            return Ok(());
+        }
+        Err(OicError::resource_conflict("this instance's user records changed since the refresh deals; abort it and refresh again"))
+    }
+
+    fn local_user_states(&self, key_id: &KeyId) -> Vec<UserState> {
+        self.users.lock().iter().filter(|((k, _), _)| k == key_id).map(|((_, root), r)| user_state(root, r)).collect()
+    }
+
     /// Erase a network key's share and every per-user record for it from
-    /// this instance, drop any key ceremony (key generation or reshare)
-    /// running for it, so it cannot install the key again, and abort its
+    /// this instance, drop any key ceremony (key generation, reshare or
+    /// refresh) running for it and any staged refresh, so it cannot install the key again, and abort its
     /// open sessions. A departing validator calls this after a committee
     /// change; sealed copies held elsewhere must be destroyed by the
     /// operator. `NotFound` if neither a share nor a ceremony exists for the
@@ -1759,23 +1978,43 @@ impl Cggmp24Secp256k1Provider {
         // Lock order: ceremonies, sessions, users.
         let mut ceremonies = self.ceremonies.lock();
         let mut sessions = self.sessions.lock();
-        let had_ceremony = ceremonies.remove(key_id).is_some();
-        if self.keys.lock().remove(key_id).is_none() && !had_ceremony {
+        let has_staged = self.staged.lock().contains_key(key_id);
+        if !self.keys.lock().contains_key(key_id) && !ceremonies.contains_key(key_id) && !has_staged {
             return Err(not_found(format!("no share loaded for key {key_id}")));
         }
-        self.users.lock().retain(|(k, _), _| k != key_id);
+        // Seal the records' removal first: if that write fails, the key
+        // and its ceremony stay and erase_key can be retried.
+        {
+            let mut users = self.users.lock();
+            let written: Vec<Persisted<'_>> = users.iter().filter(|((k, _), _)| k != key_id).map(|(_, r)| r.persisted()).collect();
+            self.persist_users(&written)?;
+            drop(written);
+            users.retain(|(k, _), _| k != key_id);
+        }
+        ceremonies.remove(key_id);
+        self.staged.lock().remove(key_id);
+        self.keys.lock().remove(key_id);
         for s in sessions.values_mut().filter(|s| s.key_id == *key_id) {
             s.abort("key erased".into());
         }
         Ok(())
     }
 
-    pub(crate) fn install_users(&self, key_id: &KeyId, records: Vec<(RootId, UserRecord)>) {
+    /// Replace every user record under `key_id` with `records` (a finished
+    /// reshare or refresh), sealed first; a write failure installs nothing
+    /// and leaves `records` as they were, so a staged refresh stays staged.
+    pub(crate) fn install_users(&self, key_id: &KeyId, records: &mut Vec<(RootId, UserRecord)>) -> OicResult<()> {
         let mut users = self.users.lock();
+        {
+            let mut written: Vec<Persisted<'_>> = users.iter().filter(|((k, _), _)| k != key_id).map(|(_, r)| r.persisted()).collect();
+            written.extend(records.iter().map(|(_, r)| r.persisted()));
+            self.persist_users(&written)?;
+        }
         users.retain(|(k, _), _| k != key_id);
-        for (root, rec) in records {
+        for (root, rec) in records.drain(..) {
             users.insert((key_id.clone(), root), rec);
         }
+        Ok(())
     }
 }
 

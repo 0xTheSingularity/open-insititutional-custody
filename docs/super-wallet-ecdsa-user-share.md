@@ -15,7 +15,9 @@ It covers both secp256k1 schemes in
 
 - EVM: `EcdsaSecp256k1Keccak256Prehashed`.
 - Bitcoin segwit v0: `EcdsaSecp256k1Sha256dPrehashed`, P2WPKH with the
-  BIP-143 sighash. Taproot is deferred.
+  BIP-143 sighash. Taproot (P2TR) is not in this backend: it runs on the
+  separate BIP340 network key in `crates/crypto-provider-frost-secp256k1-tr`
+  (see [the FROST user share, BIP340](super-wallet-user-share.md#bip340-bitcoin-taproot)).
 
 A user's key for one scheme is
 
@@ -26,10 +28,13 @@ X_u = A_u + X_net + tau_u*G
 - `a_u` is held only by the user.
 - `x_net` is shared t-of-n by the validators. Each scheme has its own
   network key.
-- `tau_u` is public.
+- `tau_u` is public: a hash of the root id and of the `A_u` of the first
+  registration (`SW/tweak/v2`, findings section 5).
 
 The user plus exactly `t` validators sign. The validators alone cannot
-sign, and neither can the user alone. The design follows
+sign, and neither can the user alone. Once a user is registered under a
+network key, the validators do not sign under the network key alone either
+(findings section 5.2), so network-owned funds need a separate key. The design follows
 [the findings](super-wallet-ecdsa-findings.md).
 
 ## How to use it
@@ -48,9 +53,12 @@ The calls run end to end in
    wallet signs `M(W)` twice, or a passkey gives a PRF output. Then compute
    `root_id = RootId::from_canonical_address(address)` and
    `key = UserShareKey::derive(scheme, &root_id, &secret)`. The same secret
-   always gives the same key, and so the same address. The curve id `c` in
-   the derivation is `secp256k1/keccak256` or `secp256k1/sha256d`, so the
-   two schemes get different shares.
+   always gives the same key, and so the same address. The share, the
+   public tweak and the registration proof come from `oic-user-share`
+   (`oic_user_share::secp256k1`), which links no signing backend. Their
+   curve id is `secp256k1` for both schemes, so the two schemes use one
+   share `a_u` and one point `A_u`. Each scheme has its own network key, so
+   `X_u` still differs between the schemes.
 3. **Registration.** Send `key.register(&root_id, rng)` to every
    validator's `register_user(&net_key_id, &registration)`. A Schnorr proof
    of knowledge refuses rogue points. Every validator returns the same
@@ -134,9 +142,15 @@ The calls run end to end in
 | AC28 Bitcoin: a P2WPKH spend built by the Bitcoin adapter passes libbitcoinconsensus | `ac28_user_plus_5_of_7_sign_a_p2wpkh_spend_that_passes_script_verification` | `--test user_share_ac` |
 | AC6/AC26 (ECDSA): reshare to 5-of-9 keeps the addresses, reshares rotation offsets, and the old shares no longer sign | `ac06_ac26_reshare_to_5_of_9_keeps_addresses_reshares_offsets_and_retires_old_shares` | `--test user_share_ac` |
 | AC7 (ECDSA): after rotation, the old user share plus the quorum cannot sign | `ac07_old_user_share_plus_quorum_cannot_sign_after_rotation` | `--test user_share_ac` |
-| Ruling 1: validators alone produce no valid witness | `validators_alone_cannot_produce_a_valid_p2wpkh_witness` | `--test user_share_ac` |
+| Ruling 1: validators alone produce no valid witness (each refuses the validator-only session on the network key) | `validators_alone_cannot_produce_a_valid_p2wpkh_witness` | `--test user_share_ac` |
 | Ruling 2: rotation keeps `X_u` and the P2WPKH address byte-identical | `rotation_keeps_x_u_and_the_p2wpkh_address_byte_identical` | `--test user_share_ac` |
 | Exit sweep: final only after the 24 h lock time, script-valid | `exit_sweep_is_valid_only_after_the_24h_lock_time` | `--test user_share_ac` |
+| AC20 (ECDSA): validators' per-user state survives a restart sealed at rest; a restored older copy is refused | `ac20_ecdsa_per_user_state_survives_a_restart_sealed_at_rest`, `ac20_ecdsa_restored_older_user_state_is_refused` | `--test user_share` |
+| AC26 (ECDSA): a committee change reshares into sealed state that survives a restart | `ac26_ecdsa_committee_change_reshares_into_sealed_state_that_survives_a_restart` | `--test user_share` |
+| AC28 (ECDSA) through the coordinator: user plus 2-of-3 sign an ERC-20 transfer from the user's EVM address | `ac28_coordinator_signs_an_evm_transfer_from_the_user_address_with_two_of_three` | coordinator `--test user_share_ecdsa` |
+| AC5 (ECDSA): no path signs without the user side (coordinator, signer, user-side refusal) | `ac05_coordinator_refuses_an_ecdsa_user_key_job_without_the_user_party`, `ac05_signer_refuses_a_reserved_ecdsa_user_key_envelope_without_the_user_party`, `ac05_ecdsa_job_the_user_side_refuses_aborts_before_issuance` | coordinator `--test user_share_ecdsa` |
+| AC20 (ECDSA) through the coordinator: a restart keeps per-user state and slot claims; restored ledgers and per-user state are refused | `ac20_ecdsa_restart_keeps_user_state_and_slot_claims_and_refuses_snapshot_rollback` | coordinator `--test user_share_ecdsa` |
+| AC4/AC28 (ECDSA, networked) and AC5 (signer-core): user plus 2 of 3 signer-core processes sign for the user's EVM address; `Open` and FROST `OpenUser` are refused for the user key | `ac04_ecdsa_user_plus_two_signer_core_processes_sign_for_the_user_evm_address` | signer-net `--test network -- --ignored ac04_ecdsa` |
 
 The AC tests are `#[ignore]`d in the default test run, because they take
 about 40 minutes on a 2-core orb (2239 s measured in a dev build; a
@@ -145,12 +159,21 @@ the bignum and cggmp24 crates in dev). The CI job "ECDSA user-share
 acceptance" in `.github/workflows/rust.yml` runs them:
 `cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2`.
 
+The coordinator tests run with
+`cargo test --locked -p oic-service-coordinator --test user_share_ecdsa`
+(about 2 minutes on a 2-core orb, most of it the one key generation and
+aux run per binary). The networked test is `#[ignore]`d and runs in the same
+CI job:
+`cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa`.
+
 The other requirements are covered in `--test user_share`:
 
 - User plus any `t` validators sign:
   `user_plus_any_two_of_three_validators_sign_for_the_user_address`.
 - Neither side signs alone: `validators_alone_cannot_sign_for_the_user`
   and `user_alone_cannot_sign`.
+- A network key with a registered user refuses a validator-only session:
+  `a_network_key_with_registered_users_refuses_a_validator_only_session`.
 - Rogue-key registration is refused:
   `registration_refuses_rogue_points_and_foreign_proofs`.
 - Nonce and operation rules, each shown on each side:
@@ -192,6 +215,44 @@ authorization by the wrong share are refused:
   That works, but whether it is safe is open (findings §2). The API takes
   primes per run, so production can pass fresh ones.
 
+## Per-user validator state at rest
+
+How to keep a validator's per-user state across restarts: build the
+provider, then call
+`Cggmp24Secp256k1Provider::with_user_state(path, at_rest_key, high_water)`
+before any per-user call. Keep `high_water` (for example
+`oic_one_time_state_ledger::FileHighWater`) on storage apart from `path`.
+
+- **What is sealed.** Each user's view, this validator's addend share, the
+  retired user points and the completed per-user aux info, in one file
+  sealed with `oic-at-rest` (format `oic-cggmp24-secp256k1-user-state/v1`,
+  the same layout and fencing as FROST's v2 format). Every registration,
+  accepted rotation deal, completed aux run, committee change and
+  `erase_key` writes the file (fsynced, renamed into place) before it
+  returns, and raises the mark.
+- **What is refused.** A file below the mark, or a missing file while the
+  mark is above zero (a restored older copy or a deleted file), a wrong
+  key, and a file for another participant or scheme. An older copy would
+  make a retired user share usable again.
+- **Nonces.** Signing sessions never write this file. A session's nonces
+  live only in its protocol thread and its one-time record in the signer's
+  fenced ledger, so no crash, restore or rollback of this file brings a
+  signing nonce back.
+
+## Networked signing (signer-core and signer-net)
+
+How a user plus `t` networked cores sign: give the coordinator a
+`Cggmp24UserSignerEndpoint` for the user and a `RemoteSigner` per core.
+Each core loads its per-user state with `with_user_state` and the user key
+with `Signer::load_user_key`. The coordinator opens the user, then each core
+with `SessionControl::OpenUserRelay` carrying the user's first messages for
+it. The cores exchange their own rounds over peer frames. Every message to
+or from the user goes through the coordinator: `UserRelay` controls carry
+the user's messages to a core, and `SessionResult::ToUser` replies carry the
+core's messages back, until every core reports itself prepared.
+Signer-core refuses a cggmp24 user key through `Open`, `OpenFinalized` and
+`OpenUser`.
+
 ## What still differs from the FROST version
 
 - **Exactly `t` validators.** cggmp24 signs with exactly `t` validators.
@@ -225,28 +286,26 @@ authorization by the wrong share are refused:
   (including validators reusing Paillier keys across users), the Feldman
   resharing (it has no complaint round and no agreement on the set of
   dealers), the rotation deals, and cggmp24 0.7.0.
-- **Persistence.** The user's aux info lives in memory only, like the
-  validators' per-user state above. Network shares are sealed as before.
-- **Transport and agreement.** Deals, sub-shares, and aux and signing
-  messages are passed in process. Production needs encrypted
-  point-to-point delivery and agreement on the public deal and view.
+- **The user's own state.** The user's aux info lives in memory only, on
+  its `Cggmp24UserSigner`. Validators seal theirs (see above).
+- **Transport and agreement.** Deals, sub-shares and aux messages are
+  passed in process. In networked signing the cores' messages travel over
+  signer-net's authenticated, encrypted peer links, but the user's
+  point-to-point messages (rounds 1b and 2) pass through the coordinator,
+  which can read them; cggmp24 asks for encrypted point-to-point channels.
+  Production needs them encrypted end to end between the user and each
+  core, and agreement on the public deal and view.
 - **Capability flags.** `supports_refresh` stays `false`. The reshare is
   an unreviewed design and is not declared, as RFC 0001 §6.1/§7.4 require
   for anything that is not a reviewed backend protocol.
-- **Not wired in.** For FROST, the signer, coordinator and signer-net run
-  user sessions (gap 0001-17). For cggmp24, the provider implements
-  `user_address_key` and `start_user_signing_session`, which
-  `oic_signer::Signer::load_user_key` and `open_session` call; no test
-  runs that path for cggmp24 yet. The coordinator has no
-  cggmp24 user driver (`driver_for` refuses user keys of the secp256k1
-  schemes), there is no cggmp24 user endpoint, and signer-net does not run
-  the per-user aux generation, the reshare or the exit sweep. The signer
+- **Not wired in.** The signer, coordinator (`Cggmp24Secp256k1UserDriver`,
+  `Cggmp24UserSignerEndpoint`) and signer-net run cggmp24 user signing
+  sessions. Signer-net does not run the per-user aux generation, the
+  reshare or the exit sweep: the networked test enrolls offline and hands
+  each core its sealed per-user state file. The signer
   derives the replay slot with `NativeNonceSlot::from_resources`, which
   takes exactly one resource, so a Bitcoin spend with several inputs is
   refused there; `utxo_party` signs one input per session.
-- **Per-user validator state is not sealed.** The FROST backend now seals
-  it (`user_state.rs`). The cggmp24 aux info, addend shares and retired
-  points still live in memory only.
 - **The exit sweep covers only the UTXOs it was signed for.** New deposits
   need a new pre-signed sweep. A sweep is invalidated when one of its UTXOs
   is spent elsewhere.

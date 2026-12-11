@@ -9,7 +9,7 @@ use oic_domain_types::*;
 use oic_policy_kernel::{count_quorum_signatures, intent_hash, policy_hash, verify_policy_admin_signatures, Decision};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Static configuration of one authority deployment.
 #[derive(Clone, Debug)]
@@ -61,6 +61,9 @@ pub enum AuthorityEvent {
     Aborted { reservation_id: ReservationId, reason: AbortReason, commit_sequence: u64 },
     /// Chain evidence moved `candidate_id` in `family_id` to `lifecycle`.
     Observed { family_id: OperationFamilyId, candidate_id: CandidateId, lifecycle: LifecycleState, commit_sequence: u64 },
+    /// A pre-sign check verdict (screening or co-signer) was recorded for
+    /// `intent_id`; see [`crate::CheckVerdict`].
+    CheckRecorded { intent_id: IntentId, kind: crate::CheckKind, outcome: crate::CheckOutcome, detail: String, commit_sequence: u64 },
 }
 
 /// Result of registering an intent: its id and operation family.
@@ -297,6 +300,8 @@ pub enum AuthorityCommand {
     /// Order `SIGNATURE_OBSERVED` for a released reservation. Output is
     /// [`AuthorityOutput::Observed`]; see [`SignatureObservation`].
     RecordSignature { reservation_id: ReservationId, observation: SignatureObservation },
+    /// `Authority::record_check`.
+    RecordCheck { intent: Box<Intent>, verdict: crate::CheckVerdict },
 }
 
 impl std::fmt::Debug for AuthorityCommand {
@@ -387,6 +392,11 @@ pub fn apply(
         AuthorityCommand::AdvanceLedgerMark { ledger_id, sequence } => AuthorityOutput::Committed(transition.advance_ledger_mark(ledger_id, sequence)?),
         AuthorityCommand::RecordSignature { reservation_id, observation } => {
             AuthorityOutput::Observed(transition.record_signature(&reservation_id, observation)?)
+        }
+        AuthorityCommand::RecordCheck { intent, verdict } => {
+            let (sequence, event) = transition.tx(|st, now| crate::checks::record_check(config, st, &intent, verdict, now))?;
+            transition.emit(event);
+            AuthorityOutput::Committed(sequence)
         }
     };
     Ok((transition.state.into_inner(), output, transition.events.into_inner()))
@@ -647,8 +657,12 @@ impl Transition<'_> {
             if family.quarantined {
                 return Err(err(ErrorCode::IssuanceUncertain, "operation family quarantined by conflicting chain evidence"));
             }
+            // Pre-sign checks run before any grant counts: screening must
+            // pass and no check may have failed.
+            crate::checks::require_checks(st, policy, &req.intent_id, &req.vault_id)?;
             crate::approvals::require_recorded_grants(st, &req.grants, now)?;
             let mut approvers: Vec<&CredentialId> = Vec::new();
+            let mut cosigned = rule.cosigner.is_none();
             for g in &req.grants {
                 let b = &g.body;
                 if b.intent_id != req.intent_id
@@ -659,22 +673,44 @@ impl Transition<'_> {
                 {
                     return Err(OicError::scope("grant not bound to this intent, vault, and policy epoch"));
                 }
+                // The rule's co-signer signs as `Automated` and never counts
+                // toward the human quorum below.
                 if st.ordered_approvals.is_some() {
-                    if !rule.approval_roles.contains(&b.approver_role) {
-                        return Err(OicError::policy_denied("approval role is not permitted by the matched rule"));
-                    }
                     if let GrantScope::ExactCandidate { candidate_id, candidate_revision, .. } = &b.scope {
                         if candidate_id != &req.candidate_id || *candidate_revision != req.candidate_revision {
                             return Err(OicError::scope("recorded approval names a different candidate"));
                         }
                     }
                 }
+                if rule.cosigner.as_ref() == Some(&b.approver_credential_id) {
+                    if b.approver_role != ApprovalRole::Automated {
+                        return Err(OicError::policy_denied("co-signer grant must use the Automated role"));
+                    }
+                    cosigned = true;
+                    continue;
+                }
+                if st.ordered_approvals.is_some() && !rule.approval_roles.contains(&b.approver_role) {
+                    return Err(OicError::policy_denied("approval role is not permitted by the matched rule"));
+                }
                 if !approvers.contains(&&b.approver_credential_id) {
                     approvers.push(&b.approver_credential_id);
                 }
             }
-            if approvers.len() < usize::from(rule.required_approvals) {
+            // Larger outflows may need a higher tier's quorum
+            // (`PolicyRule::approval_tiers`). Sum the entries per asset, as
+            // the kernel's `operation_outflow` does, so splitting one transfer
+            // into several claimed outflows cannot stay under a tier.
+            let mut per_asset: BTreeMap<&AssetId, Amount> = BTreeMap::new();
+            for o in &req.claims.asset_outflows {
+                let total = per_asset.entry(&o.asset_id).or_insert(Amount::ZERO);
+                *total = total.checked_add(o.amount_base_units).ok_or_else(|| OicError::invalid_request("claimed outflows overflow"))?;
+            }
+            let largest_outflow = per_asset.into_values().max().unwrap_or(Amount::ZERO);
+            if approvers.len() < usize::from(rule.required_approvals_for(largest_outflow)) {
                 return Err(err(ErrorCode::ApprovalRequired, "fewer distinct approvers than the rule requires"));
+            }
+            if !cosigned {
+                return Err(err(ErrorCode::ApprovalRequired, "the matched rule requires its co-signer's grant"));
             }
             if req.issuance_deadline <= now {
                 return Err(OicError::invalid_request("issuance deadline already passed"));
@@ -742,11 +778,7 @@ impl Transition<'_> {
                 st.resource_locks.insert((*r).clone(), req.family_id.clone());
             }
 
-            let evm: Vec<&NativeResource> = resources.iter().copied().filter(|r| matches!(r, NativeResource::EvmNonce { .. })).collect();
-            let claim_mode = match evm.as_slice() {
-                [only] => ExposureClaimMode::MutuallyExclusiveWithFamily { resource: (*only).clone() },
-                _ => ExposureClaimMode::Additive,
-            };
+            let claim_mode = ExposureClaimMode::stored_for_resources(&req.claims.resources);
             let reservation = Reservation {
                 reservation_id: reservation_id.clone(),
                 reservation_version: 1,
@@ -871,6 +903,10 @@ impl Transition<'_> {
                 return Err(OicError::stale_evidence("caller freshness context disagrees with authority clock"));
             }
             crate::approvals::require_recorded_grants(st, &rec.recorded_grants, now)?;
+            // A screening or co-signer `Fail` recorded after the reservation
+            // (a concurrent screening request) still stops the first issuance.
+            let policy = st.policy.as_ref().ok_or_else(|| err(ErrorCode::StalePolicy, "no active policy"))?;
+            crate::checks::require_checks(st, policy, &rec.intent_id, &rec.reservation.vault_id)?;
             // A replacement that is not provably mutually exclusive with a
             // possibly issued sibling could be a second live payment (§3.4).
             let fam_id = rec.reservation.operation_family_id.clone();
@@ -878,11 +914,18 @@ impl Transition<'_> {
                 if id == &req.reservation_id || other.reservation.operation_family_id != fam_id {
                     continue;
                 }
-                let exclusive = matches!((&rec.claim_mode, &other.claim_mode),
-                    (ExposureClaimMode::MutuallyExclusiveWithFamily { resource: a }, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: b }) if a == b);
+                let mode = rec.effective_claim_mode();
+                let exclusive = mode.excludes(&other.effective_claim_mode());
                 match &other.state {
                     ReservationState::Released { .. } if !exclusive => {
                         return Err(err(ErrorCode::IssuanceUncertain, "a non-exclusive sibling may already be issued; invalidation evidence required"));
+                    }
+                    // Settlement finds the issued candidate by its id, so two
+                    // possibly issued fee bumps must not share one.
+                    ReservationState::Released { .. }
+                        if matches!(mode, ExposureClaimMode::MutuallyExclusiveInputSet { .. }) && other.reservation.candidate_id == rec.reservation.candidate_id =>
+                    {
+                        return Err(err(ErrorCode::Conflict, "a possibly issued sibling has the same candidate id; build the fee bump under a new candidate id"));
                     }
                     ReservationState::Settled { success: true, .. } => {
                         return Err(err(ErrorCode::Conflict, "operation already finalized successfully"));
@@ -1168,13 +1211,14 @@ impl Transition<'_> {
                         r.state = ReservationState::Settled { issuance_id, success: execution_success, fee_paid };
                         r.candidate_lifecycle = l;
                     }
-                    // The nonce is consumed: mutually exclusive siblings can never execute.
-                    if let ExposureClaimMode::MutuallyExclusiveWithFamily { resource } = &rec.claim_mode {
+                    // The nonce or the inputs are consumed: mutually exclusive siblings can never execute.
+                    let mode = rec.effective_claim_mode();
+                    if mode != ExposureClaimMode::Additive {
                         for (id, other) in st.reservations.iter_mut() {
                             if id == &rid || &other.reservation.operation_family_id != family_id || !other.state.is_active() {
                                 continue;
                             }
-                            if matches!(&other.claim_mode, ExposureClaimMode::MutuallyExclusiveWithFamily { resource: r } if r == resource) {
+                            if mode.excludes(&other.effective_claim_mode()) {
                                 let issued = match &other.state {
                                     ReservationState::Released { issuance_id } => Some(issuance_id.clone()),
                                     _ => None,

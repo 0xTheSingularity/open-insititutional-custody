@@ -30,6 +30,11 @@ pub const KEY_RECENT_BLOCKHASH: &str = "recent_blockhash";
 /// Key of the 8-byte LE last valid block height of `recent_blockhash`;
 /// verification refuses a candidate once the evidence height is above it.
 pub const KEY_BLOCKHASH_LAST_VALID_HEIGHT: &str = "blockhash_last_valid_height";
+/// Key of the 8-byte LE block height of the evidence view: the number of
+/// blocks produced, which falls behind the slot (`state.height`) whenever a
+/// leader skips its slot. Blockhash expiry compares this, never the slot.
+/// Read it with [`view_block_height`].
+pub const KEY_BLOCK_HEIGHT: &str = "block_height";
 /// Key of the 8-byte LE base fee per signature.
 pub const KEY_LAMPORTS_PER_SIGNATURE: &str = "lamports_per_signature";
 /// Key of the 8-byte LE rent-exempt minimum of a token account; required
@@ -41,6 +46,29 @@ pub const KEY_CU_LIMIT: &str = "cu_limit";
 /// Optional key of an 8-byte LE compute-unit price in micro-lamports; when
 /// present the builder adds `SetComputeUnitPrice`.
 pub const KEY_CU_PRICE: &str = "cu_price";
+
+/// Block height of the evidence view, for comparison with a blockhash's
+/// `lastValidBlockHeight`.
+///
+/// How to use it: a live source must put [`KEY_BLOCK_HEIGHT`] in every
+/// bundle, read no later than the view (an older read is safe: it only
+/// delays expiry). Without the item, only `DevelopmentSimulator` evidence
+/// falls back to `state.height`, because the simulator never skips a slot;
+/// any other bundle fails with `StaleEvidence`. Public clusters skip slots
+/// (devnet's slot ran about 13 million ahead of its block height on
+/// 2026-12-07), so comparing the slot would declare live blockhashes
+/// expired.
+///
+/// Verify: `cargo test -p oic-adapter-solana --test adapter solana_expiry`.
+pub fn view_block_height(ev: &EvidenceBundle) -> OicResult<u64> {
+    match ev.items.get(KEY_BLOCK_HEIGHT) {
+        Some(_) => get_u64(ev, KEY_BLOCK_HEIGHT),
+        None if ev.trust_level == oic_domain_types::EvidenceTrustLevel::DevelopmentSimulator => Ok(ev.state.height),
+        None => Err(OicError::stale_evidence(format!(
+            "evidence has no `{KEY_BLOCK_HEIGHT}` item; a live Solana source must report the view's block height, not only its slot"
+        ))),
+    }
+}
 
 /// SPL token account states.
 ///

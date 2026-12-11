@@ -657,10 +657,10 @@ fn check_blockhash_evidence(blockhash: &[u8; 32], evidence: &EvidenceBundle) -> 
         return Err(OicError::unverifiable("message recent_blockhash differs from the evidence recent_blockhash"));
     }
     let last_valid = get_u64(evidence, KEY_BLOCKHASH_LAST_VALID_HEIGHT)?;
-    if evidence.state.height > last_valid {
+    let height = view_block_height(evidence)?;
+    if height > last_valid {
         return Err(OicError::stale_evidence(format!(
-            "recent blockhash expired: evidence height {} is past last valid height {last_valid}",
-            evidence.state.height
+            "recent blockhash expired: evidence block height {height} is past last valid height {last_valid}"
         )));
     }
     Ok(last_valid)
@@ -1139,6 +1139,7 @@ impl ChainAdapter for SolanaAdapter {
         if evidence.state.commitment != profile.finality_commitment {
             return Ok(InvalidationEvidence::Unknown);
         }
+        let height = view_block_height(evidence)?;
         let mut expired = Vec::with_capacity(candidates.len());
         for c in candidates {
             let msg = Message::decode(c.native_unsigned_bytes.as_slice())?;
@@ -1151,7 +1152,7 @@ impl ChainAdapter for SolanaAdapter {
             } else {
                 return Ok(InvalidationEvidence::Unknown);
             };
-            if evidence.state.height < last_valid.saturating_add(profile.finality_depth) {
+            if height < last_valid.saturating_add(profile.finality_depth) {
                 return Ok(InvalidationEvidence::Unknown);
             }
             // Every possibly-issued candidate's signature must be known so that a
@@ -1174,7 +1175,7 @@ impl ChainAdapter for SolanaAdapter {
         Ok(InvalidationEvidence::Definitive {
             reason: format!(
                 "all family blockhashes expired: evidence block height {} >= last_valid_height + finality_depth {} under `{}` for [{}]; no family signature succeeded",
-                evidence.state.height,
+                height,
                 profile.finality_depth,
                 profile.finality_commitment,
                 expired.join(", ")

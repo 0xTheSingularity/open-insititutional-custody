@@ -12,7 +12,10 @@ env:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: on the ubuntu-26.04 image behind ubuntu-latest, apt
+    # lists only the Microsoft repository, so softhsm2 is not found.
+    # Verify: the SoftHSM2 step of this job installs the package.
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v4
@@ -23,6 +26,15 @@ jobs:
       run: cargo build --workspace --locked
     - name: Run tests
       run: cargo test --workspace --locked
+    # The TypeScript SDK test drives the oic-local-stack and oic-approve
+    # binaries built above. Not audited; never use with real funds.
+    # Verify: `cd sdk/typescript && npm ci && npm run typecheck && npm test`.
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: "22"
+    - name: TypeScript SDK against the local stack
+      working-directory: sdk/typescript
+      run: npm ci && npm run typecheck && npm test
     - name: Reject ALPHA APIs in the production network
       env:
         RUSTFLAGS: --cfg commonware_stability_BETA
@@ -32,7 +44,9 @@ jobs:
   # criteria on a 5-of-7 committee reshared to 5-of-9. The tests are
   # #[ignore]d in the build job because every per-user aux run proves
   # Paillier parameters to 8 to 10 parties: about 40 minutes even though
-  # the bignum and cggmp24 crates are optimized in every profile.
+  # the bignum and cggmp24 crates are optimized in every profile. The
+  # networked test runs a key generation, a per-user aux run and three
+  # signer-core processes, so it is #[ignore]d in the build job too.
   ecdsa-user-share:
     name: ECDSA user-share acceptance
     runs-on: ubuntu-latest
@@ -42,10 +56,15 @@ jobs:
     - uses: dtolnay/rust-toolchain@1.95.0
     - name: Acceptance tests (release build)
       run: cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2
+    - name: User plus two signer-core processes sign for the user's EVM address (release build)
+      run: cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa
 
   topology:
     name: Topology qualification
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: on the ubuntu-26.04 image behind ubuntu-latest, apt
+    # lists only the Microsoft repository, so softhsm2 is not found.
+    # Verify: the SoftHSM2 step of this job installs the package.
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v4
@@ -54,6 +73,10 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2
     - name: Real OS processes sharing one address
       run: cargo test -p oic-service-node-runner --test topology --locked -- --ignored --nocapture
+    # AC4 at ETO's committee size (not audited; never use with real funds):
+    # a super wallet user plus 5 of 7 signer-core processes over real sockets.
+    - name: Super wallet user + 5-of-7 signer-core processes
+      run: cargo test -p oic-service-signer-net --test network --locked ac04_user_plus_five_of_seven -- --ignored --nocapture
     - name: One container and one address per node
       run: ./deploy/docker/qualify.sh
 
@@ -97,3 +120,27 @@ jobs:
           echo "::error::a real-node test skipped itself although the binaries are installed"
           exit 1
         fi
+
+  # Public test networks over the internet: Bitcoin signet and testnet4
+  # through mempool.space (read-only plus a broadcast the node must reject),
+  # and the XRPL testnet, Aptos devnet and Sui devnet, whose captcha-free faucets fund a
+  # fresh FROST wallet for a real payment on every run. Mainnet is refused by the clients unless
+  # mainnet_enabled is set, which nothing in CI does.
+  public-testnets:
+    name: Public testnets (live)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.95.0
+    - name: Bitcoin signet and testnet4 (Esplora)
+      run: cargo test -p oic-service-chain-rpc --test bitcoin_esplora --locked -- --include-ignored --test-threads 1
+    - name: Ethereum Sepolia and Solana devnet (publicnode, api.devnet.solana.com)
+      run: cargo test -p oic-service-chain-rpc --test public_testnets --locked -- --ignored --test-threads 1
+    - name: EVM L2 testnets (Base, OP, Arbitrum, Polygon, HyperEVM, Monad)
+      run: cargo test -p oic-service-chain-rpc --test evm_l2_testnets --locked -- --ignored --test-threads 2
+    - name: XRPL testnet (rippled, faucet-funded FROST payment)
+      run: cargo test -p oic-service-chain-rpc --test xrpl_testnet --locked -- --include-ignored --test-threads 1 --nocapture
+    - name: Aptos devnet (fullnode REST and indexer, faucet-funded FROST transfer)
+      run: cargo test -p oic-service-chain-rpc --test aptos_devnet --locked -- --include-ignored --test-threads 1 --nocapture
+    - name: Sui devnet (GraphQL, faucet-funded FROST transfer)
+      run: cargo test -p oic-service-chain-rpc --test sui_devnet --locked -- --include-ignored --test-threads 1 --nocapture

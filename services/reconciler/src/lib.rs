@@ -168,7 +168,10 @@ impl Reconciler {
                 if old.address.address == address.address
                     && old.address.address_display == address.address_display
                     && old.address.chain_wallet_id == address.chain_wallet_id
-                    && old.address.supported_assets == address.supported_assets
+                    // Restarts re-enroll from provisioning, which predates
+                    // tokens added later by `support_asset`: a stored set that
+                    // contains every requested asset is the same enrollment.
+                    && address.supported_assets.iter().all(|a| old.address.supported_assets.contains(a))
                     && old.address.vault_id == address.vault_id
                     && old.address.chain_profile_id == address.chain_profile_id
                     && old.address.network_id == address.network_id
@@ -218,6 +221,40 @@ impl Reconciler {
                 },
             );
             Ok(())
+        })
+    }
+
+    /// Watch and journal a token added after enrollment: register `asset`
+    /// and add it to `supported_assets` of every controlled wallet enrolled
+    /// on its network, so later movements post to the journal instead of
+    /// opening `UnknownAsset` cases. Call it only after the administrative
+    /// quorum enrolled the asset (the API does so when an asset proposal
+    /// activates). Idempotent; returns the wallets that now support it.
+    /// Refuses (`ResourceConflict`) a different asset under the same id, or
+    /// the same chain identity under another id. Movements observed before
+    /// this call keep their cases, and a balance held before it shows as a
+    /// checkpoint difference until a signed correction posts it.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler support_asset`.
+    pub fn support_asset(&self, asset: &Asset) -> OicResult<Vec<ChainWalletId>> {
+        self.store.transact(|s| {
+            if s.assets.get(&asset.asset_id).is_some_and(|old| old != asset)
+                || s.assets.values().any(|old| old.asset_id != asset.asset_id && old.network_id == asset.network_id && old.asset == asset.asset)
+            {
+                return Err(OicError::resource_conflict("asset identity is immutable and unique"));
+            }
+            s.assets.insert(asset.asset_id.clone(), asset.clone());
+            let mut wallets = Vec::new();
+            for e in s.enrollments.values_mut() {
+                if e.address.network_id != asset.network_id || e.address.custody != AddressCustody::Controlled {
+                    continue;
+                }
+                if !e.address.supported_assets.contains(&asset.asset_id) {
+                    e.address.supported_assets.push(asset.asset_id.clone());
+                }
+                wallets.extend(e.address.chain_wallet_id.clone());
+            }
+            Ok(wallets)
         })
     }
 
@@ -313,6 +350,35 @@ impl Reconciler {
         })
     }
 
+    /// Start a live chain profile's scan after the block at `height` with
+    /// `hash`, instead of at genesis.
+    ///
+    /// How to use it: record the chain's head when the wallet keys are
+    /// generated, before any funding, and anchor each profile once before its
+    /// first [`Self::sync`]. Every later scan, rescan and backfill stays above
+    /// the anchor, and the next block must name `hash` as its parent, so a
+    /// source on another chain fails closed with `StaleEvidence`. Movements
+    /// before the anchor are never observed: anchor only addresses that held
+    /// nothing at that block. Repeating the same anchor is a no-op; another
+    /// anchor, or one after scanning began, is `ResourceConflict`.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl anchored_scan_skips_history_and_refuses_a_foreign_anchor`.
+    pub fn anchor(&self, chain_profile_id: &ChainProfileId, height: u64, hash: Bytes) -> OicResult<()> {
+        self.store.transact(|s| {
+            match s.anchors.get(chain_profile_id) {
+                Some(existing) if *existing == (height, hash.clone()) => return Ok(()),
+                Some(_) => return Err(OicError::resource_conflict("chain profile already has another scan anchor")),
+                None => {}
+            }
+            if s.scanned_blocks.get(chain_profile_id).is_some_and(|b| !b.is_empty()) {
+                return Err(OicError::resource_conflict("chain profile was scanned before it was anchored"));
+            }
+            s.anchors.insert(chain_profile_id.clone(), (height, hash.clone()));
+            s.scanned_blocks.entry(chain_profile_id.clone()).or_default().insert(height, hash);
+            Ok(())
+        })
+    }
+
     /// Scan all missed heights in one atomic commit. Re-check the source's
     /// head before commit, so a moving fork cannot splice two histories.
     ///
@@ -326,6 +392,74 @@ impl Reconciler {
         self.sync_from(source, None)
     }
 
+    /// Start indexing `source`'s profile at `height` instead of at genesis,
+    /// for a live network with a long history: the block at `height` is
+    /// recorded as scanned (its hash is the durable anchor that later scans
+    /// must descend from), so the next [`Reconciler::sync`] scans from
+    /// `height + 1`. Effects at or below `height` are never discovered, so
+    /// anchor before the wallet's first deposit.
+    ///
+    /// The anchor must be the source's finalized checkpoint itself, so its
+    /// hash is checked against finality: a closed but unfinalized block can
+    /// be replaced (XRPL allows competing closed ledgers), and a lower
+    /// height served by number has no proven ancestry. Pass
+    /// `source.finalized().height`; when finality moved on meanwhile the
+    /// call is `StaleEvidence` and the profile stays fresh, so read it again
+    /// and retry.
+    ///
+    /// Enroll every address first: enrolling another address later makes
+    /// `sync` rescan from genesis, which a pruned public node refuses. Refused
+    /// (`InvalidRequest`) once the profile has scanned blocks, above the
+    /// source's finalized height, and for an EVM profile, whose allowance
+    /// inventory needs every `Approval` log from genesis. Test: `xrpl_sync_starts_at_an_anchor_and_tolerates_a_moving_head`
+    /// in `tests/bitcoin_xrpl.rs`.
+    ///
+    /// Verify: `cargo test -p oic-service-reconciler --test bitcoin_xrpl xrpl_sync_starts_at_an_anchor`
+    pub fn start_at(&self, source: &dyn BlockSource, height: u64) -> OicResult<IndexCursor> {
+        let profile = source.profile();
+        if profile.adapter_id.as_str() == oic_adapter_evm::ADAPTER_ID {
+            return Err(OicError::invalid_request(
+                "an EVM profile scans from genesis: its allowance inventory is complete only with every Approval log",
+            ));
+        }
+        // One finality snapshot for the check and the cursor.
+        let finality = source.finalized();
+        if finality.hash.is_empty() {
+            return Err(OicError::stale_evidence("source finality is unavailable; retry"));
+        }
+        if height > finality.height {
+            return Err(OicError::invalid_request("anchor is above the finalized height; a non-final anchor can be replaced"));
+        }
+        if height < finality.height {
+            return Err(OicError::stale_evidence(format!("anchor {height} is below the finalized checkpoint {}; anchor at the checkpoint", finality.height)));
+        }
+        let block = source.block(height)?;
+        // The anchor must be the finalized block, not a competing closed one
+        // the source served by number.
+        if block.state.hash != finality.hash {
+            return Err(OicError::stale_evidence("anchor block is not the finalized block at that height; retry"));
+        }
+        let now = source.now();
+        self.store.transact(|s| {
+            if s.scanned_blocks.get(&profile.chain_profile_id).is_some_and(|b| !b.is_empty()) {
+                return Err(OicError::invalid_request("chain profile already has scanned blocks; anchor only a fresh profile"));
+            }
+            s.scanned_blocks.entry(profile.chain_profile_id.clone()).or_default().insert(height, block.state.hash.clone());
+            let cursor = IndexCursor {
+                cursor_id: CursorId::unchecked(profile.chain_profile_id.to_string()),
+                chain_profile_id: profile.chain_profile_id.clone(),
+                network_id: profile.network_id.clone(),
+                last_scanned_height: Some(height),
+                last_scanned_hash: Some(block.state.hash.clone()),
+                finalized_height: finality.height,
+                monitored_addresses: s.enrollments.values().filter(|e| e.address.chain_profile_id == profile.chain_profile_id).count() as u64,
+                updated_at: now,
+            };
+            s.cursors.insert(profile.chain_profile_id.clone(), cursor.clone());
+            Ok(cursor)
+        })
+    }
+
     /// Catch up to the source head, or rescan exactly the supplied inclusive
     /// backfill range. Reconcile forks and finality in the same store
     /// transaction as the cursor; propagate scan or persistence errors.
@@ -335,10 +469,34 @@ impl Reconciler {
         backfill: Option<(u64, u64)>,
     ) -> OicResult<IndexCursor> {
         let profile = source.profile();
-        let head = source.head();
-        let finality = source.finalized();
         let now = source.now();
         self.store.transact(|s| {
+            // Read head and finality under the store lock: a head read
+            // before another scan committed a higher tip would make that
+            // scan's progress look like a fork and reverse its movements.
+            let head = source.head();
+            let finality = source.finalized();
+            // A live client reports an empty hash when it cannot read its
+            // head; treating that as height 0 would look like a rewind and
+            // reverse canonical movements.
+            if head.hash.is_empty() || finality.hash.is_empty() {
+                return Err(OicError::stale_evidence("source head or finality is unavailable; retry"));
+            }
+            // A head below finality comes from a lagging backend, not a
+            // rewind: finalized blocks are never replaced.
+            if head.height < finality.height {
+                return Err(OicError::stale_evidence("source head is below its finalized height; retry"));
+            }
+            // Check the source against the durable anchor before fork
+            // cleanup can prune it: a source below the anchor, or one that
+            // disagrees at the anchor height, changes nothing.
+            if let Some((height, hash)) = s.anchors.get(&profile.chain_profile_id) {
+                if head.height < *height || source.block_hash(*height)? != *hash {
+                    return Err(OicError::stale_evidence(
+                        "the source does not contain this profile's scan anchor",
+                    ));
+                }
+            }
             let previous = s
                 .scanned_blocks
                 .get(&profile.chain_profile_id)
@@ -352,13 +510,13 @@ impl Reconciler {
             let tip_changed = match previous.last_key_value() {
                 None => false,
                 Some((height, hash)) => {
-                    *height > head.height || source.block(*height)?.state.hash != *hash
+                    *height > head.height || source.block_hash(*height)? != *hash
                 }
             };
             let mut fork = None;
             if tip_changed {
                 for (height, hash) in &previous {
-                    if *height > head.height || source.block(*height)?.state.hash != *hash {
+                    if *height > head.height || source.block_hash(*height)? != *hash {
                         fork = Some(*height);
                         break;
                     }
@@ -392,20 +550,21 @@ impl Reconciler {
                 .values()
                 .filter(|e| e.address.chain_profile_id == profile.chain_profile_id)
                 .count() as u64;
+            let first = s.anchors.get(&profile.chain_profile_id).map(|(h, _)| h + 1).unwrap_or(0);
             let start = if s
                 .cursors
                 .get(&profile.chain_profile_id)
                 .is_some_and(|c| c.monitored_addresses != monitored)
             {
-                0
+                first
             } else {
                 s.scanned_blocks
                     .get(&profile.chain_profile_id)
                     .and_then(|b| b.last_key_value())
                     .map(|(h, _)| h + 1)
-                    .unwrap_or(0)
+                    .unwrap_or(first)
             };
-            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start);
+            let start = backfill.map(|(from, _)| from.min(start)).unwrap_or(start).max(first);
             // A bounded backfill scans only its requested range; its durable
             // side effects must match the recorded job.
             let end = backfill
@@ -445,6 +604,18 @@ impl Reconciler {
                     .or_default()
                     .insert(height, block.state.hash);
             }
+            // Accept only below a finality checkpoint the recorded blocks
+            // contain: a recorded block at that height with another hash is
+            // a competing block the source served by number. A checkpoint
+            // above the recorded range (a bounded backfill) accepts nothing
+            // yet; the next ordinary sync does.
+            let accept_through = match s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&finality.height)) {
+                Some(hash) if *hash == finality.hash => Some(finality.height),
+                Some(_) => {
+                    return Err(OicError::stale_evidence("the recorded block at the finalized height is not the finalized block; retry"));
+                }
+                None => None,
+            };
             let ids: Vec<_> = s
                 .movements
                 .values()
@@ -452,15 +623,31 @@ impl Reconciler {
                     r.movement.chain_profile_id == profile.chain_profile_id
                         && r.movement.canonicality == Canonicality::Canonical
                         && r.movement.acceptance == MovementAcceptance::Observed
-                        && r.movement.observed_state.height <= finality.height
+                        && accept_through.is_some_and(|f| r.movement.observed_state.height <= f)
                 })
                 .map(|r| r.movement.movement_id.clone())
                 .collect();
             for id in ids {
                 self.accept(s, &id, now)?;
             }
-            if source.head() != head || source.finalized() != finality {
+            // A live chain keeps producing blocks while the scan runs, so a
+            // newer head is fine. What is not fine is a replaced scanned
+            // tip (every replaced ancestor changes it too) or a finality
+            // checkpoint that moved back or was replaced.
+            let final_now = source.finalized();
+            if final_now.height < finality.height || (final_now.height == finality.height && final_now.hash != finality.hash) {
                 return Err(OicError::stale_evidence("chain changed during scan; retry"));
+            }
+            // Check the block scanned last in this run and the retained tip,
+            // which an empty range or a backfill below the tip leaves unchecked.
+            let retained = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.last_key_value()).map(|(h, _)| *h);
+            let mut checks: Vec<u64> = (start <= end).then_some(end).into_iter().chain(retained).collect();
+            checks.dedup();
+            for height in checks {
+                let recorded = s.scanned_blocks.get(&profile.chain_profile_id).and_then(|b| b.get(&height)).cloned();
+                if Some(source.block(height)?.state.hash) != recorded {
+                    return Err(OicError::stale_evidence("chain changed during scan; retry"));
+                }
             }
             // Recorded block hashes are kept for the whole scanned range:
             // they are the durable anchor that keeps rescans and fork
@@ -1087,6 +1274,19 @@ impl Reconciler {
         self.store.transact(|s| self.event(s, kind, at))
     }
 
+    /// Publish a signed super wallet `user.*` delay event (a held rotation,
+    /// a backup or escrow recovery requested, cancelled or completed) so a
+    /// console polling `GET /v1/events` can offer the user a cancel while
+    /// the delay runs. Refuses any other kind (`InvalidRequest`).
+    ///
+    /// Verify: `cargo test -p oic-service-api --test http_flow user_key`
+    pub fn record_user_delay(&self, kind: LifecycleEventKind, at: UnixSeconds) -> OicResult<()> {
+        if !kind.is_user_delay() {
+            return Err(OicError::invalid_request("only user delay events may be recorded here"));
+        }
+        self.store.transact(|s| self.event(s, kind, at))
+    }
+
     /// Return at most `limit` signed events in sequence order, strictly after
     /// `sequence`. Zero starts from the first event. Limits outside 1 through
     /// 1000 return `InvalidRequest`; store recovery errors propagate.
@@ -1482,9 +1682,7 @@ pub fn outstanding_reservations<S: AuthorityStore>(
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
             let claims = &r.reservation.claims;
-            let wallet = wallets
-                .iter()
-                .find(|w| {
+            let mut matches = wallets.iter().filter(|w| {
                     claims.resources.iter().any(|resource| match resource {
                         NativeResource::EvmNonce {
                             network_id, sender, ..
@@ -1494,12 +1692,23 @@ pub fn outstanding_reservations<S: AuthorityStore>(
                             fee_payer,
                             ..
                         } => network_id == &w.network_id && fee_payer == &w.address,
+                        // A UTXO names no owner: attribute it to the
+                        // reservation's vault wallet on that network, and
+                        // refuse below if more than one wallet matches.
+                        NativeResource::BitcoinUtxo { network_id, .. } => {
+                            network_id == &w.network_id && r.reservation.vault_id == w.vault_id
+                        }
                         _ => false,
                     })
-                })
-                .ok_or_else(|| {
-                    OicError::scope("active reservation has no enrolled source wallet")
-                })?;
+                });
+            let wallet = matches.next().ok_or_else(|| {
+                OicError::scope("active reservation has no enrolled source wallet")
+            })?;
+            if matches.next().is_some() {
+                return Err(OicError::scope(
+                    "active reservation matches more than one enrolled source wallet",
+                ));
+            }
             for outflow in &claims.asset_outflows {
                 let total = totals
                     .entry((wallet.chain_wallet_id.clone(), outflow.asset_id.clone()))

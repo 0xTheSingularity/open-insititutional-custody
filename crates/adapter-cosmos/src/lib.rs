@@ -14,6 +14,10 @@
 //! 2. Register the wallet: the key descriptor scheme is
 //!    `EcdsaSecp256k1Sha256Prehashed` with a 33-byte compressed key; the
 //!    wallet address is the 20 raw bytes from [`CosmosAdapter::derive_address`].
+//!    A threshold key comes from `oic-crypto-provider-cggmp24-secp256k1`
+//!    (`Cggmp24Secp256k1Provider::for_scheme` with this scheme), whose
+//!    aggregate is the 64-byte low-s `r || s` this adapter assembles; not
+//!    audited, never use with real funds.
 //! 3. Build with [`ChainAdapter::build_candidate`] from evidence carrying the
 //!    items in [`evidence`]. The candidate's `native_unsigned_bytes` is the
 //!    protobuf `SignDoc`; its one signing payload is `SHA256(SignDoc)`.

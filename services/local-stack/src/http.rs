@@ -66,6 +66,7 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
         .route("/local/v1/halt", post(halt))
         .route("/local/v1/halt/lift", post(lift_halt))
+        .route("/local/v1/users/{root}/wallet", post(crate::users::enroll_wallet))
         .with_state(stack.clone());
     oic_service_api::router(stack.api.clone())
         .merge(extensions)
@@ -80,7 +81,7 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
-    Ok(Json(s.catalog()))
+    Ok(Json(s.catalog()?))
 }
 async fn intents(
     State(s): State<Arc<Stack>>,
@@ -97,7 +98,7 @@ async fn intents(
 }
 async fn status(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
-    let result = tokio::task::spawn_blocking(move || s.sync())
+    let result = tokio::task::spawn_blocking(move || s.status())
         .await
         .map_err(io)??;
     Ok(Json(result))
@@ -222,7 +223,7 @@ fn freeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminK
 fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope) -> OicResult<u64> {
     let authority = s.api.coordinator.authority();
     let record = authority.freeze_record(&scope)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "scope is not frozen"))?;
-    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), environment(), scope.clone(), record.at_commit_sequence).hash()?;
+    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence).hash()?;
     s.api.unfreeze(p, scope, keys.quorum_sign(&hash)?)
 }
 
