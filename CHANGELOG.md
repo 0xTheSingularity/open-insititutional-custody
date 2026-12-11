@@ -6,6 +6,13 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Cosmos exit transactions (`oic-adapter-cosmos`, module `exit`; not
+audited).** `ExitGrant` builds the pre-signed exit of a super wallet: an
+authz `MsgGrant` of `MsgSend` to the user's exit address with no
+`timeout_height`, plus a fee float to that address. `ExitSweep` builds the
+`MsgExec` sweep that the exit key signs. The adapter's `ChainAdapter` path
+still refuses every authz message (A27).
+
 **cggmp24 share refresh and repair (secp256k1).** `refresh_deal`,
 `refresh_start`, `install_refresh`, `resume_refresh` and `abort_refresh` on
 `Cggmp24Secp256k1Provider` re-share `X_net` and every per-user ECDSA addend

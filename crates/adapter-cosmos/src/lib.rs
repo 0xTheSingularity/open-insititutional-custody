@@ -44,9 +44,18 @@
 //! The adapter is pure: no I/O, no clock. The protobuf, bech32 and SignDoc
 //! code is hand-written; `tests/differential.rs` checks it against
 //! `cosmos-sdk-proto`, `prost` and `bech32` (dev-dependencies only).
+//!
+//! ## The exit (outside the adapter)
+//!
+//! The [`exit`] module builds the pre-signed user exit of a super wallet: an
+//! authz `MsgGrant` with no `timeout_height`, and the `MsgExec` sweep that
+//! the user's exit key signs after it lands. It is a separate API, not a
+//! [`ChainAdapter`] operation, so the adapter's own refusal of authz (A27)
+//! does not change. **Not audited; never use with real funds.**
 
 pub mod address;
 pub mod evidence;
+pub mod exit;
 pub mod proto;
 pub mod tx;
 
