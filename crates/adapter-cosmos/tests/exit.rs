@@ -309,6 +309,55 @@ fn exit_sweep_refuses_coins_the_bank_module_would_refuse() {
     bad(&|q| q.gas_limit = 0);
 }
 
+/// A 20-byte account address takes 39 characters after the prefix (the
+/// separator, 32 data characters and 6 checksum characters), and bech32
+/// strings end at 90 characters. So the longest usable prefix is 51.
+#[test]
+fn bech32_prefix_must_leave_room_for_a_90_character_address() {
+    let fx = fixture();
+    let longest = "a".repeat(51);
+    let mut p = grant_params(&fx);
+    p.bech32_prefix = longest.clone();
+    let raw = signed_grant(&fx, &p);
+    let read = read_exit_grant(&raw, &longest, CHAIN_ID, ACCOUNT_NUMBER).expect("a 51-character prefix reads back");
+    assert_eq!(read.grantee().len(), 90);
+    assert_eq!(address::decode(&longest, &read.grantee()).unwrap(), exit_address().to_vec());
+
+    let mut s = sweep_params();
+    s.bech32_prefix = longest.clone();
+    s.destination = address::encode(&longest, &[0x42; 20]);
+    ExitSweep::build(&s).expect("a 51-character prefix builds a sweep");
+
+    let too_long = "a".repeat(52);
+    p.bech32_prefix = too_long.clone();
+    ExitGrant::build(&p).expect_err("a 52-character prefix makes a 91-character grantee");
+    s.bech32_prefix = too_long.clone();
+    s.destination = address::encode(&too_long, &[0x42; 20]);
+    ExitSweep::build(&s).expect_err("a 52-character prefix makes a 91-character grantee");
+}
+
+/// The Cosmos SDK coin amount is a 256-bit `Int` (`MaxBitLen` 256). A sweep
+/// moves the whole balance, so it must take every amount the chain holds,
+/// not only the amounts that fit a `u128`.
+#[test]
+fn exit_sweep_accepts_every_amount_the_sdk_int_accepts() {
+    const TWO_POW_128: &str = "340282366920938463463374607431768211456";
+    const MAX_SDK_INT: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    const TWO_POW_256: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+    let with = |amount: &str| {
+        let mut q = sweep_params();
+        q.amounts[1].amount = amount.into();
+        ExitSweep::build(&q)
+    };
+    with(TWO_POW_128).expect("2^128 is a valid SDK amount");
+    with(MAX_SDK_INT).expect("2^256 - 1 is the largest SDK amount");
+    with(TWO_POW_256).expect_err("2^256 overflows the SDK Int");
+    with(&format!("1{MAX_SDK_INT}")).expect_err("79 digits overflow the SDK Int");
+    with("01000000").expect_err("a leading zero is not canonical");
+    with("1e6").expect_err("only decimal digits");
+    with("").expect_err("empty");
+}
+
 fn sha2_256(b: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(b).into()

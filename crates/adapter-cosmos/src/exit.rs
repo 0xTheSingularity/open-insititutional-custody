@@ -58,10 +58,22 @@
 //!   (A27). The exit is a separate API on purpose: it never goes through a
 //!   transfer intent.
 //!
+//! ## When the exit grant lands first
+//!
+//! A later wallet transaction at the same sequence cancels the exit grant
+//! only while the grant has not landed. If the grant lands first, it uses
+//! that sequence, and the exit address keeps its `MsgSend` authority. A
+//! later wallet transaction does not remove that authority, and a sweep
+//! does not remove it either. So the caller must find out which
+//! transaction landed at that sequence. If the grant landed and the wallet
+//! is to continue without the exit authority, the caller must send an authz
+//! `MsgRevoke` from the wallet and confirm that it landed.
+//!
 //! ## What this module does not do
 //!
 //! It does not time-lock, order the re-signing at each new sequence, send
-//! keep-alive transactions, or derive the exit key. The caller does those.
+//! keep-alive transactions, derive the exit key, or build the `MsgRevoke`
+//! above. The caller does those.
 
 use crate::address;
 use crate::proto::{fields, Writer};
@@ -285,14 +297,27 @@ fn valid_denom(d: &str) -> bool {
     (3..=128).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || b"/:._-".contains(c))
 }
 
+/// Largest Cosmos SDK `Int` (`MaxBitLen` 256): 2^256 - 1.
+const MAX_SDK_INT: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
 /// A coin the bank module accepts in a send or a fee: a valid denom and a
-/// positive canonical amount.
+/// positive canonical amount that fits the SDK's 256-bit `Int`. A sweep
+/// moves the whole balance, so this check does not narrow the amount to a
+/// `u128`.
 fn check_coin(c: &Coin, what: &str) -> OicResult<()> {
     if !valid_denom(&c.denom) {
         return Err(OicError::invalid_request(format!("{what} denom `{}` is not a valid Cosmos denom", c.denom)));
     }
-    if c.amount_u128().map_err(|e| OicError::invalid_request(format!("{what}: {}", e.detail)))? == 0 {
+    let a = c.amount.as_str();
+    if a.is_empty() || !a.bytes().all(|b| b.is_ascii_digit()) || (a.len() > 1 && a.starts_with('0')) {
+        return Err(OicError::invalid_request(format!("{what} amount `{a}` is not a canonical decimal integer")));
+    }
+    if a == "0" {
         return Err(OicError::invalid_request(format!("{what} amount must be positive")));
+    }
+    // Canonical decimals of equal length compare as numbers.
+    if a.len() > MAX_SDK_INT.len() || (a.len() == MAX_SDK_INT.len() && a > MAX_SDK_INT) {
+        return Err(OicError::invalid_request(format!("{what} amount `{a}` overflows the 256-bit Cosmos SDK Int")));
     }
     Ok(())
 }
@@ -312,12 +337,23 @@ fn check_coins(cs: &[Coin], what: &str) -> OicResult<()> {
     Ok(())
 }
 
+/// Longest bech32 prefix for a 20-byte account address. Bech32 strings end
+/// at 90 characters, and the address takes 39 after the prefix: the `1`
+/// separator, 32 data characters and 6 checksum characters. A longer prefix
+/// gives a granter or grantee that [`address::decode`] and the chain refuse.
+const MAX_ACCOUNT_PREFIX_LEN: usize = 90 - 39;
+
 fn check_text(chain_id: &str, prefix: &str) -> OicResult<()> {
     if chain_id.is_empty() {
         return Err(OicError::invalid_request("chain_id is empty"));
     }
-    if prefix.is_empty() || prefix.len() > 83 || !prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+    if prefix.is_empty() || !prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         return Err(OicError::invalid_request(format!("bech32 prefix `{prefix}` is not a lowercase prefix")));
+    }
+    if prefix.len() > MAX_ACCOUNT_PREFIX_LEN {
+        return Err(OicError::invalid_request(format!(
+            "bech32 prefix `{prefix}` is longer than {MAX_ACCOUNT_PREFIX_LEN} characters, so its account addresses exceed 90"
+        )));
     }
     Ok(())
 }
