@@ -1,6 +1,6 @@
 # Custody in CI: run `oic demo --check` in a GitHub Actions job.
 #
-#   - uses: 0xTheSingularity/open-insititutional-custody@v0.1.3
+#   - uses: 0xTheSingularity/open-insititutional-custody@v0.1.4
 #
 # With no inputs, the action installs the oic release that matches its own tag
 # (else the latest release), verifies the download, and runs `oic demo --check`.
@@ -18,7 +18,7 @@ branding:
 inputs:
   version:
     description: >-
-      oic release tag to install, for example v0.1.3. Default: the action's own
+      oic release tag to install, for example v0.1.4. Default: the action's own
       tag when it is a release tag, else the latest release.
     required: false
     default: ""
