@@ -673,7 +673,7 @@ async fn cancellation<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.cancellation(&p, &IntentId::unchecked(id))).await
 }
 
