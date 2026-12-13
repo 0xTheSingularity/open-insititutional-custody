@@ -1188,6 +1188,31 @@ pub fn seal_state(state: &Path) -> OicResult<SealReport> {
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(state.join("process.lock")).map_err(io)?;
     lock.try_lock_exclusive()
         .map_err(|_| OicError::new(ErrorCode::AuthorityUnavailable, "a local-stack process holds the state lock; stop it before sealing"))?;
+    // A bootstrap retried before sealing existed left its earlier stores
+    // (plaintext provisioned.json, and any stores it wrote) and handoff in
+    // incomplete-bootstrap-*/. Nothing reads them and they never served, so
+    // they are not migrated; the operator moves them off the state
+    // directory first. One written since then holds its own storage.key
+    // (set aside with the stores it seals).
+    let mut legacy_archives = Vec::new();
+    for entry in std::fs::read_dir(state).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("incomplete-bootstrap-") && entry.file_type().map_err(io)?.is_dir() && !entry.path().join(storage::STORAGE_KEY).exists() {
+            legacy_archives.push(name);
+        }
+    }
+    if !legacy_archives.is_empty() {
+        legacy_archives.sort();
+        return Err(OicError::new(
+            ErrorCode::RecoveryRequired,
+            format!(
+                "{} holds {} without a storage.key of its own: an unfinished bootstrap set aside before at-rest sealing (or by an interrupted set-aside), whose stores and handoff files may be plaintext. It never served and nothing reads it. fix: move it out of the state directory and off any backup of it (or delete it), then run seal-state again; nothing was changed",
+                state.display(),
+                legacy_archives.join(", ")
+            ),
+        ));
+    }
     let key_path = state.join(storage::STORAGE_KEY);
     let created_key = !key_path.exists();
     let key = if created_key { oic_at_rest::AtRestKey::create(&key_path)? } else { oic_at_rest::AtRestKey::load(&key_path)? };

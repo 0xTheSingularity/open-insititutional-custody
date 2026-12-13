@@ -1103,6 +1103,19 @@ async fn existing_plaintext_install_is_migrated_once_and_holds_no_class_c_plaint
     assert_eq!(refused.code, ErrorCode::RecoveryRequired);
     assert!(refused.detail.contains("seal-state"), "{}", refused.detail);
 
+    // A testnet bootstrap retried before sealing set its first attempt aside
+    // with plaintext stores (Codex review on PR #112): seal-state refuses,
+    // names it and changes nothing until the operator moves it away.
+    let archive = install.state.join("incomplete-bootstrap-1700000000");
+    fs::create_dir_all(archive.join("handoff")).unwrap();
+    fs::copy(install.state.join("provisioned.json"), archive.join("provisioned.json")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_oic-local-stack")).args(["seal-state", "--state"]).arg(&install.state).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains("incomplete-bootstrap-1700000000") && stderr.contains("move it out of the state directory"), "{stderr}");
+    assert!(!install.state.join("storage.key").exists(), "a refused migration created the key");
+    assert!(install.state.join("authority.json.tmp").exists(), "a refused migration removed a temporary");
+    fs::remove_dir_all(&archive).unwrap();
+
     let report = seal_state(&install);
     assert_eq!(report["created_key"], true, "{report}");
     assert!(report["sealed_api_records"].as_u64().unwrap() > 0, "{report}");

@@ -245,7 +245,11 @@ startup with `RecoveryRequired` and the fix: stop the server and run
 process lock, creates the key, and replaces each file atomically
 (temporary file, fsync, rename, directory fsync) and `api.sqlite` in one
 transaction followed by `VACUUM`. It can be rerun after an interruption
-and leaves already-sealed stores unchanged. The local stack's chain
+and leaves already-sealed stores unchanged. It changes nothing while the
+state directory holds an `incomplete-bootstrap-*` directory without its
+own `storage.key`: that is a testnet bootstrap retried before sealing,
+set aside with plaintext stores, which never served. Move it out of the
+state directory first. The local stack's chain
 simulators are the simulated public chains, so they stay plaintext.
 
 ## Super wallet user keys in D2
