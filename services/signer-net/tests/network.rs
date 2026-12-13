@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
-use oic_adapter_api::{ChainAdapter, ChainProfile};
+use oic_adapter_api::ChainAdapter;
 use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
 use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
 use oic_policy_kernel::intent_hash;
@@ -117,8 +117,7 @@ struct PublicRoots {
     admins: Vec<(CredentialId, [u8; 32])>,
     quorum: u8,
     approvers: Vec<(CredentialId, [u8; 32], ApprovalRole)>,
-    builds: BTreeMap<AdapterId, Vec<Hash32>>,
-    profiles: Vec<ChainProfile>,
+    trust: oic_signer::SignerTrustConfig,
     /// Enrolled asset, wallet, and vault hashes, in that order.
     materials: Option<MaterialEnrollment>,
     skew: u64,
@@ -147,8 +146,7 @@ impl From<TrustRoots> for PublicRoots {
                     (c.credential_id, key, c.role)
                 })
                 .collect(),
-            builds: roots.accepted_verifier_builds,
-            profiles: roots.chain_profiles,
+            trust: roots.trust_config,
             materials: roots.enrolled_materials,
             skew: roots.max_clock_skew_seconds,
         }
@@ -177,8 +175,7 @@ impl PublicRoots {
                     },
                 )
                 .collect(),
-            accepted_verifier_builds: self.builds,
-            chain_profiles: self.profiles,
+            trust_config: self.trust,
             enrolled_materials: self.materials,
             max_clock_skew_seconds: self.skew,
         }

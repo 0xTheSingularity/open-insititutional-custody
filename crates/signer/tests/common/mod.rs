@@ -175,11 +175,11 @@ impl World {
         let mut builds = BTreeMap::new();
         builds.insert(
             AdapterId::unchecked("evm"),
-            vec![oic_adapter_evm::verifier_build_hash()],
+            std::collections::BTreeSet::from([oic_adapter_evm::verifier_build_hash()]),
         );
         builds.insert(
             AdapterId::unchecked("solana"),
-            vec![oic_adapter_solana::verifier_build_hash()],
+            std::collections::BTreeSet::from([oic_adapter_solana::verifier_build_hash()]),
         );
         TrustRoots {
             authority_key_id: authority_key_id(),
@@ -187,11 +187,17 @@ impl World {
             admin_keys: self.admin_keys(),
             admin_quorum: 2,
             approvers: self.approver_credentials(),
-            accepted_verifier_builds: builds,
-            chain_profiles: profiles,
+            trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,
         }
+    }
+
+    /// Change `roots.trust_config` with `f` and re-sign it with the admins
+    /// (a signer opened fresh accepts any first configuration).
+    pub fn resign_trust(&self, roots: &mut TrustRoots, f: impl FnOnce(&mut SignerTrustConfig)) {
+        f(&mut roots.trust_config);
+        roots.trust_config = sign_signer_trust_config(roots.trust_config.clone(), &self.admins).unwrap();
     }
 
     /// Admin-quorum enrollment of the case's asset, wallet, vault, and key.

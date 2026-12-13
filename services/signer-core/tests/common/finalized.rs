@@ -86,13 +86,7 @@ impl Contract {
                 admin_keys: admins,
                 admin_quorum: 2,
                 approvers: vec![],
-                accepted_verifier_builds: fixture
-                    .executor
-                    .adapters
-                    .iter()
-                    .map(|(id, adapter)| (id.clone(), vec![adapter.manifest().verifier_build_hash]))
-                    .collect(),
-                chain_profiles: vec![fixture.profile.clone()],
+                trust_config: common::registry_trust_config(&fixture.executor.registry, &fixture.executor.adapters, &fixture.profile),
                 // The signer pins the same records the replica's registry pins.
                 enrolled_materials: Some(common::registry_enrollment(&fixture.executor.registry)),
                 max_clock_skew_seconds: 30,
