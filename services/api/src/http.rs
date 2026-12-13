@@ -157,6 +157,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
         .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
+        .route("/v1/signer-trust", get(signer_trust::<S>))
+        .route("/v1/signer-trust/proposals", get(signer_trust_proposals::<S>).post(propose_signer_trust::<S>))
         .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
@@ -319,6 +321,26 @@ async fn propose_recovery<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Recover, "recovery ceremony", |a, p, c| a.propose_recovery_ceremony(p, c)).await
+}
+/// `GET /v1/signer-trust` (read on every vault): the signer trust
+/// configuration in force and its pending proposals.
+async fn signer_trust<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<SignerTrustStatus>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.signer_trust(&p)).await
+}
+/// `GET /v1/signer-trust/proposals` (read on every vault): every signer trust proposal.
+async fn signer_trust_proposals<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.signer_trust_proposals(&p)).await
+}
+/// `POST /v1/signer-trust/proposals` (administer on every vault): propose the
+/// next signer trust configuration, unsigned.
+async fn propose_signer_trust<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "signer trust configuration", |a, p, c| a.propose_signer_trust(p, c)).await
 }
 /// `GET /v1/configuration-proposals/{id}` (read on the governed vaults).
 async fn configuration_proposal<S: AuthorityStore + 'static>(

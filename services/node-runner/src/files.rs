@@ -179,14 +179,9 @@ pub fn check_attestation(
 ///
 /// Convert with [`ProvisionedRoots::into_roots`] before opening a signer.
 pub struct ProvisionedRoots {
-    /// The authority's Ed25519 receipt-verification key.
-    pub authority_key: [u8; 32],
-    /// Administrator credentials and their Ed25519 keys.
-    pub admins: Vec<(CredentialId, [u8; 32])>,
-    /// Administrator signatures required for an administrative act.
-    pub quorum: u8,
-    /// Admin-signed accepted verifier builds, chain profiles and expansion
-    /// delay; verified against the provisioned admins by `Signer::open`.
+    /// Admin-signed governance (admin keys and quorum, D1 authority key,
+    /// approvers), accepted verifier builds, chain profiles and expansion
+    /// delay; its quorum is verified against its own admins by `Signer::open`.
     pub trust_config: oic_signer::SignerTrustConfig,
     /// Verified against the provisioned admins and signer identity by `Signer::open`.
     pub material_enrollment: MaterialEnrollment,
@@ -195,23 +190,13 @@ pub struct ProvisionedRoots {
 }
 
 impl ProvisionedRoots {
-    /// The signer's `TrustRoots`. Refuses with `InvalidRequest` when a
-    /// provisioned key is not a valid Ed25519 point. Approvers start
-    /// empty.
-    pub fn into_roots(self) -> OicResult<oic_signer::TrustRoots> {
-        let key = |bytes: &[u8; 32]| {
-            ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| OicError::invalid_request("provisioned key is not a valid Ed25519 point"))
-        };
-        Ok(oic_signer::TrustRoots {
-            authority_key_id: authority_key_id(),
-            authority_pubkey: key(&self.authority_key)?,
-            admin_keys: self.admins.iter().map(|(id, k)| Ok((id.clone(), key(k)?))).collect::<OicResult<Vec<_>>>()?,
-            admin_quorum: self.quorum,
-            approvers: Vec::new(),
+    /// The signer's `TrustRoots`.
+    pub fn into_roots(self) -> oic_signer::TrustRoots {
+        oic_signer::TrustRoots {
             trust_config: self.trust_config,
             enrolled_materials: Some(self.material_enrollment),
             max_clock_skew_seconds: self.skew,
-        })
+        }
     }
 }
 

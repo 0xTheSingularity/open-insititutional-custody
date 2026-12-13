@@ -1,9 +1,17 @@
 //! The signer's administrative trust configuration (RFC 0001 §4.2, §1.2).
 //!
-//! Which verifier builds and chain profiles a signer accepts is not a local
-//! setting: it is a [`SignerTrustConfig`] the administrative quorum signs.
+//! What a signer trusts is not a local setting: it is a [`SignerTrustConfig`]
+//! the administrative quorum signs. It holds the signer's
+//! [`SignerGovernance`] (the administrative keys and quorum, the D1
+//! authority's receipt key, and the approver credentials), the verifier
+//! builds and chain profiles it accepts, and the expansion delay.
 //! Configurations are ordered: each names its predecessor's
 //! [`signer_trust_hash`] and is exactly one `config_epoch` above it.
+//!
+//! Every configuration carries a quorum of its *own* administrative keys
+//! (so a newly added administrator proves it holds its key), and a successor
+//! also carries a quorum of its *predecessor's* keys (the administrators in
+//! office authorize their replacement).
 //!
 //! A running signer takes a newer configuration, or a newer
 //! [`MaterialEnrollment`], only through [`crate::Signer::propose_trust_change`].
@@ -16,6 +24,11 @@
 //! [`crate::SignerEvent`] for the audit log. Shortening the delay is itself a
 //! widening change, so it waits the old delay.
 //!
+//! With a [`TrustChangeStore`] ([`crate::Signer::with_trust_change_store`]) a
+//! scheduled change survives a restart with its original activation time.
+//! Each scheduled time is also raised as a rollback-protected floor in the
+//! one-time ledger, so an edited store cannot move it earlier.
+//!
 //! How to use: sign the first configuration with
 //! [`sign_signer_trust_config`] at `config_epoch` 1 with no predecessor and
 //! put it in [`crate::TrustRoots::trust_config`]. For a change, build the
@@ -27,7 +40,9 @@
 //!
 //! Tests: `crates/signer/tests/trust_changes.rs`.
 
+use ed25519_dalek::VerifyingKey;
 use oic_adapter_api::ChainProfile;
+use oic_approval_verifier::ApproverCredential;
 use oic_authorization_state::{ConfigDiff, DiffEntry};
 use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
@@ -36,8 +51,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
-/// The verifier builds and chain profiles a signer accepts, and the delay
-/// for widening its trust, signed by the administrative quorum.
+/// Who a signer takes administrative acts, receipts and approvals from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerGovernance {
+    /// Administrative keys that sign policies, destinations, the material
+    /// enrollment and the next [`SignerTrustConfig`]. Credential ids are unique.
+    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// Administrative signatures required; at least 1 and at most
+    /// `admin_keys.len()`.
+    pub admin_quorum: u8,
+    /// Key id of the D1 authorization-state authority.
+    pub authority_key_id: KeyId,
+    /// Ed25519 key that signs D1 `Reserved` and `Release` receipts; receipts
+    /// signed by any other key fail with `InvalidSignature`.
+    pub authority_pubkey: VerifyingKey,
+    /// Approver credentials grants are verified against (the D1 profile).
+    /// Credential ids are unique.
+    pub approvers: Vec<ApproverCredential>,
+}
+
+/// The governance, verifier builds and chain profiles a signer accepts, and
+/// the delay for widening its trust, signed by the administrative quorum.
 ///
 /// `administrative_signatures` sign [`signer_trust_hash`], which covers every
 /// other field. See the module docs for ordering and activation.
@@ -52,6 +86,8 @@ pub struct SignerTrustConfig {
     /// [`signer_trust_hash`] of the configuration at `config_epoch - 1`;
     /// `None` exactly at epoch 1.
     pub previous_config_hash: Option<Hash32>,
+    /// Administrative keys and quorum, authority key, approvers.
+    pub governance: SignerGovernance,
     /// Adapter id -> verifier build hashes the signer accepts for it. The
     /// signer's own pinned adapter build must be listed for it to sign.
     pub accepted_verifier_builds: BTreeMap<AdapterId, BTreeSet<Hash32>>,
@@ -70,6 +106,7 @@ impl SignerTrustConfig {
     pub fn genesis(
         institution_id: InstitutionId,
         environment_id: EnvironmentId,
+        governance: SignerGovernance,
         accepted_verifier_builds: BTreeMap<AdapterId, BTreeSet<Hash32>>,
         chain_profiles: Vec<ChainProfile>,
         privilege_expansion_delay_seconds: u64,
@@ -79,6 +116,7 @@ impl SignerTrustConfig {
             environment_id,
             config_epoch: Epoch(1),
             previous_config_hash: None,
+            governance,
             accepted_verifier_builds,
             chain_profiles,
             privilege_expansion_delay_seconds,
@@ -116,6 +154,8 @@ pub struct SignerTrustConfigUnsigned<'a> {
     /// See [`SignerTrustConfig`].
     pub previous_config_hash: Option<Hash32>,
     /// See [`SignerTrustConfig`].
+    pub governance: &'a SignerGovernance,
+    /// See [`SignerTrustConfig`].
     pub accepted_verifier_builds: &'a BTreeMap<AdapterId, BTreeSet<Hash32>>,
     /// See [`SignerTrustConfig`].
     pub chain_profiles: &'a [ChainProfile],
@@ -130,6 +170,7 @@ impl<'a> From<&'a SignerTrustConfig> for SignerTrustConfigUnsigned<'a> {
             environment_id: &c.environment_id,
             config_epoch: c.config_epoch,
             previous_config_hash: c.previous_config_hash,
+            governance: &c.governance,
             accepted_verifier_builds: &c.accepted_verifier_builds,
             chain_profiles: &c.chain_profiles,
             privilege_expansion_delay_seconds: c.privilege_expansion_delay_seconds,
@@ -137,7 +178,7 @@ impl<'a> From<&'a SignerTrustConfig> for SignerTrustConfigUnsigned<'a> {
     }
 }
 
-/// `SHA256("OIC/SIGNER_TRUST/v1" || CanonicalEncode(SignerTrustConfigUnsigned))`.
+/// `SHA256("OIC/SIGNER_TRUST/v2" || CanonicalEncode(SignerTrustConfigUnsigned))`.
 pub fn signer_trust_hash(c: &SignerTrustConfig) -> OicResult<Hash32> {
     domain_hash(domains::SIGNER_TRUST, &SignerTrustConfigUnsigned::from(c))
 }
@@ -156,34 +197,60 @@ pub fn sign_signer_trust_config(mut c: SignerTrustConfig, admins: &[(CredentialI
     Ok(c)
 }
 
-/// Check `c` on its own: at least `quorum` distinct admin signatures over
-/// [`signer_trust_hash`] (`InvalidSignature`), this institution and
-/// environment (`InvalidRequest`), a predecessor exactly when the epoch is
-/// above 1, and unique chain profile ids.
-pub fn verify_signer_trust_config(
-    c: &SignerTrustConfig,
-    institution_id: &InstitutionId,
-    environment_id: &EnvironmentId,
-    admin_keys: &[(CredentialId, ed25519_dalek::VerifyingKey)],
-    quorum: u8,
-) -> OicResult<()> {
-    if quorum == 0 {
-        return Err(OicError::invalid_request("administrative quorum must be at least 1"));
+/// Check `c` on its own: [`check_signer_trust_shape`], then at least
+/// `admin_quorum` distinct signatures by its own administrative keys over
+/// [`signer_trust_hash`] (`InvalidSignature`). A successor must also pass
+/// [`verify_signer_trust_succession`].
+pub fn verify_signer_trust_config(c: &SignerTrustConfig, institution_id: &InstitutionId, environment_id: &EnvironmentId) -> OicResult<()> {
+    check_signer_trust_shape(c, institution_id, environment_id)?;
+    let g = &c.governance;
+    let h = signer_trust_hash(c)?;
+    let n = count_quorum_signatures(&h.0, &c.administrative_signatures, &g.admin_keys);
+    if n < usize::from(g.admin_quorum) {
+        return Err(OicError::invalid_signature(format!("signer trust configuration administrative quorum not met: {n} of {}", g.admin_quorum)));
     }
+    Ok(())
+}
+
+/// Check `c`'s content, without its signatures: this institution and
+/// environment, a satisfiable quorum over unique administrative
+/// credentials, unique approver and chain profile ids, and a predecessor
+/// exactly when the epoch is above 1 (`InvalidRequest` for each). Use it on
+/// an unsigned proposal before administrators sign it.
+pub fn check_signer_trust_shape(c: &SignerTrustConfig, institution_id: &InstitutionId, environment_id: &EnvironmentId) -> OicResult<()> {
     if &c.institution_id != institution_id || &c.environment_id != environment_id {
         return Err(OicError::invalid_request("signer trust configuration belongs to another institution or environment"));
     }
     if c.config_epoch.0 == 0 || (c.config_epoch.0 == 1) != c.previous_config_hash.is_none() {
         return Err(OicError::invalid_request("signer trust configuration names a predecessor exactly when its epoch is above 1"));
     }
-    let ids: BTreeSet<_> = c.chain_profiles.iter().map(|p| &p.chain_profile_id).collect();
-    if ids.len() != c.chain_profiles.len() {
-        return Err(OicError::invalid_request("signer trust configuration lists a chain profile id twice"));
+    let g = &c.governance;
+    if g.admin_quorum == 0 || g.admin_keys.len() < usize::from(g.admin_quorum) {
+        return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
     }
-    let h = signer_trust_hash(c)?;
-    let n = count_quorum_signatures(&h.0, &c.administrative_signatures, admin_keys);
-    if n < usize::from(quorum) {
-        return Err(OicError::invalid_signature(format!("signer trust configuration administrative quorum not met: {n} of {quorum}")));
+    let admins: BTreeSet<_> = g.admin_keys.iter().map(|(id, _)| id).collect();
+    let approvers: BTreeSet<_> = g.approvers.iter().map(|a| &a.credential_id).collect();
+    let profiles: BTreeSet<_> = c.chain_profiles.iter().map(|p| &p.chain_profile_id).collect();
+    if admins.len() != g.admin_keys.len() || approvers.len() != g.approvers.len() || profiles.len() != c.chain_profiles.len() {
+        return Err(OicError::invalid_request("signer trust configuration lists an administrator, approver or chain profile id twice"));
+    }
+    Ok(())
+}
+
+/// Check that `next` follows `current`: exactly one epoch above it, naming
+/// its hash (`Conflict` otherwise), and signed by a quorum of `current`'s
+/// administrative keys (`InvalidSignature`).
+pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
+    if next.config_epoch.0 != current.config_epoch.0.saturating_add(1) || next.previous_config_hash != Some(signer_trust_hash(current)?) {
+        return Err(OicError::new(
+            ErrorCode::Conflict,
+            format!("signer trust configuration epoch {} does not follow the configuration {} in force", next.config_epoch, current.config_epoch),
+        ));
+    }
+    let g = &current.governance;
+    let n = count_quorum_signatures(&signer_trust_hash(next)?.0, &next.administrative_signatures, &g.admin_keys);
+    if n < usize::from(g.admin_quorum) {
+        return Err(OicError::invalid_signature(format!("the administrators in force did not authorize this configuration: {n} of {}", g.admin_quorum)));
     }
     Ok(())
 }
@@ -202,11 +269,57 @@ fn gains<T: PartialEq>(before: &[T], after: &[T]) -> bool {
     after.iter().any(|a| !before.contains(a))
 }
 
+/// One entry per keyed item added (widens), changed (widens) or removed
+/// (narrows) between `before` and `after`.
+fn keyed_diff<K: Ord + std::fmt::Display, V: Debug + PartialEq>(out: &mut Vec<DiffEntry>, name: &str, before: &BTreeMap<K, V>, after: &BTreeMap<K, V>) {
+    for (k, a) in after {
+        match before.get(k) {
+            None => out.push(DiffEntry { path: format!("{name}[{k}]"), before: None, after: Some(show(a)), widens: true }),
+            Some(b) => push(out, format!("{name}[{k}]"), b, a, true),
+        }
+    }
+    for (k, b) in before.iter().filter(|(k, _)| !after.contains_key(*k)) {
+        out.push(DiffEntry { path: format!("{name}[{k}]"), before: Some(show(b)), after: None, widens: false });
+    }
+}
+
+fn governance_diff(out: &mut Vec<DiffEntry>, before: Option<&SignerGovernance>, after: &SignerGovernance) {
+    // Exhaustive, so a new governance field cannot go undiffed.
+    let SignerGovernance { admin_keys: _, admin_quorum, authority_key_id, authority_pubkey, approvers: _ } = after;
+    let empty = SignerGovernance {
+        admin_keys: vec![],
+        admin_quorum: u8::MAX,
+        authority_key_id: authority_key_id.clone(),
+        authority_pubkey: *authority_pubkey,
+        approvers: vec![],
+    };
+    let first = before.is_none();
+    let b = before.unwrap_or(&empty);
+    let admins = |g: &SignerGovernance| g.admin_keys.iter().map(|(id, k)| (id.clone(), hex_key(k))).collect::<BTreeMap<_, _>>();
+    keyed_diff(out, "governance.admin_keys", &admins(b), &admins(after));
+    if first {
+        out.push(DiffEntry { path: "governance.admin_quorum".into(), before: None, after: Some(admin_quorum.to_string()), widens: true });
+        out.push(DiffEntry { path: "governance.authority".into(), before: None, after: Some(format!("{authority_key_id} {}", hex_key(authority_pubkey))), widens: true });
+    } else {
+        push(out, "governance.admin_quorum".into(), &b.admin_quorum, admin_quorum, *admin_quorum < b.admin_quorum);
+        push(out, "governance.authority_key_id".into(), &b.authority_key_id, authority_key_id, true);
+        push(out, "governance.authority_pubkey".into(), &hex_key(&b.authority_pubkey), &hex_key(authority_pubkey), true);
+    }
+    let approver_map = |g: &SignerGovernance| g.approvers.iter().map(|a| (a.credential_id.clone(), a.clone())).collect::<BTreeMap<_, _>>();
+    keyed_diff(out, "governance.approvers", &approver_map(b), &approver_map(after));
+}
+
+fn hex_key(k: &VerifyingKey) -> String {
+    k.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Diff a proposed signer trust configuration against the one in force
 /// (`None` before the first, where everything is new and widens).
 ///
-/// A newly accepted verifier build or chain profile widens; a removed one
-/// narrows. A changed profile (matched by `chain_profile_id`) widens when it
+/// Governance: a new or changed administrative key, a lower quorum, a
+/// different authority key, and a new or changed approver credential widen;
+/// a removed administrator or approver and a higher quorum narrow. A newly
+/// accepted verifier build or chain profile widens; a removed one narrows. A changed profile (matched by `chain_profile_id`) widens when it
 /// moves to another adapter, network or binding, changes its finality
 /// commitment, accepts a new transaction version or evidence trust level,
 /// lowers its finality depth, allows older evidence, or trusts a new or
@@ -215,6 +328,7 @@ fn gains<T: PartialEq>(before: &[T], after: &[T]) -> bool {
 /// Epochs, the predecessor hash and signatures are not compared.
 pub fn signer_trust_diff(before: Option<&SignerTrustConfig>, after: &SignerTrustConfig) -> ConfigDiff {
     let mut out = Vec::new();
+    governance_diff(&mut out, before.map(|b| &b.governance), &after.governance);
     let empty_builds = BTreeMap::new();
     let before_builds = before.map_or(&empty_builds, |b| &b.accepted_verifier_builds);
     let adapters: BTreeSet<&AdapterId> = before_builds.keys().chain(after.accepted_verifier_builds.keys()).collect();
@@ -371,4 +485,109 @@ pub struct TrustChangeOutcome {
     pub diff: ConfigDiff,
     /// Active or scheduled.
     pub state: TrustChangeState,
+}
+
+/// A scheduled trust change as a [`TrustChangeStore`] keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTrustChange {
+    /// The admin-signed object waiting for its delay.
+    pub change: TrustChange,
+    /// What the signer reported when it scheduled it; `state` is `Scheduled`.
+    pub outcome: TrustChangeOutcome,
+}
+
+/// Durable storage for scheduled trust changes. `store` replaces the whole
+/// set and returns only once it is durable.
+///
+/// Use [`FileTrustChangeStore`] in a deployment and
+/// [`InMemoryTrustChangeStore`] in tests; install one with
+/// [`crate::Signer::with_trust_change_store`].
+pub trait TrustChangeStore: Send + Sync {
+    /// Every stored scheduled change.
+    fn load(&self) -> OicResult<Vec<ScheduledTrustChange>>;
+    /// Durably replace the stored set with `changes`.
+    fn store(&self, changes: &[ScheduledTrustChange]) -> OicResult<()>;
+}
+
+/// Process-local store; shared through `Arc` it models one durable store
+/// that outlives a signer instance.
+#[derive(Default)]
+pub struct InMemoryTrustChangeStore(parking_lot::Mutex<Vec<ScheduledTrustChange>>);
+
+impl InMemoryTrustChangeStore {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl TrustChangeStore for InMemoryTrustChangeStore {
+    fn load(&self) -> OicResult<Vec<ScheduledTrustChange>> {
+        Ok(self.0.lock().clone())
+    }
+    fn store(&self, changes: &[ScheduledTrustChange]) -> OicResult<()> {
+        *self.0.lock() = changes.to_vec();
+        Ok(())
+    }
+}
+
+/// File format tag of [`FileTrustChangeStore`].
+pub const TRUST_CHANGE_FILE_FORMAT: &str = "oic-signer-trust-changes/v1";
+
+#[derive(Serialize, Deserialize)]
+struct TrustChangeFile {
+    format: String,
+    changes: Vec<ScheduledTrustChange>,
+}
+
+/// File-backed store holding the canonical CBOR of
+/// `{format: "oic-signer-trust-changes/v1", changes}`, replaced atomically
+/// (temp file, `fsync`, rename, directory `fsync`). A missing file is an
+/// empty set; an unreadable or foreign one fails with `RecoveryRequired`.
+pub struct FileTrustChangeStore(pub std::path::PathBuf);
+
+impl FileTrustChangeStore {
+    /// A store at `path`; the file is created on the first scheduled change.
+    pub fn new(path: impl AsRef<std::path::Path>) -> Self {
+        FileTrustChangeStore(path.as_ref().to_path_buf())
+    }
+}
+
+fn store_unavailable(detail: impl std::fmt::Display) -> OicError {
+    OicError::new(ErrorCode::AuthorityUnavailable, format!("trust change store: {detail}"))
+}
+
+impl TrustChangeStore for FileTrustChangeStore {
+    fn load(&self) -> OicResult<Vec<ScheduledTrustChange>> {
+        match std::fs::read(&self.0) {
+            Ok(bytes) => {
+                let f: TrustChangeFile = oic_canonical_encoding::from_canonical_bytes(&bytes)
+                    .map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("trust change file unreadable: {}", e.detail)))?;
+                if f.format != TRUST_CHANGE_FILE_FORMAT {
+                    return Err(OicError::new(ErrorCode::RecoveryRequired, format!("unknown trust change file format {}", f.format)));
+                }
+                Ok(f.changes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(store_unavailable(e)),
+        }
+    }
+
+    fn store(&self, changes: &[ScheduledTrustChange]) -> OicResult<()> {
+        use std::io::Write as _;
+        let bytes = oic_canonical_encoding::canonical_bytes(&TrustChangeFile { format: TRUST_CHANGE_FILE_FORMAT.into(), changes: changes.to_vec() })?;
+        let mut tmp = self.0.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        {
+            let mut f = std::fs::File::create(&tmp).map_err(store_unavailable)?;
+            f.write_all(&bytes).map_err(store_unavailable)?;
+            f.sync_all().map_err(store_unavailable)?;
+        }
+        std::fs::rename(&tmp, &self.0).map_err(store_unavailable)?;
+        if let Some(dir) = self.0.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(store_unavailable)?;
+        }
+        Ok(())
+    }
 }

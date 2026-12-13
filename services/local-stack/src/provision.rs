@@ -88,9 +88,11 @@ pub(crate) struct Provisioned {
     pub material_enrollment: MaterialEnrollment,
     /// Admin-quorum-signed verifier builds and chain profiles every signer
     /// accepts (`oic_signer::SignerTrustConfig`). Absent in installs
-    /// provisioned before it existed: [`trust_config`] signs one with the
-    /// install's development admin keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// provisioned before it existed, or holding the earlier configuration
+    /// shape without signer governance (whose signatures the current domain
+    /// tag no longer verifies): [`trust_config`] signs one with the install's
+    /// development admin keys.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "trust_config_or_earlier_shape")]
     pub trust_config: Option<oic_signer::SignerTrustConfig>,
     /// `dev` for the simulator profile, `testnet` for live testnets.
     /// Absent (and `dev`) in installs provisioned before live profiles.
@@ -137,6 +139,15 @@ pub(crate) struct ChainSetup {
     pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
 }
 
+/// `None` for an absent configuration or one in the earlier shape without a
+/// `governance` field; any other configuration must parse.
+fn trust_config_or_earlier_shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<oic_signer::SignerTrustConfig>, D::Error> {
+    match Option::<serde_json::Value>::deserialize(d)? {
+        Some(v) if v.get("governance").is_some() => serde_json::from_value(v).map(Some).map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn admins(p: &Provisioned) -> OicResult<Vec<(CredentialId, VerifyingKey)>> {
     p.admins
         .iter()
@@ -177,17 +188,30 @@ pub(crate) fn signatures(
         })
         .collect()
 }
-/// The unsigned first signer trust configuration of an install: the linked
-/// adapters' builds, `profiles`, and no expansion delay (the stack enrolls
-/// tokens and users by advancing its signers at once).
-pub(crate) fn genesis_trust(environment_id: &EnvironmentId, profiles: &[oic_adapter_api::ChainProfile]) -> oic_signer::SignerTrustConfig {
-    oic_signer::SignerTrustConfig::genesis(
+/// The signers' governance of install `p`: its admins at quorum two, the D1
+/// authority key `authority`, and the independent approver.
+pub(crate) fn signer_governance(p: &Provisioned, authority: VerifyingKey) -> OicResult<oic_signer::SignerGovernance> {
+    Ok(oic_signer::SignerGovernance {
+        admin_keys: admins(p)?,
+        admin_quorum: 2,
+        authority_key_id: authority_key_id(),
+        authority_pubkey: authority,
+        approvers: approver_credentials(p)?,
+    })
+}
+
+/// The unsigned first signer trust configuration of install `p`: its signer
+/// governance, the linked adapters' builds, its profiles, and no expansion
+/// delay (the stack enrolls tokens and users by advancing its signers at once).
+pub(crate) fn genesis_trust(p: &Provisioned, authority: VerifyingKey) -> OicResult<oic_signer::SignerTrustConfig> {
+    Ok(oic_signer::SignerTrustConfig::genesis(
         inst(),
-        environment_id.clone(),
+        p.environment_id.clone(),
+        signer_governance(p, authority)?,
         builds().into_iter().map(|(id, v)| (id, v.into_iter().collect())).collect(),
-        profiles.to_vec(),
+        p.profiles.clone(),
         0,
-    )
+    ))
 }
 
 pub(crate) fn builds() -> BTreeMap<AdapterId, Vec<Hash32>> {
@@ -499,9 +523,7 @@ pub(crate) fn finish(
     policy.administrative_signatures = signatures(admin_keys, policy_hash(&policy)?);
     let mut material_enrollment = material_enrollment(inst(), environment_id.clone(), Epoch(1), &assets, &wallets, [&vault_in(&environment_id)], &keys, &destinations)?;
     material_enrollment.administrative_signatures = signatures(admin_keys, material_enrollment_hash(&material_enrollment)?);
-    let mut trust_config = genesis_trust(&environment_id, &profiles);
-    trust_config.administrative_signatures = signatures(admin_keys, oic_signer::signer_trust_hash(&trust_config)?);
-    let p = Provisioned {
+    let mut p = Provisioned {
         schema_version: 2,
         genesis,
         simulator_seeds,
@@ -519,11 +541,14 @@ pub(crate) fn finish(
         profiles,
         policy,
         material_enrollment,
-        trust_config: Some(trust_config),
+        trust_config: None,
         environment_id: environment_id.clone(),
         network,
         anchors,
     };
+    let mut trust_config = genesis_trust(&p, SigningKey::from_bytes(&secrets.authority).verifying_key())?;
+    trust_config.administrative_signatures = signatures(admin_keys, oic_signer::signer_trust_hash(&trust_config)?);
+    p.trust_config = Some(trust_config);
     write_new(&state.join("provisioned.json"), &p)?;
     write_new(&state.join("secrets.json"), secrets)?;
     // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the

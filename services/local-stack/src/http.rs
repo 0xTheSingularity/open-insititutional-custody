@@ -77,7 +77,15 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
     if let Err(e) = s.chains.tick(s.api.clock.now()) {
         return HttpError::from(e).into_response();
     }
-    next.run(request).await
+    let response = next.run(request).await;
+    // A request may have met a signer trust proposal's quorum, and time may
+    // have made a scheduled change due. A signer that refuses a change keeps
+    // the configuration in force, which the catalog reports.
+    let stack = s.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_signer_trust()).await.unwrap_or_else(|e| Err(io(e))) {
+        eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+    }
+    response
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;

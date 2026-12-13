@@ -2,7 +2,9 @@
 //! profiles and material enrollment a running signer accepts change only
 //! through ordered, admin-quorum-signed proposals with a before/after diff;
 //! widening waits for the expansion delay, narrowing applies at once, and a
-//! restart cannot skip the delay.
+//! restart cannot skip the delay. The signer's governance (admin keys and
+//! quorum, D1 authority key, approvers) changes the same way, and a durable
+//! store keeps a scheduled change's activation time across a restart.
 //!
 //! Verify: `cargo test -p oic-signer --test trust_changes`
 
@@ -265,4 +267,143 @@ fn signer_trust_diff_classifies_evidence_sources() {
     assert_eq!(diff(&|s| s[0].kind = EvidenceSourceKind::Provider).direction, ChangeDirection::Widening);
     assert_eq!(diff(&|s| s[1] = source("node-c", 3)).direction, ChangeDirection::Widening, "a swap gains a source");
     assert_eq!(diff(&|s| s.reverse()).entries, vec![], "order alone changes nothing");
+}
+
+/// Reopen `d`'s signer (same ledger and generation store) with `store`.
+fn reopen_with_store(d: &Delayed, roots: TrustRoots, store: Arc<dyn TrustChangeStore>) -> OicResult<Signer> {
+    let mut adapters: std::collections::BTreeMap<AdapterId, Arc<dyn ChainAdapter>> = Default::default();
+    adapters.insert(d.c.setup.adapter.manifest().adapter_id, d.c.setup.adapter.clone());
+    Signer::open(identity(&pid(1)), roots, adapters, d.c.dev.clone(), d.ledger.clone(), d.store.clone())?.with_trust_change_store(store)
+}
+
+/// A widening change scheduled before a restart keeps its first activation
+/// time: the reopened signer neither restarts the delay nor skips it, and a
+/// store edited to an earlier time is refused.
+#[test]
+fn restart_keeps_a_scheduled_change_and_its_activation_time() {
+    let d = delayed();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust-changes.cbor");
+    let t0 = now();
+    let first = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    let mut wider = first.trust_config().successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let wider = sign(&d.c.world, wider);
+    let due = UnixSeconds(t0.0 + DELAY);
+    let out = first.propose_trust_change(TrustChange::SignerTrust(wider.clone()), t0).unwrap();
+    assert_eq!(out.state, TrustChangeState::Scheduled { activates_at: due });
+    drop(first);
+
+    let later = UnixSeconds(t0.0 + DELAY / 2);
+    let second = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    assert_eq!(second.scheduled_trust_changes(), vec![out.clone()], "same change, diff and activation time");
+    assert_eq!(
+        second.propose_trust_change(TrustChange::SignerTrust(wider.clone()), later).unwrap().state,
+        out.state,
+        "proposing it again after the restart does not restart the delay"
+    );
+    assert!(second.activate_due_trust_changes(UnixSeconds(due.0 - 1)).unwrap().is_empty(), "nor skip it");
+    assert_eq!(second.trust_config(), d.roots.trust_config);
+    drop(second);
+
+    // An edited store that moves the activation earlier is refused.
+    let store = FileTrustChangeStore::new(&path);
+    let mut stored = store.load().unwrap();
+    stored[0].outcome.state = TrustChangeState::Scheduled { activates_at: later };
+    store.store(&stored).unwrap();
+    assert_eq!(code(reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).map(|_| ())), ErrorCode::RecoveryRequired);
+    stored[0].outcome.state = out.state.clone();
+    store.store(&stored).unwrap();
+
+    let third = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    let done = third.activate_due_trust_changes(due).unwrap();
+    assert_eq!(done[0].state, TrustChangeState::Active { at: due });
+    assert_eq!(third.trust_config(), wider);
+    assert!(third.scheduled_trust_changes().is_empty());
+    assert!(FileTrustChangeStore::new(&path).load().unwrap().is_empty(), "activation clears the store");
+    drop(third);
+    assert_eq!(reopen(&d, TrustRoots { trust_config: wider, ..d.roots.clone() }), Ok(()), "the activated configuration reopens");
+}
+
+/// Governance follows the same rules: adding an approver or lowering the
+/// quorum widens and waits, removing an administrator narrows and applies at
+/// once. A change needs a quorum of the administrators in force, so a
+/// removed administrator no longer counts (A14), and the enrollment in force
+/// must keep a quorum under the new governance.
+#[test]
+fn governance_changes_are_quorum_signed_by_the_admins_in_force_and_delay_widening() {
+    let d = delayed();
+    let s = &d.node.signer;
+    let w = &d.c.world;
+    let t0 = now();
+
+    let mut approver = s.trust_config().successor().unwrap();
+    approver.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("new-approver"),
+        person_id: CredentialId::unchecked("new-approver"),
+        verifying_key: ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let out = s.propose_trust_change(TrustChange::SignerTrust(sign(w, approver)), t0).unwrap();
+    assert_eq!(out.diff.direction, ChangeDirection::Widening);
+    assert_eq!(out.diff.entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["governance.approvers[new-approver]"]);
+    assert_eq!(out.state, TrustChangeState::Scheduled { activates_at: UnixSeconds(t0.0 + DELAY) });
+
+    // Removing admin-1, who signed the enrollment in force, would leave it
+    // one signature short: refused until admins 2 and 3 sign a newer one.
+    let without_first = |c: &SignerTrustConfig| {
+        let mut next = c.successor().unwrap();
+        next.governance.admin_keys.remove(0);
+        sign_signer_trust_config(next, &w.admins[1..3]).unwrap()
+    };
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(without_first(&s.trust_config())), t0)), ErrorCode::InvalidSignature);
+    let mut enrollment = s.material_enrollment().unwrap();
+    enrollment.enrollment_epoch = Epoch(2);
+    enrollment = oic_policy_kernel::sign_material_enrollment(enrollment, &w.admins[1..3]).unwrap();
+    assert!(matches!(s.propose_trust_change(TrustChange::MaterialEnrollment(enrollment), t0).unwrap().state, TrustChangeState::Active { .. }));
+
+    let removed = without_first(&s.trust_config());
+    let out = s.propose_trust_change(TrustChange::SignerTrust(removed.clone()), t0).unwrap();
+    assert_eq!(out.diff.direction, ChangeDirection::Narrowing);
+    assert_eq!(out.state, TrustChangeState::Active { at: t0 }, "narrowing applies at once and replaces the scheduled approver");
+    assert!(s.scheduled_trust_changes().is_empty());
+    assert_eq!(s.trust_config().governance.admin_keys.len(), 2);
+
+    // admin-1 left: with admin-2 it is no longer a quorum of the admins in force.
+    let mut next = removed.successor().unwrap();
+    next.governance.admin_quorum = 1;
+    let mut by_removed = sign_signer_trust_config(next.clone(), &w.admins[..2]).unwrap();
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(by_removed.clone()), t0)), ErrorCode::InvalidSignature);
+    by_removed = sign_signer_trust_config(next, &w.admins[1..3]).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(by_removed), t0).unwrap();
+    assert_eq!(out.diff.direction, ChangeDirection::Widening, "a lower quorum widens");
+    assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
+}
+
+/// The governance diff: new or changed admin keys, approvers and authority
+/// keys and a lower quorum widen; removals and a higher quorum narrow.
+#[test]
+fn governance_diff_classifies_widening_and_narrowing() {
+    let world = World::new();
+    let before = world.trust_roots(vec![evm_profile()]).trust_config;
+    let widens = |f: &dyn Fn(&mut SignerGovernance)| {
+        let mut after = before.successor().unwrap();
+        f(&mut after.governance);
+        let d = signer_trust_diff(Some(&before), &after);
+        assert!(!d.entries.is_empty(), "every governance field is diffed");
+        d.direction == ChangeDirection::Widening
+    };
+    let other = ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key();
+    assert!(widens(&|g| g.admin_keys.push((CredentialId::unchecked("admin-new"), other))));
+    assert!(widens(&|g| g.admin_keys[0].1 = other));
+    assert!(!widens(&|g| {
+        g.admin_keys.pop();
+    }));
+    assert!(widens(&|g| g.admin_quorum = 1));
+    assert!(!widens(&|g| g.admin_quorum = 3));
+    assert!(widens(&|g| g.authority_pubkey = other));
+    assert!(widens(&|g| g.authority_key_id = KeyId::unchecked("authority-key-2")));
+    assert!(!before.governance.approvers.is_empty());
+    assert!(!widens(&|g| g.approvers.clear()));
+    assert!(widens(&|g| g.approvers[0].role = ApprovalRole::SecurityApprover));
 }

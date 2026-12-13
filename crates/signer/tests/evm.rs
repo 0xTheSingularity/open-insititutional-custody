@@ -461,13 +461,13 @@ fn wrong_authority_key_is_invalid_signature() {
     let c = evm_case(1);
     let env = c.setup.authorize(&c.world, "sess-1", vec![pid(1)]);
     let mut roots = c.world.trust_roots_for(vec![evm_profile()], &c.setup.m);
-    roots.authority_pubkey = ed25519_dalek::SigningKey::from_bytes(&[43; 32]).verifying_key();
+    c.world.resign_trust(&mut roots, |t| t.governance.authority_pubkey = ed25519_dalek::SigningKey::from_bytes(&[43; 32]).verifying_key());
     let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), Arc::new(InMemoryLedger::new()), Arc::new(InMemoryGenerationStore::new()));
     node.signer.load_key(&c.key, &c.sealed).unwrap();
     rejected(&node, &env, &c.setup.m, now(), ErrorCode::InvalidSignature);
 
     let mut roots = c.world.trust_roots_for(vec![evm_profile()], &c.setup.m);
-    roots.authority_key_id = KeyId::unchecked("authority-key-2");
+    c.world.resign_trust(&mut roots, |t| t.governance.authority_key_id = KeyId::unchecked("authority-key-2"));
     let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), Arc::new(InMemoryLedger::new()), Arc::new(InMemoryGenerationStore::new()));
     node.signer.load_key(&c.key, &c.sealed).unwrap();
     rejected(&node, &env, &c.setup.m, now(), ErrorCode::InvalidSignature);

@@ -62,7 +62,7 @@ impl Signer {
     pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, want: &ReceiptBinding<'_>, now: UnixSeconds) -> OicResult<()> {
         let rb = &r.body;
         let roots = self.roots();
-        ensure(r.authority_key_id == roots.authority_key_id, || {
+        ensure(r.authority_key_id == roots.governance().authority_key_id, || {
             OicError::invalid_signature(format!("receipt issued by authority key {} which is not the enrolled authority key", r.authority_key_id))
         })?;
         // A receipt over a different envelope body is a signature that does not
@@ -81,7 +81,7 @@ impl Signer {
         };
         verify_receipt(
             r,
-            &roots.authority_pubkey,
+            &roots.governance().authority_pubkey,
             &ReceiptExpectation {
                 kind: want.kind,
                 envelope_body_hash: want.envelope_body_hash,
@@ -120,7 +120,7 @@ impl Signer {
             return Err(OicError::new(ErrorCode::SessionRejected, "D2 signer requires locally finalized authorization, not a D1 receipt"));
         }
         let roots = self.roots();
-        self.verify_body(&env.body, m, now, &roots.approvers, |derived| {
+        self.verify_body(&env.body, m, now, &roots.governance().approvers, |derived| {
             let b = &env.body;
             self.check_receipt(
                 &env.authorization_state_receipt,
@@ -352,7 +352,7 @@ pub(crate) fn derive(
 
     // ---- 4. Policy ---------------------------------------------------------
     let pol = &m.policy;
-    verify_policy_admin_signatures(pol, &roots.admin_keys, roots.admin_quorum)?;
+    verify_policy_admin_signatures(pol, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
     ensure(
         pol.institution_id == *scope_id.0 && pol.environment_id == *scope_id.1,
         scope("policy belongs to another institution or environment"),
@@ -376,7 +376,7 @@ pub(crate) fn derive(
     // address under a registered destination id (closes the gap noted in
     // RFC 0001 §3.3 for zero-approval automated rules).
     let d = &m.destination;
-    verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
+    verify_destination_admin_signatures(d, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
     ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
     ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
 

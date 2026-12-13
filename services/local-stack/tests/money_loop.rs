@@ -909,6 +909,64 @@ async fn development_governance_flows_finish_end_to_end() {
     assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await.0, StatusCode::NOT_FOUND);
 }
 
+/// Signer trust and governance proposals reach the running signers
+/// (RFC 0001 §4.2): removing an administrator and lengthening the delay
+/// narrow and go in force at the quorum; adding an approver then widens and
+/// waits on the signers' own clock. A restart reopens the signers with the
+/// configuration they put in force and keeps the scheduled change.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
+#[tokio::test]
+async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
+    let install = Installation::new();
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let s = Server::start(&install, false).await;
+    let in_force = |catalog: &Value| serde_json::from_value::<oic_signer::SignerTrustConfig>(catalog["signer_trust_config"].clone()).unwrap();
+    let genesis = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    let view = s.ok("GET", "/v1/signer-trust", &reader, None).await;
+    assert_eq!(serde_json::from_value::<oic_signer::SignerTrustConfig>(view["current"].clone()).unwrap(), genesis);
+
+    async fn adopt(s: &Server, admin: &str, config: &oic_signer::SignerTrustConfig) -> Value {
+        let proposal = s.ok("POST", "/v1/signer-trust/proposals", admin, Some(serde_json::to_value(config).unwrap())).await;
+        let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-2"}))).await
+    }
+    let mut removed = genesis.successor().unwrap();
+    removed.governance.admin_keys.retain(|(id, _)| id.as_str() != "local-admin-3");
+    let done = adopt(&s, &admin, &removed).await;
+    assert!(done["state"]["active"].is_object() && done["diff"]["direction"] == "narrowing", "{done}");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!((held.config_epoch, held.governance.admin_keys.len()), (Epoch(2), 2), "the signers put it in force");
+
+    let mut slower = held.successor().unwrap();
+    slower.privilege_expansion_delay_seconds = 3_600;
+    assert!(adopt(&s, &admin, &slower).await["state"]["active"].is_object(), "a longer delay narrows");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(held.config_epoch, Epoch(3));
+
+    let mut wider = held.successor().unwrap();
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("second-approver"),
+        person_id: CredentialId::unchecked("second-approver"),
+        verifying_key: SigningKey::from_bytes(&[5; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let scheduled = adopt(&s, &admin, &wider).await;
+    assert!(scheduled["state"]["scheduled"].is_object(), "{scheduled}");
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).config_epoch, Epoch(3), "waits for the delay");
+
+    drop(s);
+    let s = Server::start(&install, false).await;
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await), held, "the signers reopen with what they put in force");
+    let view = s.ok("GET", "/v1/signer-trust", &reader, None).await;
+    assert_eq!(view["pending"].as_array().unwrap().iter().map(|p| p["proposal_id"].clone()).collect::<Vec<_>>(), vec![scheduled["proposal_id"].clone()]);
+    assert_eq!(s.ok("GET", "/v1/signer-trust/proposals", &reader, None).await.as_array().unwrap().len(), 3);
+    let store = oic_signer::FileTrustChangeStore::new(install.state.join("trust-changes-0.cbor"));
+    let kept = oic_signer::TrustChangeStore::load(&store).unwrap();
+    assert_eq!(kept.len(), 1, "the signer keeps the scheduled change across the restart");
+    assert_eq!(kept[0].outcome.epoch, Epoch(4));
+}
+
 async fn assert_open_rejected(install: &Installation) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
         .arg("start")
@@ -1034,18 +1092,25 @@ fn device_verifier(install: &Installation, catalog: &Value, enrollment: &Materia
         .iter()
         .map(|v| (serde_json::from_value(v["credential_id"].clone()).unwrap(), key(v["public_key_hex"].as_str().unwrap())))
         .collect();
+    let trust_config: oic_signer::SignerTrustConfig = serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap();
+    // The catalog's signed governance must be the one handed off out of band.
+    assert_eq!(
+        trust_config.governance,
+        oic_signer::SignerGovernance {
+            admin_keys,
+            admin_quorum: 2,
+            authority_key_id: KeyId::unchecked("local-d1-authority"),
+            authority_pubkey: key(catalog["authority_verifying_key"].as_str().unwrap()),
+            approvers: vec![oic_approval_verifier::ApproverCredential {
+                credential_id: CredentialId::unchecked("independent-approver"),
+                person_id: CredentialId::unchecked("independent-approver"),
+                verifying_key: install.key.verifying_key().into(),
+                role: ApprovalRole::TreasuryApprover,
+            }],
+        }
+    );
     let roots = oic_signer::TrustRoots {
-        authority_key_id: KeyId::unchecked("local-d1-authority"),
-        authority_pubkey: key(catalog["authority_verifying_key"].as_str().unwrap()),
-        admin_keys,
-        admin_quorum: 2,
-        approvers: vec![oic_approval_verifier::ApproverCredential {
-            credential_id: CredentialId::unchecked("independent-approver"),
-            person_id: CredentialId::unchecked("independent-approver"),
-            verifying_key: install.key.verifying_key().into(),
-            role: ApprovalRole::TreasuryApprover,
-        }],
-        trust_config: serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap(),
+        trust_config,
         enrolled_materials: Some(enrollment.clone()),
         max_clock_skew_seconds: 30,
     };

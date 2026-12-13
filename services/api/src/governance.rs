@@ -1,6 +1,7 @@
 //! Privileged configuration over the API (RFC 0001 §4.2, §13.1): vaults,
 //! wallet enrollment, destination and policy proposals, recovery-ceremony
-//! proposals, vault freeze, and reconciliation corrections.
+//! proposals, signer trust and governance proposals (`signer_trust.rs`),
+//! vault freeze, and reconciliation corrections.
 //!
 //! How to use: an `administer` credential proposes a change
 //! ([`Api::propose_destination`], [`Api::propose_policy`],
@@ -100,6 +101,9 @@ pub enum ConfigurationChange {
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
     Asset { asset: Asset, enrollment: MaterialEnrollment },
+    /// The next signer trust configuration, signer governance included;
+    /// administrators sign `signer_trust_hash` (see `signer_trust.rs`).
+    SignerTrust { config: Box<oic_signer::SignerTrustConfig> },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -564,7 +568,11 @@ impl<S: AuthorityStore> Api<S> {
     /// Vaults whose access governs a proposal; `None` means institution-wide.
     fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
         Ok(match change {
-            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } => None,
+            ConfigurationChange::Destination { .. }
+            | ConfigurationChange::Policy { .. }
+            | ConfigurationChange::ApprovalCredential { .. }
+            | ConfigurationChange::Asset { .. }
+            | ConfigurationChange::SignerTrust { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -608,16 +616,21 @@ impl<S: AuthorityStore> Api<S> {
     /// (`POST /v1/configuration-proposals/{id}/approvals`), requiring
     /// `administer` on the governed vaults, then advance the proposal.
     ///
-    /// The signature must verify under one of the authority's admin keys
-    /// (`InvalidSignature` otherwise). The same signature again is idempotent;
+    /// The signature must verify under one of the authority's admin keys,
+    /// or for a signer trust proposal under an administrator of the signer
+    /// governance in force or of the proposed one (`InvalidSignature`
+    /// otherwise). The same signature again is idempotent;
     /// a different signature from a credential that already signed is
     /// `Conflict`. Once the quorum is met the change activates or is
     /// scheduled, as returned in `state`.
     pub fn approve_configuration(&self, principal: &ApiCredential, id: &str, signature: CredentialSignature) -> OicResult<ConfigurationProposal> {
         let old = self.configuration_proposal(principal, id)?;
         self.authorize_proposal(principal, &old, Scope::Administer)?;
-        let config = self.coordinator.authority().config();
-        if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &config.admin_keys) != 1 {
+        let admin_keys = match &old.change {
+            ConfigurationChange::SignerTrust { config } => self.signer_trust_admin_keys(config)?,
+            _ => self.coordinator.authority().config().admin_keys.clone(),
+        };
+        if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &admin_keys) != 1 {
             return Err(OicError::invalid_signature("not a valid administrator signature over this proposal"));
         }
         let mut new = old.clone();
@@ -659,6 +672,13 @@ impl<S: AuthorityStore> Api<S> {
         let now = self.clock.now();
         let next = match &proposal.state {
             ProposalState::PendingApprovals => {
+                // Signer trust: the signers' own governance, quorum and delay.
+                if let ConfigurationChange::SignerTrust { config } = &proposal.change {
+                    return match self.signer_trust_quorum(&proposal, config, now)? {
+                        Some(state) => self.settle(proposal, state),
+                        None => Ok(proposal),
+                    };
+                }
                 if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
                     return Ok(proposal);
                 }
@@ -714,7 +734,7 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Persist `proposal` moved to `state`.
-    fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
+    pub(crate) fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
         let mut new = proposal.clone();
         new.state = state;
         self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
@@ -753,6 +773,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
+            ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already

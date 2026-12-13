@@ -162,10 +162,8 @@ pub use finalized::*;
 pub use generation::*;
 pub use trust::*;
 
-use ed25519_dalek::VerifyingKey;
 use oic_adapter_api::ChainAdapter;
 use oic_authorization_state::{ChangeDirection, ConfigDiff};
-use oic_approval_verifier::ApproverCredential;
 use oic_canonical_encoding::{domain_hash, sha256};
 use oic_crypto_provider::{
     check_topology, user_key_descriptor, user_key_network, BackendDescriptor, CryptoProvider, NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord,
@@ -285,12 +283,6 @@ fn floor_vs(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, genera
     Ok(if floor_at_most(ledger, &key, 0, &session)? { None } else { Some(Ordering::Greater) })
 }
 
-/// A scheduled trust change and what was reported for it.
-struct PendingTrustChange {
-    change: TrustChange,
-    outcome: TrustChangeOutcome,
-}
-
 fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
     let h = domain_hash(domains::SIGNER_FENCE, participant)?;
     KeyId::new(format!("oic-signer-fence/{}", &h.to_hex()[..32])).ok_or_else(|| OicError::internal("fence key id"))
@@ -346,23 +338,11 @@ pub struct SignerIdentity {
 /// Everything the signer trusts, configured out of band (never from the coordinator).
 #[derive(Clone, Debug)]
 pub struct TrustRoots {
-    /// Key id of the D1 authorization-state authority.
-    pub authority_key_id: KeyId,
-    /// Ed25519 key that signs D1 `Reserved` and `Release` receipts; receipts
-    /// signed by any other key fail with `InvalidSignature`.
-    pub authority_pubkey: VerifyingKey,
-    /// Administrative keys that sign policies, destinations and the material
-    /// enrollment.
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
-    /// Administrative signatures required; at least 1 and at most
-    /// `admin_keys.len()`, or [`Signer::open`] refuses.
-    pub admin_quorum: u8,
-    /// Approver credentials grants are verified against (the D1 profile).
-    pub approvers: Vec<ApproverCredential>,
-    /// The admin-quorum-signed verifier builds, chain profiles and
-    /// privilege-expansion delay in force. [`Signer::open`] verifies its
-    /// quorum and refuses one newer than the configuration this signer last
-    /// put in force; change it with [`Signer::propose_trust_change`].
+    /// The admin-quorum-signed governance (administrative keys and quorum,
+    /// D1 authority key, approvers), verifier builds, chain profiles and
+    /// privilege-expansion delay in force. [`Signer::open`] verifies it and
+    /// refuses one newer than the configuration this signer last put in
+    /// force; change it with [`Signer::propose_trust_change`].
     pub trust_config: SignerTrustConfig,
     /// The institution's admin-quorum-signed enrollment of asset, wallet,
     /// vault, and key descriptor hashes. The envelope's `asset_hash`,
@@ -370,16 +350,22 @@ pub struct TrustRoots {
     /// it. The envelope hashes alone only bind the signer to what the
     /// envelope producer chose; the enrollment binds them to what the
     /// administrative quorum enrolled, so a compromised D1 coordinator cannot
-    /// add a forged record. Its trust anchor is `admin_keys`, the same keys
-    /// that sign destinations and policy: whoever can replace `admin_keys`
-    /// can also sign a new enrollment. [`Signer::open`] verifies the quorum.
-    /// `None` fails closed. A newer one reaches a running signer through
-    /// [`Signer::propose_trust_change`], which applies the
-    /// `trust_config` delay to an enrollment that adds records.
+    /// add a forged record. Its trust anchor is the governance's admin keys,
+    /// the same keys that sign destinations and policy. [`Signer::open`]
+    /// verifies the quorum. `None` fails closed. A newer one reaches a
+    /// running signer through [`Signer::propose_trust_change`], which applies
+    /// the `trust_config` delay to an enrollment that adds records.
     pub enrolled_materials: Option<MaterialEnrollment>,
     /// Tolerated clock difference when checking receipt `issued_at` and
     /// finalized log timestamps.
     pub max_clock_skew_seconds: u64,
+}
+
+impl TrustRoots {
+    /// The governance in force.
+    pub fn governance(&self) -> &SignerGovernance {
+        &self.trust_config.governance
+    }
 }
 
 /// The objects an envelope commits to, delivered alongside it.
@@ -412,15 +398,13 @@ fn check_roots(
     roots: &TrustRoots,
     adapters: &BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
 ) -> OicResult<()> {
-    if roots.admin_quorum == 0 || roots.admin_keys.len() < usize::from(roots.admin_quorum) {
-        return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
-    }
-    verify_signer_trust_config(&roots.trust_config, institution_id, environment_id, &roots.admin_keys, roots.admin_quorum)?;
+    verify_signer_trust_config(&roots.trust_config, institution_id, environment_id)?;
+    let g = roots.governance();
     if let Some(e) = &roots.enrolled_materials {
         if &e.institution_id != institution_id || &e.environment_id != environment_id {
             return Err(OicError::invalid_request("material enrollment belongs to another institution or environment"));
         }
-        oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &roots.admin_keys, roots.admin_quorum)?;
+        oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &g.admin_keys, g.admin_quorum)?;
     }
     for (id, a) in adapters {
         let m = a.manifest();
@@ -446,7 +430,7 @@ fn check_roots(
 /// attested. It never reserves, releases, or signs, and its result is not an
 /// authorization: signers still verify everything themselves.
 ///
-/// Approval grants are verified against `roots.approvers` (the D1 profile).
+/// Approval grants are verified against the governance's approvers (the D1 profile).
 ///
 /// `oic_service_signer_net::attest::Attestor` wraps it to answer
 /// `VerificationRequest`s; `services/signer-net/tests/attestation.rs` shows
@@ -487,7 +471,7 @@ impl PolicyVerifier {
     /// such as `ScopeMismatch` for unenrolled materials or `StaleEvidence`.
     pub fn evaluate(&self, body: &AuthorizationEnvelopeBody, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<PolicyEvaluation> {
         let derived =
-            verify::derive((&self.institution_id, &self.environment_id), &self.roots, &self.adapters, body, materials, now, &self.roots.approvers)?;
+            verify::derive((&self.institution_id, &self.environment_id), &self.roots, &self.adapters, body, materials, now, &self.roots.governance().approvers)?;
         Ok(PolicyEvaluation { verified: derived.verified, decision: derived.decision })
     }
 
@@ -615,7 +599,10 @@ pub struct Signer {
     /// ([`Signer::propose_trust_change`], [`Signer::activate_due_trust_changes`]).
     roots: RwLock<Arc<TrustRoots>>,
     /// Widening trust changes waiting for their delay, one per kind.
-    pending_trust: Mutex<BTreeMap<TrustChangeKind, PendingTrustChange>>,
+    pending_trust: Mutex<BTreeMap<TrustChangeKind, ScheduledTrustChange>>,
+    /// Where scheduled trust changes survive a restart; `None` keeps them
+    /// in memory only.
+    trust_store: Option<Arc<dyn TrustChangeStore>>,
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     provider: Arc<dyn CryptoProvider>,
     backend: BackendDescriptor,
@@ -704,6 +691,7 @@ impl Signer {
             identity,
             roots: RwLock::new(Arc::new(roots)),
             pending_trust: Mutex::new(BTreeMap::new()),
+            trust_store: None,
             adapters,
             provider,
             backend,
@@ -809,8 +797,8 @@ impl Signer {
     /// Propose a newer admin-signed [`SignerTrustConfig`] or
     /// [`MaterialEnrollment`] to this running signer (RFC 0001 §4.2).
     ///
-    /// The signer checks the administrative quorum under its own
-    /// `admin_keys`, the institution and environment, and the order: a
+    /// The signer checks the administrative quorum under the governance in
+    /// force, the institution and environment, and the order: a
     /// trust configuration must be exactly one epoch above the one in force
     /// and name its hash as `previous_config_hash` (`Conflict` otherwise),
     /// an enrollment must have a higher epoch (`Conflict`). It then diffs
@@ -823,8 +811,17 @@ impl Signer {
     /// object in force is a no-op reported as active.
     ///
     /// `now` is the signer host's clock, never a time a peer or coordinator
-    /// supplies. Scheduled changes live in memory: after a restart, propose
-    /// them again and the delay starts over. Activation raises a
+    /// supplies. Scheduled changes live in memory unless a store is installed
+    /// with [`Signer::with_trust_change_store`], which keeps their original
+    /// activation time across a restart.
+    ///
+    /// A [`SignerTrustConfig`] must also carry a quorum of the administrators
+    /// in force (who authorize their replacement) besides a quorum of its
+    /// own. Its governance must still carry the material enrollment in force:
+    /// a configuration under which that enrollment lacks an administrative
+    /// quorum (for example one removing an administrator who signed it) is
+    /// refused with `InvalidSignature`; have the remaining administrators sign
+    /// a newer enrollment first. Activation raises a
     /// rollback-protected floor for the epoch in the one-time ledger and
     /// binds the hash to it, so an older or different object at that epoch
     /// is refused later. Sessions already verified keep running.
@@ -868,13 +865,15 @@ impl Signer {
                 activates_at,
                 widening: outcome.diff.entries.iter().filter(|e| e.widens).map(|e| e.path.clone()).collect(),
             });
-            pending.insert(kind, PendingTrustChange { change, outcome: outcome.clone() });
+            self.ratchet_activation(&change, activates_at)?;
+            pending.insert(kind, ScheduledTrustChange { change, outcome: outcome.clone() });
             outcome
         } else {
             self.put_in_force(&mut roots, &change, next)?;
             events.push(SignerEvent::TrustChangeActivated { kind, epoch: change.epoch(), hash });
             TrustChangeOutcome { kind, epoch: change.epoch(), hash, diff, state: TrustChangeState::Active { at: now } }
         };
+        self.persist_scheduled(&pending)?;
         drop(pending);
         drop(roots);
         self.emit(events);
@@ -905,6 +904,7 @@ impl Signer {
                 Err(e) => events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: e.detail }),
             }
         }
+        self.persist_scheduled(&pending)?;
         drop(pending);
         drop(roots);
         self.emit(events);
@@ -918,12 +918,7 @@ impl Signer {
         let diff = match change {
             TrustChange::SignerTrust(c) => {
                 let current = &roots.trust_config;
-                if c.config_epoch.0 != current.config_epoch.0.saturating_add(1) || c.previous_config_hash != Some(signer_trust_hash(current)?) {
-                    return Err(OicError::new(
-                        ErrorCode::Conflict,
-                        format!("signer trust configuration epoch {} does not follow the configuration {} in force", c.config_epoch, current.config_epoch),
-                    ));
-                }
+                verify_signer_trust_succession(current, c)?;
                 next.trust_config = c.clone();
                 signer_trust_diff(Some(current), c)
             }
@@ -942,6 +937,65 @@ impl Signer {
         };
         check_roots(&self.identity.institution_id, &self.identity.environment_id, &next, &self.adapters)?;
         Ok((next, diff))
+    }
+
+    /// Durably replace the stored scheduled changes with `pending`.
+    fn persist_scheduled(&self, pending: &BTreeMap<TrustChangeKind, ScheduledTrustChange>) -> OicResult<()> {
+        match &self.trust_store {
+            Some(store) => store.store(&pending.values().cloned().collect::<Vec<_>>()),
+            None => Ok(()),
+        }
+    }
+
+    /// Raise a rollback-protected floor for `change`'s activation time, so a
+    /// store edited (or restored) to an earlier time is refused.
+    fn ratchet_activation(&self, change: &TrustChange, activates_at: UnixSeconds) -> OicResult<()> {
+        let name = format!("trust change {:?} epoch {} {} activates at", change.kind(), change.epoch().0, &change.hash()?.to_hex()[..16]);
+        ratchet_floor(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &name, activates_at.0)
+    }
+
+    /// Keep scheduled trust changes in `store` from now on, and reload the
+    /// ones it holds with their original activation times.
+    ///
+    /// Call it right after [`Signer::open`], before proposing changes, with
+    /// a store that outlives the process ([`FileTrustChangeStore`]). Each
+    /// stored change is checked again against the trust in force (quorum,
+    /// order, scope) and its diff recomputed; one that no longer applies,
+    /// for example because a newer object went in force, is dropped with a
+    /// `TrustChangeDiscarded` event. A stored activation time earlier than
+    /// the one this signer recorded in its one-time ledger is refused with
+    /// `RecoveryRequired`, so editing or restoring the store cannot shorten
+    /// the delay; a store that lost a change only makes the next proposal
+    /// wait the full delay again.
+    ///
+    /// Verify: `cargo test -p oic-signer --test trust_changes restart`
+    pub fn with_trust_change_store(mut self, store: Arc<dyn TrustChangeStore>) -> OicResult<Self> {
+        let roots = self.roots();
+        let mut pending = BTreeMap::new();
+        let mut events = Vec::new();
+        for stored in store.load()? {
+            let ScheduledTrustChange { change, outcome } = stored;
+            let (kind, epoch, hash) = (change.kind(), change.epoch(), change.hash()?);
+            let TrustChangeState::Scheduled { activates_at } = outcome.state else {
+                return Err(OicError::new(ErrorCode::RecoveryRequired, "trust change store holds a change that is not scheduled"));
+            };
+            if outcome.kind != kind || outcome.epoch != epoch || outcome.hash != hash || pending.contains_key(&kind) {
+                return Err(OicError::new(ErrorCode::RecoveryRequired, "trust change store entry does not match its change, or repeats a kind"));
+            }
+            match self.check_trust_change(&roots, &change) {
+                Ok((_, diff)) => {
+                    self.ratchet_activation(&change, activates_at)?;
+                    let outcome = TrustChangeOutcome { kind, epoch, hash, diff, state: TrustChangeState::Scheduled { activates_at } };
+                    pending.insert(kind, ScheduledTrustChange { change, outcome });
+                }
+                Err(e) => events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: e.detail }),
+            }
+        }
+        self.trust_store = Some(store);
+        self.persist_scheduled(&pending)?;
+        *self.pending_trust.lock() = pending;
+        self.emit(events);
+        Ok(self)
     }
 
     /// Ratchet the change's epoch floor, bind its hash, and swap the roots.

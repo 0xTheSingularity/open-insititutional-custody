@@ -62,13 +62,17 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
 use storage::*;
+
+/// The signer trust configuration the signers put in force, once a signer
+/// trust proposal changed it (`Stack::sync_signer_trust`).
+const SIGNER_TRUST_FILE: &str = "signer-trust.json";
 
 /// Profile label reported by the catalog and the binary; every surface
 /// states it.
@@ -91,8 +95,12 @@ pub struct Stack {
     /// Asset hashes in the material enrollment the signers loaded at open.
     /// A token enrolled later reaches the signers only after a restart.
     signer_assets: std::collections::BTreeSet<Hash32>,
-    /// The admin-signed signer trust configuration the signers opened with.
-    signer_trust: oic_signer::SignerTrustConfig,
+    /// Every signer of the install, in participant order. Quorum-signed
+    /// signer trust proposals reach them through [`Stack::sync_signer_trust`].
+    signers: Vec<Arc<Signer>>,
+    /// Where the signer trust configuration the signers put in force is
+    /// kept, so a restart opens them with it.
+    signer_trust_file: PathBuf,
     _lock: File,
 }
 
@@ -310,19 +318,18 @@ impl Stack {
         // check its quorum again.
         let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
         let signer_assets = enrolled.assets.clone();
+        let signer_trust_file = state.join(SIGNER_TRUST_FILE);
         let roots = TrustRoots {
-            authority_key_id: authority_key_id(),
-            authority_pubkey: authority.verifying_key(),
-            admin_keys: admins(&p)?,
-            admin_quorum: 2,
-            approvers: approver_credentials(&p)?,
             trust_config: match &p.trust_config {
+                // The configuration the signers last put in force: they
+                // refuse to open with an older or a newer one.
+                _ if signer_trust_file.exists() => read(&signer_trust_file)?,
                 Some(c) => c.clone(),
                 None => {
                     let admin = dev_admin.as_ref().ok_or_else(|| {
                         OicError::invalid_request("this install predates signer trust configurations and has no development admin keys to sign one; bootstrap a new install")
                     })?;
-                    let mut c = provision::genesis_trust(&environment_id, &p.profiles);
+                    let mut c = provision::genesis_trust(&p, authority.verifying_key())?;
                     c.administrative_signatures = admin.quorum_sign(&oic_signer::signer_trust_hash(&c)?)?;
                     c
                 }
@@ -417,7 +424,8 @@ impl Stack {
                     Arc::new(FileGenerationStore::new(
                         state.join(format!("generation-{i}.json")),
                     )),
-                )?);
+                )?
+                .with_trust_change_store(Arc::new(oic_signer::FileTrustChangeStore::new(state.join(format!("trust-changes-{i}.cbor")))))?);
                 signer.load_key(key, sealed)?;
                 endpoints.push(Arc::new(ReleaseFault {
                     inner: InProcessSigner(signer.clone()),
@@ -628,6 +636,7 @@ impl Stack {
             checks: oic_service_api::PreSignChecks::from_env()?,
         });
         api.install_material_enrollment(&enrolled)?;
+        api.install_signer_trust(&roots.trust_config)?;
         protect_files(state)?;
         let stack = Arc::new(Self {
             api,
@@ -641,13 +650,52 @@ impl Stack {
             dev_admin,
             users,
             signer_assets,
-            signer_trust: roots.trust_config.clone(),
+            signers,
+            signer_trust_file,
             _lock: lock,
         });
+        if let Err(e) = stack.sync_signer_trust() {
+            eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+        }
         if live && !initial {
             spawn_live_scanner(&stack);
         }
         Ok(stack)
+    }
+    /// Hand every quorum-signed signer trust proposal the signers do not
+    /// hold yet to each signer, in epoch order, then put due ones in force.
+    ///
+    /// Each signer checks the quorum and order again and enforces the
+    /// expansion delay on its own clock; it keeps a scheduled change in its
+    /// trust change store, so a restart keeps the activation time. When the
+    /// configuration in force changes it is written to `signer-trust.json`,
+    /// which the next open uses. Runs at open and after every request.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
+    pub fn sync_signer_trust(&self) -> OicResult<()> {
+        let now = self.api.clock.now();
+        let mut signed: Vec<oic_signer::SignerTrustConfig> =
+            self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
+        signed.sort_by_key(|c| c.config_epoch);
+        let before = self.signer_trust_config();
+        for signer in &self.signers {
+            for config in &signed {
+                let in_force = signer.trust_config().config_epoch;
+                if config.config_epoch.0 == in_force.0 + 1 {
+                    signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now)?;
+                }
+            }
+            signer.activate_due_trust_changes(now)?;
+        }
+        let after = self.signer_trust_config();
+        if after != before {
+            replace(&self.signer_trust_file, &after)?;
+        }
+        Ok(())
+    }
+    /// The signer trust configuration the signers hold in force.
+    fn signer_trust_config(&self) -> oic_signer::SignerTrustConfig {
+        self.signers[0].trust_config()
     }
     /// The HTTP router: the `oic-service-api` routes merged with the
     /// `/local/v1/*` extensions. Every request first advances the
@@ -666,8 +714,9 @@ impl Stack {
     /// load the material enrollment once at open, so a token enrolled since
     /// then is missing until the stack restarts, and a console shows it as
     /// needing a restart instead of offering a send. `signer_trust_config`
-    /// is the admin-signed verifier builds and chain profiles the signers
-    /// accept (`oic_signer::SignerTrustConfig`).
+    /// is the admin-signed signer governance, verifier builds and chain
+    /// profiles the signers hold in force (`oic_signer::SignerTrustConfig`);
+    /// pending changes are at `GET /v1/signer-trust`.
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop`
     pub fn catalog(&self) -> OicResult<Value> {
@@ -699,7 +748,7 @@ impl Stack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust_config(),"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {
