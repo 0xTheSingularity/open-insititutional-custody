@@ -3383,6 +3383,10 @@ const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart
  */
 function ApiCredentialsCard({ principal }: { principal: Principal }) {
   const rows = useCustodyGet<CredentialView[]>("api-credentials");
+  // A custody proposal whose console approval is still open needs no reopen.
+  const changes = useConsole<AdminChange[]>("admin-changes", can(principal, "admin.read"));
+  const stalled = (id: string | null) =>
+    id !== null && !!changes.data && !changes.data.some((c) => c.action.kind === "custody" && c.action.proposal_id === id && c.status === "pending");
   const custody = useCustody(principal, {});
   const action = useAction();
   const author = can(principal, "config.request") && principal.vaults.includes("*");
@@ -3402,11 +3406,11 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
       try {
         await custodyRequest("api-credentials/proposals", { method: "POST", body: pending.body });
       } catch (e) {
-        // No reply or a server failure leaves the outcome unknown; a 4xx
-        // refusal means no proposal holds this token's hash.
-        // Only a reply that says no is a refusal; an unreadable success
-        // (outcome unknown) may have created the proposal, so the token stays.
-        const refused = e instanceof CustodyRequestError && !e.outcomeUnknown && e.status !== null && e.status >= 400 && e.status < 500;
+        // No reply, a server failure or an unreadable success leaves the
+        // outcome unknown, so the token stays; only a 4xx reply says no.
+        // (`outcomeUnknown` is set on every failed POST, so it cannot tell
+        // a refusal from a lost reply here.)
+        const refused = e instanceof CustodyRequestError && e.status !== null && e.status >= 400 && e.status < 500;
         // A refused retry says nothing about the first attempt, which may
         // have created the proposal: the token stays until that is known.
         setIssued({ ...pending, status: refused && pending.status !== "uncertain" ? "refused" : "uncertain" });
@@ -3462,7 +3466,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                     {/* The custody proposal stays pending after its console
                         change expired or was rejected; this opens a new
                         console quorum for it (an open one is reused). */}
-                    {author && reopenable(c) && (
+                    {author && stalled(reopenable(c)) && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         Not on Pending changes because its approval expired or was rejected?
                         <Button
@@ -3473,6 +3477,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                             void action.run(async () => {
                               await custodyRequest(`configuration-proposals/${encodeURIComponent(reopenable(c)!)}/reopen`, { method: "POST" });
                               rows.reload();
+                              changes.reload();
                               return `${c.state === "active" ? "Revocation" : "Enrollment"} of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
                             })
                           }
@@ -3523,7 +3528,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                 service cannot show it again. It authenticates only after two admins approve and the delay passes.
               </p>
               {issued.status === "sending" && <p>Sending the proposal…</p>}
-              {issued.status === "refused" && <p>The custody service refused this proposal, so the token will never authenticate. Discard it.</p>}
+              {issued.status === "refused" && <p>This proposal was refused, so the token will never authenticate. Discard it.</p>}
               {issued.status === "uncertain" && (
                 <p>
                   The custody service did not confirm this proposal, so it may or may not exist. Retry sends this same
