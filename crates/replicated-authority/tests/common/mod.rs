@@ -33,6 +33,81 @@ pub use signer::{NOW, now};
 pub enum Chain {
     Evm,
     Solana,
+    /// P2WPKH on the Bitcoin development simulator, development 1-of-1 key.
+    Bitcoin,
+    /// XRP Payment on the XRPL development simulator, development 1-of-1 key.
+    Xrpl,
+}
+
+/// The P2WPKH script the Bitcoin fixture pays (witness program `5e` x 20).
+pub fn bitcoin_destination_script() -> Vec<u8> {
+    let mut script = vec![0x00, 0x14];
+    script.extend_from_slice(&[0x5e; 20]);
+    script
+}
+
+/// The XRPL AccountID the XRPL fixture pays.
+pub fn xrpl_destination_account() -> [u8; 20] {
+    oic_chain_simulator::xrpl::account_of(&SigningKey::from_bytes(&[0x77; 32]))
+}
+
+/// Materials for a native-coin transfer of 1 000 000 base units from the
+/// wallet of `key` on a simulator `profile`, built from that simulator's
+/// own `evidence`.
+#[allow(clippy::too_many_arguments)]
+fn simulator_materials(
+    key: &KeyDescriptor,
+    adapter: &dyn oic_adapter_api::ChainAdapter,
+    profile: &oic_adapter_api::ChainProfile,
+    (decimals, symbol): (u8, &str),
+    (destination, destination_display): (Vec<u8>, String),
+    max_fee: u128,
+    required: u8,
+    evidence: EvidenceBundle,
+) -> oic_signer::SigningMaterials {
+    let (address, address_display) = adapter.derive_address(&key.public_key).unwrap();
+    let wallet = ChainWallet {
+        chain_wallet_id: ChainWalletId::unchecked(format!("wallet-{}", profile.adapter_id)),
+        vault_id: signer::vault_id(),
+        chain_profile_id: profile.chain_profile_id.clone(),
+        network_id: profile.network_id.clone(),
+        key_id: key.key_id.clone(),
+        key_epoch: key.key_epoch,
+        address,
+        address_display,
+        active: true,
+    };
+    let asset = Asset {
+        asset_id: AssetId::unchecked(format!("devsim-{}", symbol.to_lowercase())),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals,
+        symbol: symbol.into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let destination = CounterpartyDestination {
+        destination_id: DestinationId::unchecked(format!("dest-{}", profile.adapter_id)),
+        version: 1,
+        network_id: profile.network_id.clone(),
+        address: Bytes(destination),
+        address_display: destination_display,
+        display_name: "Counterparty".into(),
+        allowed_assets: vec![],
+        verification_evidence: "test".into(),
+        activation_epoch: Epoch(1),
+        administrative_signatures: vec![],
+    };
+    oic_signer::SigningMaterials {
+        intent: signer::intent_for(&wallet, &asset, &destination, 1_000_000, max_fee, ApprovalMode::ExactCandidate),
+        candidate: signer::unbuilt_candidate(profile.adapter_id.as_str()),
+        vault: signer::vault(),
+        policy: signer::policy(1, vec![signer::rule(&asset.asset_id, required)]),
+        wallet,
+        key: key.clone(),
+        asset,
+        destination,
+        evidence,
+    }
 }
 
 /// Admin-quorum enrollment of every record the replica's registry holds.
@@ -133,11 +208,28 @@ impl Fixture {
         let is_evm = matches!(chain, Chain::Evm);
         let scheme = match chain {
             Chain::Evm => SchemeId::EcdsaSecp256k1Keccak256Prehashed,
-            Chain::Solana => SchemeId::Ed25519Pure,
+            Chain::Solana | Chain::Xrpl => SchemeId::Ed25519Pure,
+            Chain::Bitcoin => SchemeId::EcdsaSecp256k1Sha256dPrehashed,
         };
+        let clock = || oic_chain_simulator::SimClock::new(UnixSeconds(signer::T0));
         let provider =
             DevSingleKeyProvider::new(scheme, [90; 32], Box::new(StdRng::seed_from_u64(917)))
                 .unwrap();
+        let dev_key = |key_id: &str, network: &NetworkId| {
+            provider
+                .generate_distributed_key(&KeygenCeremony {
+                    key_id: KeyId::unchecked(key_id),
+                    key_epoch: Epoch(1),
+                    institution_id: signer::inst(),
+                    environment_id: signer::env_id(),
+                    participants: vec![signer::pid(1)],
+                    threshold: 1,
+                    networks: vec![network.clone()],
+                    recovery_profile: "test-dev".into(),
+                })
+                .unwrap()
+                .descriptor
+        };
         let (profile, adapter, materials): (_, Arc<dyn oic_adapter_api::ChainAdapter>, _) =
             match chain {
                 Chain::Evm => {
@@ -167,6 +259,36 @@ impl Fixture {
                         Arc::new(oic_adapter_solana::SolanaAdapter),
                         signer::sol_materials(&key, required, ApprovalMode::ExactCandidate),
                     )
+                }
+                Chain::Bitcoin => {
+                    use oic_chain_simulator::bitcoin::*;
+                    let sim = BitcoinSimulator::new(BitcoinSimConfig::with_seed([31; 32]), clock()).unwrap();
+                    let profile = sim.profile();
+                    let key = dev_key("native-btc-key", &profile.network_id);
+                    let adapter = oic_adapter_bitcoin::BitcoinAdapter;
+                    let script = oic_adapter_api::ChainAdapter::derive_address(&adapter, &key.public_key).unwrap().0;
+                    sim.fund(script.as_slice(), 5_000_000).unwrap();
+                    sim.mine().unwrap();
+                    let evidence = sim.evidence(&BitcoinEvidenceQuery::latest().script(script.as_slice())).unwrap();
+                    let dest = bitcoin_destination_script();
+                    let display = oic_adapter_bitcoin::address::script_to_address(&dest, oic_adapter_bitcoin::address::AddressNetwork::Regtest).unwrap();
+                    let materials = simulator_materials(&key, &adapter, &profile, (8, "BTC"), (dest, display), 10_000, required, evidence);
+                    (profile, Arc::new(adapter), materials)
+                }
+                Chain::Xrpl => {
+                    use oic_chain_simulator::xrpl::*;
+                    let sim = XrplSimulator::new(XrplSimConfig::with_seed([32; 32]), clock()).unwrap();
+                    let profile = sim.profile();
+                    let key = dev_key("native-xrpl-key", &profile.network_id);
+                    let adapter = oic_adapter_xrpl::XrplAdapter;
+                    let sender: [u8; 20] = oic_adapter_api::ChainAdapter::derive_address(&adapter, &key.public_key).unwrap().0.as_slice().try_into().unwrap();
+                    sim.fund(sender, 50_000_000).unwrap();
+                    sim.close_ledgers(2).unwrap();
+                    let dest = xrpl_destination_account();
+                    let evidence = sim.evidence(&XrplEvidenceQuery::validated().account(sender).account(dest)).unwrap();
+                    let display = oic_adapter_xrpl::address::encode_classic(&dest);
+                    let materials = simulator_materials(&key, &adapter, &profile, (6, "XRP"), (dest.to_vec(), display), 1_000, required, evidence);
+                    (profile, Arc::new(adapter), materials)
                 }
             };
         let mut inputs = BuildInputs {

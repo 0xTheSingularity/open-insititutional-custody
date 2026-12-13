@@ -168,7 +168,7 @@ impl Fx {
             policy_id: PolicyId::unchecked("pol-1"),
             display_name: "Ops".into(),
         };
-        let evidence = EvidenceBundle {
+        let evidence = EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
             network_id: net(),
             state: StateReference { height: 100, hash: Bytes(vec![9; 32]), commitment: "finalized".into() },

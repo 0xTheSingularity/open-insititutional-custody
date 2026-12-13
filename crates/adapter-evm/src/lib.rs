@@ -26,7 +26,8 @@
 //!    `signing_payloads`, then `assemble_signed_transaction` with one 65-byte
 //!    `r || s || v` signature. For a stuck transaction use
 //!    `build_fee_replacement` (same nonce, fees bumped by at least 10%).
-//! 4. Observe with `observe`; on OP Stack also call [`l2_settlement`].
+//! 4. Observe with `observe`; on OP Stack and Arbitrum its `l2_settlement`
+//!    field reports L1 settlement next to L2 inclusion ([`l2_settlement`]).
 //!
 //! `tests/adapter.rs` covers each step and each refusal by name;
 //! `tests/differential.rs` checks encodings, digests and signer recovery
@@ -365,60 +366,50 @@ fn max_native_fee(binding: &EvmNetworkBinding, tx: &EvmTx, evidence: &EvidenceBu
         .ok_or_else(|| OicError::unverifiable("worst-case native fee overflows u128"))
 }
 
-/// How far an OP Stack or Arbitrum L2 block has settled on L1 (RFC 0001 §9.4 "L2
-/// inclusion versus L1 settlement as distinct fields").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub enum L2Settlement {
-    /// The profile is not an L2 ([`EvmFeeModel::L1`]): inclusion and
-    /// settlement are the same chain, and `observe` already reports finality.
-    NotApplicable,
-    /// Included in an L2 block the sequencer produced, not yet derived from
-    /// batch data on L1 (the node's `unsafe` range).
-    UnsafeL2,
-    /// The inclusion block is at or below the node's `safe` head: its batch
-    /// data is included on L1, but that L1 block is not finalized yet.
-    SafeOnL1,
-    /// The inclusion block is at or below the node's `finalized` head: it is
-    /// derived from finalized L1 blocks.
-    FinalizedOnL1,
-}
-
 /// L1 settlement of an included transaction on an OP Stack or Arbitrum
-/// profile, reported next to (not inside) the L2 inclusion `observe` reports.
+/// profile (RFC 0001 §9.4 "L2 inclusion versus L1 settlement as distinct
+/// fields"); `None` on an [`EvmFeeModel::L1`] profile, where inclusion and
+/// settlement are one chain.
 ///
-/// How to use it: take evidence for the transaction (`tx:<hash>`) that
-/// also carries `l2_safety_heads` (the live client adds it for every fee
-/// model except [`EvmFeeModel::L1`]), call `observe` for the lifecycle state and
-/// this function for the settlement level. On OP Stack and Arbitrum Nitro the node's
-/// `finalized` tag is itself the L1-finalized head, so `observe` reporting
-/// `Finalized` from `finalized`-commitment evidence and this function
-/// reporting `FinalizedOnL1` agree; the extra information is the `SafeOnL1`
-/// stage in between.
+/// `observe` reports the same value in the `l2_settlement` field of its
+/// `Included` and `Finalized` observations, so callers normally read it
+/// there. Evidence for the transaction (`tx:<hash>`) on an L2 profile must
+/// also carry `l2_safety_heads` (the live client adds it to every
+/// transaction view on those profiles). On OP Stack and Arbitrum Nitro the
+/// node's `finalized` tag is itself the L1-finalized head, so `Finalized`
+/// from `finalized`-commitment evidence always comes with `FinalizedOnL1`;
+/// the extra information is the `SafeOnL1` stage in between.
 ///
 /// Errors: `StaleEvidence` when the `tx:` or `l2_safety_heads` item is
 /// missing, when the transaction is not included, or when the heads are
 /// inconsistent (`finalized > safe`, or `safe` above the evidence state).
 /// Test: `l2_settlement_separates_inclusion_from_l1_settlement`.
-pub fn l2_settlement(profile: &ChainProfile, tx_hash: &[u8; 32], evidence: &EvidenceBundle) -> OicResult<L2Settlement> {
+pub fn l2_settlement(profile: &ChainProfile, tx_hash: &[u8; 32], evidence: &EvidenceBundle) -> OicResult<Option<L2Settlement>> {
     check_evidence_scope(profile, evidence, None)?;
-    if network_binding_from_profile(profile)?.fee_model == EvmFeeModel::L1 {
-        return Ok(L2Settlement::NotApplicable);
-    }
     let obs = get_tx_observation(evidence, tx_hash)?;
     if !obs.included {
         return Err(OicError::stale_evidence("transaction is not included; it has no settlement level"));
+    }
+    settlement_of(profile, obs.block_height, evidence)
+}
+
+/// Settlement level of an inclusion at `block_height`, from the evidence's
+/// `l2_safety_heads`; `None` on an L1 profile.
+fn settlement_of(profile: &ChainProfile, block_height: u64, evidence: &EvidenceBundle) -> OicResult<Option<L2Settlement>> {
+    if network_binding_from_profile(profile)?.fee_model == EvmFeeModel::L1 {
+        return Ok(None);
     }
     let heads = get_l2_safety_heads(evidence)?;
     if heads.finalized_height > heads.safe_height || heads.safe_height > evidence.state.height {
         return Err(OicError::stale_evidence("l2_safety_heads are inconsistent with each other or with the evidence state"));
     }
-    Ok(if obs.block_height <= heads.finalized_height {
+    Ok(Some(if block_height <= heads.finalized_height {
         L2Settlement::FinalizedOnL1
-    } else if obs.block_height <= heads.safe_height {
+    } else if block_height <= heads.safe_height {
         L2Settlement::SafeOnL1
     } else {
         L2Settlement::UnsafeL2
-    })
+    }))
 }
 
 /// The `(to, value, data)` of the call this adapter builds for a transfer.
@@ -1173,9 +1164,15 @@ impl ChainAdapter for EvmAdapter {
         // by the finality depth, so counting confirmations again would demand
         // that depth twice. Inclusion with zero confirmations is inconsistent
         // evidence and is never final.
+        let l2_settlement = settlement_of(profile, obs.block_height, evidence)?;
         if evidence.state.commitment == profile.finality_commitment && obs.confirmations >= 1 {
+            // On a rollup the finalized view is the L1-finalized head; heads
+            // that say otherwise contradict the evidence's own commitment.
+            if l2_settlement.is_some_and(|s| s != L2Settlement::FinalizedOnL1) {
+                return Err(OicError::stale_evidence("finalized-commitment evidence whose l2_safety_heads do not finalize the inclusion block"));
+            }
             let raw = get_item(evidence, &tx_key(&hash))?;
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.block_height, hash: obs.block_hash, commitment: profile.finality_commitment.clone() },
                 execution_success: obs.success,
@@ -1183,7 +1180,7 @@ impl ChainAdapter for EvmAdapter {
                 effects_hash: oic_canonical_encoding::sha256(raw),
             })
         } else {
-            Ok(ChainObservation::Included {
+            Ok(ChainObservation::Included { l2_settlement,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.block_height, hash: obs.block_hash, commitment: "included".to_string() },
                 execution_success: obs.success,

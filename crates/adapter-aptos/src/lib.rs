@@ -565,7 +565,7 @@ impl ChainAdapter for AptosAdapter {
         // net charge, never below zero.
         let fee = Amount((obs.gas_used as u128 * obs.gas_unit_price as u128).saturating_sub(obs.storage_refund as u128));
         if evidence.state.commitment == profile.finality_commitment && evidence.state.height >= obs.version.saturating_add(profile.finality_depth) {
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state,
                 execution_success: obs.success,
@@ -573,7 +573,7 @@ impl ChainAdapter for AptosAdapter {
                 effects_hash: oic_canonical_encoding::sha256(get_item(evidence, &key)?),
             })
         } else {
-            Ok(ChainObservation::Included { tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: fee })
+            Ok(ChainObservation::Included { l2_settlement: None, tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: fee })
         }
     }
 

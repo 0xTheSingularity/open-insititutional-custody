@@ -641,7 +641,7 @@ impl ChainAdapter for CosmosAdapter {
         let state = StateReference { height: obs.height, hash: obs.block_hash.clone(), commitment: evidence.state.commitment.clone() };
         let success = obs.code == 0;
         if evidence.state.commitment == profile.finality_commitment && evidence.state.height >= obs.height.saturating_add(profile.finality_depth) {
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state,
                 execution_success: success,
@@ -649,7 +649,7 @@ impl ChainAdapter for CosmosAdapter {
                 effects_hash: oic_canonical_encoding::sha256(get_item(evidence, &key)?),
             })
         } else {
-            Ok(ChainObservation::Included { tx_id: tx_id.clone(), state, execution_success: success, fee_paid: obs.fee_paid })
+            Ok(ChainObservation::Included { l2_settlement: None, tx_id: tx_id.clone(), state, execution_success: success, fee_paid: obs.fee_paid })
         }
     }
 

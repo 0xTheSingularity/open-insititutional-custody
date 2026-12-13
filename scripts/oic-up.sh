@@ -122,6 +122,10 @@ run_console() {
   set -a; . "$home/handoff/console.env"; set +a
   OIC_CONSOLE_CUSTODY_READ_TOKEN=$(jq -er .token "$home/handoff/reader.json")
   export OIC_CONSOLE_CUSTODY_READ_TOKEN OIC_CONSOLE_STATE_DIR=$home/console OIC_CONSOLE_ORIGIN=http://127.0.0.1:4174
+  # Governance (freeze, halt, proposals) and webhook screens; installs from
+  # before these handoff files existed leave the screens saying what is missing.
+  [[ -f $home/handoff/administrator.json ]] && export OIC_CONSOLE_CUSTODY_ADMIN_TOKEN=$(jq -er .token "$home/handoff/administrator.json")
+  [[ -f $home/handoff/auditor.json ]] && export OIC_CONSOLE_CUSTODY_AUDIT_TOKEN=$(jq -er .token "$home/handoff/auditor.json")
   export OIC_CONSOLE_APPROVER_ORIGIN=${OIC_CONSOLE_APPROVER_ORIGIN:-http://127.0.0.1:8788}
   mkdir -p "$home/console"
   cd "$console_dir" && exec node_modules/.bin/next start --hostname 127.0.0.1 --port 4174

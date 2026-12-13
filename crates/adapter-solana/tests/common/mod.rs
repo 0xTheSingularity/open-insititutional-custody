@@ -48,7 +48,7 @@ pub fn signing_key(seed: u8) -> SigningKey {
 }
 
 pub fn profile(versions: &[&str]) -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         adapter_id: AdapterId::unchecked("solana"),
         network_id: NetworkId::unchecked("solana-devnet"),
@@ -170,7 +170,7 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
             items.insert(mint_key(&m), canon(&mint_account(tp, asset.decimals)));
         }
     }
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: STATE_HEIGHT, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },

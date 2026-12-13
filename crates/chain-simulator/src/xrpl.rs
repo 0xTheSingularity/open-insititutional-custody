@@ -407,7 +407,7 @@ impl Inner {
             XrplCommitment::Current => CURRENT_COMMITMENT,
             XrplCommitment::Validated => FINALITY_COMMITMENT,
         };
-        Ok(EvidenceBundle {
+        Ok(EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),
             state: StateReference { height: view as u64, hash: Bytes(l.hash.to_vec()), commitment: commitment.into() },
@@ -463,7 +463,7 @@ impl XrplSimulator {
     /// finality commitment `"validated"`.
     pub fn profile(&self) -> ChainProfile {
         let g = lock(&self.inner);
-        ChainProfile {
+        ChainProfile { evidence_sources: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),

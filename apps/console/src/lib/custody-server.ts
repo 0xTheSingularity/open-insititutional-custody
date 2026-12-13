@@ -52,6 +52,7 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "status") return "/local/v1/status";
   if (method === "GET" && path === "intents") return "/local/v1/intents";
   if (method === "GET" && path === "assets") return "/v1/assets";
+  if (method === "GET" && path === "freezes") return "/v1/freezes";
   if (method === "POST" && path === "intents") return "/v1/intents";
   if (method === "POST" && path === "approval-credentials/retirements")
     return "/v1/approval-credentials/retirements";
@@ -75,8 +76,8 @@ function upstreamPath(path: string, method: string): string | null {
       ((method === "GET" && (!action || action === "preview")) ||
         (method === "POST" && ["submit", "cancel"].includes(action)))) ||
     (resource === "operations" &&
-      ((method === "GET" && (!action || action === "evidence")) ||
-        (method === "POST" && action === "refresh"))) ||
+      ((method === "GET" && (!action || action === "evidence" || action === "sources")) ||
+        (method === "POST" && (action === "refresh" || action === "rebroadcast")))) ||
     (resource === "wallets" && method === "GET" && (action === "balances" || action === "chain-balances"));
   if (!allowed) return null;
   return `/v1/${resource}/${encodeURIComponent(id)}${action ? `/${action}` : ""}`;
@@ -202,6 +203,13 @@ async function scopeResponse(
   const [resource, , action] = path.split("/");
   // The asset registry is institution-wide display data, like token symbols.
   if (path === "assets") return text;
+  // The global halt applies to everyone; vault freezes only within scope.
+  if (path === "freezes")
+    return JSON.stringify(
+      (safeJson(text) as { scope: unknown }[]).filter(
+        (f) => f.scope === "global" || vaultAllowed(principal, String((f.scope as { vault?: { vault_id?: unknown } }).vault?.vault_id ?? "")),
+      ),
+    );
   if (path === "events" || path === "export")
     throw new AuthError(
       403,
@@ -360,7 +368,7 @@ export async function handleCustody(
           : "funds.read"
         : path === "approval-credentials/retirements"
           ? "people.manage"
-          : action === "refresh"
+          : action === "refresh" || action === "rebroadcast"
             ? "operation.refresh"
             : "transfer.propose",
     );
@@ -619,6 +627,20 @@ export async function handleCustody(
           // Unreadable body: report without a code.
         }
         const meaning = code ? explain[code] : undefined;
+        // The broadcaster refuses a rebroadcast before handing any bytes to
+        // the chain; the earlier attempts and their uncertainty still stand.
+        const refusedRebroadcast: Record<string, string> = {
+          CONFLICT: "a cancellation was requested or the outcome is already final",
+          ISSUANCE_UNCERTAIN: "evidence sources disagreed about this transaction, so the operation is quarantined",
+          NOT_FOUND: "no signed transaction is recorded for this operation",
+        };
+        if (action === "rebroadcast" && code && refusedRebroadcast[code]) {
+          return failure(
+            response.status,
+            `The custody service refused the rebroadcast (${code}): ${refusedRebroadcast[code]}. The signed bytes were not sent again; earlier attempts are unchanged.`,
+            false,
+          );
+        }
         if (path === "intents" && code && meaning) {
           return failure(
             response.status,

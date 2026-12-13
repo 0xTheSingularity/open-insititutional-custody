@@ -18,7 +18,7 @@ uncited test may still cover a scenario.
 | A02 | Coordinator changes native transaction bytes after approval | `crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/signer/tests/evm.rs` |
 | A03 | Same envelope reused for another vault/network/key | `crates/signer/tests/evm.rs` |
 | A04 | Wrong asset identity with same symbol/decimals | `crates/adapter-evm/tests/adapter.rs`<br>`crates/adapter-solana/tests/adapter.rs`<br>`crates/policy-kernel/src/tests.rs`<br>`crates/signer/tests/evm.rs` |
-| A05 | One participant malicious, authorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` (`malicious_share_is_attributed_to_exactly_its_sender`)<br>`crates/crypto-provider-cggmp24-secp256k1/tests/cggmp_provider.rs` (`a_bad_partial_signature_is_attributed_to_exactly_its_signer`, `a_bad_round_message_is_attributed_to_its_signed_sender`)<br>`services/coordinator/tests/coordinator.rs` (`frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure`, `evm_cggmp24_bad_partial_is_confirmed_by_the_coordinator_and_cannot_be_framed`) |
+| A05 | One participant malicious, authorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` (`malicious_share_is_attributed_to_exactly_its_sender`)<br>`crates/crypto-provider-cggmp24-secp256k1/tests/cggmp_provider.rs` (`a_bad_partial_signature_is_attributed_to_exactly_its_signer`, `a_bad_round_message_is_attributed_to_its_signed_sender`)<br>`services/coordinator/tests/coordinator.rs` (`frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure`, `evm_cggmp24_bad_partial_is_confirmed_by_the_coordinator_and_cannot_be_framed`)<br>`services/signer-net/tests/network.rs` (`a05_a_bad_share_over_real_processes_names_its_sender_and_is_journaled`: three real signer-core processes, the culprit is named in the error, the lifecycle record and the aggregating core's audit journal) |
 | A06 | One participant malicious, unauthorized transaction | `crates/crypto-provider-frost-ed25519/src/lib.rs`<br>`crates/signer/tests/solana.rs` |
 | A07 | Duplicate request after lost API response | `crates/authorization-state/src/transition.rs`<br>`crates/authorization-state/tests/authority.rs` |
 | A08 | Concurrent requests each below remaining limit but over it together | `crates/authorization-state/tests/authority.rs` |
@@ -43,7 +43,7 @@ uncited test may still cover a scenario.
 | A27 | Cosmos unknown message/authz hidden in a batch | `crates/adapter-cosmos/src/lib.rs`<br>`crates/adapter-cosmos/tests/adapter.rs`<br>`crates/chain-simulator/src/lib.rs` |
 | A28 | Sui stale/conflicting object or altered gas owner | `crates/adapter-sui/src/lib.rs`<br>`crates/adapter-sui/tests/adapter.rs`<br>`crates/chain-simulator/tests/sui.rs` |
 | A29 | Aptos changes fee payer, signer set, expiration, or chain ID | `crates/adapter-aptos/src/lib.rs`<br>`crates/adapter-aptos/tests/adapter.rs`<br>`crates/chain-simulator/tests/aptos.rs` |
-| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/aptos.rs`<br>`crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/cosmos.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/sui.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/cosmos_move.rs`<br>`services/broadcaster/tests/evm.rs` |
+| A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/aptos.rs`<br>`crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/cosmos.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/sui.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/cosmos_move.rs`<br>`services/broadcaster/tests/evm.rs`<br>`services/builder/tests/builder.rs` (`relabeled_or_edited_evidence_is_refused_by_check_evidence_scope`, `cross_checked_evidence_*`) |
 | A31 | Reorg reverses previously observed inclusion | `crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/tests/bitcoin.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A32 | Loss of a permitted signer domain | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` |
 | A33 | Removed signer retains old material | `crates/crypto-provider-frost-ed25519/src/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/user_share.rs`<br>`services/signer-core/src/ceremony.rs`<br>`services/signer-core/tests/ceremony.rs`<br>`services/signer-core/src/ecdsa_ceremony.rs`<br>`services/signer-core/tests/ecdsa_ceremony.rs`<br>`crates/crypto-provider-cggmp24-secp256k1/tests/refresh.rs`<br>`services/node-runner/tests/topology.rs`<br>`services/api/tests/governance.rs` |
@@ -59,9 +59,12 @@ uncited test may still cover a scenario.
 
 ## The ids with no reference, triaged
 
-**Chain families without adapters (2).** A25 and A26 (Bitcoin) test an
-adapter that does not exist yet. They become reachable when RFC 0002 Gate E
-adds that chain, not before. A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
+**Chain families without adapters (0).** A25 and A26 left this list when
+`oic-adapter-bitcoin` landed; its `tests/adapter.rs` rejects external outputs
+labelled as change and unauthorized sighash modes or input values. Bitcoin
+P2WPKH and XRPL now run through the signer, coordinator, local stack, cli and
+approver client (`services/coordinator/tests/coordinator.rs`,
+`services/local-stack/tests/money_loop.rs`). A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
 this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
 `oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
 or `a29_` test that rejects every variant the row names.

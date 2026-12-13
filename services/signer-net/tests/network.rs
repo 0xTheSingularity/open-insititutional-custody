@@ -42,7 +42,7 @@ use oic_service_signer_net::{
     attest::{Attestor, NetworkAttestationGate, QuarantineStore},
 };
 use oic_signer::{
-    FileGenerationStore, GenerationStore, PolicyVerifier, Signer, SignerEvent, SignerIdentity,
+    FileGenerationStore, GenerationStore, PolicyVerifier, Signer, SignerEvent, SignerIdentity, SigningMaterials,
     TrustRoots,
 };
 use serde::{Deserialize, Serialize};
@@ -1092,6 +1092,31 @@ impl Harness {
     ) -> SigningCoordinator<dyn AuthorityEndpoint> {
         self.coordinator_with(world, chain, store, None)
     }
+    /// [`Self::coordinator`] with each signer endpoint passed through `wrap`
+    /// (given the core's index), for tests that make one signer misbehave.
+    fn coordinator_wrapping(
+        &self,
+        world: &World,
+        chain: &Chain,
+        store: Arc<InMemoryOperationStore>,
+        wrap: impl Fn(usize, Arc<dyn SignerEndpoint>) -> Arc<dyn SignerEndpoint>,
+    ) -> SigningCoordinator<dyn AuthorityEndpoint> {
+        let authority: Arc<dyn AuthorityEndpoint> = Arc::new(
+            AuthorityRpcClient::new(self.network.gateway.clone(), &self.roster, &node_id(GATEWAY), &node_id(AUTHORITY)).unwrap(),
+        );
+        let signers = (0..self.cores.len())
+            .map(|i| {
+                let remote = Arc::new(RemoteSigner::new(
+                    pid(i as u8 + 1),
+                    Epoch(1),
+                    self.network.gateway.signer(node_id(signer_node(i))),
+                    Duration::from_secs(30),
+                )) as Arc<dyn SignerEndpoint>;
+                wrap(i, remote)
+            })
+            .collect();
+        SigningCoordinator::new(authority, signers, vec![chain.adapter.clone()], world.clock.clone(), store).unwrap()
+    }
     /// [`Self::coordinator`] with an extra local endpoint (the user party).
     fn coordinator_with(
         &self,
@@ -1191,13 +1216,15 @@ impl Harness {
                 .unwrap();
                 assert_eq!(report.audit[0].body.action, "node.roster_applied");
                 // Details never carry Class C content: only the fixed
-                // session-abort reasons (RFC 0003 §9) and a refused open's
-                // sender, code and count may appear.
+                // session-abort reasons (RFC 0003 §9), a refused open's
+                // sender, code and count, and the participant ids an
+                // identifiable abort names may appear.
                 assert!(
                     report.audit.iter().all(|event| event.body.detail.is_empty()
                         || (event.body.action == "signer.session_aborted"
                             && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))
-                        || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))),
+                        || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))
+                        || (event.body.action == "signer.misbehaving_participant" && event.body.detail.starts_with("culprits=[\"signer-"))),
                     "{:?}",
                     report.audit.iter().map(|event| (&event.body.action, &event.body.detail)).collect::<Vec<_>>()
                 );
@@ -1309,6 +1336,72 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
         reports.iter().map(|report| report.pid).collect::<Vec<_>>(),
         reports.iter().map(shares).collect::<Vec<_>>()
     );
+}
+
+/// Forwards to a real `RemoteSigner` but replaces the share it released.
+struct BadShare(Arc<dyn SignerEndpoint>);
+impl SignerEndpoint for BadShare {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn exchanges_peer_messages(&self) -> bool {
+        self.0.exchanges_peer_messages()
+    }
+    fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+        self.0.open_session(e, m, now)
+    }
+    fn await_prepared(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.await_prepared(s)
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        let steps = self.0.release(s, r, now)?;
+        Ok(steps.into_iter().map(|step| if matches!(step, ProtocolStep::Share(_)) { ProtocolStep::Share(Bytes(vec![0; 32])) } else { step }).collect())
+    }
+    fn aggregate(&self, s: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.0.aggregate(s, shares)
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+#[test]
+fn a05_a_bad_share_over_real_processes_names_its_sender_and_is_journaled() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let store = Arc::new(InMemoryOperationStore::new());
+    let job = signing_job(&world, &sol.chain, "real-network-bad-share");
+    let family = job.built.candidate.operation_family_id.clone();
+    // Core 2 (signer-2, not the aggregator) releases a share it did not compute.
+    let coordinator = harness.coordinator_wrapping(&world, &sol.chain, store.clone(), |index, endpoint| {
+        if index == 1 { Arc::new(BadShare(endpoint)) } else { endpoint }
+    });
+    let error = coordinator.execute(job).unwrap_err();
+    assert_eq!(error.code, ErrorCode::IssuanceUncertain, "{}", error.detail);
+    assert_eq!(error.culprits, vec![pid(2)], "{}", error.detail);
+    let record = store.operation(&family).unwrap();
+    assert_eq!(record.lifecycle, LifecycleState::IssuanceUnknown);
+    let recorded = record.last_error.unwrap();
+    assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(recorded.culprits, vec![pid(2)], "the lifecycle log names the culprit");
+    let session = record.session_id.unwrap();
+    let reports = harness.finish();
+    // The aggregating core (signer-1) journaled who it blamed, and no other core did.
+    let blamed = |report: &Report| {
+        report.audit.iter().filter(|event| event.body.action == "signer.misbehaving_participant").map(|event| event.body.clone()).collect::<Vec<_>>()
+    };
+    let events = blamed(&reports[0]);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].detail, format!("culprits=[\"{}\"] relayed_by={}", pid(2), node_id(GATEWAY)));
+    assert_eq!(events[0].object_commitments["session"], sha256(session.as_str().as_bytes()));
+    assert!(blamed(&reports[1]).is_empty() && blamed(&reports[2]).is_empty());
 }
 
 #[test]

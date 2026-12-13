@@ -87,6 +87,14 @@ impl Installation {
                 AdapterId::unchecked("solana"),
                 Arc::new(oic_adapter_solana::SolanaAdapter) as Arc<dyn ChainAdapter>,
             ),
+            (
+                AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+                Arc::new(oic_adapter_bitcoin::BitcoinAdapter) as Arc<dyn ChainAdapter>,
+            ),
+            (
+                AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+                Arc::new(oic_adapter_xrpl::XrplAdapter) as Arc<dyn ChainAdapter>,
+            ),
         ]);
         IndependentVerifier::new(
             adapters,
@@ -236,11 +244,7 @@ fn amount(v: &Value) -> u128 {
     serde_json::from_value::<Amount>(v.clone()).unwrap().0
 }
 fn chain_index(chain: &str) -> usize {
-    if chain == "evm" {
-        0
-    } else {
-        1
-    }
+    ["evm", "solana", "bitcoin", "xrpl"].iter().position(|c| *c == chain).unwrap()
 }
 
 async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> IntentRecord {
@@ -249,11 +253,11 @@ async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> I
     for forbidden in ["secrets", "sealed", "sealing", "token", "signing_key"] {
         assert!(c.get(forbidden).is_none());
     }
-    // The signers loaded the provisioned enrollment, so they sign for both
-    // provisioned assets; a token enrolled later appears after a restart.
+    // The signers loaded the provisioned enrollment, so they sign for every
+    // provisioned asset; a token enrolled later appears after a restart.
     let provisioned: Vec<&Value> = c["assets"].as_array().unwrap().iter().map(|a| &a["asset_id"]).collect();
     let signer: Vec<&Value> = c["signer_assets"].as_array().unwrap().iter().collect();
-    assert_eq!(signer.len(), 2, "{c}");
+    assert_eq!(signer.len(), 4, "{c}");
     assert!(provisioned.iter().all(|id| signer.contains(id)), "{c}");
     assert_eq!(
         s.call("GET", "/local/v1/catalog", "invalid", None).await.0,
@@ -453,7 +457,17 @@ fn verify_native(record: &IntentRecord, chain: &str) {
     let signed = &record.issuance.as_ref().unwrap().signed.signed;
     let wallet = &record.built.package.wallet;
     let destination = &record.built.package.destination;
-    if chain == "evm" {
+    let adapter: Option<Box<dyn ChainAdapter>> = match chain {
+        "bitcoin" => Some(Box::new(oic_adapter_bitcoin::BitcoinAdapter)),
+        "xrpl" => Some(Box::new(oic_adapter_xrpl::XrplAdapter)),
+        _ => None,
+    };
+    if let Some(adapter) = adapter {
+        // The adapter re-derives every input's digest from the approved
+        // bytes and checks each signature under the wallet key.
+        adapter.verify_signed_transaction(signed, &record.built.candidate, &record.built.package.key).unwrap();
+        assert_eq!(record.built.package.key.scheme, if chain == "bitcoin" { SchemeId::EcdsaSecp256k1Sha256dPrehashed } else { SchemeId::Ed25519Pure });
+    } else if chain == "evm" {
         let (tx, sig) =
             oic_adapter_evm::tx::EvmTx::decode_signed(signed.signed_bytes.as_slice()).unwrap();
         assert_eq!(
@@ -482,8 +496,8 @@ fn verify_native(record: &IntentRecord, chain: &str) {
 }
 
 #[tokio::test]
-async fn both_native_chains_survive_approval_and_pending_submission_process_death() {
-    for chain in ["evm", "solana"] {
+async fn every_native_chain_survives_approval_and_pending_submission_process_death() {
+    for chain in ["evm", "solana", "bitcoin", "xrpl"] {
         let install = Installation::new();
         let s = Server::start(&install, false).await;
         let id = format!("restart-{chain}");
@@ -539,10 +553,12 @@ async fn both_native_chains_survive_approval_and_pending_submission_process_deat
         }
         let balance = &finalized["status"]["balances"][i];
         assert_eq!(amount(&balance["beneficiary_balance"]), 1_234_567);
-        let expected_fee = if chain == "evm" {
-            21_000 * 1_100_000_000u128
-        } else {
-            5_200
+        let expected_fee = match chain {
+            "evm" => 21_000 * 1_100_000_000u128,
+            "solana" => 5_200,
+            // Bitcoin's fee is inputs minus outputs and XRPL's is the
+            // signed `Fee` field: both exactly the approved candidate's.
+            _ => issued.built.verified.decoded.max_native_fee().0,
         };
         assert_eq!(
             amount(&balance["wallet_balance"]),
@@ -874,18 +890,23 @@ async fn development_governance_flows_finish_end_to_end() {
     // Freeze → restart → unfreeze, then halt → lift.
     let freeze = "/local/v1/vaults/operating/freeze";
     let unfreeze = "/local/v1/vaults/operating/unfreeze";
-    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "nothing to unfreeze yet");
+    let lift_of = |n: &Value| Some(json!({"at_commit_sequence": n}));
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&json!(1))).await.0, StatusCode::NOT_FOUND, "nothing to unfreeze yet");
     assert_eq!(s.call("POST", freeze, &console, Some(json!({"reason": "drill"}))).await.0, StatusCode::FORBIDDEN);
     let receipt = s.ok("POST", freeze, &admin, Some(json!({"reason": "drill"}))).await;
     assert!(receipt["commit_sequence"].is_u64() && receipt["unfreeze_hash"].is_string(), "{receipt}");
     drop(s);
     let s = Server::start(&install, false).await;
-    s.ok("POST", unfreeze, &admin, None).await;
-    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "lifted");
+    // A lift names the freeze it was approved for; any other commit point is refused unsigned.
+    let older = json!(receipt["commit_sequence"].as_u64().unwrap() - 1);
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&older)).await.0, StatusCode::CONFLICT, "approved for another freeze");
+    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::BAD_REQUEST, "the approved commit point is required");
+    s.ok("POST", unfreeze, &admin, lift_of(&receipt["commit_sequence"])).await;
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&receipt["commit_sequence"])).await.0, StatusCode::NOT_FOUND, "lifted");
     let halted = s.ok("POST", "/local/v1/halt", &admin, Some(json!({"reason": "drill"}))).await;
     assert_eq!(halted["scope"], json!("global"), "{halted}");
-    s.ok("POST", "/local/v1/halt/lift", &admin, None).await;
-    assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, None).await.0, StatusCode::NOT_FOUND);
+    s.ok("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await;
+    assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await.0, StatusCode::NOT_FOUND);
 }
 
 async fn assert_open_rejected(install: &Installation) {

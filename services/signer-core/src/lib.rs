@@ -982,7 +982,35 @@ impl SignerCore {
                     if !matches!(session.outcome, Some(SessionResult::Share(_)) | Some(SessionResult::Complete(_))) {
                         return Err(rejected(ErrorCode::SessionRejected));
                     }
-                    Ok(SessionResult::Complete(self.signer.aggregate(session_id, shares)?))
+                    match self.signer.aggregate(session_id, shares) {
+                        Ok(signature) => Ok(SessionResult::Complete(signature)),
+                        // Identifiable abort (RFC 0001 §14, signer participation
+                        // evidence): journal who the provider named before the
+                        // error, with its culprits, goes back to the coordinator.
+                        // The share labels come from the relaying node `from`,
+                        // and a FROST share carries no origin signature, so the
+                        // entry records the relayer: it is the provider's finding
+                        // about the bytes it was given, not proof of who sent them.
+                        // Culprits are written as a quoted, escaped list so an id containing a comma
+                        // cannot make two different sets read the same.
+                        Err(e) if e.code == ErrorCode::MisbehavingParticipant && !e.culprits.is_empty() => {
+                            let names = format!("{:?}", e.culprits.iter().map(|p| p.as_str()).collect::<Vec<_>>());
+                            match self.config.audit.append(
+                                self.config.node_id.as_str(),
+                                "signer.misbehaving_participant",
+                                BTreeMap::from([("envelope".into(), session.envelope_hash), ("session".into(), sha256(session_id.as_str().as_bytes()))]),
+                                session.policy_epoch,
+                                &format!("culprits={names} relayed_by={from}"),
+                            ) {
+                                Ok(_) => Err(e),
+                                // The journal failed, so the node needs recovery,
+                                // but the finding is kept: the coordinator still
+                                // aborts every session and records the culprits.
+                                Err(_) => Err(rejected(ErrorCode::RecoveryRequired).with_culprits(e.culprits)),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 SessionControl::Abort { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
@@ -1025,7 +1053,8 @@ impl SignerCore {
             ok => ok,
         };
         // Do not send detailed adapter/backend inputs back to a net process.
-        SessionReply { request_id, result: result.map_err(|e| rejected(e.code)) }
+        // Culprits are participant ids, not secrets: they stay (RFC 0001 §6.1).
+        SessionReply { request_id, result: result.map_err(|e| rejected(e.code).with_culprits(e.culprits)) }
     }
 
     /// Journal a refused session open at power-of-two counts per sender. The

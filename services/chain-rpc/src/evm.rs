@@ -6,10 +6,14 @@
 //! `oic_adapter_evm::evidence`. Transaction ids reuse the simulator's format
 //! so movements from both sources deduplicate identically.
 //!
-//! Trust: one endpoint is one evidence source. The default trust level is
+//! Trust: one endpoint is one evidence source, enrolled in [`EvmRpcClient::profile`]
+//! with the key of `evidence_seed`, and every bundle carries its
+//! attestation (`crate::evidence_key`). The default trust level is
 //! [`EvidenceTrustLevel::SingleProvider`]; an operator running their own
-//! validating node can declare [`EvidenceTrustLevel::ValidatingNode`].
-//! Declaring it does not make it true (RFC 0001 §12.3).
+//! validating node can declare [`EvidenceTrustLevel::ValidatingNode`],
+//! which enrolls the source as a validating node. The enrollment, which
+//! the profile hash commits to, is what the adapters accept; a bundle's
+//! own label is checked against it (RFC 0001 §12.3).
 
 use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex, to_quantity, Endpoint};
 use oic_adapter_api::{ChainProfile, SignedTransaction};
@@ -236,6 +240,14 @@ pub struct EvmRpcConfig {
     pub timeout: Duration,
     /// Trust level declared for this endpoint's evidence.
     pub trust_level: EvidenceTrustLevel,
+    /// Ed25519 secret this endpoint attests its evidence with; `profile()`
+    /// enrolls the matching key under `source_id` (`crate::evidence_key`).
+    /// The constructors draw a fresh random seed: set a persisted one for a
+    /// profile that must outlive the process.
+    pub evidence_seed: [u8; 32],
+    /// Failure domain enrolled with the source (the operator or provider
+    /// behind the endpoint); `None` uses `source_id`.
+    pub failure_domain: Option<String>,
     /// Recorded in the profile. Observed finality comes from the node's
     /// `finalized` tag, not this count; the adapter uses it only as an extra
     /// margin before it proves a candidate invalidated.
@@ -271,6 +283,8 @@ impl EvmRpcConfig {
             display_name: "EVM development network".into(),
             timeout: Duration::from_secs(10),
             trust_level: EvidenceTrustLevel::SingleProvider,
+            evidence_seed: crate::evidence_key::random_seed(),
+            failure_domain: None,
             finality_depth: 1,
             fee_model: EvmFeeModel::L1,
             trace_internal_transfers: false,
@@ -368,6 +382,7 @@ impl EvmRpcClient {
     /// at [`Self::connect`].
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
+            evidence_sources: vec![crate::evidence_key::enrollment(&self.cfg.source_id, self.cfg.evidence_seed, self.cfg.trust_level, &self.cfg.failure_domain)],
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: self.network_id(),
@@ -402,8 +417,11 @@ impl EvmRpcClient {
     /// cannot list outstanding ERC-20 allowances, so the caller inserts the
     /// inventory from `oic_service_reconciler::Reconciler::allowance_inventory`
     /// (indexed from this client's Approval logs) under
-    /// `oic_adapter_evm::evidence::allowances_key(&sender)` before building
-    /// or verifying. Without it the adapter refuses with `StaleEvidence`.
+    /// `oic_adapter_evm::evidence::allowances_key(&sender)` and then calls
+    /// [`Self::attest`], because the inserted item is not covered by the
+    /// attestation `build_evidence` made. Without it the adapter refuses
+    /// with `StaleEvidence`; without the new attestation it refuses the
+    /// bundle with `InvalidSignature`.
     pub fn build_evidence(&self, senders: &[Address], contracts: &[Address], gas_call: Option<&EvmGasCall>, commitment: Commitment) -> OicResult<EvidenceBundle> {
         let view = self.block_by_tag(tag(commitment))?;
         let mut items = self.base_items(&view)?;
@@ -513,7 +531,8 @@ impl EvmRpcClient {
     }
 
     fn bundle(&self, view: BlockHeader, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
-        Ok(EvidenceBundle {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, EvidenceBundle {
+            attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: self.network_id(),
             state: StateReference { height: view.height, hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).to_string() },
@@ -524,6 +543,15 @@ impl EvmRpcClient {
             verifier_version: VERIFIER_VERSION.to_string(),
             items,
         })
+    }
+
+    /// Attest `bundle` again as this client's source after the caller added
+    /// items this source vouches for, such as the reconciler's allowance
+    /// inventory indexed from this node's logs. It signs whatever the
+    /// bundle holds, so only the evidence service that owns this client
+    /// should call it.
+    pub fn attest(&self, bundle: EvidenceBundle) -> OicResult<EvidenceBundle> {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, bundle)
     }
 
     /// Header of the block a tag or number resolves to right now.
@@ -649,20 +677,7 @@ impl ChainClient for EvmRpcClient {
         let mut items = self.base_items(&view)?;
         let obs = self.observation(&view, &hash, &BTreeMap::new())?;
         items.insert(tx_key(&hash), Bytes(oic_canonical_encoding::canonical_bytes(&obs)?));
-        if self.cfg.fee_model != EvmFeeModel::L1 {
-            // L1 settlement of the inclusion block (adapter `l2_settlement`).
-            let safe = self.block_by_tag("safe")?;
-            let finalized = self.block_by_tag("finalized")?;
-            // A finalized view sits below the safe head; everything in it is safe.
-            let (safe_height, safe_hash) = if safe.height > view.height { (view.height, view.hash) } else { (safe.height, safe.hash) };
-            let heads = L2SafetyHeads {
-                safe_height,
-                safe_hash: Bytes(safe_hash.to_vec()),
-                finalized_height: finalized.height,
-                finalized_hash: Bytes(finalized.hash.to_vec()),
-            };
-            items.insert(KEY_L2_SAFETY_HEADS.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&heads)?));
-        }
+        self.insert_l2_safety_heads(&view, &mut items)?;
         self.bundle(view, commitment, items)
     }
 
@@ -684,6 +699,7 @@ impl ChainClient for EvmRpcClient {
             let obs = self.observation(&view, hash, &known)?;
             items.insert(tx_key(hash), Bytes(oic_canonical_encoding::canonical_bytes(&obs)?));
         }
+        self.insert_l2_safety_heads(&view, &mut items)?;
         self.bundle(view, commitment, items)
     }
 
@@ -697,6 +713,24 @@ impl ChainClient for EvmRpcClient {
 }
 
 impl EvmRpcClient {
+    /// On a rollup profile, add the node's `safe` and `finalized` heads as
+    /// `l2_safety_heads`, from which the adapter reports each inclusion's L1
+    /// settlement (`ChainObservation::*::l2_settlement`). Both are clamped
+    /// to `view`: the tags are read after the view, and every block at or
+    /// below a `finalized` view is final (and so safe) already.
+    fn insert_l2_safety_heads(&self, view: &BlockHeader, items: &mut BTreeMap<String, Bytes>) -> OicResult<()> {
+        if self.cfg.fee_model == EvmFeeModel::L1 {
+            return Ok(());
+        }
+        let clamp = |b: BlockHeader| if b.height > view.height { (view.height, view.hash) } else { (b.height, b.hash) };
+        // Finalized first: the safe head read after it is never below it.
+        let (finalized_height, finalized_hash) = clamp(self.block_by_tag("finalized")?);
+        let (safe_height, safe_hash) = clamp(self.block_by_tag("safe")?);
+        let heads = L2SafetyHeads { safe_height, safe_hash: Bytes(safe_hash.to_vec()), finalized_height, finalized_hash: Bytes(finalized_hash.to_vec()) };
+        items.insert(KEY_L2_SAFETY_HEADS.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&heads)?));
+        Ok(())
+    }
+
     fn check_source(&self, source: &EvidenceSourceId) -> OicResult<()> {
         if *source == self.cfg.source_id {
             Ok(())

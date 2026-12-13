@@ -423,9 +423,15 @@ impl AuthorityState {
     /// are charged their maximum; all
     /// other reservations are summed. `None` on overflow.
     pub fn outstanding(&self, vault_id: &VaultId, budget: &BudgetKey) -> Option<Amount> {
+        self.outstanding_except(vault_id, budget, None)
+    }
+
+    /// [`Self::outstanding`] leaving out the active reservations of
+    /// `family`, for previewing a replacement of one of its candidates.
+    pub fn outstanding_except(&self, vault_id: &VaultId, budget: &BudgetKey, family: Option<&OperationFamilyId>) -> Option<Amount> {
         let mut groups: BTreeMap<GroupKey<'_>, Amount> = BTreeMap::new();
         for (id, rec) in &self.reservations {
-            if !rec.state.is_active() || &rec.reservation.vault_id != vault_id {
+            if !rec.state.is_active() || &rec.reservation.vault_id != vault_id || family == Some(&rec.reservation.operation_family_id) {
                 continue;
             }
             let charge = claim_charge(&rec.reservation.claims, budget)?;

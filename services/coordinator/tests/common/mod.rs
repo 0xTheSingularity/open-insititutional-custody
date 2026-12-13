@@ -413,6 +413,7 @@ impl Chain {
             // Only the EVM gas estimate depends on the amount; `inputs` sets the intent's.
             amount_base_units: Amount::ZERO,
             lookup_tables: vec![],
+            replaced: vec![],
         }
     }
 

@@ -201,11 +201,16 @@ function context(catalog: LocalCatalog) {
   };
 }
 
-/** A saved policy draft. Never active: activation needs the administrative quorum. */
+/**
+ * A saved policy draft. Never active: activation needs the administrative
+ * quorum. `proposed` drafts carry the custody `proposal_id` they were sent
+ * as (`custody-api/v1/policy-drafts/{id}/propose`) and can no longer change.
+ */
 export type PolicyDraft = {
   draft_id: string;
   title: string;
-  status: "draft" | "withdrawn";
+  status: "draft" | "withdrawn" | "proposed";
+  proposal_id?: string;
   base_policy_id: string;
   base_policy_epoch: number;
   content: PolicyContent;
@@ -438,7 +443,8 @@ async function route(
     }
     const saved = getRecord<PolicyDraft>(db, "policy-draft", parts[1]);
     if (!saved) throw new RouteError(422, "No such draft.");
-    if (saved.value.status !== "draft") throw new RouteError(409, "This draft was withdrawn.");
+    if (saved.value.status !== "draft")
+      throw new RouteError(409, saved.value.status === "proposed" ? "This draft was proposed and can no longer change. Start a new draft." : "This draft was withdrawn.");
     const draft = { ...saved.value, updated_by: principal.user_id, updated_at: now() };
     if (parts[2] === "withdraw") draft.status = "withdrawn";
     else {

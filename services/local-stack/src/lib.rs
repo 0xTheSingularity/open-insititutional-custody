@@ -4,9 +4,10 @@
 //! Not audited; never use it with real funds.
 //!
 //! One process runs the API, one D1 authority, the coordinator with
-//! co-resident signers (EVM cggmp24 2-of-3, Solana FROST 2-of-3), the
-//! broadcaster, the reconciler and durable EVM and Solana simulators, all on
-//! local files under one state directory.
+//! co-resident signers (EVM cggmp24 2-of-3, Bitcoin 1-of-1 development key,
+//! Solana and XRPL FROST 2-of-3), the broadcaster, the reconciler and durable
+//! EVM, Solana, Bitcoin and XRPL simulators, all on local files under one
+//! state directory.
 //!
 //! How to use it (the `oic-local-stack` binary wraps these calls):
 //!
@@ -44,6 +45,8 @@ use oic_authorization_state::{
     Authority, AuthorityConfig, AuthorityStore, Clock, FileAuthorityStore, SystemClock,
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
+use oic_crypto_provider_dev::DevSingleKeyProvider;
+use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
@@ -214,7 +217,14 @@ impl Stack {
         }
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
-        let chain_count = if live { 3 } else { 2 };
+        // Live: EVM, Solana, Bitcoin. Simulator: EVM and Solana, plus Bitcoin
+        // and XRPL in installs that have their simulator seeds.
+        let chain_count = match (live, p.ledger_seeds.is_some()) {
+            (true, _) => 3,
+            (false, false) => 2,
+            (false, true) => 4,
+        };
+        let sealing_count = [0, 0, 6, 0, provision::SIMULATOR_SEALING_KEYS][chain_count];
         if p.schema_version != 2
             || p.keys.len() != chain_count
             || p.sealed.len() != chain_count
@@ -222,7 +232,7 @@ impl Stack {
             || p.profiles.len() != chain_count
             || p.destinations.len() < chain_count
             || p.assets.len() < chain_count
-            || (!live && (secrets.sealing.len() != provision::SIMULATOR_SEALING_KEYS || secrets.identities.len() != p.sealed[0].len()))
+            || (!live && (secrets.sealing.len() != sealing_count || secrets.identities.len() != p.sealed[0].len()))
         {
             return Err(io("invalid local provisioning format"));
         }
@@ -251,7 +261,17 @@ impl Stack {
             None
         };
         let live_chains = if live {
-            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?))?;
+            // The enrolled profiles commit to these keys; a missing file
+            // cannot be regenerated without changing them.
+            let keys_file = state.join(testnet::EVIDENCE_KEYS_FILE);
+            if !keys_file.is_file() {
+                return Err(io(format!(
+                    "missing persisted {}; the enrolled chain profiles commit to its evidence keys. fix: restore it from your copy of the state directory",
+                    testnet::EVIDENCE_KEYS_FILE
+                )));
+            }
+            let evidence_keys: testnet::EvidenceKeys = read(&keys_file)?;
+            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?), &evidence_keys)?;
             for (served, enrolled) in [chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()].iter().zip(&p.profiles) {
                 if served.hash()? != enrolled.hash()? {
                     return Err(OicError::scope(format!(
@@ -304,7 +324,7 @@ impl Stack {
             enrolled_materials: Some(enrolled.clone()),
             max_clock_skew_seconds: 30,
         };
-        let adapter_list = adapters_for(p.network);
+        let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
         let mut identities = BTreeMap::new();
@@ -319,17 +339,24 @@ impl Stack {
             for (share_index, (participant, _)) in p.sealed[key_index].iter().enumerate() {
                 let i = signers.len() + share_index;
                 let provider: Arc<dyn CryptoProvider> = match &ceremony {
+                    // cggmp24 2-of-3: the EVM key.
                     None if key_index == 0 => {
                         let provider = Arc::new(provision::evm_provider(participant, secrets.sealing[i], secrets.identities[share_index])?);
                         identities.insert(participant.clone(), provider.identity_public_key()?);
                         cggmp.push(provider.clone());
                         provider
                     }
-                    None => {
+                    // DEVELOPMENT 1-of-1: the Bitcoin key.
+                    None if key.backend_id == oic_crypto_provider_dev::BACKEND_ID => {
+                        Arc::new(DevSingleKeyProvider::with_os_rng(key.scheme, secrets.sealing[i])?)
+                    }
+                    // Super wallet users sign on the Solana key only.
+                    None if key_index == 1 => {
                         let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
                         validators.push(frost.clone());
                         frost
                     }
+                    None => Arc::new(FrostEd25519Provider::with_os_rng(participant.clone(), secrets.sealing[i])?),
                     Some(c) => {
                         let share = c
                             .keys
@@ -442,31 +469,42 @@ impl Stack {
         let mut catalog = Catalog::default();
         let chains = match &live_chains {
             None => {
+                let ledgers = match p.ledger_seeds {
+                    Some((bitcoin_seed, xrpl_seed)) => Some(chain::LedgerSetup {
+                        bitcoin_seed,
+                        xrpl_seed,
+                        bitcoin_script: p.wallets[2].address.0.clone(),
+                        xrpl_account: p.wallets[3].address.as_slice().try_into().map_err(io)?,
+                    }),
+                    None => None,
+                };
                 let durable = chain::DurableChains::open(
                     &state.join("simulator.jsonl"),
-                    p.genesis,
-                    p.simulator_seeds,
-                    (
-                        p.wallets[0].address.as_slice().try_into().map_err(io)?,
-                        p.wallets[1].address.as_slice().try_into().map_err(io)?,
-                    ),
+                    chain::SimSetup {
+                        genesis: p.genesis,
+                        seeds: p.simulator_seeds,
+                        evm_wallet: p.wallets[0].address.as_slice().try_into().map_err(io)?,
+                        solana_wallet: p.wallets[1].address.as_slice().try_into().map_err(io)?,
+                        ledgers,
+                    },
                 )?;
-                let (evm, solana) = durable.simulators()?;
-                for (i, chain) in [Chain::Evm, Chain::Solana].iter().enumerate() {
+                let sims = durable.simulators()?;
+                for (i, chain) in Chain::ALL.iter().take(chain_count).enumerate() {
                     broadcaster.register_network(
                         p.profiles[i].clone(),
                         adapter_list[i].clone(),
                         durable.client(*chain, clock.clone())?,
                     )?;
                 }
-                catalog.evidence.insert(
-                    p.profiles[0].chain_profile_id.clone(),
-                    Arc::new(oic_service_builder::EvmSimulatorEvidence(evm)),
-                );
-                catalog.evidence.insert(
-                    p.profiles[1].chain_profile_id.clone(),
-                    Arc::new(oic_service_builder::SolanaSimulatorEvidence(solana)),
-                );
+                let mut evidence: Vec<Arc<dyn oic_service_builder::EvidenceSource>> = vec![
+                    Arc::new(oic_service_builder::EvmSimulatorEvidence(sims.evm)),
+                    Arc::new(oic_service_builder::SolanaSimulatorEvidence(sims.solana)),
+                ];
+                evidence.extend(sims.bitcoin.map(|b| Arc::new(oic_service_builder::BitcoinSimulatorEvidence(b)) as Arc<dyn oic_service_builder::EvidenceSource>));
+                evidence.extend(sims.xrpl.map(|x| Arc::new(oic_service_builder::XrplSimulatorEvidence(x)) as Arc<dyn oic_service_builder::EvidenceSource>));
+                for (profile, source) in p.profiles.iter().zip(evidence) {
+                    catalog.evidence.insert(profile.chain_profile_id.clone(), source);
+                }
                 Chains::Simulator(durable)
             }
             Some(c) => {
@@ -635,6 +673,7 @@ impl Stack {
     pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
         let backend_limits = match p.network {
+            NetworkKind::Simulator if p.ledger_seeds.is_some() => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one development process","solana":"FROST 2-of-3, co-resident in one development process","bitcoin":"DEVELOPMENT 1-of-1 secp256k1 (P2WPKH)","xrpl":"FROST Ed25519 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             NetworkKind::Simulator => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one development process","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
@@ -793,11 +832,13 @@ impl Stack {
         Ok(())
     }
     fn sync_simulator(&self, durable: &Arc<chain::DurableChains>) -> OicResult<Value> {
-        let (evm, solana) = durable.simulators()?;
-        let sources: Vec<Box<dyn BlockSource>> = vec![
-            Box::new(EvmBlocks(evm.clone())),
-            Box::new(SolanaBlocks(solana.clone())),
+        let sims = durable.simulators()?;
+        let mut sources: Vec<Box<dyn BlockSource>> = vec![
+            Box::new(EvmBlocks(sims.evm)),
+            Box::new(SolanaBlocks(sims.solana)),
         ];
+        sources.extend(sims.bitcoin.map(|b| Box::new(BitcoinBlocks(b)) as Box<dyn BlockSource>));
+        sources.extend(sims.xrpl.map(|x| Box::new(XrplBlocks(x)) as Box<dyn BlockSource>));
         self.poll_submissions()?;
         let reservations = self.reservations()?;
         let mut checkpoints = Vec::new();
@@ -825,7 +866,7 @@ impl Stack {
         let mut balances = Vec::new();
         for (i, wallet) in listed {
             let source = &sources[i];
-            balances.push(json!({"chain":if i==0 {"evm"} else {"solana"},"network_id":wallet.network_id,"asset_id":p.assets[i].asset_id,"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
+            balances.push(json!({"chain":Chain::ALL[i].name(),"network_id":wallet.network_id,"asset_id":p.assets[i].asset_id,"head":source.head(),"wallet_balance":source.balance(&source.head(),&wallet.address,&AssetKind::Native)?,"beneficiary_balance":source.balance(&source.head(),&p.destinations[i].address,&AssetKind::Native)?,"holdings":self.api.reconciler.holdings(&wallet.chain_wallet_id,&p.assets[i].asset_id,*reservations.get(&(wallet.chain_wallet_id.clone(),p.assets[i].asset_id.clone())).unwrap_or(&Amount::ZERO))?}));
         }
         Ok(json!({"balances":balances,"checkpoints":checkpoints}))
     }

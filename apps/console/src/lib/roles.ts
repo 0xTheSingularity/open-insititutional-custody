@@ -51,6 +51,11 @@ export const capabilities = {
   "migration.manage": ["treasury_operator", "security_admin"],
   "migration.approve": ["security_admin"],
   "freshness.configure": ["security_admin"],
+  // Emergency freeze of a vault or halt of every vault (RFC 004 F8). It
+  // narrows authority, so it applies at once; lifting it needs the admin
+  // quorum (people.manage). The custody service still requires its
+  // designated freeze responder's signature.
+  "freeze.respond": ["security_admin"],
   // Super wallet: enroll a user, register their passkey, rotate, recover from
   // escrow and delegate to agents. Pair escrow withdrawal and network
   // delegation with a passkey step-up (`stepUp`) using a unique action name.

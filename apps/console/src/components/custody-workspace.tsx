@@ -51,6 +51,8 @@ import { VaultPolicy } from "@/components/vault-policy";
 import { displayTxId, explorerTxUrl, publicNetworks } from "@/lib/networks";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  awaitingDispatch,
+  cancelledUnsigned,
   catalogNetwork,
   readAssetEntries,
   readCatalog,
@@ -100,13 +102,6 @@ type Data = {
   exportError: string;
   freshness: FreshnessPolicy;
 };
-const preDispatch = new Set([
-  "DRAFT",
-  "BUILT",
-  "VERIFIED",
-  "POLICY_EVALUATED",
-  "AWAITING_APPROVAL",
-]);
 const toneClass = {
   success: "border-success-border bg-success-surface text-success",
   attention: "border-warning-border bg-warning-surface text-warning",
@@ -392,7 +387,7 @@ export function CustodyWorkspace({
   const detail = pathname.startsWith("/transfers/") && id !== "new";
   const attention = records.filter(
     (item) =>
-      item.dispatch !== "cancelled" &&
+      !cancelledUnsigned(item) &&
       ![
         "FINALIZED_SUCCESS",
         "FINALIZED_FAILURE",
@@ -972,10 +967,7 @@ function TransferDetail({
     (a) => a.network_id === built.package.asset.network_id && a.asset === "native",
   );
   const required = requiredApprovals(record);
-  const canDispatch =
-    record.dispatch === "ready" &&
-    record.issuance === null &&
-    preDispatch.has(operation.lifecycle);
+  const canDispatch = awaitingDispatch(record, operation.lifecycle);
   const uncertain =
     [
       "ISSUANCE_UNKNOWN",

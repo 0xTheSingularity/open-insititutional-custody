@@ -70,11 +70,11 @@
 //! * **Native result:** [`CryptoProvider::aggregate`] returns 65 bytes
 //!   `r ‖ s ‖ recid` with low `s`, verified with `k256` against the key, the
 //!   format the EVM adapter and the dev backend use. For
-//!   `EcdsaSecp256k1Sha256dPrehashed` the same 65 bytes are returned; a
-//!   Bitcoin adapter DER-encodes `r ‖ s` and ignores `recid`. For
-//!   `EcdsaSecp256k1Sha256Prehashed` it returns the 64 bytes `r ‖ s` with
-//!   low `s` that a Cosmos `TxRaw` carries and the Cosmos SDK ante handler
-//!   accepts ([`signature_len`]).
+//!   `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin P2WPKH) and
+//!   `EcdsaSecp256k1Sha256Prehashed` (Cosmos SDK) it returns the 64 bytes
+//!   `r ‖ s` with low `s`, because neither chain carries a recovery id: the
+//!   Bitcoin adapter DER-encodes them into the witness and a Cosmos `TxRaw`
+//!   carries them as they are ([`signature_len`]).
 //!
 //! ## What it does not do
 //!
@@ -181,12 +181,13 @@ pub const SCHEMES: [SchemeId; 3] =
     [SchemeId::EcdsaSecp256k1Keccak256Prehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed, SchemeId::EcdsaSecp256k1Sha256Prehashed];
 
 /// Length of this backend's signature for `scheme`: 64 bytes `r ‖ s` for
-/// `EcdsaSecp256k1Sha256Prehashed` (Cosmos carries no recovery id), 65
-/// bytes `r ‖ s ‖ recid` for the other schemes.
+/// `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin) and
+/// `EcdsaSecp256k1Sha256Prehashed` (Cosmos), whose transactions carry no
+/// recovery id; 65 bytes `r ‖ s ‖ recid` for EVM.
 ///
-/// Verify: `cargo test -p oic-crypto-provider-cggmp24-secp256k1 cosmos_sha256_key_signs_a_64_byte_low_s_signature_and_stays_separate`
+/// Verify: `cargo test -p oic-crypto-provider-cggmp24-secp256k1 sha256`
 pub fn signature_len(scheme: SchemeId) -> usize {
-    if scheme == SchemeId::EcdsaSecp256k1Sha256Prehashed { 64 } else { 65 }
+    if scheme == SchemeId::EcdsaSecp256k1Keccak256Prehashed { 65 } else { 64 }
 }
 
 /// Signing sessions that may hold a protocol thread at once (see the crate docs).
@@ -1596,7 +1597,8 @@ impl CryptoProvider for Cggmp24Secp256k1Provider {
     }
 
     /// Combine the session's partial signatures into a low-`s` signature of
-    /// [`signature_len`] bytes (`r ‖ s ‖ recid`, or `r ‖ s` for Cosmos) and
+    /// [`signature_len`] bytes (`r ‖ s ‖ recid` for EVM, `r ‖ s` for
+    /// Bitcoin and Cosmos) and
     /// verify it with `k256`.
     ///
     /// Call it on one signing participant whose session released its share,

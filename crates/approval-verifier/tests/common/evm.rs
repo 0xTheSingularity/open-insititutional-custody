@@ -35,7 +35,7 @@ pub fn sender() -> Address {
 }
 
 pub fn profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -143,7 +143,7 @@ pub fn world(asset: Asset, amount: u128, mode: ApprovalMode, paid_to: Option<Add
     let call = oic_adapter_evm::transfer_call(&asset.asset, &paid_to.unwrap_or_else(dest_address), amount).unwrap();
     let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
     items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: 1000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },

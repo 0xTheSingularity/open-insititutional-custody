@@ -38,7 +38,7 @@ pub fn dest_id() -> [u8; 20] {
 }
 
 pub fn profile_for(network: u32) -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("xrpl-dev-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("xrpl-dev"),
@@ -138,7 +138,7 @@ pub fn fixture_on(network: u32) -> Fx {
     items.insert(KEY_LEDGER.to_string(), item(&ledger(VALIDATED)));
     items.insert(account_key(&sender), item(&account(true, BALANCE, SEQUENCE, 0)));
     items.insert(account_key(&dest_id()), item(&account(true, 1_000_000_000, 9, LSF_REQUIRE_DEST_TAG)));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: VALIDATED as u64, hash: Bytes(vec![7; 32]), commitment: "validated".into() },

@@ -880,7 +880,7 @@ fn fee_estimation_arbitrum_l1_component_inside_gas_limit() {
     fx.evidence.items.insert(tx_key(&hash), obs(true, 11, None));
     let h = L2SafetyHeads { safe_height: 995, safe_hash: Bytes(vec![1; 32]), finalized_height: 989, finalized_hash: Bytes(vec![2; 32]) };
     fx.evidence.items.insert(KEY_L2_SAFETY_HEADS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&h).unwrap()));
-    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), L2Settlement::SafeOnL1);
+    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), Some(L2Settlement::SafeOnL1));
 }
 
 /// The proxy slot constants are the ones their standards define.
@@ -991,32 +991,55 @@ fn op_stack_profile_adds_operator_fee_cap() {
     assert_eq!(code(EvmAdapter.build_candidate(&tight.build_ctx()).unwrap_err()), ErrorCode::BudgetExceeded);
 }
 
-/// RFC 0001 §9.4: L2 inclusion and L1 settlement are distinct.
+/// RFC 0001 §9.4: L2 inclusion and L1 settlement are distinct fields of
+/// the observation.
 #[test]
 fn l2_settlement_separates_inclusion_from_l1_settlement() {
     let mut fx = native_fixture();
-    let hash = [0x44u8; 32];
-    // obs(..) puts the inclusion block at height 990; the evidence state is 1000.
+    let c = fx.build();
+    let signed = EvmAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
+    let hash: [u8; 32] = address::keccak256(signed.signed_bytes.as_slice());
+    // obs(..) puts the inclusion block at height 990; the evidence state is 1000
+    // at the profile's finality commitment.
     fx.evidence.items.insert(tx_key(&hash), obs(true, 11, None));
-    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), L2Settlement::NotApplicable);
+    assert_eq!(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap(), None, "an L1 profile has no settlement field");
+    assert!(matches!(EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &fx.evidence).unwrap(), ChainObservation::Finalized { l2_settlement: None, .. }));
     fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::OpStack).unwrap();
     let with_heads = |ev: &EvidenceBundle, safe: u64, finalized: u64| {
         let mut ev = ev.clone();
         let h = L2SafetyHeads { safe_height: safe, safe_hash: Bytes(vec![1; 32]), finalized_height: finalized, finalized_hash: Bytes(vec![2; 32]) };
         ev.items.insert(KEY_L2_SAFETY_HEADS.into(), Bytes(oic_canonical_encoding::canonical_bytes(&h).unwrap()));
-        l2_settlement(&fx.profile, &hash, &ev)
+        ev
     };
-    assert_eq!(with_heads(&fx.evidence, 989, 900).unwrap(), L2Settlement::UnsafeL2);
-    assert_eq!(with_heads(&fx.evidence, 990, 989).unwrap(), L2Settlement::SafeOnL1);
-    assert_eq!(with_heads(&fx.evidence, 995, 990).unwrap(), L2Settlement::FinalizedOnL1);
-    // Inconsistent heads and missing heads are stale evidence.
-    assert_eq!(code(with_heads(&fx.evidence, 980, 990).unwrap_err()), ErrorCode::StaleEvidence);
-    assert_eq!(code(with_heads(&fx.evidence, 1001, 990).unwrap_err()), ErrorCode::StaleEvidence);
-    assert_eq!(code(l2_settlement(&fx.profile, &hash, &fx.evidence).unwrap_err()), ErrorCode::StaleEvidence);
+    let mut latest = fx.evidence.clone();
+    latest.state.commitment = "latest".into();
+    for (safe, finalized, want) in [(989, 900, L2Settlement::UnsafeL2), (990, 989, L2Settlement::SafeOnL1), (995, 990, L2Settlement::FinalizedOnL1)] {
+        let ev = with_heads(&latest, safe, finalized);
+        assert_eq!(l2_settlement(&fx.profile, &hash, &ev).unwrap(), Some(want));
+        match EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &ev).unwrap() {
+            ChainObservation::Included { state, l2_settlement, .. } => {
+                assert_eq!((state.height, l2_settlement), (990, Some(want)), "inclusion and settlement are reported separately");
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+    // Finalized-commitment evidence is final only with heads that finalize
+    // the inclusion block; anything else contradicts its own commitment.
+    assert!(matches!(
+        EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &with_heads(&fx.evidence, 995, 990)).unwrap(),
+        ChainObservation::Finalized { l2_settlement: Some(L2Settlement::FinalizedOnL1), .. }
+    ));
+    assert_eq!(code(EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &with_heads(&fx.evidence, 995, 989)).unwrap_err()), ErrorCode::StaleEvidence);
+    // Inconsistent heads and missing heads are stale evidence, for both calls.
+    assert_eq!(code(l2_settlement(&fx.profile, &hash, &with_heads(&latest, 980, 990)).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(l2_settlement(&fx.profile, &hash, &with_heads(&latest, 1001, 990)).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(l2_settlement(&fx.profile, &hash, &latest).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &latest).unwrap_err()), ErrorCode::StaleEvidence);
     // A pending transaction has no settlement level.
-    let mut pending = fx.evidence.clone();
+    let mut pending = latest.clone();
     pending.items.insert(tx_key(&hash), obs(false, 0, None));
-    assert_eq!(code(with_heads(&pending, 995, 990).unwrap_err()), ErrorCode::StaleEvidence);
+    assert_eq!(code(l2_settlement(&fx.profile, &hash, &with_heads(&pending, 995, 990)).unwrap_err()), ErrorCode::StaleEvidence);
+    assert!(matches!(EvmAdapter.observe(&signed.chain_tx_id, &fx.profile, &pending).unwrap(), ChainObservation::Submitted { .. }));
 }
 
 /// RFC 0001 §9.3: a wallet with outstanding allowances needs an inventory;

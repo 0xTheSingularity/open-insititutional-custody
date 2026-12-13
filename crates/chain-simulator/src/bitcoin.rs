@@ -421,7 +421,7 @@ impl Inner {
             BitcoinCommitment::Latest => LATEST_COMMITMENT,
             BitcoinCommitment::Finality => FINALITY_COMMITMENT,
         };
-        Ok(EvidenceBundle {
+        Ok(EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),
             state: StateReference { height: view, hash: Bytes(block.hash.to_vec()), commitment: commitment.to_string() },
@@ -525,7 +525,7 @@ impl BitcoinSimulator {
     /// binding, finality commitment [`FINALITY_COMMITMENT`].
     pub fn profile(&self) -> ChainProfile {
         let g = lock(&self.inner);
-        ChainProfile {
+        ChainProfile { evidence_sources: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),

@@ -178,6 +178,14 @@ pub struct AptosRpcConfig {
     pub timeout: Duration,
     /// Trust level declared for this endpoint's evidence.
     pub trust_level: EvidenceTrustLevel,
+    /// Ed25519 secret this endpoint attests its evidence with; `profile()`
+    /// enrolls the matching key under `source_id` (`crate::evidence_key`).
+    /// The constructors draw a fresh random seed: set a persisted one for a
+    /// profile that must outlive the process.
+    pub evidence_seed: [u8; 32],
+    /// Failure domain enrolled with the source (the operator or provider
+    /// behind the endpoint); `None` uses `source_id`.
+    pub failure_domain: Option<String>,
     /// `max_gas_amount` evidence item. A transfer that creates the
     /// recipient's primary store pays about 10 400 gas units of storage fee.
     pub max_gas_amount: u64,
@@ -198,6 +206,8 @@ impl AptosRpcConfig {
             display_name: format!("Aptos {} via fullnode REST and indexer", network.network_id()),
             timeout: Duration::from_secs(20),
             trust_level: EvidenceTrustLevel::SingleProvider,
+            evidence_seed: crate::evidence_key::random_seed(),
+            failure_domain: None,
             max_gas_amount: 20_000,
             max_expiration_secs: 600,
         }
@@ -345,6 +355,7 @@ impl AptosRpcClient {
     pub fn profile(&self) -> ChainProfile {
         let binding = AptosNetworkBinding { chain_id: self.chain_id, max_expiration_secs: self.cfg.max_expiration_secs };
         ChainProfile {
+            evidence_sources: vec![crate::evidence_key::enrollment(&self.cfg.source_id, self.cfg.evidence_seed, self.cfg.trust_level, &self.cfg.failure_domain)],
             chain_profile_id: self.chain_profile_id(),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
@@ -424,7 +435,8 @@ impl AptosRpcClient {
     }
 
     fn bundle(&self, view: &View, commitment: Commitment, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
-        Ok(EvidenceBundle {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, EvidenceBundle {
+            attestations: Vec::new(),
             chain_profile_id: self.chain_profile_id(),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: view.version, hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).into() },

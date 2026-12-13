@@ -477,61 +477,141 @@ fn fee_replacement_is_unsupported_where_the_chain_has_no_same_resource_replaceme
     assert_eq!(code(build_replacement(c.adapter.as_ref(), &inputs, &first.candidate)), ErrorCode::UnsupportedCapability);
 }
 
-/// A real-provider stand-in over the simulator: reports its own source id and
-/// `level`, and optionally lies about one evidence item.
+/// A real-provider stand-in over the simulator: an evidence source with its
+/// own key that labels its bundles `level`, attests them (unless
+/// `level` is `DevelopmentSimulator`), and optionally lies about one item.
 struct Provider {
     inner: Arc<dyn EvidenceSource>,
-    id: &'static str,
+    signer: EvidenceSigner,
     level: EvidenceTrustLevel,
     lie: bool,
 }
 
 impl EvidenceSource for Provider {
     fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
-        let mut b = self.inner.evidence(req)?;
-        b.sources = vec![EvidenceSourceId::unchecked(self.id)];
+        // The simulator serves its own profile, without enrolled sources.
+        let mut plain = req.clone();
+        plain.profile.evidence_sources.clear();
+        plain.profile.accepted_trust_levels = vec![EvidenceTrustLevel::DevelopmentSimulator];
+        let mut b = self.inner.evidence(&plain)?;
+        b.sources = vec![];
         b.trust_level = self.level;
         if self.lie {
             let (_, v) = b.items.iter_mut().next().unwrap();
             v.0.push(0);
         }
+        if self.level != EvidenceTrustLevel::DevelopmentSimulator {
+            self.signer.attest(&mut b)?;
+        }
         Ok(b)
     }
 }
 
+/// Seed per source id, so the enrollment and the provider share a key.
+fn signer(id: &str) -> EvidenceSigner {
+    let mut seed = [0u8; 32];
+    seed[..id.len()].copy_from_slice(id.as_bytes());
+    EvidenceSigner::from_seed(EvidenceSourceId::unchecked(id), seed)
+}
+
 fn provider(inner: &Arc<dyn EvidenceSource>, name: &str, id: &'static str, level: EvidenceTrustLevel, lie: bool) -> EvidenceProvider {
-    EvidenceProvider { provider: name.into(), source: Arc::new(Provider { inner: inner.clone(), id, level, lie }) }
+    EvidenceProvider { provider: name.into(), source: Arc::new(Provider { inner: inner.clone(), signer: signer(id), level, lie }) }
+}
+
+/// The EVM request with `sources` enrolled as `(id, failure domain, kind)`
+/// and every level accepted.
+fn enrolled_request(evm: &EvmChain, sources: &[(&str, &str, EvidenceSourceKind)]) -> EvidenceRequest {
+    let mut req = evm.chain.request(EvidenceCommitment::Latest);
+    req.profile.evidence_sources = sources.iter().map(|(id, domain, kind)| signer(id).enrollment(*kind, *domain)).collect();
+    req.profile.accepted_trust_levels = vec![
+        EvidenceTrustLevel::ValidatingNode,
+        EvidenceTrustLevel::TrustedProviderCrossChecked,
+        EvidenceTrustLevel::SingleProvider,
+    ];
+    req
 }
 
 #[test]
-fn cross_checked_evidence_derives_its_trust_level_from_agreeing_independent_providers() {
+fn cross_checked_evidence_derives_its_trust_level_from_the_enrollment_of_its_attesters() {
     let world = World::new();
     let evm = evm_chain(&world);
     let inner = evm.chain.source.clone();
-    let single = EvidenceTrustLevel::SingleProvider;
+    let (single, validating) = (EvidenceTrustLevel::SingleProvider, EvidenceTrustLevel::ValidatingNode);
+    let provider_kind = EvidenceSourceKind::Provider;
+    let req = enrolled_request(&evm, &[("rpc-a", "company-a", provider_kind), ("rpc-b", "company-b", provider_kind)]);
     let checked = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, false)]).unwrap();
-    let ev = checked.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap();
-    assert_eq!(ev.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked, "two single providers that agree");
+    let ev = checked.evidence(&req).unwrap();
+    assert_eq!(ev.trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked, "two enrolled providers that agree");
     assert_eq!(ev.sources, vec![EvidenceSourceId::unchecked("rpc-a"), EvidenceSourceId::unchecked("rpc-b")]);
-    let validating = EvidenceTrustLevel::ValidatingNode;
-    let nodes = CrossCheckedEvidence::new(vec![provider(&inner, "a", "node-a", validating, false), provider(&inner, "b", "node-b", validating, false)]).unwrap();
-    assert_eq!(nodes.evidence(&evm.chain.request(EvidenceCommitment::Latest)).unwrap().trust_level, validating);
+    assert_eq!(ev.attestations.len(), 2);
+    check_evidence_scope(&req.profile, &ev, None).unwrap();
+    // Providers that label themselves validating nodes stay providers: the
+    // enrollment, not the label, decides.
+    let labelled = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", validating, false), provider(&inner, "b", "rpc-b", validating, false)]).unwrap();
+    assert_eq!(labelled.evidence(&req).unwrap().trust_level, EvidenceTrustLevel::TrustedProviderCrossChecked);
+    let nodes_req = enrolled_request(&evm, &[("node-a", "dc-a", EvidenceSourceKind::ValidatingNode), ("node-b", "dc-b", EvidenceSourceKind::ValidatingNode)]);
+    let nodes = CrossCheckedEvidence::new(vec![provider(&inner, "a", "node-a", single, false), provider(&inner, "b", "node-b", single, false)]).unwrap();
+    let ev = nodes.evidence(&nodes_req).unwrap();
+    assert_eq!(ev.trust_level, validating);
+    check_evidence_scope(&nodes_req.profile, &ev, None).unwrap();
 }
 
 #[test]
-fn cross_checked_evidence_refuses_one_failure_domain_disagreement_and_simulators() {
+fn cross_checked_evidence_refuses_one_failure_domain_disagreement_simulators_and_unattested_sources() {
     let world = World::new();
     let evm = evm_chain(&world);
     let inner = evm.chain.source.clone();
     let single = EvidenceTrustLevel::SingleProvider;
-    // Two endpoints of one provider are one failure domain.
+    let provider_kind = EvidenceSourceKind::Provider;
+    // Two endpoints of one provider name are one failure domain.
     assert_eq!(
         CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a1", single, false), provider(&inner, "a", "rpc-a2", single, false)]).err().unwrap().code,
         ErrorCode::InvalidRequest
     );
-    let req = evm.chain.request(EvidenceCommitment::Latest);
+    // So are two sources the profile enrolls in one failure domain, whatever
+    // the providers call themselves.
+    let shared = enrolled_request(&evm, &[("rpc-a1", "company-a", provider_kind), ("rpc-a2", "company-a", provider_kind)]);
+    let one_domain = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a1", single, false), provider(&inner, "b", "rpc-a2", single, false)]).unwrap();
+    assert_eq!(code(one_domain.evidence(&shared)), ErrorCode::UnverifiableTransaction);
+    let req = enrolled_request(&evm, &[("rpc-a", "company-a", provider_kind), ("rpc-b", "company-b", provider_kind)]);
     let lying = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "rpc-b", single, true)]).unwrap();
     assert_eq!(code(lying.evidence(&req)), ErrorCode::UnverifiableTransaction);
     let sim = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "b", "sim", EvidenceTrustLevel::DevelopmentSimulator, false)]).unwrap();
     assert_eq!(code(sim.evidence(&req)), ErrorCode::UnverifiableTransaction);
+    // A source the profile does not enroll cannot vouch for anything.
+    let stranger = CrossCheckedEvidence::new(vec![provider(&inner, "a", "rpc-a", single, false), provider(&inner, "c", "rpc-c", single, false)]).unwrap();
+    assert_eq!(code(stranger.evidence(&req)), ErrorCode::ScopeMismatch);
+}
+
+/// Audit 0001-10, A30: a bundle's trust level is checked against its signatures,
+/// so relabeling or editing evidence after the source signed it fails.
+#[test]
+fn relabeled_or_edited_evidence_is_refused_by_check_evidence_scope() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let inner = evm.chain.source.clone();
+    let req = enrolled_request(&evm, &[("rpc-a", "company-a", EvidenceSourceKind::Provider)]);
+    let one = provider(&inner, "a", "rpc-a", EvidenceTrustLevel::SingleProvider, false).source.evidence(&req).unwrap();
+    check_evidence_scope(&req.profile, &one, None).unwrap();
+    for level in [EvidenceTrustLevel::TrustedProviderCrossChecked, EvidenceTrustLevel::ValidatingNode] {
+        let mut relabeled = one.clone();
+        relabeled.trust_level = level;
+        assert_eq!(code(check_evidence_scope(&req.profile, &relabeled, None)), ErrorCode::StaleEvidence, "{level:?} from one provider");
+    }
+    let mut unsigned = one.clone();
+    unsigned.attestations.clear();
+    assert_eq!(code(check_evidence_scope(&req.profile, &unsigned, None)), ErrorCode::StaleEvidence, "SingleProvider without a signature");
+    let mut edited = one.clone();
+    edited.state.height += 1;
+    assert_eq!(code(check_evidence_scope(&req.profile, &edited, None)), ErrorCode::InvalidSignature);
+    let mut fresher = one.clone();
+    fresher.observed_at = UnixSeconds(one.observed_at.0 + 1);
+    assert_eq!(code(check_evidence_scope(&req.profile, &fresher, None)), ErrorCode::StaleEvidence, "fresher than the source read it");
+    let mut extra_source = one.clone();
+    extra_source.sources.push(EvidenceSourceId::unchecked("rpc-b"));
+    assert_eq!(code(check_evidence_scope(&req.profile, &extra_source, None)), ErrorCode::UnverifiableTransaction);
+    // A profile that never enrolled the key refuses the signature outright.
+    let mut other = req.profile.clone();
+    other.evidence_sources = vec![signer("rpc-z").enrollment(EvidenceSourceKind::Provider, "company-z")];
+    assert_eq!(code(check_evidence_scope(&other, &one, None)), ErrorCode::ScopeMismatch);
 }

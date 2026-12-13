@@ -70,7 +70,7 @@ import {
   type CustodyIntentRecord,
   type LocalCatalog,
 } from "@/lib/custody-model";
-import { readExport, receiveTargets, type OperationsExport } from "@/lib/operations-model";
+import { readExport, receiveTargets, signatureMayExist, type OperationsExport } from "@/lib/operations-model";
 import { sequenceGaps } from "@/lib/events";
 import {
   contentOf,
@@ -99,7 +99,7 @@ import {
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
 import type { AdminChange } from "@/lib/admin-changes";
-import { CustodyProposalDetails, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
+import { CustodyProposalDetails, activeReceipt, rejectedReason, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 import type { PolicyDraft } from "@/lib/console-routes";
 
@@ -107,9 +107,9 @@ import type { PolicyDraft } from "@/lib/console-routes";
 export const adminSections = [
   { id: "people", needs: ["admin.read"], title: "Team & access", screen: "S17", description: "Invitations, roles, vault scope, passkeys, admin-quorum changes and offboarding." },
   { id: "policies", needs: ["admin.read"], title: "Policies", screen: "S18–S19", description: "Draft, validate, compare and simulate a policy change." },
-  { id: "signers", needs: ["admin.read"], title: "Signers & authority", screen: "S20–S21", description: "Authority state, chain profiles and backend limits." },
+  { id: "signers", needs: ["admin.read"], title: "Signers & authority", screen: "S20–S21", description: "Authority state, chain profiles, backend limits, emergency freeze and halt." },
   { id: "recovery", needs: ["admin.read"], title: "Recovery", screen: "S22", description: "Recovery evidence on enrolled addresses and what is not yet supported." },
-  { id: "integrations", needs: ["admin.read"], title: "Integrations", screen: "S23", description: "Lifecycle event feed health and sequence completeness." },
+  { id: "integrations", needs: ["admin.read"], title: "Integrations", screen: "S23", description: "Lifecycle event feed health, sequence completeness and webhook delivery." },
   { id: "migration", needs: ["admin.read", "migration.manage"], title: "Migration", screen: "S24", description: "Manifest, semantic gaps, canary, batch approval and receipts." },
   { id: "freshness", needs: ["admin.read", "freshness.configure"], title: "Freshness", screen: "§9", description: "Per-scope age thresholds for checkpoints, index and events." },
   { id: "audit", needs: ["admin.read"], title: "Audit log", screen: "S16", description: "Append-only, hash-chained record of every member, role, policy and console action; JSON and CSV export." },
@@ -480,6 +480,24 @@ function AdminChanges({
   // its custody proposal is in force or rejected, it needs signing or
   // activation from here, so it never drops off with the recent history.
   const followUp = changes.data?.filter((c) => c.status === "applied" && c.action.kind === "custody") ?? [];
+  // Approved lifts whose freeze (same commit point) is still in force.
+  const freezes = useFreezes();
+  const liftsDue =
+    changes.data?.filter(
+      (c) =>
+        c.status === "applied" &&
+        c.action.kind === "unfreeze" &&
+        (freezes.data ?? []).some((f) => c.action.kind === "unfreeze" && freezeKey(f) === c.action.scope && f.at_commit_sequence === c.action.at_commit_sequence),
+    ) ?? [];
+  const lift = async (change: AdminChange) => {
+    if (change.action.kind !== "unfreeze") return "";
+    try {
+      const r = (await custodyRequest(`${freezePath(change.action.scope)}/lift`, { method: "POST" })) as { commit_sequence: number };
+      return ` Lifted at authority commit ${r.commit_sequence}.`;
+    } finally {
+      freezes.reload();
+    }
+  };
   const finished = (state: unknown) =>
     state === "active" || (!!state && typeof state === "object" && ("active" in state || "rejected" in state));
   const name = (id: string) => names.get(id) ?? id;
@@ -529,6 +547,7 @@ function AdminChanges({
       settings.reload();
       onApplied();
       if (result.status !== "applied") return `Approved (${result.approvals.length} of ${result.required}).`;
+      if (result.action.kind === "unfreeze") return `${result.summary}: approved.${await lift(result)}`;
       const signed = await signCustody(result);
       setProposalRefresh((n) => n + 1);
       return `${result.summary}: approved and recorded in the audit log.${signed}`;
@@ -547,8 +566,8 @@ function AdminChanges({
       <CardHeader>
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
-          Granting or removing Admin, turning mainnet on, adding a token and
-          changing a vault policy take effect only after 2 admins approve,
+          Granting or removing Admin, turning mainnet on, adding a token,
+          changing a policy and lifting a freeze take effect only after 2 admins approve,
           each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed
           cannot approve. Unapproved changes expire after 48 hours.
@@ -657,12 +676,27 @@ function AdminChanges({
             })}
           </div>
         )}
-        {recent.length > 0 && (
+        {liftsDue.length > 0 && (
+          <div className="space-y-3">
+            <p className="text-sm font-medium">Approved lifts still to apply</p>
+            {liftsDue.map((c) => (
+              <div key={c.change_id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+                <p className="text-sm">{c.summary}: approved by the console quorum {c.decided_at ? time(c.decided_at) : ""}</p>
+                {manage && (
+                  <Button size="sm" disabled={action.busy} onClick={() => void action.run(async () => `${c.summary}:${await lift(c)}`)}>
+                    Lift freeze
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {recent.some((c) => !liftsDue.includes(c)) && (
           <ul className="space-y-1 text-sm text-muted-foreground">
-            {recent.map((c) => (
+            {recent.filter((c) => !liftsDue.includes(c)).map((c) => (
               <li key={c.change_id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>
-                  {c.summary}: {c.status}
+                  {c.summary}: {c.status === "applied" ? "approved by the console admins" : c.status}
                   {c.decided_at ? ` ${time(c.decided_at)}` : ""}
                   {c.reason ? ` (${c.reason})` : ""}
                 </span>
@@ -1203,6 +1237,28 @@ type DraftRecord = PolicyDraft & { revision: number };
 
 function PoliciesSection({ principal }: { principal: Principal }) {
   const drafts = useConsole<DraftRecord[]>("policy-drafts");
+  // The custody state of every proposed draft, so the list says what happened to it.
+  const [outcomes, setOutcomes] = useState<Record<string, unknown>>({});
+  useEffect(() => {
+    let live = true;
+    for (const d of drafts.data ?? [])
+      if (d.status === "proposed" && d.proposal_id)
+        custodyRequest(`configuration-proposals/${encodeURIComponent(d.proposal_id)}`)
+          .then((p) => live && setOutcomes((all) => ({ ...all, [d.draft_id]: (p as CustodyProposal).state })))
+          .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [drafts.data]);
+  const draftStatus = (d: DraftRecord): [string, string] => {
+    if (d.status === "draft") return ["Draft, not active", tone.attention];
+    if (d.status === "withdrawn") return ["Withdrawn", ""];
+    const state = outcomes[d.draft_id];
+    if (activeReceipt(state)) return ["In force", tone.success];
+    if (rejectedReason(state) !== null) return ["Rejected by the custody service", tone.danger];
+    if (scheduledAt(state) !== null) return ["Signed, scheduled", tone.attention];
+    return ["Proposed, awaiting signatures", ""];
+  };
   const custody = useCustody(principal, { intents: true });
   const action = useAction();
   const author = can(principal, "config.request");
@@ -1242,6 +1298,17 @@ function PoliciesSection({ principal }: { principal: Principal }) {
     };
   }, [active, parsed, custody.records]);
 
+  const proposeBlocked = !open || !active
+    ? "The active policy is unavailable."
+    : active.policy_epoch !== open.base_policy_epoch
+      ? `Stale base: this draft started from epoch ${open.base_policy_epoch} and epoch ${active.policy_epoch} is active. Start a new draft.`
+      : !parsed?.value || parsed.errors.length > 0
+        ? "Fix the validation errors first."
+        : JSON.stringify(parsed.value) !== JSON.stringify(open.content)
+          ? "Save the draft first; the saved version is what gets proposed."
+          : review && review.changes.length === 0
+            ? "The draft does not change the active policy."
+            : null;
   if (drafts.error) return <Problem title="Policy drafts unavailable">{drafts.error}</Problem>;
   return (
     <div className="space-y-6">
@@ -1302,7 +1369,9 @@ function PoliciesSection({ principal }: { principal: Principal }) {
           <CardTitle className="text-base">Drafts</CardTitle>
           <CardDescription>
             A draft copies the active policy and is checked, compared and
-            simulated here. It never becomes active from this console.
+            simulated here. Proposing it sends it to the custody service as
+            the next epoch; it becomes active only after two admins approve
+            it and the custody administrators sign it.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -1330,13 +1399,13 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                     </TableCell>
                     <TableCell className="whitespace-normal text-sm">
                       {d.base_policy_id} epoch {d.base_policy_epoch}
-                      {active && active.policy_epoch !== d.base_policy_epoch && (
+                      {d.status === "draft" && active && active.policy_epoch !== d.base_policy_epoch && (
                         <Badge variant="outline" className={`ml-2 ${tone.danger}`}>Stale base</Badge>
                       )}
                     </TableCell>
                     <TableCell className="whitespace-normal">
-                      <Badge variant="outline" className={d.status === "draft" ? tone.attention : ""}>
-                        {d.status === "draft" ? "Draft, not active" : "Withdrawn"}
+                      <Badge variant="outline" className={draftStatus(d)[1]}>
+                        {draftStatus(d)[0]}
                       </Badge>
                     </TableCell>
                     <TableCell className="whitespace-normal text-sm">{time(d.updated_at)}</TableCell>
@@ -1379,14 +1448,27 @@ function PoliciesSection({ principal }: { principal: Principal }) {
           <CardHeader>
             <CardTitle className="text-base">{open.title}</CardTitle>
             <CardDescription>
-              Edit the restricted policy content. Validation runs here and
-              again on the server; the diff and simulation compare against the
-              active epoch {active?.policy_epoch ?? "(unavailable)"}.
+              {open.status === "draft" && author
+                ? "Edit the restricted policy content. Validation runs here and again on the server. "
+                : "Read-only. "}
+              The diff and simulation compare against the active epoch{" "}
+              {active?.policy_epoch ?? "(unavailable)"}.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
+            {open.status !== "draft" && (
+              <Alert>
+                <LockKeyhole aria-hidden="true" />
+                <AlertTitle>{open.status === "proposed" ? "Locked: proposed to the administrative quorum" : "Locked: withdrawn"}</AlertTitle>
+                <AlertDescription>
+                  {open.status === "proposed"
+                    ? `This content was sent as custody proposal ${open.proposal_id} and can no longer be edited, withdrawn or proposed again. To change it, start a new draft from the active policy.`
+                    : "A withdrawn draft can no longer be edited or proposed. Start a new draft from the active policy."}
+                </AlertDescription>
+              </Alert>
+            )}
             <div className="space-y-2">
-              <Label htmlFor="draft-content">Draft content (JSON)</Label>
+              <Label htmlFor="draft-content">Draft content (JSON{open.status !== "draft" ? ", read-only" : ""})</Label>
               <Textarea
                 id="draft-content"
                 className="min-h-64 font-mono text-xs"
@@ -1492,6 +1574,19 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                 </div>
               </>
             )}
+            {open.status === "proposed" && open.proposal_id && (
+              <div className="space-y-2">
+                <h3 className="font-medium">Custody proposal {open.proposal_id}</h3>
+                <p className="text-sm text-muted-foreground">
+                  Approve or reject it at{" "}
+                  <Link className="underline" href="/team/pending">
+                    Team &amp; access → Pending changes
+                  </Link>
+                  . The active policy changes only when the custody service reports it in force.
+                </p>
+                <CustodyProposalDetails proposalId={open.proposal_id} />
+              </div>
+            )}
             {author && open.status === "draft" && (
               <div className="flex flex-wrap gap-3">
                 <Button
@@ -1524,15 +1619,28 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                 >
                   Withdraw draft
                 </Button>
-                <Button disabled variant="secondary" aria-describedby="propose-reason">
+                <Button
+                  variant="secondary"
+                  aria-describedby="propose-reason"
+                  disabled={action.busy || !!proposeBlocked}
+                  onClick={() =>
+                    void action.run(async () => {
+                      const reply = (await custodyRequest(`policy-drafts/${open.draft_id}/propose`, { method: "POST" })) as {
+                        proposal: { proposal_id: string; policy_epoch?: number };
+                        change: AdminChange;
+                      };
+                      drafts.reload();
+                      return `Proposed as ${reply.proposal.proposal_id}. ${
+                        reply.change.status === "applied" ? "The admin quorum is met." : "Another admin approves it at Team & access → Pending changes."
+                      } The active policy is unchanged until then.`;
+                    })
+                  }
+                >
                   Propose to administrative quorum
                 </Button>
                 <p id="propose-reason" className="w-full text-xs text-muted-foreground">
-                  The custody API accepts this as POST /v1/policies/proposals;
-                  administrators then sign its signed_hash with their own keys
-                  at /v1/configuration-proposals/{"{id}"}/approvals. This console
-                  does not forward policy proposals yet, so submit the bundle
-                  with an administer credential.
+                  {proposeBlocked ??
+                    "Sends this draft as the next policy epoch. Two admins approve it with passkeys, the custody administrators sign it, and a widening change then waits for the policy's delay before it activates."}
                 </p>
               </div>
             )}
@@ -1629,19 +1737,264 @@ function SignersSection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
+      <FreezeSection principal={principal} />
       <ApiCoverage
-        what="Signer roster, emergency freeze and halt"
-        served={[
-          "POST /v1/vaults/{id}/freeze: freeze one vault with a designated responder's signature; returns the commit sequence",
-          "POST /v1/halt: halt new issuance in every vault, same signature",
-          "POST /v1/vaults/{id}/unfreeze and /v1/halt/lift: lift with the administrative quorum's signatures",
-        ]}
+        what="Signer roster and domain-local halt"
         needs={[
           "GET signer status per domain: generation, approved build, connectivity and halt state",
           "Signer-domain halt request and status (the halt itself stays domain-local)",
         ]}
       />
     </div>
+  );
+}
+
+/** A freeze in force, as `custody-api/v1/freezes` lists it. */
+type FreezeView = { scope: "global" | { vault: { vault_id: string } }; at_commit_sequence: number; by: string; reason: string; unfreeze_hash: string };
+const freezeKey = (f: FreezeView) => (f.scope === "global" ? "global" : f.scope.vault.vault_id);
+/** The custody bridge path of a freeze scope: `freezes/global` or `freezes/vaults/{id}`. */
+const freezePath = (key: string) => (key === "global" ? "freezes/global" : `freezes/vaults/${encodeURIComponent(key)}`);
+const finalStates = new Set(["FINALIZED_SUCCESS", "FINALIZED_FAILURE", "REJECTED", "APPROVAL_EXPIRED", "ABORTED_BEFORE_ISSUANCE", "DEFINITIVELY_INVALIDATED"]);
+
+/** Freezes in force; `reload()` reads them again. */
+function useFreezes() {
+  const [data, setData] = useState<FreezeView[] | null>(null);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let live = true;
+    custodyRequest("freezes")
+      .then((v) => live && (setData(v as FreezeView[]), setError("")))
+      .catch((e) => live && setError(message(e)));
+    return () => {
+      live = false;
+    };
+  }, [version]);
+  return { data, error, reload: useCallback(() => setVersion((v) => v + 1), []) };
+}
+
+/**
+ * RFC 004 F8 emergency freeze: what is frozen now and since which ordered
+ * commit point, a freeze or global halt with its reason and consequences,
+ * the operations whose signature may already exist (a freeze does not stop
+ * them), and a lift request that needs the admin quorum.
+ */
+function FreezeSection({ principal }: { principal: Principal }) {
+  const freezes = useFreezes();
+  const custody = useCustody(principal, { intents: true });
+  const action = useAction();
+  const responder = can(principal, "freeze.respond") && principal.vaults.includes("*");
+  const manage = can(principal, "people.manage");
+  const changes = useConsole<AdminChange[]>("admin-changes", can(principal, "admin.read"));
+  /** The pending or approved lift request for exactly this freeze, if any. */
+  const liftChange = (f: FreezeView) =>
+    changes.data?.find(
+      (c) =>
+        (c.status === "pending" || c.status === "applied") &&
+        c.action.kind === "unfreeze" &&
+        c.action.scope === freezeKey(f) &&
+        c.action.at_commit_sequence === f.at_commit_sequence,
+    );
+  const [target, setTarget] = useState("");
+  const [reason, setReason] = useState("");
+  const [understood, setUnderstood] = useState(false);
+  const [outstanding, setOutstanding] = useState<{ intent_id: string; vault_id: string; lifecycle: string }[] | null>(null);
+  /** Why the exposure is unknown; an unread inventory is never shown as empty. */
+  const [exposureError, setExposureError] = useState("");
+  // Operations whose signature may exist and that are not final: a freeze
+  // stops new releases only. In-flight or lost dispatches count too.
+  useEffect(() => {
+    let live = true;
+    setOutstanding(null);
+    setExposureError("");
+    if (custody.loading) return;
+    if (custody.error) {
+      setExposureError(custody.error);
+      return;
+    }
+    (async () => {
+      const out: { intent_id: string; vault_id: string; lifecycle: string }[] = [];
+      for (const r of custody.records.filter(signatureMayExist)) {
+        const op = (await custodyRequest(`operations/${encodeURIComponent(r.built.candidate.operation_family_id)}`)) as { lifecycle: string };
+        if (finalStates.has(op.lifecycle)) continue;
+        const lifecycle = r.issuance ? op.lifecycle : `dispatch ${r.last_error?.code === "ISSUANCE_UNCERTAIN" ? "outcome unknown" : "in flight"}, no issuance recorded`;
+        out.push({ intent_id: r.intent.intent_id, vault_id: r.intent.vault_id, lifecycle });
+      }
+      if (live) setOutstanding(out);
+    })().catch((e) => live && setExposureError(message(e)));
+    return () => {
+      live = false;
+    };
+  }, [custody.records, custody.loading, custody.error]);
+  const vaults = custody.catalog?.vaults ?? [];
+  const frozen = new Set((freezes.data ?? []).map(freezeKey));
+  const scopeLabel = (key: string) => (key === "global" ? "every vault (global halt)" : `vault ${vaults.find((v) => v.vault_id === key)?.display_name ?? key}`);
+  const affected = (outstanding ?? []).filter((o) => target === "global" || o.vault_id === target);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Emergency freeze and halt</CardTitle>
+        <CardDescription>
+          A freeze stops new reservations and signature releases after its
+          commit point. It is not a chain cancellation: operations whose
+          signature may already exist can still settle. Lifting a freeze
+          needs two admins.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {freezes.error && <Problem title="Freezes unavailable">{freezes.error}</Problem>}
+        {freezes.data && freezes.data.length === 0 && (
+          <p className="text-sm text-muted-foreground">Nothing is frozen. New issuance runs under the active policy.</p>
+        )}
+        {freezes.data?.map((f) => (
+          <div key={freezeKey(f)} className="space-y-2 rounded-lg border border-destructive/40 p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className={tone.danger}>Frozen</Badge>
+              <span className="font-medium">{scopeLabel(freezeKey(f))}</span>
+            </div>
+            <dl className="grid gap-x-4 gap-y-1 text-sm md:grid-cols-[max-content_minmax(0,1fr)]">
+              <dt className="text-muted-foreground">Commit point</dt>
+              <dd>Authority commit {f.at_commit_sequence}: releases committed before it stand</dd>
+              <dt className="text-muted-foreground">Responder</dt>
+              <dd className="font-mono text-xs">{f.by}</dd>
+              <dt className="text-muted-foreground">Reason</dt>
+              <dd className="break-words">{f.reason}</dd>
+              <dt className="text-muted-foreground">Lift hash</dt>
+              <dd className="break-all font-mono text-xs">{f.unfreeze_hash}</dd>
+            </dl>
+            {liftChange(f)?.status === "pending" && (
+              <p className="text-sm">
+                Lift requested: {liftChange(f)!.approvals.length} of {liftChange(f)!.required} admin approvals. Another
+                admin approves it at Team &amp; access → Pending changes; the freeze stays until then.
+              </p>
+            )}
+            {liftChange(f)?.status === "applied" && (
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-sm">The admin quorum approved lifting exactly this freeze. It stays in force until it is lifted.</p>
+                {manage && (
+                  <Button
+                    size="sm"
+                    disabled={action.busy}
+                    onClick={() =>
+                      void action.run(async () => {
+                        try {
+                          const r = (await custodyRequest(`${freezePath(freezeKey(f))}/lift`, { method: "POST" })) as { commit_sequence: number };
+                          return `Lifted ${scopeLabel(freezeKey(f))} at authority commit ${r.commit_sequence}.`;
+                        } finally {
+                          freezes.reload();
+                          changes.reload();
+                        }
+                      })
+                    }
+                  >
+                    Lift freeze
+                  </Button>
+                )}
+              </div>
+            )}
+            {manage && !liftChange(f) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={action.busy}
+                onClick={() =>
+                  void action.run(async () => {
+                    const reply = (await custodyRequest(`${freezePath(freezeKey(f))}/lift-request`, { method: "POST" })) as { change: AdminChange };
+                    changes.reload();
+                    return reply.change.status === "applied"
+                      ? "The admin quorum already approved this lift. Lift it from Team & access → Pending changes."
+                      : `Lift requested (${reply.change.approvals.length} of ${reply.change.required}). Another admin approves it at Team & access → Pending changes; the freeze stays until then.`;
+                  })
+                }
+              >
+                Request lift
+              </Button>
+            )}
+          </div>
+        ))}
+        {responder ? (
+          <form
+            className="space-y-3 rounded-lg border p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void action.run(async () => {
+                const r = (await custodyRequest(freezePath(target), { method: "POST", body: { reason } })) as { commit_sequence: number; scope: unknown };
+                setTarget("");
+                setReason("");
+                setUnderstood(false);
+                freezes.reload();
+                return `${target === "global" ? "Halted every vault" : `Froze ${scopeLabel(target)}`} at authority commit ${r.commit_sequence}. New releases after it are refused.`;
+              });
+            }}
+          >
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="freeze-scope">Scope</Label>
+                <select
+                  id="freeze-scope"
+                  className="h-11 w-full rounded-md border bg-background px-3 text-sm"
+                  value={target}
+                  onChange={(e) => setTarget(e.target.value)}
+                >
+                  <option value="">Choose what to freeze</option>
+                  {vaults.map((v) => (
+                    <option key={v.vault_id} value={v.vault_id} disabled={frozen.has(v.vault_id)}>
+                      Vault {v.display_name ?? v.vault_id}
+                      {frozen.has(v.vault_id) ? " (frozen)" : ""}
+                    </option>
+                  ))}
+                  <option value="global" disabled={frozen.has("global")}>
+                    Every vault: global halt{frozen.has("global") ? " (in force)" : ""}
+                  </option>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="freeze-reason">Reason (signed into the freeze record)</Label>
+                <Input id="freeze-reason" maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} />
+              </div>
+            </div>
+            {target && (
+              <div className="space-y-2 text-sm">
+                <p>
+                  {exposureError
+                    ? `Unknown: the operations could not be read (${exposureError}). Assume operations in ${scopeLabel(target)} may already be signed and can still settle; the freeze can still be placed.`
+                    : outstanding === null
+                    ? "Reading operations whose signature may already exist…"
+                    : affected.length === 0
+                      ? `No operation in ${scopeLabel(target)} has a signature that may already exist.`
+                      : `${affected.length === 1 ? "1 operation" : `${affected.length} operations`} in ${scopeLabel(target)} may already be signed and can still settle on chain after the freeze:`}
+                </p>
+                {affected.length > 0 && (
+                  <ul className="list-disc pl-5">
+                    {affected.map((o) => (
+                      <li key={o.intent_id}>
+                        <Link className="underline" href={`/transfers/${encodeURIComponent(o.intent_id)}`}>{o.intent_id}</Link> ·{" "}
+                        {o.vault_id} · <span className="font-mono text-xs">{o.lifecycle}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <label className="flex items-start gap-2">
+                  <input type="checkbox" className="mt-1" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} />
+                  <span>
+                    I understand: new transfers in {scopeLabel(target)} stop after the commit point, signed
+                    operations above may still settle, and lifting the freeze needs two admins.
+                  </span>
+                </label>
+              </div>
+            )}
+            <Button type="submit" variant="destructive" disabled={action.busy || !target || !reason.trim() || !understood}>
+              {target === "global" ? "Halt every vault" : "Freeze vault"}
+            </Button>
+          </form>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Freezing needs the security administrator role with access to every vault; the custody service also requires its designated freeze responder's signature.
+          </p>
+        )}
+        {action.status}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -1761,18 +2114,188 @@ function IntegrationsSection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
+      <WebhooksCard principal={principal} latest={last?.sequence ?? null} signingKey={last?.signing_key_id ?? null} />
       <ApiCoverage
-        what="API credentials and webhooks"
-        served={[
-          "POST /v1/webhooks and GET /v1/webhooks/{id}: signed lifecycle events in sequence order, with the last acknowledged sequence (audit credential)",
-        ]}
+        what="API credentials"
         needs={[
-          "Governed creation of scoped, expiring API credentials with request/observe/approve/admin capabilities",
+          "Governed creation of scoped, expiring API credentials with request/observe/approve/admin capabilities (the custody API reads a fixed credential list at start)",
           "Credential inventory with expiry and revocation",
-          "Webhook delivery attempts and replay range in the console",
         ]}
       />
     </div>
+  );
+}
+
+type WebhookView = {
+  subscription: { subscription_id: string; url: string; kinds: string[]; acknowledged_sequence: number; active: boolean; created_at: number };
+  delivery: null | {
+    last_attempt_at: number;
+    last_success_at: number | null;
+    delivered_total: number;
+    consecutive_failures: number;
+    last_failure: string | null;
+  };
+};
+
+/** Event kinds a subscription may select, as the custody API names them. */
+const webhookKinds = [
+  "operation_state_changed",
+  "movement_observed",
+  "case_opened",
+  "case_resolved",
+  "workflow_state_changed",
+  "checkpoint_published",
+  "policy_activated",
+  "destination_activated",
+];
+
+/**
+ * RFC 004 F9 webhook endpoints: subscribed kinds, the signing key of the
+ * latest event, last acknowledged sequence, the replay range still owed,
+ * and delivery health from the custody service's delivery passes. Reads and
+ * creates through `custody-api/v1/webhooks` (audit credential, server-side).
+ */
+function WebhooksCard({ principal, latest, signingKey }: { principal: Principal; latest: number | null; signingKey: string | null }) {
+  const [rows, setRows] = useState<WebhookView[] | null>(null);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  const action = useAction();
+  const author = can(principal, "config.request") && principal.vaults.includes("*");
+  const [id, setId] = useState("");
+  const [url, setUrl] = useState("");
+  const [kinds, setKinds] = useState<string[]>([]);
+  const [from, setFrom] = useState("latest");
+  useEffect(() => {
+    let live = true;
+    custodyRequest("webhooks")
+      .then((v) => live && (setRows(v as WebhookView[]), setError("")))
+      .catch((e) => live && setError(message(e)));
+    return () => {
+      live = false;
+    };
+  }, [version]);
+  const health = (w: WebhookView) => {
+    const behind = latest !== null && w.subscription.acknowledged_sequence < latest;
+    if (!w.subscription.active) return { label: "Suspended", tone: tone.danger };
+    if (w.delivery?.consecutive_failures) return { label: `Retrying: ${w.delivery.consecutive_failures} failed pass(es)`, tone: tone.danger };
+    if (behind) return { label: w.delivery ? "Behind; next pass delivers" : "Not delivered yet", tone: tone.attention };
+    return { label: "Up to date", tone: tone.success };
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Webhook subscriptions</CardTitle>
+        <CardDescription>
+          Signed lifecycle events are posted in sequence order, at least once.
+          Consumers verify each signature against the pinned event key,
+          deduplicate by sequence and fill gaps from the event feed. Replay
+          redelivers events, never payments.
+          {signingKey ? ` Latest events are signed with key ${signingKey}.` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {error && <Problem title="Webhook subscriptions unavailable">{error}</Problem>}
+        {rows && rows.length === 0 && <p className="text-sm text-muted-foreground">No subscriptions.</p>}
+        {rows && rows.length > 0 && (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Endpoint</TableHead>
+                <TableHead>Kinds</TableHead>
+                <TableHead>Acknowledged</TableHead>
+                <TableHead>Delivery</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((w) => {
+                const h = health(w);
+                return (
+                  <TableRow key={w.subscription.subscription_id}>
+                    <TableCell className="whitespace-normal">
+                      <div className="font-medium">{w.subscription.subscription_id}</div>
+                      <div className="break-all font-mono text-xs text-muted-foreground">{w.subscription.url}</div>
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-xs">{w.subscription.kinds.join(", ") || "every kind"}</TableCell>
+                    <TableCell className="whitespace-normal text-sm">
+                      sequence {w.subscription.acknowledged_sequence}
+                      {latest !== null && latest > w.subscription.acknowledged_sequence && (
+                        <div className="text-xs text-muted-foreground">
+                          Replay range {w.subscription.acknowledged_sequence + 1}–{latest}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-sm">
+                      <Badge variant="outline" className={h.tone}>{h.label}</Badge>
+                      {w.delivery ? (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          {w.delivery.delivered_total} delivered · last attempt {time(w.delivery.last_attempt_at)}
+                          {w.delivery.last_success_at ? ` · last success ${time(w.delivery.last_success_at)}` : " · no success yet"}
+                          {w.delivery.last_failure ? ` · ${w.delivery.last_failure}` : ""}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-xs text-muted-foreground">No delivery attempted yet.</div>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+        {author && (
+          <form
+            className="space-y-3 rounded-lg border p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void action.run(async () => {
+                const after = from === "start" ? 0 : (latest ?? 0);
+                await custodyRequest("webhooks", { method: "POST", body: { subscription_id: id, url, kinds, after_sequence: after } });
+                setId("");
+                setUrl("");
+                setKinds([]);
+                setVersion((v) => v + 1);
+                return `Subscribed ${id}; delivery starts after sequence ${after}.`;
+              });
+            }}
+          >
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="hook-id">Subscription id</Label>
+                <Input id="hook-id" required maxLength={128} value={id} onChange={(e) => setId(e.target.value)} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="hook-url">Endpoint URL (https; http only on this machine)</Label>
+                <Input id="hook-url" required type="url" value={url} onChange={(e) => setUrl(e.target.value)} />
+              </div>
+            </div>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">Event kinds (none selected delivers every kind)</legend>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                {webhookKinds.map((k) => (
+                  <label key={k} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={kinds.includes(k)}
+                      onChange={(e) => setKinds((all) => (e.target.checked ? [...all, k] : all.filter((x) => x !== k)))}
+                    />
+                    <span className="font-mono text-xs">{k}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="space-y-2">
+              <Label htmlFor="hook-from">Start</Label>
+              <select id="hook-from" className="h-11 rounded-md border bg-background px-3 text-sm" value={from} onChange={(e) => setFrom(e.target.value)}>
+                <option value="latest">After the latest event{latest !== null ? ` (sequence ${latest})` : ""}</option>
+                <option value="start">From the first event (replay history)</option>
+              </select>
+            </div>
+            <Button type="submit" disabled={action.busy || !id.trim() || !url.trim()}>Subscribe</Button>
+          </form>
+        )}
+        {action.status}
+      </CardContent>
+    </Card>
   );
 }
 

@@ -68,6 +68,14 @@ pub struct SolanaRpcConfig {
     /// Trust level declared for this endpoint's evidence. Declaring
     /// `ValidatingNode` does not make it true (RFC 0001 §12.3).
     pub trust_level: EvidenceTrustLevel,
+    /// Ed25519 secret this endpoint attests its evidence with; `profile()`
+    /// enrolls the matching key under `source_id` (`crate::evidence_key`).
+    /// The constructors draw a fresh random seed: set a persisted one for a
+    /// profile that must outlive the process.
+    pub evidence_seed: [u8; 32],
+    /// Failure domain enrolled with the source (the operator or provider
+    /// behind the endpoint); `None` uses `source_id`.
+    pub failure_domain: Option<String>,
     /// `Included -> Finalized` confirmations recorded in the profile.
     pub finality_depth: u64,
     /// Base fee reported as build evidence; verified against observations later.
@@ -85,6 +93,8 @@ impl SolanaRpcConfig {
             display_name: "Solana development network".into(),
             timeout: Duration::from_secs(15),
             trust_level: EvidenceTrustLevel::SingleProvider,
+            evidence_seed: crate::evidence_key::random_seed(),
+            failure_domain: None,
             finality_depth: 4,
             lamports_per_signature: 5_000,
             mainnet_enabled: false,
@@ -126,6 +136,7 @@ impl SolanaRpcClient {
     /// binding.
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
+            evidence_sources: vec![crate::evidence_key::enrollment(&self.cfg.source_id, self.cfg.evidence_seed, self.cfg.trust_level, &self.cfg.failure_domain)],
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: self.network_id.clone(),
@@ -239,7 +250,8 @@ impl SolanaRpcClient {
     }
 
     fn bundle(&self, view: View, items: BTreeMap<String, Bytes>) -> OicResult<EvidenceBundle> {
-        Ok(EvidenceBundle {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, EvidenceBundle {
+            attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: self.network_id.clone(),
             state: StateReference { height: view.slot, hash: Bytes(view.blockhash.to_vec()), commitment: view.commitment.to_string() },

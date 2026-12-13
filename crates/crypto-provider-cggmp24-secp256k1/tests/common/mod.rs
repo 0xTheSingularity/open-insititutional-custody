@@ -298,12 +298,12 @@ pub fn expected_address(scheme: SchemeId, secret_byte: u8, x_net: &[u8]) -> Vec<
     x.to_affine().to_encoded_point(true).as_bytes().to_vec()
 }
 
-/// `k256` check of a 65-byte `r || s || recid` signature: low s, verifies,
-/// and the recovery id recovers `key`. A Cosmos signature must instead be
-/// exactly 64 bytes `r || s`, low s.
+/// `k256` check of a 65-byte EVM `r || s || recid` signature: low s,
+/// verifies, and the recovery id recovers `key`. A Bitcoin or Cosmos
+/// signature must instead be exactly 64 bytes `r || s`, low s.
 pub fn k256_verify(key: &[u8], digest: &[u8; 32], sig: &SignatureBytes) -> bool {
     let b = sig.bytes.as_slice();
-    let want = if sig.scheme == COSMOS { 64 } else { 65 };
+    let want = oic_crypto_provider_cggmp24_secp256k1::signature_len(sig.scheme);
     if b.len() != want {
         return false;
     }
@@ -376,7 +376,7 @@ pub struct BtcFx {
 }
 
 pub fn btc_fixture(view: &UserKeyView, amount: u128) -> BtcFx {
-    let profile = ChainProfile {
+    let profile = ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("bitcoin-regtest"),
@@ -443,7 +443,7 @@ pub fn btc_fixture(view: &UserKeyView, amount: u128) -> BtcFx {
     items.insert(KEY_FEE_RATE.to_string(), Bytes(10u64.to_be_bytes().to_vec()));
     items.insert(utxo_key(&outpoint_a()), utxo(UTXO_A, 10));
     items.insert(utxo_key(&outpoint_b()), utxo(UTXO_B, 3));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: HEAD, hash: Bytes(vec![7; 32]), commitment: "latest".into() },
@@ -510,9 +510,4 @@ pub fn exit_script() -> Vec<u8> {
     let mut s = vec![0x00, 0x14];
     s.extend_from_slice(&[0x5e; 20]);
     s
-}
-
-/// The 64-byte compact `r || s` the Bitcoin adapter takes, from a 65-byte provider signature.
-pub fn compact(sig: &SignatureBytes) -> SignatureBytes {
-    SignatureBytes { scheme: BTC, bytes: Bytes(sig.bytes.as_slice()[..64].to_vec()) }
 }

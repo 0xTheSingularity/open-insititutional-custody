@@ -59,7 +59,7 @@ pub fn signing_key(seed: u8) -> SigningKey {
 }
 
 pub fn profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("bitcoin-regtest"),
@@ -142,7 +142,7 @@ pub fn fixture() -> Fx {
     items.insert(KEY_FEE_RATE.to_string(), Bytes(FEE_RATE.to_be_bytes().to_vec()));
     items.insert(utxo_key(&outpoint_a()), utxo_item(UTXO_A, &ws, 10));
     items.insert(utxo_key(&outpoint_b()), utxo_item(UTXO_B, &ws, 3));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: HEAD, hash: Bytes(vec![7; 32]), commitment: "latest".into() },

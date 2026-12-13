@@ -18,7 +18,9 @@ import {
 } from "./freshness";
 
 /** The chain family a catalog profile, wallet balance or status row is on. */
-export type ChainFamily = "evm" | "solana" | "bitcoin";
+export type ChainFamily = "evm" | "solana" | "bitcoin" | "xrpl";
+/** Every chain family a catalog or status may name. */
+export const chainFamilies: readonly string[] = ["evm", "solana", "bitcoin", "xrpl"];
 /** Environments the local stack provisions; each matches `network`. */
 export const environments = ["dev", "testnet", "mainnet"] as const;
 /** Chain identity of an asset, as the custody API serializes `AssetKind`:
@@ -222,12 +224,18 @@ export function needsApproval(
   lifecycle: string,
 ): boolean {
   const required = requiredApprovals(record);
+  return awaitingDispatch(record, lifecycle) && required !== null && required > 0;
+}
+
+/** Whether the record's current candidate is unsigned and may still be
+ * approved, submitted or cancelled. A fee replacement waiting for approval
+ * qualifies whatever its lifecycle says: the operation lifecycle still
+ * describes the earlier signed transaction it replaces. */
+export function awaitingDispatch(record: CustodyIntentRecord, lifecycle: string): boolean {
   return (
     record.dispatch === "ready" &&
     record.issuance === null &&
-    preDispatchStates.has(lifecycle) &&
-    required !== null &&
-    required > 0
+    (preDispatchStates.has(lifecycle) || (record.superseded ?? []).length > 0)
   );
 }
 
@@ -320,7 +328,21 @@ export type CustodyIntentRecord = {
   dispatch: "ready" | "dispatching" | "signed" | "cancelled";
   issuance: null | { signed: { signed: { chain_tx_id: string } } };
   last_error: null | { code: string; detail: string };
+  /** Earlier signed candidates a fee replacement took over; absent when
+   * none. Their signed bytes may still execute. */
+  superseded?: unknown[];
 };
+
+/** Whether a cancelled transfer was cancelled before anything was signed.
+ * A cancel after a signature is only a request: the record is `cancelled`
+ * but the signed transaction (or a replaced one) may still execute. */
+export function cancelledUnsigned(record: CustodyIntentRecord): boolean {
+  return (
+    record.dispatch === "cancelled" &&
+    record.issuance === null &&
+    (record.superseded ?? []).length === 0
+  );
+}
 /** Every operation lifecycle state the console recognizes; anything else is
  * refused by {@link readOperation}. */
 export const lifecycles = [
@@ -726,7 +748,7 @@ export function readCatalog(value: unknown): LocalCatalog {
       "display_name",
       "network_binding",
     ]);
-    require(["evm", "solana", "bitcoin"].includes(String(p.adapter_id)));
+    require(chainFamilies.includes(String(p.adapter_id)));
   });
   policy(v.policy);
   Object.values(object(v.backend_limits)).forEach(text);
@@ -795,7 +817,7 @@ export function readStatus(value: unknown): LocalStatus {
   const v = object(value);
   list(v.balances).forEach((balance) => {
     const b = object(balance);
-    require(["evm", "solana", "bitcoin"].includes(String(b.chain)));
+    require(chainFamilies.includes(String(b.chain)));
     state(b.head);
     for (const key of ["error", "holdings_error"] as const)
       require(b[key] === undefined || b[key] === null || typeof b[key] === "string");

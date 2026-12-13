@@ -71,6 +71,13 @@ pub struct EvidenceRequest {
     /// candidates the builder constructs (legacy messages) and always empty
     /// for EVM. See [`solana_lookup_tables`].
     pub lookup_tables: Vec<Bytes>,
+    /// Native resources of the signed candidate a replacement spends again
+    /// (RFC 0001 §9.4). Bitcoin sources include these inputs even when a
+    /// mempool transaction (the stuck one) spends them, which an ordinary
+    /// UTXO listing leaves out; a confirmed spend still leaves them out.
+    /// Other sources ignore it. Empty for a first candidate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<NativeResource>,
 }
 
 /// A chain-state provider. Implementations package state in the item
@@ -350,12 +357,15 @@ pub struct EvidenceProvider {
 }
 
 /// An [`EvidenceSource`] that asks several independent providers and returns
-/// evidence only when they agree, with a trust level derived from that
-/// agreement rather than declared by any provider (RFC 0001 §12.3).
+/// evidence only when they agree, with a trust level derived from the
+/// request profile's enrollment of the sources that attested it, rather
+/// than declared by any provider (RFC 0001 §12.3).
 ///
-/// How to use: wrap at least two providers from distinct failure domains and
-/// hand the result to the builder (or the API catalog) wherever a single
-/// source went before:
+/// How to use: wrap at least two providers whose sources the profile
+/// enrolls in distinct failure domains (`ChainProfile::evidence_sources`),
+/// each attesting its bundles (`oic_adapter_api::EvidenceSigner`), and hand
+/// the result to the builder (or the API catalog) wherever a single source
+/// went before:
 ///
 /// ```ignore
 /// let checked = CrossCheckedEvidence::new(vec![
@@ -368,15 +378,20 @@ pub struct EvidenceProvider {
 ///
 /// `evidence` queries every provider. All bundles must name the same chain
 /// profile, network, state (height, hash, commitment), verifier version,
-/// and items; the result carries every provider's source ids and the oldest
-/// `observed_at`. Its trust level is `ValidatingNode` when every provider
-/// reported `ValidatingNode`, otherwise `TrustedProviderCrossChecked`.
+/// and items; the result carries every provider's attestations, their
+/// source ids, and the oldest `observed_at`. Its trust level is
+/// `ValidatingNode` when every attesting source is enrolled as a validating
+/// node, otherwise `TrustedProviderCrossChecked`, which needs attesting
+/// sources in at least two enrolled failure domains.
 ///
 /// Refusals: [`CrossCheckedEvidence::new`] returns `InvalidRequest` for fewer
 /// than two distinct providers. `evidence` returns `UnverifiableTransaction`
 /// when providers disagree (do not build; retry, and investigate a provider
-/// that keeps disagreeing) or when a provider reports
-/// `DevelopmentSimulator` evidence, and passes through any provider error.
+/// that keeps disagreeing), when a provider reports `DevelopmentSimulator`
+/// or unattested evidence, when one source attests differently through two
+/// providers, or when the attesting sources span one failure domain; it
+/// passes through attestation errors
+/// (`oic_adapter_api::verify_evidence_attestations`) and any provider error.
 /// Tests: `cross_checked_evidence_*` in `tests/builder.rs`.
 pub struct CrossCheckedEvidence {
     providers: Vec<EvidenceProvider>,
@@ -402,11 +417,14 @@ impl EvidenceSource for CrossCheckedEvidence {
             if b.trust_level == EvidenceTrustLevel::DevelopmentSimulator {
                 return Err(OicError::unverifiable(format!("provider {} returned development-simulator evidence", p.provider)));
             }
+            if b.attestations.is_empty() {
+                return Err(OicError::unverifiable(format!("provider {} returned evidence no enrolled source attested", p.provider)));
+            }
             bundles.push((p.provider.as_str(), b));
         }
         let (first_provider, first) = &bundles[0];
         let mut out = first.clone();
-        let mut all_validating = true;
+        out.attestations.clear();
         for (provider, b) in &bundles {
             let same = b.chain_profile_id == first.chain_profile_id
                 && b.network_id == first.network_id
@@ -419,16 +437,27 @@ impl EvidenceSource for CrossCheckedEvidence {
                     first.state.height, b.state.height
                 )));
             }
-            all_validating &= b.trust_level == EvidenceTrustLevel::ValidatingNode;
             out.observed_at = out.observed_at.min(b.observed_at);
             out.max_staleness_seconds = out.max_staleness_seconds.min(b.max_staleness_seconds);
-            for s in &b.sources {
-                if !out.sources.contains(s) {
-                    out.sources.push(s.clone());
+            for a in &b.attestations {
+                match out.attestations.iter().find(|x| x.source_id == a.source_id) {
+                    Some(x) if x != a => {
+                        return Err(OicError::unverifiable(format!("source {} attests differently through provider {provider}", a.source_id)));
+                    }
+                    Some(_) => {}
+                    None => out.attestations.push(a.clone()),
                 }
             }
         }
-        out.trust_level = if all_validating { EvidenceTrustLevel::ValidatingNode } else { EvidenceTrustLevel::TrustedProviderCrossChecked };
+        out.sources = out.attestations.iter().map(|a| a.source_id.clone()).collect();
+        let attested = oic_adapter_api::verify_evidence_attestations(&req.profile, &out)?;
+        out.trust_level = if attested.sources.values().all(|(kind, _)| *kind == EvidenceSourceKind::ValidatingNode) {
+            EvidenceTrustLevel::ValidatingNode
+        } else if attested.failure_domains() >= 2 {
+            EvidenceTrustLevel::TrustedProviderCrossChecked
+        } else {
+            return Err(OicError::unverifiable("the attesting sources span one enrolled failure domain; that is not a cross-check"));
+        };
         Ok(out)
     }
 }

@@ -24,9 +24,12 @@ parking_lot = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+oic-adapter-bitcoin = { workspace = true }
 oic-adapter-cosmos = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
+bitcoinconsensus = { workspace = true }
 oic-approval-verifier = { workspace = true }
 oic-chain-simulator = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }

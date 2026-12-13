@@ -1,16 +1,18 @@
 # Development-only local custody stack
 
 This Linux recipe runs actual D1 authorization, independent verification,
-signing, broadcast and reconciliation libraries against the EVM and Solana
-simulators. It cannot move real funds. It is not a production installation,
+signing, broadcast and reconciliation libraries against the EVM, Solana,
+Bitcoin and XRPL simulators. It cannot move real funds. It is not a production installation,
 RFC003 D2 deployment, institutional SSO, or the whole RFC004 product.
 The separate D2 development check below exercises live replicated approvals.
 
 EVM uses **cggmp24 2-of-3 threshold ECDSA** (not audited; never use with real
 funds; bootstrap generates each participant's Paillier primes, about a minute).
-Solana uses actual **2-of-3 FROST Ed25519**. All shares and the D1 authority
-run under one local OS account. An install bootstrapped with the earlier
-1-of-1 EVM key refuses to open; bootstrap a new one.
+Bitcoin (P2WPKH, regtest `bcrt1` addresses) uses a development **1-of-1
+secp256k1** key. Solana and XRPL use actual **2-of-3 FROST Ed25519**. All
+shares and the D1 authority run under one local OS account. An install
+bootstrapped with the earlier 1-of-1 EVM key refuses to open; bootstrap a new
+one.
 The profile's institution is `local-institution`, environment is `dev`, vault
 is `operating`, proposer is `local-proposer`, and independent approver is
 `independent-approver`. No production roots should be reused here.
@@ -123,8 +125,11 @@ It contains exactly two variables: `OIC_CONSOLE_CUSTODY_ORIGIN`
 Read/Propose/Submit bearer).
 
 The console's governance screens (policy and destination proposals, freeze,
-halt) use the separate `administrator.json` bearer, held server-side like the
-console token:
+halt) use the separate `administrator.json` bearer as
+`OIC_CONSOLE_CUSTODY_ADMIN_TOKEN`, and its webhook screen uses the
+`auditor.json` bearer as `OIC_CONSOLE_CUSTODY_AUDIT_TOKEN`. Both are held
+server-side like the console token; `scripts/oic-up.sh console` sets them from
+the install's handoff files. Calling the custody API directly:
 
 ```bash
 ADMIN_TOKEN=$(jq -r .token "$INSTALL/handoff/administrator.json")
@@ -155,7 +160,7 @@ object they submit with those keys, then apply the same checks as the public
 | `POST /local/v1/vaults` (body: vault) | Provisions the caller's credential for the new vault id, then `POST /v1/vaults` |
 | `POST /local/v1/configuration-proposals/{id}/approve` (body: `{"credential_id":"local-admin-1"}`) | That admin signs `signed_hash`; same as `POST /v1/configuration-proposals/{id}/approvals` |
 | `POST /local/v1/vaults/{id}/freeze`, `POST /local/v1/halt` (body: `{"reason":"..."}`) | The responder signs the `FreezeProposal`; same as the `/v1` freeze and halt |
-| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` | `local-admin-1` and `local-admin-2` sign the current freeze's `UnfreezeProposal` |
+| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` (body: `{"at_commit_sequence":n}`) | `local-admin-1` and `local-admin-2` sign the `UnfreezeProposal` of the freeze committed at `n`; a freeze with another commit point is refused with 409 |
 
 A proposal needs two approvals (`local-admin-1`, `-2`, or `-3`). The local
 policy has no privilege-expansion delay, so the second approval activates it;
@@ -347,7 +352,7 @@ eto-build env RUSTFLAGS='-C link-arg=-fuse-ld=mold' cargo +1.95.0 clippy \
 shellcheck scripts/local-stack/*.sh
 ```
 
-The public TCP tests cover both chains, independent signed grants, native
+The public TCP tests cover all four chains, independent signed grants, native
 signature verification, full process death/reopen while approval and submission
 are pending, economic balances/fees, signed export verification, lost RPC ack
 recovery, and no signing retry after ambiguous release. They assert one payment

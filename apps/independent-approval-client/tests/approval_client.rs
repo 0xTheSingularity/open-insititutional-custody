@@ -9,7 +9,7 @@
 mod common;
 
 use common::*;
-use oic_adapter_api::{decoded_operation_hash, evidence_hash, VerifyContext};
+use oic_adapter_api::{decoded_operation_hash, evidence_hash, ChainProfile, VerifyContext};
 use oic_approval_client::commands::*;
 use oic_approval_client::keyfile::{ApproverKeyFile, MIN_PBKDF2_ITERATIONS};
 use oic_approval_client::trust::{compiled_verifier_builds, TrustRoots};
@@ -238,6 +238,26 @@ fn init_trust_pins_this_build_and_foreign_builds_are_refused() {
     assert_eq!(loaded.accepted_verifier_builds, compiled_verifier_builds());
     assert_eq!(loaded.accepted_verifier_builds[&AdapterId::unchecked("evm")], vec![oic_adapter_evm::verifier_build_hash()]);
     assert_eq!(loaded.accepted_verifier_builds[&AdapterId::unchecked("solana")], vec![oic_adapter_solana::verifier_build_hash()]);
+    // Every chain the local stack provisions is pinned, so `oic-approve`
+    // accepts the trust file a four-chain simulator install hands off.
+    let mut four = loaded.clone();
+    four.chain_profiles.push(ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("bitcoin-signet-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+        network_id: NetworkId::unchecked("bitcoin-signet"),
+        network_binding: oic_adapter_bitcoin::network_binding_for_genesis(&[7; 32]),
+        accepted_versions: vec![oic_adapter_bitcoin::VERSION_PSBT_P2WPKH.into()],
+        ..evm_profile()
+    });
+    four.chain_profiles.push(ChainProfile {
+        chain_profile_id: ChainProfileId::unchecked("xrpl-testnet-v1"),
+        adapter_id: AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+        network_id: NetworkId::unchecked("xrpl-testnet"),
+        network_binding: oic_adapter_xrpl::network_binding_for(1),
+        accepted_versions: vec![oic_adapter_xrpl::VERSION_PAYMENT.into()],
+        ..evm_profile()
+    });
+    four.verifier().unwrap();
     assert!(String::from_utf8(out).unwrap().contains(&format!("pinned verifier build: evm {}", oic_adapter_evm::verifier_build_hash())));
 
     // Never overwrites.

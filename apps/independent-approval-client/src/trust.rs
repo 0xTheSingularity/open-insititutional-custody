@@ -78,7 +78,7 @@ pub struct TrustRoots {
 }
 
 /// The chain adapters compiled into this binary, keyed by adapter id: EVM,
-/// Solana and Bitcoin. A profile for any other adapter is refused by
+/// Solana, Bitcoin and XRPL. A profile for any other adapter is refused by
 /// [`TrustRoots::validate`] with `UnsupportedCapability`. Callers normally
 /// go through [`TrustRoots::accepted_adapter`], which also checks the
 /// pinned build.
@@ -87,6 +87,7 @@ pub fn pinned_adapters() -> BTreeMap<AdapterId, Arc<dyn ChainAdapter>> {
     adapters.insert(AdapterId::unchecked(oic_adapter_evm::ADAPTER_ID), Arc::new(oic_adapter_evm::EvmAdapter::new()));
     adapters.insert(AdapterId::unchecked(oic_adapter_solana::ADAPTER_ID), Arc::new(oic_adapter_solana::SolanaAdapter::new()));
     adapters.insert(AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID), Arc::new(oic_adapter_bitcoin::BitcoinAdapter::new()));
+    adapters.insert(AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID), Arc::new(oic_adapter_xrpl::XrplAdapter::new()));
     adapters
 }
 
@@ -98,6 +99,7 @@ pub fn compiled_verifier_builds() -> BTreeMap<AdapterId, Vec<Hash32>> {
     builds.insert(AdapterId::unchecked(oic_adapter_evm::ADAPTER_ID), vec![oic_adapter_evm::verifier_build_hash()]);
     builds.insert(AdapterId::unchecked(oic_adapter_solana::ADAPTER_ID), vec![oic_adapter_solana::verifier_build_hash()]);
     builds.insert(AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID), vec![oic_adapter_bitcoin::verifier_build_hash()]);
+    builds.insert(AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID), vec![oic_adapter_xrpl::verifier_build_hash()]);
     builds
 }
 

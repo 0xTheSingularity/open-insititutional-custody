@@ -81,7 +81,7 @@ fn sign_inputs(net: &KeyId, vs: &[&Cggmp24Secp256k1Provider], user: &Cggmp24User
         let p = party_of(UserKeyId::new(root(), BTC), &NetworkId::unchecked(REGTEST), &o.txid, o.vout, &op(operation))?;
         let sig = sign(net, vs, Some(user), &format!("{tag}-{i}"), &payload(BTC, *d), &p, ledgers)?;
         assert!(k256_verify(user.view().address_key.as_slice(), d, &sig));
-        out.push(compact(&sig));
+        out.push(sig);
     }
     Ok(out)
 }

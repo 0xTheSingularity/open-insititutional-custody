@@ -1104,7 +1104,7 @@ impl ChainAdapter for SolanaAdapter {
         let native_cost = Amount(obs.fee as u128 + obs.account_funding as u128);
         if rank >= final_rank {
             let raw = get_item(evidence, &tx_key(&sig))?;
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state,
                 execution_success: obs.success,
@@ -1112,7 +1112,7 @@ impl ChainAdapter for SolanaAdapter {
                 effects_hash: oic_canonical_encoding::sha256(raw),
             })
         } else {
-            Ok(ChainObservation::Included { tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: native_cost })
+            Ok(ChainObservation::Included { l2_settlement: None, tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: native_cost })
         }
     }
 

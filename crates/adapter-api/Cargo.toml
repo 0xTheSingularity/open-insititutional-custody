@@ -9,3 +9,5 @@ description = "Chain adapter contract and capability manifest (RFC 0001 §8)"
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 serde = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand_core = { workspace = true }

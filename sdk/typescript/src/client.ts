@@ -166,6 +166,11 @@ export class OicClient {
     return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/cancel`);
   }
 
+  /** `POST /v1/intents/{id}/replacement` (propose): build a higher-fee revision of a signed candidate; approve and submit it like the first. */
+  replace(intentId: string): Promise<IntentRecord> {
+    return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/replacement`);
+  }
+
   // Approvals and pre-sign checks -------------------------------------------
 
   /** `POST /v1/intents/{id}/approvals` (approve): record a grant the approver signed with its own key. */

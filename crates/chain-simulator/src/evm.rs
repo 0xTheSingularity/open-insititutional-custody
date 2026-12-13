@@ -936,7 +936,7 @@ impl Inner {
             EvmCommitment::Latest => LATEST_COMMITMENT,
             EvmCommitment::Finalized => FINALITY_COMMITMENT,
         };
-        Ok(EvidenceBundle {
+        Ok(EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: network_id(self.cfg.chain_id),
             state: StateReference { height: view, hash: Bytes(block.hash.to_vec()), commitment: commitment.to_string() },
@@ -1058,7 +1058,7 @@ impl EvmSimulator {
     /// The enrolled development profile for this chain.
     pub fn profile(&self) -> ChainProfile {
         let g = lock(&self.inner);
-        ChainProfile {
+        ChainProfile { evidence_sources: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: network_id(g.cfg.chain_id),

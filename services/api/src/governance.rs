@@ -295,6 +295,21 @@ pub struct FreezeReceipt {
     pub unfreeze_hash: Hash32,
 }
 
+/// One freeze in force, as `GET /v1/freezes` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeView {
+    /// What is frozen (a vault, or everything for a halt).
+    pub scope: FreezeScope,
+    /// The ordered commit point: releases committed before it stand.
+    pub at_commit_sequence: u64,
+    /// The designated responder who froze it.
+    pub by: CredentialId,
+    /// The responder's reason, as signed.
+    pub reason: String,
+    /// The hash the administrative quorum signs to lift exactly this freeze.
+    pub unfreeze_hash: Hash32,
+}
+
 /// Body of `POST /v1/vaults/{id}/unfreeze` and `POST /v1/halt/lift`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -968,6 +983,36 @@ impl<S: AuthorityStore> Api<S> {
             FreezeScope::Global => self.authorize_institution(principal, Scope::Administer)?,
         }
         self.coordinator.authority().unfreeze(scope, &signatures)
+    }
+
+    /// Freezes in force (`GET /v1/freezes`): the global halt, if any, then
+    /// each frozen vault the caller may read, ordered by vault id. Needs
+    /// `read` on at least one vault; frozen vaults outside the caller's
+    /// scope are left out. Each entry carries its commit point and the
+    /// `unfreeze_hash` the administrative quorum signs to lift it. See the
+    /// `freeze_halt_and_unfreeze_over_http` test in `tests/governance.rs`.
+    pub fn freezes(&self, principal: &ApiCredential) -> OicResult<Vec<FreezeView>> {
+        let state = self.coordinator.authority().store().read(|s| s.freeze.clone())?;
+        let view = |scope: FreezeScope, r: &oic_authorization_state::FreezeRecord| -> OicResult<FreezeView> {
+            Ok(FreezeView { unfreeze_hash: self.unfreeze_proposal(&scope, r.at_commit_sequence).hash()?, scope, at_commit_sequence: r.at_commit_sequence, by: r.by.clone(), reason: r.reason.clone() })
+        };
+        let mut out = Vec::new();
+        let mut readable = false;
+        for vault_id in self.vaults()?.keys() {
+            if self.authorize(principal, vault_id, Scope::Read).is_ok() {
+                readable = true;
+                if let Some(r) = state.frozen_vaults.get(vault_id) {
+                    out.push(view(FreezeScope::Vault { vault_id: vault_id.clone() }, r)?);
+                }
+            }
+        }
+        if !readable {
+            return Err(OicError::scope("credential reads no vault"));
+        }
+        if let Some(r) = &state.global_freeze {
+            out.insert(0, view(FreezeScope::Global, r)?);
+        }
+        Ok(out)
     }
 
     /// The exact `FreezeProposal` a responder signs, so clients and tests

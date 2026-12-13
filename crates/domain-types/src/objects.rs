@@ -1067,6 +1067,11 @@ pub struct VerifiedOperation {
 
 /// How far the evidence can be trusted. Policy decides which levels it
 /// accepts.
+///
+/// A bundle declares its level, but the declaration counts only as far as
+/// the bundle's [`EvidenceAttestation`]s from sources the chain profile
+/// enrolls support it; `oic_adapter_api::check_evidence_scope` refuses any
+/// other declaration (RFC 0001 §12.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceTrustLevel {
@@ -1120,6 +1125,60 @@ pub struct EvidenceBundle {
     pub verifier_version: String,
     /// Chain-specific decoded dependencies, keyed by adapter-defined names.
     pub items: BTreeMap<String, Bytes>,
+    /// Signatures of enrolled evidence sources over this bundle's content.
+    /// Every level except `DevelopmentSimulator` needs attestations that
+    /// support it (`oic_adapter_api::check_evidence_scope`). Omitted from the
+    /// encoding when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestations: Vec<EvidenceAttestation>,
+}
+
+/// What an enrolled evidence source is, as the profile's enrollment states
+/// it. The bundle producer cannot change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSourceKind {
+    /// A validating node the institution operates.
+    ValidatingNode,
+    /// An explicitly trusted provider (an RPC company or another operator).
+    Provider,
+}
+
+/// One evidence source a chain profile trusts, with the key its
+/// attestations must verify under (RFC 0001 §12.3 "explicitly trusted
+/// evidence infrastructure").
+///
+/// How to use it: enroll it in `ChainProfile::evidence_sources`; the
+/// profile hash, and so every envelope built under the profile, commits to
+/// it. Two sources with the same `failure_domain` count as one for
+/// cross-checking ("two endpoints from one provider may share one failure
+/// domain").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledEvidenceSource {
+    /// Identity recorded in `EvidenceBundle::sources` and attestations.
+    pub source_id: EvidenceSourceId,
+    /// Operator or provider whose failure affects this source.
+    pub failure_domain: String,
+    /// What the source is.
+    pub kind: EvidenceSourceKind,
+    /// Ed25519 (`Ed25519Pure`) key the source signs attestations with.
+    pub public_key: PublicKey,
+}
+
+/// An evidence source's signature over a bundle's content, taken at
+/// `observed_at`. The signed message is
+/// `oic_adapter_api::evidence_attestation_hash(bundle, source_id, observed_at)`,
+/// which covers the profile id, network, state, verifier version and every
+/// item, but not the declared trust level, sources list, or other
+/// attestations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceAttestation {
+    /// The enrolled source that signed.
+    pub source_id: EvidenceSourceId,
+    /// When this source read the evidence.
+    pub observed_at: UnixSeconds,
+    /// Signature over the attestation hash.
+    pub signature: SignatureBytes,
 }
 
 /// Validated freshness context handed to the policy kernel. It is produced by
@@ -1531,6 +1590,21 @@ impl LifecycleState {
     }
 }
 
+/// How far a rollup (L2) block has settled on its L1 (RFC 0001 §9.4 "L2
+/// inclusion versus L1 settlement as distinct fields"). Ordered from least
+/// to most settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L2Settlement {
+    /// Included in an L2 block the sequencer produced, not yet derived from
+    /// batch data on L1.
+    UnsafeL2,
+    /// Its batch data is included on L1, but that L1 block is not final.
+    SafeOnL1,
+    /// Derived from finalized L1 blocks.
+    FinalizedOnL1,
+}
+
 /// What a chain source reported about a transaction. Adapters produce these
 /// from chain data; see `crates/adapter-evm/tests/adapter.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1539,9 +1613,27 @@ pub enum ChainObservation {
     /// The transaction `tx_id` was accepted by `source` at `at`.
     Submitted { tx_id: ChainTxId, source: EvidenceSourceId, at: UnixSeconds },
     /// Included at `state`; `execution_success` and `fee_paid` as reported.
-    Included { tx_id: ChainTxId, state: StateReference, execution_success: bool, fee_paid: Amount },
+    /// On a rollup, `l2_settlement` says how far the inclusion block has
+    /// settled on L1; `None` where inclusion and settlement are one chain.
+    Included {
+        tx_id: ChainTxId,
+        state: StateReference,
+        execution_success: bool,
+        fee_paid: Amount,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l2_settlement: Option<L2Settlement>,
+    },
     /// Final at `state`; `effects_hash` commits to the decoded effects.
-    Finalized { tx_id: ChainTxId, state: StateReference, execution_success: bool, fee_paid: Amount, effects_hash: Hash32 },
+    /// `l2_settlement` as for `Included`.
+    Finalized {
+        tx_id: ChainTxId,
+        state: StateReference,
+        execution_success: bool,
+        fee_paid: Amount,
+        effects_hash: Hash32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l2_settlement: Option<L2Settlement>,
+    },
     /// The block at `previous_state` holding `tx_id` was replaced.
     Reorged { tx_id: ChainTxId, previous_state: StateReference },
     /// Proven never to execute at `state`, for `reason`.

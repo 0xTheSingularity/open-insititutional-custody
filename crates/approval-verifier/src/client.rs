@@ -229,10 +229,10 @@ impl IndependentVerifier {
         if !destination_matches_registry {
             warnings.push(format!(
                 "DESTINATION MISMATCH: transaction pays {}, registry destination {} v{} is {}",
-                format_native_address(&profile.adapter_id, decoded.recipient().as_slice())?,
+                format_profile_address(profile, decoded.recipient().as_slice())?,
                 destination.destination_id,
                 destination.version,
-                format_native_address(&profile.adapter_id, destination.address.as_slice()).unwrap_or_else(|_| format!("0x{}", destination.address.to_hex())),
+                format_profile_address(profile, destination.address.as_slice()).unwrap_or_else(|_| format!("0x{}", destination.address.to_hex())),
             ));
         }
         // Nonstandard assets need no warning here: both pinned adapters refuse
@@ -261,7 +261,7 @@ impl IndependentVerifier {
                 amount_base_units: t.amount_base_units.to_string(),
                 destination_id: t.destination_id.clone(),
                 destination_version: t.destination_version,
-                destination_address_display: format_native_address(&profile.adapter_id, t.destination_address.as_slice())?,
+                destination_address_display: format_profile_address(profile, t.destination_address.as_slice())?,
                 max_native_fee_base_units: t.max_native_fee_base_units.to_string(),
                 maximum_successful_payments: t.maximum_successful_payments,
                 fillable: t.fillable.clone(),
@@ -280,7 +280,7 @@ impl IndependentVerifier {
             decimals: asset.decimals,
             amount_base_units: decoded.amount().to_string(),
             amount_display: format_amount(decoded.amount().0, asset.decimals),
-            recipient_address_display: format_native_address(&profile.adapter_id, decoded.recipient().as_slice())?,
+            recipient_address_display: format_profile_address(profile, decoded.recipient().as_slice())?,
             destination_id: destination.destination_id.clone(),
             destination_version: destination.version,
             destination_display_name: destination.display_name.clone(),

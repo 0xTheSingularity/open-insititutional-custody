@@ -123,7 +123,7 @@ pub fn chain_profile(network: BitcoinNetwork, versions: &[&str], mainnet_enabled
     if network == BitcoinNetwork::Regtest {
         trust.push(EvidenceTrustLevel::DevelopmentSimulator);
     }
-    Ok(ChainProfile {
+    Ok(ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked(format!("{}-v1", network.network_id())),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked(network.network_id()),

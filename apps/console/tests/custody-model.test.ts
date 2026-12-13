@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   balanceFor,
+  cancelledUnsigned,
   checkpointView,
   readCatalog,
   readIntentRecord,
@@ -442,6 +443,16 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
   assert.equal(liveApprovals(recorded, now), 2);
   assert.equal(needsApproval(recorded, "AWAITING_APPROVAL"), true);
   assert.equal(needsApproval(two, "SIGNING"), false, "after dispatch");
+  // A fee replacement awaiting approval is queued although the lifecycle
+  // still describes the earlier signed transaction.
+  const replacement = { ...two, superseded: [{}] };
+  assert.equal(needsApproval(replacement, "SUBMITTED"), true, "unsigned replacement");
+  assert.equal(needsApproval(replacement, "SUBMISSION_UNKNOWN"), true);
+  assert.equal(
+    needsApproval({ ...replacement, issuance: { signed: { signed: { chain_tx_id: "0x02" } } } }, "SUBMITTED"),
+    false,
+    "signed replacement",
+  );
   assert.equal(needsApproval({ ...two, dispatch: "dispatching" }, "AWAITING_APPROVAL"), false);
   assert.equal(needsApproval(withRules([]), "AWAITING_APPROVAL"), false, "no rule: denied, not queued");
   assert.equal(needsApproval(withRules([rule([], 0)]), "AWAITING_APPROVAL"), false, "no approvals required");
@@ -543,4 +554,19 @@ test("balanceFor finds a refused row by its own wallet, not another wallet on th
   assert.equal(balanceFor(status, { chain_wallet_id: "user", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "user");
   assert.equal(balanceFor(status, { chain_wallet_id: "ops", network_id: "solana-devnet" }, "sol")?.chain_wallet_id, "ops");
   assert.equal(balanceFor(status, { chain_wallet_id: "other", network_id: "solana-devnet" }, "sol"), undefined);
+});
+
+test("a cancel after signing stays in view: only an unsigned cancelled transfer is done", () => {
+  const base = {
+    dispatch: "cancelled",
+    issuance: null,
+    last_error: null,
+  } as unknown as Parameters<typeof cancelledUnsigned>[0];
+  assert.equal(cancelledUnsigned(base), true);
+  assert.equal(
+    cancelledUnsigned({ ...base, issuance: { signed: { signed: { chain_tx_id: "0x01" } } } }),
+    false,
+  );
+  assert.equal(cancelledUnsigned({ ...base, superseded: [{}] }), false);
+  assert.equal(cancelledUnsigned({ ...base, dispatch: "ready" }), false);
 });
