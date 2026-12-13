@@ -344,6 +344,10 @@ fn signs(a: &Cggmp24Secp256k1Provider, b: &Cggmp24Secp256k1Provider, key: &KeyDe
     }
     let Ok(sig) = a.aggregate(&session, &shares) else { return false };
     let bytes = sig.bytes.as_slice();
+    // A native EVM signature is exactly r ‖ s ‖ v.
+    if bytes.len() != 65 {
+        return false;
+    }
     let Ok(vk) = K256Key::from_sec1_bytes(key.public_key.bytes.as_slice()) else { return false };
     let Ok(s) = EcdsaSignature::from_slice(&bytes[..64]) else { return false };
     let Some(recid) = RecoveryId::from_byte(bytes[64]) else { return false };

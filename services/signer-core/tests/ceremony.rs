@@ -372,6 +372,12 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     let reopened = core(dir.path(), &world, &roster, &admins, 0, &members[0], "reopened");
     assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(new.clone())));
     assert_eq!(reopened.core.ceremony_status(&SigningSessionId::unchecked("never-ran")).unwrap_err().code, ErrorCode::NotFound);
+    // Its id stays taken after the sweep: another ceremony under it would
+    // replace the record that answers for the refresh.
+    let mut reused = open(&sol, "repair-reused", 2, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: pid(2) });
+    reused.ceremony_id = refresh.ceremony_id.clone();
+    assert_eq!(reopened.core.open_ceremony(reused).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(new.clone())));
     // An old share kept elsewhere (a removed signer's copy) does not combine
     // with a refreshed one: the refreshed peer refuses its commitment
     // (crates/crypto-provider-frost-ed25519/tests/refresh.rs shows that the

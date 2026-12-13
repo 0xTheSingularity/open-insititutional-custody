@@ -80,6 +80,12 @@ pub struct RecoveryCeremony {
     /// moved to another epoch, and for a stored proposal without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_epoch: Option<Epoch>,
+    /// The vaults with a wallet on the key when the change was proposed,
+    /// sorted. Optional in a request; the API sets it (and refuses another
+    /// set), so administrators sign it, and activation is rejected once a
+    /// wallet in another vault joined or left the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaults: Option<Vec<VaultId>>,
 }
 
 /// Opens the signer-core key ceremony an active recovery-ceremony proposal
@@ -103,13 +109,28 @@ pub trait CeremonyRunner: Send + Sync {
 
 impl CeremonyRunner for oic_service_signer_core::ipc::Client {
     fn open(&self, open: CeremonyOpen) -> OicResult<()> {
-        if self.ceremony_status(&open.ceremony_id).is_ok() {
+        // `Ok(true)`: the core knows the ceremony; `Ok(false)`: it does not;
+        // an error: it could not tell, which the caller retries rather than
+        // taking as a refusal.
+        let known = |id: &SigningSessionId| match self.ceremony_status(id) {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == ErrorCode::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        if known(&open.ceremony_id)? {
             return Ok(());
         }
-        // A concurrent activation of the same proposal may open it between
-        // the probe and this call; the core then refuses the repeated id.
+        // A concurrent activation of the same proposal, or a retry whose
+        // acknowledgement was lost, may have opened it between the probe and
+        // this call; the core then refuses the repeated id.
         let id = open.ceremony_id.clone();
-        self.open_ceremony(open).or_else(|e| if self.ceremony_status(&id).is_ok() { Ok(()) } else { Err(e) })
+        match self.open_ceremony(open) {
+            Ok(()) => Ok(()),
+            Err(e) => match known(&id)? {
+                true => Ok(()),
+                false => Err(e),
+            },
+        }
     }
 
     fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
@@ -448,9 +469,16 @@ impl<S: AuthorityStore> Api<S> {
         Ok(at_key_epoch(e.wallet, self.newest_epoch(e.key)?))
     }
 
-    /// `key`, or the newer epoch of it a key-enrollment proposal enrolled.
+    /// `key`, or the newer epoch of it a key-enrollment proposal enrolled:
+    /// the same key ID and group public key, since a refresh keeps both.
     pub(crate) fn newest_epoch(&self, key: KeyDescriptor) -> OicResult<KeyDescriptor> {
-        let newest = self.store.records::<EnrolledKey>("key")?.into_iter().flat_map(|e| std::iter::once(e.key).chain(e.users)).filter(|k| k.key_id == key.key_id).max_by_key(|k| k.key_epoch);
+        let newest = self
+            .store
+            .records::<EnrolledKey>("key")?
+            .into_iter()
+            .flat_map(|e| std::iter::once(e.key).chain(e.users))
+            .filter(|k| k.key_id == key.key_id && k.public_key == key.public_key)
+            .max_by_key(|k| k.key_epoch);
         Ok(newest.filter(|k| k.key_epoch > key.key_epoch).unwrap_or(key))
     }
 
@@ -600,6 +628,25 @@ impl<S: AuthorityStore> Api<S> {
             || ChainWalletId::new(wallet.chain_wallet_id.to_string()).is_none()
         {
             return Err(OicError::invalid_request("wallet must name this vault, its profile network, and a complete key descriptor with recovery metadata"));
+        }
+        // Serialized with proposal activation: a recovery ceremony checks
+        // the vaults on its key and opens under this lock, so a wallet that
+        // adds a vault lands before (and rejects it) or after the open.
+        let _serial = GOVERNANCE_WRITES.lock();
+        // A key ID names one group key: a refresh moves every wallet on it,
+        // so a wallet must not bind the ID to another public key.
+        let known = self
+            .catalog
+            .keys
+            .get(&key.key_id)
+            .cloned()
+            .into_iter()
+            .chain(self.store.records::<EnrolledKey>("key")?.into_iter().flat_map(|e| std::iter::once(e.key).chain(e.users)))
+            .chain(self.store.records::<EnrolledWallet>("wallet")?.into_iter().map(|e| e.key));
+        for other in known {
+            if other.key_id == key.key_id && other.public_key != key.public_key {
+                return Err(OicError::new(ErrorCode::Conflict, format!("key ID {} already names another public key", key.key_id)));
+            }
         }
         let adapter = self.catalog.adapters.get(&profile.adapter_id).ok_or_else(|| missing("adapter"))?;
         let (address, display) = adapter.derive_address(&key.public_key)?;
@@ -784,9 +831,10 @@ impl<S: AuthorityStore> Api<S> {
     /// The key must be enrolled, the new participants distinct and nonempty,
     /// the threshold between 1 and their count, and the reason and recovery
     /// profile nonblank. Changing who controls a key always widens. The
-    /// proposal records the enrolled key epoch as `key_epoch` (a request
-    /// naming another is `Conflict`); activation after the key moved to
-    /// another epoch is rejected.
+    /// proposal records the enrolled key epoch as `key_epoch` and the vaults
+    /// with a wallet on the key as `vaults` (a request naming others is
+    /// `Conflict`); activation after the key moved to another epoch, or
+    /// after a wallet in another vault joined or left the key, is rejected.
     pub fn propose_recovery_ceremony(&self, principal: &ApiCredential, mut ceremony: RecoveryCeremony) -> OicResult<ConfigurationProposal> {
         let vaults = self.key_vaults(&ceremony.key_id)?;
         for vault in &vaults {
@@ -796,7 +844,11 @@ impl<S: AuthorityStore> Api<S> {
         if ceremony.key_epoch.is_some_and(|e| e != key.key_epoch) {
             return Err(OicError::new(ErrorCode::Conflict, format!("key {} is enrolled at epoch {}", key.key_id, key.key_epoch.0)));
         }
+        if ceremony.vaults.as_ref().is_some_and(|v| *v != vaults) {
+            return Err(OicError::new(ErrorCode::Conflict, format!("the wallets on key {} are in vaults {vaults:?}", key.key_id)));
+        }
         ceremony.key_epoch = Some(key.key_epoch);
+        ceremony.vaults = Some(vaults.clone());
         let distinct: std::collections::BTreeSet<_> = ceremony.new_participants.iter().collect();
         if distinct.len() != ceremony.new_participants.len()
             || ceremony.new_threshold == 0
@@ -1249,6 +1301,13 @@ impl<S: AuthorityStore> Api<S> {
                 // the administrators approved.
                 if let Err(e) = check_bound_epoch(&key, ceremony) {
                     return Ok(ProposalState::Rejected { reason: e.detail });
+                }
+                // Under GOVERNANCE_WRITES, which wallet enrollment also takes:
+                // the ceremony opens only for the vaults the administrators
+                // and the proposer's `recover` scope covered.
+                let vaults = self.key_vaults(&ceremony.key_id)?;
+                if ceremony.vaults.as_ref() != Some(&vaults) {
+                    return Ok(ProposalState::Rejected { reason: format!("the wallets on key {} are now in vaults {vaults:?}, not those the proposal covered; propose again", ceremony.key_id) });
                 }
                 if let Some(runner) = &self.ceremonies {
                     let open = match recovery_ceremony_open(&proposal.proposal_id, &key, ceremony, now) {

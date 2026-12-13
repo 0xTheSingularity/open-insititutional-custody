@@ -307,7 +307,9 @@ under test):
   Until then the key signs nothing: its old shares are gone. A recovery
   proposal records the key epoch it was computed from (`key_epoch`, set by
   the API) and is rejected at activation once the key has moved on; one
-  stored before this field existed is rejected too. Each core records the result it derived per ceremony
+  stored before this field existed is rejected too. It also records the
+  vaults with a wallet on the key (`vaults`), and activation, serialized
+  with wallet enrollment, is rejected once that set changed. Each core records the result it derived per ceremony
   id (`ceremony_record_path`, under `<key_store>/ceremonies/`) before it
   reports it, so after the in-memory status is swept (deadline or restart)
   the core still answers `Complete` for that id while it holds that exact
@@ -387,7 +389,15 @@ in `services/node-runner/tests/topology.rs` (ignored; topology CI job).
        failed, or it crashed in between). Treat it as not moved in step 2
        and resume it in step 3; it counts as moved for step 4, so never
        discard on any member while one is in this state.
-     - *staged*: only `<epoch dir>.staged` exists.
+     - *installed, not published* (cggmp24): only `<epoch dir>.staged`
+       exists, but the member's durable epoch floor is already at the new
+       epoch (`Cggmp24Secp256k1Provider::installed_epoch_floor`, or the
+       floor file `<hex SHA-256 of key_id>.epoch` in its `FileKeyEpochFloor`
+       directory, which `oic-node` keeps beside the ledger witness). Its old
+       epoch no longer loads, so the staged copy is its only share. Treat it
+       as moved in steps 3 and 4.
+     - *staged*: only `<epoch dir>.staged` exists and the floor is below
+       the new epoch.
   2. On each member whose signer has not loaded the new epoch, wait until its own ceremony is no
      longer `Running` (it aborts at the deadline; `resume_refresh` returns
      `Conflict` until then). After a restart, load the old epoch with
@@ -395,10 +405,10 @@ in `services/node-runner/tests/topology.rs` (ignored; topology CI job).
      calling `with_ceremonies`, as `oic-node` does: its startup scan keeps
      deals frozen for a published newer epoch only when it can read the
      loaded key.
-  3. If any member moved or published, call
+  3. If any member moved, published, or installed without publishing, call
      `SignerCore::resume_refresh(key_id, epoch)` on every member whose signer
      has not loaded the new epoch (staged or published). It refuses (`UnsupportedCapability`) if per-user secret shares
-     exist, publishes and loads the staged share, erases the replaced epoch
+     exist, publishes and loads the staged share, erases every older epoch
      and journals `signer.refresh_resumed`. If it fails after publishing,
      calling it again finishes from the published copy. If the provider
      refuses the share itself (for example a same-group epoch loaded since
@@ -406,7 +416,9 @@ in `services/node-runner/tests/topology.rs` (ignored; topology CI job).
      back to staged, so step 4 can still discard it. Tests:
      `a33_refused_resume_leaves_the_share_staged`,
      `a33_refresh_core_that_misses_the_last_result_resumes`.
-  4. Only when every member has stopped and none moved or published, call
+  4. Only when every member has stopped and none moved, published, or
+     installed without publishing (check every member before the first
+     discard), call
      `SignerCore::discard_staged_refresh(key_id, epoch)` on each member to
      delete its staged share and lift its freeze. If it fails on the
      directory sync after deleting, call it again: it syncs and lifts the

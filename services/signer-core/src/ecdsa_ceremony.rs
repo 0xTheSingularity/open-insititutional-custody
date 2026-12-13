@@ -64,7 +64,7 @@
 //! `tests/ecdsa_ceremony.rs` (`--release -- --ignored`, in the CI job
 //! "ECDSA user-share acceptance").
 
-use crate::ceremony::{erase_stored_key, open_dealing, record_ceremony, seal_dealing, staged_key_dir, store_key, sync_dir, write_key_dir, CeremonyStatus};
+use crate::ceremony::{ceremony_record_path, erase_stored_key, open_dealing, record_ceremony, seal_dealing, staged_key_dir, store_key, sync_dir, write_key_dir, CeremonyStatus};
 use crate::{rejected, ceremony_key_paths, Outbound, SignerCore, State, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 use ed25519_dalek::VerifyingKey;
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
@@ -186,9 +186,6 @@ pub(crate) struct EcdsaCeremony {
     sent: BTreeMap<ParticipantId, u64>,
     derived: Option<CeremonyResult>,
     results: BTreeMap<ParticipantId, CeremonyResult>,
-    /// The epoch this core held when it joined; its stored copy is erased
-    /// once the new epoch is installed.
-    retired_epoch: Option<Epoch>,
     received: BTreeMap<(ParticipantId, u16, u64), Hash32>,
     status: CeremonyStatus,
     pub(crate) outbound: Vec<Outbound>,
@@ -342,6 +339,8 @@ impl SignerCore {
             }
         }
         if state.ecdsa_ceremonies.contains_key(&open.ceremony_id)
+            // A swept ceremony keeps its id through its durable record.
+            || ceremony_record_path(&keys.key_store, &open.ceremony_id).exists()
             || state.ecdsa_ceremonies.values().any(|other| other.open.ceremony.key_id == c.key_id && other.status == CeremonyStatus::Running)
             || ceremony_key_paths(&keys.key_store, &c.key_id, c.key_epoch).0.exists()
             || staged_key_dir(&keys.key_store, &c.key_id, c.key_epoch).exists()
@@ -391,7 +390,6 @@ impl SignerCore {
             sent: BTreeMap::new(),
             derived: None,
             results: BTreeMap::new(),
-            retired_epoch: held.as_ref().map(|h| h.descriptor.key_epoch),
             received: BTreeMap::new(),
             status: CeremonyStatus::Running,
             outbound: Vec::new(),
@@ -645,6 +643,12 @@ impl SignerCore {
     pub(crate) fn retry_ecdsa_starts(&self, ceremonies: &mut BTreeMap<SigningSessionId, EcdsaCeremony>) {
         let Some(keys) = &self.ecdsa_ceremonies else { return };
         for ceremony in ceremonies.values_mut().filter(|c| c.status == CeremonyStatus::Running && !c.started) {
+            // The sweep's clock reading may be stale by now: a ceremony whose
+            // deadline passed meanwhile is aborted, not started.
+            self.check_ecdsa_deadline(ceremony);
+            if ceremony.status != CeremonyStatus::Running {
+                continue;
+            }
             if self.try_start_ecdsa(keys, ceremony).is_err() {
                 self.abort_ecdsa_ceremony(keys, ceremony);
             }
@@ -688,7 +692,7 @@ impl SignerCore {
         let me = &self.signer.identity().participant_id;
         let descriptor = &result.descriptor;
         let sealed = keys.provider.install_refresh(&descriptor.key_id, descriptor.key_epoch)?;
-        self.store_installed(keys, descriptor, &sealed, ceremony.retired_epoch)?;
+        self.store_installed(keys, descriptor, &sealed)?;
         let action = match &ceremony.open.procedure {
             CeremonyProcedure::Repair { target, .. } if target == me => "signer.repair_completed",
             CeremonyProcedure::Repair { .. } => "signer.repair_helped",
@@ -706,9 +710,10 @@ impl SignerCore {
 
     /// Store an installed share under its epoch directory, load it and its
     /// registered users' keys into the signer (an exact reload in the
-    /// provider), erase the stored copy of
-    /// the epoch it retired and remove the staged copy.
-    fn store_installed(&self, keys: &EcdsaCeremonyKeys, descriptor: &KeyDescriptor, sealed: &Bytes, retired: Option<Epoch>) -> OicResult<()> {
+    /// provider), erase the stored copy of every older epoch (an earlier
+    /// erase may have stopped part way, so not only the one this ceremony
+    /// retired) and remove the staged copy.
+    fn store_installed(&self, keys: &EcdsaCeremonyKeys, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
         if !ceremony_key_paths(&keys.key_store, &descriptor.key_id, descriptor.key_epoch).0.exists() {
             store_key(&keys.key_store, descriptor, sealed)?;
         }
@@ -718,7 +723,7 @@ impl SignerCore {
         for root in keys.provider.registered_users(&descriptor.key_id) {
             self.signer.load_user_key(&descriptor.key_id, &oic_crypto_provider::UserKeyId::new(root, descriptor.scheme))?;
         }
-        if let Some(epoch) = retired.filter(|e| *e != descriptor.key_epoch) {
+        for epoch in older_stored_epochs(&keys.key_store, &descriptor.key_id, descriptor.key_epoch)? {
             erase_stored_key(&keys.key_store, &descriptor.key_id, epoch)?;
         }
         let staged = staged_key_dir(&keys.key_store, &descriptor.key_id, descriptor.key_epoch);
@@ -741,26 +746,11 @@ impl SignerCore {
             return Err(rejected(ErrorCode::Conflict));
         }
         let loaded = self.signer.loaded_key(key_id).map(|d| d.key_epoch);
-        // Every older epoch of the key still in the store, found by its
-        // published directory (`<hex key id>-<epoch>`), whether or not the
-        // current roster still lists it: an erase that stopped part way
-        // leaves the directory.
-        let prefix = format!("{}-", sha256(key_id.as_str().as_bytes()));
-        let older_stored = || -> OicResult<Vec<Epoch>> {
-            let mut epochs = Vec::new();
-            for entry in std::fs::read_dir(&keys.key_store).map_err(|_| rejected(ErrorCode::RecoveryRequired))? {
-                let name = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.file_name();
-                if let Some(epoch) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|e| e.parse::<u64>().ok()).filter(|e| *e < key_epoch.0) {
-                    epochs.push(Epoch(epoch));
-                }
-            }
-            Ok(epochs)
-        };
         if loaded == Some(key_epoch) {
             // Installed and loaded, but an earlier attempt failed to erase the
             // retired copies: finish that, and nothing else.
             let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
-            let retired = older_stored()?;
+            let retired = older_stored_epochs(&keys.key_store, key_id, key_epoch)?;
             if retired.is_empty() && !staged.exists() {
                 return Err(rejected(ErrorCode::NotFound));
             }
@@ -818,14 +808,10 @@ impl SignerCore {
             }
             keys.provider.install_refresh(key_id, key_epoch)?
         };
-        // A core resuming at start (`oic-node` after a stop between
-        // installing and publishing) has nothing loaded: it retires the
-        // newest older epoch still stored.
-        let retired = match loaded {
-            Some(epoch) => Some(epoch),
-            None => older_stored()?.into_iter().max(),
-        };
-        self.store_installed(keys, &descriptor, &sealed, retired)?;
+        // Erases every older epoch still stored, including on a core
+        // resuming at start (`oic-node` after a stop between installing and
+        // publishing), which has nothing loaded.
+        self.store_installed(keys, &descriptor, &sealed)?;
         let public = keys.provider.network_public(key_id)?;
         self.journal(
             "signer.refresh_resumed",
@@ -951,4 +937,20 @@ impl SignerCore {
             .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
         Ok(Outbound { to: node.node_id.clone(), channel: CEREMONY_CHANNEL, frame })
     }
+}
+
+/// Every epoch of `key_id` below `below` still in `key_store`, found by its
+/// published directory (`<hex key id>-<epoch>`), whether or not the current
+/// roster still lists it: an erase that stopped part way leaves the
+/// directory.
+fn older_stored_epochs(key_store: &Path, key_id: &KeyId, below: Epoch) -> OicResult<Vec<Epoch>> {
+    let prefix = format!("{}-", sha256(key_id.as_str().as_bytes()));
+    let mut epochs = Vec::new();
+    for entry in std::fs::read_dir(key_store).map_err(|_| rejected(ErrorCode::RecoveryRequired))? {
+        let name = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.file_name();
+        if let Some(epoch) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|e| e.parse::<u64>().ok()).filter(|e| *e < below.0) {
+            epochs.push(Epoch(epoch));
+        }
+    }
+    Ok(epochs)
 }

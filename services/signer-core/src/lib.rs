@@ -630,8 +630,9 @@ impl SignerCore {
     /// force at `activates_at` (`signer.enrollment_advanced`). Scheduled
     /// changes live in memory, so keep the enrollment where the next start
     /// reads its trust roots too. Returns where the enrollment stands. If
-    /// the signer errs after the enrollment took effect (its pending-change
-    /// store write failed), the core halts and returns `RecoveryRequired`.
+    /// the signer errs after the enrollment took effect or was scheduled
+    /// (its pending-change store write failed), the core halts and returns
+    /// `RecoveryRequired`.
     pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<oic_signer::TrustChangeState> {
         // Held until the journal entry is written: the outbound sweep, which
         // activates scheduled changes, takes this lock too, so it cannot
@@ -641,18 +642,24 @@ impl SignerCore {
             return Err(rejected(ErrorCode::NodeHalted));
         }
         let proposed = enrollment.clone();
+        let proposed_hash = oic_signer::TrustChange::MaterialEnrollment(proposed.clone()).hash()?;
         let outcome = match self.signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(enrollment), self.clock.now()) {
             Ok(outcome) => outcome,
-            // The signer can put the enrollment in force and then fail to
-            // write its pending-change store: the change is then in force
-            // but unjournaled, so halt as for a failed journal write.
-            Err(e) if self.signer.material_enrollment().as_ref() == Some(&proposed) => {
+            // The signer can put the enrollment in force, or schedule it, and
+            // then fail to write its pending-change store: the change is then
+            // in force, or will be, unjournaled, so halt as for a failed
+            // journal write. The sweep of a halted core activates nothing.
+            Err(e)
+                if self.signer.material_enrollment().as_ref() == Some(&proposed)
+                    || self.signer.scheduled_trust_changes().iter().any(|s| s.hash == proposed_hash) =>
+            {
                 state.halt.halted = true;
-                let epoch = proposed.enrollment_epoch.0;
-                let hash = oic_signer::TrustChange::MaterialEnrollment(proposed).hash()?;
                 return Err(OicError::new(
                     ErrorCode::RecoveryRequired,
-                    format!("material enrollment {hash} at epoch {epoch} took effect but the signer then failed ({:?}) before signer.enrollment_advanced was journaled; the core halted", e.code),
+                    format!(
+                        "material enrollment {proposed_hash} at epoch {} took effect or was scheduled, but the signer then failed ({:?}) before it was journaled; the core halted",
+                        proposed.enrollment_epoch.0, e.code
+                    ),
                 ));
             }
             Err(e) => return Err(e),

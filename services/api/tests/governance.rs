@@ -422,6 +422,12 @@ async fn enrolled_wallet_is_inactive_until_its_proposal_activates() {
     let (status, error) = call(&app, "POST", "/v1/vaults/vault-1/wallets", "admin", Some(json!({ "wallet": wrong, "key": c.key }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "an address the adapter does not derive from the key: {error}");
 
+    // A key ID names one group key: a wallet cannot bind it to another.
+    let mut other_key = c.key.clone();
+    other_key.public_key.bytes = Bytes(vec![2; 33]);
+    let (status, error) = call(&app, "POST", "/v1/vaults/vault-1/wallets", "admin", Some(json!({ "wallet": wallet, "key": other_key }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
     let (status, proposal) = call(&app, "POST", &format!("/v1/vaults/{}/wallets", vault_id()), "admin", Some(json!({ "wallet": wallet, "key": c.key }))).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
     assert_eq!(proposal["diff"]["direction"], "widening");
@@ -719,6 +725,7 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
         reason: "lost disk".into(),
         replaced: Some(target),
         key_epoch: Some(key.key_epoch),
+        vaults: None,
     };
     for (backend, epoch) in [("frost-ed25519", key.key_epoch), ("cggmp24-secp256k1", Epoch(key.key_epoch.0 + 1))] {
         let key = KeyDescriptor { backend_id: backend.into(), ..key.clone() };
@@ -1138,6 +1145,51 @@ fn with_admin4(r: &oic_signer::AdminRoster, quorum: u8) -> oic_signer::AdminRost
     next.admin_keys.push((admin4().0, admin4().1.verifying_key()));
     next.admin_quorum = quorum;
     next
+}
+
+/// CodeRabbit finding on PR #115: a recovery proposal records the vaults
+/// with a wallet on its key, and activation is rejected once a wallet in
+/// another vault joined the key, so the ceremony never opens for a vault
+/// the proposer's `recover` scope and the administrators did not cover.
+///
+/// Verify: `cargo test -p oic-service-api --test governance recovery_rejects_a_vault`
+#[tokio::test]
+async fn recovery_rejects_a_vault_added_after_the_proposal() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let mut p = policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
+    p.privilege_expansion_delay_seconds = DELAY;
+    world.authority.set_policy(&world.sign_policy(p)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(Ceremonies::default());
+    let api = api_with(&world, c, &dir.path().join("api.sqlite"), false, Some(runner.clone()));
+    let app = router(api.clone());
+    let key = &c.key;
+    let rotation = json!({
+        "key_id": key.key_id, "kind": "rotation", "new_participants": key.participants,
+        "new_threshold": key.threshold, "recovery_profile": key.recovery_profile, "reason": "scheduled rotation",
+    });
+    let (status, ceremony) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover-all", Some(rotation)).await;
+    assert_eq!(status, StatusCode::OK, "{ceremony}");
+    assert_eq!(ceremony["change"]["recovery_ceremony"]["ceremony"]["vaults"], json!([vault_id()]), "{ceremony}");
+    admin_approves(&app, &world, &ceremony, 0).await;
+    admin_approves(&app, &world, &ceremony, 1).await;
+
+    // A wallet on the key in a vault the proposal did not cover.
+    let other = Vault { vault_id: VaultId::unchecked("vault-3"), ..vault() };
+    api.provision_vault(&CredentialId::unchecked("api-admin"), &other.vault_id).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/vaults", "admin", Some(serde_json::to_value(&other).unwrap())).await.0, StatusCode::OK);
+    let wallet = ChainWallet { chain_wallet_id: ChainWalletId::unchecked("wallet-vault-3"), vault_id: other.vault_id.clone(), ..c.wallet.clone() };
+    let (status, enrolled) = call(&app, "POST", "/v1/vaults/vault-3/wallets", "admin", Some(json!({ "wallet": wallet, "key": key }))).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+
+    world.clock.advance(DELAY);
+    let id = ceremony["proposal_id"].as_str().unwrap();
+    let (_, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{id}/activate"), "admin", None).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert!(done["state"]["rejected"]["reason"].as_str().is_some_and(|r| r.contains("vault-3")), "{done}");
+    assert!(runner.opened.lock().is_empty(), "no ceremony opened");
 }
 
 /// CodeRabbit finding on PR #115: a key enrollment from a recovery

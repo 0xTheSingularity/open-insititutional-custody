@@ -979,7 +979,9 @@ impl Cggmp24Secp256k1Provider {
 
     /// [`Self::install`] for a fresh key ceremony: also refuses
     /// (`ResourceConflict`) when this instance loaded any share for the key
-    /// ID since the ceremony started, so the new key never replaces it.
+    /// ID since the ceremony started, or the durable floor already records
+    /// it (another instance on the same floor loaded or created it), so the
+    /// new key never replaces another.
     fn install_fresh(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
         self.check_share(descriptor, &share)?;
         let material = share_material(&share)?;
@@ -987,7 +989,12 @@ impl Cggmp24Secp256k1Provider {
         if floors.contains_key(&descriptor.key_id) {
             return Err(OicError::resource_conflict(format!("key {} was loaded on this instance while its key ceremony ran; a new key needs a new key ID", descriptor.key_id)));
         }
-        self.advance_durable_floor(descriptor)?;
+        // Another instance on the same durable floor may have loaded the
+        // key ID meanwhile: claiming it refuses any existing floor in the
+        // same locked step as the write.
+        if let Some(store) = &self.epoch_floor {
+            store.claim(&descriptor.key_id, descriptor.key_epoch)?;
+        }
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())
     }

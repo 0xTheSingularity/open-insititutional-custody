@@ -304,14 +304,25 @@ pub fn ceremony_record_path(key_store: &Path, ceremony_id: &SigningSessionId) ->
 }
 
 /// Durably record `result` as ceremony `ceremony_id`'s (see [`ceremony_record_path`]).
+/// Refuses (`Conflict`) to replace a record holding another result; the
+/// same result again is rewritten, so a retry after a failed write works.
 pub(crate) fn record_ceremony(key_store: &Path, ceremony_id: &SigningSessionId, result: &CeremonyResult) -> OicResult<()> {
     let path = ceremony_record_path(key_store, ceremony_id);
     let dir = path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
     if !dir.exists() {
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
-        sync_dir(key_store)?;
     }
-    write_private(&path, &canonical_bytes(result)?)
+    // Every time, not only after creating `ceremonies/`: a retry after a
+    // failed sync must make its entry durable before the record counts.
+    sync_dir(key_store)?;
+    let bytes = canonical_bytes(result)?;
+    match std::fs::read(&path) {
+        Ok(existing) if existing != bytes => return Err(rejected(ErrorCode::Conflict)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(rejected(ErrorCode::RecoveryRequired)),
+    }
+    write_private(&path, &bytes)
 }
 
 /// The descriptor ceremony `ceremony_id` produced, from its record, if
@@ -858,6 +869,8 @@ impl SignerCore {
         // A repair helper holds the stored key; everyone else must not.
         let helper = matches!(&open.procedure, CeremonyProcedure::Repair { helpers, .. } if helpers.contains(&me));
         if state.ceremonies.contains_key(&open.ceremony_id)
+            // A swept ceremony keeps its id through its durable record.
+            || ceremony_record_path(&keys.key_store, &open.ceremony_id).exists()
             || state.ceremonies.values().any(|other| other.open.ceremony.key_id == c.key_id && other.status == CeremonyStatus::Running)
             || (!helper && ceremony_key_paths(&keys.key_store, &c.key_id, c.key_epoch).0.exists())
             || staged_key_dir(&keys.key_store, &c.key_id, c.key_epoch).exists()
