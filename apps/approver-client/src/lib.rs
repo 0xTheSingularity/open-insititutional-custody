@@ -659,12 +659,23 @@ impl Client {
                 && g.policy_epoch == body.policy_epoch
                 && g.scope == body.scope
         });
+        // A replacement or cancellation is a new candidate (RFC 0001 §9.4):
+        // the authority lets this exact grant take the place of the
+        // credential's grant for an earlier revision, so it is not a repeat.
+        let supersedes = own.is_some_and(|record| match (&record.grant.body.scope, &body.scope) {
+            (
+                GrantScope::ExactCandidate { candidate_id: old_id, candidate_revision: old_rev, .. },
+                GrantScope::ExactCandidate { candidate_id, candidate_revision, .. },
+            ) => candidate_revision > old_rev && candidate_id != old_id,
+            (GrantScope::BoundedDirectTransfer { .. }, GrantScope::ExactCandidate { candidate_revision, .. }) => *candidate_revision > 1,
+            _ => false,
+        });
         if body.approver_credential_id == package.intent.proposer_credential_id
             || ordered
                 .credentials
                 .get(&package.intent.proposer_credential_id)
                 .is_some_and(|r| r.person_id == credential.person_id)
-            || (own.is_some() && !recorded)
+            || (own.is_some() && !recorded && !supersedes)
         {
             return Err(OicError::policy_denied(
                 "self-approval or repeated credential approval",
