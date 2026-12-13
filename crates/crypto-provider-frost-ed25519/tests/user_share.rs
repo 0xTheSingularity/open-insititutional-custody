@@ -56,6 +56,7 @@ fn ceremony(names: &[&str], t: u16, epoch: u64) -> KeygenCeremony {
 fn provider(name: &str, seed: u64) -> FrostEd25519Provider {
     let p = FrostEd25519Provider::new(pid(name), [9; 32], Box::new(rng(seed))).unwrap();
     p.set_identity_key([seed as u8; 32]);
+    IDENTITIES.with(|m| m.borrow_mut().insert(p.participant().clone(), p.identity_public_key().unwrap()));
     p
 }
 
@@ -95,8 +96,17 @@ fn enroll(vs: &[&FrostEd25519Provider], key: &UserShareKey) -> UserKeyView {
     views[0].clone()
 }
 
+thread_local! {
+    /// Identity public keys of every validator this test (thread) built, for the user signer.
+    static IDENTITIES: std::cell::RefCell<BTreeMap<ParticipantId, [u8; 32]>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn validator_identities() -> BTreeMap<ParticipantId, [u8; 32]> {
+    IDENTITIES.with(|m| m.borrow().clone())
+}
+
 fn signer(key: UserShareKey, view: &UserKeyView, seed: u64) -> FrostEd25519UserSigner {
-    FrostEd25519UserSigner::new(key, view.clone(), Box::new(rng(seed))).unwrap()
+    FrostEd25519UserSigner::new(key, view.clone(), Box::new(rng(seed))).unwrap().with_validator_identities(&validator_identities()).unwrap()
 }
 
 fn slot(nonce: u64) -> NativeNonceSlot {
@@ -360,9 +370,22 @@ fn a_bad_share_in_a_user_session_names_exactly_its_sender() {
         Bytes((x + Scalar::ONE).to_bytes().to_vec())
     };
 
+    // A validator cheats with its own identity key: it signs the corrupted
+    // share, so the blame is proven. The user's share is plain by design.
+    let resign = |who: &ParticipantId, tweaked: Bytes| {
+        let index = who.as_str()[1..].parse::<u8>().unwrap() - 1;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[100 + index; 32]);
+        let header = signed_share::ShareHeader { session_id: &session, key_id: &net(), key_epoch: Epoch(1), from: who };
+        signed_share::sign_share(&key, &header, tweaked.as_slice()).unwrap()
+    };
+    let open = |who: &ParticipantId, signed: &Bytes| {
+        let index = who.as_str()[1..].parse::<u8>().unwrap() - 1;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[100 + index; 32]).verifying_key();
+        signed_share::open_signed_share(&key, &signed_share::ShareHeader { session_id: &session, key_id: &net(), key_epoch: Epoch(1), from: who }, signed.as_slice()).unwrap()
+    };
     for cheater in [1usize, 3] {
         let mut shares = honest.clone();
-        shares[cheater].1 = tweak(&shares[cheater].1);
+        shares[cheater].1 = if cheater == 3 { tweak(&shares[cheater].1) } else { resign(&names[cheater], tweak(&open(&names[cheater], &shares[cheater].1))) };
         let at_validator = vs[0].aggregate(&session, &shares).unwrap_err();
         let at_user = user.aggregate(&session, &shares).unwrap_err();
         for e in [at_validator, at_user] {
@@ -491,6 +514,66 @@ fn user_alone_cannot_sign() {
     };
     let err = user.aggregate(&session, &[(user.participant().clone(), share)]).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
+}
+
+/// Gap 0001-15 item 4b: a relayer cannot frame an honest validator. A share
+/// moved to another label, altered in transit, re-signed by someone else,
+/// or stripped of its signature is refused without naming anyone.
+#[test]
+fn a_relayer_cannot_frame_a_validator_with_a_share_it_did_not_send() {
+    let (vs, _dkg) = network(5, 3);
+    let all: Vec<&FrostEd25519Provider> = vs.iter().collect();
+    let view = enroll(&all, &prf_key(1));
+    let user = signer(prf_key(1), &view, 1);
+    let chosen: Vec<&FrostEd25519Provider> = vs[..3].iter().collect();
+    let mut ledgers = Ledgers::new();
+    let session = SigningSessionId::unchecked("s-frame");
+    let p = party(&slot(1));
+    let round1 = start(&chosen, Some(&user), &session, b"frame", &p, &mut ledgers, None).unwrap();
+    let (honest, _) = collect_shares(&chosen, Some(&user), &session, b"frame", &mut ledgers, &round1).unwrap();
+    assert!(honest[..3].iter().all(|(_, b)| signed_share::is_signed_share(b.as_slice())), "validators sign their shares");
+    assert!(!signed_share::is_signed_share(honest[3].1.as_slice()), "the user party has no identity key");
+
+    let refuse = |shares: &[(ParticipantId, Bytes)], what: &str| {
+        for e in [vs[0].aggregate(&session, shares).unwrap_err(), user.aggregate(&session, shares).unwrap_err()] {
+            assert_eq!(e.code, ErrorCode::InvalidSignature, "{what}: {}", e.detail);
+            assert!(e.culprits.is_empty(), "{what}: nobody is named for bytes that prove no sender");
+        }
+    };
+    // 1. v2's share relabelled as v3's (and the reverse).
+    let mut swapped = honest.clone();
+    swapped[1].1 = honest[2].1.clone();
+    refuse(&swapped, "swapped labels");
+    // 2. One bit flipped in v2's signed share.
+    let mut flipped = honest.clone();
+    let mut bytes = flipped[1].1.as_slice().to_vec();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    flipped[1].1 = Bytes(bytes);
+    refuse(&flipped, "flipped bit");
+    // 3. v2's slot filled with a plain (unsigned) share.
+    let mut plain = honest.clone();
+    plain[1].1 = Bytes(vec![0; 32]);
+    let e = vs[0].aggregate(&session, &plain).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidRequest, "{}", e.detail);
+    assert!(e.culprits.is_empty());
+    // 4. A bad share signed with someone else's key under v2's label.
+    let impostor = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let mut forged = honest.clone();
+    let header = signed_share::ShareHeader { session_id: &session, key_id: &net(), key_epoch: Epoch(1), from: &honest[1].0 };
+    forged[1].1 = signed_share::sign_share(&impostor, &header, &[0; 32]).unwrap();
+    refuse(&forged, "forged signature");
+    // 5. A signed share replayed from another session does not verify here.
+    let other = SigningSessionId::unchecked("s-other");
+    let key = ed25519_dalek::SigningKey::from_bytes(&[101; 32]);
+    let header = signed_share::ShareHeader { session_id: &other, key_id: &net(), key_epoch: Epoch(1), from: &honest[1].0 };
+    let mut replayed = honest.clone();
+    replayed[1].1 = signed_share::sign_share(&key, &header, &[0; 32]).unwrap();
+    refuse(&replayed, "replayed from another session");
+    // The untouched shares still aggregate on both sides.
+    let sig = vs[0].aggregate(&session, &honest).unwrap();
+    assert_eq!(user.aggregate(&session, &honest).unwrap(), sig);
+    assert!(dalek_verify(view.address_key.as_slice(), b"frame", &sig));
 }
 
 #[test]

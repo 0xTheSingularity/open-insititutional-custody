@@ -15,6 +15,8 @@
 pub mod refresh;
 #[path = "seal.rs"]
 mod seal;
+#[path = "signed_share.rs"]
+pub mod signed_share;
 #[path = "user_share.rs"]
 pub mod user_share;
 #[path = "user_state.rs"]
@@ -745,8 +747,11 @@ pub fn run_dkg(providers: &[&FrostProvider], ceremony: &KeygenCeremony) -> OicRe
 /// [`ErrorCode::MisbehavingParticipant`] with [`OicError::culprits`] naming
 /// every participant whose share is undecodable or fails, not only the
 /// first one frost reports. The attribution trusts the `(participant,
-/// share)` labels: the caller must take each share from that participant's
-/// authenticated channel. Not audited; never use with real funds.
+/// share)` labels: `aggregate` has already checked each validator's
+/// identity signature on its share (see [`signed_share`]), so the label is
+/// proven when the instance has an identity key; otherwise the caller must
+/// take each share from that participant's authenticated channel. Not
+/// audited; never use with real funds.
 pub(crate) fn aggregate_attributed(
     pkg: &SigningPackage,
     ids: &BTreeMap<ParticipantId, Identifier>,
@@ -1104,7 +1109,16 @@ impl CryptoProvider for FrostProvider {
                     Ok(share) => {
                         s.signing_package = Some(pkg);
                         s.state = SessionState::ShareReleased;
-                        Ok(ProtocolStep::Share(Bytes(share.serialize())))
+                        // With an identity key the share leaves signed, so the
+                        // aggregator can prove who sent it (signed_share).
+                        let bytes = share.serialize();
+                        match self.identity.lock().as_ref() {
+                            Some(identity) => {
+                                let header = signed_share::ShareHeader { session_id, key_id: &s.key_id, key_epoch: s.key_epoch, from: &self.participant };
+                                signed_share::sign_share(identity, &header, &bytes).map(ProtocolStep::Share)
+                            }
+                            None => Ok(ProtocolStep::Share(Bytes(bytes))),
+                        }
                     }
                     Err(e) => {
                         s.abort(e.detail.clone());
@@ -1129,24 +1143,25 @@ impl CryptoProvider for FrostProvider {
     /// culprits. FROST is not robust: sign again in a new session without
     /// them.
     fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
-        let (pkg, ids, key_id, message) = {
+        let (pkg, ids, key_id, message, shares) = {
             let sessions = self.sessions.lock();
             let s = sessions.get(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
             let pkg = s
                 .signing_package
                 .clone()
                 .ok_or_else(|| OicError::invalid_request("this instance holds no signing package for the session (it has not signed it)"))?;
+            let shares = self.open_shares(session_id, s, shares)?;
             if let Some(ctx) = &s.user {
-                return user_share::aggregate_adhoc(&pkg, &s.ids, &ctx.adhoc.public, &ctx.address_key, s.payload.message_or_digest.as_slice(), shares);
+                return user_share::aggregate_adhoc(&pkg, &s.ids, &ctx.adhoc.public, &ctx.address_key, s.payload.message_or_digest.as_slice(), &shares);
             }
-            (pkg, s.ids.clone(), s.key_id.clone(), s.payload.message_or_digest.clone())
+            (pkg, s.ids.clone(), s.key_id.clone(), s.payload.message_or_digest.clone(), shares)
         };
         let (pkp, public_key) = {
             let keys = self.keys.lock();
             let k = keys.get(&key_id).ok_or_else(|| not_found(format!("key {key_id} not loaded")))?;
             (k.public_key_package.clone(), k.descriptor.public_key.clone())
         };
-        let sig = aggregate_attributed(&pkg, &ids, &pkp, shares)?;
+        let sig = aggregate_attributed(&pkg, &ids, &pkp, &shares)?;
         let bytes = sig.serialize().map_err(|e| frost_err("signature", e))?;
         let out = SignatureBytes { scheme: suite::SCHEME, bytes: Bytes(bytes) };
         native_verify(&public_key, message.as_slice(), &out)?;

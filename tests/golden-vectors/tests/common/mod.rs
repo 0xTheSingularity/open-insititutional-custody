@@ -1765,3 +1765,60 @@ pub fn build_super_wallet_vectors() -> BTreeMap<String, Vec<SuperWalletVector>> 
         .collect();
     BTreeMap::from([("super-wallet.json".to_string(), vectors)])
 }
+
+/// Identity-signed FROST share vectors (`vectors/frost-signed-share.json`).
+pub fn build_signed_share_vectors() -> BTreeMap<String, Vec<SignedShareVector>> {
+    use oic_crypto_provider_frost_ed25519::signed_share::{sign_share, ShareHeader, SHARE_SIGNATURE_DOMAIN};
+    let cases: [(&str, u8, &str, &str, u64, &str, [u8; 32]); 2] = [
+        ("alice-session-1", 0x42, "session-0001", "frost-key-1", 1, "alice", [7; 32]),
+        ("bob-epoch-2", 0x43, "session-0002", "frost-key-1", 2, "bob", (0u8..32).collect::<Vec<_>>().try_into().unwrap()),
+    ];
+    let vectors = cases
+        .into_iter()
+        .map(|(name, seed, session, key, epoch, from, share)| {
+            let identity = SigningKey::from_bytes(&[seed; 32]);
+            let (session_id, key_id, from) = (SigningSessionId::unchecked(session), KeyId::unchecked(key), ParticipantId::unchecked(from));
+            let header = ShareHeader { session_id: &session_id, key_id: &key_id, key_epoch: Epoch(epoch), from: &from };
+            let envelope = sign_share(&identity, &header, &share).unwrap();
+            let statement = {
+                #[derive(serde::Serialize)]
+                struct Statement<'a> {
+                    backend_id: &'a str,
+                    session_id: &'a SigningSessionId,
+                    key_id: &'a KeyId,
+                    key_epoch: Epoch,
+                    from: &'a ParticipantId,
+                    to: Option<&'a ParticipantId>,
+                    round: u16,
+                    message_hash: Hash32,
+                }
+                oic_canonical_encoding::domain_hash(
+                    SHARE_SIGNATURE_DOMAIN,
+                    &Statement { backend_id: oic_crypto_provider_frost_ed25519::BACKEND_ID, session_id: &session_id, key_id: &key_id, key_epoch: Epoch(epoch), from: &from, to: None, round: 2, message_hash: oic_canonical_encoding::sha256(&share) },
+                )
+                .unwrap()
+            };
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                #[allow(dead_code)]
+                message: Bytes,
+                signature: Bytes,
+            }
+            let parsed: Envelope = oic_canonical_encoding::from_canonical_bytes(envelope.as_slice()).unwrap();
+            SignedShareVector {
+                name: name.into(),
+                backend_id: oic_crypto_provider_frost_ed25519::BACKEND_ID.into(),
+                identity_public_key_hex: hex::encode(identity.verifying_key().to_bytes()),
+                session_id: session.into(),
+                key_id: key.into(),
+                key_epoch: epoch,
+                from: from.as_str().into(),
+                share_hex: hex::encode(share),
+                statement_hex: hex::encode(statement.as_ref()),
+                signature_hex: hex::encode(parsed.signature.as_slice()),
+                envelope_hex: hex::encode(envelope.as_slice()),
+            }
+        })
+        .collect();
+    BTreeMap::from([("frost-signed-share.json".to_string(), vectors)])
+}

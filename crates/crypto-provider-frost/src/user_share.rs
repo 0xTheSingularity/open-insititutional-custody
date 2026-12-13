@@ -1669,6 +1669,8 @@ pub struct FrostUserSigner {
     key: UserShareKey,
     view: UserKeyView,
     passkey: Option<PasskeyApprover>,
+    /// Validators' identity keys, to check their signed shares in `aggregate`.
+    validators: BTreeMap<ParticipantId, ed25519_dalek::VerifyingKey>,
     rng: Mutex<Box<dyn CryptoRngCore + Send>>,
     sessions: Mutex<BTreeMap<SigningSessionId, UserSession>>,
 }
@@ -1679,13 +1681,28 @@ impl FrostUserSigner {
         if key.user_point().as_slice() != view.user_point.as_slice() {
             return Err(OicError::scope("this share is not the registered user share"));
         }
-        Ok(FrostUserSigner { participant: user_participant_id(&view.root_id), key, view, passkey: None, rng: Mutex::new(rng), sessions: Mutex::new(BTreeMap::new()) })
+        Ok(FrostUserSigner { participant: user_participant_id(&view.root_id), key, view, passkey: None, validators: BTreeMap::new(), rng: Mutex::new(rng), sessions: Mutex::new(BTreeMap::new()) })
     }
 
     /// Require a verified passkey assertion for every session.
     pub fn with_passkey(mut self, approver: PasskeyApprover) -> Self {
         self.passkey = Some(approver);
         self
+    }
+
+    /// Give the validators' Ed25519 identity public keys (the roster's, the
+    /// ones passed to `set_peer_identity`). [`FrostUserSigner::aggregate`]
+    /// then checks that each validator's share carries its identity
+    /// signature for this session, so a bad share is proven against its
+    /// sender (see [`crate::signed_share`]). Without them `aggregate` refuses
+    /// signed shares, which every validator with an identity key releases.
+    /// Refuses (`InvalidRequest`) a malformed key.
+    pub fn with_validator_identities(mut self, identities: &BTreeMap<ParticipantId, [u8; 32]>) -> OicResult<Self> {
+        for (p, key) in identities {
+            let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| OicError::invalid_request(format!("invalid identity public key for {p}")))?;
+            self.validators.insert(p.clone(), key);
+        }
+        Ok(self)
     }
 
     /// `sw-user:<root hex>`.
@@ -1891,7 +1908,13 @@ impl FrostUserSigner {
         let sessions = self.sessions.lock();
         let s = sessions.get(session_id).ok_or_else(|| not_found(format!("unknown session {session_id}")))?;
         let pkg = s.package.as_ref().ok_or_else(|| OicError::invalid_request("the user has not signed this session"))?;
-        aggregate_adhoc(pkg, &s.adhoc.ids, &s.adhoc.public, &self.view.address_public_key(), s.message.as_slice(), shares)
+        let shares = if self.validators.is_empty() {
+            crate::signed_share::refuse_signed(shares)?;
+            shares.to_vec()
+        } else {
+            crate::signed_share::open_all(session_id, &self.view.network_key_id, self.view.key_epoch, shares, |p| *p == self.participant, |p| self.validators.get(p).copied())?
+        };
+        aggregate_adhoc(pkg, &s.adhoc.ids, &s.adhoc.public, &self.view.address_public_key(), s.message.as_slice(), &shares)
     }
 }
 
@@ -2354,6 +2377,29 @@ impl FrostProvider {
         let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key).map_err(|_| OicError::invalid_request("invalid identity public key"))?;
         self.peer_identities.lock().insert(participant.clone(), key);
         Ok(())
+    }
+
+    /// Open the signature shares given to `aggregate` for one session (see
+    /// [`crate::signed_share`]). With an identity key set, every validator's
+    /// share must carry that validator's identity signature for this session
+    /// (the user party's share is plain by design); otherwise shares must be
+    /// plain. A share that fails the check is refused without a culprit.
+    pub(crate) fn open_shares(&self, session_id: &SigningSessionId, s: &crate::Session, shares: &[(ParticipantId, Bytes)]) -> OicResult<Vec<(ParticipantId, Bytes)>> {
+        let identity = self.identity.lock();
+        let Some(own) = identity.as_ref() else {
+            crate::signed_share::refuse_signed(shares)?;
+            return Ok(shares.to_vec());
+        };
+        let own = own.verifying_key();
+        let peers = self.peer_identities.lock();
+        crate::signed_share::open_all(
+            session_id,
+            &s.key_id,
+            s.key_epoch,
+            shares,
+            |p| s.user.is_some() && is_user_participant(p),
+            |p| if *p == self.participant { Some(own) } else { peers.get(p).copied() },
+        )
     }
 
     /// Serialized FROST `PublicKeyPackage` of a loaded network key (public).
