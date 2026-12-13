@@ -2852,7 +2852,8 @@ function SignerRosterCard() {
       </CardHeader>
       <CardContent className="space-y-4">
         {roster.error && <Problem title="Signer roster unavailable">{roster.error}</Problem>}
-        {roster.data && (
+        {/* A failed refresh keeps the last roster; its halts may be stale, so none is shown. */}
+        {roster.data && !roster.error && (
           <>
             <Notice title="Deployment">{roster.data.deployment}</Notice>
             <div className="flex flex-wrap gap-2">
@@ -3158,6 +3159,9 @@ const credentialStates: Record<CredentialView["state"], { label: string; tone: s
   revoked: { label: "Revoked", tone: tone.danger },
   rejected: { label: "Rejected", tone: tone.danger },
 };
+/** The custody proposal still waiting for admin signatures on this row: its revocation, or its own enrollment. */
+const reopenable = (c: CredentialView) =>
+  c.state === "active" ? c.revocation_proposal_id : c.state === "pending_approval" && c.source === "governed" ? c.proposal_id : null;
 const serviceScopes = ["read", "propose", "submit", "broadcast", "approve", "audit", "reconcile"] as const;
 
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -3193,7 +3197,9 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
         // Only a reply that says no is a refusal; an unreadable success
         // (outcome unknown) may have created the proposal, so the token stays.
         const refused = e instanceof CustodyRequestError && !e.outcomeUnknown && e.status !== null && e.status >= 400 && e.status < 500;
-        setIssued({ ...pending, status: refused ? "refused" : "uncertain" });
+        // A refused retry says nothing about the first attempt, which may
+        // have created the proposal: the token stays until that is known.
+        setIssued({ ...pending, status: refused && pending.status !== "uncertain" ? "refused" : "uncertain" });
         if (refused) throw e;
         throw new Error(`The proposal for ${pending.id} was not confirmed. Retry proposal sends the same request and cannot create a second credential.`);
       }
@@ -3246,7 +3252,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                     {/* The custody proposal stays pending after its console
                         change expired or was rejected; this opens a new
                         console quorum for it (an open one is reused). */}
-                    {author && c.revocation_proposal_id && c.state === "active" && (
+                    {author && reopenable(c) && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         Not on Pending changes because its approval expired or was rejected?
                         <Button
@@ -3255,9 +3261,9 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                           disabled={action.busy}
                           onClick={() =>
                             void action.run(async () => {
-                              await custodyRequest(`configuration-proposals/${encodeURIComponent(c.revocation_proposal_id!)}/reopen`, { method: "POST" });
+                              await custodyRequest(`configuration-proposals/${encodeURIComponent(reopenable(c)!)}/reopen`, { method: "POST" });
                               rows.reload();
-                              return `Revocation of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
+                              return `${c.state === "active" ? "Revocation" : "Enrollment"} of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
                             })
                           }
                         >

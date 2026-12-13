@@ -1059,14 +1059,6 @@ struct ReleaseFault {
     fail: Arc<AtomicBool>,
     domain: Arc<signers::LocalSigner>,
 }
-impl ReleaseFault {
-    fn running(&self) -> OicResult<()> {
-        if self.domain.halted() {
-            return Err(OicError::new(ErrorCode::NodeHalted, format!("{} is halted by its domain", self.inner.participant_id())));
-        }
-        Ok(())
-    }
-}
 impl SignerEndpoint for ReleaseFault {
     fn participant_id(&self) -> ParticipantId {
         self.inner.participant_id()
@@ -1080,8 +1072,7 @@ impl SignerEndpoint for ReleaseFault {
         m: &SigningMaterials,
         n: UnixSeconds,
     ) -> OicResult<ProtocolStep> {
-        self.running()?;
-        self.inner.open_session(e, m, n)
+        self.domain.while_running(|| self.inner.open_session(e, m, n))
     }
     fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
         self.inner.receive(s, m)
@@ -1092,8 +1083,7 @@ impl SignerEndpoint for ReleaseFault {
         r: &AuthorityReceipt,
         n: UnixSeconds,
     ) -> OicResult<Vec<ProtocolStep>> {
-        self.running()?;
-        let output = self.inner.release(s, r, n)?;
+        let output = self.domain.while_running(|| self.inner.release(s, r, n))?;
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(OicError::new(ErrorCode::AuthorityUnavailable,"DEVELOPMENT fault after durable release/share output; coordinator acknowledgement lost"));
         }

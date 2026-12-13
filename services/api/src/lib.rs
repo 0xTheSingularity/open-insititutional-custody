@@ -1318,6 +1318,13 @@ impl<S: AuthorityStore> Api<S> {
             state: CaseState::Open,
             opened_at: now,
         })?;
+        // A cancellation stores `Cancelled` before it resolves this case, so
+        // one that ran since this submit read the record either resolved the
+        // case already or is seen here: a cancelled transfer keeps no case.
+        if self.store.get(&record.intent.intent_id)?.dispatch == DispatchState::Cancelled {
+            self.reconciler.resolve_insufficient_gas(&case_id, "cancelled before this candidate was signed", now)?;
+            return Err(OicError::new(ErrorCode::Conflict, format!("transfer {} was cancelled", record.intent.intent_id)));
+        }
         Err(OicError::resource_conflict(format!("insufficient native funds for network fees: {detail}; case {case_id}")))
     }
 }

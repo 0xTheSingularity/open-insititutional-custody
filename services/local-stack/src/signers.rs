@@ -46,9 +46,15 @@ impl LocalSigner {
         Ok(Arc::new(Self { index, signer, key, path, halt: Mutex::new(halt), opened_at }))
     }
 
-    /// Whether its domain halted it.
-    pub(crate) fn halted(&self) -> bool {
-        matches!(*self.halt.lock(), DomainHalt::Halted { .. })
+    /// Run `f` while its domain has it running, holding the halt record so
+    /// [`LocalSigners::set_halt`] waits for `f`: a halt recorded before `f`
+    /// starts refuses it, and none can be recorded while `f` runs.
+    pub(crate) fn while_running<T>(&self, f: impl FnOnce() -> OicResult<T>) -> OicResult<T> {
+        let halt = self.halt.lock();
+        if matches!(*halt, DomainHalt::Halted { .. }) {
+            return Err(OicError::new(ErrorCode::NodeHalted, format!("{} is halted by its domain", self.participant())));
+        }
+        f()
     }
 
     fn participant(&self) -> ParticipantId {

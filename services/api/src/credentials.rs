@@ -215,9 +215,6 @@ impl<S: AuthorityStore> Api<S> {
         if let Some(s) = request.scopes.iter().find(|s| !SERVICE_SCOPES.contains(s)) {
             return Err(OicError::invalid_request(format!("scope {s:?} is not granted to governed credentials; only read, propose, submit, broadcast, approve, audit and reconcile are")));
         }
-        if request.expires_at <= now {
-            return Err(OicError::invalid_request("the expiry must be in the future"));
-        }
         let known = self.vaults()?;
         if let Some(v) = request.vaults.iter().find(|v| !known.contains_key(*v)) {
             return Err(missing(&format!("vault {v}")));
@@ -240,6 +237,11 @@ impl<S: AuthorityStore> Api<S> {
         let hash = change.hash()?;
         if let Some(existing) = self.store.record::<ConfigurationProposal>("proposal", &crate::governance::proposal_id_for(&hash))? {
             return Ok(existing);
+        }
+        // Checked after the lookup, so a retry that lost its response
+        // after the expiry still gets its proposal back.
+        if change.expires_at <= now {
+            return Err(OicError::invalid_request("the expiry must be in the future"));
         }
         if self.credential_id_taken(&change.credential_id, &change.token_hash)? {
             return Err(OicError::new(ErrorCode::Conflict, "credential id or token hash already in use"));

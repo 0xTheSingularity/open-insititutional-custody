@@ -798,10 +798,11 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
 
     // An expiring credential stops at its expiry without a revocation.
     let short = "short-lived-token";
-    let (_, proposal) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(json!({
+    let one_day = json!({
         "credential_id": "one-day", "token_hash": sha256(short.as_bytes()), "vaults": [vault_id()], "scopes": ["read", "propose"],
         "expires_at": world.clock.now().0 + DELAY + 60, "reason": "one audit export",
-    }))).await;
+    });
+    let (_, proposal) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(one_day.clone())).await;
     admin_approves(&app, &world, &proposal, 0).await;
     admin_approves(&app, &world, &proposal, 1).await;
     world.clock.advance(DELAY);
@@ -815,6 +816,9 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     let rows = call(&app, "GET", "/v1/api-credentials", "admin", None).await.1;
     let expired = rows.as_array().unwrap().iter().find(|r| r["credential_id"] == "one-day").unwrap();
     assert_eq!(expired["state"], "expired");
+    // A retry that lost its response still gets the proposal back after the expiry.
+    let (status, again) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(one_day)).await;
+    assert_eq!((status, &again["proposal_id"]), (StatusCode::OK, &proposal["proposal_id"]), "{again}");
 
     // Two pending enrollments may name one token hash; only the first to
     // activate claims it, so one bearer never maps to two credentials.

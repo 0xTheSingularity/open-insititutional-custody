@@ -291,12 +291,14 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   if (r.kind === "webhooks") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
     if (!got) return fail(502, "The custody service is unavailable.");
-    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not list webhook subscriptions.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list webhook subscriptions.");
+    return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable webhook list.");
   }
   if (r.kind === "credentials") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
     if (!got) return fail(502, "The custody service is unavailable.");
-    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not list API credentials.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list API credentials.");
+    return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable credential inventory.");
   }
   if (r.kind === "draft") return proposeDraft(principal, r, config.origin, admin, env);
   if (r.kind === "lift-request" || r.kind === "lift") return liftFreeze(principal, r, config.origin, admin, env);
@@ -304,7 +306,15 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   if (r.kind === "read") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
     if (!got) return fail(502, "The custody service is unavailable.");
-    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not return this proposal.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not return this proposal.");
+    // Custody checks this read against the admin bearer, which spans every
+    // vault, so apply the signed-in admin's scope as custody would: a wallet
+    // proposal governs its vault, every other change the whole institution
+    // (a recovery ceremony's vaults are not in the proposal, so it is too).
+    const vault = (got.value as { change?: { wallet?: { wallet?: { vault_id?: unknown } } } } | null)?.change?.wallet?.wallet?.vault_id;
+    if (!principal.vaults.includes("*") && !(typeof vault === "string" && principal.vaults.includes(vault)))
+      return fail(403, "This proposal governs vaults outside your access.");
+    return Response.json(got.value, { headers });
   }
 
   let body: Record<string, unknown> | undefined;
