@@ -558,3 +558,68 @@ fn cancel_request_stops_rebroadcast_and_replacement_but_not_observation() {
     assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
     assert_eq!(f.sim.balance(&DEST), AMOUNT);
 }
+
+/// Build, sign, and release a same-nonce cancellation (revision 2) of the
+/// fixture's candidate at the authority.
+fn cancellation(f: &Fixture) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
+    let sender = address_of(&key()).unwrap();
+    let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender)).unwrap();
+    let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
+    ctx.candidate_revision = 2;
+    let candidate = EvmAdapter.build_cancellation(&ctx, &f.candidate).unwrap();
+    let op = EvmAdapter.verify_candidate(&candidate, &AuthorizationTarget::Cancellation(&f.t.intent), &f.t.vctx(&ev)).unwrap();
+    assert!(op.claims.asset_outflows.is_empty());
+    let sig = sign_digest(&key(), candidate.signing_payloads[0].message_or_digest.as_slice());
+    let signed = EvmAdapter.assemble_signed_transaction(&candidate, &f.t.party.key, &[sig]).unwrap();
+    let verified = EvmAdapter.verify_signed_transaction(&signed, &candidate, &f.t.party.key).unwrap();
+    let reservation = release(&f.auth, &f.clock, &f.t.intent.intent_id, &candidate, &op.claims);
+    (candidate, verified, reservation)
+}
+
+#[test]
+fn cancellation_invalidates_the_transfer_and_charges_only_its_fee() {
+    let f = fixture();
+    let b = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    let (cand2, ver2, res2) = cancellation(&f);
+    // A plain cancel request does not stop the cancellation itself.
+    b.request_cancel(&fam).unwrap();
+    let rec = b.submit_cancellation(&fam, &cand2, &ver2, &profile).unwrap();
+    assert!(rec.current_is_cancellation() && rec.cancel_requested_at.is_some());
+    assert_eq!(rec.possibly_issued().len(), 2, "the transfer stays watched");
+    // The transfer is never broadcast again; the cancellation may be.
+    assert_eq!(b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap_err().code, ErrorCode::Conflict);
+    assert!(b.submit_cancellation(&fam, &cand2, &ver2, &profile).is_ok());
+    assert_eq!(outstanding(&f.auth, &f.clock, &f.t.asset.asset_id), Amount(AMOUNT), "reserved until the nonce is used");
+
+    f.sim.mine_blocks(3).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert!(matches!(f.auth.reservation(&res2).unwrap().state, ReservationState::Settled { .. }));
+    assert_eq!(outstanding(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO);
+    assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO, "no asset moved");
+    assert_eq!(f.sim.balance(&DEST), 0, "the payee was not paid");
+}
+
+#[test]
+fn cancellation_that_loses_the_race_leaves_the_transfer_settled() {
+    let f = fixture();
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    let real = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    real.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    // The cancellation never reaches the network; the transfer is mined.
+    let store = Arc::new(MemorySubmissionStore::new());
+    store.put(&real.record(&fam).unwrap().unwrap()).unwrap();
+    let b = broadcaster(&f, Arc::new(SwallowingClient(EvmSimulatorClient::new(f.sim.clone()))), store);
+    let (cand2, ver2, res2) = cancellation(&f);
+    b.submit_cancellation(&fam, &cand2, &ver2, &profile).unwrap();
+    f.sim.mine_blocks(3).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::FinalizedSuccess);
+    assert_eq!(b.record(&fam).unwrap().unwrap().candidate.candidate_id, f.candidate.candidate_id);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
+    assert!(matches!(f.auth.reservation(&res2).unwrap().state, ReservationState::Invalidated { .. }));
+    assert_eq!(f.sim.balance(&DEST), AMOUNT);
+}

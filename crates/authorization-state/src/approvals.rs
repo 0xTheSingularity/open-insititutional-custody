@@ -219,11 +219,13 @@ pub(crate) fn approve(
         }
     }
     let previous = approvals.grants.get(&intent.intent_id);
-    // RFC 0001 §3.4, §9.4: a replacement candidate needs fresh exact
-    // approval, so a credential's exact grant for a later revision of the
-    // intent's candidate takes the place of its grant for an earlier one.
-    // The earlier revision was already released or is abandoned; its own
-    // release now fails closed on the missing recorded grant.
+    // RFC 0001 §3.4, §9.4: a replacement or cancellation candidate needs
+    // fresh exact approval, so a credential's exact grant for a later
+    // revision of the intent's candidate takes the place of its grant for
+    // an earlier one. A bounded grant covers revision 1 onward, so an exact
+    // grant above revision 1 also takes its place (a cancellation is never
+    // covered by a template). The earlier candidate was already released or
+    // is abandoned; its own release now fails closed on the missing grant.
     let earlier = previous.and_then(|grants| grants.get(&body.approver_credential_id));
     if let Some(earlier) = earlier {
         let supersedes = match (&earlier.grant.body.scope, &body.scope) {
@@ -231,6 +233,7 @@ pub(crate) fn approve(
                 GrantScope::ExactCandidate { candidate_id: old_id, candidate_revision: old_rev, .. },
                 GrantScope::ExactCandidate { candidate_id, candidate_revision, .. },
             ) => candidate_revision > old_rev && candidate_id != old_id,
+            (GrantScope::BoundedDirectTransfer { .. }, GrantScope::ExactCandidate { candidate_revision, .. }) => *candidate_revision > 1,
             _ => false,
         };
         if !supersedes {

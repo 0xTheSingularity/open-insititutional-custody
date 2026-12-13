@@ -992,6 +992,11 @@ impl ChainAdapter for SolanaAdapter {
                 check_template_fill(t)?;
                 (&t.asset_id, t.amount_base_units, &t.destination_id, t.destination_version, t.max_native_fee_base_units, &t.chain_wallet_id)
             }
+            AuthorizationTarget::Cancellation(_) => {
+                return Err(OicError::unsupported(
+                    "Solana has no on-chain cancellation candidate; a blockhash-bound transaction is invalidated by its expiry",
+                ))
+            }
         };
         if *wallet_id != ctx.wallet.chain_wallet_id {
             return Err(OicError::scope("authorization target is for a different chain wallet"));

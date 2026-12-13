@@ -678,12 +678,7 @@ impl<S: AuthorityStore> Api<S> {
             // Lost HTTP ACK: only the same signed bytes can be submitted again.
             self.reconciler
                 .link_operation(signed.signed.chain_tx_id.clone(), family.clone())?;
-            self.broadcaster.submit(
-                &family,
-                &old.built.candidate,
-                signed,
-                &old.intent.chain_profile_id,
-            )?;
+            self.broadcast(&old, signed)?;
             self.publish_operation(&old)?;
             return Ok(old);
         }
@@ -702,13 +697,23 @@ impl<S: AuthorityStore> Api<S> {
             ));
         }
         if !old.superseded.is_empty() {
-            self.check_replaceable(&family)?;
+            self.check_replaceable(&family, old.built.decoded.is_cancellation())?;
         }
         let authority = self.coordinator.authority();
         let evaluate = |record: &IntentRecord| -> OicResult<builder::Evaluation> {
             let policy = &record.built.package.policy;
             let claims = &record.built.verified.claims;
-            let assets: Vec<_> = claims.asset_outflows.iter().map(|o| o.asset_id.clone()).collect();
+            // The intent's asset is always previewed: a cancellation moves
+            // none, yet the kernel still checks the rule's rolling limits
+            // for it.
+            let mut assets: Vec<_> = claims
+                .asset_outflows
+                .iter()
+                .map(|o| o.asset_id.clone())
+                .chain([record.built.package.asset.asset_id.clone()])
+                .collect();
+            assets.sort();
+            assets.dedup();
             let mut fee_networks: Vec<_> = claims
                 .native_fees
                 .iter()
@@ -819,12 +824,7 @@ impl<S: AuthorityStore> Api<S> {
         self.store.replace(&pending, &signed)?;
         self.reconciler
             .link_operation(issuance.signed.signed.chain_tx_id.clone(), family.clone())?;
-        self.broadcaster.submit(
-            &family,
-            &signed.built.candidate,
-            &issuance.signed,
-            &signed.intent.chain_profile_id,
-        )?;
+        self.broadcast(&signed, &issuance.signed)?;
         self.publish_operation(&signed)?;
         Ok(signed)
     }
@@ -868,6 +868,12 @@ impl<S: AuthorityStore> Api<S> {
     pub fn replace(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
         let family = old.built.candidate.operation_family_id.clone();
+        if old.built.decoded.is_cancellation() {
+            return Err(OicError::new(
+                ErrorCode::Conflict,
+                "the current candidate is a cancellation; call POST /v1/intents/{id}/cancellation to raise its fee",
+            ));
+        }
         if old.dispatch == DispatchState::Ready && !old.superseded.is_empty() {
             // A waiting replacement is returned while its evidence can still
             // pass policy; once stale it can never be submitted, so it is
@@ -916,7 +922,7 @@ impl<S: AuthorityStore> Api<S> {
                 "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace it",
             ));
         }
-        self.check_replaceable(&family)?;
+        self.check_replaceable(&family, false)?;
         // Above every revision built so far, including a dropped unsigned
         // replacement whose grants the authority may already hold.
         let revision = old
@@ -945,10 +951,104 @@ impl<S: AuthorityStore> Api<S> {
         Ok(new)
     }
 
+    /// Build a cancellation of a signed intent's candidate (RFC 0001 §12.2),
+    /// requiring propose access.
+    ///
+    /// How to use: call it when a signed transfer must not land. It first
+    /// records a cancel request at the broadcaster (as [`Self::cancel`]
+    /// does), so the transfer is never broadcast or replaced again, then
+    /// builds revision n+1 with `oic_service_builder::build_cancellation`
+    /// from fresh evidence: a transaction on the same chain resource that
+    /// moves no asset (EVM: a 0-value self-transfer at the replaced nonce
+    /// with both fees raised at least 10%). Approve the returned record's
+    /// new candidate (exact grants only; its package shows it as a
+    /// cancellation) and `submit` it: the policy is evaluated again, the
+    /// family is charged once at its largest claim, and the broadcaster
+    /// sends it with `Broadcaster::submit_cancellation`. Once the chain
+    /// finalizes it, the replaced candidates are definitively invalidated,
+    /// the asset reservation is released, and only the fee is charged; if
+    /// the transfer wins the race it settles as usual.
+    ///
+    /// Repeating the call while the cancellation awaits submit returns the
+    /// same record; calling it after the cancellation was signed builds a
+    /// higher-fee cancellation. Refusals: `ResourceConflict` before the
+    /// first signature (use [`Self::cancel`], which needs no transaction);
+    /// `IssuanceUncertain` while dispatch is in flight without stored
+    /// issuance or for a quarantined family; `Conflict` once a candidate is
+    /// included or the operation is resolved; `UnsupportedCapability` for
+    /// chains without a same-resource cancellation (every adapter but EVM,
+    /// and the Arbitrum fee model); `BudgetExceeded` when the fee would pass
+    /// the intent's `max_network_fee_base_units`.
+    /// Test: `evm_http_cancellation_invalidates_the_signed_transfer`.
+    pub fn cancellation(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
+        let old = self.get(principal, id, Scope::Propose)?;
+        let family = old.built.candidate.operation_family_id.clone();
+        if old.dispatch == DispatchState::Ready && old.built.decoded.is_cancellation() {
+            return Ok(old);
+        }
+        let issuance = match (&old.dispatch, &old.issuance) {
+            (DispatchState::Signed, Some(issuance)) => issuance.clone(),
+            (DispatchState::Ready, _) if !old.superseded.is_empty() => {
+                return Err(OicError::resource_conflict(
+                    "a replacement awaits approval; cancel it with POST /v1/intents/{id}/cancel, then build the cancellation",
+                ))
+            }
+            (DispatchState::Ready | DispatchState::Cancelled, _) => {
+                return Err(OicError::resource_conflict(
+                    "nothing was signed for this intent; cancel it with POST /v1/intents/{id}/cancel",
+                ))
+            }
+            _ => {
+                return Err(OicError::new(
+                    ErrorCode::IssuanceUncertain,
+                    "dispatch may have reached signers without stored issuance; inspect the operation",
+                ))
+            }
+        };
+        self.check_replaceable(&family, true)?;
+        self.broadcaster.request_cancel(&family)?;
+        let replaced = &old.built.candidate;
+        let revision = replaced
+            .candidate_revision
+            .checked_add(1)
+            .ok_or_else(|| OicError::invalid_request("candidate revision overflow"))?;
+        let (adapter, inputs) = self.build_inputs(
+            &old.intent,
+            CandidateId::unchecked(format!("api-{family}-r{revision}")),
+            revision,
+            &old.built.verified.claims.resources,
+        )?;
+        let built = builder::build_cancellation(adapter.as_ref(), &inputs, replaced)?;
+        let mut new = old.clone();
+        new.superseded.push(ReplacedCandidate { built: old.built.clone(), approvals: old.approvals.clone(), issuance });
+        new.built = built;
+        new.approvals = vec![];
+        new.issuance = None;
+        new.dispatch = DispatchState::Ready;
+        new.last_error = None;
+        self.store.replace(&old, &new)?;
+        self.publish_operation(&new)?;
+        Ok(new)
+    }
+
+    /// Hand `record`'s signed candidate to the broadcaster: a cancellation
+    /// through `submit_cancellation`, anything else through `submit`.
+    fn broadcast(&self, record: &IntentRecord, signed: &oic_adapter_api::VerifiedSignedTransaction) -> OicResult<()> {
+        let family = &record.built.candidate.operation_family_id;
+        let profile = &record.intent.chain_profile_id;
+        if record.built.decoded.is_cancellation() {
+            self.broadcaster.submit_cancellation(family, &record.built.candidate, signed, profile)?;
+        } else {
+            self.broadcaster.submit(family, &record.built.candidate, signed, profile)?;
+        }
+        Ok(())
+    }
+
     /// Refuse to sign a replacement the broadcaster would not send: after a
-    /// cancel request, or once a candidate of `family` is included or the
-    /// family is resolved or quarantined.
-    fn check_replaceable(&self, family: &OperationFamilyId) -> OicResult<()> {
+    /// cancel request (unless `cancellation`, which the request permits), or
+    /// once a candidate of `family` is included or the family is resolved
+    /// or quarantined.
+    fn check_replaceable(&self, family: &OperationFamilyId, cancellation: bool) -> OicResult<()> {
         let rec = self
             .broadcaster
             .record(family)?
@@ -956,7 +1056,7 @@ impl<S: AuthorityStore> Api<S> {
         if rec.quarantined {
             return Err(OicError::new(ErrorCode::IssuanceUncertain, "operation family is quarantined by conflicting chain evidence"));
         }
-        if rec.cancel_requested_at.is_some() {
+        if rec.cancel_requested_at.is_some() && !cancellation {
             return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this operation; no replacement is signed"));
         }
         if rec.lifecycle.terminal_released() || rec.last_inclusion.is_some() {
@@ -983,7 +1083,9 @@ impl<S: AuthorityStore> Api<S> {
     /// from then on refuses rebroadcasts and replacement candidates. The
     /// signed bytes may still execute and the exposure stays reserved until
     /// chain evidence resolves the operation, so the call returns
-    /// `IssuanceUncertain`, never a promise that money cannot move;
+    /// `IssuanceUncertain`, never a promise that money cannot move (to
+    /// make the chain itself invalidate the signed transaction, build a
+    /// cancellation transaction with [`Self::cancellation`]);
     /// repeating it records the request again and answers the same. While
     /// dispatch is in flight without a stored issuance (a first candidate
     /// or a replacement being signed) it returns `IssuanceUncertain` and

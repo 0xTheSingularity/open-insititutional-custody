@@ -26,7 +26,8 @@
 //! [`BuildInputs`] from the registry objects the intent names, call [`build`]
 //! with the profile's pinned adapter, send `built.package` to approvers, then
 //! [`evaluate`] the grants they return. [`build_replacement`] does the same for
-//! a higher-fee revision. `tests/builder.rs` shows the whole path on EVM and
+//! a higher-fee revision, and [`build_cancellation`] for a fee-only
+//! cancellation of a signed candidate. `tests/builder.rs` shows the whole path on EVM and
 //! Solana, `tests/bitcoin_xrpl.rs` on Bitcoin and XRPL, and
 //! `tests/cosmos_move.rs` on Cosmos, Sui and Aptos.
 
@@ -224,6 +225,33 @@ pub fn build_replacement(adapter: &dyn ChainAdapter, inputs: &BuildInputs, repla
     package(adapter, inputs, candidate)
 }
 
+/// Build, verify, and package a fee-only cancellation of `replaced`, a
+/// possibly issued candidate of the same intent and family (RFC 0001 §9.4,
+/// §12.2).
+///
+/// How to use: fill `inputs` as for [`build_replacement`] (fresh evidence,
+/// a new `candidate_id`, a revision above `replaced`'s). The adapter's
+/// `ChainAdapter::build_cancellation` produces a transaction that consumes
+/// the same native resource and moves nothing (EVM: zero value from the
+/// wallet to itself at the same nonce). It is verified against
+/// `AuthorizationTarget::Cancellation`, has no bounded template whatever the
+/// intent's approval mode, and needs exact grants over its own preview.
+///
+/// Errors: as [`build_replacement`]; `UnsupportedCapability` from adapters
+/// without on-chain cancellation. Test: `cancellation_*` in
+/// `tests/builder.rs`.
+pub fn build_cancellation(adapter: &dyn ChainAdapter, inputs: &BuildInputs, replaced: &Candidate) -> OicResult<BuiltCandidate> {
+    check_scope(adapter, inputs)?;
+    if replaced.intent_id != inputs.intent.intent_id || replaced.operation_family_id != inputs.operation_family_id {
+        return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+    }
+    if inputs.candidate_revision <= replaced.candidate_revision || inputs.candidate_id == replaced.candidate_id {
+        return Err(OicError::invalid_request("a cancellation needs a new candidate id and a higher revision"));
+    }
+    let candidate = adapter.build_cancellation(&build_context(inputs), replaced)?;
+    package(adapter, inputs, candidate)
+}
+
 fn build_context(inputs: &BuildInputs) -> BuildContext {
     BuildContext {
         intent: inputs.intent.clone(),
@@ -260,7 +288,11 @@ fn package(adapter: &dyn ChainAdapter, inputs: &BuildInputs, candidate: Candidat
         destination: &inputs.destination,
         evidence: &inputs.evidence,
     };
-    let against_intent = adapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&inputs.intent), &vctx)?;
+    // Bytes that decode to a cancellation are verified only as one, and
+    // never get a bounded template.
+    let cancellation = adapter.decode_candidate(&candidate, &vctx)?.is_cancellation();
+    let target = if cancellation { AuthorizationTarget::Cancellation(&inputs.intent) } else { AuthorizationTarget::Intent(&inputs.intent) };
+    let against_intent = adapter.verify_candidate(&candidate, &target, &vctx)?;
     if decoded_operation_hash(&against_intent.decoded)? != against_intent.decoded_operation_hash {
         return Err(OicError::unverifiable("adapter decoded-operation hash is inconsistent"));
     }
@@ -268,6 +300,7 @@ fn package(adapter: &dyn ChainAdapter, inputs: &BuildInputs, candidate: Candidat
         return Err(OicError::unverifiable("re-derived signing payloads differ from the built candidate's payloads"));
     }
     let (verified, template) = match inputs.intent.constraints.approval_mode {
+        _ if cancellation => (against_intent, None),
         ApprovalMode::ExactCandidate => (against_intent, None),
         ApprovalMode::BoundedDirectTransfer => {
             let t = bounded_template(inputs, &against_intent.decoded)?;
@@ -361,7 +394,10 @@ pub fn evaluate(
 pub fn required_approvals(policy: &PolicyBundle, built: &BuiltCandidate) -> Option<(String, u8, Vec<ApprovalRole>)> {
     let rule = match_rule(policy, &built.package.vault, &built.package.intent).ok()?;
     let IntentOperation::AssetTransfer { amount_base_units, .. } = &built.package.intent.operation;
-    let required = rule.required_approvals_for(*amount_base_units);
+    // The kernel counts approvals against the operation's outflow, which is
+    // zero for a cancellation.
+    let outflow = if built.decoded.is_cancellation() { Amount::ZERO } else { *amount_base_units };
+    let required = rule.required_approvals_for(outflow);
     if required == 0 {
         return None;
     }

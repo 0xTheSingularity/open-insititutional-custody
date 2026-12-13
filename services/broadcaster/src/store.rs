@@ -95,6 +95,13 @@ pub struct SubmissionRecord {
     /// refuses rebroadcasts and replacement candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_requested_at: Option<UnixSeconds>,
+    /// The candidate [`crate::Broadcaster::submit_cancellation`] last
+    /// accepted: a same-resource transaction that moves no asset and, once
+    /// final, invalidates every other candidate of the family (RFC 0001
+    /// §12.2). Its bytes stay broadcastable after the cancel request,
+    /// because sending them only helps the transfer not land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_candidate_id: Option<CandidateId>,
 }
 
 /// A replaced candidate whose signed bytes may still be on the network.
@@ -122,6 +129,11 @@ impl SubmissionRecord {
         std::mem::swap(&mut s.candidate, &mut self.candidate);
         std::mem::swap(&mut s.signed, &mut self.signed);
         std::mem::swap(&mut s.attempts, &mut self.attempts);
+    }
+
+    /// True when the current candidate is the family's accepted cancellation.
+    pub fn current_is_cancellation(&self) -> bool {
+        self.cancellation_candidate_id.as_ref() == Some(&self.candidate.candidate_id)
     }
 
     /// True when some attempt has no known outcome or reported an error.

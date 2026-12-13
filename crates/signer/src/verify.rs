@@ -408,10 +408,19 @@ pub(crate) fn derive(
             GrantScope::ExactCandidate { .. } => None,
         })
         .collect();
-    let bounded = !b.approval_grants.is_empty()
+    let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
+    // The target follows from the native bytes, never from a label the
+    // coordinator supplies: bytes that decode to a cancellation are verified
+    // only as a cancellation of this intent (RFC 0001 §9.4), and the kernel
+    // then accepts only exact grants over their preview.
+    let cancellation = adapter.decode_candidate(cand, &vctx)?.is_cancellation();
+    let bounded = !cancellation
+        && !b.approval_grants.is_empty()
         && templates.len() == b.approval_grants.len()
         && it.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer;
-    let target = if bounded {
+    let target = if cancellation {
+        AuthorizationTarget::Cancellation(it)
+    } else if bounded {
         let first = templates[0];
         ensure(templates.iter().all(|t| *t == first), scope("bounded grants carry different templates"))?;
         ensure(
@@ -428,7 +437,6 @@ pub(crate) fn derive(
         &m.destination.destination_id == destination_id && m.destination.version == *destination_version,
         scope("destination id/version differs from the intent"),
     )?;
-    let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
     let verified = adapter.verify_candidate(cand, &target, &vctx)?;
     ensure(
         decoded_operation_hash(&verified.decoded)? == verified.decoded_operation_hash,

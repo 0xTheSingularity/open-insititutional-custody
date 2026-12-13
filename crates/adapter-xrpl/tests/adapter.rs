@@ -64,7 +64,7 @@ fn build_verify_sign_round_trip() {
         v.claims.resources,
         vec![NativeResource::XrplSequence { network_id: fx.profile.network_id.clone(), account: Bytes(fx.sender.to_vec()), sequence: SEQUENCE }]
     );
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     let detail: XrplNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     assert_eq!(detail.destination_tag, Some(DEST_TAG));
     assert!(!detail.creates_destination_account);
@@ -141,7 +141,7 @@ fn unfunded_destination_needs_the_base_reserve() {
     let mut fx = fixture();
     fx.set_item(&account_key(&dest_id()), &account(false, 0, 0, 0));
     let c = fx.build().unwrap();
-    let DecodedOperation::DirectTransfer { native_detail, .. } = fx.verify(&c).unwrap().decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = fx.verify(&c).unwrap().decoded else { panic!("a transfer") };
     let detail: XrplNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     assert!(detail.creates_destination_account);
     // One drop below the reserve fails; exactly the reserve passes.

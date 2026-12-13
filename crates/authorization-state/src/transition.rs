@@ -1229,9 +1229,15 @@ impl Transition<'_> {
                         }
                     }
                     st.refresh_family_locks(family_id);
+                    // A candidate that claims no asset outflow is a fee-only
+                    // cancellation (RFC 0001 §12.2): its inclusion consumed
+                    // the resource of every sibling, so the operation's
+                    // payment definitively did not happen. Only its fee was
+                    // charged above.
+                    let family_state = if rec.reservation.claims.asset_outflows.is_empty() { LifecycleState::DefinitivelyInvalidated } else { l };
                     let f = st.families.get_mut(family_id).ok_or_else(|| OicError::internal("family missing"))?;
-                    f.lifecycle = l;
-                    l
+                    f.lifecycle = family_state;
+                    family_state
                 }
                 ChainObservation::DefinitivelyInvalidated { .. } => {
                     let issuance_id = match &rec.state {

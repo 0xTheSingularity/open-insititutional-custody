@@ -217,6 +217,17 @@ pub enum AuthorizationTarget<'a> {
     /// Verify against a bounded transfer template: only the fields the template
     /// declares fillable may differ from the evidence-determined build.
     Template(&'a BoundedTransferTemplate),
+    /// Verify a fee-only cancellation of this intent's pending operation
+    /// (RFC 0001 §9.4, §12.2): the candidate must decode to
+    /// [`DecodedOperation::Cancellation`] from the intent's wallet, move no
+    /// asset and no native value, touch no other account, and pay at most
+    /// the intent's `max_network_fee_base_units`. Its claims carry the
+    /// native resource it consumes, no asset outflow, and its worst-case
+    /// fee. Choose it when [`ChainAdapter::decode_candidate`] returns a
+    /// cancellation; a transfer target refuses a cancellation and this
+    /// target refuses a transfer. Adapters without cancellation refuse it
+    /// with `UnsupportedCapability`.
+    Cancellation(&'a Intent),
 }
 
 /// A fully signed native transaction, ready to broadcast.
@@ -327,6 +338,34 @@ pub trait ChainAdapter: Send + Sync {
         let _ = (ctx, replaced);
         Err(OicError::unsupported(format!(
             "adapter {} has no same-resource fee replacement; build a fresh candidate once the earlier one is definitively invalidated",
+            self.manifest().adapter_id
+        )))
+    }
+
+    /// Build a fee-only cancellation of `replaced`, a possibly issued
+    /// candidate of the same intent and operation family (RFC 0001 §9.4,
+    /// §12.2): a transaction that consumes the same native resource, moves
+    /// nothing, and pays a fee high enough to displace `replaced` from the
+    /// mempool, within the intent's maximum network fee.
+    ///
+    /// How to use: fill `ctx` as for [`Self::build_fee_replacement`] (same
+    /// intent and family, fresh evidence, a new `candidate_id` and a higher
+    /// `candidate_revision`), then put the result through verify (with
+    /// [`AuthorizationTarget::Cancellation`]), fresh exact approval, reserve
+    /// and release like any candidate (`oic_service_builder::build_cancellation`
+    /// does the builder half). Because it spends the same resource, the
+    /// authority releases it beside the possibly issued siblings, and once
+    /// it executes none of them can.
+    ///
+    /// The default returns `UnsupportedCapability`. The EVM adapter
+    /// implements it as a zero-value, empty-calldata transaction from the
+    /// wallet to itself at the replaced nonce (gas limit 21,000, both fee
+    /// fields at least 110% of the replaced ones; L1 and OP Stack fee
+    /// models only). See `cancellation_*` in `crates/adapter-evm/tests`.
+    fn build_cancellation(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        let _ = (ctx, replaced);
+        Err(OicError::unsupported(format!(
+            "adapter {} has no on-chain cancellation; the signed transaction stays valid until chain evidence resolves it",
             self.manifest().adapter_id
         )))
     }

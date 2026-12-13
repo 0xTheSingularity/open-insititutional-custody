@@ -111,7 +111,9 @@ pub struct ApprovalDisplay {
     pub chain_profile_id: ChainProfileId,
     /// Recomputed from the key descriptor by the adapter's `derive_address`.
     pub wallet_address_display: String,
-    /// Always `"direct_transfer"` in V0.
+    /// `"direct_transfer"`, or `"cancellation"` for a fee-only transaction
+    /// that invalidates the intent's pending candidate (its amount is zero
+    /// and its recipient is the wallet itself).
     pub operation_kind: String,
     /// `native`, `erc20 contract=0x…` (EIP-55), or `spl mint=… program=…` (base58).
     pub asset_identity: String,
