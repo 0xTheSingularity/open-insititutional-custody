@@ -317,7 +317,7 @@ where
         let executor = config.follower.executor.clone();
         let partition = config.follower.partition.clone();
         let storage_key = config.follower.storage_key.clone();
-        crate::sealed_storage::admit(&context, &storage_key, &partition).await?;
+        let admission = crate::sealed_storage::admit(&context, &storage_key, &partition, trust.epoch()).await?;
         config.follower.local_now = now(&context);
         let mut follower = Follower::open(context.child("follower"), config.follower, &mut context).await?;
         let mut evidence = EvidenceStore::open(context.child("equivocations"), format!("{partition}-equivocations"), &trust, &mut context).await?;
@@ -331,9 +331,9 @@ where
         let certificates = immutable::Archive::init(context.child("certificates"), archive_config(
             &format!("{partition}-certificates"), verifier.certificate_codec_config(), cache.clone(),
         )).await.map_err(|_| unavailable("certificate archive recovery failed"))?;
-        let blocks = immutable::Archive::init(SealedContext::new(context.child("blocks"), storage_key.clone()), archive_config(&format!("{partition}-blocks"), (), cache.clone()))
+        let blocks = immutable::Archive::init(SealedContext::new(context.child("blocks"), &admission), archive_config(&format!("{partition}-blocks"), (), cache.clone()))
             .await.map_err(|_| unavailable("block archive recovery failed"))?;
-        let (marshal, mailbox, floor) = Actor::<_, Standard<AuthorityBlock>, _, _, _, _, _, _>::init(SealedContext::new(context.child("marshal"), storage_key), certificates, blocks, marshal::Config {
+        let (marshal, mailbox, floor) = Actor::<_, Standard<AuthorityBlock>, _, _, _, _, _, _>::init(SealedContext::new(context.child("marshal"), &admission), certificates, blocks, marshal::Config {
             provider: ConstantProvider::<_, Epoch>::new(verifier.clone()), epocher: SingleEpoch(trust.epoch()),
             start: marshal::Start::Genesis(genesis.clone()), partition_prefix: format!("{partition}-marshal"), mailbox_size: NZUsize!(64),
             view_retention: ViewDelta::new(128), prunable_items_per_section: NZU64!(64), page_cache: cache.clone(),

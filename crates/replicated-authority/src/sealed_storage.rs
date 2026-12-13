@@ -34,11 +34,20 @@
 //! the logical size.
 //!
 //! A [`SealedContext`] cannot tell a wrong key from chunks that were never
-//! written (both fail authentication), so [`admit`] runs before any sealed
-//! blob is opened. It keeps a sealed marker
-//! in `<partition>-at-rest` and refuses (`RecoveryRequired`) storage written
-//! before sealing or under another key, instead of letting marshal fail on
-//! an unreadable blob.
+//! written (both fail authentication), so it is built only from the
+//! [`Admission`] that [`admit`] returns. `admit` keeps a durable sealed
+//! marker in `<partition>-at-rest` and refuses (`RecoveryRequired`) storage
+//! written before sealing or under another key, instead of letting marshal
+//! fail on an unreadable blob. The admission is also what lets a blob's
+//! torn first header be repaired: every partition under an admitted prefix
+//! was empty or sealed when admitted, so a short blob that holds only a
+//! prefix of [`BLOB_HEADER`] (or zeros where its bytes did not land) is an
+//! interrupted creation, not plaintext from before sealing. Outside the
+//! admitted prefix such a blob is refused.
+//!
+//! Opening a blob syncs it once, so a version that a previous process wrote
+//! but did not sync, and that this process can read, is durable before any
+//! rewrite targets the slot holding the version before it.
 //!
 //! Not audited; never use with real funds.
 
@@ -71,6 +80,10 @@ const SEAL_BUDGET: usize = 128;
 pub const SLOT: usize = 4 + RECORD_HEADER + CHUNK + SEAL_BUDGET;
 const PAIR: u64 = 2 * SLOT as u64;
 const HEADER: u64 = BLOB_HEADER.len() as u64;
+/// The largest logical length whose sealed layout still has a
+/// representable physical offset; larger writes and resizes are refused
+/// with `OffsetOverflow` before touching the blob.
+pub const MAX_LOGICAL: u64 = (u64::MAX - HEADER) / PAIR * CHUNK as u64;
 const MARKER_PURPOSE: &str = "OIC/AT_REST/d2-storage-marker/v1";
 const MARKER: &[u8] = b"marker";
 
@@ -80,16 +93,38 @@ const MARKER: &[u8] = b"marker";
 pub struct SealedContext<E> {
     inner: E,
     key: AtRestKey,
+    /// The admitted partition: blobs under it may have a torn header repaired.
+    admitted: Arc<str>,
+}
+
+/// What [`admit`] returns: proof that one partition's D2 storage was
+/// admitted for sealing under one key. Only `admit` makes one.
+#[derive(Clone)]
+pub struct Admission {
+    key: AtRestKey,
+    partition: Arc<str>,
+}
+
+/// Shows the partition only, never the key.
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission").field("partition", &self.partition).finish_non_exhaustive()
+    }
 }
 
 impl<E> SealedContext<E> {
-    /// Seal every blob that `inner`'s storage would hold under `key`.
-    pub fn new(inner: E, key: AtRestKey) -> Self {
-        Self { inner, key }
+    /// Seal every blob that `inner`'s storage would hold under the admitted key.
+    pub fn new(inner: E, admission: &Admission) -> Self {
+        Self { inner, key: admission.key.clone(), admitted: admission.partition.clone() }
     }
 
     fn wrap(&self, inner: E) -> Self {
-        Self { inner, key: self.key.clone() }
+        Self { inner, key: self.key.clone(), admitted: self.admitted.clone() }
+    }
+
+    /// Whether `partition` is the admitted partition or one of its children.
+    fn is_admitted(&self, partition: &str) -> bool {
+        partition.strip_prefix(&*self.admitted).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     }
 }
 
@@ -103,17 +138,17 @@ impl<E: Supervisor> Supervisor for SealedContext<E> {
     }
 
     fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
-        Self { inner: self.inner.with_attribute(key, value), key: self.key }
+        Self { inner: self.inner.with_attribute(key, value), key: self.key, admitted: self.admitted }
     }
 }
 
 impl<E: Spawner> Spawner for SealedContext<E> {
     fn shared(self, blocking: bool) -> Self {
-        Self { inner: self.inner.shared(blocking), key: self.key }
+        Self { inner: self.inner.shared(blocking), key: self.key, admitted: self.admitted }
     }
 
     fn dedicated(self) -> Self {
-        Self { inner: self.inner.dedicated(), key: self.key }
+        Self { inner: self.inner.dedicated(), key: self.key, admitted: self.admitted }
     }
 
     fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
@@ -122,8 +157,8 @@ impl<E: Spawner> Spawner for SealedContext<E> {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let key = self.key;
-        self.inner.spawn(move |inner| f(Self { inner, key }))
+        let (key, admitted) = (self.key, self.admitted);
+        self.inner.spawn(move |inner| f(Self { inner, key, admitted }))
     }
 
     fn stop(self, value: i32, timeout: Option<Duration>) -> impl Future<Output = Result<(), Error>> + Send {
@@ -202,7 +237,8 @@ impl<E: Storage> Storage for SealedContext<E> {
 
     /// Opens the wrapped blob and checks [`BLOB_HEADER`]. A blob that holds
     /// anything else (such as plaintext from before sealing) is refused with
-    /// `BlobCorrupt` and never modified.
+    /// `BlobCorrupt` and never modified; the only exception is a torn first
+    /// header inside the admitted partition (see the module docs).
     async fn open_versioned(
         &self,
         partition: &str,
@@ -210,7 +246,7 @@ impl<E: Storage> Storage for SealedContext<E> {
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         let (inner, physical, version) = self.inner.open_versioned(partition, name, versions).await?;
-        let blob = SealedBlob::open(inner, physical, self.key.clone(), partition, name).await?;
+        let blob = SealedBlob::open(inner, physical, self.key.clone(), partition, name, self.is_admitted(partition)).await?;
         let len = blob.state.lock().await.logical;
         Ok((blob, len, version))
     }
@@ -252,7 +288,7 @@ pub struct SealedBlob<B> {
 }
 
 impl<B: commonware_runtime::Blob> SealedBlob<B> {
-    async fn open(inner: B, physical: u64, key: AtRestKey, partition: &str, name: &[u8]) -> Result<Self, Error> {
+    async fn open(inner: B, physical: u64, key: AtRestKey, partition: &str, name: &[u8], admitted: bool) -> Result<Self, Error> {
         let name = hex(name);
         let blob = Self {
             inner,
@@ -263,19 +299,25 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
             state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeMap::new() })),
         };
         let present = blob.read_physical(0, physical.min(HEADER) as usize).await?;
-        if physical < HEADER {
-            // Creation writes the header with SYNC before returning, so a
-            // shorter blob is a torn creation only if it is a header prefix.
-            if present != BLOB_HEADER[..present.len()] {
+        if present != BLOB_HEADER[..] {
+            // Creation writes the header with SYNC before any chunk, so a
+            // blob without a whole header is either new, a torn creation
+            // (no longer than the header, each byte the header's or a zero
+            // where it did not land), or not a sealed blob. A torn creation
+            // is repaired only inside the admitted partition, whose
+            // admission rules out plaintext written before sealing.
+            let torn = physical <= HEADER && present.iter().zip(BLOB_HEADER).all(|(byte, header)| *byte == 0 || byte == header);
+            if physical != 0 && !(torn && admitted) {
                 return Err(blob.corrupt("not a sealed blob (plaintext written before at-rest sealing?)"));
             }
             blob.inner.write_at(0, IoBufs::from(BLOB_HEADER.to_vec()), WriteOptions::SYNC).await?;
             blob.state.lock().await.physical = HEADER;
             return Ok(blob);
         }
-        if present != BLOB_HEADER[..] {
-            return Err(blob.corrupt("not a sealed blob (plaintext written before at-rest sealing?)"));
-        }
+        // A previous process may have written versions it never synced that
+        // this one can read: make them durable before a rewrite reuses the
+        // slot of the version before them.
+        blob.inner.sync().await?;
         let mut state = blob.state.lock().await;
         let mut index = (physical - HEADER) / PAIR;
         while index > 0 {
@@ -414,6 +456,9 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         Ok(IoBufsMut::from(self.read_plain(offset, len).await?))
     }
 
+    /// Fills the caller's buffers in place, keeping their chunk layout, as
+    /// Commonware's `Blob` contract requires (chunk by chunk from the first,
+    /// each up to its capacity); panics when they cannot hold `len` bytes.
     async fn read_at_buf(
         &self,
         offset: u64,
@@ -422,26 +467,18 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         _options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
         use bytes::BufMut as _;
+        let mut bufs = bufs.into();
+        assert!(bufs.capacity() >= len, "read_at_buf: {len} bytes exceed the buffers' capacity {}", bufs.capacity());
         let plain = self.read_plain(offset, len).await?;
-        // Fill the caller's buffers from their start when they can hold
-        // `len` bytes; otherwise return the bytes in a fresh buffer.
-        let bufs = match bufs.into().try_into_single() {
-            Ok(mut single) if single.capacity() >= len => {
-                // SAFETY: length zero needs no initialized bytes; put_slice
-                // then initializes exactly the bytes it exposes.
-                unsafe { single.set_len(0) };
-                single.put_slice(&plain);
-                return Ok(IoBufsMut::from(single));
-            }
-            Ok(single) => IoBufsMut::from(single),
-            Err(many) => many,
-        };
-        if bufs.is_empty() && bufs.capacity() >= len {
-            let mut bufs = bufs;
+        if bufs.len() == len {
+            bufs.copy_from_slice(&plain);
+            return Ok(bufs);
+        }
+        if bufs.is_empty() {
             bufs.put_slice(&plain);
             return Ok(bufs);
         }
-        Ok(IoBufsMut::from(plain))
+        Ok(refill(bufs, &plain))
     }
 
     async fn write_at(&self, offset: u64, bufs: impl Into<IoBufs> + Send, options: WriteOptions) -> Result<(), Error> {
@@ -450,8 +487,11 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         if data.is_empty() {
             return Ok(());
         }
-        let mut state = self.state.lock().await;
         let end = offset.checked_add(data.len() as u64).ok_or(Error::OffsetOverflow)?;
+        if end > MAX_LOGICAL {
+            return Err(Error::OffsetOverflow);
+        }
+        let mut state = self.state.lock().await;
         let mut position = offset;
         while position < end {
             let index = position / CHUNK as u64;
@@ -476,34 +516,36 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         Ok(())
     }
 
-    /// Shrinking drops whole pairs first and then rewrites the new last
-    /// chunk; growing extends with zero pairs first and then writes the new
-    /// last chunk. A crash between the two steps leaves a prefix of the old
-    /// content, never bytes that were not written.
+    /// The new last chunk is read before the physical blob changes, so a
+    /// key failure leaves the blob as it was. Shrinking then drops whole
+    /// pairs and rewrites the new last chunk; growing extends with zero pairs
+    /// and writes the new last chunk. Once the physical blob changed, the
+    /// handle's length is the new one even if the rewrite fails, so it never
+    /// reports bytes it no longer has. A crash between the steps leaves a
+    /// prefix of the old content, never bytes that were not written.
     async fn resize(&self, len: u64) -> Result<(), Error> {
+        if len > MAX_LOGICAL {
+            return Err(Error::OffsetOverflow);
+        }
         let mut state = self.state.lock().await;
         if len == state.logical {
             return Ok(());
         }
         let chunks = len.div_ceil(CHUNK as u64);
-        if len < state.logical {
-            let physical = HEADER + chunks * PAIR;
-            if state.physical > physical {
-                self.inner.resize(physical).await?;
-                state.physical = physical;
-                state.unsynced.retain(|&index, _| index < chunks);
-            }
-        } else {
-            let physical = HEADER + chunks * PAIR;
-            if state.physical < physical {
-                self.inner.resize(physical).await?;
-                state.physical = physical;
-            }
+        let tail = match chunks {
+            0 => None,
+            _ => Some((chunks - 1, self.read_chunk(&state, chunks - 1).await?)),
+        };
+        let physical = HEADER + chunks * PAIR;
+        let shrink = len < state.logical;
+        if (shrink && state.physical > physical) || (!shrink && state.physical < physical) {
+            self.inner.resize(physical).await?;
+            state.physical = physical;
+            state.unsynced.retain(|&index, _| index < chunks);
+            state.logical = state.logical.min(len);
         }
-        if chunks > 0 {
-            let index = chunks - 1;
+        if let Some((index, current)) = tail {
             let needed = (len - index * CHUNK as u64) as usize;
-            let current = self.read_chunk(&state, index).await?;
             if current.as_ref().map(|chunk| chunk.data.len()) != Some(needed) {
                 let mut content = current.as_ref().map(|chunk| chunk.data.clone()).unwrap_or_default();
                 content.resize(needed, 0);
@@ -531,39 +573,49 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
 }
 
 /// Admit `partition`'s D2 storage for sealing under `key` before any sealed
-/// blob is opened. Fresh storage gets a sealed marker in
-/// `<partition>-at-rest`. Refuses with `RecoveryRequired` when the marker
-/// was sealed under another key, or when D2 data exists without a marker:
-/// that storage was written before marshal partitions were sealed, so its
-/// block archives hold Class C plaintext. Refusal modifies nothing. See
-/// `d2_storage_is_sealed_at_rest_and_refuses_plaintext_and_foreign_keys`
+/// blob is opened, and return the [`Admission`] a [`SealedContext`] is built
+/// from. Fresh storage gets a sealed marker in `<partition>-at-rest`; an
+/// existing marker is synced before admission, so a marker that became
+/// readable but not durable is never trusted ahead of sealed data. Refuses
+/// with `RecoveryRequired` when the marker was sealed under another key, or
+/// when D2 data exists without a marker: that storage was written before
+/// marshal partitions were sealed, so its block archives hold Class C
+/// plaintext. The data check covers the block archive, marshal's metadata
+/// and the marshal block caches of `epoch` and of epoch 0 (which marshal
+/// opens at start when it has no saved epoch range). Refusal modifies
+/// nothing. See `d2_storage_is_sealed_at_rest_and_refuses_plaintext_and_foreign_keys`
 /// in `tests/runtime.rs`.
-pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str) -> OicResult<()> {
+pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, epoch: commonware_consensus::types::Epoch) -> OicResult<Admission> {
     let marker_partition = format!("{partition}-at-rest");
     let has_marker = names(context, &marker_partition).await?.iter().any(|name| name == MARKER);
     let mut data = false;
-    for suffix in ["", "-blocks-metadata", "-blocks-table", "-blocks-keys", "-blocks-values", "-blocks-ordinal", "-marshal-application-metadata", "-marshal-cache-metadata"] {
-        data |= !names(context, &format!("{partition}{suffix}")).await?.is_empty();
+    for data_partition in data_partitions(partition, epoch) {
+        data |= !names(context, &data_partition).await?.is_empty();
     }
+    let admission = Admission { key: key.clone(), partition: partition.into() };
     if has_marker {
         let (blob, len) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
         let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await.map_err(unavailable)?.coalesce().as_ref().to_vec() };
         match oic_at_rest::open(key, MARKER_PURPOSE, &bytes) {
-            Ok(content) if content.as_slice() == partition.as_bytes() => return Ok(()),
+            Ok(content) if content.as_slice() == partition.as_bytes() => {
+                blob.sync().await.map_err(unavailable)?;
+                return Ok(admission);
+            }
             Err(error) if error.code != ErrorCode::RecoveryRequired => return Err(error),
             _ => {}
         }
         if data {
             return Err(OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} is sealed under a different at-rest key")));
         }
-        // The marker is written before any data, so an unreadable marker
-        // beside empty partitions is a torn creation: write it again.
+        // The marker is made durable before any data, so an unreadable
+        // marker beside empty partitions is a torn creation: write it again.
     } else if data {
         return Err(OicError::new(
             ErrorCode::RecoveryRequired,
             format!(
                 "D2 storage {partition} was written before its block archives were sealed at rest and holds Class C plaintext; \
-                 it cannot be opened sealed. Move it aside and provision this node's D2 storage again"
+                 it cannot be opened sealed. Move it aside and provision this node's D2 storage again; that recovers a node only \
+                 while its retained finalized floor is genesis (see docs/signer-network.md). Never lower the retained floor"
             ),
         ));
     }
@@ -571,7 +623,28 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str) ->
     let (blob, _) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
     blob.resize(0).await.map_err(unavailable)?;
     blob.write_at(0, IoBufs::from(sealed), WriteOptions::SYNC).await.map_err(unavailable)?;
-    blob.sync().await.map_err(unavailable)
+    blob.sync().await.map_err(unavailable)?;
+    Ok(admission)
+}
+
+/// The partitions under `partition` that hold D2 block data when the
+/// runtime starts: the finalized-block archive, marshal's metadata, and the
+/// marshal block caches of epoch 0 and `epoch`.
+fn data_partitions(partition: &str, epoch: commonware_consensus::types::Epoch) -> Vec<String> {
+    let mut out: Vec<String> = ["", "-blocks-metadata", "-blocks-table", "-blocks-keys", "-blocks-values", "-blocks-ordinal", "-marshal-application-metadata", "-marshal-cache-metadata"]
+        .iter()
+        .map(|suffix| format!("{partition}{suffix}"))
+        .collect();
+    for epoch in [commonware_consensus::types::Epoch::zero(), epoch] {
+        for cache in ["verified", "notarized", "certified", "notarizations", "finalizations"] {
+            for part in ["metadata", "key", "value"] {
+                out.push(format!("{partition}-marshal-cache-cache-{epoch}-{cache}-{part}"));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 async fn names<E: Storage>(context: &E, partition: &str) -> OicResult<Vec<Vec<u8>>> {
@@ -584,6 +657,39 @@ async fn names<E: Storage>(context: &E, partition: &str) -> OicResult<Vec<Vec<u8
 
 fn unavailable(error: impl std::fmt::Display) -> OicError {
     OicError::new(ErrorCode::AuthorityUnavailable, format!("D2 storage: {error}"))
+}
+
+/// `plain` written into `bufs` (partly initialized, several chunks) the way
+/// Commonware's own blobs do it: every chunk keeps its allocation and is
+/// filled up to its capacity, first chunk first. Commonware's per-chunk
+/// length setter is crate-private, so each chunk is taken back out through
+/// the public freeze and unique-owner conversion, which recovers its
+/// capacity. A chunk that comes back without its storage (an empty chunk
+/// beside initialized ones, or a shared one) cannot be filled in place;
+/// then the bytes are returned in a new buffer.
+fn refill(bufs: IoBufsMut, plain: &[u8]) -> IoBufsMut {
+    use bytes::BufMut as _;
+    let mut frozen = bufs.freeze();
+    let mut lens = Vec::new();
+    frozen.for_each_chunk(|chunk| lens.push(chunk.len()));
+    let mut chunks = Vec::with_capacity(lens.len());
+    for len in lens {
+        match frozen.split_to(len).try_into_single().ok().and_then(|chunk| chunk.try_into_mut().ok()) {
+            Some(chunk) => chunks.push(chunk),
+            None => return IoBufsMut::from(plain.to_vec()),
+        }
+    }
+    if chunks.iter().map(|chunk| chunk.capacity()).sum::<usize>() < plain.len() {
+        return IoBufsMut::from(plain.to_vec());
+    }
+    let mut at = 0;
+    for chunk in &mut chunks {
+        let take = (plain.len() - at).min(chunk.capacity());
+        chunk.clear();
+        chunk.put_slice(&plain[at..at + take]);
+        at += take;
+    }
+    IoBufsMut::from(chunks)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -600,6 +706,17 @@ mod tests {
         blob.read_at(0, len as usize, ReadOptions::default()).await.unwrap().coalesce().as_ref().to_vec()
     }
 
+    /// A sealed context over partition `p`, admitted first.
+    async fn sealed_context(context: &deterministic::Context, key: AtRestKey) -> SealedContext<deterministic::Context> {
+        let admission = admit(context, &key, "p", commonware_consensus::types::Epoch::zero()).await.unwrap();
+        SealedContext::new(context.child("sealed"), &admission)
+    }
+
+    async fn raw_write(context: &deterministic::Context, partition: &str, name: &[u8], bytes: Vec<u8>) {
+        let (inner, _) = context.open(partition, name).await.unwrap();
+        inner.write_at(0, bytes, WriteOptions::SYNC).await.unwrap();
+    }
+
     async fn read(blob: &impl commonware_runtime::Blob, offset: u64, len: usize) -> Vec<u8> {
         blob.read_at(offset, len, ReadOptions::default()).await.unwrap().coalesce().as_ref().to_vec()
     }
@@ -611,7 +728,7 @@ mod tests {
     fn sealed_blobs_round_trip_hide_plaintext_and_survive_a_torn_rewrite() {
         deterministic::Runner::default().start(|context| async move {
             let key = AtRestKey::from_bytes([9; 32]);
-            let sealed = SealedContext::new(context.child("sealed"), key.clone());
+            let sealed = sealed_context(&context, key.clone()).await;
             let secret = b"counterparty 0xfeed sends 1000 units".to_vec();
             let (blob, len) = sealed.open("p", b"b").await.unwrap();
             assert_eq!(len, 0);
@@ -652,10 +769,10 @@ mod tests {
     #[test]
     fn plaintext_blobs_are_refused_and_left_untouched() {
         deterministic::Runner::default().start(|context| async move {
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
             let (inner, _) = context.open("p", b"legacy").await.unwrap();
             inner.write_at(0, b"plaintext block bytes".to_vec(), WriteOptions::SYNC).await.unwrap();
             drop(inner);
-            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::from_bytes([9; 32]));
             assert!(matches!(sealed.open("p", b"legacy").await.err().unwrap(), Error::BlobCorrupt(..)));
             assert_eq!(raw(&context, "p", b"legacy").await, b"plaintext block bytes");
         });
@@ -664,7 +781,7 @@ mod tests {
     #[test]
     fn resize_truncates_and_extends_with_zeros() {
         deterministic::Runner::default().start(|context| async move {
-            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::from_bytes([9; 32]));
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
             let (blob, _) = sealed.open("p", b"r").await.unwrap();
             let data: Vec<u8> = (0..3 * CHUNK).map(|i| (i % 251) as u8 + 1).collect();
             blob.write_at(0, data.clone(), WriteOptions::default()).await.unwrap();
@@ -696,7 +813,7 @@ mod tests {
     #[test]
     fn rewrites_before_a_sync_never_overwrite_the_synced_slot() {
         deterministic::Runner::default().start(|context| async move {
-            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::from_bytes([9; 32]));
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
             let (blob, _) = sealed.open("p", b"s").await.unwrap();
             blob.write_at(0, b"synced version".to_vec(), WriteOptions::SYNC).await.unwrap();
             let synced = raw(&context, "p", b"s").await;
@@ -725,27 +842,30 @@ mod tests {
 
     /// Codex review on PR #105: a key backend that fails (a PKCS#11 token
     /// error) must fail reads and reopen, never read as absent data.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A key whose `open` fails like a removed PKCS#11 token while `.1` is set.
+    struct Flaky(AtRestKey, AtomicBool);
+    impl oic_at_rest::KeyProtection for Flaky {
+        fn describe(&self) -> String {
+            "test:flaky".into()
+        }
+        fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+            oic_at_rest::KeyProtection::seal(&self.0, aad, plaintext)
+        }
+        fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<zeroize::Zeroizing<Vec<u8>>> {
+            if self.1.load(Ordering::SeqCst) {
+                return Err(OicError::new(ErrorCode::AuthorityUnavailable, "token removed"));
+            }
+            oic_at_rest::KeyProtection::open(&self.0, aad, sealed)
+        }
+    }
+
     #[test]
     fn key_backend_failures_fail_reads_instead_of_reading_as_absent() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct Flaky(AtRestKey, AtomicBool);
-        impl oic_at_rest::KeyProtection for Flaky {
-            fn describe(&self) -> String {
-                "test:flaky".into()
-            }
-            fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
-                oic_at_rest::KeyProtection::seal(&self.0, aad, plaintext)
-            }
-            fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<zeroize::Zeroizing<Vec<u8>>> {
-                if self.1.load(Ordering::SeqCst) {
-                    return Err(OicError::new(ErrorCode::AuthorityUnavailable, "token removed"));
-                }
-                oic_at_rest::KeyProtection::open(&self.0, aad, sealed)
-            }
-        }
         deterministic::Runner::default().start(|context| async move {
             let backend = Arc::new(Flaky(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
-            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::protected(backend.clone()));
+            let sealed = sealed_context(&context, AtRestKey::protected(backend.clone())).await;
             let (blob, _) = sealed.open("p", b"f").await.unwrap();
             blob.write_at(0, vec![7u8; CHUNK + 100], WriteOptions::SYNC).await.unwrap();
             backend.1.store(true, Ordering::SeqCst);
@@ -757,6 +877,152 @@ mod tests {
             let (blob, len) = sealed.open("p", b"f").await.unwrap();
             assert_eq!(len, CHUNK as u64 + 100);
             assert_eq!(read(&blob, 0, len as usize).await, vec![7u8; CHUNK + 100], "nothing was lost or rewritten");
+        });
+    }
+
+    /// CodeRabbit review on PR #105: a crash during a blob's first header
+    /// write can leave a full-length header with only some bytes landed.
+    /// Inside the admitted partition that is repaired; a header-shaped or
+    /// plaintext blob anywhere else, or one with foreign bytes, is refused
+    /// and left as it was.
+    #[test]
+    fn a_torn_first_header_is_repaired_only_inside_the_admitted_partition() {
+        deterministic::Runner::default().start(|context| async move {
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
+            let mut torn = vec![0u8; BLOB_HEADER.len()];
+            torn[15] = BLOB_HEADER[15];
+            torn[3] = BLOB_HEADER[3];
+            raw_write(&context, "p", b"torn", torn).await;
+            raw_write(&context, "p-blocks-values", b"prefix", b"OIC".to_vec()).await;
+            let (blob, len) = sealed.open("p", b"torn").await.unwrap();
+            assert_eq!(len, 0);
+            blob.write_at(0, b"after repair".to_vec(), WriteOptions::SYNC).await.unwrap();
+            drop(blob);
+            assert_eq!(read(&sealed.open("p", b"torn").await.unwrap().0, 0, 12).await, b"after repair");
+            assert!(raw(&context, "p", b"torn").await.starts_with(BLOB_HEADER));
+            assert_eq!(sealed.open("p-blocks-values", b"prefix").await.unwrap().1, 0, "a child partition is admitted too");
+
+            // Outside the admitted partition, or with a byte the header does
+            // not have, nothing is rewritten.
+            raw_write(&context, "q", b"prefix", b"OIC".to_vec()).await;
+            raw_write(&context, "pq", b"prefix", b"OIC".to_vec()).await;
+            let mut foreign = BLOB_HEADER.to_vec();
+            foreign[0] = b'X';
+            raw_write(&context, "p", b"foreign", foreign.clone()).await;
+            for (partition, name, bytes) in [("q", &b"prefix"[..], b"OIC".to_vec()), ("pq", b"prefix", b"OIC".to_vec()), ("p", b"foreign", foreign)] {
+                assert!(matches!(sealed.open(partition, name).await.err().unwrap(), Error::BlobCorrupt(..)), "{partition}");
+                assert_eq!(raw(&context, partition, name).await, bytes, "{partition} was modified");
+            }
+        });
+    }
+
+    /// CodeRabbit review on PR #105: a write or resize whose sealed layout
+    /// has no representable physical offset is refused with
+    /// `OffsetOverflow` before the blob changes (it used to overflow
+    /// `index * PAIR`). Sparse writes below the limit still work.
+    #[test]
+    fn offsets_past_the_sealed_layout_are_refused_without_touching_the_blob() {
+        deterministic::Runner::default().start(|context| async move {
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
+            let (blob, _) = sealed.open("p", b"o").await.unwrap();
+            blob.write_at(3, b"abc".to_vec(), WriteOptions::SYNC).await.unwrap();
+            let before = raw(&context, "p", b"o").await;
+            for offset in [1u64 << 63, MAX_LOGICAL, u64::MAX - 1] {
+                assert!(matches!(blob.write_at(offset, vec![1u8], WriteOptions::SYNC).await.err().unwrap(), Error::OffsetOverflow), "{offset}");
+            }
+            assert!(matches!(blob.resize(1 << 63).await.err().unwrap(), Error::OffsetOverflow));
+            assert!(matches!(blob.resize(MAX_LOGICAL + 1).await.err().unwrap(), Error::OffsetOverflow));
+            blob.sync().await.unwrap();
+            assert_eq!(raw(&context, "p", b"o").await, before);
+            assert_eq!(read(&blob, 0, 6).await, b"\0\0\0abc");
+            blob.write_at(5 * CHUNK as u64 + 1, b"sparse".to_vec(), WriteOptions::SYNC).await.unwrap();
+            assert_eq!(read(&blob, 5 * CHUNK as u64 + 1, 6).await, b"sparse");
+        });
+    }
+
+    /// CodeRabbit review on PR #105: `read_at_buf` returns the caller's own
+    /// buffers with their chunk layout, as Commonware's `Blob` contract and
+    /// its runtime tests require, including when `len` fills only the
+    /// first of several initialized chunks.
+    #[test]
+    fn read_at_buf_fills_the_callers_buffers_in_place() {
+        use commonware_runtime::{Buf as _, IoBufMut};
+        deterministic::Runner::default().start(|context| async move {
+            let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
+            let (blob, _) = sealed.open("p", b"v").await.unwrap();
+            blob.write_at(0, b"hello world".to_vec(), WriteOptions::SYNC).await.unwrap();
+
+            let (a, b) = (IoBufMut::zeroed(4), IoBufMut::zeroed(7));
+            let (pa, pb) = (a.as_ref().as_ptr(), b.as_ref().as_ptr());
+            let mut out = blob.read_at_buf(0, 11, IoBufsMut::from(vec![a, b]), ReadOptions::default()).await.unwrap();
+            assert!(!out.is_single());
+            assert_eq!((out.chunk().as_ptr(), out.chunk()), (pa, &b"hell"[..]));
+            out.advance(4);
+            assert_eq!((out.chunk().as_ptr(), out.chunk()), (pb, &b"o world"[..]));
+
+            let (a, b) = (IoBufMut::zeroed(2), IoBufMut::zeroed(2));
+            let pa = a.as_ref().as_ptr();
+            let out = blob.read_at_buf(6, 2, IoBufsMut::from(vec![a, b]), ReadOptions::default()).await.unwrap();
+            assert!(!out.is_single(), "the caller's layout is kept");
+            assert_eq!((out.chunk().as_ptr(), out.remaining()), (pa, 2));
+            assert_eq!(out.chunk(), b"wo");
+
+            let (a, b) = (IoBufMut::with_capacity(3), IoBufMut::with_capacity(8));
+            let pa = a.as_ref().as_ptr();
+            let mut out = blob.read_at_buf(0, 11, IoBufsMut::from(vec![a, b]), ReadOptions::default()).await.unwrap();
+            assert_eq!((out.chunk().as_ptr(), out.chunk()), (pa, &b"hel"[..]));
+            out.advance(3);
+            assert_eq!(out.chunk(), b"lo world");
+
+            let single = IoBufMut::zeroed(5);
+            let ps = single.as_ref().as_ptr();
+            let out = blob.read_at_buf(6, 5, single, ReadOptions::default()).await.unwrap();
+            assert_eq!((out.chunk().as_ptr(), out.chunk()), (ps, &b"world"[..]));
+        });
+    }
+
+    /// CodeRabbit review on PR #105: a shrink whose key fails must not make
+    /// bytes the handle still reports read as zeros. The new last chunk is
+    /// read before the blob is truncated, so the failure changes nothing.
+    #[test]
+    fn a_failed_shrink_keeps_every_byte_the_handle_reports() {
+        deterministic::Runner::default().start(|context| async move {
+            let backend = Arc::new(Flaky(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
+            let sealed = sealed_context(&context, AtRestKey::protected(backend.clone())).await;
+            let (blob, _) = sealed.open("p", b"shrink").await.unwrap();
+            let data: Vec<u8> = (0..3 * CHUNK).map(|i| (i % 251) as u8 + 1).collect();
+            blob.write_at(0, data.clone(), WriteOptions::SYNC).await.unwrap();
+            backend.1.store(true, Ordering::SeqCst);
+            assert!(matches!(blob.resize(CHUNK as u64 + 7).await.err().unwrap(), Error::ReadFailed));
+            backend.1.store(false, Ordering::SeqCst);
+            assert_eq!(read(&blob, 2 * CHUNK as u64, CHUNK).await, data[2 * CHUNK..], "the third chunk survived the failed shrink");
+            blob.resize(CHUNK as u64 + 7).await.unwrap();
+            assert_eq!(read(&blob, 0, CHUNK + 7).await, data[..CHUNK + 7]);
+            assert!(matches!(blob.read_at(0, CHUNK + 8, ReadOptions::default()).await.err().unwrap(), Error::BlobInsufficientLength));
+        });
+    }
+
+    /// CodeRabbit review on PR #105: admission must find D2 data in the
+    /// marshal block caches too. Marshal opens epoch 0's caches at start
+    /// when it has no saved epoch range, and the runtime's pinned epoch is
+    /// where it writes, so a legacy blob restored into either is refused and
+    /// no marker is written.
+    #[test]
+    fn admission_refuses_legacy_marshal_cache_blobs_and_writes_no_marker() {
+        use commonware_consensus::types::Epoch;
+        deterministic::Runner::default().start(|context| async move {
+            let key = AtRestKey::from_bytes([9; 32]);
+            for (prefix, partition) in [("a", "a-marshal-cache-cache-0-verified-value"), ("b", "b-marshal-cache-cache-3-notarized-key")] {
+                let (inner, _) = context.open(partition, b"0").await.unwrap();
+                inner.write_at(0, b"plaintext block".to_vec(), WriteOptions::SYNC).await.unwrap();
+                drop(inner);
+                let refused = admit(&context, &key, prefix, Epoch::new(3)).await.err().expect("legacy cache admitted");
+                assert_eq!(refused.code, ErrorCode::RecoveryRequired, "{partition}");
+                assert!(
+                    matches!(context.scan(&format!("{prefix}-at-rest")).await, Err(Error::PartitionMissing(_))),
+                    "a refused admission created {prefix}-at-rest"
+                );
+            }
         });
     }
 }

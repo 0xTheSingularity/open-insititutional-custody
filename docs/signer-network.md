@@ -210,8 +210,16 @@ caches. `FollowerConfig::storage_key` is mandatory; there is no plaintext
 mode. `runtime::start` refuses (`RecoveryRequired`) D2 storage written in
 plaintext before these archives were sealed, or sealed under another key,
 and leaves it unchanged. No shipped binary runs the D2 runtime yet, so this
-refusal, not a migration, covers older test deployments: move that storage
-aside and provision the node's D2 storage again. The certificate archive,
+refusal, not a migration, covers older test deployments. Moving that storage
+aside and provisioning the node's D2 storage again recovers a node only when
+its independently retained finalized floor is still genesis.
+`runtime::start` opens the follower journal before catch-up, and
+`Follower::open` refuses a journal that ends below the retained floor
+(`RecoveryRequired`), so an empty replacement cannot start a node whose
+floor is above genesis. Restoring sealed, authenticated history up to that
+floor is not available yet; such a node stays refused. Never lower or delete
+the retained floor to get past this: the floor is what detects a rolled-back
+journal. The certificate archive,
 the consensus vote journal and the equivocation journal hold only digests,
 votes and signatures (Class P), and the coordinator's `FileOperationStore`
 holds only identifiers and hashes. The single-host development stack

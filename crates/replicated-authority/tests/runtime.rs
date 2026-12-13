@@ -239,12 +239,13 @@ fn four_real_engines_halt_below_quorum_then_finalize_release_and_recover() {
         // blobs read through the sealed context do hold it.
         let marker = fixture.built.package.intent.intent_id.as_str().as_bytes().to_vec();
         let key = oic_at_rest::AtRestKey::from_bytes(KEY);
-        let sealed = SealedContext::new(context.child("inspect"), key.clone());
         let epoch = committee.trust.epoch();
         let contains = |files: &[Vec<u8>]| files.iter().any(|bytes| bytes.windows(marker.len()).any(|w| w == marker));
         for index in 0..4 {
             let mut raw = Vec::new();
             let mut opened = Vec::new();
+            let admission = sealed_storage::admit(&context, &key, &format!("replica-{index}"), epoch).await.unwrap();
+            let sealed = SealedContext::new(context.child("inspect"), &admission);
             for partition in partitions(&format!("replica-{index}"), epoch) {
                 raw.extend(blobs(&context, &partition).await);
                 if partition.contains("-blocks-") || partition.contains("-marshal-") {
@@ -259,12 +260,17 @@ fn four_real_engines_halt_below_quorum_then_finalize_release_and_recover() {
         // Opening that storage under another key, or D2 storage written in
         // plaintext before its archives were sealed, is refused unchanged.
         let other = oic_at_rest::AtRestKey::from_bytes([0x5b; 32]);
-        assert_eq!(sealed_storage::admit(&context, &other, "replica-2").await.unwrap_err().code, oic_domain_types::ErrorCode::RecoveryRequired);
+        assert_eq!(sealed_storage::admit(&context, &other, "replica-2", epoch).await.unwrap_err().code, oic_domain_types::ErrorCode::RecoveryRequired);
         let (blob, _) = context.open("legacy-blocks-values", b"0").await.unwrap();
         blob.write_at(0, b"plaintext block".to_vec(), WriteOptions::SYNC).await.unwrap();
-        let refused = sealed_storage::admit(&context, &key, "legacy").await.unwrap_err();
+        let refused = sealed_storage::admit(&context, &key, "legacy", epoch).await.unwrap_err();
         assert_eq!(refused.code, oic_domain_types::ErrorCode::RecoveryRequired);
-        assert!(blobs(&context, "legacy-at-rest").await.is_empty(), "a refused admission writes no marker");
+        // Scan for the marker by name: `blobs` skips empty blobs, and an
+        // empty marker would be a write too.
+        assert!(
+            matches!(context.scan("legacy-at-rest").await, Err(commonware_runtime::Error::PartitionMissing(_))),
+            "a refused admission created its marker partition"
+        );
     });
 }
 
@@ -288,10 +294,17 @@ fn partitions(prefix: &str, epoch: commonware_consensus::types::Epoch) -> Vec<St
     names
 }
 
-/// The content of every blob in `partition`; none when it does not exist.
+/// The content of every non-empty blob in `partition`; none when the
+/// partition does not exist. Any other scan failure fails the test, so a
+/// partition that could not be read never passes a plaintext check.
 async fn blobs<S: Storage>(storage: &S, partition: &str) -> Vec<Vec<u8>> {
+    let names = match storage.scan(partition).await {
+        Ok(names) => names,
+        Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
+        Err(error) => panic!("scanning {partition}: {error}"),
+    };
     let mut out = Vec::new();
-    for name in storage.scan(partition).await.unwrap_or_default() {
+    for name in names {
         let (blob, len) = storage.open(partition, &name).await.unwrap();
         if len > 0 {
             out.push(blob.read_at(0, len as usize, ReadOptions::default()).await.unwrap().coalesce().as_ref().to_vec());
