@@ -349,8 +349,9 @@ struct State {
     /// slot of an incomplete pair). They are cut off before the blob grows
     /// or a resize returns, so they never become readable.
     dirty: bool,
-    /// A write failed after it may have stored chunks, so authenticated
-    /// data may lie past `logical` (a failed append's first chunks). The
+    /// A write or resize failed after it may have changed chunks, so
+    /// authenticated data may lie past `logical` (a failed append's first
+    /// chunks, or the old tail of a shrink whose tail rewrite failed). The
     /// blob is cut back to `logical` before the next write or sync, so a
     /// later write never carries those bytes into its chunk and a reopen
     /// after a successful sync reports the length this handle reported.
@@ -658,7 +659,11 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         let mut state = self.state.lock().await;
         // Growing past a failed append's chunks would make them readable.
         self.reconcile(&mut state).await?;
-        self.cut(&mut state, len).await
+        let cut = self.cut(&mut state, len).await;
+        // A shrink that failed after it cut whole pairs reports the shorter
+        // length while the last chunk may still hold its longer data.
+        state.ragged |= cut.is_err();
+        cut
     }
 
     /// Holds the lock across the sync so no write lands between the sync
@@ -1485,6 +1490,37 @@ mod tests {
             let blob = failed_append(&context, &sealed, &key, b"q", &armed, &pattern).await;
             blob.resize(2 * CHUNK as u64).await.unwrap();
             assert_eq!(read(&blob, 0, 2 * CHUNK).await, vec![0; 2 * CHUNK], "the failed append became readable");
+        });
+    }
+
+    /// Codex review on PR #105: a shrink that cuts whole pairs and then
+    /// fails to rewrite the new last chunk reports the shorter length while
+    /// that chunk still holds its longer data. A later growing resize reads
+    /// zeros past the shorter length, here and after a reopen (bytes 3000
+    /// to 4095 used to come back).
+    #[test]
+    fn a_failed_shrink_never_brings_back_the_cut_bytes() {
+        deterministic::Runner::default().start(|context| async move {
+            let key = AtRestKey::from_bytes([9; 32]);
+            let sealed = sealed_context(&context, key.clone()).await;
+            drop(sealed.open("p", b"s").await.unwrap());
+            let (inner, physical) = context.open("p", b"s").await.unwrap();
+            let armed = Arc::new(AtomicUsize::new(0));
+            let blob = SealedBlob::open(Tearing { inner, armed: armed.clone() }, physical, key.clone(), "p", b"s", true).await.unwrap();
+            let pattern: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 251) as u8 + 1).collect();
+            blob.write_at(0, pattern.clone(), WriteOptions::SYNC).await.unwrap();
+            armed.store(1, Ordering::SeqCst);
+            assert!(blob.resize(3000).await.is_err());
+            assert_eq!(blob.state.lock().await.logical, 3000);
+            blob.resize(CHUNK as u64 + 100).await.unwrap();
+            let mut expected = pattern[..3000].to_vec();
+            expected.resize(CHUNK + 100, 0);
+            assert_eq!(read(&blob, 0, CHUNK + 100).await, expected, "cut bytes came back");
+            blob.sync().await.unwrap();
+            drop(blob);
+            let (blob, len) = sealed.open("p", b"s").await.unwrap();
+            assert_eq!(len, CHUNK as u64 + 100);
+            assert_eq!(read(&blob, 0, CHUNK + 100).await, expected, "cut bytes came back after a reopen");
         });
     }
 
