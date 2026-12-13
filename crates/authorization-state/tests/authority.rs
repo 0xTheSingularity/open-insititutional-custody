@@ -1894,4 +1894,12 @@ fn admin_roster_keeps_administrators_separate_from_approvers() {
     assert!(matches!(e.auth.propose_admin_roster(&with("admin-4", &admin4)).unwrap(), PolicyChangeOutcome::Scheduled { .. }));
     assert_eq!(code(enroll("approver-2", &admin4)), ErrorCode::InvalidRequest);
     assert_eq!(code(enroll("admin-4", &SigningKey::from_bytes(&[92; 32]))), ErrorCode::InvalidRequest);
+
+    // Codex finding on PR #117: an authority reopened with admin-4's key as
+    // its receipt key refuses to put the scheduled roster in force; the
+    // authority RPC server would refuse every request under it.
+    let reopened = Authority::open(e.store.clone(), e.auth.fence_token(), config(), admin4, e.clock.clone()).unwrap();
+    e.clock.advance(DAY);
+    assert_eq!(code(reopened.activate_scheduled_admin_roster()), ErrorCode::InvalidRequest);
+    assert_eq!(reopened.admin_roster().unwrap(), genesis);
 }

@@ -1608,4 +1608,14 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
         admin_approves(&app, &world, &proposal, n).await;
     }
     assert_eq!(world.authority.admin_roster().unwrap().admin_quorum, 3);
+
+    // Codex finding on PR #117: a restart supplies the provisioned objects,
+    // signed by two; the re-signed ones stored above them stay in force.
+    assert_eq!(api.install_signer_trust(&genesis).unwrap(), api.current_signer_trust().unwrap());
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    assert_eq!(api.install_material_enrollment(&provisioned).unwrap(), api.material_enrollment().unwrap());
 }

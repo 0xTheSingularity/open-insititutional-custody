@@ -69,31 +69,42 @@ impl<S: AuthorityStore> Api<S> {
     /// opened with. Call it at every start; one at or below the stored epoch
     /// leaves the stored one (an API-activated successor stays), except that
     /// a different configuration at the stored epoch is `Conflict`. Refuses
-    /// one for another institution or environment, or without its own
-    /// administrative quorum (`InvalidRequest`, `InvalidSignature`).
+    /// one for another institution or environment (`InvalidRequest`), and
+    /// (`InvalidSignature`) when the configuration it keeps lacks the
+    /// administrative quorum of the roster in force: a provisioned one the
+    /// roster no longer accepts is fine once a re-signed one is stored above
+    /// it.
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
         // Taken in this order everywhere: a proposal step holds the first
         // when it writes under the second.
         let _governance = crate::governance::GOVERNANCE_WRITES.lock();
         let _roster = crate::admin_roster::ROSTER_WRITES.lock();
         let authority = self.coordinator.authority();
-        verify_signer_trust_config(config, &authority.admin_roster()?, &authority.config().institution_id, &authority.config().environment_id)?;
+        let (inst, env) = (&authority.config().institution_id, &authority.config().environment_id);
+        check_signer_trust_shape(config, inst, env)?;
+        let roster = authority.admin_roster()?;
         loop {
-            match self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)? {
-                None => {
-                    if self.store.insert_record(SIGNER_TRUST.0, SIGNER_TRUST.1, config)? == *config {
-                        return Ok(config.clone());
-                    }
-                }
-                Some(c) if c.config_epoch == config.config_epoch && c != *config => {
+            let stored = self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
+            match &stored {
+                Some(c) if c.config_epoch == config.config_epoch && c != config => {
                     return Err(OicError::new(ErrorCode::Conflict, "a different signer trust configuration is stored at this epoch"));
                 }
-                Some(c) if c.config_epoch >= config.config_epoch => return Ok(c),
+                Some(c) if c.config_epoch >= config.config_epoch => {
+                    verify_signer_trust_config(c, &roster, inst, env)?;
+                    return Ok(c.clone());
+                }
+                _ => verify_signer_trust_config(config, &roster, inst, env)?,
+            }
+            let written = match stored {
+                None => self.store.insert_record(SIGNER_TRUST.0, SIGNER_TRUST.1, config)? == *config,
                 Some(c) => match self.store.replace_record(SIGNER_TRUST.0, SIGNER_TRUST.1, &c, config) {
-                    Ok(()) => return Ok(config.clone()),
-                    Err(e) if e.code == ErrorCode::Conflict => {}
+                    Ok(()) => true,
+                    Err(e) if e.code == ErrorCode::Conflict => false,
                     Err(e) => return Err(e),
                 },
+            };
+            if written {
+                return Ok(config.clone());
             }
         }
     }

@@ -319,18 +319,24 @@ impl<S: AuthorityStore> Api<S> {
     /// Install the deployment's admin-signed material enrollment, the one its
     /// signers load. Call it at every start with the provisioned enrollment;
     /// an enrollment at or below the stored epoch is ignored, so a newer one
-    /// an asset proposal produced stays. Refuses (`InvalidSignature`) one the
-    /// authority's administrative quorum did not sign, and (`ScopeMismatch`)
-    /// one for another institution or environment.
+    /// an asset proposal produced stays. Refuses (`InvalidSignature`) when
+    /// the enrollment it keeps lacks the administrative quorum of the roster
+    /// in force, and (`ScopeMismatch`) one for another institution or
+    /// environment. A provisioned enrollment the roster no longer accepts is
+    /// fine once a re-signed one is stored above it.
     pub fn install_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
         let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let config = self.coordinator.authority().config();
         if enrollment.institution_id != config.institution_id || enrollment.environment_id != config.environment_id {
             return Err(OicError::scope("material enrollment belongs to another institution or environment"));
         }
+        let kept = match self.store.material_enrollment()? {
+            Some(stored) if stored.enrollment_epoch >= enrollment.enrollment_epoch => stored,
+            _ => enrollment.clone(),
+        };
         let roster = self.coordinator.authority().admin_roster()?;
-        verify_material_enrollment_admin_signatures(enrollment, &roster.admin_keys, roster.admin_quorum)?;
-        self.store.advance_material_enrollment(enrollment)
+        verify_material_enrollment_admin_signatures(&kept, &roster.admin_keys, roster.admin_quorum)?;
+        self.store.advance_material_enrollment(&kept)
     }
 
     /// The newest admin-signed material enrollment
