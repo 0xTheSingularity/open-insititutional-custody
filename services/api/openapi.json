@@ -37,7 +37,11 @@
     },
     "/v1/intents/{id}/cancel": {
       "parameters": [{ "$ref": "#/components/parameters/Id" }],
-      "post": { "operationId": "cancelIntent", "summary": "Cancel only before API dispatch (propose capability)", "description": "Idempotent after cancellation. Never revokes an already issued native signature; a started or ambiguous dispatch cannot be cancelled.", "responses": { "200": { "$ref": "#/components/responses/IntentRecord" }, "default": { "$ref": "#/components/responses/Error" } } }
+      "post": { "operationId": "cancelIntent", "summary": "Cancel before API dispatch; after a signature, record a cancel request (propose capability)", "description": "Idempotent after cancellation. Never revokes an already issued native signature: once a candidate (or a replaced one) is signed, the broadcaster records the request, stops rebroadcasts and replacements, and the call answers ISSUANCE_UNCERTAIN. A started dispatch without stored issuance cannot be cancelled.", "responses": { "200": { "$ref": "#/components/responses/IntentRecord" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/intents/{id}/replacement": {
+      "parameters": [{ "$ref": "#/components/parameters/Id" }],
+      "post": { "operationId": "replaceIntentCandidate", "summary": "Build a higher-fee replacement of a signed intent's candidate (propose capability)", "description": "RFC 0001 §9.4. The next candidate revision spends the same native resource (EVM sender and nonce, Bitcoin inputs) with a higher fee within the intent's max fee. It needs fresh exact approval and passes policy again at submit; the earlier signed candidate moves to superseded and stays watched because it may still execute, and exposure stays reserved until chain evidence settles one candidate. Repeating returns the same record while the replacement awaits submit. CONFLICT after a cancel request or once a candidate is included; UNSUPPORTED_CAPABILITY on chains without same-resource replacement.", "responses": { "200": { "$ref": "#/components/responses/IntentRecord" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
     "/v1/intents/{id}/checks": {
       "parameters": [{ "$ref": "#/components/parameters/Id" }],

@@ -1831,3 +1831,117 @@ async fn user_key_backup_escrow_and_agent_lifecycle_over_http() {
         ]
     );
 }
+
+/// Create, approve and sign one EVM intent over HTTP; returns the router and
+/// the signed record.
+async fn signed_evm_intent(world: &World, c: &Chain, api: &Arc<Api<InMemoryAuthorityStore>>, id: &str) -> (Router, IntentRecord) {
+    let app = router(api.clone());
+    let intent = c.intent(id, 123_456, 10_000_000_000_000_000, ApprovalMode::ExactCandidate);
+    let (status, created) = call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(&intent).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let record: IntentRecord = serde_json::from_value(created).unwrap();
+    // Nothing is signed yet, so there is nothing to replace.
+    let (_, error) = call(&app, "POST", &format!("/v1/intents/{id}/replacement"), "proposer", None).await;
+    assert_eq!(error["code"], "RESOURCE_CONFLICT", "{error}");
+    let grant = serde_json::to_value(world.exact_grant(&record.built, 0)).unwrap();
+    let (status, body) = call(&app, "POST", &format!("/v1/intents/{id}/approvals"), "approver", Some(grant)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, signed) = call(&app, "POST", &format!("/v1/intents/{id}/submit"), "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    (app, serde_json::from_value(signed).unwrap())
+}
+
+fn evm_api(world: &World, evm: &EvmChain, path: &std::path::Path) -> Arc<Api<InMemoryAuthorityStore>> {
+    enroll_approvers(world);
+    let c = &evm.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]))).unwrap();
+    api(world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), path)
+}
+
+#[tokio::test]
+async fn evm_http_fee_replacement_needs_fresh_approval_and_pays_once() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-fee-bump").await;
+    let replacement = "/v1/intents/http-fee-bump/replacement";
+    assert_eq!(call(&app, "POST", replacement, "reader", None).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = call(&app, "POST", replacement, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let replaced: IntentRecord = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(replaced.built.candidate.candidate_revision, 2);
+    assert_ne!(replaced.built.candidate.candidate_id, signed.built.candidate.candidate_id);
+    assert_eq!(replaced.built.verified.claims.resources, signed.built.verified.claims.resources, "same sender and nonce");
+    assert!(replaced.built.verified.claims.native_fees[0].amount_base_units > signed.built.verified.claims.native_fees[0].amount_base_units);
+    assert_eq!((replaced.dispatch.clone(), replaced.issuance.is_none(), replaced.approvals.len()), (DispatchState::Ready, true, 0));
+    assert_eq!(replaced.superseded.len(), 1);
+    assert_eq!(replaced.superseded[0].issuance, signed.issuance.clone().unwrap());
+    assert_eq!(call(&app, "POST", replacement, "proposer", None).await.1, body, "a repeat returns the waiting replacement");
+
+    // The earlier exact grant does not cover revision 2: fresh approval first.
+    let submit = "/v1/intents/http-fee-bump/submit";
+    let (status, error) = call(&app, "POST", submit, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("APPROVAL_REQUIRED")), "{error}");
+    let grant = serde_json::to_value(world.exact_grant(&replaced.built, 0)).unwrap();
+    let (status, body) = call(&app, "POST", "/v1/intents/http-fee-bump/approvals", "approver", Some(grant)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", submit, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bumped: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(bumped.issuance.as_ref().unwrap().signed.signed.candidate_revision, 2);
+
+    // Both signed candidates may execute until the nonce is used: the family
+    // is charged once, and the broadcaster watches both.
+    let family = signed.built.candidate.operation_family_id.clone();
+    let outstanding = || world.authority.exposure(&vault_id(), &BudgetKey::Asset { asset_id: c.asset.asset_id.clone() }, 86_400).unwrap();
+    assert_eq!(outstanding(), Amount(123_456));
+    assert_eq!(api.broadcaster.record(&family).unwrap().unwrap().possibly_issued().len(), 2);
+
+    evm.sim.mine_blocks(4).unwrap();
+    let (status, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::FinalizedSuccess);
+    let paid = evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(paid, 123_456, "paid exactly once");
+    assert_eq!(outstanding(), Amount(123_456), "the settled payment, nothing outstanding beside it");
+    let rec = api.broadcaster.record(&family).unwrap().unwrap();
+    assert_eq!(rec.candidate.candidate_revision, 2, "the included bump is the current candidate");
+    // The event stream names the candidate that settled.
+    let settled = api.reconciler.events_since(0, 1000).unwrap().into_iter().rev().find_map(|e| match e.body.kind {
+        LifecycleEventKind::OperationStateChanged { to: LifecycleState::FinalizedSuccess, candidate_revision, .. } => candidate_revision,
+        _ => None,
+    });
+    assert_eq!(settled, Some(2));
+    let (status, error) = call(&app, "POST", replacement, "proposer", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+}
+
+#[tokio::test]
+async fn cancel_after_a_replacement_is_a_request_and_stops_the_replacement() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-bump-cancel").await;
+    let (status, body) = call(&app, "POST", "/v1/intents/http-bump-cancel/replacement", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let replaced: IntentRecord = serde_json::from_value(body).unwrap();
+    let grant = serde_json::to_value(world.exact_grant(&replaced.built, 0)).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/intents/http-bump-cancel/approvals", "approver", Some(grant)).await.0, StatusCode::OK);
+    // The replacement awaits submit, but revision 1 is signed: cancel is only a request.
+    let (status, error) = call(&app, "POST", "/v1/intents/http-bump-cancel/cancel", "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert_eq!(api.store.get(&IntentId::unchecked("http-bump-cancel")).unwrap().dispatch, DispatchState::Ready);
+    // No replacement is signed after the request; nothing was reserved for it.
+    let (status, error) = call(&app, "POST", "/v1/intents/http-bump-cancel/submit", "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("CONFLICT")), "{error}");
+    let family = signed.built.candidate.operation_family_id.clone();
+    assert_eq!(world.authority.family(&family).unwrap().candidates.len(), 1);
+    // The signed original still lands and is reported.
+    evm.sim.mine_blocks(4).unwrap();
+    let (_, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::FinalizedSuccess);
+}

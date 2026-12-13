@@ -6,6 +6,16 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Fee replacement through the API (RFC 0001 §9.4; not audited).**
+`POST /v1/intents/{id}/replacement` builds a higher-fee revision of a signed
+intent's candidate (EVM: same sender, nonce and transfer; Bitcoin: the same
+inputs) from fresh evidence. The replacement needs fresh exact approval and
+passes policy again at submit; the earlier signed candidate stays in the
+record's `superseded` list and stays watched, and the operation is charged
+once until the chain includes one candidate. Cancel after a replacement is
+a recorded request (`ISSUANCE_UNCERTAIN`), never a guarantee. An active
+same-nonce EVM cancel transaction is not built yet.
+
 **Cosmos exit transactions (`oic-adapter-cosmos`, module `exit`; not
 audited).** `ExitGrant` builds the pre-signed exit of a super wallet: an
 authz `MsgGrant` of `MsgSend` to the user's exit address with no

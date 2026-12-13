@@ -128,6 +128,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/intents/{id}/approvals", post(approve::<S>))
         .route("/v1/intents/{id}/submit", post(submit::<S>))
         .route("/v1/intents/{id}/cancel", post(cancel::<S>))
+        .route("/v1/intents/{id}/replacement", post(replace::<S>))
         .route("/v1/intents/{id}/checks", get(intent_checks::<S>))
         .route("/v1/intents/{id}/screening", post(rescreen::<S>))
         .route("/v1/operations/{id}", get(operation::<S>))
@@ -582,6 +583,17 @@ async fn cancel<S: AuthorityStore + 'static>(
 ) -> Result<Json<IntentRecord>, HttpError> {
     let p = principal(&api, &headers)?;
     blocking(move || api.cancel(&p, &IntentId::unchecked(id))).await
+}
+
+/// Build a higher-fee replacement of a signed intent's candidate with
+/// propose access; approve and submit it like a first candidate.
+async fn replace<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<IntentRecord>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.replace(&p, &IntentId::unchecked(id))).await
 }
 
 /// Resolve an operation family and require the requested access to its vault.
