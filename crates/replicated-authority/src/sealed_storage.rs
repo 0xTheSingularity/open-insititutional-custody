@@ -168,7 +168,13 @@ impl<E: Storage> SealedContext<E> {
             let (blob, len) = self.inner.open(&marker_partition, &name).await?;
             let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await?.coalesce().as_ref().to_vec() };
             match oic_at_rest::open(&self.key, PARTITION_MARKER_PURPOSE, &bytes) {
-                Ok(content) => has_marker = content.as_slice() == partition.as_bytes(),
+                // A readable marker may not be durable yet (its write's sync
+                // failed): sync it before it grants repair.
+                Ok(content) if content.as_slice() == partition.as_bytes() => {
+                    blob.sync().await?;
+                    has_marker = true;
+                }
+                Ok(_) => {}
                 // Torn: it was synced before any blob of the partition was
                 // created, so the scan below decides.
                 Err(error) if error.code == ErrorCode::RecoveryRequired => {}
@@ -683,8 +689,9 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, ep
             ErrorCode::RecoveryRequired,
             format!(
                 "D2 storage {partition} was written before its block archives were sealed at rest and holds Class C plaintext; \
-                 it cannot be opened sealed. Move it aside and provision this node's D2 storage again; that recovers a node only \
-                 while its retained finalized floor is genesis (see docs/signer-network.md). Never lower the retained floor"
+                 it cannot be opened sealed. Move its block-content partitions aside and provision them again, keeping the \
+                 -votes and -equivocations journals in place; that recovers a node only while its retained finalized floor \
+                 is genesis (see docs/signer-network.md). Never lower the retained floor"
             ),
         ));
     }
@@ -1010,6 +1017,113 @@ mod tests {
                 assert_eq!(&raw(&context, partition, name).await, bytes, "{partition} was modified");
             }
             assert_eq!(read(&at_epoch_3.open("p-blocks-values", b"first").await.unwrap().0, 0, 6).await, b"sealed");
+        });
+    }
+
+    /// A blob whose writes stay unsynced until `sync`, which fails while
+    /// `fail_sync` is set, and whose unsynced bytes a later open still sees
+    /// (as a file system shows them), unlike the deterministic runtime.
+    #[derive(Clone)]
+    struct Visible<B> {
+        inner: B,
+        len: Arc<std::sync::atomic::AtomicU64>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl<B: commonware_runtime::Blob> commonware_runtime::Blob for Visible<B> {
+        async fn read_at_buf(&self, offset: u64, len: usize, bufs: impl Into<IoBufsMut> + Send, options: ReadOptions) -> Result<IoBufsMut, Error> {
+            self.inner.read_at_buf(offset, len, bufs, options).await
+        }
+
+        async fn read_at(&self, offset: u64, len: usize, options: ReadOptions) -> Result<IoBufsMut, Error> {
+            self.inner.read_at(offset, len, options).await
+        }
+
+        async fn write_at(&self, offset: u64, bufs: impl Into<IoBufs> + Send, options: WriteOptions) -> Result<(), Error> {
+            let bytes = bufs.into().coalesce().as_ref().to_vec();
+            let end = offset + bytes.len() as u64;
+            self.inner.write_at(offset, bytes, WriteOptions::default()).await?;
+            self.len.fetch_max(end, Ordering::SeqCst);
+            if options.contains(WriteOptions::SYNC) {
+                return self.sync().await;
+            }
+            Ok(())
+        }
+
+        async fn resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.resize(len).await?;
+            self.len.store(len, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn sync(&self) -> Result<(), Error> {
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(Error::WriteFailed);
+            }
+            self.inner.sync().await
+        }
+
+        async fn start_sync(&self) -> Handle<()> {
+            Handle::ready(self.sync().await)
+        }
+    }
+
+    /// Storage over the deterministic context that hands back the handle it
+    /// already opened, so unsynced bytes stay visible across opens.
+    struct VisibleStorage {
+        inner: deterministic::Context,
+        open: std::sync::Mutex<std::collections::BTreeMap<(String, Vec<u8>), (Visible<<deterministic::Context as Storage>::Blob>, BlobVersion)>>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl Storage for VisibleStorage {
+        type Blob = Visible<<deterministic::Context as Storage>::Blob>;
+
+        async fn open_versioned(&self, partition: &str, name: &[u8], versions: RangeInclusive<BlobVersion>) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+            let key = (partition.to_string(), name.to_vec());
+            if let Some((blob, version)) = self.open.lock().unwrap().get(&key) {
+                return Ok((blob.clone(), blob.len.load(Ordering::SeqCst), *version));
+            }
+            let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+            let blob = Visible { inner, len: Arc::new(std::sync::atomic::AtomicU64::new(len)), fail_sync: self.fail_sync.clone() };
+            self.open.lock().unwrap().insert(key, (blob.clone(), version));
+            Ok((blob, len, version))
+        }
+
+        async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+            self.inner.remove(partition, name).await
+        }
+
+        async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+            self.inner.scan(partition).await
+        }
+    }
+
+    /// CodeRabbit follow-up on PR #105: a partition marker whose write
+    /// became readable but whose sync failed must be synced before a retry
+    /// lets it grant repair. Otherwise a crash after the partition's first
+    /// blob loses the marker, and a torn first header there is refused.
+    #[test]
+    fn a_readable_but_unsynced_partition_marker_is_synced_before_it_grants_repair() {
+        let key = AtRestKey::from_bytes([9; 32]);
+        let first = key.clone();
+        let (_, checkpoint) = deterministic::Runner::default().start_and_recover(|context| async move {
+            let admission = admit(&context, &first, "p", commonware_consensus::types::Epoch::zero()).await.unwrap();
+            let fail_sync = Arc::new(AtomicBool::new(true));
+            let storage = VisibleStorage { inner: context.child("visible"), open: Default::default(), fail_sync: fail_sync.clone() };
+            let sealed = SealedContext::new(storage, &admission);
+            assert!(sealed.open("p-x", b"first").await.is_err(), "the marker sync fails");
+            fail_sync.store(false, Ordering::SeqCst);
+            drop(sealed.open("p-x", b"first").await.unwrap());
+            drop(sealed);
+            // The crash interrupts a rewrite of the first header.
+            let mut torn = BLOB_HEADER.to_vec();
+            torn[..8].fill(0);
+            raw_write(&context, "p-x", b"first", torn).await;
+        });
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let sealed = sealed_context(&context, key).await;
+            assert_eq!(sealed.open("p-x", b"first").await.unwrap().1, 0, "the marker survived the crash");
         });
     }
 

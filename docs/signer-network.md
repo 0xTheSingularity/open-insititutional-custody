@@ -210,9 +210,16 @@ caches. `FollowerConfig::storage_key` is mandatory; there is no plaintext
 mode. `runtime::start` refuses (`RecoveryRequired`) D2 storage written in
 plaintext before these archives were sealed, or sealed under another key,
 and leaves it unchanged. No shipped binary runs the D2 runtime yet, so this
-refusal, not a migration, covers older test deployments. Moving that storage
-aside and provisioning the node's D2 storage again recovers a node only when
-its independently retained finalized floor is still genesis.
+refusal, not a migration, covers older test deployments. Moving the refused
+block-content partitions aside and provisioning them again recovers a node
+only when its independently retained finalized floor is still genesis. Keep
+the consensus vote journal (`<partition>-votes`) and the equivocation journal
+(`<partition>-equivocations`) in place: they are not sealed, the runtime
+reads them unchanged, and replaying the vote journal is what stops the
+replica from casting a second, conflicting vote in a view it already voted
+in. A genesis floor does not mean the replica never voted. If those journals
+cannot be kept, do not restart the replica as a voter under the same key and
+epoch.
 `runtime::start` opens the follower journal before catch-up, and
 `Follower::open` refuses a journal that ends below the retained floor
 (`RecoveryRequired`), so an empty replacement cannot start a node whose
