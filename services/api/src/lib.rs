@@ -470,14 +470,16 @@ impl<S: AuthorityStore> Api<S> {
     /// authority reads, evidence collection, and builder errors propagate.
     fn build(&self, intent: &Intent) -> OicResult<BuiltCandidate> {
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
-        let (adapter, inputs) = self.build_inputs(intent, CandidateId::unchecked(format!("api-{family}")), 1, &[])?;
+        let (adapter, inputs) = self.build_inputs(intent, CandidateId::unchecked(format!("api-{family}")), 1, &[], false)?;
         builder::build(adapter.as_ref(), &inputs)
     }
 
     /// The builder inputs for one candidate of `intent`: trusted catalog
-    /// objects, the active policy and fresh latest evidence, with the pinned
-    /// adapter of the intent's chain profile. `replaced` names the native
-    /// resources of the signed candidate a replacement spends again, so the
+    /// objects, the active policy and fresh latest evidence (for the
+    /// cancellation transaction instead of the transfer when
+    /// `cancellation`), with the pinned adapter of the intent's chain
+    /// profile. `replaced` names the native resources of the signed
+    /// candidate a replacement or cancellation spends again, so the
     /// evidence still shows inputs a mempool transaction spends.
     fn build_inputs(
         &self,
@@ -485,6 +487,7 @@ impl<S: AuthorityStore> Api<S> {
         candidate_id: CandidateId,
         candidate_revision: u32,
         replaced: &[NativeResource],
+        cancellation: bool,
     ) -> OicResult<(Arc<dyn ChainAdapter>, BuildInputs)> {
         let c = &self.catalog;
         let IntentOperation::AssetTransfer {
@@ -538,6 +541,7 @@ impl<S: AuthorityStore> Api<S> {
                 amount_base_units: *amount_base_units,
                 lookup_tables: vec![],
                 replaced: replaced.to_vec(),
+                cancellation,
             })?;
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
         let adapter = c
@@ -936,6 +940,7 @@ impl<S: AuthorityStore> Api<S> {
             CandidateId::unchecked(format!("api-{family}-r{revision}")),
             revision,
             &signed.built.verified.claims.resources,
+            false,
         )?;
         let built = builder::build_replacement(adapter.as_ref(), &inputs, &signed.built.candidate)?;
         superseded.push(signed);
@@ -971,8 +976,10 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// Repeating the call while the cancellation awaits submit returns the
     /// same record; calling it after the cancellation was signed builds a
-    /// higher-fee cancellation. Refusals: `ResourceConflict` before the
-    /// first signature (use [`Self::cancel`], which needs no transaction);
+    /// higher-fee cancellation. A fee replacement awaiting approval is
+    /// dropped (it was never signed) and the cancellation replaces the last
+    /// signed candidate. Refusals: `ResourceConflict` before the first
+    /// signature (use [`Self::cancel`], which needs no transaction);
     /// `IssuanceUncertain` while dispatch is in flight without stored
     /// issuance or for a quarantined family; `Conflict` once a candidate is
     /// included or the operation is resolved; `UnsupportedCapability` for
@@ -986,12 +993,18 @@ impl<S: AuthorityStore> Api<S> {
         if old.dispatch == DispatchState::Ready && old.built.decoded.is_cancellation() {
             return Ok(old);
         }
-        let issuance = match (&old.dispatch, &old.issuance) {
-            (DispatchState::Signed, Some(issuance)) => issuance.clone(),
-            (DispatchState::Ready, _) if !old.superseded.is_empty() => {
-                return Err(OicError::resource_conflict(
-                    "a replacement awaits approval; cancel it with POST /v1/intents/{id}/cancel, then build the cancellation",
-                ))
+        // The signed candidate to cancel. An unsigned replacement awaiting
+        // approval was never signed, so it is dropped and the cancellation
+        // replaces the last signed candidate instead.
+        let (mut superseded, signed) = match (&old.dispatch, &old.issuance) {
+            (DispatchState::Signed, Some(issuance)) => (
+                old.superseded.clone(),
+                ReplacedCandidate { built: old.built.clone(), approvals: old.approvals.clone(), issuance: issuance.clone() },
+            ),
+            (DispatchState::Ready, None) if !old.superseded.is_empty() => {
+                let mut superseded = old.superseded.clone();
+                let signed = superseded.pop().ok_or_else(|| OicError::internal("superseded list emptied"))?;
+                (superseded, signed)
             }
             (DispatchState::Ready | DispatchState::Cancelled, _) => {
                 return Err(OicError::resource_conflict(
@@ -1007,8 +1020,11 @@ impl<S: AuthorityStore> Api<S> {
         };
         self.check_replaceable(&family, true)?;
         self.broadcaster.request_cancel(&family)?;
-        let replaced = &old.built.candidate;
-        let revision = replaced
+        // Above every revision built so far, including a dropped unsigned
+        // replacement whose grants the authority may already hold.
+        let revision = old
+            .built
+            .candidate
             .candidate_revision
             .checked_add(1)
             .ok_or_else(|| OicError::invalid_request("candidate revision overflow"))?;
@@ -1017,10 +1033,12 @@ impl<S: AuthorityStore> Api<S> {
             CandidateId::unchecked(format!("api-{family}-r{revision}")),
             revision,
             &old.built.verified.claims.resources,
+            true,
         )?;
-        let built = builder::build_cancellation(adapter.as_ref(), &inputs, replaced)?;
+        let built = builder::build_cancellation(adapter.as_ref(), &inputs, &signed.built.candidate)?;
+        superseded.push(signed);
         let mut new = old.clone();
-        new.superseded.push(ReplacedCandidate { built: old.built.clone(), approvals: old.approvals.clone(), issuance });
+        new.superseded = superseded;
         new.built = built;
         new.approvals = vec![];
         new.issuance = None;

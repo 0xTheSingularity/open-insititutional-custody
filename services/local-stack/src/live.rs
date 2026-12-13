@@ -229,8 +229,13 @@ impl EvidenceSource for EvmRpcEvidence {
         if let AssetKind::Erc20 { contract } = &req.asset.asset {
             contracts.push(evm_address(contract, "ERC-20 contract")?);
         }
-        let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
-        let gas = EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data };
+        // A cancellation is estimated as itself: the transfer may now revert.
+        let gas = if req.cancellation {
+            EvmGasCall { from: sender, to: sender, value: 0, data: vec![] }
+        } else {
+            let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
+            EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data }
+        };
         let mut bundle = self.client.build_evidence(&[sender], &contracts, Some(&gas), commitment(req.commitment))?;
         // Catch the reconciler up to (at least) the evidence block.
         for _ in 0..64 {
@@ -989,6 +994,7 @@ mod tests {
             amount_base_units: Amount(10_000),
             lookup_tables: vec![],
             replaced: vec![],
+            cancellation: false,
         };
         let source = BitcoinRpcEvidence { client };
         let utxos = |bundle: &EvidenceBundle| bundle.items.keys().filter(|k| k.starts_with("utxo:")).cloned().collect::<Vec<_>>();

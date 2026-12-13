@@ -768,13 +768,15 @@ pub fn inspect_envelope(args: &InspectEnvelopeArgs, out: &mut dyn Write) -> Clie
             ..gb.clone()
         };
         k.eq(format!("approval_grants[{i}].binding"), s(grant_binding_summary(gb)), s(grant_binding_summary(&want_binding)));
-        let want_scope = match p.intent.constraints.approval_mode {
-            ApprovalMode::ExactCandidate => GrantScope::ExactCandidate {
+        // A cancellation is approved only exactly, in either mode.
+        let exact = p.intent.constraints.approval_mode == ApprovalMode::ExactCandidate || display.operation_kind == "cancellation";
+        let want_scope = match (exact, p.intent.constraints.approval_mode) {
+            (true, _) | (_, ApprovalMode::ExactCandidate) => GrantScope::ExactCandidate {
                 candidate_id: c.candidate_id.clone(),
                 candidate_revision: c.candidate_revision,
                 preview_hash: display.preview_hash,
             },
-            ApprovalMode::BoundedDirectTransfer => GrantScope::BoundedDirectTransfer { template: template.clone() },
+            (false, ApprovalMode::BoundedDirectTransfer) => GrantScope::BoundedDirectTransfer { template: template.clone() },
         };
         k.eq(format!("approval_grants[{i}].scope"), s(scope_summary(&gb.scope)?), s(scope_summary(&want_scope)?));
     }

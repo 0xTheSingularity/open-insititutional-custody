@@ -2296,3 +2296,33 @@ async fn evm_http_cancellation_invalidates_the_signed_transfer() {
     let (status, error) = call(&app, "POST", cancellation, "proposer", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
 }
+
+/// A fee replacement awaiting approval was never signed: a cancellation
+/// drops it and replaces the signed transfer, above every revision used.
+#[tokio::test]
+async fn evm_http_cancellation_drops_an_unsigned_replacement() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-bump").await;
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/replacement", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/cancellation", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+    assert_eq!(cancel.built.candidate.candidate_revision, 3);
+    assert_eq!(cancel.superseded.len(), 1, "only the signed transfer is kept");
+    assert_eq!(cancel.superseded[0].built.candidate, signed.built.candidate);
+    let grant = serde_json::to_value(world.exact_grant(&cancel.built, 0)).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/intents/http-cancel-bump/approvals", "approver", Some(grant)).await.0, StatusCode::OK);
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    evm.sim.mine_blocks(4).unwrap();
+    let family = signed.built.candidate.operation_family_id.clone();
+    let (_, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0);
+}

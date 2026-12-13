@@ -562,11 +562,16 @@ fn cancel_request_stops_rebroadcast_and_replacement_but_not_observation() {
 /// Build, sign, and release a same-nonce cancellation (revision 2) of the
 /// fixture's candidate at the authority.
 fn cancellation(f: &Fixture) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
+    cancellation_of(f, &f.candidate, 2)
+}
+
+/// A cancellation at `revision` that outbids `replaced`.
+fn cancellation_of(f: &Fixture, replaced: &Candidate, revision: u32) -> (Candidate, VerifiedSignedTransaction, ReservationId) {
     let sender = address_of(&key()).unwrap();
     let ev = f.sim.evidence(&EvmEvidenceQuery::latest().sender(sender).contract(sender)).unwrap();
-    let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
-    ctx.candidate_revision = 2;
-    let candidate = EvmAdapter.build_cancellation(&ctx, &f.candidate).unwrap();
+    let mut ctx = f.t.build_ctx(ev.clone(), &format!("cand-{revision}"), f.clock.now());
+    ctx.candidate_revision = revision;
+    let candidate = EvmAdapter.build_cancellation(&ctx, replaced).unwrap();
     let op = EvmAdapter.verify_candidate(&candidate, &AuthorizationTarget::Cancellation(&f.t.intent), &f.t.vctx(&ev)).unwrap();
     assert!(op.claims.asset_outflows.is_empty());
     let sig = sign_digest(&key(), candidate.signing_payloads[0].message_or_digest.as_slice());
@@ -622,4 +627,32 @@ fn cancellation_that_loses_the_race_leaves_the_transfer_settled() {
     assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Settled { success: true, .. }));
     assert!(matches!(f.auth.reservation(&res2).unwrap().state, ReservationState::Invalidated { .. }));
     assert_eq!(f.sim.balance(&DEST), AMOUNT);
+}
+
+/// An earlier cancellation that the chain includes before a higher-fee one
+/// is still a cancellation once promoted: its bytes stay broadcastable.
+#[test]
+fn promoted_earlier_cancellation_stays_a_cancellation() {
+    let f = fixture();
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    let real = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    real.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    let (cand2, ver2, _) = cancellation(&f);
+    real.submit_cancellation(&fam, &cand2, &ver2, &profile).unwrap();
+    // The higher-fee cancellation never reaches the network.
+    let store = Arc::new(MemorySubmissionStore::new());
+    store.put(&real.record(&fam).unwrap().unwrap()).unwrap();
+    let b = broadcaster(&f, Arc::new(SwallowingClient(EvmSimulatorClient::new(f.sim.clone()))), store);
+    let (cand3, ver3, _) = cancellation_of(&f, &cand2, 3);
+    b.submit_cancellation(&fam, &cand3, &ver3, &profile).unwrap();
+    f.sim.mine().unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    let rec = b.record(&fam).unwrap().unwrap();
+    assert_eq!(rec.candidate.candidate_id, cand2.candidate_id, "the included earlier cancellation is current");
+    assert!(rec.current_is_cancellation());
+    b.rebroadcast(&fam).unwrap();
+    f.sim.mine_blocks(2).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(f.sim.balance(&DEST), 0);
 }

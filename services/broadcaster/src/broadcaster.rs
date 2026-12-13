@@ -231,7 +231,7 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
             updated_at: now,
             superseded: vec![],
             cancel_requested_at: None,
-            cancellation_candidate_id: None,
+            cancellation_candidate_ids: vec![],
         };
         self.put(&mut rec)?;
         Ok(rec)
@@ -378,12 +378,14 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                 updated_at: now,
                 superseded: vec![],
                 cancel_requested_at: None,
-                cancellation_candidate_id: None,
+                cancellation_candidate_ids: vec![],
             },
         };
         if cancellation {
             rec.cancel_requested_at.get_or_insert(now);
-            rec.cancellation_candidate_id = Some(candidate.candidate_id.clone());
+            if !rec.cancellation_candidate_ids.contains(&candidate.candidate_id) {
+                rec.cancellation_candidate_ids.push(candidate.candidate_id.clone());
+            }
         }
         self.attempt(&mut rec, &net)?;
         Ok(rec)

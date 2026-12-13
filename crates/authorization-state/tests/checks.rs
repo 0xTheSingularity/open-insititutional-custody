@@ -359,3 +359,65 @@ fn cosigner_is_exempt_from_the_human_authenticator_allowlist() {
     assert_eq!(w.authority.approve(&w.intent, w.human()).unwrap_err().code, ErrorCode::PolicyDenied, "human key is not a listed authenticator");
     w.authority.approve(&w.intent, w.cosigner()).unwrap();
 }
+
+/// RFC 0001 §12.2: once a candidate may be signed, a screening verdict that
+/// turns to `Fail` (the destination is now denied) still lets a cancellation
+/// (no asset outflow, the same native resource) be approved, reserved and
+/// released, so the signed payment can be stopped. A transfer replacement
+/// is still refused.
+#[test]
+fn screening_fail_after_signing_still_allows_a_cancellation() {
+    let entry = screening(&["chainalysis"]);
+    let w = World::new(policy(1, vec![entry.clone()], None));
+    w.screen(CheckOutcome::Pass, &entry).unwrap();
+    w.authority.approve(&w.intent, w.human()).unwrap();
+    let release = |r: &Reservation, session: &str, envelope: u8| {
+        w.authority.release(ReleaseRequest {
+            reservation_id: r.reservation_id.clone(),
+            reservation_version: r.reservation_version,
+            envelope_body_hash: Hash32([envelope; 32]),
+            signer_session_id: SigningSessionId::unchecked(session),
+            expected_policy_epoch: r.policy_epoch,
+            freshness: FreshnessContext { now: UnixSeconds(NOW) },
+        })
+    };
+    let (first, _) = w.reserve(vec![w.human()]).unwrap();
+    release(&first, "session-1", 0x42).unwrap();
+    w.screen(CheckOutcome::Fail, &entry).unwrap();
+
+    // Revision 2: the human's exact grant for it replaces the earlier one.
+    let mut grant = w.human();
+    grant.body.grant_id = GrantId::unchecked("grant-human-r2");
+    grant.body.scope = GrantScope::ExactCandidate { candidate_id: CandidateId::unchecked("cand-2"), candidate_revision: 2, preview_hash: Hash32([8; 32]) };
+    let sig = key(HUMAN).sign(&grant_signing_hash(&grant.body).unwrap().0);
+    grant.signature = SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sig.to_bytes().to_vec()) };
+    w.authority.approve(&w.intent, grant.clone()).unwrap();
+
+    let (policy_epoch, policy_hash) = w.authority.current_policy().unwrap();
+    let reserve = |outflows: Vec<AssetOutflow>| {
+        w.authority.reserve(ReserveRequest {
+            family_id: w.family.clone(),
+            candidate_id: CandidateId::unchecked("cand-2"),
+            candidate_revision: 2,
+            vault_id: vault(),
+            intent_id: w.intent.intent_id.clone(),
+            policy_epoch,
+            policy_hash,
+            claims: ResourceClaims {
+                resources: vec![NativeResource::BitcoinUtxo { network_id: NetworkId::unchecked("btc-signet"), txid: Bytes(vec![0x11; 32]), vout: 0 }],
+                asset_outflows: outflows,
+                native_fees: vec![NativeFee { network_id: NetworkId::unchecked("btc-signet"), amount_base_units: Amount(30) }],
+            },
+            grants: vec![grant.clone()],
+            envelope_body_hash: Hash32([0x43; 32]),
+            signer_session_id: SigningSessionId::unchecked("session-2"),
+            issuance_deadline: UnixSeconds(NOW + 60),
+            policy_decision: Decision::Allow { rule_id: "ops".into() },
+            exposure_limits: vec![],
+        })
+    };
+    let transfer = vec![AssetOutflow { asset_id: AssetId::unchecked("btc-signet"), amount_base_units: Amount(500) }];
+    assert_eq!(reserve(transfer).unwrap_err().code, ErrorCode::PolicyDenied, "a transfer replacement is still screened");
+    let (cancel, _) = reserve(vec![]).unwrap();
+    release(&cancel, "session-2", 0x43).unwrap();
+}

@@ -658,8 +658,9 @@ impl Transition<'_> {
                 return Err(err(ErrorCode::IssuanceUncertain, "operation family quarantined by conflicting chain evidence"));
             }
             // Pre-sign checks run before any grant counts: screening must
-            // pass and no check may have failed.
-            crate::checks::require_checks(st, policy, &req.intent_id, &req.vault_id)?;
+            // pass and no check may have failed. A cancellation (no asset
+            // outflow) pays no one, so screening does not apply to it.
+            crate::checks::require_checks(st, policy, &req.intent_id, &req.vault_id, !req.claims.asset_outflows.is_empty())?;
             crate::approvals::require_recorded_grants(st, &req.grants, now)?;
             let mut approvers: Vec<&CredentialId> = Vec::new();
             let mut cosigned = rule.cosigner.is_none();
@@ -906,7 +907,7 @@ impl Transition<'_> {
             // A screening or co-signer `Fail` recorded after the reservation
             // (a concurrent screening request) still stops the first issuance.
             let policy = st.policy.as_ref().ok_or_else(|| err(ErrorCode::StalePolicy, "no active policy"))?;
-            crate::checks::require_checks(st, policy, &rec.intent_id, &rec.reservation.vault_id)?;
+            crate::checks::require_checks(st, policy, &rec.intent_id, &rec.reservation.vault_id, !rec.reservation.claims.asset_outflows.is_empty())?;
             // A replacement that is not provably mutually exclusive with a
             // possibly issued sibling could be a second live payment (§3.4).
             let fam_id = rec.reservation.operation_family_id.clone();
