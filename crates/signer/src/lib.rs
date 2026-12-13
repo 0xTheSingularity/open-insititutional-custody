@@ -288,6 +288,12 @@ fn activation_floor(change: &TrustChange) -> OicResult<String> {
     Ok(format!("trust change {:?} epoch {} {} activates at", change.kind(), change.epoch().0, &change.hash()?.to_hex()[..16]))
 }
 
+/// Floor name of the latest activation time of `change` this signer
+/// discarded: a stored copy scheduled at or before it was dropped.
+fn discarded_floor(change: &TrustChange) -> OicResult<String> {
+    Ok(format!("trust change {:?} epoch {} {} discarded at", change.kind(), change.epoch().0, &change.hash()?.to_hex()[..16]))
+}
+
 fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
     let h = domain_hash(domains::SIGNER_FENCE, participant)?;
     KeyId::new(format!("oic-signer-fence/{}", &h.to_hex()[..32])).ok_or_else(|| OicError::internal("fence key id"))
@@ -866,6 +872,9 @@ impl Signer {
             }
         }
         let mut events = Vec::new();
+        if let Some(old) = pending.get(&kind) {
+            self.ratchet_discarded(old)?;
+        }
         if let Some(old) = pending.remove(&kind) {
             events.push(SignerEvent::TrustChangeDiscarded {
                 kind,
@@ -912,19 +921,40 @@ impl Signer {
             pending.iter().filter(|(_, p)| matches!(p.outcome.state, TrustChangeState::Scheduled { activates_at } if activates_at <= now)).map(|(k, _)| *k).collect();
         let mut events = Vec::new();
         let mut activated = Vec::new();
+        let mut failed = None;
         for kind in due {
             let Some(p) = pending.remove(&kind) else { continue };
             let (epoch, hash) = (p.outcome.epoch, p.outcome.hash);
             match self.check_trust_change(&roots, &p.change) {
-                Ok((next, _)) => {
-                    self.put_in_force(&mut roots, &p.change, next)?;
-                    events.push(SignerEvent::TrustChangeActivated { kind, epoch, hash });
-                    activated.push(TrustChangeOutcome { state: TrustChangeState::Active { at: now }, ..p.outcome });
-                }
-                Err(e) => events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: e.detail }),
+                Ok((next, _)) => match self.put_in_force(&mut roots, &p.change, next) {
+                    Ok(()) => {
+                        events.push(SignerEvent::TrustChangeActivated { kind, epoch, hash });
+                        activated.push(TrustChangeOutcome { state: TrustChangeState::Active { at: now }, ..p.outcome });
+                    }
+                    // Still scheduled: the next call tries again.
+                    Err(e) => {
+                        pending.insert(kind, p);
+                        failed = Some(e);
+                        break;
+                    }
+                },
+                Err(e) => match self.ratchet_discarded(&p) {
+                    Ok(()) => events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: e.detail }),
+                    Err(e) => {
+                        pending.insert(kind, p);
+                        failed = Some(e);
+                        break;
+                    }
+                },
             }
         }
         self.persist_scheduled(&pending)?;
+        if let Some(e) = failed {
+            drop(pending);
+            drop(roots);
+            self.emit(events);
+            return Err(e);
+        }
         drop(pending);
         drop(roots);
         self.emit(events);
@@ -944,6 +974,8 @@ impl Signer {
         let mut pending = self.pending_trust.lock();
         let Some(p) = pending.get(&kind).filter(|p| p.outcome.hash == hash) else { return Ok(false) };
         let epoch = p.outcome.epoch;
+        // A restored copy of the store must not bring it back.
+        self.ratchet_discarded(p)?;
         // Keep the entry until the store no longer holds it, so a retry after
         // a failed write writes again rather than reporting nothing to drop.
         let removed = pending.remove(&kind).expect("found above");
@@ -992,6 +1024,20 @@ impl Signer {
         }
     }
 
+    /// Record in the one-time ledger that `scheduled` was discarded, so a
+    /// store copy of it, restored or never rewritten, is dropped at reload
+    /// instead of activating. A later schedule of the same change activates
+    /// later and is unaffected; the floor only rises.
+    fn ratchet_discarded(&self, scheduled: &ScheduledTrustChange) -> OicResult<()> {
+        let TrustChangeState::Scheduled { activates_at } = scheduled.outcome.state else { return Ok(()) };
+        let name = discarded_floor(&scheduled.change)?;
+        let participant = &self.identity.participant_id;
+        match floor_vs(self.ledger.as_ref(), participant, self.generation, &name, activates_at.0)? {
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => Ok(()),
+            _ => ratchet_floor(self.ledger.as_ref(), participant, self.generation, &name, activates_at.0),
+        }
+    }
+
     /// Raise a rollback-protected floor for `change`'s activation time, so a
     /// store edited (or restored) to an earlier time is refused.
     fn ratchet_activation(&self, change: &TrustChange, activates_at: UnixSeconds) -> OicResult<()> {
@@ -1029,6 +1075,14 @@ impl Signer {
                 return Err(OicError::new(ErrorCode::RecoveryRequired, "trust change store entry does not match its change, or repeats a kind"));
             }
             let scheduled_here = floor_vs(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &activation_floor(&change)?, activates_at.0)?.is_some();
+            let discarded = matches!(
+                floor_vs(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &discarded_floor(&change)?, activates_at.0)?,
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            );
+            if discarded {
+                events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: "this signer discarded the stored change; propose it again to start its delay".into() });
+                continue;
+            }
             match self.check_trust_change(&roots, &change) {
                 // Scheduling records the floor before storing the change, so
                 // a change without one was never scheduled by this signer.

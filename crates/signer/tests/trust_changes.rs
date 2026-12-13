@@ -573,3 +573,63 @@ fn discard_retries_a_failed_store_write() {
     assert!(store.load().unwrap().is_empty());
     assert!(reopen_with_store(&d, d.roots.clone(), store).unwrap().scheduled_trust_changes().is_empty(), "a restart restores nothing");
 }
+
+/// CodeRabbit finding on PR #113: a store file restored after a discard
+/// does not bring the discarded schedule back; the same change proposed
+/// again waits its own delay.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes discard`
+#[test]
+fn discard_survives_a_restored_store_file() {
+    let d = delayed();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust-changes.cbor");
+    let t0 = now();
+    let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    let mut wider = s.trust_config().successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let out = s.propose_trust_change(wider.clone(), t0).unwrap();
+    let copy = std::fs::read(&path).unwrap();
+    assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
+    drop(s);
+    std::fs::write(&path, copy).unwrap();
+    let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    assert!(s.scheduled_trust_changes().is_empty(), "the restored copy is dropped");
+    assert!(s.activate_due_trust_changes(UnixSeconds(t0.0 + DELAY)).unwrap().is_empty());
+    let again = s.propose_trust_change(wider, UnixSeconds(t0.0 + 10)).unwrap();
+    assert_eq!(again.state, TrustChangeState::Scheduled { activates_at: UnixSeconds(t0.0 + 10 + DELAY) });
+    drop(s);
+    let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    assert_eq!(s.scheduled_trust_changes().len(), 1, "the new schedule survives a restart");
+}
+
+/// CodeRabbit finding on PR #113: a due change whose activation fails in
+/// the ledger stays scheduled, so the next call puts it in force.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes activation_failure`
+#[test]
+fn activation_failure_keeps_the_change_scheduled() {
+    let c = evm_case(0);
+    let mut roots = c.world.trust_roots_for(vec![evm_profile()], &c.setup.m);
+    c.world.resign_trust(&mut roots, |t| t.privilege_expansion_delay_seconds = DELAY);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = fail.clone();
+    let ledger = Arc::new(InMemoryLedger::new().with_fault_hook(Box::new(move |_, _| {
+        if hook.load(std::sync::atomic::Ordering::SeqCst) { Err(OicError::internal("ledger unavailable")) } else { Ok(()) }
+    })));
+    let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), ledger, Arc::new(InMemoryGenerationStore::new()));
+    let s = &node.signer;
+    let held = s.trust_config();
+    let mut wider = held.successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let t0 = now();
+    s.propose_trust_change(TrustChange::SignerTrust(sign(&c.world, wider.clone())), t0).unwrap();
+    let due = UnixSeconds(t0.0 + DELAY);
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(code(s.activate_due_trust_changes(due)), ErrorCode::Internal);
+    assert_eq!((s.trust_config(), s.scheduled_trust_changes().len()), (held, 1), "still scheduled");
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s.activate_due_trust_changes(due).unwrap().len(), 1);
+    assert_eq!(s.trust_config().config_epoch, wider.config_epoch);
+}
