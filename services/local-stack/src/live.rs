@@ -6,16 +6,17 @@
 //!
 //! 1. [`LiveConfig::from_env`] reads the RPC endpoints. Each defaults to a
 //!    public testnet endpoint; set `OIC_SEPOLIA_RPC_URL`,
-//!    `OIC_SOLANA_DEVNET_RPC_URL` or `OIC_BITCOIN_SIGNET_ESPLORA_URL` to use
-//!    a provider URL that carries an API key. Keys stay in the environment;
+//!    `OIC_SOLANA_DEVNET_RPC_URL`, `OIC_BITCOIN_SIGNET_ESPLORA_URL` or
+//!    `OIC_XRPL_TESTNET_RPC_URL` to use a provider URL that carries an API key. Keys stay in the environment;
 //!    clients redact them from errors and nothing writes them to disk.
-//! 2. [`LiveChains::connect`] connects all three clients. Each client's own
+//! 2. [`LiveChains::connect`] connects the EVM, Solana and Bitcoin clients,
+//!    and the XRPL client for an install whose ceremony has an XRPL key. Each client's own
 //!    `mainnet_enabled` check (`oic_service_chain_rpc::network`) refuses a
 //!    mainnet endpoint, and [`LiveChains::connect`] also refuses any network
 //!    other than the one each profile names, so a mainnet URL fails closed.
 //! 3. Register the clients with the broadcaster (they are `ChainClient`s),
-//!    the builder (through [`EvmRpcEvidence`], [`SolanaRpcEvidence`] and
-//!    [`BitcoinRpcEvidence`]) and the reconciler (through [`Paced`] block
+//!    the builder (through [`EvmRpcEvidence`], [`SolanaRpcEvidence`],
+//!    [`BitcoinRpcEvidence`] and [`XrplRpcEvidence`]) and the reconciler (through [`Paced`] block
 //!    sources; Solana through [`SolanaWatchedBlocks`] as well).
 //!
 //! Verify: `cargo test -p oic-service-local-stack --test testnet_live -- --ignored`
@@ -30,6 +31,7 @@ use oic_service_chain_rpc::bitcoin::{BitcoinNetwork, BitcoinRpcClient, BitcoinRp
 use oic_service_chain_rpc::evm::{EvmRpcClient, EvmRpcConfig};
 use oic_service_chain_rpc::jsonrpc::Endpoint;
 use oic_service_chain_rpc::solana::{SolanaRpcClient, SolanaRpcConfig};
+use oic_service_chain_rpc::xrpl::{XrplNetwork, XrplRpcClient, XrplRpcConfig};
 use oic_service_reconciler::{BlockSource, IndexedBlock, Reconciler};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,11 +52,14 @@ pub struct Expected {
     pub solana_name: &'static str,
     pub bitcoin: BitcoinNetwork,
     pub bitcoin_name: &'static str,
+    pub xrpl: XrplNetwork,
+    pub xrpl_name: &'static str,
 }
 
 impl Expected {
-    /// Sepolia, Solana devnet and Bitcoin signet for [`NetworkKind::Testnet`];
-    /// Ethereum, Solana mainnet-beta and Bitcoin for [`NetworkKind::Mainnet`].
+    /// Sepolia, Solana devnet, Bitcoin signet and the XRPL testnet for
+    /// [`NetworkKind::Testnet`]; Ethereum, Solana mainnet-beta, Bitcoin and
+    /// the XRP Ledger for [`NetworkKind::Mainnet`].
     pub fn for_kind(kind: NetworkKind) -> OicResult<Self> {
         match kind {
             NetworkKind::Testnet => Ok(Expected {
@@ -64,6 +69,8 @@ impl Expected {
                 solana_name: "Solana devnet (testnet)",
                 bitcoin: BitcoinNetwork::Signet,
                 bitcoin_name: "Bitcoin signet (testnet)",
+                xrpl: XrplNetwork::Testnet,
+                xrpl_name: "XRPL testnet (testnet)",
             }),
             NetworkKind::Mainnet => Ok(Expected {
                 evm_chain_id: 1,
@@ -72,6 +79,8 @@ impl Expected {
                 solana_name: "Solana mainnet-beta (REAL FUNDS)",
                 bitcoin: BitcoinNetwork::Mainnet,
                 bitcoin_name: "Bitcoin mainnet (REAL FUNDS)",
+                xrpl: XrplNetwork::Mainnet,
+                xrpl_name: "XRP Ledger mainnet (REAL FUNDS)",
             }),
             NetworkKind::Simulator => Err(OicError::invalid_request("the simulator profile has no live endpoints")),
         }
@@ -86,6 +95,7 @@ pub struct LiveConfig {
     pub sepolia_rpc: String,
     pub solana_devnet_rpc: String,
     pub bitcoin_signet_esplora: String,
+    pub xrpl_testnet_rpc: String,
     /// Passed to every client's own mainnet refusal; `true` only through the
     /// compiled, reviewed gate (`crate::network`).
     pub mainnet_enabled: bool,
@@ -93,25 +103,28 @@ pub struct LiveConfig {
 
 impl LiveConfig {
     /// Endpoints from the environment, defaulting to public RPCs. Testnet
-    /// reads `OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL` and
-    /// `OIC_BITCOIN_SIGNET_ESPLORA_URL`; mainnet reads `OIC_ETHEREUM_RPC_URL`,
-    /// `OIC_SOLANA_MAINNET_RPC_URL` and `OIC_BITCOIN_ESPLORA_URL`.
+    /// reads `OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
+    /// `OIC_BITCOIN_SIGNET_ESPLORA_URL` and `OIC_XRPL_TESTNET_RPC_URL`;
+    /// mainnet reads `OIC_ETHEREUM_RPC_URL`, `OIC_SOLANA_MAINNET_RPC_URL`,
+    /// `OIC_BITCOIN_ESPLORA_URL` and `OIC_XRPL_RPC_URL`.
     pub fn from_env(kind: NetworkKind, mainnet_enabled: bool) -> Self {
         let var = |name: &str, default: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string());
-        let (evm, sol, btc) = if kind == NetworkKind::Mainnet {
+        let (evm, sol, btc, xrp) = if kind == NetworkKind::Mainnet {
             (
                 var("OIC_ETHEREUM_RPC_URL", "https://ethereum-rpc.publicnode.com"),
                 var("OIC_SOLANA_MAINNET_RPC_URL", "https://api.mainnet-beta.solana.com"),
                 var("OIC_BITCOIN_ESPLORA_URL", BitcoinNetwork::Mainnet.public_url()),
+                var("OIC_XRPL_RPC_URL", XrplNetwork::Mainnet.public_url()),
             )
         } else {
             (
                 var("OIC_SEPOLIA_RPC_URL", DEFAULT_SEPOLIA_RPC),
                 var("OIC_SOLANA_DEVNET_RPC_URL", DEFAULT_SOLANA_DEVNET_RPC),
                 var("OIC_BITCOIN_SIGNET_ESPLORA_URL", BitcoinNetwork::Signet.public_url()),
+                var("OIC_XRPL_TESTNET_RPC_URL", XrplNetwork::Testnet.public_url()),
             )
         };
-        LiveConfig { kind, sepolia_rpc: evm, solana_devnet_rpc: sol, bitcoin_signet_esplora: btc, mainnet_enabled }
+        LiveConfig { kind, sepolia_rpc: evm, solana_devnet_rpc: sol, bitcoin_signet_esplora: btc, xrpl_testnet_rpc: xrp, mainnet_enabled }
     }
 }
 
@@ -138,21 +151,24 @@ pub struct LiveChains {
     pub evm: Arc<EvmRpcClient>,
     pub solana: Arc<SolanaRpcClient>,
     pub bitcoin: Arc<BitcoinRpcClient>,
+    /// `None` for an install from a ceremony without an XRPL key, which
+    /// never reads the XRPL endpoint.
+    pub xrpl: Option<Arc<XrplRpcClient>>,
     pub config: LiveConfig,
 }
 
 impl LiveChains {
-    /// Connect the three clients and refuse (`ScopeMismatch`) an endpoint
+    /// Connect the clients (XRPL only `with_xrpl`) and refuse (`ScopeMismatch`) an endpoint
     /// that serves any network other than [`Expected::for_kind`] names, so a
     /// mainnet or wrong-cluster URL in a testnet install never reaches a
     /// signer.
     ///
     /// `keys` are the install's evidence keys ([`crate::testnet::evidence_keys`]);
     /// each client enrolls its key in its profile and attests its evidence
-    /// with it.
-    pub fn connect(config: LiveConfig, keys: &crate::testnet::EvidenceKeys) -> OicResult<Self> {
+    /// with it. `with_xrpl` needs `keys.xrpl`.
+    pub fn connect(config: LiveConfig, keys: &crate::testnet::EvidenceKeys, with_xrpl: bool) -> OicResult<Self> {
         let want = Expected::for_kind(config.kind)?;
-        for url in [&config.sepolia_rpc, &config.solana_devnet_rpc, &config.bitcoin_signet_esplora] {
+        for url in [&config.sepolia_rpc, &config.solana_devnet_rpc, &config.bitcoin_signet_esplora, &config.xrpl_testnet_rpc] {
             require_https(url)?;
         }
         let mut evm = EvmRpcConfig::development(config.sepolia_rpc.clone());
@@ -183,7 +199,38 @@ impl LiveChains {
         bitcoin.finality_depth = 3;
         bitcoin.evidence_seed = keys.bitcoin;
         let bitcoin = BitcoinRpcClient::connect(bitcoin)?;
-        Ok(LiveChains { evm: Arc::new(evm), solana: Arc::new(solana), bitcoin: Arc::new(bitcoin), config })
+        let xrpl = if with_xrpl {
+            // `connect` refuses an endpoint serving another NetworkID.
+            let mut xrpl = XrplRpcConfig::public(want.xrpl);
+            xrpl.url = config.xrpl_testnet_rpc.clone();
+            xrpl.display_name = want.xrpl_name.into();
+            xrpl.mainnet_enabled = config.mainnet_enabled;
+            xrpl.evidence_seed = keys.xrpl.ok_or_else(|| OicError::new(ErrorCode::RecoveryRequired, "evidence-keys.json has no XRPL key, but the key ceremony has an XRPL key; restore evidence-keys.json from your copy of the state directory"))?;
+            Some(Arc::new(XrplRpcClient::connect(xrpl)?))
+        } else {
+            None
+        };
+        Ok(LiveChains { evm: Arc::new(evm), solana: Arc::new(solana), bitcoin: Arc::new(bitcoin), xrpl, config })
+    }
+
+    /// The connected clients as block sources, in wallet order: EVM,
+    /// Solana, Bitcoin, then XRPL when connected.
+    pub fn block_sources(&self) -> Vec<&dyn BlockSource> {
+        let mut v: Vec<&dyn BlockSource> = vec![self.evm.as_ref(), self.solana.as_ref(), self.bitcoin.as_ref()];
+        v.extend(self.xrpl.as_ref().map(|x| x.as_ref() as &dyn BlockSource));
+        v
+    }
+
+    /// The profiles the connected endpoints serve, in wallet order.
+    pub fn profiles(&self) -> Vec<oic_adapter_api::ChainProfile> {
+        self.block_sources().iter().map(|s| s.profile()).collect()
+    }
+
+    /// The connected clients as broadcaster chain clients, in wallet order.
+    pub fn clients(&self) -> Vec<Arc<dyn oic_service_broadcaster::ChainClient>> {
+        let mut v: Vec<Arc<dyn oic_service_broadcaster::ChainClient>> = vec![self.evm.clone(), self.solana.clone(), self.bitcoin.clone()];
+        v.extend(self.xrpl.clone().map(|x| x as Arc<dyn oic_service_broadcaster::ChainClient>));
+        v
     }
 }
 
@@ -327,6 +374,25 @@ impl EvidenceSource for BitcoinRpcEvidence {
             }
         }
         self.client.fee_bump_evidence(std::slice::from_ref(&req.wallet.address.0), &replaced, commitment(req.commitment))
+    }
+}
+
+/// XRPL testnet evidence: network id, the validated ledger's fees and
+/// reserves, and the account roots of the wallet and the destination (the
+/// adapter checks a new destination against the account reserve).
+pub struct XrplRpcEvidence {
+    pub client: Arc<XrplRpcClient>,
+}
+
+impl EvidenceSource for XrplRpcEvidence {
+    fn evidence(&self, req: &EvidenceRequest) -> OicResult<EvidenceBundle> {
+        check_profile(req, &self.client.profile())?;
+        if !req.lookup_tables.is_empty() || req.asset.asset != AssetKind::Native {
+            return Err(OicError::unsupported("XRPL transfers are native XRP without lookup tables"));
+        }
+        let sender: [u8; 20] = req.wallet.address.as_slice().try_into().map_err(|_| OicError::scope("wallet address must be a 20-byte XRPL AccountID"))?;
+        let (destination, _) = oic_adapter_xrpl::address::split_destination(req.destination.address.as_slice())?;
+        self.client.build_evidence(&[sender, destination], commitment(req.commitment))
     }
 }
 

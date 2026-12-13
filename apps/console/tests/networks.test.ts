@@ -81,4 +81,14 @@ test("explorer links use each network's own id format", () => {
     "https://explorer.solana.com/address/6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62?cluster=devnet",
   );
   assert.equal(explorerTxUrl("evm-31337", "0xabc1"), null);
+  // The XRPL explorer names its pages `accounts` and `transactions`, and
+  // the API already reports the hash as rippled displays it.
+  assert.equal(
+    explorerAddressUrl("xrpl-testnet", "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"),
+    "https://testnet.xrpl.org/accounts/rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+  );
+  assert.equal(
+    explorerTxUrl("xrpl-testnet", "E08D6E9754025BA2534A78707605E0601F03ACE063687A0CA1BDDACFCD1698C7"),
+    "https://testnet.xrpl.org/transactions/E08D6E9754025BA2534A78707605E0601F03ACE063687A0CA1BDDACFCD1698C7",
+  );
 });

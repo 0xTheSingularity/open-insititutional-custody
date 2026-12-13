@@ -212,9 +212,11 @@ impl Stack {
         let secrets: Secrets = read(&state.join("secrets.json"))?;
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
-        // Live: EVM, Solana, Bitcoin. Simulator: EVM and Solana, plus Bitcoin
+        // Live: EVM, Solana, Bitcoin, plus XRPL in installs whose key
+        // ceremony has an XRPL key. Simulator: EVM and Solana, plus Bitcoin
         // and XRPL in installs that have their simulator seeds.
         let chain_count = match (live, p.ledger_seeds.is_some()) {
+            (true, _) if p.keys.len() == 4 => 4,
             (true, _) => 3,
             (false, false) => 2,
             (false, true) => 4,
@@ -266,8 +268,8 @@ impl Stack {
                 )));
             }
             let evidence_keys: testnet::EvidenceKeys = read(&keys_file)?;
-            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?), &evidence_keys)?;
-            for (served, enrolled) in [chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()].iter().zip(&p.profiles) {
+            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?), &evidence_keys, chain_count == 4)?;
+            for (served, enrolled) in chains.profiles().iter().zip(&p.profiles) {
                 if served.hash()? != enrolled.hash()? {
                     return Err(OicError::scope(format!(
                         "the RPC endpoint for {} now serves a different chain profile than this install enrolled",
@@ -365,11 +367,13 @@ impl Stack {
                                 cggmp.push(provider.clone());
                                 provider
                             }
-                            None => {
+                            // Super wallet users sign on the Solana key only.
+                            None if key_index == 1 => {
                                 let frost = users::provider(state, &share.sealing_key, participant, i, &authority)?;
                                 validators.push(frost.clone());
                                 frost
                             }
+                            None => Arc::new(FrostEd25519Provider::with_os_rng(participant.clone(), share.sealing_key)?),
                         }
                     }
                 };
@@ -496,9 +500,7 @@ impl Stack {
                 Chains::Simulator(durable)
             }
             Some(c) => {
-                let clients: [Arc<dyn oic_service_broadcaster::ChainClient>; 3] =
-                    [c.evm.clone(), c.solana.clone(), c.bitcoin.clone()];
-                for (i, client) in clients.into_iter().enumerate() {
+                for (i, client) in c.clients().into_iter().enumerate() {
                     broadcaster.register_network(p.profiles[i].clone(), adapter_list[i].clone(), client)?;
                 }
                 let solana_rpc = || oic_service_chain_rpc::jsonrpc::Endpoint::new(c.config.solana_devnet_rpc.clone(), std::time::Duration::from_secs(20));
@@ -516,11 +518,15 @@ impl Stack {
                     live::SolanaWatchedBlocks::new(c.solana.clone(), solana_rpc()?, p.wallets[1].address.as_slice(), &p.assets, solana_anchor)?
                         .with_enrolled(state.join(live::SOLANA_WATCH_FILE), resume(1))?,
                 );
-                let sources = vec![
+                let mut sources = vec![
                     Arc::new(live::Paced::new(c.evm.clone()).resume_from(resume(0))),
                     Arc::new(live::Paced::new(solana.clone()).with_step(5_000).resume_from(resume(1))),
                     Arc::new(live::Paced::new(c.bitcoin.clone()).resume_from(resume(2))),
                 ];
+                if let Some(xrpl) = &c.xrpl {
+                    sources.push(Arc::new(live::Paced::new(xrpl.clone()).resume_from(resume(3))));
+                    catalog.evidence.insert(p.profiles[3].chain_profile_id.clone(), Arc::new(live::XrplRpcEvidence { client: xrpl.clone() }));
+                }
                 catalog.evidence.insert(
                     p.profiles[0].chain_profile_id.clone(),
                     Arc::new(live::EvmRpcEvidence { client: c.evm.clone(), blocks: sources[0].clone(), reconciler: reconciler.clone() }),
@@ -661,6 +667,7 @@ impl Stack {
         let backend_limits = match p.network {
             NetworkKind::Simulator if p.ledger_seeds.is_some() => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","bitcoin":"DEVELOPMENT 1-of-1 secp256k1 (P2WPKH)","xrpl":"FROST Ed25519 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
+            _ if p.keys.len() == 4 => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","xrpl":"FROST Ed25519 2-of-3, co-resident in one process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());
@@ -872,7 +879,7 @@ impl Stack {
         let mut balances = Vec::new();
         let mut checkpoints = Vec::new();
         for (i, source) in live.sources.iter().enumerate() {
-            let chain = ["evm", "solana", "bitcoin"][i];
+            let chain = testnet::CHAINS[i];
             // Before the Solana scan, tokens and wallets enrolled since the
             // last scan join its watch set.
             let scanned = if i == 1 {
@@ -942,7 +949,7 @@ fn status_rows<'a>(provisioned: &'a ChainWallet, enrolled: &'a [ChainWallet], as
 pub fn profile_label(kind: NetworkKind) -> &'static str {
     match kind {
         NetworkKind::Simulator => PROFILE,
-        NetworkKind::Testnet => "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet / single D1 authority",
+        NetworkKind::Testnet => "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet, XRPL testnet / single D1 authority",
         NetworkKind::Mainnet => "MAINNET (REAL FUNDS): enabled by reviewed sign-off / single D1 authority",
     }
 }
@@ -959,7 +966,7 @@ pub(crate) enum Chains {
 }
 
 pub(crate) struct LiveState {
-    /// EVM, Solana and Bitcoin block sources, in wallet order.
+    /// EVM, Solana, Bitcoin and (when provisioned) XRPL block sources, in wallet order.
     sources: Vec<Arc<live::Paced>>,
     /// The Solana source inside `sources[1]`, for [`live::SolanaWatchedBlocks::track`].
     solana: Arc<live::SolanaWatchedBlocks>,

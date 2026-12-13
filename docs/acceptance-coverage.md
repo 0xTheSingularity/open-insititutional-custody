@@ -64,7 +64,11 @@ uncited test may still cover a scenario.
 labelled as change and unauthorized sighash modes or input values. Bitcoin
 P2WPKH and XRPL now run through the signer, coordinator, local stack, cli and
 approver client (`services/coordinator/tests/coordinator.rs`,
-`services/local-stack/tests/money_loop.rs`). A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
+`services/local-stack/tests/money_loop.rs`). Multi-input Bitcoin spends sign
+one session per input under one envelope, Taproot user keys sign through the
+coordinator (`services/coordinator/tests/user_share_taproot.rs`), and the
+testnet stack runs the XRPL testnet
+(`services/local-stack/tests/testnet_xrpl.rs`, ignored, needs network). A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
 this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
 `oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
 or `a29_` test that rejects every variant the row names.

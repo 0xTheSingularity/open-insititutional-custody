@@ -1,4 +1,5 @@
-//! Reads the live public testnets (Sepolia, Solana devnet, Bitcoin signet)
+//! Reads the live public testnets (Sepolia, Solana devnet, Bitcoin signet,
+//! XRPL testnet)
 //! through the testnet stack's chain layer: connect, refuse a wrong network,
 //! and sync an anchored reconciler a few blocks forward through `Paced`
 //! and `SolanaWatchedBlocks`. Needs network access, so it is ignored by
@@ -24,11 +25,13 @@ fn reconciler() -> Reconciler {
 #[test]
 #[ignore = "reads live public testnets"]
 fn live_testnets_connect_and_anchored_scans_advance() {
-    let keys = oic_service_local_stack::testnet::EvidenceKeys { evm: [1; 32], solana: [2; 32], bitcoin: [3; 32] };
-    let chains = LiveChains::connect(LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false), &keys).unwrap();
+    let keys = oic_service_local_stack::testnet::EvidenceKeys { evm: [1; 32], solana: [2; 32], bitcoin: [3; 32], xrpl: Some([4; 32]) };
+    let chains = LiveChains::connect(LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false), &keys, true).unwrap();
+    let xrpl = chains.xrpl.clone().unwrap();
     for source in [
         Arc::new(Paced::new(chains.evm.clone())) as Arc<dyn BlockSource>,
         Arc::new(Paced::new(chains.bitcoin.clone())),
+        Arc::new(Paced::new(xrpl)),
         Arc::new(Paced::new(Arc::new(SolanaWatchedBlocks::new(
             chains.solana.clone(),
             oic_service_chain_rpc::jsonrpc::Endpoint::new(chains.config.solana_devnet_rpc.clone(), std::time::Duration::from_secs(20)).unwrap(),
@@ -54,5 +57,11 @@ fn live_testnets_connect_and_anchored_scans_advance() {
     }
     let mut wrong = LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false);
     wrong.sepolia_rpc = wrong.solana_devnet_rpc.clone();
-    assert!(LiveChains::connect(wrong, &keys).is_err());
+    assert!(LiveChains::connect(wrong, &keys, false).is_err());
+    // An XRPL endpoint serving another NetworkID is refused too.
+    let mut wrong = LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false);
+    wrong.xrpl_testnet_rpc = oic_service_chain_rpc::xrpl::XrplNetwork::Devnet.public_url().into();
+    assert!(LiveChains::connect(wrong.clone(), &keys, true).is_err());
+    // ...but only an install with an XRPL key reads it.
+    assert!(LiveChains::connect(wrong, &keys, false).unwrap().xrpl.is_none());
 }

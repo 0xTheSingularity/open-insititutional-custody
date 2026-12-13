@@ -391,7 +391,7 @@
       }
     ]
   },
-  "profile": "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet / single D1 authority",
+  "profile": "TESTNET: Ethereum Sepolia, Solana devnet, Bitcoin signet, XRPL testnet / single D1 authority",
   "profiles": [
     {
       "accepted_trust_levels": [
