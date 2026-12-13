@@ -221,7 +221,7 @@ test("freshness: per-profile override wins, boundary is inclusive, future eviden
 const activation = Object.fromEntries(
   ["public_key_agreement", "recovery_metadata", "monitoring_registration", "asset_network_configuration"].map((k) => [k, { actor: "dev", commitment: "c", committed_at: 1 }]),
 );
-const exportFixture = (over: { custody?: string; state?: string; activation?: unknown; cursorAt?: number; workflows?: unknown; movements?: unknown } = {}) => ({
+const exportFixture = (over: { custody?: string; state?: string; activation?: unknown; cursorAt?: number; workflows?: unknown; movements?: unknown; cases?: unknown } = {}) => ({
   schema_version: 1,
   authority: { body: { commit_sequence: 3, authority_epoch: 1, state_hash: "h" } },
   operations: {
@@ -246,7 +246,7 @@ const exportFixture = (over: { custody?: string; state?: string; activation?: un
       },
     },
     movements: over.movements ?? {},
-    cases: {},
+    cases: over.cases ?? {},
     workflows: over.workflows ?? {},
     cursors: { "evm-devsim-v1": { chain_profile_id: "evm-devsim-v1", network_id: "evm-31337", last_scanned_height: 9, finalized_height: 8, monitored_addresses: 1, updated_at: over.cursorAt ?? 1000 } },
     backfills: [],
@@ -295,6 +295,27 @@ test("workflow view: paused reason, remaining allowance never negative, unmet de
   assert.equal(paused.remaining_native, "30");
   assert.deepEqual(paused.waiting, [{ step_index: 1, on: [0] }]);
   assert.equal(workflowView(w({ tag: "running", value: {} }, "150", "100")).remaining_native, "0");
+});
+
+test("cases: an insufficient-gas case names the exact shortfall to fund", () => {
+  const gas = {
+    case_id: "insufficient-gas-i1-r1", kind: "insufficient_gas", severity: "warning", chain_profile_id: "evm-devsim-v1",
+    movement_id: null, checkpoint_id: null, workflow_id: null, chain_wallet_id: "wallet-evm", asset_id: "native-evm",
+    amount_base_units: "1239767", detail: "available 0 < required 1239767", owner: "treasury-operations", state: { open: null }, opened_at: 900,
+  };
+  const [c] = collectCases(readExport(exportFixture({ cases: { [gas.case_id]: gas } })), [], {}, defaultFreshness, 1000);
+  assert.equal(c.kind, "insufficient_gas");
+  assert.ok(c.safe_actions[0].includes("at least 1239767 base units of native-evm"), c.safe_actions[0]);
+  assert.ok(c.safe_actions[0].includes("wallet wallet-evm"));
+  assert.equal(c.signature_may_exist, false);
+  assert.ok(c.safe_actions[1].includes("Nothing was signed"));
+  // A refused fee bump (revision 2): the original is signed and still live.
+  const bump = { intent: { intent_id: "i1" }, built: { candidate: { operation_family_id: "fam-1" } }, dispatch: "ready", superseded: [{}] };
+  const bumpGas = { ...gas, case_id: "insufficient-gas-i1-r2" };
+  const [b] = collectCases(readExport(exportFixture({ cases: { [bumpGas.case_id]: bumpGas } })), [bump as never], {}, defaultFreshness, 1000);
+  assert.equal(b.signature_may_exist, true);
+  assert.ok(!b.safe_actions[1].includes("Nothing was signed"), b.safe_actions[1]);
+  assert.ok(b.safe_actions[1].includes("1 earlier signed candidate is still live"), b.safe_actions[1]);
 });
 
 test("cases: an uncertain operation opens a case that says a signature may exist", () => {

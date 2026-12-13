@@ -56,19 +56,22 @@ const explain: Record<string, string> = {
   NOT_FOUND: "The custody service does not know this record.",
   APPROVAL_REQUIRED: "The custody admin quorum is not met yet.",
   INVALID_SIGNATURE: "A custody admin signature was refused.",
+  NODE_HALTED: "Too few signers are running: their domains halted them.",
 };
 
 type Route = {
   method: "GET" | "POST";
   capability: Capability;
   upstream: string;
-  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook";
+  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill";
   id?: string;
   /** Freeze routes: `global` or the vault id. */
   scope?: string;
 };
 
 const VAULT = /^[A-Za-z0-9_-]{1,128}$/;
+const CREDENTIAL = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SCOPES = ["read", "propose", "approve", "submit", "broadcast", "audit", "reconcile"];
 
 function route(path: string, method: string): Route | null {
   const draft = /^policy-drafts\/([a-z0-9-]{1,64})\/propose$/.exec(path);
@@ -77,6 +80,17 @@ function route(path: string, method: string): Route | null {
     if (method === "GET") return { method, capability: "admin.read", upstream: "/v1/webhooks", kind: "webhooks" };
     if (method === "POST") return { method, capability: "config.request", upstream: "/v1/webhooks", kind: "webhook" };
   }
+  if (path === "api-credentials" && method === "GET") return { method, capability: "admin.read", upstream: "/v1/api-credentials", kind: "credentials" };
+  if (path === "api-credentials/proposals" && method === "POST") return { method, capability: "config.request", upstream: "/v1/api-credentials/proposals", kind: "credential" };
+  const revoke = /^api-credentials\/([^/]+)\/revocations$/.exec(path);
+  if (revoke && method === "POST") {
+    const id = decodeURIComponent(revoke[1]);
+    // Any id the API enrolls (1 to 128 printable ASCII characters without
+    // spaces) can be revoked, including ones enrolled outside the console.
+    if (!/^[\x21-\x7e]{1,128}$/.test(id) || id === "." || id === "..") return null;
+    return { method, capability: "config.request", upstream: `/v1/api-credentials/${encodeURIComponent(id)}/revocations`, kind: "revoke", id };
+  }
+  if (path === "recovery-drills" && method === "POST") return { method, capability: "recovery.record", upstream: "/v1/recovery-drills", kind: "drill" };
   const freeze = /^freezes\/(global|vaults\/([^/]+))(\/lift-request|\/lift)?$/.exec(path);
   if (freeze && method === "POST") {
     const vault = freeze[2] === undefined ? null : decodeURIComponent(freeze[2]);
@@ -100,8 +114,10 @@ function route(path: string, method: string): Route | null {
 }
 
 /** Whether `path` is one of these admin routes (`custody-server.ts` hands them here). */
-export function isCustodyAdminPath(path: string): boolean {
-  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
+export function isCustodyAdminPath(path: string, method = "GET"): boolean {
+  // Reading drills is a plain read through the read bearer (custody-server.ts).
+  if (path === "recovery-drills") return method === "POST";
+  return /^(api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
 }
 
 /** A freeze in force as `GET /v1/freezes` lists it; `scope` is `"global"` or `{ vault: { vault_id } }`. */
@@ -143,6 +159,36 @@ function upstreamBody(kind: Route["kind"], value: Record<string, unknown>): Reco
     if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) throw new AuthError(422, "Start after a sequence number of 0 or more.");
     return { subscription_id: id, url, kinds, after_sequence: after };
   }
+  if (kind === "credential") {
+    const credential_id = plain(value.credential_id, 64);
+    if (!credential_id || !CREDENTIAL.test(credential_id)) throw new AuthError(422, "Use lowercase letters, digits, dots, dashes or underscores for the credential id.");
+    const token_hash = value.token_hash;
+    if (typeof token_hash !== "string" || !/^[0-9a-f]{64}$/.test(token_hash)) throw new AuthError(422, "Send the SHA-256 of the token generated in your browser, never the token.");
+    const scopes = value.scopes;
+    // Administer, recover and the user scopes stay with deployment credentials.
+    if (!Array.isArray(scopes) || !scopes.length || !scopes.every((x) => typeof x === "string" && SCOPES.includes(x))) throw new AuthError(422, "Choose at least one scope.");
+    const vaults = value.vaults;
+    if (!Array.isArray(vaults) || !vaults.length || !vaults.every((v) => typeof v === "string" && VAULT.test(v))) throw new AuthError(422, "Choose at least one vault.");
+    const expires = value.expires_at;
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof expires !== "number" || !Number.isSafeInteger(expires) || expires <= now || expires > now + 366 * 86400) throw new AuthError(422, "Choose an expiry within the next year.");
+    const reason = plain(value.reason, 300);
+    if (!reason) throw new AuthError(422, "State why the credential is needed.");
+    return { credential_id, token_hash, scopes, vaults, expires_at: expires, reason };
+  }
+  if (kind === "revoke") {
+    const reason = plain(value.reason, 300);
+    if (!reason) throw new AuthError(422, "State why the credential is revoked.");
+    return { reason };
+  }
+  if (kind === "drill") {
+    const note = plain(value.note, 300);
+    const intent_id = plain(value.intent_id, 128);
+    const lost = plain(value.lost_participant, 128);
+    if (!intent_id || !lost) throw new AuthError(422, "Choose the test transfer and the halted signer.");
+    if (!note) throw new AuthError(422, "Say what the drill tested.");
+    return { failure_class: "one_permitted_signer_loss", intent_id, lost_participant: lost, note };
+  }
   if (kind === "asset") {
     const asset_id = text("asset_id", 128)!;
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(asset_id)) throw new AuthError(422, "Use lowercase letters, digits, dots, dashes or underscores for the token id.");
@@ -163,6 +209,11 @@ function summaryOf(kind: Route["kind"], body: Record<string, unknown>, proposal:
     const change = proposal.change as { asset?: { asset?: { symbol?: string; network_id?: string } } } | undefined;
     const a = change?.asset?.asset;
     return `Enroll token ${a?.symbol ?? body.asset_id} on ${a?.network_id ?? body.network_id}`;
+  }
+  if (kind === "credential") return `Enroll API credential ${String(body.credential_id)} (${(body.scopes as string[]).join(", ")}) until ${new Date(Number(body.expires_at) * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  if (kind === "revoke") {
+    const change = proposal.change as { api_credential?: { change?: { credential_id?: string } } } | undefined;
+    return `Revoke API credential ${change?.api_credential?.change?.credential_id ?? ""}`;
   }
   return `Activate policy epoch ${String(body.policy_epoch)}`;
 }
@@ -224,8 +275,9 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     principal = withDb(env, (db) => {
       const p = authenticate(db, request);
       requireCapability(p, r.capability);
+      // The credential inventory spans every vault, so it needs all-vault access too.
       if (r.kind !== "read" && r.kind !== "webhooks" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
-      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request") && custodyVoters(db) < ADMIN_QUORUM)
+      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request" || r.kind === "credential" || r.kind === "revoke") && custodyVoters(db) < ADMIN_QUORUM)
         throw new AuthError(409, `This change needs ${ADMIN_QUORUM} active admins to approve it. Invite a second admin first.`);
       if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))
         throw new AuthError(409, "The console admin quorum has not approved this proposal yet. Approve it at Team & access → Pending changes.");
@@ -239,7 +291,14 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   if (r.kind === "webhooks") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
     if (!got) return fail(502, "The custody service is unavailable.");
-    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not list webhook subscriptions.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list webhook subscriptions.");
+    return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable webhook list.");
+  }
+  if (r.kind === "credentials") {
+    const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
+    if (!got) return fail(502, "The custody service is unavailable.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list API credentials.");
+    return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable credential inventory.");
   }
   if (r.kind === "draft") return proposeDraft(principal, r, config.origin, admin, env);
   if (r.kind === "lift-request" || r.kind === "lift") return liftFreeze(principal, r, config.origin, admin, env);
@@ -247,7 +306,15 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   if (r.kind === "read") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
     if (!got) return fail(502, "The custody service is unavailable.");
-    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not return this proposal.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not return this proposal.");
+    // Custody checks this read against the admin bearer, which spans every
+    // vault, so apply the signed-in admin's scope as custody would: a wallet
+    // proposal governs its vault, every other change the whole institution
+    // (a recovery ceremony's vaults are not in the proposal, so it is too).
+    const vault = (got.value as { change?: { wallet?: { wallet?: { vault_id?: unknown } } } } | null)?.change?.wallet?.wallet?.vault_id;
+    if (!principal.vaults.includes("*") && !(typeof vault === "string" && principal.vaults.includes(vault)))
+      return fail(403, "This proposal governs vaults outside your access.");
+    return Response.json(got.value, { headers });
   }
 
   let body: Record<string, unknown> | undefined;
@@ -268,7 +335,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
         db,
         principal.username,
         r.kind === "freeze" ? (r.scope === "global" ? "freeze.halt" : "freeze.vault") : `custody.${r.kind}`,
-        r.id ?? r.scope ?? String(body?.asset_id ?? body?.address ?? body?.policy_epoch ?? body?.subscription_id ?? ""),
+        r.id ?? r.scope ?? String(body?.asset_id ?? body?.address ?? body?.policy_epoch ?? body?.subscription_id ?? body?.credential_id ?? body?.intent_id ?? ""),
         r.kind === "freeze" ? `sent to the custody service: ${String(body?.reason)}` : "sent to the custody service",
       ),
     );
@@ -299,11 +366,15 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const proposal = (got.value ?? {}) as Record<string, unknown>;
     if (proposal.state !== "pending_approvals")
       return fail(409, "Only a custody proposal still waiting for admin signatures can be opened for approval again.");
-    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } } } | undefined;
-    if (!change?.asset && !change?.policy) return fail(409, "Only token and policy proposals are approved in the console.");
+    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> } } | undefined;
+    if (!change?.asset && !change?.policy && !change?.api_credential) return fail(409, "Only token, policy and API credential proposals are approved in the console.");
     const summary = change.asset
       ? summaryOf("asset", {}, proposal)
-      : summaryOf("policy", { policy_epoch: change.policy?.bundle?.policy_epoch }, proposal);
+      : change.api_credential
+        ? change.api_credential.change.revoke
+          ? summaryOf("revoke", {}, proposal)
+          : summaryOf("credential", change.api_credential.change, proposal)
+        : summaryOf("policy", { policy_epoch: change.policy?.bundle?.policy_epoch }, proposal);
     try {
       const opened = withDb(env, (db) => proposeCustodyChange(db, principal, r.id!, summary));
       return Response.json({ proposal, change: opened }, { headers });
@@ -345,9 +416,14 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   }
 
   const got = await upstream(config.origin, admin, r.upstream, "POST", body).catch(() => null);
-  if (!got) return fail(502, r.kind === "lookup" ? "The custody service is unavailable." : r.kind === "webhook" ? "The custody service did not confirm the subscription. Reload the list before subscribing again." : "The custody service did not confirm the proposal. Look for it at Team & access → Pending changes before proposing again.");
+  if (!got) return fail(502, r.kind === "lookup" ? "The custody service is unavailable." : r.kind === "drill" ? "The custody service did not confirm the drill. Reload the drills before recording again; recording again is harmless." : r.kind === "webhook" ? "The custody service did not confirm the subscription. Reload the list before subscribing again." : "The custody service did not confirm the proposal. Look for it at Team & access → Pending changes before proposing again.");
+  if (r.kind === "drill" && got.status !== 200) {
+    const code = got.value && typeof got.value === "object" ? (got.value as { code?: unknown }).code : undefined;
+    if (code === "POLICY_DENIED")
+      return fail(409, "The custody service could not confirm the drill: the transfer must be finalized on chain, and the named signer must have been halted by its domain before the transfer was released, not have signed it, and still be halted now. (POLICY_DENIED)");
+  }
   if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the request.");
-  if (r.kind === "lookup" || r.kind === "webhook") return Response.json(got.value, { headers });
+  if (r.kind === "lookup" || r.kind === "webhook" || r.kind === "drill") return Response.json(got.value, { headers });
   const proposal = got.value as Record<string, unknown>;
   const id = String(proposal.proposal_id ?? "");
   if (!PROPOSAL.test(id)) return fail(502, "The custody service returned an unreadable proposal.");

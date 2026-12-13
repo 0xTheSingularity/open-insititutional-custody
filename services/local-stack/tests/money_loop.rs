@@ -184,7 +184,14 @@ impl Server {
                 format!("{}{path}", self.url),
             )
             .bearer_auth(token)
-            .header("idempotency-key", path);
+            // One key per intent, so a test may create several on one server.
+            .header(
+                "idempotency-key",
+                match body.as_ref().and_then(|b| b["intent_id"].as_str()) {
+                    Some(id) if path == "/v1/intents" => format!("{path}#{id}"),
+                    _ => path.to_string(),
+                },
+            );
         if let Some(body) = body {
             r = r.json(&body);
         }
@@ -248,6 +255,12 @@ fn chain_index(chain: &str) -> usize {
 }
 
 async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> IntentRecord {
+    prepare_with(install, s, chain, id, true).await
+}
+
+/// As [`prepare`]; `fund_fees` false leaves the wallet with only the
+/// received amount, too little for the network fee ceiling.
+async fn prepare_with(install: &Installation, s: &Server, chain: &str, id: &str, fund_fees: bool) -> IntentRecord {
     let token = install.token("console");
     let c = s.ok("GET", "/local/v1/catalog", &token, None).await;
     for forbidden in ["secrets", "sealed", "sealing", "token", "signing_key"] {
@@ -276,6 +289,7 @@ async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> I
     );
     s.control(install, chain, "receive", "receive", Some(10_000_000))
         .await;
+    if fund_fees {
     let fee_funding = if chain == "evm" {
         100_000_000_000_000_000
     } else {
@@ -314,6 +328,7 @@ async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> I
         .0,
         StatusCode::CONFLICT
     );
+    }
     s.control(install, chain, "funding-finality", "advance", None)
         .await;
     if chain == "solana" {
@@ -1439,4 +1454,197 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     s.control(&install, "solana", "user-pay-2-final", "advance", None).await;
     let settled = s.control(&install, "solana", "user-pay-2-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 2 * 1_234_567);
+}
+
+#[tokio::test]
+async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    prepare_with(&install, &s, "evm", "no-gas", false).await;
+    let console = install.token("console");
+    let gas_cases = |export: &Value| -> Vec<Value> {
+        export["operations"]["cases"].as_object().unwrap().values().filter(|c| c["kind"] == "insufficient_gas").cloned().collect()
+    };
+    for _ in 0..2 {
+        let (status, error) = s.call("POST", "/v1/intents/no-gas/submit", &console, None).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("RESOURCE_CONFLICT")), "{error}");
+    }
+    let record: IntentRecord = serde_json::from_value(s.ok("GET", "/v1/intents/no-gas", &console, None).await).unwrap();
+    assert_eq!((record.dispatch, record.issuance.is_none()), (DispatchState::Ready, true), "nothing was reserved or signed");
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    let cases = gas_cases(&export);
+    assert_eq!(cases.len(), 1, "a repeated refusal keeps one case: {cases:?}");
+    let case = &cases[0];
+    assert_eq!((case["case_id"].as_str(), case["state"].as_str(), case["chain_wallet_id"].as_str()), (Some("insufficient-gas-no-gas-r1"), Some("open"), Some(record.intent.chain_wallet_id.as_str())));
+    // Only 10_000_000 wei arrived; the transfer needs 1_234_567 plus its
+    // worst-case fee, so the shortfall is that fee minus the 8_765_433 left over.
+    let shortfall = amount(&case["amount_base_units"]);
+    let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    assert_eq!(shortfall, 1_234_567 + fee - 10_000_000, "{case}");
+
+    s.control(&install, "evm", "late-fee-funding", "fund_fees", Some(100_000_000_000_000_000)).await;
+    s.control(&install, "evm", "late-fee-finality", "advance", None).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/no-gas/submit", &console, None).await).unwrap();
+    verify_native(&signed, "evm");
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    let resolved = &gas_cases(&export)[0]["state"]["resolved"];
+    assert_eq!((resolved["resolution"].as_str(), resolved["resolved_by"].as_array().map(Vec::len)), (Some("native funds covered the transfer when it was sent to signing"), Some(0)));
+}
+
+/// Codex finding on PR #110: a fee replacement is charged once with the
+/// candidates it replaces, not on top of them. The wallet holds enough for
+/// either candidate but not for both.
+#[tokio::test]
+async fn fee_replacement_needs_funds_for_one_candidate_not_both() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-funds", false).await;
+    let console = install.token("console");
+    let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    // 10_000_000 wei arrived with the payment; bring the wallet to the
+    // amount plus 1.5 fees. The replacement bumps the fee by a tenth.
+    s.control(&install, "evm", "bump-funding", "fund_fees", Some(1_234_567 + fee * 3 / 2 - 10_000_000)).await;
+    s.control(&install, "evm", "bump-funding-finality", "advance", None).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-funds/submit", &console, None).await).unwrap();
+    verify_native(&signed, "evm");
+    let replaced: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-funds/replacement", &console, None).await).unwrap();
+    let bumped_fee = replaced.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    assert!(bumped_fee > fee && bumped_fee <= fee * 3 / 2, "{bumped_fee} vs {fee}");
+    approve_current(&install, &s, "bump-funds").await;
+    let (status, body) = s.call("POST", "/v1/intents/bump-funds/submit", &console, None).await;
+    assert_eq!(status, StatusCode::OK, "the replacement fits beside nothing but its own family: {body}");
+    let bumped: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(bumped.issuance.as_ref().unwrap().signed.signed.candidate_revision, 2);
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    assert!(!export["operations"]["cases"].as_object().unwrap().values().any(|c| c["kind"] == "insufficient_gas"), "{export}");
+}
+
+/// Codex finding on PR #110: a fee replacement short of funds opens its own
+/// case instead of hiding behind the original's resolved one.
+#[tokio::test]
+async fn a_refused_fee_bump_opens_its_own_case_after_the_original_was_funded() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-short", false).await;
+    let console = install.token("console");
+    let gas = |export: &Value, id: &str| export["operations"]["cases"][id].clone();
+    assert_eq!(s.call("POST", "/v1/intents/bump-short/submit", &console, None).await.0, StatusCode::CONFLICT);
+    // Exactly the amount plus the original's fee: the original fits, a
+    // bump that raises the fee by at least a tenth does not.
+    let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    s.control(&install, "evm", "short-funding", "fund_fees", Some(1_234_567 + fee - 10_000_000)).await;
+    s.control(&install, "evm", "short-funding-finality", "advance", None).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-short/submit", &console, None).await).unwrap();
+    verify_native(&signed, "evm");
+    s.ok("POST", "/v1/intents/bump-short/replacement", &console, None).await;
+    approve_current(&install, &s, "bump-short").await;
+    let (status, error) = s.call("POST", "/v1/intents/bump-short/submit", &console, None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("RESOURCE_CONFLICT")), "{error}");
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    assert!(gas(&export, "insufficient-gas-bump-short-r1")["state"]["resolved"].is_object(), "{export}");
+    let bump = gas(&export, "insufficient-gas-bump-short-r2");
+    assert_eq!(bump["state"].as_str(), Some("open"), "{export}");
+    assert!(amount(&bump["amount_base_units"]) > 0, "{bump}");
+}
+
+/// Approve the intent's current candidate with the independent verifier.
+async fn approve_current(install: &Installation, s: &Server, id: &str) {
+    let package: ApprovalPackage = serde_json::from_value(s.ok("GET", &format!("/v1/intents/{id}/preview"), &install.token("approval"), None).await).unwrap();
+    let verifier = install.verifier();
+    let now = SystemClock.now();
+    let display = verifier.render(&inputs(&package), now).unwrap();
+    let grant = verifier
+        .approve(
+            &display,
+            &inputs(&package),
+            (CredentialId::unchecked("independent-approver"), ApprovalRole::TreasuryApprover, &install.key),
+            GrantId::unchecked(format!("grant-{id}-{}", package.candidate.candidate_revision)),
+            now,
+            120,
+        )
+        .unwrap();
+    s.ok("POST", &format!("/v1/intents/{id}/approvals"), &install.token("approval"), Some(serde_json::to_value(&grant).unwrap())).await;
+}
+
+#[tokio::test]
+async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (reader, operator, admin, console) = (install.token("reader"), install.token("operator"), install.token("administrator"), install.token("console"));
+    let roster = s.ok("GET", "/v1/signers", &reader, None).await;
+    let signers = roster["signers"].as_array().unwrap();
+    // One each for the 1-of-1 EVM and Bitcoin keys, three each for the
+    // 2-of-3 Solana and XRPL FROST keys.
+    assert_eq!(signers.len(), 8, "{roster}");
+    assert!(signers.iter().all(|s| s["halt"]["state"] == "running" && s["domain_id"].is_null() && s["ledger_mark"].is_u64()), "{roster}");
+    let catalog = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    let solana_key = catalog["wallets"][1]["key_id"].clone();
+    let frost: Vec<String> = signers.iter().filter(|s| s["key_id"] == solana_key).map(|s| s["participant_id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(frost.len(), 3);
+    let halt = |p: &str| format!("/local/v1/signers/{p}/halt");
+    let reason = Some(json!({"reason":"drill: lose one permitted signer"}));
+
+    // Only the signer's domain operator halts it; a halt is not a freeze.
+    assert_eq!(s.call("POST", &halt(&frost[0]), &admin, reason.clone()).await.0, StatusCode::FORBIDDEN);
+    let halted = s.ok("POST", &halt(&frost[0]), &operator, reason.clone()).await;
+    assert_eq!((halted["halt"]["state"].as_str(), halted["halt"]["sequence"].as_u64()), (Some("halted"), Some(1)));
+    assert_eq!(s.call("POST", &halt(&frost[0]), &operator, reason.clone()).await.0, StatusCode::CONFLICT);
+    assert_eq!(s.ok("GET", "/v1/freezes", &reader, None).await, json!([]));
+    // Drill evidence needs the halt in an earlier whole second than the
+    // release; a halt in the release's second cannot be ordered against it.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    // The other two FROST signers still meet the 2-of-3 threshold.
+    prepare(&install, &s, "solana", "drill-pay").await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/drill-pay/submit", &console, None).await).unwrap();
+    verify_native(&signed, "solana");
+    let set = &signed.issuance.as_ref().unwrap().envelope.body.participant_set;
+    assert_eq!(set.len(), 2);
+    assert!(!set.iter().any(|p| p.as_str() == frost[0]), "{set:?}");
+    let drill = json!({"failure_class":"one_permitted_signer_loss","intent_id":"drill-pay","lost_participant":frost[0],"note":"2-of-3 FROST transfer with one signer halted"});
+    let drill_request = drill.clone();
+    let (status, early) = s.call("POST", "/v1/recovery-drills", &admin, Some(drill.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an unsettled transfer proves nothing yet: {early}");
+    s.control(&install, "solana", "drill-final", "advance", None).await;
+    s.control(&install, "solana", "drill-final-next", "advance", None).await;
+    assert_eq!(s.call("POST", "/v1/recovery-drills", &console, Some(drill.clone())).await.0, StatusCode::FORBIDDEN, "recording needs the recover scope");
+    let mut other_class = drill.clone();
+    other_class["failure_class"] = json!("authority_restore");
+    assert_eq!(s.call("POST", "/v1/recovery-drills", &admin, Some(other_class)).await.0, StatusCode::BAD_REQUEST, "unverifiable classes are unsupported");
+    let mut signed_it = drill.clone();
+    signed_it["lost_participant"] = json!(set[0]);
+    assert_eq!(s.call("POST", "/v1/recovery-drills", &admin, Some(signed_it)).await.0, StatusCode::CONFLICT, "a participant that signed was not lost");
+    let recorded = s.ok("POST", "/v1/recovery-drills", &admin, Some(drill.clone())).await;
+    assert_eq!((recorded["lost_participant"].as_str(), recorded["participant_set"].as_array().map(Vec::len), recorded["signers"].as_array().map(Vec::len)), (Some(frost[0].as_str()), Some(2), Some(3)));
+    assert_eq!(s.ok("POST", "/v1/recovery-drills", &admin, Some(drill)).await, recorded, "recording again returns the same drill");
+    let drills = s.ok("GET", "/v1/recovery-drills", &reader, None).await;
+    assert_eq!((drills.as_array().map(Vec::len), drills[0]["stale_reason"].is_null()), (Some(1), true), "{drills}");
+
+    // Below the threshold nothing is reserved or signed.
+    s.ok("POST", &halt(&frost[1]), &operator, reason.clone()).await;
+    prepare(&install, &s, "solana", "below-threshold").await;
+    let (status, error) = s.call("POST", "/v1/intents/below-threshold/submit", &console, None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("NODE_HALTED")), "{error}");
+    let record: IntentRecord = serde_json::from_value(s.ok("GET", "/v1/intents/below-threshold", &console, None).await).unwrap();
+    assert_eq!(record.dispatch, DispatchState::Ready);
+
+    // Halts survive a restart; resuming needs the same credential.
+    drop(s);
+    let s = Server::start(&install, false).await;
+    // Restarted signers open at a new generation, so the drill no longer
+    // describes the signers as deployed.
+    let drills = s.ok("GET", "/v1/recovery-drills", &reader, None).await;
+    assert!(drills[0]["stale_reason"].as_str().is_some_and(|r| r.contains("restarted as generation")), "{drills}");
+    // Evidence released before the signers' current generations cannot be
+    // recorded as a drill of the signers running now.
+    let (status, error) = s.call("POST", "/v1/recovery-drills", &admin, Some(drill_request.clone())).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("POLICY_DENIED")), "{error}");
+    let roster = s.ok("GET", "/v1/signers", &reader, None).await;
+    let halted: Vec<&str> = roster["signers"].as_array().unwrap().iter().filter(|s| s["halt"]["state"] == "halted").map(|s| s["participant_id"].as_str().unwrap()).collect();
+    assert_eq!(halted, vec![frost[0].as_str(), frost[1].as_str()]);
+    let resume = format!("/local/v1/signers/{}/resume", frost[1]);
+    assert_eq!(s.call("POST", &resume, &admin, reason.clone()).await.0, StatusCode::FORBIDDEN);
+    s.ok("POST", &resume, &operator, reason).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/below-threshold/submit", &console, None).await).unwrap();
+    verify_native(&signed, "solana");
 }

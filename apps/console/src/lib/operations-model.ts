@@ -644,6 +644,15 @@ export function collectCases(
   policy: FreshnessPolicy,
   now: number,
 ): CaseView[] {
+  // The API names an insufficient-gas case after its intent and candidate
+  // revision (`insufficient-gas-<intent>-r<revision>`). A replacement is
+  // built only over a signed candidate, so revision n refused for funds
+  // leaves n - 1 earlier signed candidates live; only it was not signed.
+  const bumpOf = (c: OperationsExport["cases"][number]) => {
+    const m = c.kind === "insufficient_gas" ? /^insufficient-gas-(.+)-r(\d+)$/.exec(c.case_id) : null;
+    if (!m || !records.some((r) => r.intent.intent_id === m[1])) return 0;
+    return Number(m[2]) - 1;
+  };
   const cases: CaseView[] = exported.cases.map((c) => ({
     ref: `case:${c.case_id}`,
     kind: c.kind,
@@ -659,7 +668,7 @@ export function collectCases(
     ]
       .filter(Boolean)
       .join(" · "),
-    signature_may_exist: false,
+    signature_may_exist: bumpOf(c) > 0,
     evidence: [
       { label: `Reconciler case ${c.case_id}`, at: c.opened_at },
       ...(c.movement_id
@@ -673,7 +682,16 @@ export function collectCases(
         ? ["Inspect the checkpoint and journal.", "Follow the authorized correction procedure; there is no Mark balanced."]
         : c.kind === "workflow_exhausted"
           ? ["Inspect the workflow and its child intents.", "Fix the underlying cause or propose a configuration change; resuming cannot raise the ceiling."]
-          : ["Inspect the movement evidence.", "Keep the funds out of available balance until resolved under administrative authority."],
+          : c.kind === "insufficient_gas"
+            ? [
+                c.amount_base_units && c.asset_id
+                  ? `Fund ${c.chain_wallet_id ? `wallet ${c.chain_wallet_id}` : "the wallet"} with at least ${c.amount_base_units} base units of ${c.asset_id} (the shortfall) through an ordinary approved transfer (or the fee-funding workflow).`
+                  : "Fund the wallet's native asset by at least the shortfall in the detail above through an ordinary approved transfer (or the fee-funding workflow).",
+                bumpOf(c) > 0
+                  ? `Submit the fee replacement again once the funding finalizes; the case resolves itself. Only the replacement was not signed: ${bumpOf(c)} earlier signed ${bumpOf(c) === 1 ? "candidate is" : "candidates are"} still live and may execute, so do not treat this as an unsigned payment or create a new one.`
+                  : "Submit the same transfer again once the funding finalizes; the case resolves itself. Nothing was signed, so there is nothing to cancel on chain.",
+              ]
+            : ["Inspect the movement evidence.", "Keep the funds out of available balance until resolved under administrative authority."],
     backend_owner: c.owner || null,
     intent_id: null,
     operation_family_id: null,

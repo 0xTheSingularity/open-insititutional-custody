@@ -165,7 +165,11 @@ impl Reconciler {
                     w.state = WorkflowState::Paused { reason: PauseReason::StaleEvidence, detail: "index must catch up to the current source head".into() }; None
                 } else if estimated_fee > intent.constraints.max_network_fee_base_units {
                     w.state = WorkflowState::Paused { reason: PauseReason::FeeCeiling, detail: "fee estimate exceeds the configured ceiling".into() }; None
-                } else if w.steps[index].intent_id.is_none() && !self.workflow_funds_available(s, &authority_state, &w.steps[index], context.required_sweep_native, intent.constraints.max_network_fee_base_units, source)? {
+                } else if let Some(short) = (w.steps[index].intent_id.is_none()).then(|| self.workflow_funds_available(s, &authority_state, &w.steps[index], context.required_sweep_native, intent.constraints.max_network_fee_base_units, source)).transpose()?.filter(|f| !f.covered()) {
+                    if let Some((available, required)) = short.native_short {
+                        let step = &w.steps[index];
+                        self.case(s, DepositCase { case_id: gas_case_id(id, step.step_index), kind: CaseKind::InsufficientGas, severity: CaseSeverity::Warning, chain_profile_id: intent.chain_profile_id.clone(), movement_id: None, checkpoint_id: None, workflow_id: Some(id.clone()), chain_wallet_id: Some(step.chain_wallet_id.clone()), asset_id: Some(short.native_asset.clone()), amount_base_units: Some(Amount(required.0 - available.0)), detail: format!("finalized native balance after active reservations {} < required {} (child amount and fee ceiling {}); the child was not signed", available.0, required.0, intent.constraints.max_network_fee_base_units.0), owner: "treasury-operations".into(), state: CaseState::Open, opened_at: source.now() })?;
+                    }
                     w.state = WorkflowState::Paused { reason: PauseReason::InsufficientFunds, detail: "finalized source holdings do not cover the child and its native ceiling after active reservations".into() }; None
                 } else if w.steps[index].intent_id.is_none() && (w.attempts >= w.max_attempts || spend > w.max_native_spend) {
                     let case_id = CaseId::unchecked(format!("exhausted-{id}"));
@@ -174,6 +178,7 @@ impl Reconciler {
                 } else {
                     let step = &mut w.steps[index];
                     if step.intent_id.is_none() {
+                        self.resolve_gas_case(s, &gas_case_id(id, step.step_index), "native funds cover the child; the workflow continued", source.now())?;
                         step.intent_id = Some(intent.intent_id.clone());
                         step.operation_family_id = Some(family_id_for(&intent.intent_id)?);
                         step.attempts += 1;
@@ -192,8 +197,8 @@ impl Reconciler {
     }
 
     /// Check finalized source balances after active wallet reservations against
-    /// the child's amount and native ceiling. Returns false for insufficient
-    /// funds; missing enrollment, arithmetic, and source balance errors propagate.
+    /// the child's amount and native ceiling, reporting which side is short;
+    /// missing enrollment, arithmetic, and source balance errors propagate.
     fn workflow_funds_available(
         &self,
         s: &crate::OperationsExport,
@@ -202,7 +207,7 @@ impl Reconciler {
         required_sweep_native: Amount,
         fee_cap: Amount,
         source: &dyn BlockSource,
-    ) -> OicResult<bool> {
+    ) -> OicResult<FundsCheck> {
         let address = &s
             .enrollments
             .values()
@@ -270,6 +275,29 @@ impl Reconciler {
             .balance(&state, &address.address, &asset.asset)?
             .0
             .saturating_sub(token_reserved.0);
-        Ok(native_available >= required.0 && token_available >= step.amount_base_units.0)
+        Ok(FundsCheck {
+            native_asset: native.asset_id.clone(),
+            native_short: (native_available < required.0).then_some((Amount(native_available), required)),
+            token_short: token_available < step.amount_base_units.0,
+        })
     }
+}
+
+/// What [`Reconciler::workflow_funds_available`] found.
+struct FundsCheck {
+    native_asset: AssetId,
+    /// Native available after reservations and what the child needs, when short.
+    native_short: Option<(Amount, Amount)>,
+    token_short: bool,
+}
+
+impl FundsCheck {
+    fn covered(&self) -> bool {
+        self.native_short.is_none() && !self.token_short
+    }
+}
+
+/// The insufficient-gas case for one workflow step.
+fn gas_case_id(workflow: &WorkflowId, step_index: u16) -> CaseId {
+    CaseId::unchecked(format!("insufficient-gas-{workflow}-{step_index}"))
 }

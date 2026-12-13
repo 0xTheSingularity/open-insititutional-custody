@@ -33,14 +33,18 @@
 //! racing and recovery cases) and `tests/governance.rs`.
 mod assets;
 mod checks;
+mod credentials;
 mod governance;
 mod http;
+mod signers;
 mod store;
 mod users;
 mod webhooks;
 pub use assets::*;
 pub use checks::*;
+pub use credentials::*;
 pub use governance::*;
+pub use signers::*;
 pub use users::*;
 pub use http::router;
 pub use store::{ApiStore, SEALED_BODY_PURPOSE};
@@ -268,6 +272,28 @@ pub struct Api<S: AuthorityStore> {
     /// `PreSignChecks::default()` configures none, so a screened vault or a
     /// rule with a co-signer fails closed.
     pub checks: PreSignChecks,
+    /// The signers this deployment runs, as their domains report them, for
+    /// `GET /v1/signers`, halt-aware participant selection and recovery
+    /// drills; `None` answers those routes `UnsupportedCapability` and
+    /// selects participants without halt state (see `signers.rs`).
+    pub signer_domains: Option<Arc<dyn SignerDomains>>,
+    /// Holds a source wallet from its native-funds check until the signing
+    /// job has reserved, so two submits in this process cannot both pass
+    /// the check on the same balance. Start with `Default::default()`.
+    pub wallet_locks: WalletLocks,
+}
+
+/// One lock per source wallet (see [`Api::wallet_locks`]). It serializes
+/// submits within one API process; API processes sharing an authority do
+/// not see each other's locks.
+#[derive(Default)]
+pub struct WalletLocks(std::sync::Mutex<BTreeMap<ChainWalletId, Arc<std::sync::Mutex<()>>>>);
+
+impl WalletLocks {
+    fn get(&self, wallet: &ChainWalletId) -> OicResult<Arc<std::sync::Mutex<()>>> {
+        let mut locks = self.0.lock().map_err(|_| OicError::internal("wallet lock table poisoned"))?;
+        Ok(locks.entry(wallet.clone()).or_default().clone())
+    }
 }
 
 /// Construct a not-found error for an absent catalog or operation record.
@@ -281,11 +307,16 @@ impl<S: AuthorityStore> Api<S> {
     /// checks are performed separately by `authorize`.
     pub fn authenticate(&self, token: &str) -> OicResult<ApiCredential> {
         let hash = sha256(token.as_bytes());
-        self.credentials
-            .iter()
-            .find(|c| c.token_hash == hash)
-            .cloned()
-            .ok_or_else(|| OicError::scope("invalid API credential"))
+        self.credential(&hash)?.ok_or_else(|| OicError::scope("invalid API credential"))
+    }
+
+    /// The rostered credential with this token digest, else a governed one
+    /// that is active and unexpired now (see `credentials.rs`).
+    pub(crate) fn credential(&self, token_hash: &Hash32) -> OicResult<Option<ApiCredential>> {
+        if let Some(c) = self.credentials.iter().find(|c| &c.token_hash == token_hash) {
+            return Ok(Some(c.clone()));
+        }
+        self.governed_credential(token_hash)
     }
 
     /// Check the active credential roster for the requested vault and permission.
@@ -305,16 +336,21 @@ impl<S: AuthorityStore> Api<S> {
             .check_scope(&config.institution_id, &config.environment_id)?;
         // Recheck the active roster instead of trusting a previously cloned
         // principal if an application retains it across credential rotation.
-        let Some(c) = self.credentials.iter().find(|c| {
-            c.token_hash == principal.token_hash
-                && c.credential_id == principal.credential_id
+        // A governed credential is rechecked too, so its revocation or
+        // expiry takes effect on the next call.
+        let Some(c) = self.credential(&principal.token_hash)?.filter(|c| {
+            c.credential_id == principal.credential_id
                 && c.scopes.iter().any(|s| s.grants(scope))
         }) else {
             return Err(OicError::scope(
                 "credential lacks the requested vault/scope",
             ));
         };
-        if !c.vaults.contains(vault) && !self.store.has_vault_grant(&c.credential_id, vault)? {
+        // Grants extend rostered credentials only (`provision_vault`): a
+        // governed credential holds exactly its enrolled vaults, so one that
+        // reuses a retired roster id inherits none of that id's grants.
+        let rostered = self.credentials.iter().any(|r| r.credential_id == c.credential_id && r.token_hash == c.token_hash);
+        if !c.vaults.contains(vault) && !(rostered && self.store.has_vault_grant(&c.credential_id, vault)?) {
             return Err(OicError::scope(
                 "credential lacks the requested vault/scope",
             ));
@@ -792,6 +828,11 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         let participants = self.participants(&old.built.package.key)?;
+        // Held until the coordinator has reserved (or failed), so the funds
+        // check and the reservation it guards are one step per wallet.
+        let wallet_lock = self.wallet_locks.get(&old.intent.chain_wallet_id)?;
+        let _wallet = wallet_lock.lock().map_err(|_| OicError::internal("wallet lock poisoned"))?;
+        self.check_native_funds(&old)?;
         let profile = self
             .catalog
             .profiles
@@ -887,6 +928,9 @@ impl<S: AuthorityStore> Api<S> {
             let evidence = &old.built.package.evidence;
             let max_age = old.built.package.policy.max_evidence_age_seconds.min(evidence.max_staleness_seconds);
             if self.clock.now().0.saturating_sub(evidence.observed_at.0) <= max_age {
+                // A rebuild that stored this revision may have failed to
+                // close the dropped revisions' cases; close them now.
+                self.resolve_earlier_gas_cases(&old, "replaced by a rebuilt candidate before it was signed")?;
                 return Ok(old);
             }
         }
@@ -945,6 +989,11 @@ impl<S: AuthorityStore> Api<S> {
         new.dispatch = DispatchState::Ready;
         new.last_error = None;
         self.store.replace(&old, &new)?;
+        // An unsigned replacement rebuilt here is dropped, so its shortage
+        // case has nothing left to fund; the new revision is checked anew.
+        if old.issuance.is_none() {
+            self.resolve_gas_cases(&old, "replaced by a rebuilt candidate before it was signed")?;
+        }
         self.publish_operation(&new)?;
         Ok(new)
     }
@@ -1158,21 +1207,153 @@ impl<S: AuthorityStore> Api<S> {
                     "cannot cancel while dispatch is in flight; native authority may already exist, cancel again once submit returns",
                 ))
             }
-            DispatchState::Cancelled if !signed => return Ok(old),
             DispatchState::Cancelled => (),
             DispatchState::Ready | DispatchState::Signed => {
                 let mut new = old.clone();
                 new.dispatch = DispatchState::Cancelled;
                 self.store.replace(&old, &new)?;
-                if !signed {
-                    return Ok(new);
-                }
             }
         }
-        self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+        // Stop broadcasting first: case bookkeeping never delays it.
+        if signed {
+            self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+        }
+        // The current candidate was never signed, so a shortage case for it
+        // has nothing left to fund. Idempotent, so a repeated cancel
+        // finishes cleanup an earlier call could not.
+        if old.issuance.is_none() {
+            self.resolve_gas_cases(&old, "cancelled before this candidate was signed")?;
+        }
+        if !signed {
+            return self.store.get(id);
+        }
         Err(OicError::new(
             ErrorCode::IssuanceUncertain,
             "cancellation requested: no further broadcast or replacement, but the signed transaction may still execute; follow the operation for the outcome",
         ))
     }
+
+    /// Refuse before anything is reserved or signed when the wallet's
+    /// indexed native holdings, after active reservations, do not cover the
+    /// candidate's worst-case native outflow and fees, and open (once) an
+    /// `insufficient_gas` case; resolve that case when a later submit finds
+    /// enough. Skipped while the reconciler does not index the wallet's
+    /// native asset: an unknown balance is left to the chain, as before.
+    fn check_native_funds(&self, record: &IntentRecord) -> OicResult<()> {
+        let data = self.reconciler.export()?;
+        let (wallet, _) = self.wallet(&record.intent.chain_wallet_id)?;
+        let Some(native) = data.assets.values().find(|a| a.network_id == wallet.network_id && a.asset == AssetKind::Native) else {
+            return Ok(());
+        };
+        let indexed = data.cursors.contains_key(&wallet.chain_profile_id)
+            && data.enrollments.values().any(|e| e.address.chain_wallet_id.as_ref() == Some(&wallet.chain_wallet_id) && e.address.supported_assets.contains(&native.asset_id));
+        if !indexed {
+            return Ok(());
+        }
+        let requirement = |claims: &ResourceClaims| {
+            claims
+                .asset_outflows
+                .iter()
+                .filter(|o| o.asset_id == native.asset_id)
+                .map(|o| o.amount_base_units)
+                .chain(claims.native_fees.iter().filter(|f| f.network_id == wallet.network_id).map(|f| f.amount_base_units))
+                .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
+                .ok_or_else(|| OicError::budget("native requirement overflows"))
+        };
+        let mut required = requirement(&record.built.verified.claims)?;
+        // A replacement and the candidates it replaces can never both
+        // execute: the family is charged once, at its largest candidate,
+        // instead of the replacement on top of the still-active originals.
+        let family = &record.built.candidate.operation_family_id;
+        let replacing = (!record.superseded.is_empty()).then_some(family);
+        // A cancellation only pays its own fee: raising it to the unwanted
+        // transfer's outflow would refuse the cancel for lack of the very
+        // funds it exists to stop moving. The family is still left out of
+        // the reservations, so its earlier candidates are not counted twice.
+        if replacing.is_some() && !record.built.decoded.is_cancellation() {
+            let siblings: Vec<ResourceClaims> = self.coordinator.authority().store().read(|s| {
+                s.reservations
+                    .values()
+                    .filter(|r| r.state.is_active() && &r.reservation.operation_family_id == family)
+                    .map(|r| r.reservation.claims.clone())
+                    .collect()
+            })?;
+            for claims in &siblings {
+                required = required.max(requirement(claims)?);
+            }
+        }
+        let natives = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
+        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives, replacing, |intent| {
+            self.store.get(intent).ok().map(|r| r.intent.chain_wallet_id)
+        })?
+            .get(&native.asset_id)
+            .copied()
+            .unwrap_or_default();
+        let available = self.reconciler.holdings(&wallet.chain_wallet_id, &native.asset_id, reserved)?.available;
+        let now = self.clock.now();
+        let case_id = gas_case_id(record);
+        // Earlier unsigned revisions were dropped; their cases close here
+        // too, should the rebuild that dropped them have failed to.
+        self.resolve_earlier_gas_cases(record, "superseded by a later candidate")?;
+        if available >= required {
+            return self.reconciler.resolve_insufficient_gas(&case_id, "native funds covered the transfer when it was sent to signing", now);
+        }
+        let detail = format!(
+            "native available {} ({} after reservations of {}) < required {} for transfer {}; it was not signed",
+            available.0, native.asset_id, reserved.0, required.0, record.intent.intent_id
+        );
+        self.reconciler.open_insufficient_gas(DepositCase {
+            case_id: case_id.clone(),
+            kind: CaseKind::InsufficientGas,
+            severity: CaseSeverity::Warning,
+            chain_profile_id: wallet.chain_profile_id.clone(),
+            movement_id: None,
+            checkpoint_id: None,
+            workflow_id: None,
+            chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
+            asset_id: Some(native.asset_id.clone()),
+            amount_base_units: Some(Amount(required.0 - available.0)),
+            detail: detail.clone(),
+            owner: "treasury-operations".into(),
+            state: CaseState::Open,
+            opened_at: now,
+        })?;
+        // A cancellation stores `Cancelled` before it resolves this case, so
+        // one that ran since this submit read the record either resolved the
+        // case already or is seen here: a cancelled transfer keeps no case.
+        if self.store.get(&record.intent.intent_id)?.dispatch == DispatchState::Cancelled {
+            self.reconciler.resolve_insufficient_gas(&case_id, "cancelled before this candidate was signed", now)?;
+            return Err(OicError::new(ErrorCode::Conflict, format!("transfer {} was cancelled", record.intent.intent_id)));
+        }
+        Err(OicError::resource_conflict(format!("insufficient native funds for network fees: {detail}; case {case_id}")))
+    }
+}
+
+impl<S: AuthorityStore> Api<S> {
+    /// Resolve the shortage cases of `record`'s current candidate and every
+    /// earlier revision; missing or resolved cases are left as they are.
+    fn resolve_gas_cases(&self, record: &IntentRecord, resolution: &str) -> OicResult<()> {
+        self.resolve_earlier_gas_cases(record, resolution)?;
+        self.reconciler.resolve_insufficient_gas(&gas_case_id(record), resolution, self.clock.now())
+    }
+
+    /// Resolve the shortage cases of every revision before `record`'s
+    /// current candidate: those candidates were dropped unsigned or are
+    /// signed and superseded, so none is waiting for funds.
+    fn resolve_earlier_gas_cases(&self, record: &IntentRecord, resolution: &str) -> OicResult<()> {
+        let now = self.clock.now();
+        for revision in 1..record.built.candidate.candidate_revision {
+            let id = CaseId::unchecked(format!("insufficient-gas-{}-r{revision}", record.intent.intent_id));
+            self.reconciler.resolve_insufficient_gas(&id, resolution, now)?;
+        }
+        Ok(())
+    }
+}
+
+/// The insufficient-gas case for the intent's current candidate. A
+/// candidate is checked until it is dispatched or cancelled, so repeated
+/// checks open one case; a later fee replacement's shortage is a new case
+/// instead of the earlier, resolved one.
+fn gas_case_id(record: &IntentRecord) -> CaseId {
+    CaseId::unchecked(format!("insufficient-gas-{}-r{}", record.intent.intent_id, record.built.candidate.candidate_revision))
 }

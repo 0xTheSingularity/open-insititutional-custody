@@ -15,17 +15,16 @@
  * sends the record's `base_revision` and shows the server's refusal text
  * (403 missing capability or scope, 409 a newer revision or a blocked step,
  * 422 invalid input, 503 no custody connection) instead of a local guess.
- * Cards made with {@link ApiCoverage} list, for one area, the custody API
- * routes that are served (policy and destination proposals, configuration
- * approvals, freeze, halt, webhooks; administrators sign them with their own
- * keys outside this console) and what is still missing (signer roster,
- * recovery drills, API-credential governance). They send nothing.
+ * Signers show the roster and domain-local halts as status only; recovery
+ * drills are recorded from evidence the custody API checks; API credentials
+ * are generated in the browser, and only their hash goes through the admin
+ * quorum.
  * Route behavior is tested in `tests/console-routes.test.ts`; the pure
  * models behind diff, simulation, gaps and freshness in `tests/models.test.ts`.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { AlertTriangle, Copy, LockKeyhole } from "lucide-react";
+import { AlertTriangle, Copy, LockKeyhole, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -228,42 +227,6 @@ function Notice({ title, children }: { title: string; children: ReactNode }) {
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription>{children}</AlertDescription>
     </Alert>
-  );
-}
-
-/**
- * What the custody API serves for one area and what it still lacks. `served`
- * routes need a signature this console does not hold (an administrator's or
- * a designated responder's key), so the console shows them and sends
- * nothing; `needs` are capabilities with no API route yet.
- */
-function ApiCoverage({ what, served = [], needs }: { what: string; served?: string[]; needs: string[] }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base">{what}</CardTitle>
-        <CardDescription>
-          {served.length
-            ? "The custody API serves these routes. Each needs a signature from an administrator's or responder's own key, so this console shows them and sends nothing."
-            : "The custody API has no route for this yet. Nothing is sent."}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        {served.length > 0 && (
-          <ul className="list-disc space-y-1 pl-5 text-sm">
-            {served.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        )}
-        {served.length > 0 && needs.length > 0 && <p className="text-sm font-medium">Not served yet</p>}
-        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-          {needs.map((item) => (
-            <li key={item}>{item}</li>
-          ))}
-        </ul>
-      </CardContent>
-    </Card>
   );
 }
 
@@ -1737,14 +1700,8 @@ function SignersSection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
+      <SignerRosterCard />
       <FreezeSection principal={principal} />
-      <ApiCoverage
-        what="Signer roster and domain-local halt"
-        needs={[
-          "GET signer status per domain: generation, approved build, connectivity and halt state",
-          "Signer-domain halt request and status (the halt itself stays domain-local)",
-        ]}
-      />
     </div>
   );
 }
@@ -2055,17 +2012,7 @@ function RecoverySection({ principal }: { principal: Principal }) {
           </CardContent>
         </Card>
       )}
-      <ApiCoverage
-        what="Recovery drills and supported recovery"
-        served={[
-          "POST /v1/recovery-ceremonies/proposals: authorize a recovery, share replacement or rotation ceremony through the administrative quorum",
-        ]}
-        needs={[
-          "GET recovery profile per domain: supported loss classes and backend capabilities",
-          "Drill records with fenced-environment checkpoint and generation comparison",
-          "Domain-local recovery request and status (never key reconstruction in the browser)",
-        ]}
-      />
+      <RecoveryDrillsCard principal={principal} />
     </div>
   );
 }
@@ -2115,13 +2062,7 @@ function IntegrationsSection({ principal }: { principal: Principal }) {
         </Card>
       )}
       <WebhooksCard principal={principal} latest={last?.sequence ?? null} signingKey={last?.signing_key_id ?? null} />
-      <ApiCoverage
-        what="API credentials"
-        needs={[
-          "Governed creation of scoped, expiring API credentials with request/observe/approve/admin capabilities (the custody API reads a fixed credential list at start)",
-          "Credential inventory with expiry and revocation",
-        ]}
-      />
+      <ApiCredentialsCard principal={principal} />
     </div>
   );
 }
@@ -2840,6 +2781,626 @@ export function AuditSection() {
             ))}
           </TableBody>
         </Table>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** GET a custody bridge resource; `reload()` refetches. */
+function useCustodyGet<T>(path: string, enabled = true) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    custodyRequest(path)
+      .then((v) => live && (setData(v as T), setError("")))
+      .catch((e) => live && setError(message(e)));
+    return () => {
+      live = false;
+    };
+  }, [path, enabled, version]);
+  return { data, error, reload: useCallback(() => setVersion((v) => v + 1), []) };
+}
+
+type DomainHalt = { state: "running"; sequence: number } | { state: "halted"; sequence: number; at: number; by: string; reason: string };
+type SignerStatus = {
+  participant_id: string;
+  key_id: string;
+  key_epoch: number;
+  key_threshold: number;
+  key_participants: number;
+  generation: number;
+  backend: { backend_id: string; pinned_version: string; supports_refresh: boolean; supports_recover_or_replace: boolean; security_note: string };
+  verifier_builds: [string, string][];
+  ledger_id: string | null;
+  ledger_mark: number | null;
+  domain_id: string | null;
+  halt: DomainHalt;
+};
+type SignerRoster = { deployment: string; signers: SignerStatus[] };
+
+/** Signers of one key: how many run against its threshold. */
+function keyAvailability(signers: SignerStatus[]) {
+  const byKey = new Map<string, SignerStatus[]>();
+  for (const s of signers) byKey.set(s.key_id, [...(byKey.get(s.key_id) ?? []), s]);
+  return [...byKey.entries()].map(([key_id, list]) => {
+    const running = list.filter((s) => s.halt.state === "running").length;
+    const threshold = list[0].key_threshold;
+    return { key_id, running, threshold, total: list[0].key_participants, signs: running >= threshold };
+  });
+}
+
+/**
+ * RFC 004 S20/S21: each signer as its domain reports it, with its domain-local
+ * halt. The console shows status only: a halt is issued on the signer's own
+ * domain with that domain's credential, never from here.
+ */
+function SignerRosterCard() {
+  const roster = useCustodyGet<SignerRoster>("signers");
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Signer roster and domain-local halt</CardTitle>
+        <CardDescription>
+          Each signer as its domain reports it. A domain halt stops that signer
+          only: transfers keep signing with the other signers while the key&apos;s
+          threshold is met. It is separate from the freeze below, and the
+          console cannot halt or resume a signer.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {roster.error && <Problem title="Signer roster unavailable">{roster.error}</Problem>}
+        {/* A failed refresh keeps the last roster; its halts may be stale, so none is shown. */}
+        {roster.data && !roster.error && (
+          <>
+            <Notice title="Deployment">{roster.data.deployment}</Notice>
+            <div className="flex flex-wrap gap-2">
+              {keyAvailability(roster.data.signers).map((k) => (
+                <Badge key={k.key_id} variant="outline" className={k.signs ? (k.running < k.total ? tone.attention : tone.success) : tone.danger}>
+                  {k.key_id}: {k.running} of {k.total} running, needs {k.threshold}
+                  {k.signs ? (k.running < k.total ? " · signing with reduced availability" : "") : " · cannot sign"}
+                </Badge>
+              ))}
+            </div>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Signer</TableHead>
+                  <TableHead>Generation</TableHead>
+                  <TableHead>Backend</TableHead>
+                  <TableHead>One-time-state ledger</TableHead>
+                  <TableHead>Domain halt</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {roster.data.signers.map((s) => (
+                  <TableRow key={s.participant_id}>
+                    <TableCell className="whitespace-normal">
+                      <div className="font-mono text-xs">{s.participant_id}</div>
+                      <div className="text-xs text-muted-foreground">
+                        key {s.key_id} epoch {s.key_epoch} · {s.domain_id ? `domain ${s.domain_id}` : "no independent domain"}
+                      </div>
+                    </TableCell>
+                    <TableCell>{s.generation}</TableCell>
+                    <TableCell className="whitespace-normal text-xs">
+                      <div className="font-mono">{s.backend.backend_id} {s.backend.pinned_version}</div>
+                      <div className="text-muted-foreground">
+                        refresh {s.backend.supports_refresh ? "declared" : "not supported"} · recover or replace{" "}
+                        {s.backend.supports_recover_or_replace ? "declared" : "not supported"}
+                      </div>
+                      {s.verifier_builds.map(([adapter, hash]) => (
+                        <div key={adapter} className="break-all font-mono text-muted-foreground">
+                          {adapter} verifier {hash.slice(0, 16)}…
+                        </div>
+                      ))}
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-xs">
+                      {s.ledger_id ? `${s.ledger_id} at ${s.ledger_mark}` : "Not reported"}
+                    </TableCell>
+                    <TableCell className="whitespace-normal text-sm">
+                      {s.halt.state === "running" ? (
+                        <Badge variant="outline" className={tone.success}>Running</Badge>
+                      ) : (
+                        <>
+                          <Badge variant="outline" className={tone.danger}>Halted by its domain</Badge>
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            {time(s.halt.at)} by {s.halt.by}: {s.halt.reason}
+                          </div>
+                        </>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            <p className="text-sm text-muted-foreground">
+              To halt or resume a signer, its domain operator acts on that domain. On
+              this development stack that is the install&apos;s operator credential:{" "}
+              <code className="font-mono text-xs">POST /local/v1/signers/&#123;participant&#125;/halt</code> or{" "}
+              <code className="font-mono text-xs">/resume</code> with a reason. The console never holds it.
+            </p>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+type RecoveryDrill = {
+  drill_id: string;
+  failure_class: string;
+  key_id: string;
+  key_epoch: number;
+  lost_participant: string;
+  halted_at: number;
+  intent_id: string;
+  operation_family_id: string;
+  released_at: number;
+  participant_set: string[];
+  recorded_by: string;
+  recorded_at: number;
+  note: string;
+  stale_reason: string | null;
+};
+
+const lossClasses = [
+  { id: "one_permitted_signer_loss", label: "One permitted signer loss" },
+  { id: "authority_restore", label: "Authority restore" },
+  { id: "lost_approver_device", label: "Lost approver device" },
+  { id: "beyond_profile_loss", label: "Beyond-profile loss" },
+] as const;
+
+/**
+ * RFC 004 S22 and F8: recovery readiness by failure class. A drill is
+ * recorded only from evidence the custody API checks: a finalized transfer
+ * signed while one participant was halted by its domain. Classes it cannot
+ * check are shown as unsupported, never as a checkbox.
+ */
+function RecoveryDrillsCard({ principal }: { principal: Principal }) {
+  const roster = useCustodyGet<SignerRoster>("signers");
+  const drills = useCustodyGet<RecoveryDrill[]>("recovery-drills");
+  const recorder = can(principal, "recovery.record") && principal.vaults.includes("*");
+  const custody = useCustody(principal, { intents: recorder });
+  const action = useAction();
+  const [lost, setLost] = useState("");
+  const [intent, setIntent] = useState("");
+  const [note, setNote] = useState("");
+  const halted = (roster.data?.signers ?? []).filter((s) => s.halt.state === "halted");
+  const lostSigner = halted.find((s) => s.participant_id === lost);
+  const keyOfWallet = (walletId: string) => custody.catalog?.wallets.find((w) => w.chain_wallet_id === walletId)?.key_id;
+  const candidates = custody.records.filter((r) => r.issuance && lostSigner && keyOfWallet(r.intent.chain_wallet_id) === lostSigner.key_id);
+  const keys = roster.data ? keyAvailability(roster.data.signers) : [];
+  const permitting = keys.filter((k) => k.total > k.threshold);
+  const statusOf = (key: string) => {
+    const latest = drills.data?.find((d) => d.key_id === key && d.failure_class === "one_permitted_signer_loss");
+    if (!latest) return { label: "No drill recorded", tone: tone.attention, detail: "" };
+    if (latest.stale_reason) return { label: "Stale drill", tone: tone.attention, detail: latest.stale_reason };
+    return { label: "Drilled", tone: tone.success, detail: `${time(latest.recorded_at)}, without ${latest.lost_participant}` };
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Recovery readiness and drills</CardTitle>
+        <CardDescription>
+          Readiness per failure class. A drill counts only when the custody service
+          checked its evidence: a transfer finalized on chain while one signer was
+          halted by its domain and left out of the signing set. A downloaded kit or
+          a checkbox is not a drill.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {(roster.error || drills.error) && <Problem title="Recovery status unavailable">{roster.error || drills.error}</Problem>}
+        {/* After a failed read the hook keeps the last records; they no
+            longer show readiness, so nothing is labelled current. */}
+        {roster.data && drills.data && !roster.error && !drills.error && (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Failure class</TableHead>
+                <TableHead>Status</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {lossClasses.map((c) => (
+                <TableRow key={c.id}>
+                  <TableCell className="whitespace-normal font-medium">{c.label}</TableCell>
+                  <TableCell className="whitespace-normal text-sm">
+                    {c.id === "one_permitted_signer_loss" ? (
+                      <div className="space-y-1">
+                        {keys.map((k) => {
+                          if (k.total <= k.threshold)
+                            return (
+                              <div key={k.key_id}>
+                                <Badge variant="outline" className={tone.danger}>Not survivable</Badge>{" "}
+                                key {k.key_id} is {k.threshold}-of-{k.total}: losing its signer stops it
+                              </div>
+                            );
+                          const st = statusOf(k.key_id);
+                          return (
+                            <div key={k.key_id}>
+                              <Badge variant="outline" className={st.tone}>{st.label}</Badge> key {k.key_id} ({k.threshold}-of-{k.total})
+                              {st.detail ? ` · ${st.detail}` : ""}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span>
+                        <Badge variant="outline" className={tone.danger}>Unsupported</Badge> The custody service has no
+                        evidence it can check for this class, so no drill can be recorded and readiness is not claimed.
+                      </span>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {drills.data && drills.data.length > 0 && !roster.error && !drills.error && (
+          <div className="space-y-2">
+            <h3 className="text-sm font-medium">Recorded drills</h3>
+            {drills.data.map((d) => (
+              <div key={d.drill_id} className="space-y-1 rounded-lg border p-3 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline" className={d.stale_reason ? tone.attention : tone.success}>{d.stale_reason ? "Stale" : "Current"}</Badge>
+                  <span className="font-mono text-xs">{d.drill_id}</span>
+                </div>
+                <p>
+                  Key {d.key_id} epoch {d.key_epoch} signed{" "}
+                  <Link className="underline" href={`/transfers/${encodeURIComponent(d.intent_id)}`}>{d.intent_id}</Link> with{" "}
+                  {d.participant_set.join(", ")} while {d.lost_participant} was halted (since {time(d.halted_at)}, released{" "}
+                  {time(d.released_at)}).
+                </p>
+                <p className="text-muted-foreground">
+                  {d.note} · recorded by {d.recorded_by}, {time(d.recorded_at)}
+                  {d.stale_reason ? ` · stale: ${d.stale_reason}` : ""}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+        {recorder && roster.data && (
+          <form
+            className="space-y-3 rounded-lg border p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void action.run(async () => {
+                const d = (await custodyRequest("recovery-drills", { method: "POST", body: { intent_id: intent, lost_participant: lost, note } })) as RecoveryDrill;
+                drills.reload();
+                setNote("");
+                return `Recorded ${d.drill_id}. The signer's domain can resume it now.`;
+              });
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-medium">Record a one-signer-loss drill</h3>
+              {/* Halts and test transfers happen outside this card; read them again without reloading the page. */}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  roster.reload();
+                  custody.reload();
+                  drills.reload();
+                }}
+              >
+                <RotateCw aria-hidden="true" /> Refresh evidence
+              </Button>
+            </div>
+            {permitting.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No key here permits losing a signer.</p>
+            ) : halted.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No signer is halted. Have one signer&apos;s domain halt it, then sign and finalize a small test transfer
+                from a wallet on that key, and record the drill here before resuming the signer.
+              </p>
+            ) : (
+              <>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="drill-lost">Halted signer</Label>
+                    <select id="drill-lost" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={lost} onChange={(e) => (setLost(e.target.value), setIntent(""))}>
+                      <option value="">Choose a signer</option>
+                      {halted.map((s) => (
+                        <option key={s.participant_id} value={s.participant_id}>{s.participant_id} (key {s.key_id})</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="drill-intent">Signed test transfer</Label>
+                    <select id="drill-intent" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={intent} onChange={(e) => setIntent(e.target.value)} disabled={!lost}>
+                      <option value="">{lost && candidates.length === 0 ? "No signed transfer on this key" : "Choose a transfer"}</option>
+                      {candidates.map((r) => (
+                        <option key={r.intent.intent_id} value={r.intent.intent_id}>{r.intent.intent_id}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="drill-note">What the drill tested</Label>
+                  <Input id="drill-note" maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  The custody service checks that the transfer finalized on chain, that this signer did not sign it, and
+                  that its domain halted it before the transfer was released.
+                </p>
+                <Button type="submit" disabled={action.busy || !lost || !intent || !note.trim()}>Record drill</Button>
+              </>
+            )}
+          </form>
+        )}
+        {action.status}
+      </CardContent>
+    </Card>
+  );
+}
+
+type CredentialView = {
+  credential_id: string;
+  source: "roster" | "governed";
+  vaults: string[];
+  scopes: string[];
+  expires_at: number | null;
+  state: "pending_approval" | "scheduled" | "active" | "expired" | "revoked" | "rejected";
+  reason: string | null;
+  proposal_id: string | null;
+  revocation_proposal_id: string | null;
+  active_at: number | null;
+  revoked: { at: number; reason: string } | null;
+};
+const credentialStates: Record<CredentialView["state"], { label: string; tone: string }> = {
+  pending_approval: { label: "Pending admin approval", tone: tone.attention },
+  scheduled: { label: "Approved, waiting for the delay", tone: tone.attention },
+  active: { label: "Active", tone: tone.success },
+  expired: { label: "Expired", tone: tone.danger },
+  revoked: { label: "Revoked", tone: tone.danger },
+  rejected: { label: "Rejected", tone: tone.danger },
+};
+/** The custody proposal still waiting for admin signatures on this row: its revocation, or its own enrollment. */
+const reopenable = (c: CredentialView) =>
+  c.state === "active" ? c.revocation_proposal_id : c.state === "pending_approval" && c.source === "governed" ? c.proposal_id : null;
+const serviceScopes = ["read", "propose", "submit", "broadcast", "approve", "audit", "reconcile"] as const;
+
+const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/**
+ * RFC 004 S23 and F11: scoped, expiring API credentials through governed
+ * enrollment. The token is generated in this browser and shown once; only
+ * its SHA-256 leaves it. Enrollment and revocation need two admins.
+ */
+function ApiCredentialsCard({ principal }: { principal: Principal }) {
+  const rows = useCustodyGet<CredentialView[]>("api-credentials");
+  const custody = useCustody(principal, {});
+  const action = useAction();
+  const author = can(principal, "config.request") && principal.vaults.includes("*");
+  const [id, setId] = useState("");
+  const [scopes, setScopes] = useState<string[]>(["read"]);
+  const [vaults, setVaults] = useState<string[]>([]);
+  const [days, setDays] = useState("30");
+  const [reason, setReason] = useState("");
+  // The token exists only here, so it is kept and shown before its proposal
+  // is sent, with the exact request: a retry after an unknown outcome sends
+  // the same hash and expiry, which returns the same proposal.
+  const [issued, setIssued] = useState<{ id: string; token: string; body: Record<string, unknown>; status: "sending" | "uncertain" | "refused" | "proposed" } | null>(null);
+  const [revokeReason, setRevokeReason] = useState<Record<string, string>>({});
+  const propose = (pending: NonNullable<typeof issued>) =>
+    action.run(async () => {
+      setIssued({ ...pending, status: "sending" });
+      try {
+        await custodyRequest("api-credentials/proposals", { method: "POST", body: pending.body });
+      } catch (e) {
+        // No reply or a server failure leaves the outcome unknown; a 4xx
+        // refusal means no proposal holds this token's hash.
+        // Only a reply that says no is a refusal; an unreadable success
+        // (outcome unknown) may have created the proposal, so the token stays.
+        const refused = e instanceof CustodyRequestError && !e.outcomeUnknown && e.status !== null && e.status >= 400 && e.status < 500;
+        // A refused retry says nothing about the first attempt, which may
+        // have created the proposal: the token stays until that is known.
+        setIssued({ ...pending, status: refused && pending.status !== "uncertain" ? "refused" : "uncertain" });
+        if (refused) throw e;
+        throw new Error(`The proposal for ${pending.id} was not confirmed. Retry proposal sends the same request and cannot create a second credential.`);
+      }
+      setIssued({ ...pending, status: "proposed" });
+      rows.reload();
+      return `Proposed ${pending.id}. Another admin approves it at Team & access → Pending changes.`;
+    });
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">API credentials</CardTitle>
+        <CardDescription>
+          Service credentials hold scopes on vaults until they expire or two admins
+          revoke them. A scope only opens routes; it never counts as an admin or
+          approver signature. New credentials wait for two admins and the
+          policy&apos;s widening delay; revocation applies once two admins approve.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {rows.error && <Problem title="Credentials unavailable">{rows.error}</Problem>}
+        {rows.data && (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Credential</TableHead>
+                <TableHead>Scopes and vaults</TableHead>
+                <TableHead>Expiry</TableHead>
+                <TableHead>State</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.data.map((c) => (
+                <TableRow key={`${c.source}-${c.credential_id}-${c.proposal_id ?? ""}`}>
+                  <TableCell className="whitespace-normal">
+                    <div className="font-mono text-xs">{c.credential_id}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {c.source === "roster" ? "Deployment roster: changes only by redeploying" : c.reason}
+                    </div>
+                  </TableCell>
+                  <TableCell className="whitespace-normal text-xs">
+                    {c.scopes.join(", ")} · {c.vaults.join(", ")}
+                  </TableCell>
+                  <TableCell className="whitespace-normal text-sm">{c.expires_at ? time(c.expires_at) : "No expiry"}</TableCell>
+                  <TableCell className="whitespace-normal text-sm">
+                    <Badge variant="outline" className={credentialStates[c.state].tone}>{credentialStates[c.state].label}</Badge>
+                    {c.revoked && <div className="mt-1 text-xs text-muted-foreground">{time(c.revoked.at)}: {c.revoked.reason}</div>}
+                    {c.revocation_proposal_id && (
+                      <div className="mt-1 text-xs text-muted-foreground">Revocation awaiting admin approval at Team &amp; access → Pending changes.</div>
+                    )}
+                    {/* The custody proposal stays pending after its console
+                        change expired or was rejected; this opens a new
+                        console quorum for it (an open one is reused). */}
+                    {author && reopenable(c) && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        Not on Pending changes because its approval expired or was rejected?
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={action.busy}
+                          onClick={() =>
+                            void action.run(async () => {
+                              await custodyRequest(`configuration-proposals/${encodeURIComponent(reopenable(c)!)}/reopen`, { method: "POST" });
+                              rows.reload();
+                              return `${c.state === "active" ? "Revocation" : "Enrollment"} of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
+                            })
+                          }
+                        >
+                          Ask admins again
+                        </Button>
+                      </div>
+                    )}
+                    {author && c.source === "governed" && c.state === "active" && !c.revocation_proposal_id && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <Input
+                          aria-label={`Reason to revoke ${c.credential_id}`}
+                          placeholder="Reason to revoke"
+                          className="h-9 w-48"
+                          maxLength={300}
+                          value={revokeReason[c.credential_id] ?? ""}
+                          onChange={(e) => setRevokeReason((r) => ({ ...r, [c.credential_id]: e.target.value }))}
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={action.busy || !(revokeReason[c.credential_id] ?? "").trim()}
+                          onClick={() =>
+                            void action.run(async () => {
+                              await custodyRequest(`api-credentials/${encodeURIComponent(c.credential_id)}/revocations`, { method: "POST", body: { reason: revokeReason[c.credential_id] } });
+                              rows.reload();
+                              return `Revocation of ${c.credential_id} proposed. It applies once another admin approves it at Team & access → Pending changes.`;
+                            })
+                          }
+                        >
+                          Revoke
+                        </Button>
+                      </div>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {issued && (
+          <Alert>
+            <LockKeyhole aria-hidden="true" />
+            <AlertTitle>Token for {issued.id}: shown once</AlertTitle>
+            <AlertDescription className="space-y-2">
+              <p>
+                Store it in the service&apos;s secret store now. Only its hash is sent; the console and the custody
+                service cannot show it again. It authenticates only after two admins approve and the delay passes.
+              </p>
+              {issued.status === "sending" && <p>Sending the proposal…</p>}
+              {issued.status === "refused" && <p>The custody service refused this proposal, so the token will never authenticate. Discard it.</p>}
+              {issued.status === "uncertain" && (
+                <p>
+                  The custody service did not confirm this proposal, so it may or may not exist. Retry sends this same
+                  token hash and expiry and returns the existing proposal if the first one arrived. A new credential
+                  waits until this one is proposed or discarded.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="break-all rounded border px-2 py-1 font-mono text-xs">{issued.token}</code>
+                <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(issued.token)}>
+                  <Copy aria-hidden="true" /> Copy
+                </Button>
+                {issued.status === "uncertain" && (
+                  <Button size="sm" disabled={action.busy} onClick={() => void propose(issued)}>Retry proposal</Button>
+                )}
+                <Button size="sm" variant="ghost" disabled={issued.status === "sending"} onClick={() => setIssued(null)}>
+                  {issued.status === "proposed" ? "I stored it" : "Discard"}
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
+        )}
+        {author && (
+          <form
+            className="space-y-3 rounded-lg border p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void (async () => {
+                const bytes = crypto.getRandomValues(new Uint8Array(32));
+                const token = `oic_${hex(bytes)}`;
+                const token_hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
+                const expires_at = nowSeconds() + Number(days) * 86400;
+                const pending = { id, token, body: { credential_id: id, token_hash, scopes, vaults, expires_at, reason }, status: "sending" as const };
+                setId("");
+                setReason("");
+                await propose(pending);
+              })();
+            }}
+          >
+            <h3 className="text-sm font-medium">New API credential</h3>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="cred-id">Credential id</Label>
+                <Input id="cred-id" required maxLength={64} value={id} onChange={(e) => setId(e.target.value)} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="cred-expiry">Expires after</Label>
+                <select id="cred-expiry" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={days} onChange={(e) => setDays(e.target.value)}>
+                  {["1", "7", "30", "90", "365"].map((d) => (
+                    <option key={d} value={d}>{d === "1" ? "1 day" : `${d} days`}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">Scopes</legend>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                {serviceScopes.map((sc) => (
+                  <label key={sc} className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={scopes.includes(sc)} onChange={(e) => setScopes((all) => (e.target.checked ? [...all, sc] : all.filter((x) => x !== sc)))} />
+                    <span className="font-mono text-xs">{sc}</span>
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">Administer and recover stay with deployment credentials and the admin quorum.</p>
+            </fieldset>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">Vaults</legend>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                {(custody.catalog?.vaults ?? []).map((v) => (
+                  <label key={v.vault_id} className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={vaults.includes(v.vault_id)} onChange={(e) => setVaults((all) => (e.target.checked ? [...all, v.vault_id] : all.filter((x) => x !== v.vault_id)))} />
+                    {v.display_name}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="space-y-2">
+              <Label htmlFor="cred-reason">Why it is needed</Label>
+              <Input id="cred-reason" required maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} />
+            </div>
+            <Button type="submit" disabled={action.busy || !!issued || !id.trim() || !reason.trim() || !scopes.length || !vaults.length}>
+              Generate token and propose
+            </Button>
+          </form>
+        )}
+        {action.status}
       </CardContent>
     </Card>
   );

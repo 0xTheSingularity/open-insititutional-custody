@@ -133,6 +133,8 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
         users: None,
         tokens: [(c.asset.network_id.clone(), Arc::new(FixedTokens(c.asset.network_id.clone())) as Arc<dyn TokenDirectory>)].into(),
         checks: PreSignChecks::default(),
+        signer_domains: None,
+        wallet_locks: Default::default(),
     })
 }
 
@@ -202,6 +204,9 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/destinations/proposals", Scope::Administer),
         ("/v1/policies/proposals", Scope::Administer),
         ("/v1/recovery-ceremonies/proposals", Scope::Recover),
+        ("/v1/recovery-drills", Scope::Recover),
+        ("/v1/api-credentials/proposals", Scope::Administer),
+        ("/v1/api-credentials/x/revocations", Scope::Administer),
         ("/v1/approval-credentials/retirements", Scope::Administer),
         ("/v1/assets/lookup", Scope::Administer),
         ("/v1/assets/proposals", Scope::Administer),
@@ -732,4 +737,113 @@ async fn mainnet_policy_is_held_to_the_stricter_floor() {
     let (_w, _e, _d, _api, testnet) = setup(0);
     let (status, accepted) = call(&testnet, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&weak).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "testnet keeps its own limits: {accepted}");
+}
+
+#[tokio::test]
+async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes() {
+    let (world, evm, _dir, _api, app) = setup(DELAY);
+    let wallet = format!("/v1/wallets/{}", evm.chain.wallet.chain_wallet_id);
+    let token = "service-token-generated-by-the-caller";
+    let hash = sha256(token.as_bytes());
+    let request = json!({
+        "credential_id": "settlement-bot",
+        "token_hash": hash,
+        "vaults": [vault_id()],
+        "scopes": ["read"],
+        "expires_at": world.clock.now().0 + 3 * DELAY,
+        "reason": "reads balances for the settlement report",
+    });
+    // Enrolling a credential is administration: the read-only bearer cannot.
+    assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "only-read", Some(request.clone())).await.0, StatusCode::FORBIDDEN);
+    let mut past = request.clone();
+    past["expires_at"] = json!(world.clock.now().0);
+    assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(past)).await.0, StatusCode::BAD_REQUEST);
+    for id in ["", "two words", ".", ".."] {
+        let mut unaddressable = request.clone();
+        unaddressable["credential_id"] = json!(id);
+        assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(unaddressable)).await.0, StatusCode::BAD_REQUEST, "{id:?} could never be revoked by path");
+    }
+    for scope in ["administer", "recover", "propose_for_members", "manage_users"] {
+        let mut privileged = request.clone();
+        privileged["scopes"] = json!(["read", scope]);
+        assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(privileged)).await.0, StatusCode::BAD_REQUEST, "{scope} stays with deployment credentials");
+    }
+    let mut reused = request.clone();
+    reused["token_hash"] = json!(sha256(b"admin"));
+    assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(reused)).await.0, StatusCode::CONFLICT, "a token in use is refused");
+
+    let (status, proposal) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(request.clone())).await;
+    assert_eq!((status, state(&proposal), proposal["diff"]["direction"].as_str()), (StatusCode::OK, "pending_approvals".into(), Some("widening")), "{proposal}");
+    assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(request)).await.1, proposal, "proposing again returns the same proposal");
+    let listed = |rows: &Value| rows.as_array().unwrap().iter().find(|r| r["credential_id"] == "settlement-bot").cloned().unwrap();
+    let (_, rows) = call(&app, "GET", "/v1/api-credentials", "only-audit", None).await;
+    assert_eq!(listed(&rows)["state"], "pending_approval");
+    assert!(!rows.to_string().contains(&hash.to_hex()), "the inventory never carries a token hash");
+    assert_eq!(call(&app, "GET", &wallet, token, None).await.0, StatusCode::UNAUTHORIZED, "not before the quorum");
+
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, scheduled) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+    assert_eq!(call(&app, "GET", &wallet, token, None).await.0, StatusCode::UNAUTHORIZED, "not during the expansion delay");
+    world.clock.advance(DELAY);
+    let activate = format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap());
+    assert_eq!(state(&call(&app, "POST", &activate, "admin", None).await.1), "active");
+    assert_eq!(call(&app, "GET", &wallet, token, None).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/intents", token, Some(json!("malformed"))).await.0, StatusCode::FORBIDDEN, "only its scopes");
+    assert_eq!(listed(&call(&app, "GET", "/v1/api-credentials", "admin", None).await.1)["state"], "active");
+
+    // Revocation narrows: in force at the quorum, and the next call fails.
+    let revoke = call(&app, "POST", "/v1/api-credentials/settlement-bot/revocations", "admin", Some(json!({"reason":"report retired"}))).await.1;
+    assert_eq!(revoke["diff"]["direction"], "narrowing", "{revoke}");
+    assert_eq!(listed(&call(&app, "GET", "/v1/api-credentials", "admin", None).await.1)["revocation_proposal_id"], revoke["proposal_id"]);
+    admin_approves(&app, &world, &revoke, 0).await;
+    let (_, done) = admin_approves(&app, &world, &revoke, 2).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(call(&app, "GET", &wallet, token, None).await.0, StatusCode::UNAUTHORIZED);
+    let row = listed(&call(&app, "GET", "/v1/api-credentials", "admin", None).await.1);
+    assert_eq!((row["state"].as_str(), row["revoked"]["reason"].as_str()), (Some("revoked"), Some("report retired")));
+    assert_eq!(call(&app, "POST", "/v1/api-credentials/settlement-bot/revocations", "admin", Some(json!({"reason":"again"}))).await.0, StatusCode::NOT_FOUND);
+
+    // An expiring credential stops at its expiry without a revocation.
+    let short = "short-lived-token";
+    let one_day = json!({
+        "credential_id": "one-day", "token_hash": sha256(short.as_bytes()), "vaults": [vault_id()], "scopes": ["read", "propose"],
+        "expires_at": world.clock.now().0 + DELAY + 60, "reason": "one audit export",
+    });
+    let (_, proposal) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(one_day.clone())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    admin_approves(&app, &world, &proposal, 1).await;
+    world.clock.advance(DELAY);
+    call(&app, "POST", &format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap()), "admin", None).await;
+    assert_eq!(call(&app, "GET", &wallet, short, None).await.0, StatusCode::OK);
+    // Its propose scope passes the HTTP scope gate: the malformed body is
+    // what the route refuses, not the credential.
+    assert_eq!(call(&app, "POST", "/v1/intents", short, Some(json!("malformed"))).await.0, StatusCode::BAD_REQUEST, "a governed propose scope reaches the write route");
+    world.clock.advance(60);
+    assert_eq!(call(&app, "GET", &wallet, short, None).await.0, StatusCode::UNAUTHORIZED);
+    let rows = call(&app, "GET", "/v1/api-credentials", "admin", None).await.1;
+    let expired = rows.as_array().unwrap().iter().find(|r| r["credential_id"] == "one-day").unwrap();
+    assert_eq!(expired["state"], "expired");
+    // A retry that lost its response still gets the proposal back after the expiry.
+    let (status, again) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(one_day)).await;
+    assert_eq!((status, &again["proposal_id"]), (StatusCode::OK, &proposal["proposal_id"]), "{again}");
+
+    // Two pending enrollments may name one token hash; only the first to
+    // activate claims it, so one bearer never maps to two credentials.
+    let shared = sha256(b"shared-token");
+    let enroll = |id: &str| json!({"credential_id": id, "token_hash": shared, "vaults": [vault_id()], "scopes": ["read"], "expires_at": world.clock.now().0 + 10 * DELAY, "reason": "twin"});
+    let (_, first) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(enroll("twin-a"))).await;
+    let (_, second) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(enroll("twin-b"))).await;
+    for p in [&first, &second] {
+        admin_approves(&app, &world, p, 0).await;
+        admin_approves(&app, &world, p, 1).await;
+    }
+    world.clock.advance(DELAY);
+    let activate = |p: &Value| format!("/v1/configuration-proposals/{}/activate", p["proposal_id"].as_str().unwrap());
+    assert_eq!(state(&call(&app, "POST", &activate(&first), "admin", None).await.1), "active");
+    let (_, lost) = call(&app, "POST", &activate(&second), "admin", None).await;
+    assert_eq!(lost["state"]["rejected"]["reason"], "another governed credential uses this token", "{lost}");
+    // A deployment that reports no signers says so instead of an empty roster.
+    let (status, error) = call(&app, "GET", "/v1/signers", "only-read", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::BAD_REQUEST, Some("UNSUPPORTED_CAPABILITY")));
 }

@@ -118,6 +118,8 @@ fn api(
         users: None,
         tokens: Default::default(),
         checks: PreSignChecks::default(),
+        signer_domains: None,
+        wallet_locks: Default::default(),
     })
 }
 

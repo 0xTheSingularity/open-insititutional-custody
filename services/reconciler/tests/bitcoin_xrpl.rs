@@ -594,3 +594,103 @@ fn anchored_sync_and_fork_walk_read_only_the_anchor_hash() {
 fn sim_head(sim: &Arc<bitcoin::BitcoinSimulator>) -> StateReference {
     BitcoinBlocks(sim.clone()).head()
 }
+
+/// A pending XRPL transaction names no EVM or Solana wallet, so the per-wallet
+/// reservation sum used by the submit-time gas check skips it instead of
+/// refusing, while the deployment-wide sum still refuses it; the wallet's own
+/// reservation is counted, outflow plus fee.
+#[test]
+fn wallet_reservations_skip_other_chains_and_count_their_own() {
+    use oic_authorization_state::{
+        ExposureClaimMode, InMemoryAuthorityStore, ReservationRecord, ReservationState,
+    };
+    let evm = NetworkId::unchecked("evm-31337");
+    let native = AssetId::unchecked("native-evm");
+    let wallet = ChainWallet {
+        chain_wallet_id: ChainWalletId::unchecked("wallet-evm"),
+        vault_id: VaultId::unchecked("operating"),
+        chain_profile_id: ChainProfileId::unchecked("evm-devsim-v1"),
+        network_id: evm.clone(),
+        key_id: KeyId::unchecked("k"),
+        key_epoch: Epoch(1),
+        address: Bytes(vec![0xaa; 20]),
+        address_display: "0xaa".into(),
+        active: true,
+    };
+    let record = |id: &str, resource: NativeResource, outflow: u128, fee: (NetworkId, u128)| ReservationRecord {
+        reservation: Reservation {
+            reservation_id: ReservationId::unchecked(id),
+            reservation_version: 1,
+            operation_family_id: OperationFamilyId::unchecked(id),
+            candidate_id: CandidateId::unchecked(id),
+            candidate_revision: 1,
+            vault_id: VaultId::unchecked("operating"),
+            claims: ResourceClaims {
+                resources: vec![resource],
+                asset_outflows: vec![AssetOutflow { asset_id: native.clone(), amount_base_units: Amount(outflow) }],
+                native_fees: vec![NativeFee { network_id: fee.0, amount_base_units: Amount(fee.1) }],
+            },
+            policy_epoch: Epoch(1),
+            created_at: UnixSeconds(1),
+            issuance_deadline: UnixSeconds(100),
+        },
+        state: ReservationState::Reserved,
+        claim_mode: ExposureClaimMode::Additive,
+        intent_id: IntentId::unchecked(id),
+        rule_id: "r".into(),
+        envelope_body_hash: Hash32([0; 32]),
+        signer_session_id: SigningSessionId::unchecked(id),
+        candidate_lifecycle: LifecycleState::Draft,
+        recorded_grants: vec![],
+        reserved_freeze_epoch: Epoch::default(),
+        observed_signature: None,
+    };
+    let mut state = oic_authorization_state::AuthorityState::default();
+    for r in [
+        record("evm-1", NativeResource::EvmNonce { network_id: evm.clone(), sender: wallet.address.clone(), nonce: 4 }, 70, (evm.clone(), 5)),
+        record("xrpl-1", NativeResource::XrplSequence { network_id: NetworkId::unchecked("xrpl"), account: Bytes(vec![0xab; 20]), sequence: 7 }, 1_000, (NetworkId::unchecked("xrpl"), 12)),
+    ] {
+        state.reservations.insert(r.reservation.reservation_id.clone(), r);
+    }
+    let store = InMemoryAuthorityStore::from_state(state);
+    let natives = BTreeMap::from([(evm.clone(), native.clone())]);
+    let wallets = [wallet.clone()];
+    assert!(outstanding_reservations(&store, &wallets, &natives).is_err(), "the deployment-wide sum cannot attribute the XRPL reservation");
+    let unknown = |_: &IntentId| None;
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, None, unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(75))]));
+
+    // A fee bump over the same nonce in the same family can never execute
+    // beside the original: the family is charged at its larger candidate
+    // (70 + 10), not both (75 + 80). A different nonce still adds.
+    let mut state = oic_authorization_state::AuthorityState::default();
+    let nonce = |n| NativeResource::EvmNonce { network_id: evm.clone(), sender: wallet.address.clone(), nonce: n };
+    let mut bump = record("evm-1-bump", nonce(4), 70, (evm.clone(), 10));
+    bump.reservation.operation_family_id = OperationFamilyId::unchecked("evm-1");
+    bump.intent_id = IntentId::unchecked("evm-1");
+    for r in [record("evm-1", nonce(4), 70, (evm.clone(), 5)), bump, record("evm-2", nonce(5), 30, (evm.clone(), 2))] {
+        state.reservations.insert(r.reservation.reservation_id.clone(), r);
+    }
+    let store = InMemoryAuthorityStore::from_state(state);
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, None, unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(80 + 32))]));
+    let family = OperationFamilyId::unchecked("evm-1");
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, Some(&family), unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(32))]));
+
+    // A UTXO names no owner. With two Bitcoin wallets in one vault, the
+    // reservation's intent says which one spends; without it the
+    // attribution is ambiguous and refused.
+    let btc = NetworkId::unchecked("bitcoin-regtest");
+    let btc_native = AssetId::unchecked("native-btc");
+    let btc_wallet = |id: &str, byte: u8| ChainWallet { chain_wallet_id: ChainWalletId::unchecked(id), network_id: btc.clone(), chain_profile_id: ChainProfileId::unchecked("btc"), address: Bytes(vec![byte; 20]), ..wallet.clone() };
+    let (a, b) = (btc_wallet("btc-a", 1), btc_wallet("btc-b", 2));
+    let mut state = oic_authorization_state::AuthorityState::default();
+    let mut utxo = record("btc-1", NativeResource::BitcoinUtxo { network_id: btc.clone(), txid: Bytes(vec![9; 32]), vout: 0 }, 0, (btc.clone(), 300));
+    utxo.reservation.claims.asset_outflows = vec![AssetOutflow { asset_id: btc_native.clone(), amount_base_units: Amount(5_000) }];
+    state.reservations.insert(utxo.reservation.reservation_id.clone(), utxo);
+    let store = InMemoryAuthorityStore::from_state(state);
+    let natives = BTreeMap::from([(btc.clone(), btc_native.clone())]);
+    let wallets = [a.clone(), b.clone()];
+    let from_a = |i: &IntentId| (i.as_str() == "btc-1").then(|| a.chain_wallet_id.clone());
+    assert_eq!(wallet_reservations(&store, &wallets, &a, &natives, None, from_a).unwrap(), BTreeMap::from([(btc_native, Amount(5_300))]));
+    assert_eq!(wallet_reservations(&store, &wallets, &b, &natives, None, from_a).unwrap(), BTreeMap::new(), "wallet b's own spends are not blocked");
+    assert!(wallet_reservations(&store, &wallets, &b, &natives, None, unknown).is_err(), "an unattributable UTXO is still refused");
+}

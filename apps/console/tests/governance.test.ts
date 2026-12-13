@@ -27,7 +27,9 @@ async function world(t: TestContext) {
   const seen: Seen[] = [];
   const fake = {
     freezes: [] as unknown[],
+    drill: { status: 409, body: { code: "POLICY_DENIED", detail: "the lost participant signed this transfer" } as unknown },
     rebroadcast: { status: 200, body: { signed: { chain_tx_id: "0xabc", signed_bytes: "0x01" }, attempts: [] } as unknown },
+    inventory: "[]",
   };
   const server = createServer(async (request, response) => {
     let raw = "";
@@ -49,6 +51,22 @@ async function world(t: TestContext) {
     }
     if (url === "/v1/policies/proposals")
       return response.end(JSON.stringify({ proposal_id: "cfg-0123456789ab", change: { policy: { bundle: body } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/api-credentials/proposals")
+      return response.end(JSON.stringify({ proposal_id: "cfg-c0ffee0123456789", change: { api_credential: { change: { ...body, revoke: false } } }, state: "pending_approvals", signatures: [] }));
+    const revocation = /^\/v1\/api-credentials\/([^/]+)\/revocations$/.exec(url ?? "");
+    if (revocation)
+      return response.end(JSON.stringify({ proposal_id: "cfg-dead0123456789ab", change: { api_credential: { change: { credential_id: decodeURIComponent(revocation[1]), scopes: ["read"], vaults: [vault], reason: body.reason, revoke: true } } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/api-credentials" && request.method === "GET") return response.end(fake.inventory);
+    if (url === "/v1/configuration-proposals/cfg-beef00123456789a")
+      return response.end(JSON.stringify({ proposal_id: "cfg-beef00123456789a", change: { wallet: { wallet: { vault_id: vault }, key: {} } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/configuration-proposals/cfg-0123456789ab")
+      return response.end(JSON.stringify({ proposal_id: "cfg-0123456789ab", change: { policy: { bundle: {} } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/recovery-drills" && request.method === "GET") return response.end("[]");
+    if (url === "/v1/signers") return response.end(JSON.stringify({ deployment: "fake", signers: [] }));
+    if (url === "/v1/recovery-drills" && request.method === "POST") {
+      response.statusCode = fake.drill.status;
+      return response.end(JSON.stringify(fake.drill.body));
+    }
     if (url === "/v1/webhooks" && request.method === "GET") return response.end("[]");
     if (url === "/v1/webhooks") return response.end(JSON.stringify({ ...body, acknowledged_sequence: body.after_sequence, active: true }));
     if (url === "/v1/operations/fam-1/rebroadcast") {
@@ -215,4 +233,59 @@ test("rebroadcast needs the operation role, and a refusal says the bytes were no
   assert.equal(refused.body.outcome_unknown, false);
   assert.match(String(refused.body.error), /quarantined\. The signed bytes were not sent again/);
   assert.doesNotMatch(String(refused.body.error), /rpc-b/, "backend detail is never reflected");
+});
+
+test("an API credential is proposed from a browser-generated token hash through the admin quorum", async (t) => {
+  const { seen, fake, custody, directory } = await world(t);
+  const naman = signIn(directory, ["security_admin"]);
+  const auditor = signIn(directory, ["auditor"]);
+  const body = { credential_id: "settlement-bot", token_hash: "ab".repeat(32), scopes: ["read"], vaults: [vault], expires_at: Math.floor(Date.now() / 1000) + 86400, reason: "settlement report" };
+  assert.equal((await custody("api-credentials/proposals", auditor, "POST", body)).status, 403, "an auditor reads, never enrolls");
+  signIn(directory, ["security_admin"]);
+  assert.equal((await custody("api-credentials/proposals", naman, "POST", { ...body, token_hash: "oic_secret_token" })).status, 422, "only a hash is accepted, never a token");
+  assert.equal((await custody("api-credentials/proposals", naman, "POST", { ...body, scopes: ["administer"] })).status, 422, "administer stays with deployment credentials");
+  assert.equal((await custody("api-credentials/proposals", naman, "POST", { ...body, expires_at: 1 })).status, 422);
+  const made = await custody("api-credentials/proposals", naman, "POST", { ...body, extra: "dropped" });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual([seen.at(-1)!.auth, seen.at(-1)!.body], ["Bearer console-admin-bearer", body]);
+  const change = made.body.change as { status: string; summary: string; action: { kind: string; proposal_id: string } };
+  assert.deepEqual([change.status, change.action.kind, change.action.proposal_id], ["pending", "custody", "cfg-c0ffee0123456789"]);
+  assert.match(change.summary, /settlement-bot \(read\)/);
+
+  // An id the API enrolled outside the console can still be revoked here.
+  const revoked = await custody(`api-credentials/${encodeURIComponent("Reports.V2")}/revocations`, naman, "POST", { reason: "report retired" });
+  assert.equal(revoked.status, 201, JSON.stringify(revoked.body));
+  assert.equal(seen.at(-1)!.url, "/v1/api-credentials/Reports.V2/revocations");
+
+  // The inventory spans every vault, so a member scoped to some vaults cannot read it.
+  assert.equal((await custody("api-credentials", auditor)).status, 200);
+  const scoped = signIn(directory, ["auditor"], [vault]);
+  assert.equal((await custody("api-credentials", scoped)).status, 403);
+  fake.inventory = "<html>proxy error</html>";
+  assert.equal((await custody("api-credentials", auditor)).status, 502, "an unreadable inventory is not shown as empty");
+
+  // Custody checks proposal reads against the every-vault admin bearer, so the
+  // console applies the member's vault scope itself.
+  assert.equal((await custody("configuration-proposals/cfg-beef00123456789a", scoped)).status, 200, "a wallet proposal in the member's vault");
+  assert.equal((await custody("configuration-proposals/cfg-0123456789ab", scoped)).status, 403, "a policy governs every vault");
+  assert.equal((await custody("configuration-proposals/cfg-0123456789ab", auditor)).status, 200);
+});
+
+test("signers are status for everyone; a drill refusal explains the checks", async (t) => {
+  const { seen, custody, directory } = await world(t);
+  const lena = signIn(directory, ["treasury_operator"]);
+  const operator = signIn(directory, ["domain_operator"]);
+  assert.equal((await custody("signers", lena)).status, 200);
+  assert.equal(seen.at(-1)!.auth, "Bearer console-read-bearer");
+  assert.equal((await custody("recovery-drills", operator)).status, 200, "drills are read through the read bearer");
+  assert.equal(seen.at(-1)!.auth, "Bearer console-read-bearer");
+  const scoped = signIn(directory, ["viewer"], [vault]);
+  assert.equal((await custody("signers", scoped)).status, 200, "the roster is institution-wide status");
+  assert.equal((await custody("recovery-drills", scoped)).status, 403, "a member scoped to some vaults cannot read drills from every vault");
+  const drill = { intent_id: "drill-pay", lost_participant: "solana-2", note: "one signer halted" };
+  assert.equal((await custody("recovery-drills", lena, "POST", drill)).status, 403);
+  const refused = await custody("recovery-drills", operator, "POST", { ...drill, failure_class: "authority_restore" });
+  assert.equal(refused.status, 409);
+  assert.match(String(refused.body.error), /halted by its domain before the transfer was released/);
+  assert.equal((seen.at(-1)!.body as { failure_class: string }).failure_class, "one_permitted_signer_loss", "only the checkable class is sent");
 });

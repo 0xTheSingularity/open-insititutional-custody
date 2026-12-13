@@ -260,6 +260,7 @@ is added.
 | `GET /local/v1/intents` | Read: array of persisted IntentId strings from authority state |
 | `GET /local/v1/status` | Read: poll broadcaster, reconcile, return `balances` and signed `checkpoints`; balances include chain, head, wallet_balance, beneficiary_balance, holdings |
 | `POST /local/v1/controls` | Separate operator bearer: `{id,chain,action,amount}` for `receive`/`fund_fees`, or `{id,chain,action:"advance",blocks:1..64}`; returns `{outcome,status}` |
+| `POST /local/v1/signers/{participant}/halt`, `.../resume` (body: `{"reason":"..."}`) | Separate operator bearer, standing in for that signer's domain operator: a DEVELOPMENT domain-local halt, written to `halt-<i>.json` before it applies and kept across restarts. The halted signer refuses every session; the API signs with another threshold subset of the key, or answers `NODE_HALTED` before reserving anything when too few remain. It is not a freeze. `GET /v1/signers` shows it |
 
 Catalog and intent discovery do not fabricate console-local custody truth.
 `/local/v1/status` is an explicit reconciliation refresh, not a passive health
@@ -357,7 +358,10 @@ and no duplicate journal entries. They are not D2 consensus/runtime tests.
 
 Supported scope is fixed native transfers to bootstrapped beneficiaries on two
 simulators. No real RPC, tokens, arbitrary enrollment, production threshold ECDSA,
-distributed signer administration, supported FROST recovery ceremony, SSO,
+distributed signer administration (the signer halt above is one process's
+stand-in for independent domains), supported FROST recovery ceremony (a
+recorded drill demonstrates signing without one halted FROST signer, not
+share recovery), SSO,
 release packaging or complete RFC004 setup/migration UI is claimed. Simulator
 journal limits are 20,000 commands and approximately 60 MiB; each new mutation
 replays prior commands, so this is a bounded trial, not a scalable chain store.
