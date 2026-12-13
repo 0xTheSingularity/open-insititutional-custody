@@ -1822,14 +1822,21 @@ async fn super_wallet_refused_by_the_signer_quorum_leaves_no_active_wallet() {
     let mut joined = in_force().await.successor().unwrap();
     joined.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
     approve(s.ok("POST", "/v1/admin-roster/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, &["local-admin-1", "local-admin-2"], false).await;
-    // It signs the enrollment and the policy with local-admin-3 and
-    // local-admin-1, so it and local-admin-3 alone can make up the roster.
+    // It signs the enrollment, the policy, the signer trust configuration
+    // and every destination with local-admin-3, so it and local-admin-3
+    // alone can make up the roster.
     let resign = s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({ "min_signatures": 3 }))).await;
     approve(resign, &["local-admin-1", "local-admin-3"], true).await;
     let mut policy = s.ok("GET", "/local/v1/catalog", &reader, None).await["policy"].clone();
     policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
     policy["administrative_signatures"] = json!([]);
-    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, &["local-admin-1", "local-admin-3"], true).await;
+    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, &["local-admin-3"], true).await;
+    let resign = s.ok("POST", "/v1/signer-trust/resign", &admin, Some(json!({ "min_signatures": 3 }))).await;
+    approve(resign, &["local-admin-1", "local-admin-3"], true).await;
+    for d in catalog["destinations"].as_array().unwrap() {
+        let resign = s.ok("POST", "/v1/destinations/resign", &admin, Some(json!({ "destination_id": d["destination_id"], "min_signatures": 3 }))).await;
+        approve(resign, &["local-admin-1", "local-admin-3"], true).await;
+    }
     let mut narrowed = in_force().await.successor().unwrap();
     narrowed.admin_keys.retain(|(id, _)| id.as_str() == "local-admin-3" || *id == outsider.0);
     approve(s.ok("POST", "/v1/admin-roster/proposals", &admin, Some(serde_json::to_value(&narrowed).unwrap())).await, &["local-admin-3"], true).await;
