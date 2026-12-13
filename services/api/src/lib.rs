@@ -451,10 +451,12 @@ impl<S: AuthorityStore> Api<S> {
     /// propagate. An unchanged observation is deduplicated by the reconciler.
     pub fn publish_operation(&self, record: &IntentRecord) -> OicResult<()> {
         let family = &record.built.candidate.operation_family_id;
-        let state = self.lifecycle(family)?;
-        let (candidate, tx) = match self.broadcaster.record(family)? {
-            Some(s) => (s.candidate, Some(s.signed.chain_tx_id)),
+        // State, candidate and transaction come from one record, so an event
+        // never pairs a lifecycle with a candidate it was not observed for.
+        let (state, candidate, tx) = match self.broadcaster.record(family)? {
+            Some(s) => (s.lifecycle, s.candidate, Some(s.signed.chain_tx_id)),
             None => (
+                self.lifecycle(family)?,
                 record.built.candidate.clone(),
                 record.issuance.as_ref().map(|i| i.signed.signed.chain_tx_id.clone()),
             ),
@@ -643,6 +645,12 @@ impl<S: AuthorityStore> Api<S> {
             return Ok(old);
         }
         let mut new = old.clone();
+        // The authority keeps one grant per credential: a new grant from the
+        // same credential took the place of its earlier one there (an exact
+        // grant for a replacement revision), so it does here too.
+        if enrolled.is_some() {
+            new.approvals.retain(|g| g.body.approver_credential_id != grant.body.approver_credential_id);
+        }
         new.approvals.push(grant);
         self.store.replace(&old, &new)?;
         Ok(new)
@@ -755,9 +763,11 @@ impl<S: AuthorityStore> Api<S> {
                     .iter()
                     .any(|r| matches!(r, oic_policy_kernel::ReasonCode::EvidenceStale))
                 {
-                    detail.push_str(
-                        "; stale evidence cannot be refreshed: create a new intent, then approve and submit within the evidence window",
-                    );
+                    detail.push_str(if old.superseded.is_empty() {
+                        "; stale evidence cannot be refreshed: create a new intent, then approve and submit within the evidence window"
+                    } else {
+                        "; the replacement's evidence is stale: call POST /v1/intents/{id}/replacement to rebuild it from fresh evidence, then approve and submit it again"
+                    });
                 }
                 if reasons
                     .iter()
@@ -896,6 +906,16 @@ impl<S: AuthorityStore> Api<S> {
                 ))
             }
         };
+        // Only a candidate the broadcaster adopted is watched and recovered
+        // from there; a signed one it never received stays current here so
+        // a submit retry hands it over first.
+        let current = self.broadcaster.record(&family)?.map(|r| r.candidate);
+        if current.as_ref() != Some(&signed.built.candidate) {
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace it",
+            ));
+        }
         self.check_replaceable(&family)?;
         // Above every revision built so far, including a dropped unsigned
         // replacement whose grants the authority may already hold.

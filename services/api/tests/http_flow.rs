@@ -2099,3 +2099,57 @@ async fn evm_http_bounded_replacement_reuses_the_template_grant() {
     let bumped: IntentRecord = serde_json::from_value(body).unwrap();
     assert_eq!(bumped.issuance.unwrap().signed.signed.candidate_revision, 2);
 }
+
+/// CodeRabbit finding on PR #101: an approver that replays its unexpired
+/// revision-1 grant after a replacement, then approves revision 2 under a
+/// new grant id, leaves only the revision-2 grant, so submit signs.
+#[tokio::test]
+async fn a_replayed_earlier_grant_is_replaced_by_the_same_approvers_new_grant() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-bump-replay").await;
+    let (status, body) = call(&app, "POST", "/v1/intents/http-bump-replay/replacement", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let replaced: IntentRecord = serde_json::from_value(body).unwrap();
+    let approvals = "/v1/intents/http-bump-replay/approvals";
+    let old = serde_json::to_value(world.exact_grant(&signed.built, 0)).unwrap();
+    let (status, body) = call(&app, "POST", approvals, "approver", Some(old)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut fresh = world.exact_grant(&replaced.built, 0).body;
+    fresh.grant_id = GrantId::unchecked("grant-http-bump-replay-r2");
+    let fresh = oic_approval_verifier::sign_grant(&world.approvers[0].1, fresh).unwrap();
+    let (status, body) = call(&app, "POST", approvals, "approver", Some(serde_json::to_value(&fresh).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let record: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(record.approvals, vec![fresh]);
+    let (status, body) = call(&app, "POST", "/v1/intents/http-bump-replay/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// CodeRabbit finding on PR #101: a signed candidate the broadcaster never
+/// received (submit stopped after saving the issuance) is not superseded;
+/// replace asks for a submit retry, which hands it over, and then works.
+#[tokio::test]
+async fn replace_waits_until_the_broadcaster_adopted_the_signed_candidate() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sqlite");
+    let first = evm_api(&world, &evm, &path);
+    signed_evm_intent(&world, c, &first, "http-bump-adopt").await;
+    // A restarted API whose broadcaster never saw the signed candidate.
+    let restarted = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &path);
+    let app = router(restarted.clone());
+    let replacement = "/v1/intents/http-bump-adopt/replacement";
+    let (status, error) = call(&app, "POST", replacement, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert!(restarted.store.get(&IntentId::unchecked("http-bump-adopt")).unwrap().superseded.is_empty());
+    let (status, body) = call(&app, "POST", "/v1/intents/http-bump-adopt/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", replacement, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
