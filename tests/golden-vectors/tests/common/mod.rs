@@ -203,13 +203,12 @@ impl World {
         builds.insert(AdapterId::unchecked("evm"), std::collections::BTreeSet::from([oic_adapter_evm::verifier_build_hash()]));
         builds.insert(AdapterId::unchecked("solana"), std::collections::BTreeSet::from([oic_adapter_solana::verifier_build_hash()]));
         let governance = SignerGovernance {
-            admin_keys: self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(),
-            admin_quorum: 2,
             authority_key_id: authority_key_id(),
             authority_pubkey: self.authority_sk.verifying_key(),
             approvers: self.approver_credentials(),
         };
         TrustRoots {
+            admin_roster: oic_signer::sign_admin_roster(oic_signer::admin_roster(inst(), env_id(), self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(), 2), &self.admins).unwrap(),
             trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), governance, builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,
@@ -1276,6 +1275,15 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
     next.privilege_expansion_delay_seconds = DAY;
     let next = oic_signer::sign_signer_trust_config(next, &w.admins[..2]).unwrap();
     out.push(v("signer-trust-successor-widening", d::SIGNER_TRUST, "SignerTrustConfig", &next, oic_signer::signer_trust_hash(&next).unwrap()));
+
+    // ADMIN_ROSTER: the genesis roster the authority and signers hold, and
+    // its successor adding an administrator (widening).
+    let roster = w.trust_roots(vec![f.profile.clone()]).admin_roster;
+    out.push(v("admin-roster-genesis", d::ADMIN_ROSTER, "AdminRoster", &roster, oic_policy_kernel::admin_roster_hash(&roster).unwrap()));
+    let mut wider = roster.successor().unwrap();
+    wider.admin_keys.push((CredentialId::unchecked("admin-4"), ed25519_dalek::SigningKey::from_bytes(&[64; 32]).verifying_key()));
+    let wider = oic_policy_kernel::sign_admin_roster(wider, &w.admins[..2]).unwrap();
+    out.push(v("admin-roster-successor-widening", d::ADMIN_ROSTER, "AdminRoster", &wider, oic_policy_kernel::admin_roster_hash(&wider).unwrap()));
 
     // JOURNAL / OBSERVED_MOVEMENT / RECONCILIATION / WORKFLOW_TRIGGER / WEBHOOK
     let je1 = journal_entry_body();

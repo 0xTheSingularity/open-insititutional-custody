@@ -1,0 +1,336 @@
+[
+  {
+    "name": "admin-roster-genesis",
+    "domain": "OIC/ADMIN_ROSTER/v1",
+    "type": "AdminRoster",
+    "encoded_type": "AdminRosterUnsigned",
+    "producer": "oic_policy_kernel::admin_roster_hash",
+    "input": {
+      "admin_keys": [
+        [
+          "admin-1",
+          [
+            138,
+            136,
+            227,
+            221,
+            116,
+            9,
+            241,
+            149,
+            253,
+            82,
+            219,
+            45,
+            60,
+            186,
+            93,
+            114,
+            202,
+            103,
+            9,
+            191,
+            29,
+            148,
+            18,
+            27,
+            243,
+            116,
+            136,
+            1,
+            180,
+            15,
+            111,
+            92
+          ]
+        ],
+        [
+          "admin-2",
+          [
+            129,
+            57,
+            119,
+            14,
+            168,
+            125,
+            23,
+            95,
+            86,
+            163,
+            84,
+            102,
+            195,
+            76,
+            126,
+            204,
+            203,
+            141,
+            138,
+            145,
+            180,
+            238,
+            55,
+            162,
+            93,
+            246,
+            15,
+            91,
+            143,
+            201,
+            179,
+            148
+          ]
+        ],
+        [
+          "admin-3",
+          [
+            237,
+            73,
+            40,
+            198,
+            40,
+            209,
+            194,
+            198,
+            234,
+            233,
+            3,
+            56,
+            144,
+            89,
+            149,
+            97,
+            41,
+            89,
+            39,
+            58,
+            92,
+            99,
+            249,
+            54,
+            54,
+            193,
+            70,
+            20,
+            172,
+            135,
+            55,
+            209
+          ]
+        ]
+      ],
+      "admin_quorum": 2,
+      "administrative_signatures": [
+        {
+          "credential_id": "admin-1",
+          "signature": {
+            "bytes": "0xc9bf72895f51f1263198278e4aac3adc06954d066f9de01cf433fdb59cfd651be617928b8026d115163af62983a151c752415c9b734092de7658f9d070a6fb09",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-2",
+          "signature": {
+            "bytes": "0xc0f131338cf66475c4fa31c5adda12860cdc665721c09283fd5fd7382d68687d7b10b3d410e2d646a85cb44047972247e8f23a8928bfd458a94bc3fbfbe41907",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-3",
+          "signature": {
+            "bytes": "0x1dbda901581cd5e43fef09d88c4319ed67062d4fed3411e384c65c8a272ed40ae2c46afd08ab679854a010e4b51e85ae395fe5a6cf98e8e03b99a521f571820d",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "environment_id": "dev",
+      "institution_id": "inst",
+      "previous_roster_hash": null,
+      "roster_epoch": 1
+    },
+    "canonical_cbor_hex": "a66a61646d696e5f6b65797383826761646d696e2d3158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c826761646d696e2d3258208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394826761646d696e2d335820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d16c61646d696e5f71756f72756d026c726f737465725f65706f6368016e656e7669726f6e6d656e745f6964636465766e696e737469747574696f6e5f696464696e73747470726576696f75735f726f737465725f68617368f6",
+    "hash_hex": "66fc6e662225b6a892c94f9b2bd6d0b40699ac9591f077981a7a5395e1e0608b"
+  },
+  {
+    "name": "admin-roster-successor-widening",
+    "domain": "OIC/ADMIN_ROSTER/v1",
+    "type": "AdminRoster",
+    "encoded_type": "AdminRosterUnsigned",
+    "producer": "oic_policy_kernel::admin_roster_hash",
+    "input": {
+      "admin_keys": [
+        [
+          "admin-1",
+          [
+            138,
+            136,
+            227,
+            221,
+            116,
+            9,
+            241,
+            149,
+            253,
+            82,
+            219,
+            45,
+            60,
+            186,
+            93,
+            114,
+            202,
+            103,
+            9,
+            191,
+            29,
+            148,
+            18,
+            27,
+            243,
+            116,
+            136,
+            1,
+            180,
+            15,
+            111,
+            92
+          ]
+        ],
+        [
+          "admin-2",
+          [
+            129,
+            57,
+            119,
+            14,
+            168,
+            125,
+            23,
+            95,
+            86,
+            163,
+            84,
+            102,
+            195,
+            76,
+            126,
+            204,
+            203,
+            141,
+            138,
+            145,
+            180,
+            238,
+            55,
+            162,
+            93,
+            246,
+            15,
+            91,
+            143,
+            201,
+            179,
+            148
+          ]
+        ],
+        [
+          "admin-3",
+          [
+            237,
+            73,
+            40,
+            198,
+            40,
+            209,
+            194,
+            198,
+            234,
+            233,
+            3,
+            56,
+            144,
+            89,
+            149,
+            97,
+            41,
+            89,
+            39,
+            58,
+            92,
+            99,
+            249,
+            54,
+            54,
+            193,
+            70,
+            20,
+            172,
+            135,
+            55,
+            209
+          ]
+        ],
+        [
+          "admin-4",
+          [
+            103,
+            122,
+            116,
+            217,
+            100,
+            228,
+            168,
+            79,
+            250,
+            80,
+            37,
+            168,
+            181,
+            83,
+            123,
+            92,
+            74,
+            55,
+            173,
+            109,
+            20,
+            110,
+            133,
+            71,
+            131,
+            172,
+            115,
+            70,
+            132,
+            162,
+            7,
+            196
+          ]
+        ]
+      ],
+      "admin_quorum": 2,
+      "administrative_signatures": [
+        {
+          "credential_id": "admin-1",
+          "signature": {
+            "bytes": "0x35471cbbd29d77e4bda79a9a6b4597838cc5fd5d0eb6d93eb2a2df5e5f77a01e28b36ace1c8aa4b76504e6c30cf4714ba35b32b1fc2a07c7a0a1e4f1f0336c03",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-2",
+          "signature": {
+            "bytes": "0x6b0cd2fa7924ec69b085b341551e4c216276a521a58b5fd06c59ec8448547563c0cd014f67a9fa8d948feb4b3019ce030086f26aeeef050b39da043172838f0d",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "environment_id": "dev",
+      "institution_id": "inst",
+      "previous_roster_hash": "66fc6e662225b6a892c94f9b2bd6d0b40699ac9591f077981a7a5395e1e0608b",
+      "roster_epoch": 2
+    },
+    "canonical_cbor_hex": "a66a61646d696e5f6b65797384826761646d696e2d3158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c826761646d696e2d3258208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394826761646d696e2d335820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1826761646d696e2d345820677a74d964e4a84ffa5025a8b5537b5c4a37ad6d146e854783ac734684a207c46c61646d696e5f71756f72756d026c726f737465725f65706f6368026e656e7669726f6e6d656e745f6964636465766e696e737469747574696f6e5f696464696e73747470726576696f75735f726f737465725f68617368582066fc6e662225b6a892c94f9b2bd6d0b40699ac9591f077981a7a5395e1e0608b",
+    "hash_hex": "ce76527a507567dde7cefdf7afe97215bb932baff160924cf22ff200c96e139a"
+  }
+]

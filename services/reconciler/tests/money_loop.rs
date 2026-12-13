@@ -1486,6 +1486,31 @@ fn unknown_token_is_quarantined_and_differences_need_unique_admin_quorum() {
         .code,
         ErrorCode::InvalidSignature
     );
+    // Corrections count against the admin roster in force, not the genesis
+    // roster: once admin-2 is removed its signature no longer counts.
+    let mut narrower = world.authority.admin_roster().unwrap().successor().unwrap();
+    narrower.admin_keys.retain(|(id, _)| id != &world.admins[1].0);
+    let narrower = oic_policy_kernel::sign_admin_roster(narrower, &[world.admins[0].clone(), world.admins[2].clone()]).unwrap();
+    assert!(matches!(
+        world.authority.propose_admin_roster(&narrower).unwrap(),
+        PolicyChangeOutcome::Activated { .. }
+    ));
+    assert_eq!(
+        r.resolve_difference(&correction, &signatures, world.authority.as_ref(), now())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSignature
+    );
+    let signatures: Vec<_> = [&world.admins[0], &world.admins[2]]
+        .iter()
+        .map(|(id, key)| CredentialSignature {
+            credential_id: id.clone(),
+            signature: SignatureBytes {
+                scheme: SchemeId::Ed25519Pure,
+                bytes: Bytes(key.sign(&correction.hash().unwrap().0).to_bytes().to_vec()),
+            },
+        })
+        .collect();
     r.resolve_difference(&correction, &signatures, world.authority.as_ref(), now())
         .unwrap();
     assert!(r

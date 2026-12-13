@@ -2,21 +2,21 @@
 //!
 //! What a signer trusts is not a local setting: it is a [`SignerTrustConfig`]
 //! the administrative quorum signs. It holds the signer's
-//! [`SignerGovernance`] (the administrative keys and quorum, the D1
-//! authority's receipt key, and the approver credentials), the verifier
-//! builds and chain profiles it accepts, and the expansion delay.
-//! Configurations are ordered: each names its predecessor's
+//! [`SignerGovernance`] (the D1 authority's receipt key and the approver
+//! credentials), the verifier builds and chain profiles it accepts, and the
+//! expansion delay. Configurations are ordered: each names its predecessor's
 //! [`signer_trust_hash`] and is exactly one `config_epoch` above it.
 //!
-//! Every configuration carries a quorum of its *own* administrative keys
-//! (so a newly added administrator proves it holds its key), and a successor
-//! also carries a quorum of its *predecessor's* keys (the administrators in
-//! office authorize their replacement).
+//! The administrators themselves are the institution's [`AdminRoster`],
+//! which the D1 authority holds too: one roster change, signed once, removes
+//! an administrator on both. A configuration and a material enrollment
+//! carry a quorum of the roster in force ([`crate::TrustRoots::admin_roster`]).
 //!
-//! A running signer takes a newer configuration, or a newer
-//! [`MaterialEnrollment`], only through [`crate::Signer::propose_trust_change`].
+//! A running signer takes a newer configuration, roster or
+//! [`MaterialEnrollment`] only through [`crate::Signer::propose_trust_change`].
 //! The signer computes the before/after [`ConfigDiff`] itself
-//! ([`signer_trust_diff`], [`oic_authorization_state::material_enrollment_diff`]):
+//! ([`signer_trust_diff`], [`oic_authorization_state::admin_roster_diff`],
+//! [`oic_authorization_state::material_enrollment_diff`]):
 //! a narrowing change applies at once, a widening one waits the in-force
 //! configuration's `privilege_expansion_delay_seconds`, measured on the
 //! signer's own clock from the moment it first saw the change, and is then
@@ -46,19 +46,13 @@ use oic_approval_verifier::ApproverCredential;
 use oic_authorization_state::{ConfigDiff, DiffEntry};
 use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
-use oic_policy_kernel::count_quorum_signatures;
+use oic_policy_kernel::{count_quorum_signatures, AdminRoster};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Who a signer takes administrative acts, receipts and approvals from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerGovernance {
-    /// Administrative keys that sign policies, destinations, the material
-    /// enrollment and the next [`SignerTrustConfig`]. Credential ids are unique.
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
-    /// Administrative signatures required; at least 1 and at most
-    /// `admin_keys.len()`.
-    pub admin_quorum: u8,
     /// Key id of the D1 authorization-state authority.
     pub authority_key_id: KeyId,
     /// Ed25519 key that signs D1 `Reserved` and `Release` receipts; receipts
@@ -85,7 +79,7 @@ pub struct SignerTrustConfig {
     /// [`signer_trust_hash`] of the configuration at `config_epoch - 1`;
     /// `None` exactly at epoch 1.
     pub previous_config_hash: Option<Hash32>,
-    /// Administrative keys and quorum, authority key, approvers.
+    /// Authority key and approvers.
     pub governance: SignerGovernance,
     /// Adapter id -> verifier build hashes the signer accepts for it. The
     /// signer's own pinned adapter build must be listed for it to sign.
@@ -96,7 +90,8 @@ pub struct SignerTrustConfig {
     /// How long a widening change to this configuration or to the material
     /// enrollment waits on each signer before it applies.
     pub privilege_expansion_delay_seconds: u64,
-    /// Administrative-quorum signatures over [`signer_trust_hash`].
+    /// Signatures over [`signer_trust_hash`] by a quorum of the
+    /// [`AdminRoster`] in force.
     pub administrative_signatures: Vec<CredentialSignature>,
 }
 
@@ -177,7 +172,7 @@ impl<'a> From<&'a SignerTrustConfig> for SignerTrustConfigUnsigned<'a> {
     }
 }
 
-/// `SHA256("OIC/SIGNER_TRUST/v2" || CanonicalEncode(SignerTrustConfigUnsigned))`.
+/// `SHA256("OIC/SIGNER_TRUST/v3" || CanonicalEncode(SignerTrustConfigUnsigned))`.
 pub fn signer_trust_hash(c: &SignerTrustConfig) -> OicResult<Hash32> {
     domain_hash(domains::SIGNER_TRUST, &SignerTrustConfigUnsigned::from(c))
 }
@@ -197,23 +192,22 @@ pub fn sign_signer_trust_config(mut c: SignerTrustConfig, admins: &[(CredentialI
 }
 
 /// Check `c` on its own: [`check_signer_trust_shape`], then at least
-/// `admin_quorum` distinct signatures by its own administrative keys over
-/// [`signer_trust_hash`] (`InvalidSignature`). A successor must also pass
+/// `roster.admin_quorum` distinct signatures by `roster`'s administrators
+/// over [`signer_trust_hash`] (`InvalidSignature`). `roster` is the
+/// [`AdminRoster`] in force. A successor must also pass
 /// [`verify_signer_trust_succession`].
-pub fn verify_signer_trust_config(c: &SignerTrustConfig, institution_id: &InstitutionId, environment_id: &EnvironmentId) -> OicResult<()> {
+pub fn verify_signer_trust_config(c: &SignerTrustConfig, roster: &AdminRoster, institution_id: &InstitutionId, environment_id: &EnvironmentId) -> OicResult<()> {
     check_signer_trust_shape(c, institution_id, environment_id)?;
-    let g = &c.governance;
     let h = signer_trust_hash(c)?;
-    let n = count_quorum_signatures(&h.0, &c.administrative_signatures, &g.admin_keys);
-    if n < usize::from(g.admin_quorum) {
-        return Err(OicError::invalid_signature(format!("signer trust configuration administrative quorum not met: {n} of {}", g.admin_quorum)));
+    let n = count_quorum_signatures(&h.0, &c.administrative_signatures, &roster.admin_keys);
+    if n < usize::from(roster.admin_quorum) {
+        return Err(OicError::invalid_signature(format!("signer trust configuration administrative quorum not met: {n} of {}", roster.admin_quorum)));
     }
     Ok(())
 }
 
 /// Check `c`'s content, without its signatures: this institution and
-/// environment, a satisfiable quorum over unique administrative
-/// credentials, unique approver and chain profile ids, and a predecessor
+/// environment, unique approver and chain profile ids, and a predecessor
 /// exactly when the epoch is above 1 (`InvalidRequest` for each). Use it on
 /// an unsigned proposal before administrators sign it.
 pub fn check_signer_trust_shape(c: &SignerTrustConfig, institution_id: &InstitutionId, environment_id: &EnvironmentId) -> OicResult<()> {
@@ -224,24 +218,16 @@ pub fn check_signer_trust_shape(c: &SignerTrustConfig, institution_id: &Institut
         return Err(OicError::invalid_request("signer trust configuration names a predecessor exactly when its epoch is above 1"));
     }
     let g = &c.governance;
-    if g.admin_quorum == 0 || g.admin_keys.len() < usize::from(g.admin_quorum) {
-        return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
-    }
-    let admins: BTreeSet<_> = g.admin_keys.iter().map(|(id, _)| id).collect();
     let approvers: BTreeSet<_> = g.approvers.iter().map(|a| &a.credential_id).collect();
     let profiles: BTreeSet<_> = c.chain_profiles.iter().map(|p| &p.chain_profile_id).collect();
-    if admins.len() != g.admin_keys.len() || approvers.len() != g.approvers.len() || profiles.len() != c.chain_profiles.len() {
-        return Err(OicError::invalid_request("signer trust configuration lists an administrator, approver or chain profile id twice"));
+    if approvers.len() != g.approvers.len() || profiles.len() != c.chain_profiles.len() {
+        return Err(OicError::invalid_request("signer trust configuration lists an approver or chain profile id twice"));
     }
     Ok(())
 }
 
 /// Check, without signatures, that `next` can follow `current`: exactly one
-/// epoch above it and naming its hash (`Conflict` otherwise), and keeping
-/// the key of every administrator credential it keeps (`InvalidRequest`).
-/// A changed key under the same credential id could never collect both the
-/// predecessor's and its own quorum, since a credential signs once: rotate
-/// a key by adding it under a new credential id, then removing the old one.
+/// epoch above it and naming its hash (`Conflict` otherwise).
 pub fn check_signer_trust_order(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
     if next.config_epoch.0 != current.config_epoch.0.saturating_add(1) || next.previous_config_hash != Some(signer_trust_hash(current)?) {
         return Err(OicError::new(
@@ -249,24 +235,17 @@ pub fn check_signer_trust_order(current: &SignerTrustConfig, next: &SignerTrustC
             format!("signer trust configuration must be epoch {} naming the configuration {} in force", current.config_epoch.0 + 1, current.config_epoch),
         ));
     }
-    let before: BTreeMap<_, _> = current.governance.admin_keys.iter().map(|(id, k)| (id, k)).collect();
-    if let Some((id, _)) = next.governance.admin_keys.iter().find(|(id, k)| before.get(id).is_some_and(|old| *old != k)) {
-        return Err(OicError::invalid_request(format!(
-            "administrator {id} keeps its credential id with a new key; add the new key under a new credential id, then remove the old one"
-        )));
-    }
     Ok(())
 }
 
 /// Check that `next` follows `current` ([`check_signer_trust_order`]) and
-/// is signed by a quorum of `current`'s administrative keys
+/// is signed by a quorum of the [`AdminRoster`] in force
 /// (`InvalidSignature`).
-pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
+pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &SignerTrustConfig, roster: &AdminRoster) -> OicResult<()> {
     check_signer_trust_order(current, next)?;
-    let g = &current.governance;
-    let n = count_quorum_signatures(&signer_trust_hash(next)?.0, &next.administrative_signatures, &g.admin_keys);
-    if n < usize::from(g.admin_quorum) {
-        return Err(OicError::invalid_signature(format!("the administrators in force did not authorize this configuration: {n} of {}", g.admin_quorum)));
+    let n = count_quorum_signatures(&signer_trust_hash(next)?.0, &next.administrative_signatures, &roster.admin_keys);
+    if n < usize::from(roster.admin_quorum) {
+        return Err(OicError::invalid_signature(format!("the administrators in force did not authorize this configuration: {n} of {}", roster.admin_quorum)));
     }
     Ok(())
 }
@@ -426,23 +405,17 @@ fn keyed_diff<K: Ord + std::fmt::Display, V: Readable + PartialEq>(out: &mut Vec
 
 fn governance_diff(out: &mut Vec<DiffEntry>, before: Option<&SignerGovernance>, after: &SignerGovernance) {
     // Exhaustive, so a new governance field cannot go undiffed.
-    let SignerGovernance { admin_keys: _, admin_quorum, authority_key_id, authority_pubkey, approvers: _ } = after;
+    let SignerGovernance { authority_key_id, authority_pubkey, approvers: _ } = after;
     let empty = SignerGovernance {
-        admin_keys: vec![],
-        admin_quorum: u8::MAX,
         authority_key_id: authority_key_id.clone(),
         authority_pubkey: *authority_pubkey,
         approvers: vec![],
     };
     let first = before.is_none();
     let b = before.unwrap_or(&empty);
-    let admins = |g: &SignerGovernance| g.admin_keys.iter().map(|(id, k)| (id.clone(), *k)).collect::<BTreeMap<_, _>>();
-    keyed_diff(out, "governance.admin_keys", &admins(b), &admins(after));
     if first {
-        out.push(DiffEntry { path: "governance.admin_quorum".into(), before: None, after: Some(admin_quorum.to_string()), widens: true });
         out.push(DiffEntry { path: "governance.authority".into(), before: None, after: Some(format!("{authority_key_id} {}", hex_key(authority_pubkey))), widens: true });
     } else {
-        push(out, "governance.admin_quorum".into(), &b.admin_quorum, admin_quorum, *admin_quorum < b.admin_quorum);
         push(out, "governance.authority_key_id".into(), &b.authority_key_id, authority_key_id, true);
         push(out, "governance.authority_pubkey".into(), &b.authority_pubkey, authority_pubkey, true);
     }
@@ -457,9 +430,9 @@ fn hex_key(k: &VerifyingKey) -> String {
 /// Diff a proposed signer trust configuration against the one in force
 /// (`None` before the first, where everything is new and widens).
 ///
-/// Governance: a new or changed administrative key, a lower quorum, a
-/// different authority key, and a new or changed approver credential widen;
-/// a removed administrator or approver and a higher quorum narrow. A newly
+/// Governance: a different authority key and a new or changed approver
+/// credential widen; a removed approver narrows (administrators are the
+/// [`AdminRoster`], diffed by `admin_roster_diff`). A newly
 /// accepted verifier build or chain profile widens; a removed one narrows. A changed profile (matched by `chain_profile_id`) widens when it
 /// moves to another adapter, network or binding, changes its finality
 /// commitment, accepts a new transaction version or evidence trust level,
@@ -560,6 +533,8 @@ pub fn signer_trust_diff(before: Option<&SignerTrustConfig>, after: &SignerTrust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustChangeKind {
+    /// The [`AdminRoster`].
+    AdminRoster,
     /// The [`SignerTrustConfig`].
     SignerTrust,
     /// The [`MaterialEnrollment`].
@@ -570,8 +545,10 @@ pub enum TrustChangeKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustChange {
+    /// The next administrative roster.
+    AdminRoster(Box<AdminRoster>),
     /// The next signer trust configuration.
-    SignerTrust(SignerTrustConfig),
+    SignerTrust(Box<SignerTrustConfig>),
     /// A newer material enrollment.
     MaterialEnrollment(MaterialEnrollment),
 }
@@ -580,14 +557,16 @@ impl TrustChange {
     /// Which object this change replaces.
     pub fn kind(&self) -> TrustChangeKind {
         match self {
+            TrustChange::AdminRoster(_) => TrustChangeKind::AdminRoster,
             TrustChange::SignerTrust(_) => TrustChangeKind::SignerTrust,
             TrustChange::MaterialEnrollment(_) => TrustChangeKind::MaterialEnrollment,
         }
     }
 
-    /// `config_epoch` or `enrollment_epoch`.
+    /// `roster_epoch`, `config_epoch` or `enrollment_epoch`.
     pub fn epoch(&self) -> Epoch {
         match self {
+            TrustChange::AdminRoster(r) => r.roster_epoch,
             TrustChange::SignerTrust(c) => c.config_epoch,
             TrustChange::MaterialEnrollment(e) => e.enrollment_epoch,
         }
@@ -596,6 +575,7 @@ impl TrustChange {
     /// The hash the administrators signed.
     pub fn hash(&self) -> OicResult<Hash32> {
         match self {
+            TrustChange::AdminRoster(r) => oic_policy_kernel::admin_roster_hash(r),
             TrustChange::SignerTrust(c) => signer_trust_hash(c),
             TrustChange::MaterialEnrollment(e) => oic_policy_kernel::material_enrollment_hash(e),
         }

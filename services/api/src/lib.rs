@@ -34,6 +34,7 @@
 mod assets;
 mod checks;
 mod credentials;
+mod admin_roster;
 mod governance;
 mod http;
 mod signer_trust;
@@ -41,6 +42,7 @@ mod signers;
 mod store;
 mod users;
 mod webhooks;
+pub use admin_roster::*;
 pub use assets::*;
 pub use checks::*;
 pub use credentials::*;

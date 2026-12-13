@@ -229,6 +229,7 @@ fn policy_verifier_reports_the_kernel_decision_and_refuses_forged_materials() {
     // configuration is that institution's.
     let mut other_roots = c.world.trust_roots(vec![c.setup.profile.clone()]);
     c.world.resign_trust(&mut other_roots, |t| t.institution_id = InstitutionId::unchecked("other-institution"));
+    c.world.resign_roster(&mut other_roots, |r| r.institution_id = InstitutionId::unchecked("other-institution"));
     let other = PolicyVerifier::new(
         InstitutionId::unchecked("other-institution"),
         env_id(),

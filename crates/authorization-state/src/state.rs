@@ -59,6 +59,37 @@ pub struct AuthorityState {
     /// recorded, so older state keeps its encoding and hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<IntentId, BTreeMap<crate::CheckKind, crate::RecordedCheck>>,
+    /// The administrative roster in force once one replaced the configured
+    /// genesis roster (`AuthorityConfig::genesis_roster`); read it with
+    /// `Authority::admin_roster`. Absent state keeps its original encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_roster: Option<oic_policy_kernel::AdminRoster>,
+    /// A quorum-signed widening roster waiting out the active policy's
+    /// privilege-expansion delay. Absent state keeps its original encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_admin_roster: Option<ScheduledAdminRoster>,
+}
+
+/// A widening administrative roster the administrators in force signed,
+/// held until `activates_at` (RFC 0001 §4.2).
+///
+/// How to use: created by `Authority::propose_admin_roster` when the roster
+/// widens the one in force and the active policy sets
+/// `privilege_expansion_delay_seconds`; activate it with
+/// `Authority::activate_scheduled_admin_roster` once `activates_at` passed.
+/// A roster put in force in the meantime discards it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledAdminRoster {
+    /// The signed widening roster.
+    pub roster: oic_policy_kernel::AdminRoster,
+    /// Its roster hash.
+    pub roster_hash: Hash32,
+    /// When it was scheduled.
+    pub scheduled_at: UnixSeconds,
+    /// Earliest time it may be put in force.
+    pub activates_at: UnixSeconds,
+    /// Commit sequence of the scheduling transaction (its audit receipt).
+    pub commit_sequence: u64,
 }
 
 /// A widening policy bundle the administrative quorum signed, held until

@@ -434,7 +434,10 @@ impl Executor {
         let profile = self.registry.profiles.iter().find(|profile| profile.chain_profile_id == p.intent.chain_profile_id)
             .ok_or_else(|| OicError::scope("chain profile not pinned"))?;
         let adapter = self.adapters.get(&profile.adapter_id).ok_or_else(|| OicError::unsupported("adapter not pinned"))?;
-        let verifier = IndependentVerifier::new(self.adapters.clone(), self.registry.profiles.clone(), self.authority.admin_keys.clone(), self.authority.admin_quorum);
+        // The roster ordered roster changes put in force, which signed the
+        // active policy, not the genesis administrators.
+        let roster = oic_authorization_state::admin_roster_in_force(&self.authority, state);
+        let verifier = IndependentVerifier::new(self.adapters.clone(), self.registry.profiles.clone(), roster.admin_keys, roster.admin_quorum);
         let display = verifier.render(&DisplayInputs {
             intent: &p.intent, candidate: &p.candidate, wallet: &p.wallet, key: &p.key, vault: &p.vault,
             asset: &p.asset, destination: &p.destination, policy, evidence: &p.evidence,

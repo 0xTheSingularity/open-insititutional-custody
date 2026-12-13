@@ -509,6 +509,35 @@ fn real_native_evm_and_solana_reserve_release_require_ordered_enrollment_and_gra
     }
 }
 
+/// Codex finding on PR #117: D2 verifies a reservation's policy against
+/// the admin roster in force. A roster of admin-1, admin-2 and admin-4 goes
+/// in force first; the policy admin-1 and admin-4 sign activates under it
+/// and reserves, though the genesis admins (1 to 3) never signed it.
+///
+/// Verify: `cargo test -p oic-replicated-authority --test contracts reserve_verifies_the_policy`
+#[test]
+fn reserve_verifies_the_policy_under_the_roster_in_force() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let mut fixture = Fixture::new(Chain::Evm, 2);
+    let mut roster = fixture.executor.authority.genesis_roster().successor().unwrap();
+    roster.admin_keys = [1u8, 2, 4].map(|seed| (CredentialId::unchecked(format!("admin-{seed}")), SigningKey::from_bytes(&[seed; 32]).verifying_key())).to_vec();
+    roster.administrative_signatures = common::admin_signatures(oic_signer::admin_roster_hash(&roster).unwrap());
+    let policy = &mut fixture.built.package.policy;
+    let hash = policy_hash(policy).unwrap();
+    policy.administrative_signatures = [1u8, 4]
+        .map(|seed| CredentialSignature {
+            credential_id: CredentialId::unchecked(format!("admin-{seed}")),
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: SigningKey::from_bytes(&[seed; 32]).sign(&hash.0).to_bytes().to_vec().into() },
+        })
+        .to_vec();
+    let mut commands = vec![authority(AuthorityCommand::ProposeAdminRoster { roster })];
+    commands.extend(fixture.bootstrap());
+    commands.extend(fixture.approvals());
+    let (state, _, _) = fixture.executor.execute(ReplicatedState::default(), &commands, now()).unwrap();
+    let (reserved, _, _) = fixture.executor.execute(state, &[Command::Reserve(Box::new(fixture.proof()))], now()).unwrap();
+    assert_eq!(reserved.authority.reservations[&fixture.proof().envelope.budget_reservation_id].state, ReservationState::Reserved);
+}
+
 #[test]
 fn signed_native_proofs_cannot_substitute_an_allow_for_policy_or_proposer_checks() {
     for chain in [Chain::Evm, Chain::Solana] {

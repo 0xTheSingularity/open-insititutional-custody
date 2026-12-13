@@ -93,7 +93,8 @@ pub(crate) fn change_credential(
     if proposal.institution_id != config.institution_id || proposal.environment_id != config.environment_id {
         return Err(OicError::scope("credential change belongs to another authority scope"));
     }
-    if config.admin_quorum == 0 || count_quorum_signatures(&proposal.hash()?.0, signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
+    let roster = crate::admin_roster_in_force(config, state);
+    if count_quorum_signatures(&proposal.hash()?.0, signatures, &roster.admin_keys) < usize::from(roster.admin_quorum) {
         return Err(OicError::invalid_signature("credential change requires the administrative quorum"));
     }
     let previous = state.ordered_approvals.as_ref().and_then(|a| a.credentials.get(&proposal.credential_id));
@@ -109,11 +110,15 @@ pub(crate) fn change_credential(
             if state.ordered_approvals.as_ref().is_some_and(|a| a.credentials.len() >= MAX_APPROVER_CREDENTIALS) {
                 return Err(OicError::invalid_request("approval credential capacity reached"));
             }
-            if config.admin_keys.iter().chain(&config.freeze_responders).any(|(id, _)| id == &credential.credential_id) {
+            // The roster in force and a scheduled one: an approver must not
+            // become an administrator when a scheduled roster activates.
+            let scheduled = state.scheduled_admin_roster.as_ref().map_or(&[][..], |s| &s.roster.admin_keys[..]);
+            let administrative = || roster.admin_keys.iter().chain(scheduled).chain(&config.freeze_responders);
+            if administrative().any(|(id, _)| id == &credential.credential_id) {
                 return Err(OicError::invalid_request("approval and administrative credential identities must be separate"));
             }
             if let ApproverKey::Ed25519(key) = &credential.verifying_key {
-                if config.admin_keys.iter().chain(&config.freeze_responders).any(|(_, k)| k == key) {
+                if administrative().any(|(_, k)| k == key) {
                     return Err(OicError::invalid_request("approval and administrative credentials must be separate"));
                 }
             }

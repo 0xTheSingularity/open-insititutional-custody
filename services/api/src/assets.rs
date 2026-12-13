@@ -62,7 +62,8 @@ pub struct AssetEntry {
     pub proposal_id: Option<String>,
 }
 
-/// Body of `POST /v1/material-enrollment/proposals`.
+/// Body of `POST /v1/material-enrollment/proposals`,
+/// `POST /v1/signer-trust/resign` and `POST /v1/policies/resign`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentResign {
@@ -88,34 +89,6 @@ impl ApiStore {
     /// token enrolled by an asset proposal signs after a restart.
     pub fn material_enrollment(&self) -> OicResult<Option<MaterialEnrollment>> {
         self.record(ENROLLMENT.0, ENROLLMENT.1)
-    }
-
-    /// Put `enrollment`, signed one epoch above the stored enrollment, in
-    /// force for a deployment that signs it itself (the local stack's super
-    /// wallet users). Before anything is written it refuses
-    /// (`InvalidSignature`) an enrollment that a quorum of the signer
-    /// administrators in force, or of a scheduled signer trust
-    /// configuration, did not sign, which the signers would refuse; the
-    /// write is guarded by what that check read. `Conflict` when the stored
-    /// enrollment is no longer its predecessor; `UnsupportedCapability`
-    /// before one is installed.
-    ///
-    /// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
-    pub fn advance_signed_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
-        loop {
-            let current = self.material_enrollment()?.ok_or_else(|| OicError::unsupported("no material enrollment is installed"))?;
-            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
-                return Err(OicError::new(ErrorCode::Conflict, format!("the material enrollment moved to epoch {}; sign the next one again", current.enrollment_epoch.0)));
-            }
-            let guards = self.check_signer_quorums_for(enrollment)?;
-            match self.replace_record_and_update_others((ENROLLMENT.0, ENROLLMENT.1, &current, enrollment), &guards, |_: MaterialEnrollment| None) {
-                Ok(()) => return Ok(()),
-                // A signer trust configuration or the enrollment moved:
-                // check again against what is stored now.
-                Err(e) if e.code == ErrorCode::Conflict => {}
-                Err(e) => return Err(e),
-            }
-        }
     }
 
     /// Store `enrollment` as the newest material enrollment unless one at
@@ -147,6 +120,34 @@ impl ApiStore {
 }
 
 impl<S: AuthorityStore> Api<S> {
+    /// Put `enrollment`, signed one epoch above the stored enrollment, in
+    /// force for a deployment that signs it itself (the local stack's super
+    /// wallet users). Before anything is written it refuses
+    /// (`InvalidSignature`) an enrollment that a quorum of the
+    /// administrators of the admin roster in force or a scheduled one
+    /// ([`Api::check_signer_quorums_for`]) did not sign, which the signers
+    /// would refuse; the write is guarded by what that check read. `Conflict` when the stored
+    /// enrollment is no longer its predecessor; `UnsupportedCapability`
+    /// before one is installed.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
+    pub fn advance_signed_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
+        loop {
+            let current = self.store.material_enrollment()?.ok_or_else(|| OicError::unsupported("no material enrollment is installed"))?;
+            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
+                return Err(OicError::new(ErrorCode::Conflict, format!("the material enrollment moved to epoch {}; sign the next one again", current.enrollment_epoch.0)));
+            }
+            let guards = self.check_signer_quorums_for(enrollment)?;
+            match self.store.replace_record_and_update_others((ENROLLMENT.0, ENROLLMENT.1, &current, enrollment), &guards, |_: MaterialEnrollment| None) {
+                Ok(()) => return Ok(()),
+                // A roster proposal or the enrollment moved: check again against what is stored now.
+                Err(e) if e.code == ErrorCode::Conflict => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// A registry asset from the catalog or an activated asset proposal;
     /// `NotFound` otherwise (a pending proposal is not usable yet).
     pub fn asset(&self, id: &AssetId) -> OicResult<Asset> {
@@ -278,6 +279,7 @@ impl<S: AuthorityStore> Api<S> {
     /// in force and completes; one built on an enrollment that has since
     /// moved is rejected.
     pub(crate) fn activate_enrollment(&self, proposal: ConfigurationProposal, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
         let active = ConfigurationProposal { state: ProposalState::Active { at: now, commit_sequence: None }, ..proposal.clone() };
@@ -293,7 +295,7 @@ impl<S: AuthorityStore> Api<S> {
                 let reason = format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0);
                 return self.settle(proposal, ProposalState::Rejected { reason });
             }
-            let guards = match self.store.check_signer_quorums_for(&signed) {
+            let guards = match self.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
                 Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),
@@ -317,16 +319,24 @@ impl<S: AuthorityStore> Api<S> {
     /// Install the deployment's admin-signed material enrollment, the one its
     /// signers load. Call it at every start with the provisioned enrollment;
     /// an enrollment at or below the stored epoch is ignored, so a newer one
-    /// an asset proposal produced stays. Refuses (`InvalidSignature`) one the
-    /// authority's administrative quorum did not sign, and (`ScopeMismatch`)
-    /// one for another institution or environment.
+    /// an asset proposal produced stays. Refuses (`InvalidSignature`) when
+    /// the enrollment it keeps lacks the administrative quorum of the roster
+    /// in force, and (`ScopeMismatch`) one for another institution or
+    /// environment. A provisioned enrollment the roster no longer accepts is
+    /// fine once a re-signed one is stored above it.
     pub fn install_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let config = self.coordinator.authority().config();
         if enrollment.institution_id != config.institution_id || enrollment.environment_id != config.environment_id {
             return Err(OicError::scope("material enrollment belongs to another institution or environment"));
         }
-        verify_material_enrollment_admin_signatures(enrollment, &config.admin_keys, config.admin_quorum)?;
-        self.store.advance_material_enrollment(enrollment)
+        let kept = match self.store.material_enrollment()? {
+            Some(stored) if stored.enrollment_epoch >= enrollment.enrollment_epoch => stored,
+            _ => enrollment.clone(),
+        };
+        let roster = self.coordinator.authority().admin_roster()?;
+        verify_material_enrollment_admin_signatures(&kept, &roster.admin_keys, roster.admin_quorum)?;
+        self.store.advance_material_enrollment(&kept)
     }
 
     /// The newest admin-signed material enrollment
@@ -370,9 +380,10 @@ impl<S: AuthorityStore> Api<S> {
     /// enrolled under another asset id, one whose asset the active policy
     /// would cover below the mainnet floor, and one a quorum of the signer
     /// administrators in force or of a scheduled signer trust configuration
-    /// did not sign ([`ApiStore::check_signer_quorums_for`]). The caller persists
+    /// did not sign ([`Api::check_signer_quorums_for`]). The caller persists
     /// the returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
         let record = EnrolledAsset { asset: asset.clone(), proposal_id: proposal.proposal_id.clone() };
@@ -399,7 +410,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             // The signers' governance, and any configuration scheduled for
             // them, must accept it too; they are part of the transaction.
-            let guards = match self.store.check_signer_quorums_for(&signed) {
+            let guards = match self.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),
@@ -575,7 +586,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             // The signers' governance, and any configuration scheduled for
             // them, must accept it too; they are part of the transaction.
-            let guards = match self.store.check_signer_quorums_for(&signed) {
+            let guards = match self.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),

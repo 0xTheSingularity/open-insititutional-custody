@@ -241,6 +241,11 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         credentials: admin_keys.iter().map(|(id, key)| (id.clone(), public(key))).collect(),
     };
     let roots = ProvisionedRoots {
+        // The first administrative roster, shared with the D1 authority.
+        admin_roster: oic_signer::sign_admin_roster(
+            oic_signer::admin_roster(files::institution(), files::environment(), admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key())).collect(), 2),
+            &admin_keys[..2],
+        )?,
         // No chain profile yet and no expansion delay: the development
         // topology enrolls records by restarting its signers. Approvers
         // start empty.
@@ -249,8 +254,6 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
                 files::institution(),
                 files::environment(),
                 oic_signer::SignerGovernance {
-                    admin_keys: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key())).collect(),
-                    admin_quorum: 2,
                     authority_key_id: files::authority_key_id(),
                     authority_pubkey: authority_key.verifying_key(),
                     approvers: vec![],
@@ -511,8 +514,8 @@ mod tests {
             let enrollment = enrolled.material_enrollment.clone();
             assert_eq!(enrollment.enrollment_epoch, Epoch(2));
             assert_eq!(enrollment.keys, [oic_policy_kernel::key_descriptor_hash(&descriptor).unwrap()].into());
-            let governance = &enrolled.trust_config.governance;
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &governance.admin_keys, governance.admin_quorum).unwrap();
+            let roster = &enrolled.admin_roster;
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &roster.admin_keys, roster.admin_quorum).unwrap();
         }
         assert_eq!(open(files::read_canonical(&out.path().join("node-0"), "roots.bin").unwrap()), Ok(()));
     }

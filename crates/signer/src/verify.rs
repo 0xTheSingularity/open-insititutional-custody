@@ -366,7 +366,7 @@ pub(crate) fn derive(
 
     // ---- 4. Policy ---------------------------------------------------------
     let pol = &m.policy;
-    verify_policy_admin_signatures(pol, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
+    verify_policy_admin_signatures(pol, &roots.admin_roster.admin_keys, roots.admin_roster.admin_quorum)?;
     ensure(
         pol.institution_id == *scope_id.0 && pol.environment_id == *scope_id.1,
         scope("policy belongs to another institution or environment"),
@@ -390,7 +390,7 @@ pub(crate) fn derive(
     // address under a registered destination id (closes the gap noted in
     // RFC 0001 §3.3 for zero-approval automated rules).
     let d = &m.destination;
-    verify_destination_admin_signatures(d, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
+    verify_destination_admin_signatures(d, &roots.admin_roster.admin_keys, roots.admin_roster.admin_quorum)?;
     ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
     ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
 

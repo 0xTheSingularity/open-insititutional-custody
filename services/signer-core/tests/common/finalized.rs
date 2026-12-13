@@ -79,6 +79,7 @@ impl Contract {
         let signer = Signer::open(
             signer::identity(&signer::pid(index as u8 + 1)),
             TrustRoots {
+                admin_roster: common::registry_admin_roster(&fixture.executor.registry, admins.clone()),
                 trust_config: common::registry_trust_config(
                     &fixture.executor.registry,
                     &fixture.executor.adapters,
@@ -88,8 +89,6 @@ impl Contract {
                         // does not require creating any D1 receipt signing key.
                         authority_key_id: fixture.executor.authority.authority_key_id.clone(),
                         authority_pubkey: admins[0].1,
-                        admin_keys: admins,
-                        admin_quorum: 2,
                         approvers: vec![],
                     },
                 ),

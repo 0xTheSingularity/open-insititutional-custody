@@ -164,6 +164,11 @@ mod verify;
 pub use finalized::*;
 pub use generation::*;
 pub use trust::*;
+/// The administrative roster a signer shares with the D1 authority.
+pub use oic_policy_kernel::{
+    admin_roster, admin_roster_hash, check_admin_roster_order, check_admin_roster_shape, sign_admin_roster, verify_admin_roster, verify_admin_roster_succession,
+    AdminRoster,
+};
 
 use oic_adapter_api::ChainAdapter;
 use oic_authorization_state::{ChangeDirection, ConfigDiff};
@@ -266,7 +271,8 @@ fn ratchet_floor(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, g
     Ok(())
 }
 
-/// Floor names of the two ordered trust objects.
+/// Floor names of the three ordered trust objects.
+const ROSTER_EPOCH: &str = "admin roster epoch";
 const TRUST_EPOCH: &str = "signer trust epoch";
 const ENROLLMENT_EPOCH: &str = "material enrollment epoch";
 
@@ -352,8 +358,14 @@ pub struct SignerIdentity {
 /// Everything the signer trusts, configured out of band (never from the coordinator).
 #[derive(Clone, Debug)]
 pub struct TrustRoots {
-    /// The admin-quorum-signed governance (administrative keys and quorum,
-    /// D1 authority key, approvers), verifier builds, chain profiles and
+    /// The institution's administrators and quorum in force, shared with the
+    /// D1 authority. Every administrative object below, and every policy and
+    /// destination, carries a quorum of it. [`Signer::open`] refuses a roster
+    /// newer than the one this signer last put in force; change it with
+    /// [`Signer::propose_trust_change`].
+    pub admin_roster: AdminRoster,
+    /// The admin-quorum-signed governance (D1 authority key, approvers),
+    /// verifier builds, chain profiles and
     /// privilege-expansion delay in force. [`Signer::open`] verifies it and
     /// refuses one newer than the configuration this signer last put in
     /// force; change it with [`Signer::propose_trust_change`].
@@ -364,8 +376,8 @@ pub struct TrustRoots {
     /// it. The envelope hashes alone only bind the signer to what the
     /// envelope producer chose; the enrollment binds them to what the
     /// administrative quorum enrolled, so a compromised D1 coordinator cannot
-    /// add a forged record. Its trust anchor is the governance's admin keys,
-    /// the same keys that sign destinations and policy. [`Signer::open`]
+    /// add a forged record. Its trust anchor is `admin_roster`, the same
+    /// keys that sign destinations and policy. [`Signer::open`]
     /// verifies the quorum. `None` fails closed. A newer one reaches a
     /// running signer through [`Signer::propose_trust_change`], which applies
     /// the `trust_config` delay to an enrollment that adds records.
@@ -412,13 +424,14 @@ fn check_roots(
     roots: &TrustRoots,
     adapters: &BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
 ) -> OicResult<()> {
-    verify_signer_trust_config(&roots.trust_config, institution_id, environment_id)?;
-    let g = roots.governance();
+    let r = &roots.admin_roster;
+    oic_policy_kernel::verify_admin_roster(r, institution_id, environment_id)?;
+    verify_signer_trust_config(&roots.trust_config, r, institution_id, environment_id)?;
     if let Some(e) = &roots.enrolled_materials {
         if &e.institution_id != institution_id || &e.environment_id != environment_id {
             return Err(OicError::invalid_request("material enrollment belongs to another institution or environment"));
         }
-        oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &g.admin_keys, g.admin_quorum)?;
+        oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &r.admin_keys, r.admin_quorum)?;
     }
     for (id, a) in adapters {
         let m = a.manifest();
@@ -708,23 +721,26 @@ impl Signer {
         }
         ledger.tombstone_generations_before(&fence, generation)?;
         let participant = &identity.participant_id;
-        // The trust configuration in force: an open may start the sequence
-        // or reload the configuration the signer last put in force, never
-        // skip ahead (that would bypass the widening delay).
+        // The roster and trust configuration in force: an open may start
+        // each sequence or reload the object the signer last put in force,
+        // never skip ahead (that would bypass the widening delay).
         let tc = &roots.trust_config;
-        match floor_vs(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch.0)? {
-            Some(std::cmp::Ordering::Greater) => {
-                return Err(OicError::new(
-                    ErrorCode::RecoveryRequired,
-                    format!(
-                        "signer trust configuration epoch {} is newer than the one this signer put in force; open with the configuration in force and propose this one with propose_trust_change",
-                        tc.config_epoch
-                    ),
-                ))
+        let ordered = [
+            (ROSTER_EPOCH, roots.admin_roster.roster_epoch, oic_policy_kernel::admin_roster_hash(&roots.admin_roster)?),
+            (TRUST_EPOCH, tc.config_epoch, signer_trust_hash(tc)?),
+        ];
+        for (label, epoch, hash) in ordered {
+            match floor_vs(ledger.as_ref(), participant, generation, label, epoch.0)? {
+                Some(std::cmp::Ordering::Greater) => {
+                    return Err(OicError::new(
+                        ErrorCode::RecoveryRequired,
+                        format!("{label} {epoch} is newer than the one this signer put in force; open with the one in force and propose this one with propose_trust_change"),
+                    ))
+                }
+                _ => ratchet_floor(ledger.as_ref(), participant, generation, label, epoch.0)?,
             }
-            _ => ratchet_floor(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch.0)?,
+            bind_epoch_hash(ledger.as_ref(), participant, generation, label, epoch, &hash)?;
         }
-        bind_epoch_hash(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch, &signer_trust_hash(tc)?)?;
         if let Some(e) = &roots.enrolled_materials {
             // A newer enrollment at open skips the delay, so it is accepted
             // only when the trust in force sets none.
@@ -832,10 +848,16 @@ impl Signer {
         self.roots.read().clone()
     }
 
-    /// The signer trust configuration in force. Store it where the next
+    /// The administrative roster in force. Store it where the next
     /// [`Signer::open`] reads its [`TrustRoots`]: an open with an older one
     /// is refused, and so is one with a newer one this signer has not put in
     /// force.
+    pub fn admin_roster(&self) -> AdminRoster {
+        self.roots.read().admin_roster.clone()
+    }
+
+    /// The signer trust configuration in force. Store it where the next
+    /// open reads it, as for [`Signer::admin_roster`].
     pub fn trust_config(&self) -> SignerTrustConfig {
         self.roots.read().trust_config.clone()
     }
@@ -891,7 +913,8 @@ impl Signer {
         let hash = change.hash()?;
         let kind = change.kind();
         let in_force = match &change {
-            TrustChange::SignerTrust(c) => *c == roots.trust_config,
+            TrustChange::AdminRoster(r) => **r == roots.admin_roster,
+            TrustChange::SignerTrust(c) => **c == roots.trust_config,
             TrustChange::MaterialEnrollment(e) => roots.enrolled_materials.as_ref() == Some(e),
         };
         if in_force {
@@ -1031,10 +1054,16 @@ impl Signer {
     fn check_trust_change(&self, roots: &TrustRoots, change: &TrustChange) -> OicResult<(TrustRoots, ConfigDiff)> {
         let mut next = TrustRoots::clone(roots);
         let diff = match change {
+            TrustChange::AdminRoster(r) => {
+                let current = &roots.admin_roster;
+                oic_policy_kernel::verify_admin_roster_succession(current, r)?;
+                next.admin_roster = AdminRoster::clone(r);
+                oic_authorization_state::admin_roster_diff(current, r)
+            }
             TrustChange::SignerTrust(c) => {
                 let current = &roots.trust_config;
-                verify_signer_trust_succession(current, c)?;
-                next.trust_config = c.clone();
+                verify_signer_trust_succession(current, c, &roots.admin_roster)?;
+                next.trust_config = SignerTrustConfig::clone(c);
                 signer_trust_diff(Some(current), c)
             }
             TrustChange::MaterialEnrollment(e) => {
@@ -1175,6 +1204,7 @@ impl Signer {
     /// Ratchet the change's epoch floor, bind its hash, and swap the roots.
     fn put_in_force(&self, roots: &mut Arc<TrustRoots>, change: &TrustChange, next: TrustRoots) -> OicResult<()> {
         let label = match change.kind() {
+            TrustChangeKind::AdminRoster => ROSTER_EPOCH,
             TrustChangeKind::SignerTrust => TRUST_EPOCH,
             TrustChangeKind::MaterialEnrollment => ENROLLMENT_EPOCH,
         };

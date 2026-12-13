@@ -93,10 +93,17 @@ pub(crate) struct Provisioned {
     /// Admin-quorum-signed verifier builds and chain profiles every signer
     /// accepts (`oic_signer::SignerTrustConfig`). Absent in installs
     /// provisioned before it existed: `Stack::open` signs one with the
-    /// install's development admin keys. One in the earlier shape without
-    /// signer governance is refused at open (its signers bound its hash).
+    /// install's development admin keys. One in an earlier shape (without
+    /// signer governance, or with administrators in it) is refused at open
+    /// (its signers bound its hash).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "trust_config_or_earlier_shape")]
     pub trust_config: Option<oic_signer::SignerTrustConfig>,
+    /// The admin-quorum-signed first admin roster ([`genesis_roster`]) the
+    /// D1 authority and every signer start from. Absent in installs
+    /// provisioned before it existed: the stack signs one with the
+    /// install's development admin keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_roster: Option<oic_signer::AdminRoster>,
     /// `dev` for the simulator profile, `testnet` for live testnets.
     /// Absent (and `dev`) in installs provisioned before live profiles.
     #[serde(default = "environment")]
@@ -142,23 +149,26 @@ pub(crate) struct ChainSetup {
     pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
 }
 
-/// Whether `v` is a signer trust configuration in the shape before signer
-/// governance (signed under `OIC/SIGNER_TRUST/v1`). Signers bound its hash
-/// to its epoch, so such an install cannot open with a newer shape at that
-/// epoch: `Stack::open` refuses it.
+/// Whether `v` is a signer trust configuration in a shape before the admin
+/// roster: without signer governance (signed under `OIC/SIGNER_TRUST/v1`)
+/// or with administrators in it (`OIC/SIGNER_TRUST/v2`). Signers bound its
+/// hash to its epoch, so such an install cannot open with the current shape
+/// at that epoch: `Stack::open` refuses it.
 pub(crate) fn earlier_trust_config(v: &serde_json::Value) -> bool {
-    v.get("governance").is_none()
-        && ["config_epoch", "accepted_verifier_builds", "chain_profiles", "administrative_signatures"].iter().all(|k| v.get(k).is_some())
+    match v.get("governance") {
+        Some(g) => g.get("admin_keys").is_some(),
+        None => ["config_epoch", "accepted_verifier_builds", "chain_profiles", "administrative_signatures"].iter().all(|k| v.get(k).is_some()),
+    }
 }
 
-/// `None` for an absent configuration, or one in the earlier shape (which
-/// `Stack::open` refuses); a configuration with signer governance must
-/// parse, and anything else is refused.
+/// `None` for an absent configuration, or one in an earlier shape (which
+/// `Stack::open` refuses); a configuration in the current shape must parse,
+/// and anything else is refused.
 fn trust_config_or_earlier_shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<oic_signer::SignerTrustConfig>, D::Error> {
     match Option::<serde_json::Value>::deserialize(d)? {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) if v.get("governance").is_some() => serde_json::from_value(v).map(Some).map_err(serde::de::Error::custom),
         Some(v) if earlier_trust_config(&v) => Ok(None),
+        Some(v) if v.get("governance").is_some() => serde_json::from_value(v).map(Some).map_err(serde::de::Error::custom),
         Some(_) => Err(serde::de::Error::custom("trust_config is not a signer trust configuration")),
     }
 }
@@ -203,12 +213,16 @@ pub(crate) fn signatures(
         })
         .collect()
 }
-/// The signers' governance of install `p`: its admins at quorum two, the D1
-/// authority key `authority`, and the independent approver.
+/// The unsigned first admin roster of install `p`: its admins at quorum
+/// two, the roster the D1 authority starts from.
+pub(crate) fn genesis_roster(p: &Provisioned) -> OicResult<oic_signer::AdminRoster> {
+    Ok(oic_signer::admin_roster(inst(), p.environment_id.clone(), admins(p)?, 2))
+}
+
+/// The signers' governance of install `p`: the D1 authority key
+/// `authority` and the independent approver.
 pub(crate) fn signer_governance(p: &Provisioned, authority: VerifyingKey) -> OicResult<oic_signer::SignerGovernance> {
     Ok(oic_signer::SignerGovernance {
-        admin_keys: admins(p)?,
-        admin_quorum: 2,
         authority_key_id: authority_key_id(),
         authority_pubkey: authority,
         approvers: approver_credentials(p)?,
@@ -615,6 +629,7 @@ pub(crate) fn finish(
         policy,
         material_enrollment,
         trust_config: None,
+        admin_roster: None,
         environment_id: environment_id.clone(),
         network,
         anchors,
@@ -622,6 +637,9 @@ pub(crate) fn finish(
     let mut trust_config = genesis_trust(&p, SigningKey::from_bytes(&secrets.authority).verifying_key())?;
     trust_config.administrative_signatures = signatures(admin_keys, oic_signer::signer_trust_hash(&trust_config)?);
     p.trust_config = Some(trust_config);
+    let mut roster = genesis_roster(&p)?;
+    roster.administrative_signatures = signatures(admin_keys, oic_signer::admin_roster_hash(&roster)?);
+    p.admin_roster = Some(roster);
     // The at-rest key comes first: every Class C store, starting with
     // provisioned.json (destinations), is sealed under it. A key left by a
     // bootstrap that crashed before provisioned.json sealed nothing yet, so

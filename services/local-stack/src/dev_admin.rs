@@ -85,7 +85,19 @@ impl DevelopmentAdminKeys {
         Ok(CredentialSignature { credential_id: id.clone(), signature: signature(&SigningKey::from_bytes(key), hash) })
     }
 
-    /// Signatures of the first two administrators (the local quorum) over `hash`.
+    /// Signatures over `hash` of every development administrator on
+    /// `roster` (with the same key): the administrators whose signatures
+    /// count once the roster changed.
+    pub(crate) fn roster_sign(&self, roster: &oic_signer::AdminRoster, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
+        self.admins
+            .iter()
+            .filter(|(id, k)| roster.admin_keys.contains(&(id.clone(), SigningKey::from_bytes(k).verifying_key())))
+            .map(|(id, _)| self.admin_sign(id, hash))
+            .collect()
+    }
+
+    /// Signatures of the first two administrators (the genesis quorum) over
+    /// `hash`, for the genesis roster and signer trust configuration.
     pub(crate) fn quorum_sign(&self, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
         self.admins.iter().take(2).map(|(id, _)| self.admin_sign(id, hash)).collect()
     }

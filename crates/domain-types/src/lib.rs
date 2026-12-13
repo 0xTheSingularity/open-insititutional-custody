@@ -76,11 +76,15 @@ pub mod domains {
     /// Admin-quorum enrollment manifest of the asset, wallet, vault, and key
     /// descriptor hashes a signer accepts.
     pub const MATERIAL_ENROLLMENT: &str = "OIC/MATERIAL_ENROLLMENT/v1";
-    /// Admin-quorum signer trust configuration: governance (admin keys and
-    /// quorum, authority key, approvers), accepted verifier builds, chain
-    /// profiles, and the privilege-expansion delay
-    /// (`oic_signer::signer_trust_hash`). v2 added the governance.
-    pub const SIGNER_TRUST: &str = "OIC/SIGNER_TRUST/v2";
+    /// Admin-quorum signer trust configuration: governance (authority key,
+    /// approvers), accepted verifier builds, chain profiles, and the
+    /// privilege-expansion delay (`oic_signer::signer_trust_hash`). v2 added
+    /// the governance; v3 moved its admin keys and quorum to the shared
+    /// admin roster (`ADMIN_ROSTER`).
+    pub const SIGNER_TRUST: &str = "OIC/SIGNER_TRUST/v3";
+    /// The institution's administrative roster, shared by the D1 authority
+    /// and every signer (`oic_policy_kernel::admin_roster_hash`).
+    pub const ADMIN_ROSTER: &str = "OIC/ADMIN_ROSTER/v1";
     /// Business intent (`oic_policy_kernel::intent_hash`).
     pub const INTENT: &str = "OIC/INTENT/v1";
     /// Exact unsigned candidate.
