@@ -358,7 +358,8 @@ impl SignerCore {
             // not yet derived still need the result it queued.
             let now = self.clock.now();
             state.ecdsa_ceremonies.retain(|_, other| {
-                other.status == CeremonyStatus::Running || (matches!(other.status, CeremonyStatus::Complete(_)) && !other.outbound.is_empty() && now < other.open.deadline)
+                // An aborted core that derived also still sends its result.
+                other.status == CeremonyStatus::Running || (!other.outbound.is_empty() && now < other.open.deadline)
             });
             if state.ecdsa_ceremonies.len() >= 4 {
                 return Err(rejected(ErrorCode::Conflict));
@@ -848,6 +849,14 @@ impl SignerCore {
         let in_provider = keys.provider.staged_refresh(key_id).is_some_and(|d| d.key_epoch == key_epoch);
         if !on_disk && !in_provider {
             return Err(rejected(ErrorCode::NotFound));
+        }
+        // The provider raised the durable floor to this epoch when it
+        // installed the stage; if publishing then failed, this copy is the
+        // only share at the floor and the older epoch no longer loads, so it
+        // must be resumed, not discarded.
+        let published = ceremony_key_paths(&keys.key_store, key_id, key_epoch).0.exists();
+        if !published && keys.provider.installed_epoch_floor(key_id)? == key_epoch {
+            return Err(rejected(ErrorCode::Conflict));
         }
         if on_disk {
             std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;

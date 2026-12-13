@@ -74,6 +74,12 @@ pub struct RecoveryCeremony {
     /// ceremony repairs; it must be one of `new_participants`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<ParticipantId>,
+    /// The key epoch the change is computed from. Optional in a request;
+    /// the API sets it to the enrolled epoch (and refuses another), so
+    /// administrators sign it, and activation is rejected once the key has
+    /// moved to another epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_epoch: Option<Epoch>,
 }
 
 /// Opens the signer-core key ceremony an active recovery-ceremony proposal
@@ -122,6 +128,9 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
 /// repair is a refresh the target joins). `InvalidRequest` when the proposal
 /// names no ceremony the signer cores run.
 pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: &RecoveryCeremony, now: UnixSeconds) -> OicResult<CeremonyOpen> {
+    if let Some(epoch) = ceremony.key_epoch.filter(|e| *e != key.key_epoch) {
+        return Err(OicError::invalid_request(format!("the proposal was made for key epoch {}, but epoch {} is enrolled now; propose again", epoch.0, key.key_epoch.0)));
+    }
     let procedure = match (ceremony.kind, &ceremony.replaced) {
         (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) if ceremony.new_participants.iter().all(|p| key.participants.contains(p)) => {
             CeremonyProcedure::Refresh
@@ -626,13 +635,20 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// The key must be enrolled, the new participants distinct and nonempty,
     /// the threshold between 1 and their count, and the reason and recovery
-    /// profile nonblank. Changing who controls a key always widens.
-    pub fn propose_recovery_ceremony(&self, principal: &ApiCredential, ceremony: RecoveryCeremony) -> OicResult<ConfigurationProposal> {
+    /// profile nonblank. Changing who controls a key always widens. The
+    /// proposal records the enrolled key epoch as `key_epoch` (a request
+    /// naming another is `Conflict`); activation after the key moved to
+    /// another epoch is rejected.
+    pub fn propose_recovery_ceremony(&self, principal: &ApiCredential, mut ceremony: RecoveryCeremony) -> OicResult<ConfigurationProposal> {
         let vaults = self.key_vaults(&ceremony.key_id)?;
         for vault in &vaults {
             self.authorize(principal, vault, Scope::Recover)?;
         }
         let key = self.key(&ceremony.key_id)?;
+        if ceremony.key_epoch.is_some_and(|e| e != key.key_epoch) {
+            return Err(OicError::new(ErrorCode::Conflict, format!("key {} is enrolled at epoch {}", key.key_id, key.key_epoch.0)));
+        }
+        ceremony.key_epoch = Some(key.key_epoch);
         let distinct: std::collections::BTreeSet<_> = ceremony.new_participants.iter().collect();
         if distinct.len() != ceremony.new_participants.len()
             || ceremony.new_threshold == 0
@@ -809,7 +825,11 @@ impl<S: AuthorityStore> Api<S> {
             // Signers check enrollments, policies and destinations against
             // their own administrators, so theirs count too; the authority's
             // quorum is still counted over its own keys alone.
-            ConfigurationChange::Asset { .. } | ConfigurationChange::Enrollment { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
+            ConfigurationChange::Asset { .. }
+            | ConfigurationChange::Enrollment { .. }
+            | ConfigurationChange::KeyEnrollment { .. }
+            | ConfigurationChange::Policy { .. }
+            | ConfigurationChange::Destination { .. } => {
                 self.enrollment_signers()?
             }
             _ => self.coordinator.authority().config().admin_keys.clone(),
@@ -925,7 +945,7 @@ impl<S: AuthorityStore> Api<S> {
                     {
                         return Ok(proposal);
                     }
-                    ConfigurationChange::Asset { enrollment, .. } | ConfigurationChange::Enrollment { enrollment, .. } if {
+                    ConfigurationChange::Asset { enrollment, .. } | ConfigurationChange::Enrollment { enrollment, .. } | ConfigurationChange::KeyEnrollment { enrollment, .. } if {
                         // Signers check the enrollment against their own
                         // governance, and any scheduled for them: it waits
                         // for those quorums too.

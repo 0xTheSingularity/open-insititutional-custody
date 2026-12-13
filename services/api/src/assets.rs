@@ -427,7 +427,9 @@ impl<S: AuthorityStore> Api<S> {
     /// and every wallet on those keys. Signer cores retire the old shares
     /// as the ceremony completes, so the key cannot sign again until this
     /// activates; it narrows (applies at quorum) unless the ceremony added
-    /// participants or lowered the threshold. Refusals: no signer cores
+    /// participants or lowered the threshold. Activation records the epoch
+    /// in the API only: the signer cores sign at it once each takes the
+    /// signed enrollment (`advance_material_enrollment`). Refusals: no signer cores
     /// (`UnsupportedCapability`); `id` is not an active recovery-ceremony
     /// proposal (`InvalidRequest`); the ceremony still runs (`Conflict`) or
     /// aborted (`SessionRejected`); its descriptor is not a newer epoch of

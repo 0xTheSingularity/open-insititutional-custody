@@ -252,9 +252,9 @@ pub(crate) fn sync_dir(dir: &Path) -> OicResult<()> {
     std::fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))
 }
 
-/// Erase the stored copy of a share a refresh retired: the descriptor
-/// first (so a restart never loads a half-erased key), then the share, then
-/// the directory. Missing files are fine. The removals are synced (the
+/// Erase the stored copy of a share a refresh retired: the share first,
+/// then the descriptor (which, while it remains, marks the epoch as still
+/// to be erased), then the directory. Missing files are fine. The removals are synced (the
 /// directory if it remains, then the key store) before this returns, so a
 /// power cut after `Complete` does not bring the retired share back.
 /// Unlinking does not scrub the disk or backups; the operator destroys
@@ -320,17 +320,28 @@ pub(crate) fn record_ceremony(key_store: &Path, ceremony_id: &SigningSessionId, 
 /// key's public key package) equals the recorded hash. A ceremony that
 /// staged a result and then aborted (its staged share discarded) or whose
 /// epoch a later ceremony replaced gives `None`, even when another
-/// ceremony reached the same epoch: the package hash differs.
+/// ceremony reached the same epoch: the package hash differs. A record
+/// that exists but cannot be read or decoded, or a loaded key whose
+/// package cannot be read, is `RecoveryRequired`, not `None`: the share
+/// set may still be held, so a caller must not treat it as gone.
 pub(crate) fn recorded_ceremony(
     key_store: &Path,
     ceremony_id: &SigningSessionId,
     loaded: impl FnOnce(&KeyId) -> Option<KeyDescriptor>,
     loaded_package: impl FnOnce(&KeyId) -> OicResult<Hash32>,
-) -> Option<KeyDescriptor> {
-    let bytes = std::fs::read(ceremony_record_path(key_store, ceremony_id)).ok()?;
-    let result: CeremonyResult = from_canonical_bytes(&bytes).ok()?;
+) -> OicResult<Option<KeyDescriptor>> {
+    let bytes = match std::fs::read(ceremony_record_path(key_store, ceremony_id)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(rejected(ErrorCode::RecoveryRequired)),
+    };
+    let result: CeremonyResult = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
     let key_id = &result.descriptor.key_id;
-    (loaded(key_id).as_ref() == Some(&result.descriptor) && loaded_package(key_id).ok() == Some(result.public_key_package)).then_some(result.descriptor)
+    if loaded(key_id).as_ref() != Some(&result.descriptor) {
+        return Ok(None);
+    }
+    let package = loaded_package(key_id).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+    Ok((package == result.public_key_package).then_some(result.descriptor))
 }
 
 #[derive(Serialize)]
@@ -597,7 +608,10 @@ impl SignerCore {
     /// refreshed committee has stopped (none reports `Running`) and no
     /// member published or loaded that epoch: otherwise a peer may depend
     /// on this share (see [`Self::resume_refresh`]). Refusals: a refresh of
-    /// the key still running → `Conflict`; nothing staged → `NotFound`.
+    /// the key still running → `Conflict`; nothing staged → `NotFound`;
+    /// cggmp24, a stage this core installed (the durable floor is at its
+    /// epoch) but did not publish → `Conflict`, since the older epoch no
+    /// longer loads and only resuming keeps a share.
     pub fn discard_staged_refresh(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
         if let Some(keys) = &self.ecdsa_ceremonies {
             return self.discard_ecdsa_staged(keys, key_id, key_epoch);
@@ -627,12 +641,19 @@ impl SignerCore {
     /// descriptor, or aborted. A ceremony whose status was swept (after its
     /// deadline, or by a restart) is still `Complete` while this core holds
     /// the exact share set it recorded deriving (`ceremony_record_path`),
-    /// including one installed by `resume_refresh`. Other ids → `NotFound`.
+    /// including one installed by `resume_refresh`. Other ids → `NotFound`;
+    /// a record that exists but cannot be read → `RecoveryRequired`.
     pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
         let recorded = |key_store: &Path, package: &dyn Fn(&KeyId) -> OicResult<Hash32>| {
-            recorded_ceremony(key_store, ceremony_id, |k| self.signer.loaded_key(k), package)
+            recorded_ceremony(key_store, ceremony_id, |k| self.signer.loaded_key(k), package)?
                 .map(|d| CeremonyStatus::Complete(Box::new(d)))
                 .ok_or_else(|| rejected(ErrorCode::NotFound))
+        };
+        // An aborted ceremony without a usable record stays `Aborted`; an
+        // unreadable record is still `RecoveryRequired`.
+        let or_aborted = |durable: OicResult<CeremonyStatus>| match durable {
+            Err(e) if e.code == ErrorCode::NotFound => Ok(CeremonyStatus::Aborted),
+            other => other,
         };
         // An aborted ceremony whose staged share `resume_refresh` installed
         // is `Complete` from its durable record, as after the sweep. A cached
@@ -645,7 +666,7 @@ impl SignerCore {
         if let Some(keys) = &self.ecdsa_ceremonies {
             let durable = || recorded(&keys.key_store, &|k| Ok(sha256(&canonical_bytes(&keys.provider.network_public(k)?)?)));
             return match self.ecdsa_ceremony_status(ceremony_id) {
-                Some(CeremonyStatus::Aborted) => Ok(durable().unwrap_or(CeremonyStatus::Aborted)),
+                Some(CeremonyStatus::Aborted) => or_aborted(durable()),
                 Some(status) => current(status),
                 None => durable(),
             };
@@ -661,7 +682,7 @@ impl SignerCore {
             let status = ceremony.status.clone();
             drop(state);
             return match status {
-                CeremonyStatus::Aborted => Ok(durable().unwrap_or(CeremonyStatus::Aborted)),
+                CeremonyStatus::Aborted => or_aborted(durable()),
                 status => current(status),
             };
         }

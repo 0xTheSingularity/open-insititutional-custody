@@ -656,9 +656,26 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert_eq!(status, StatusCode::OK, "{proposal}");
     assert_eq!(proposal["diff"]["direction"], "narrowing", "{proposal}");
     assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, *key, "not enrolled before the quorum");
+    // The signers' administrators are admin-1 and an administrator the
+    // authority does not know (quorum 2): a key enrollment collects that
+    // signer quorum as well as the authority's before it activates.
+    let outsider = (CredentialId::unchecked("signer-admin-4"), SigningKey::from_bytes(&[64; 32]));
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.governance.admin_keys = vec![(world.admins[0].0.clone(), world.admins[0].1.verifying_key()), (outsider.0.clone(), outsider.1.verifying_key())];
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &[world.admins[0].clone(), outsider.clone()]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let signer_approves = |proposal: &Value| {
+        let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+        let approvals = format!("/v1/configuration-proposals/{}/approvals", proposal["proposal_id"].as_str().unwrap());
+        let body = serde_json::to_value(sign(&outsider.1, &outsider.0, &hash)).unwrap();
+        let app = app.clone();
+        async move { call(&app, "POST", &approvals, "admin", Some(body)).await }
+    };
     admin_approves(&app, &world, &proposal, 0).await;
-    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
-    assert_eq!(state(&done), "active", "{done}");
+    let (_, two) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "the authority's quorum alone is not the signers': {two}");
+    let (status, done) = signer_approves(&proposal).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
     assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, refreshed, "wallets now sign with the new epoch");
     let enrollment = api.material_enrollment().unwrap();
     assert_eq!(enrollment.enrollment_epoch, Epoch(2));
@@ -707,11 +724,17 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
         recovery_profile: key.recovery_profile.clone(),
         reason: "lost disk".into(),
         replaced: Some(target),
+        key_epoch: None,
     };
     for (backend, epoch) in [("frost-ed25519", key.key_epoch), ("cggmp24-secp256k1", Epoch(key.key_epoch.0 + 1))] {
         let key = KeyDescriptor { backend_id: backend.into(), ..key.clone() };
         assert_eq!(recovery_ceremony_open("p", &key, &replacement, UnixSeconds(T0)).unwrap().ceremony.key_epoch, epoch, "{backend}");
     }
+    // A proposal made for an earlier epoch does not open on the current one.
+    let stale = RecoveryCeremony { key_epoch: Some(Epoch(key.key_epoch.0 - 1)), ..replacement.clone() };
+    assert_eq!(recovery_ceremony_open("p", &key, &stale, UnixSeconds(T0)).unwrap_err().code, ErrorCode::InvalidRequest);
+    let current = RecoveryCeremony { key_epoch: Some(key.key_epoch), ..replacement.clone() };
+    assert!(recovery_ceremony_open("p", &key, &current, UnixSeconds(T0)).is_ok());
 
     // Adding a new participant is a reshare, which signer cores do not run.
     let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;
@@ -745,7 +768,8 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     runner.completed.lock().remove(&format!("recovery-{id}"));
     *runner.swept.lock() = true;
     admin_approves(&app, &world, &proposal, 0).await;
-    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    admin_approves(&app, &world, &proposal, 1).await;
+    let (_, done) = signer_approves(&proposal).await;
     assert_eq!(state(&done), "rejected", "{done}");
     assert!(done["state"]["rejected"]["reason"].as_str().is_some_and(|r| r.contains("no longer hold")), "{done}");
     assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, *key, "the wallet stays at the epoch the cores last confirmed");

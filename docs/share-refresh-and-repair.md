@@ -299,9 +299,14 @@ under test):
   completes, `POST /v1/recovery-ceremonies/{id}/enrollment` proposes the
   next material enrollment with the new descriptor in place of the retired
   one; when the admin quorum signs it (it narrows unless members were added
-  or the threshold lowered), wallets on the key sign with the new epoch and
-  later proposals build on it. Until then the key signs nothing: its old
-  shares are gone. Each core records the result it derived per ceremony
+  or the threshold lowered), the API records the new epoch, moves the
+  key's wallets to it and builds later proposals on it. The signer cores
+  sign at the new epoch once they take that admin-signed enrollment
+  (`GET /v1/material-enrollment`, passed to each core's
+  `advance_material_enrollment`); activation does not send it to them.
+  Until then the key signs nothing: its old shares are gone. A recovery
+  proposal records the key epoch it was computed from (`key_epoch`, set by
+  the API) and is rejected at activation once the key has moved on. Each core records the result it derived per ceremony
   id (`ceremony_record_path`, under `<key_store>/ceremonies/`) before it
   reports it, so after the in-memory status is swept (deadline or restart)
   the core still answers `Complete` for that id while it holds that exact
@@ -314,7 +319,9 @@ under test):
 - **Durable epoch floor.** Both providers take
   `with_epoch_floor(Arc<dyn KeyEpochFloor>)`; `FileKeyEpochFloor` keeps one
   file per key, and `oic-node` keeps it beside the ledger witness, outside
-  the node directory. A cggmp24 instance with a floor re-shares only
+  the node directory. An install checks and raises the floor in one step
+  under the file's lock (`KeyEpochFloor::raise_to`), so another instance
+  raising it in between cannot let a lower epoch through. A cggmp24 instance with a floor re-shares only
   through the staged refresh: the unstaged committee-change path
   (`reshare_start`) would raise the floor before its user records are
   written, so it is refused there (`UnsupportedCapability`). A restored older share is refused
@@ -403,7 +410,9 @@ in `services/node-runner/tests/topology.rs` (ignored; topology CI job).
      delete its staged share and lift its freeze. If it fails on the
      directory sync after deleting, call it again: it syncs and lifts the
      freeze for that epoch only. When the outcome is unknown, keep the
-     staged share.
+     staged share. A cggmp24 member that installed its stage (its durable
+     floor is at the new epoch) but did not publish it refuses with
+     `Conflict`: its old epoch no longer loads, so resume it instead.
 
   Still manual: nothing detects the split or runs these steps (`oic-node`
   has no command for them; `oic-node refresh` only opens a new ceremony). Not audited; never use with real funds.

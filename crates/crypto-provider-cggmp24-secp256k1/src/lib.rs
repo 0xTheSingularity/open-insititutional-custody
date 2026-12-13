@@ -805,14 +805,9 @@ impl Cggmp24Secp256k1Provider {
     /// Called under the floors lock, after [`check_epoch_floor`].
     fn advance_durable_floor(&self, descriptor: &KeyDescriptor) -> OicResult<()> {
         let Some(store) = &self.epoch_floor else { return Ok(()) };
-        let durable = store.load(&descriptor.key_id)?;
-        if descriptor.key_epoch < durable {
-            return Err(OicError::resource_conflict(format!(
-                "key {} epoch {} is retired on this instance (durable floor {})",
-                descriptor.key_id, descriptor.key_epoch.0, durable.0
-            )));
-        }
-        store.advance(&descriptor.key_id, descriptor.key_epoch)
+        // One step under the store's lock: another instance raising the
+        // floor in between cannot let this lower epoch through.
+        store.raise_to(&descriptor.key_id, descriptor.key_epoch)
     }
 
     /// [`Self::new`] for another secp256k1 prehashed scheme in [`SCHEMES`]:
@@ -977,6 +972,21 @@ impl Cggmp24Secp256k1Provider {
         let material = share_material(&share)?;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        self.advance_durable_floor(descriptor)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// [`Self::install`] for a fresh key ceremony: also refuses
+    /// (`ResourceConflict`) when this instance loaded any share for the key
+    /// ID since the ceremony started, so the new key never replaces it.
+    fn install_fresh(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = share_material(&share)?;
+        let mut floors = self.floors.lock();
+        if floors.contains_key(&descriptor.key_id) {
+            return Err(OicError::resource_conflict(format!("key {} was loaded on this instance while its key ceremony ran; a new key needs a new key ID", descriptor.key_id)));
+        }
         self.advance_durable_floor(descriptor)?;
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())
@@ -1238,9 +1248,12 @@ impl Cggmp24Secp256k1Provider {
         }
         let sealed = self.seal_share(&descriptor, &share)?;
         if c.reshare_snapshot.is_none() {
-            // A fresh key (`dkg_start` refused a held key ID) has no user
-            // records, so nothing fallible follows the floor advance.
-            self.install(&descriptor, share)?;
+            // A fresh key has no user records, so nothing fallible follows
+            // the floor advance. `dkg_start` refused a held key ID, but
+            // `load_share` does not take `ceremonies`, so a share for this
+            // key ID loaded while the ceremony ran is refused here, under
+            // the floors lock that `load_share` installs under.
+            self.install_fresh(&descriptor, share)?;
             return Ok((descriptor, sealed));
         }
         // The per-user records are sealed first; if that write fails,

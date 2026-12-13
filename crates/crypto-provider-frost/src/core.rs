@@ -526,7 +526,7 @@ impl FrostProvider {
                 // Durable first: an install the store could not record
                 // does not happen.
                 if let Some(store) = &self.epoch_floor {
-                    store.advance(&descriptor.key_id, descriptor.key_epoch)?;
+                    store.raise_to(&descriptor.key_id, descriptor.key_epoch)?;
                 }
                 floor.insert(descriptor.key_id.clone(), descriptor.key_epoch);
                 material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));

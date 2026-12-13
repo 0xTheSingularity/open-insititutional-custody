@@ -545,6 +545,7 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     reopened.core.open_ceremony(refresh6.clone()).unwrap();
     let parties = [&reopened, &second_core, &restarted_core];
     let staged6 = staged_key_dir(&members[0].keys, &old.key_id, Epoch(6));
+    let epoch6_dir = ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(6)).0.parent().unwrap().to_path_buf();
     let mut relayed = std::collections::HashSet::new();
     let mut refused6: BTreeMap<usize, String> = BTreeMap::new();
     let settled = |c: &Core| !matches!(c.core.ceremony_status(&refresh6.ceremony_id), Ok(CeremonyStatus::Running));
@@ -575,23 +576,35 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
             if let Err(e) = parties[to].core.deliver_ceremony(&from, &m.frame) {
                 refused6.insert(to, format!("{:?}: {}", e.code, e.detail));
             }
-            if staged6.exists() {
-                std::fs::set_permissions(&members[0].keys, std::fs::Permissions::from_mode(0o500)).unwrap();
+            // A regular file where the epoch-6 directory goes makes the
+            // store fail (a directory cannot be renamed onto it), with or
+            // without root's permission override.
+            if staged6.exists() && !epoch6_dir.exists() {
+                std::fs::write(&epoch6_dir, b"obstruction").unwrap();
             }
         }
     }
-    std::fs::set_permissions(&members[0].keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&epoch6_dir).unwrap();
     let Ok(CeremonyStatus::Complete(epoch6)) = second_core.core.ceremony_status(&refresh6.ceremony_id) else { panic!("node-1 did not complete epoch 6") };
     let epoch6 = *epoch6;
     assert_eq!(reopened.core.ceremony_status(&refresh6.ceremony_id).unwrap(), CeremonyStatus::Aborted, "node-0's store of epoch 6 failed");
     assert_eq!(members[0].provider.network_public(&old.key_id).unwrap().descriptor, epoch6, "node-0's provider installed epoch 6");
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(5), "node-0's signer still serves epoch 5");
-    // The first resume loads epoch 6 but cannot erase epoch 5 (its directory
-    // is read-only); the retry finishes the retirement.
-    let epoch5_dir = ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(5)).0.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&epoch5_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // node-0 installed epoch 6 but did not publish it: the staged copy is
+    // its only share at the floor, so it cannot be discarded.
+    assert_eq!(reopened.core.discard_staged_refresh(&old.key_id, Epoch(6)).unwrap_err().code, ErrorCode::Conflict, "an installed, unpublished stage is resumed, not discarded");
+    assert!(staged6.exists(), "the refused discard kept the staged share");
+    // The first resume loads epoch 6 but cannot erase epoch 5 (a directory
+    // stands in for its share file, which no unlink removes); the retry
+    // finishes the retirement.
+    let (_, share5) = ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(5));
+    let epoch5_dir = share5.parent().unwrap().to_path_buf();
+    let moved5 = dir.path().join("share5");
+    std::fs::rename(&share5, &moved5).unwrap();
+    std::fs::create_dir(&share5).unwrap();
     assert_eq!(reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap_err().code, ErrorCode::RecoveryRequired);
-    std::fs::set_permissions(&epoch5_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&share5).unwrap();
+    std::fs::rename(&moved5, &share5).unwrap();
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(6), "the failed resume loaded epoch 6");
     assert!(epoch5_dir.exists(), "epoch 5 is still stored");
     // The retry runs on a core whose roster no longer lists epoch 5: the

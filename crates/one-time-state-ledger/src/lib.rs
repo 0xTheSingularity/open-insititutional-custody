@@ -581,6 +581,22 @@ pub trait KeyEpochFloor: Send + Sync {
     fn load(&self, key_id: &KeyId) -> OicResult<Epoch>;
     /// Durably raise `key_id`'s floor to at least `epoch`.
     fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()>;
+    /// Raise `key_id`'s floor to `epoch` as [`Self::advance`] does, but
+    /// refuse (`ResourceConflict`) when it is already above `epoch`, as one
+    /// step: an install checked against the floor cannot pass after another
+    /// instance raised it. Implementations shared between instances must
+    /// override this to hold their lock across the check and the write.
+    fn raise_to(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        refuse_below(key_id, epoch, self.load(key_id)?)?;
+        self.advance(key_id, epoch)
+    }
+}
+
+fn refuse_below(key_id: &KeyId, epoch: Epoch, floor: Epoch) -> OicResult<()> {
+    if epoch < floor {
+        return Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (durable floor {})", epoch.0, floor.0)));
+    }
+    Ok(())
 }
 
 /// [`KeyEpochFloor`] kept as one [`FileHighWater`] file per key in a
@@ -626,6 +642,18 @@ impl KeyEpochFloor for FileKeyEpochFloor {
     }
 
     fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        self.locked(key_id, epoch, false)
+    }
+
+    fn raise_to(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        self.locked(key_id, epoch, true)
+    }
+}
+
+impl FileKeyEpochFloor {
+    /// Raise the floor of `key_id` to `epoch` under both locks; with
+    /// `refuse`, refuse an epoch below the floor read under them.
+    fn locked(&self, key_id: &KeyId, epoch: Epoch, refuse: bool) -> OicResult<()> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let _held = self.lock.lock();
         if !self.dir.exists() {
@@ -644,7 +672,11 @@ impl KeyEpochFloor for FileKeyEpochFloor {
         for dir in absolute.ancestors() {
             fs::File::open(dir).and_then(|f| f.sync_all()).map_err(unavailable)?;
         }
-        self.mark(key_id).advance(epoch.0)
+        let mark = self.mark(key_id);
+        if refuse {
+            refuse_below(key_id, epoch, Epoch(mark.load()?))?;
+        }
+        mark.advance(epoch.0)
     }
 }
 
@@ -907,6 +939,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> OicResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `raise_to` refuses an epoch below the floor another instance on the
+    /// same directory raised, and raises it otherwise.
+    #[test]
+    fn raise_to_refuses_below_a_floor_another_instance_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (FileKeyEpochFloor::new(dir.path()), FileKeyEpochFloor::new(dir.path()));
+        let key = KeyId::unchecked("k");
+        a.advance(&key, Epoch(5)).unwrap();
+        assert_eq!(b.raise_to(&key, Epoch(4)).unwrap_err().code, ErrorCode::ResourceConflict);
+        assert_eq!(a.load(&key).unwrap(), Epoch(5), "the refusal left the floor alone");
+        b.raise_to(&key, Epoch(5)).expect("the floor epoch itself passes");
+        b.raise_to(&key, Epoch(6)).unwrap();
+        assert_eq!(a.load(&key).unwrap(), Epoch(6));
+    }
 
     #[test]
     fn record_id_is_length_prefixed() {
