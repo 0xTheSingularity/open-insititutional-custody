@@ -564,7 +564,13 @@ impl<S: AuthorityStore> Api<S> {
             widens: false,
         }]);
         let hash = destination_hash(&next)?;
-        self.new_proposal(principal, ConfigurationChange::Destination { destination: next, min_signatures: Some(request.min_signatures) }, hash, diff)
+        // The hash stays the enrolled one, so the id names this round: the
+        // signatures the stored copy carries and the requirement. Repeating
+        // the request returns the same proposal; a completed round changes
+        // the stored signatures, so the next round gets a new id.
+        let round = domain_hash(domains::CONFIG_PROPOSAL, &("destination-resign", &hash, request.min_signatures, &current.administrative_signatures))?;
+        let change = ConfigurationChange::Destination { destination: next, min_signatures: Some(request.min_signatures) };
+        self.new_proposal_with_id(principal, proposal_id_for(&round), change, hash, diff)
     }
 
     /// Propose a policy bundle (`POST /v1/policies/proposals`), requiring

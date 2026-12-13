@@ -1567,6 +1567,12 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
     assert_eq!(state(&admin_approves(&app, &world, &resign, 2).await.1), "active");
     let versions = api.destination_versions(&c.destination.destination_id).unwrap();
     assert_eq!((versions.len(), versions[0].administrative_signatures.len()), (1, 3), "the re-signed copy replaces the provisioned one");
+    // Codex finding on PR #117: a later round, with another requirement,
+    // gets its own proposal instead of colliding with the first.
+    let (status, again) = call(&app, "POST", "/v1/destinations/resign", "admin", Some(json!({ "destination_id": c.destination.destination_id, "min_signatures": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_ne!(again["proposal_id"], resign["proposal_id"]);
+    assert_eq!(state(&again), "pending_approvals");
 
     let (status, proposal) = propose_roster(&app, &higher).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
