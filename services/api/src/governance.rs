@@ -87,8 +87,12 @@ pub struct ApproverRetirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationResign {
-    /// The destination whose newest enrolled version is signed again.
+    /// The destination signed again.
     pub destination_id: DestinationId,
+    /// The enrolled version signed again; the newest enrolled one when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
     /// Administrator signatures the re-signed version must carry.
     pub min_signatures: u8,
 }
@@ -532,14 +536,15 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Propose signing an enrolled destination version again, unchanged
-    /// (`POST /v1/destinations/resign`, body `{"destination_id", "min_signatures"}`),
+    /// (`POST /v1/destinations/resign`, body `{"destination_id", "version"?, "min_signatures"}`),
     /// requiring `administer` on every vault. Its `destination_hash` stays
     /// the one the enrollment lists; the proposal stays `pending_approvals`
     /// until at least `min_signatures` of the roster in force signed, then
     /// replaces the stored copy's signatures at once (nothing widens). Use it
     /// before raising the roster's quorum, which signers accept only when the
-    /// destinations they verify carry it. `NotFound` when no enrolled version
-    /// of the id exists (the newest enrolled one is re-signed);
+    /// destinations they verify carry it, every enrolled version included.
+    /// `version` picks the version, else the newest enrolled one is
+    /// re-signed; `NotFound` when that version is not enrolled;
     /// `InvalidRequest` for `min_signatures` 0 or above the roster's size.
     ///
     /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
@@ -552,7 +557,7 @@ impl<S: AuthorityStore> Api<S> {
         let current = self
             .enrolled_destinations()?
             .into_iter()
-            .filter(|d| d.destination_id == request.destination_id)
+            .filter(|d| d.destination_id == request.destination_id && request.version.is_none_or(|v| d.version == v))
             .max_by_key(|d| d.version)
             .ok_or_else(|| OicError::new(ErrorCode::NotFound, "no enrolled version of this destination"))?;
         let mut next = current.clone();

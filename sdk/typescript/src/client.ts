@@ -348,13 +348,14 @@ export class OicClient {
   }
 
   /**
-   * `POST /v1/destinations/resign` (administer on every vault): re-sign the
-   * newest enrolled version of `destinationId` unchanged, pending until
-   * `minSignatures` administrators signed. Do this before raising the
-   * roster's quorum or removing an administrator who signed the destination.
+   * `POST /v1/destinations/resign` (administer on every vault): re-sign
+   * enrolled `version` of `destinationId` (the newest enrolled one when
+   * omitted) unchanged, pending until `minSignatures` administrators signed.
+   * Do this for every enrolled version before raising the roster's quorum
+   * or removing an administrator who signed the destination.
    */
-  async proposeDestinationResign(destinationId: string, minSignatures: number): Promise<ConfigurationProposal> {
-    return this.request("POST", "/v1/destinations/resign", { destination_id: destinationId, min_signatures: minSignatures });
+  async proposeDestinationResign(destinationId: string, minSignatures: number, version?: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/destinations/resign", { destination_id: destinationId, min_signatures: minSignatures, ...(version === undefined ? {} : { version }) });
   }
 }
 

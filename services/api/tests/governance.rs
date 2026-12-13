@@ -1514,6 +1514,22 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
     )
     .unwrap();
     api.install_material_enrollment(&enrollment).unwrap();
+    // A second version of the destination, enrolled with two signatures.
+    let mut v2 = c.destination.clone();
+    v2.version = c.destination.version + 1;
+    v2.display_name = "renamed".into();
+    v2.administrative_signatures.clear();
+    let (status, d) = call(&app, "POST", "/v1/destinations/proposals", "admin", Some(serde_json::to_value(&v2).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    admin_approves(&app, &world, &d, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &d, 1).await.1), "active");
+    let v2 = api.destination_versions(&c.destination.destination_id).unwrap().into_iter().find(|d| d.version == c.destination.version + 1).unwrap();
+    let enrollment = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(2), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination, &v2]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&enrollment).unwrap();
     // A policy two administrators signed goes in force.
     let mut policy = world.authority.active_policy().unwrap().unwrap();
     policy.policy_epoch = Epoch(2);
@@ -1557,16 +1573,28 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
     let (status, refused) = propose_roster(&app, &higher).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "the destination carries only two: {refused}");
     assert!(refused["detail"].as_str().unwrap().contains("destination"), "{refused}");
-    let body = json!({ "destination_id": c.destination.destination_id, "min_signatures": 3 });
     assert_eq!(call(&app, "POST", "/v1/destinations/resign", "admin", Some(json!({ "destination_id": "nope", "min_signatures": 3 }))).await.0, StatusCode::NOT_FOUND);
-    let (status, resign) = call(&app, "POST", "/v1/destinations/resign", "admin", Some(body)).await;
-    assert_eq!(status, StatusCode::OK, "{resign}");
-    assert_eq!(resign["signed_hash"], json!(oic_policy_kernel::destination_hash(&c.destination).unwrap()), "the enrolled hash stays");
-    admin_approves(&app, &world, &resign, 0).await;
-    assert_eq!(state(&admin_approves(&app, &world, &resign, 1).await.1), "pending_approvals", "asked for three");
-    assert_eq!(state(&admin_approves(&app, &world, &resign, 2).await.1), "active");
+    let unknown = json!({ "destination_id": c.destination.destination_id, "version": 9, "min_signatures": 3 });
+    assert_eq!(call(&app, "POST", "/v1/destinations/resign", "admin", Some(unknown)).await.0, StatusCode::NOT_FOUND);
+    async fn resign_to_three(app: &Router, world: &World, body: Value) -> Value {
+        let (status, resign) = call(app, "POST", "/v1/destinations/resign", "admin", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{resign}");
+        admin_approves(app, world, &resign, 0).await;
+        assert_eq!(state(&admin_approves(app, world, &resign, 1).await.1), "pending_approvals", "asked for three");
+        assert_eq!(state(&admin_approves(app, world, &resign, 2).await.1), "active");
+        resign
+    }
+    // Without a version, the newest enrolled one.
+    let newest = resign_to_three(&app, &world, json!({ "destination_id": c.destination.destination_id, "min_signatures": 3 })).await;
+    assert_eq!(newest["signed_hash"], json!(oic_policy_kernel::destination_hash(&v2).unwrap()), "the enrolled hash stays");
+    // Codex finding on PR #117: the older enrolled version still blocks the
+    // roster, and is reachable by its version.
+    let (status, refused) = propose_roster(&app, &higher).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the older version carries only two: {refused}");
+    let resign = resign_to_three(&app, &world, json!({ "destination_id": c.destination.destination_id, "version": c.destination.version, "min_signatures": 3 })).await;
+    assert_eq!(resign["signed_hash"], json!(oic_policy_kernel::destination_hash(&c.destination).unwrap()));
     let versions = api.destination_versions(&c.destination.destination_id).unwrap();
-    assert_eq!((versions.len(), versions[0].administrative_signatures.len()), (1, 3), "the re-signed copy replaces the provisioned one");
+    assert!(versions.iter().all(|d| d.administrative_signatures.len() == 3), "each re-signed copy replaces the earlier one: {versions:?}");
     // Codex finding on PR #117: a later round, with another requirement,
     // gets its own proposal instead of colliding with the first.
     let (status, again) = call(&app, "POST", "/v1/destinations/resign", "admin", Some(json!({ "destination_id": c.destination.destination_id, "min_signatures": 2 }))).await;
