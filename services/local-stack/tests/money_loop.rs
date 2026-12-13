@@ -1390,7 +1390,8 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let path = format!("/local/v1/users/{root}/wallet");
     assert_eq!(s.call("POST", &path, &install.token("reader"), None).await.0, StatusCode::FORBIDDEN);
     let reply = s.ok("POST", &path, &console, None).await;
-    assert_eq!(reply.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["material_enrollment", "wallet"]);
+    assert_eq!(reply.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["material_enrollment", "signers_activate_at", "wallet"]);
+    assert_eq!(reply["signers_activate_at"], Value::Null, "the install's signers set no expansion delay, so they hold it in force");
     let wallet: ChainWallet = serde_json::from_value(reply["wallet"].clone()).unwrap();
     let enrollment: MaterialEnrollment = serde_json::from_value(reply["material_enrollment"].clone()).unwrap();
     let key = enrolled.key.clone();
@@ -1466,4 +1467,110 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     s.control(&install, "solana", "user-pay-2-final", "advance", None).await;
     let settled = s.control(&install, "solana", "user-pay-2-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 2 * 1_234_567);
+}
+
+/// CodeRabbit finding on PR #113: when the development admins still make up
+/// the D1 quorum but not the signer quorum (an outside administrator now
+/// holds the signer roster with local-admin-3), the wallet route refuses
+/// before the wallet goes active, so no active wallet is left without
+/// deposit monitoring.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet_refused`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn super_wallet_refused_by_the_signer_quorum_leaves_no_active_wallet() {
+    use oic_service_api::EnrolledUser;
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
+    let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
+    let root = user_root();
+    let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
+    let _: EnrolledUser =
+        serde_json::from_value(s.ok("POST", "/v1/users", &console, Some(json!({ "network_key_id": network.key_id, "registration": registration }))).await).unwrap();
+
+    let outsider = (CredentialId::unchecked("outside-admin"), SigningKey::from_bytes(&[11; 32]));
+    let approve = |proposal: Value, local: &'static [&'static str], outside: bool| {
+        let (s, admin, outsider) = (&s, admin.clone(), outsider.clone());
+        async move {
+            let id = proposal["proposal_id"].as_str().unwrap().to_string();
+            let mut last = proposal.clone();
+            // The outside administrator signs first: the local ones may
+            // already make up a quorum.
+            if outside {
+                let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+                let signature = CredentialSignature {
+                    credential_id: outsider.0.clone(),
+                    signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(ed25519_dalek::Signer::sign(&outsider.1, &hash.0).to_bytes().to_vec()) },
+                };
+                last = s.ok("POST", &format!("/v1/configuration-proposals/{id}/approvals"), &admin, Some(serde_json::to_value(signature).unwrap())).await;
+            }
+            for c in local {
+                last = s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": c }))).await;
+            }
+            assert!(last["state"]["active"].is_object(), "{last}");
+        }
+    };
+    let in_force = || async { serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap() };
+    // The outside administrator joins the signer roster.
+    let mut joined = in_force().await.successor().unwrap();
+    joined.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, &["local-admin-1", "local-admin-2"], false).await;
+    // It signs the enrollment and the policy with local-admin-3 (and
+    // local-admin-1 for the D1 quorum), so it and local-admin-3 alone can
+    // make up the signer roster.
+    let resign = s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({ "min_signatures": 3 }))).await;
+    approve(resign, &["local-admin-1", "local-admin-3"], true).await;
+    let mut policy = s.ok("GET", "/local/v1/catalog", &reader, None).await["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, &["local-admin-1", "local-admin-3"], true).await;
+    let mut narrowed = in_force().await.successor().unwrap();
+    narrowed.governance.admin_keys.retain(|(id, _)| id.as_str() == "local-admin-3" || *id == outsider.0);
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&narrowed).unwrap())).await, &["local-admin-3"], true).await;
+    assert_eq!(in_force().await.governance.admin_keys.len(), 2);
+
+    let (status, body) = s.call("POST", &format!("/local/v1/users/{root}/wallet"), &console, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let wallet = format!("/v1/wallets/sw-user-wallet-{}", root.to_hex());
+    let (status, body) = s.call("GET", &wallet, &reader, None).await;
+    assert!(status == StatusCode::NOT_FOUND || body["active"] == json!(false), "the refusal left the wallet active: {body}");
+}
+
+/// CodeRabbit findings on PR #113: under a signer privilege expansion
+/// delay the wallet route reports when the signers put the wider
+/// enrollment in force (deposits are monitored meanwhile), and a repeat
+/// after a call that stopped before `material-enrollment.json` took the
+/// enrollment finishes that write.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet_scheduled`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn super_wallet_scheduled_by_the_signers_reports_when_and_a_repeat_finishes() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let mut slower = serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap().successor().unwrap();
+    slower.privilege_expansion_delay_seconds = 3_600;
+    let proposal = s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&slower).unwrap())).await;
+    let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+    s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+    assert!(s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-2"}))).await["state"]["active"].is_object(), "a longer delay narrows");
+
+    let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
+    let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
+    let root = user_root();
+    let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
+    s.ok("POST", "/v1/users", &console, Some(json!({ "network_key_id": network.key_id, "registration": registration }))).await;
+    let file = install.state.join("material-enrollment.json");
+    let before = fs::read(&file).unwrap();
+
+    let started = SystemClock.now().0;
+    let path = format!("/local/v1/users/{root}/wallet");
+    let reply = s.ok("POST", &path, &console, None).await;
+    assert_eq!(reply["wallet"]["active"], json!(true), "{reply}");
+    let at = reply["signers_activate_at"].as_u64().expect("the signers scheduled the wider enrollment");
+    assert!((started + 3_600..=SystemClock.now().0 + 3_600).contains(&at), "{at}");
+    // A stop after the API store took the enrollment, before the file did.
+    fs::write(&file, &before).unwrap();
+    assert_eq!(s.ok("POST", &path, &console, None).await, reply, "the repeat reports the same schedule");
+    let filed: MaterialEnrollment = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&filed).unwrap(), reply["material_enrollment"], "the repeat finishes the file write");
 }

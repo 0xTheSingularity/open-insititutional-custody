@@ -406,4 +406,13 @@ impl ApiStore {
         let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
         Ok(vec![Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, current.as_ref())?, Guard::matching("proposal", signer_trust_proposal, &records)?])
     }
+
+    /// `InvalidSignature` when `enrollment`'s signatures lack the
+    /// administrative quorum of the signer trust configuration in force or
+    /// of one scheduled; stores nothing. A caller checks before steps that
+    /// would be left half done if [`ApiStore::advance_signed_material_enrollment`]
+    /// refused later.
+    pub fn check_signer_quorums(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
+        self.check_signer_quorums_for(enrollment).map(|_| ())
+    }
 }
