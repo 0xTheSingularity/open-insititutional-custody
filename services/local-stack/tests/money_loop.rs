@@ -988,7 +988,10 @@ async fn superseded_schedule_never_reaches_the_signers_after_a_restart() {
         s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
         s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-2"}))).await
     }
-    const DELAY: u64 = 2;
+    // A must still be scheduled when B reaches its quorum; on a loaded
+    // machine proposing and approving B took more than 2 seconds, A went in
+    // force first and B was refused as stale.
+    const DELAY: u64 = 10;
     let mut slower = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).successor().unwrap();
     slower.privilege_expansion_delay_seconds = DELAY;
     assert!(adopt(&s, &admin, &slower).await["state"]["active"].is_object(), "a longer delay narrows");
