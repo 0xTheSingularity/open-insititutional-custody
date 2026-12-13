@@ -218,6 +218,14 @@ function summaryOf(kind: Route["kind"], body: Record<string, unknown>, proposal:
   return `Activate policy epoch ${String(body.policy_epoch)}`;
 }
 
+/** The console change summary for a signer trust proposal: its epoch, direction and changed fields. */
+function trustSummary(proposal: Record<string, unknown>): string {
+  const epoch = (proposal.change as { signer_trust: { config?: { config_epoch?: unknown } } }).signer_trust.config?.config_epoch;
+  const diff = proposal.diff as { direction?: unknown; entries?: { path?: unknown }[] } | undefined;
+  const paths = (diff?.entries ?? []).map((e) => String(e.path ?? ""));
+  return `Signer trust epoch ${String(epoch)} (${diff?.direction === "widening" ? "widens" : "narrows"}): ${paths.join(", ") || "no field changes"}`;
+}
+
 async function upstream(origin: string, bearer: string, path: string, method: string, body?: unknown) {
   const response = await fetch(`${origin}${path}`, {
     method,
@@ -366,9 +374,12 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const proposal = (got.value ?? {}) as Record<string, unknown>;
     if (proposal.state !== "pending_approvals")
       return fail(409, "Only a custody proposal still waiting for admin signatures can be opened for approval again.");
-    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> } } | undefined;
-    if (!change?.asset && !change?.policy && !change?.api_credential) return fail(409, "Only token, policy and API credential proposals are approved in the console.");
-    const summary = change.asset
+    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> }; signer_trust?: { config?: { config_epoch?: unknown } } } | undefined;
+    if (!change?.asset && !change?.policy && !change?.api_credential && !change?.signer_trust)
+      return fail(409, "Only token, policy, API credential and signer trust proposals are approved in the console.");
+    const summary = change.signer_trust
+      ? trustSummary(proposal)
+      : change.asset
       ? summaryOf("asset", {}, proposal)
       : change.api_credential
         ? change.api_credential.change.revoke
@@ -389,7 +400,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const got = await upstream(config.origin, admin, r.upstream, "POST").catch(() => null);
     if (!got) return fail(502, "The custody service did not confirm activation. Activate again: repeating it is harmless.");
     const code = got.value && typeof got.value === "object" ? (got.value as { code?: unknown }).code : undefined;
-    if (code === "POLICY_DENIED") return fail(409, "Not due yet: the policy's widening delay has not passed. Activate again after the time shown.");
+    if (code === "POLICY_DENIED") return fail(409, "Not due yet: the change's widening delay has not passed. Activate again after the time shown.");
     if (got.status !== 200) return refusal(got.status, got.value, "The custody change could not be activated.");
     // A 200 returns the proposal in its final state: a newer policy that
     // activated first leaves this one rejected, not in force.

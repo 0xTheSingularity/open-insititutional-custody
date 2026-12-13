@@ -479,7 +479,7 @@ function AdminChanges({
     return state === "active" || (state && typeof state === "object" && "active" in state)
       ? " The custody service signed it and it is in force."
       : state && typeof state === "object" && "scheduled" in state
-        ? ` The custody service signed it; activate it here after ${new Date((scheduledAt(state) ?? 0) * 1000).toLocaleString()}, when the policy's widening delay has passed.`
+        ? ` The custody service signed it; activate it here after ${new Date((scheduledAt(state) ?? 0) * 1000).toLocaleString()}, when its widening delay has passed.`
         : state && typeof state === "object" && "rejected" in state
           ? ` The custody service rejected it: ${String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "propose it again")}.`
           : " The custody service recorded the signatures.";
@@ -1701,6 +1701,7 @@ function SignersSection({ principal }: { principal: Principal }) {
         </Card>
       )}
       <SignerRosterCard />
+      <SignerTrustCard principal={principal} />
       <FreezeSection principal={principal} />
     </div>
   );
@@ -2837,6 +2838,215 @@ function keyAvailability(signers: SignerStatus[]) {
  * halt. The console shows status only: a halt is issued on the signer's own
  * domain with that domain's credential, never from here.
  */
+/** `GET /v1/signer-trust`'s config: what every signer accepts (gap 0001-05). */
+type SignerTrustConfig = {
+  config_epoch: number;
+  previous_config_hash: string | null;
+  governance: {
+    admin_keys: [string, number[]][];
+    admin_quorum: number;
+    authority_key_id: string;
+    approvers: { credential_id: string; person_id: string; role: string }[];
+  };
+  accepted_verifier_builds: Record<string, string[]>;
+  chain_profiles: { chain_profile_id?: string }[];
+  privilege_expansion_delay_seconds: number;
+};
+type SignerTrustStatus = { current: SignerTrustConfig; pending: (CustodyProposal & { diff: { direction?: string } })[] };
+
+/** A whole-second span as "2 d 3 h", "1 h 59 min 30 s" or "45 s". */
+function span(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const parts = [
+    [Math.floor(s / 86400), "d"],
+    [Math.floor((s % 86400) / 3600), "h"],
+    [Math.floor((s % 3600) / 60), "min"],
+    [s % 60, "s"],
+  ] as const;
+  const shown = parts.filter(([n]) => n > 0).slice(0, 3);
+  return shown.length ? shown.map(([n, u]) => `${n} ${u}`).join(" ") : "0 s";
+}
+
+/** Seconds since the epoch, ticking every second while mounted. */
+function useNow() {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const id = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return now;
+}
+
+/**
+ * The signer trust configuration in force and every change waiting on it
+ * (RFC 004 S20/S21, gap 0001-05): admin keys and quorum, approvers,
+ * accepted verifier builds, chain profiles and the widening delay; for
+ * each pending change its field diff, signatures against the quorum, and
+ * the countdown to when a scheduled widening may be activated. Reads
+ * `GET custody-api/v1/signer-trust`. Approval goes through the console
+ * admin quorum (Open for approval, then Team & access → Pending changes),
+ * which signs with the custody admin keys; Activate puts a due change in
+ * force. Proposals themselves come from the custody API
+ * (`POST /v1/signer-trust/proposals`).
+ */
+function SignerTrustCard({ principal }: { principal: Principal }) {
+  const trust = useCustodyGet<SignerTrustStatus>("signer-trust");
+  const action = useAction();
+  const now = useNow();
+  const [refresh, setRefresh] = useState(0);
+  const mayRequest = can(principal, "config.request");
+  const mayActivate = can(principal, "people.manage");
+  // The console forwards activation only for a proposal its own admin
+  // quorum approved; one signed through the custody API is activated there.
+  const changes = useConsole<AdminChange[]>("admin-changes", can(principal, "admin.read"));
+  const consoleApproved = (id: string) =>
+    !!changes.data?.some((c) => c.action.kind === "custody" && c.action.proposal_id === id && c.status === "applied");
+  const reload = () => {
+    trust.reload();
+    changes.reload();
+    setRefresh((n) => n + 1);
+  };
+  const current = trust.data?.current;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Signer trust and pending changes</CardTitle>
+        <CardDescription>
+          What every signer accepts: the admin keys and quorum that sign trust changes, the approvers, accepted
+          verifier builds and chain profiles. A change goes in force once the signer admin quorum signs it; one that
+          widens access first waits out the delay below. Trust changes are proposed through the custody API; here
+          admins review, approve and activate them.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {trust.error && <Problem title="Signer trust unavailable">{trust.error}</Problem>}
+        {current && (
+          <dl className="grid gap-x-6 gap-y-2 text-sm md:grid-cols-[max-content_minmax(0,1fr)]">
+            <dt className="text-muted-foreground">In force</dt>
+            <dd>
+              Epoch {current.config_epoch}
+              {current.previous_config_hash && (
+                <span className="text-xs text-muted-foreground"> · follows <span className="font-mono">{current.previous_config_hash.slice(0, 16)}…</span></span>
+              )}
+            </dd>
+            <dt className="text-muted-foreground">Admin quorum</dt>
+            <dd>
+              {current.governance.admin_quorum} of {current.governance.admin_keys.length}:{" "}
+              <span className="font-mono text-xs">{current.governance.admin_keys.map(([id]) => id).join(", ")}</span>
+            </dd>
+            <dt className="text-muted-foreground">Authority key</dt>
+            <dd className="font-mono text-xs">{current.governance.authority_key_id}</dd>
+            <dt className="text-muted-foreground">Approvers</dt>
+            <dd className="text-xs">
+              {current.governance.approvers.length
+                ? current.governance.approvers.map((a) => (
+                    <div key={a.credential_id}>
+                      <span className="font-mono">{a.credential_id}</span> · {a.role.replaceAll("_", " ")} · {a.person_id}
+                    </div>
+                  ))
+                : "None"}
+            </dd>
+            <dt className="text-muted-foreground">Verifier builds</dt>
+            <dd className="text-xs">
+              {Object.entries(current.accepted_verifier_builds).map(([adapter, builds]) => (
+                <div key={adapter}>
+                  {adapter}: <span className="font-mono">{builds.map((b) => `${b.slice(0, 12)}…`).join(", ")}</span>
+                </div>
+              ))}
+            </dd>
+            <dt className="text-muted-foreground">Chain profiles</dt>
+            <dd className="font-mono text-xs">{current.chain_profiles.map((c) => c.chain_profile_id ?? "unnamed").join(", ")}</dd>
+            <dt className="text-muted-foreground">Widening delay</dt>
+            <dd>{current.privilege_expansion_delay_seconds ? span(current.privilege_expansion_delay_seconds) : "None: widening changes apply at quorum"}</dd>
+          </dl>
+        )}
+        {trust.data && (
+          <div className="space-y-3">
+            <h3 className="text-sm font-medium">Pending changes</h3>
+            {trust.data.pending.length === 0 && <p className="text-sm text-muted-foreground">No signer trust change is waiting.</p>}
+            {trust.data.pending.map((p) => {
+              const epoch = (p.change as { signer_trust?: { config?: { config_epoch?: number } } }).signer_trust?.config?.config_epoch;
+              const due = scheduledAt(p.state);
+              const signed = p.signatures?.length ?? 0;
+              const quorum = current?.governance.admin_quorum ?? 0;
+              return (
+                <div key={p.proposal_id} className="space-y-2 rounded-lg border p-4">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="font-medium">Epoch {epoch ?? "?"}</span>
+                    <span className="font-mono text-xs text-muted-foreground">{p.proposal_id}</span>
+                    <Badge variant="outline" className={p.diff.direction === "widening" ? tone.attention : tone.success}>
+                      {p.diff.direction === "widening" ? "Widens" : "Narrows"}
+                    </Badge>
+                    {p.state === "pending_approvals" && (
+                      <Badge variant="outline" className={tone.attention}>
+                        {signed} of {quorum} admin signatures
+                      </Badge>
+                    )}
+                    {due !== null && (
+                      <Badge variant="outline" className={due > now ? tone.attention : tone.success}>
+                        {due > now ? `Activates in ${span(due - now)}` : "Due: ready to activate"}
+                      </Badge>
+                    )}
+                  </div>
+                  {due !== null && (
+                    <p className="text-xs text-muted-foreground">
+                      Quorum signed; the widening delay ends {time(due)}. Until an admin activates it, the signers keep
+                      epoch {current?.config_epoch}.
+                      {changes.data && !consoleApproved(p.proposal_id) && (
+                        <>
+                          {" "}It was signed through the custody API, not approved in this console, so activate it there
+                          after the delay: <span className="font-mono">POST /v1/configuration-proposals/{p.proposal_id}/activate</span>.
+                        </>
+                      )}
+                    </p>
+                  )}
+                  <CustodyProposalDetails proposalId={p.proposal_id} refreshKey={refresh} />
+                  <div className="flex flex-wrap gap-2">
+                    {p.state === "pending_approvals" && mayRequest && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={action.busy}
+                        onClick={() =>
+                          void action.run(async () => {
+                            await custodyRequest(`configuration-proposals/${encodeURIComponent(p.proposal_id)}/reopen`, { method: "POST" });
+                            return `Signer trust epoch ${epoch} is waiting for a second admin at Team & access → Pending changes.`;
+                          })
+                        }
+                      >
+                        Open for approval
+                      </Button>
+                    )}
+                    {due !== null && mayActivate && consoleApproved(p.proposal_id) && (
+                      <Button
+                        size="sm"
+                        disabled={action.busy || due > now}
+                        onClick={() =>
+                          void action.run(async () => {
+                            try {
+                              await custodyRequest(`configuration-proposals/${encodeURIComponent(p.proposal_id)}/activate`, { method: "POST" });
+                            } finally {
+                              reload();
+                            }
+                            return `Signer trust epoch ${epoch} is in force.`;
+                          })
+                        }
+                      >
+                        Activate
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {action.status}
+      </CardContent>
+    </Card>
+  );
+}
+
 function SignerRosterCard() {
   const roster = useCustodyGet<SignerRoster>("signers");
   return (
@@ -3173,6 +3383,10 @@ const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart
  */
 function ApiCredentialsCard({ principal }: { principal: Principal }) {
   const rows = useCustodyGet<CredentialView[]>("api-credentials");
+  // A custody proposal whose console approval is still open needs no reopen.
+  const changes = useConsole<AdminChange[]>("admin-changes", can(principal, "admin.read"));
+  const stalled = (id: string | null) =>
+    id !== null && !!changes.data && !changes.data.some((c) => c.action.kind === "custody" && c.action.proposal_id === id && c.status === "pending");
   const custody = useCustody(principal, {});
   const action = useAction();
   const author = can(principal, "config.request") && principal.vaults.includes("*");
@@ -3192,11 +3406,11 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
       try {
         await custodyRequest("api-credentials/proposals", { method: "POST", body: pending.body });
       } catch (e) {
-        // No reply or a server failure leaves the outcome unknown; a 4xx
-        // refusal means no proposal holds this token's hash.
-        // Only a reply that says no is a refusal; an unreadable success
-        // (outcome unknown) may have created the proposal, so the token stays.
-        const refused = e instanceof CustodyRequestError && !e.outcomeUnknown && e.status !== null && e.status >= 400 && e.status < 500;
+        // No reply, a server failure or an unreadable success leaves the
+        // outcome unknown, so the token stays; only a 4xx reply says no.
+        // (`outcomeUnknown` is set on every failed POST, so it cannot tell
+        // a refusal from a lost reply here.)
+        const refused = e instanceof CustodyRequestError && e.status !== null && e.status >= 400 && e.status < 500;
         // A refused retry says nothing about the first attempt, which may
         // have created the proposal: the token stays until that is known.
         setIssued({ ...pending, status: refused && pending.status !== "uncertain" ? "refused" : "uncertain" });
@@ -3252,7 +3466,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                     {/* The custody proposal stays pending after its console
                         change expired or was rejected; this opens a new
                         console quorum for it (an open one is reused). */}
-                    {author && reopenable(c) && (
+                    {author && stalled(reopenable(c)) && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         Not on Pending changes because its approval expired or was rejected?
                         <Button
@@ -3263,6 +3477,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                             void action.run(async () => {
                               await custodyRequest(`configuration-proposals/${encodeURIComponent(reopenable(c)!)}/reopen`, { method: "POST" });
                               rows.reload();
+                              changes.reload();
                               return `${c.state === "active" ? "Revocation" : "Enrollment"} of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
                             })
                           }
@@ -3313,7 +3528,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                 service cannot show it again. It authenticates only after two admins approve and the delay passes.
               </p>
               {issued.status === "sending" && <p>Sending the proposal…</p>}
-              {issued.status === "refused" && <p>The custody service refused this proposal, so the token will never authenticate. Discard it.</p>}
+              {issued.status === "refused" && <p>This proposal was refused, so the token will never authenticate. Discard it.</p>}
               {issued.status === "uncertain" && (
                 <p>
                   The custody service did not confirm this proposal, so it may or may not exist. Retry sends this same
