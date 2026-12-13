@@ -512,14 +512,18 @@ impl Stack {
                 };
                 // A refused open changes no floor, so the next candidate
                 // is tried from the same ledger state; the first error
-                // stands when none is the one this signer holds.
+                // stands when none is the one this signer holds. Besides a
+                // pair the ledger refuses (RecoveryRequired), a pair whose
+                // enrollment lacks its configuration's quorum
+                // (InvalidSignature) is a mixed checkpoint: a stop between
+                // saving the configuration and the enrollment it needs.
                 let mut opened = open(&roots.trust_config, &base_enrollment);
                 let candidates = std::iter::once(&roots.trust_config)
                     .chain(&other_trust)
                     .flat_map(|c| std::iter::once(&base_enrollment).chain(&other_enrollments).map(move |e| (c, e)))
                     .skip(1);
                 for (c, e) in candidates {
-                    if !matches!(&opened, Err(e) if e.code == ErrorCode::RecoveryRequired) {
+                    if !matches!(&opened, Err(e) if matches!(e.code, ErrorCode::RecoveryRequired | ErrorCode::InvalidSignature)) {
                         break;
                     }
                     if let Ok(s) = open(c, e) {

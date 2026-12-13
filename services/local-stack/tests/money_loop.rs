@@ -2004,3 +2004,66 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/below-threshold/submit", &console, None).await).unwrap();
     verify_native(&signed, "solana");
 }
+
+/// Codex finding on PR #113: a stop after saving a higher-quorum signer
+/// trust configuration but before saving the re-signed enrollment it needs
+/// leaves `signer-enrollment.json` with an enrollment that lacks the new
+/// quorum. The signers still reopen with the pair they hold, taken from
+/// the recorded hand-offs.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop mixed_checkpoint`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_checkpoint_reopens_with_the_enrollment_the_signers_hold() {
+    let install = Installation::new();
+    let first_enrollment = fs::read(install.state.join("signer-enrollment.json")).unwrap();
+    let s = Server::start(&install, false).await;
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let outsider = (CredentialId::unchecked("outside-admin"), SigningKey::from_bytes(&[12; 32]));
+    let approve = |proposal: Value, outside: bool| {
+        let (s, admin, outsider) = (&s, admin.clone(), outsider.clone());
+        async move {
+            let id = proposal["proposal_id"].as_str().unwrap().to_string();
+            let mut last = proposal.clone();
+            // The outside administrator first: the local ones may already
+            // make up the authority's quorum.
+            if outside {
+                let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+                let signature = CredentialSignature {
+                    credential_id: outsider.0.clone(),
+                    signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(ed25519_dalek::Signer::sign(&outsider.1, &hash.0).to_bytes().to_vec()) },
+                };
+                last = s.ok("POST", &format!("/v1/configuration-proposals/{id}/approvals"), &admin, Some(serde_json::to_value(signature).unwrap())).await;
+            }
+            for c in ["local-admin-1", "local-admin-2"] {
+                last = s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": c }))).await;
+            }
+            assert!(last["state"]["active"].is_object(), "{last}");
+        }
+    };
+    let in_force = || async { serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap() };
+    // A fourth signer administrator, so the policy and the enrollment can
+    // carry three signer signatures, then a quorum of three.
+    let mut joined = in_force().await.successor().unwrap();
+    joined.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, false).await;
+    let mut policy = s.ok("GET", "/local/v1/catalog", &reader, None).await["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, true).await;
+    approve(s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({ "min_signatures": 3 }))).await, true).await;
+    let mut higher = in_force().await.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&higher).unwrap())).await, true).await;
+    let held = in_force().await;
+    assert_eq!(held.governance.admin_quorum, 3);
+    let resigned: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(resigned.enrollment_epoch, Epoch(2));
+
+    drop(s);
+    // The stop: the configuration was saved, the enrollment it needs was not.
+    fs::write(install.state.join("signer-enrollment.json"), &first_enrollment).unwrap();
+    let s = Server::start(&install, false).await;
+    let reopened = serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap();
+    assert_eq!(reopened, held, "the signers reopen with the configuration they hold");
+    let saved: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(saved, resigned, "and the enrollment they hold, saved again");
+}
