@@ -209,7 +209,8 @@ fn gains<T: PartialEq>(before: &[T], after: &[T]) -> bool {
 /// narrows. A changed profile (matched by `chain_profile_id`) widens when it
 /// moves to another adapter, network or binding, changes its finality
 /// commitment, accepts a new transaction version or evidence trust level,
-/// lowers its finality depth, or allows older evidence; a new display name
+/// lowers its finality depth, allows older evidence, or trusts a new or
+/// changed evidence source (dropping one narrows); a new display name
 /// does not widen. A shorter `privilege_expansion_delay_seconds` widens.
 /// Epochs, the predecessor hash and signatures are not compared.
 pub fn signer_trust_diff(before: Option<&SignerTrustConfig>, after: &SignerTrustConfig) -> ConfigDiff {
@@ -246,6 +247,7 @@ pub fn signer_trust_diff(before: Option<&SignerTrustConfig>, after: &SignerTrust
                     finality_depth: _,
                     max_evidence_age_seconds: _,
                     accepted_trust_levels: _,
+                    evidence_sources: _,
                 } = a;
                 push(&mut out, p("adapter_id"), &b.adapter_id, &a.adapter_id, true);
                 push(&mut out, p("network_id"), &b.network_id, &a.network_id, true);
@@ -262,6 +264,18 @@ pub fn signer_trust_diff(before: Option<&SignerTrustConfig>, after: &SignerTrust
                     &a.accepted_trust_levels,
                     gains(&b.accepted_trust_levels, &a.accepted_trust_levels),
                 );
+                // Each source by id: trusting a new source, or a changed key,
+                // failure domain or kind under an id, widens; dropping one narrows.
+                for src in &a.evidence_sources {
+                    let path = p(&format!("evidence_sources[{}]", src.source_id));
+                    match b.evidence_sources.iter().find(|o| o.source_id == src.source_id) {
+                        None => out.push(DiffEntry { path, before: None, after: Some(show(src)), widens: true }),
+                        Some(old) => push(&mut out, path, old, src, true),
+                    }
+                }
+                for old in b.evidence_sources.iter().filter(|o| !a.evidence_sources.iter().any(|n| n.source_id == o.source_id)) {
+                    out.push(DiffEntry { path: p(&format!("evidence_sources[{}]", old.source_id)), before: Some(show(old)), after: None, widens: false });
+                }
             }
         }
     }

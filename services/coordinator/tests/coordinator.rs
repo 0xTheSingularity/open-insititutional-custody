@@ -543,7 +543,9 @@ fn xrpl_frost_2_of_3_end_to_end_through_the_coordinator() {
     let mut nodes = Vec::new();
     for (p, provider) in ids.iter().zip(&providers) {
         let mut roots = world.trust_roots(vec![profile.clone()]);
-        roots.accepted_verifier_builds.insert(profile.adapter_id.clone(), vec![adapter.manifest().verifier_build_hash]);
+        world.resign_trust(&mut roots, |t| {
+            t.accepted_verifier_builds.insert(profile.adapter_id.clone(), [adapter.manifest().verifier_build_hash].into());
+        });
         roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
         let node = open_node(p, roots, adapter.clone(), provider.clone());
         node.signer.load_key(&key, &dkg.sealed_shares.iter().find(|(q, _)| q == p).unwrap().1).unwrap();

@@ -233,3 +233,36 @@ fn signer_trust_diff_classifies_widening_and_narrowing() {
     assert_eq!(signer_trust_diff(Some(&slow), &fast).direction, ChangeDirection::Narrowing);
     assert_eq!(diff(&|_| {}).entries, vec![], "epoch and predecessor are not compared");
 }
+
+/// Evidence sources (RFC 0001 §12.3) diff per `source_id`: trusting a new
+/// source, or a new key, failure domain or kind under an id, widens; dropping
+/// one narrows. Swapping one source for another still widens.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes evidence_sources`
+#[test]
+fn signer_trust_diff_classifies_evidence_sources() {
+    let source = |id: &str, key: u8| EnrolledEvidenceSource {
+        source_id: EvidenceSourceId::unchecked(id),
+        failure_domain: format!("{id}-operator"),
+        kind: EvidenceSourceKind::ValidatingNode,
+        public_key: PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(vec![key; 32]) },
+    };
+    let world = World::new();
+    let mut before = world.trust_roots(vec![evm_profile()]).trust_config;
+    before.chain_profiles[0].evidence_sources = vec![source("node-a", 1), source("node-b", 2)];
+    let diff = |f: &dyn Fn(&mut Vec<EnrolledEvidenceSource>)| {
+        let mut after = before.successor().unwrap();
+        f(&mut after.chain_profiles[0].evidence_sources);
+        signer_trust_diff(Some(&before), &after)
+    };
+    let gained = diff(&|s| s.push(source("node-c", 3)));
+    assert_eq!(gained.direction, ChangeDirection::Widening);
+    assert_eq!((gained.entries.len(), gained.entries[0].path.as_str()), (1, "chain_profiles[evm-sepolia-v1].evidence_sources[node-c]"), "{gained:?}");
+    let lost = diff(&|s| s.retain(|x| x.source_id.as_str() != "node-b"));
+    assert_eq!(lost.direction, ChangeDirection::Narrowing);
+    assert_eq!((lost.entries.len(), lost.entries[0].after.clone()), (1, None));
+    assert_eq!(diff(&|s| s[0].public_key.bytes = Bytes(vec![9; 32])).direction, ChangeDirection::Widening, "a new key under an id");
+    assert_eq!(diff(&|s| s[0].kind = EvidenceSourceKind::Provider).direction, ChangeDirection::Widening);
+    assert_eq!(diff(&|s| s[1] = source("node-c", 3)).direction, ChangeDirection::Widening, "a swap gains a source");
+    assert_eq!(diff(&|s| s.reverse()).entries, vec![], "order alone changes nothing");
+}
