@@ -197,6 +197,22 @@ impl<S: AuthorityStore> Api<S> {
         Ok(keys)
     }
 
+    /// Whether `signatures` over `hash` carry a quorum of the signer
+    /// administrators in force and of every scheduled signer trust
+    /// configuration: signers verify policies and destinations against their
+    /// own governance (true before a configuration is installed).
+    pub(crate) fn signer_quorums_met(&self, hash: &Hash32, signatures: &[CredentialSignature]) -> OicResult<bool> {
+        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
+        let proposals = self.signer_trust_proposal_records()?;
+        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. })).filter_map(|p| match &p.change {
+            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
+            _ => None,
+        });
+        Ok(current.iter().chain(scheduled).all(|c| {
+            oic_policy_kernel::count_quorum_signatures(&hash.0, signatures, &c.governance.admin_keys) >= usize::from(c.governance.admin_quorum)
+        }))
+    }
+
     /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
     /// signer administrators in force, and of every scheduled signer trust
     /// configuration, signed it: the signers would refuse it, or later put

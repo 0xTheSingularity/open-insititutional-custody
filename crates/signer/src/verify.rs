@@ -62,9 +62,9 @@ impl Signer {
     ///
     /// `authority` is the D1 authority key to check against: the one in
     /// force when a session opens, the one the session recorded afterwards.
-    pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, authority: &D1Authority, want: &ReceiptBinding<'_>, now: UnixSeconds) -> OicResult<()> {
+    /// `roots` is the caller's trust snapshot (for the clock-skew bound).
+    pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, authority: &D1Authority, want: &ReceiptBinding<'_>, now: UnixSeconds, roots: &TrustRoots) -> OicResult<()> {
         let rb = &r.body;
-        let roots = self.roots();
         ensure(r.authority_key_id == authority.key_id, || {
             OicError::invalid_signature(format!("receipt issued by authority key {} which is not the enrolled authority key", r.authority_key_id))
         })?;
@@ -126,7 +126,10 @@ impl Signer {
         }
         let roots = self.roots();
         let authority = D1Authority { key_id: roots.governance().authority_key_id.clone(), pubkey: roots.governance().authority_pubkey };
-        let v = self.verify_body(&env.body, m, now, &roots.governance().approvers, |derived| {
+        // One snapshot for the whole verification: the authority key, the
+        // approvers and every policy, destination and profile check come
+        // from the same configuration even if a trust change activates now.
+        let v = self.verify_body(&env.body, m, now, &roots, &roots.governance().approvers, |derived| {
             let b = &env.body;
             self.check_receipt(
                 &env.authorization_state_receipt,
@@ -145,6 +148,7 @@ impl Signer {
                     claims_hash: derived.claims_hash,
                 },
                 now,
+                &roots,
             )
         })?;
         Ok((v, authority))
@@ -155,6 +159,7 @@ impl Signer {
         b: &AuthorizationEnvelopeBody,
         m: &SigningMaterials,
         now: UnixSeconds,
+        roots: &TrustRoots,
         enrolled: &[oic_approval_verifier::ApproverCredential],
         check_reservation: impl FnOnce(&ReservationCommitment<'_>) -> OicResult<()>,
     ) -> OicResult<VerifiedEnvelope> {
@@ -200,9 +205,8 @@ impl Signer {
         ensure(validators.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
 
         // ---- 1 to 7. The checks an independent verifier also runs -------------
-        let roots = self.roots();
         let Derived { verified, decision, approvers, intent_hash: ih } =
-            derive((&id.institution_id, &id.environment_id), &roots, &self.adapters, b, m, now, enrolled)?;
+            derive((&id.institution_id, &id.environment_id), roots, &self.adapters, b, m, now, enrolled)?;
         let rule_id = match &decision {
             Decision::Allow { rule_id } => rule_id.clone(),
             Decision::RequireApprovals { required, satisfied, .. } => {

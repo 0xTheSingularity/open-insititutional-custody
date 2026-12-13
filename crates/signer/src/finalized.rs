@@ -98,7 +98,7 @@ impl Signer {
         let result = (|| {
             self.check_finalized_log(log, now)?;
             let approvers = log.approvers();
-            self.verify_body(body, materials, now, &approvers, |_| log.authorize(body).map(|_| ()))
+            self.verify_body(body, materials, now, &self.roots(), &approvers, |_| log.authorize(body).map(|_| ()))
         })();
         self.emit(vec![match &result {
             Ok(verified) => {

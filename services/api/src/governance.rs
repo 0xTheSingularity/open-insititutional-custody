@@ -628,10 +628,10 @@ impl<S: AuthorityStore> Api<S> {
         self.authorize_proposal(principal, &old, Scope::Administer)?;
         let admin_keys = match &old.change {
             ConfigurationChange::SignerTrust { config } => self.signer_trust_admin_keys(config)?,
-            // Signers check an enrollment against their own administrators
-            // (`check_signer_quorums_for`), so theirs count too; the
-            // authority's quorum is still counted over its own keys alone.
-            ConfigurationChange::Asset { .. } => {
+            // Signers check enrollments, policies and destinations against
+            // their own administrators, so theirs count too; the authority's
+            // quorum is still counted over its own keys alone.
+            ConfigurationChange::Asset { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
                 let mut keys = self.coordinator.authority().config().admin_keys.clone();
                 for k in self.signer_admin_keys()? {
                     if !keys.contains(&k) {
@@ -705,6 +705,13 @@ impl<S: AuthorityStore> Api<S> {
                     return self.advance_signer_trust(proposal.clone(), config, now);
                 }
                 if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
+                    return Ok(proposal);
+                }
+                // Signers verify policies and destinations against their own
+                // governance: keep collecting until that quorum is met too.
+                if matches!(proposal.change, ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. })
+                    && !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)?
+                {
                     return Ok(proposal);
                 }
                 match &proposal.change {

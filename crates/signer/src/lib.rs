@@ -1374,6 +1374,7 @@ impl Signer {
                     claims_hash: reserved.claims_hash,
                 },
                 now,
+                &self.roots(),
             )?;
             if release_receipt.body.freeze_epoch != reserved.freeze_epoch {
                 return Err(OicError::new(ErrorCode::Frozen, "freeze epoch changed between reservation and release"));

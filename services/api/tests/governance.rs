@@ -994,6 +994,39 @@ async fn signer_admin_cosigns_an_enrollment() {
     assert_eq!(state(&three), "active", "{three}");
 }
 
+/// Codex finding on PR #113: after signer governance rotates in an
+/// administrator the authority does not know, a policy proposal accepts that
+/// administrator's signature and stays pending until the signers' quorum is
+/// met as well as the authority's, so the policy it activates is one the
+/// signers accept.
+///
+/// Verify: `cargo test -p oic-service-api --test governance policy_waits_for_the_signer`
+#[tokio::test]
+async fn policy_waits_for_the_signer_quorum() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let outsider = (CredentialId::unchecked("signer-admin-4"), SigningKey::from_bytes(&[64; 32]));
+    // The signers' administrators: admin-1 and signer-admin-4, quorum 2.
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.governance.admin_keys = vec![(world.admins[0].0.clone(), world.admins[0].1.verifying_key()), (outsider.0.clone(), outsider.1.verifying_key())];
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &[world.admins[0].clone(), outsider.clone()]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+
+    let next = policy(2, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
+    let (status, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&next).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, two) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "the authority's quorum alone is not the signers': {two}");
+    let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+    let approvals = format!("/v1/configuration-proposals/{}/approvals", proposal["proposal_id"].as_str().unwrap());
+    let (status, done) = call(&app, "POST", &approvals, "admin", Some(serde_json::to_value(sign(&outsider.1, &outsider.0, &hash)).unwrap())).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
+    let active = world.authority.active_policy().unwrap().unwrap();
+    oic_policy_kernel::verify_policy_admin_signatures(&active, &genesis.governance.admin_keys, genesis.governance.admin_quorum)
+        .expect("the signers accept the policy the API activated");
+}
+
 /// A proposal whose configuration went in force but whose state write was
 /// lost completes as active on the next approval, rather than being
 /// rejected as out of order.
