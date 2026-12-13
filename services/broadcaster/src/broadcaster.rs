@@ -200,7 +200,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// a family already included or resolved, is added to `superseded`.
     /// `poll` then watches every candidate and `resolve_unknown` accounts
     /// for it, so a released bump is never left untracked. Broadcast it
-    /// with [`Self::rebroadcast`] (once), or let the original confirm.
+    /// with [`Self::rebroadcast`] (once), or let the original confirm. The
+    /// raw bytes carry no cancellation label, so after a cancel request
+    /// `rebroadcast` refuses an adopted cancellation: hand it over with
+    /// [`Self::submit_cancellation`], which labels it and sends it. Test:
+    /// `tests/evm.rs::recovered_cancellation_is_sent_by_submit_cancellation`.
     /// Adopting it again returns the record unchanged, so it is never
     /// broadcast twice. Refusals: `NotFound` when the authority lists no
     /// possibly issued candidate with that id and revision;
@@ -347,8 +351,10 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                 }
                 // A retry of the same bytes is still a new broadcast: after
                 // request_cancel it is refused like rebroadcast, unless the
-                // bytes are the cancellation itself.
-                if existing.cancel_requested_at.is_some() && !existing.current_is_cancellation() {
+                // bytes are the cancellation itself. `submit_cancellation`
+                // labels them here, which a cancellation adopted through
+                // `register_possibly_issued` (raw bytes, no label) needs.
+                if existing.cancel_requested_at.is_some() && !cancellation && !existing.current_is_cancellation() {
                     return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not broadcast again"));
                 }
                 existing

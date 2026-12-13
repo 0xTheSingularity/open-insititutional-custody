@@ -608,6 +608,33 @@ fn cancellation_invalidates_the_transfer_and_charges_only_its_fee() {
     assert_eq!(f.sim.balance(&DEST), 0, "the payee was not paid");
 }
 
+/// Codex finding on PR #106: a cancellation released by the authority but
+/// not recorded before a crash is adopted like any released sibling,
+/// without its cancellation identity. Rebroadcast still refuses it after
+/// the cancel request; the verified `submit_cancellation` of the same bytes
+/// establishes the identity and sends it, once.
+#[test]
+fn recovered_cancellation_is_sent_by_submit_cancellation() {
+    let f = fixture();
+    let b = broadcaster(&f, Arc::new(EvmSimulatorClient::new(f.sim.clone())), Arc::new(MemorySubmissionStore::new()));
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+    b.request_cancel(&fam).unwrap();
+    let (cand2, ver2, _) = cancellation(&f);
+    let adopted = b.register_possibly_issued(&fam, &cand2, &ver2.signed, &profile).unwrap();
+    assert_eq!(adopted.candidate.candidate_id, cand2.candidate_id);
+    assert!(adopted.attempts.is_empty() && !adopted.current_is_cancellation());
+    assert_eq!(b.rebroadcast(&fam).unwrap_err().code, ErrorCode::Conflict, "unlabelled bytes are not sent after the cancel request");
+    let rec = b.submit_cancellation(&fam, &cand2, &ver2, &profile).unwrap();
+    assert!(rec.current_is_cancellation());
+    assert_eq!(rec.attempts.len(), 1);
+    assert_eq!(b.submit(&fam, &cand2, &ver2, &profile).unwrap().attempts.len(), 2, "a retry of the labelled cancellation is sent");
+    f.sim.mine_blocks(3).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(f.sim.balance(&DEST), 0, "the payee was not paid");
+}
+
 #[test]
 fn cancellation_that_loses_the_race_leaves_the_transfer_settled() {
     let f = fixture();
