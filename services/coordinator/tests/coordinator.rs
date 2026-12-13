@@ -1438,6 +1438,8 @@ fn an_unreachable_signer_is_named_unresponsive_and_the_retry_signs_without_it() 
     let retry = job(&world, c, &pol, &intent, "cand-retry", 1, next);
     assert_eq!(retry.built.candidate.operation_family_id, family);
     coord.execute(retry).unwrap();
+    // The retry did not repeat the silence, so signer-1 is back in its place.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(2)]);
 }
 
 #[test]

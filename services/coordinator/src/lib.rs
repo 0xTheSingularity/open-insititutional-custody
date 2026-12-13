@@ -560,7 +560,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         // Accusations nobody checked (an aggregator's report) are not proof:
         // they only rank the accused behind the others.
         let accused: BTreeSet<&ParticipantId> = errors().filter(|e| !e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
-        let latest_silent: BTreeSet<&ParticipantId> = transitions.iter().rev().find_map(|t| t.error.as_ref()).map(|e| e.unresponsive.iter().collect()).unwrap_or_default();
+        let latest_silent: BTreeSet<&ParticipantId> = transitions.last().and_then(|t| t.error.as_ref()).map(|e| e.unresponsive.iter().collect()).unwrap_or_default();
         let mut seen = BTreeSet::new();
         let (users, validators): (Vec<&ParticipantId>, Vec<&ParticipantId>) = candidates.iter().filter(|p| seen.insert(*p)).partition(|p| oic_crypto_provider::is_user_participant(p));
         let usable = |p: &&ParticipantId| key.participants.contains(p) && !culprits.contains(*p);
