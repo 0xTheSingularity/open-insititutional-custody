@@ -1224,7 +1224,7 @@ impl Harness {
                         || (event.body.action == "signer.session_aborted"
                             && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))
                         || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))
-                        || (event.body.action == "signer.misbehaving_participant" && event.body.detail.starts_with("culprits=signer-"))),
+                        || (event.body.action == "signer.misbehaving_participant" && event.body.detail.starts_with("culprits=[\"signer-"))),
                     "{:?}",
                     report.audit.iter().map(|event| (&event.body.action, &event.body.detail)).collect::<Vec<_>>()
                 );
@@ -1399,7 +1399,7 @@ fn a05_a_bad_share_over_real_processes_names_its_sender_and_is_journaled() {
     };
     let events = blamed(&reports[0]);
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].detail, format!("culprits={}", pid(2)));
+    assert_eq!(events[0].detail, format!("culprits=[\"{}\"] relayed_by={}", pid(2), node_id(GATEWAY)));
     assert_eq!(events[0].object_commitments["session"], sha256(session.as_str().as_bytes()));
     assert!(blamed(&reports[1]).is_empty() && blamed(&reports[2]).is_empty());
 }

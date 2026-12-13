@@ -888,7 +888,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let (aggregator_id, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
         let signature = match aggregator.aggregate(session_id, &shares) {
             Ok(sig) => sig,
-            Err(e) if e.code == ErrorCode::MisbehavingParticipant => {
+            // A signer whose own journal failed answers RecoveryRequired but keeps
+            // the culprits it found; the cleanup below must still run.
+            Err(e) if e.code == ErrorCode::MisbehavingParticipant || !e.culprits.is_empty() => {
                 return Err(self.identifiable_abort(envelope, endpoints, aggregator_id, &shares, attribution, e));
             }
             Err(e) => return Err(e),
@@ -963,6 +965,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             notes.insert(0, how);
         } else {
             notes.push(how);
+        }
+        if reported.code != ErrorCode::MisbehavingParticipant {
+            notes.push(format!("the aggregator answered {:?} with its findings", reported.code));
         }
         OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")))
     }
