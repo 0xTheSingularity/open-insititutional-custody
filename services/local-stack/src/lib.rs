@@ -75,6 +75,44 @@ use storage::*;
 const SIGNER_TRUST_FILE: &str = "signer-trust.json";
 /// The material enrollment the signers last put in force.
 const SIGNER_ENROLLMENT_FILE: &str = "signer-enrollment.json";
+/// Every material enrollment handed to the signers that some signer may
+/// hold in force beyond [`SIGNER_ENROLLMENT_FILE`]: written before the
+/// hand-off, pruned once every signer holds a newer one (the one in force
+/// stays, so a lost save of the checkpoint is recovered from it).
+const ENROLLMENT_HANDOFFS_FILE: &str = "signer-enrollment-handoffs.json";
+/// Serializes writes of [`ENROLLMENT_HANDOFFS_FILE`].
+static ENROLLMENT_HANDOFFS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The enrollments in `state`'s [`ENROLLMENT_HANDOFFS_FILE`].
+fn enrollment_handoffs(state: &Path) -> OicResult<Vec<MaterialEnrollment>> {
+    let path = state.join(ENROLLMENT_HANDOFFS_FILE);
+    if path.exists() { read(&path) } else { Ok(Vec::new()) }
+}
+
+/// Durably record `enrollment` in [`ENROLLMENT_HANDOFFS_FILE`] before a
+/// signer is handed it, so a stop after the signer puts it in force, before
+/// [`SIGNER_ENROLLMENT_FILE`] holds it, still opens that signer with it.
+pub(crate) fn record_enrollment_handoff(state: &Path, enrollment: &MaterialEnrollment) -> OicResult<()> {
+    let _serial = ENROLLMENT_HANDOFFS.lock().map_err(|_| OicError::internal("enrollment hand-off lock poisoned"))?;
+    let mut handed = enrollment_handoffs(state)?;
+    if !handed.contains(enrollment) {
+        handed.push(enrollment.clone());
+        replace(&state.join(ENROLLMENT_HANDOFFS_FILE), &handed)?;
+    }
+    Ok(())
+}
+
+/// Drop recorded hand-offs older than `held`, the oldest enrollment epoch
+/// any signer holds in force.
+fn prune_enrollment_handoffs(state: &Path, held: Epoch) -> OicResult<()> {
+    let _serial = ENROLLMENT_HANDOFFS.lock().map_err(|_| OicError::internal("enrollment hand-off lock poisoned"))?;
+    let handed = enrollment_handoffs(state)?;
+    let kept: Vec<MaterialEnrollment> = handed.iter().filter(|e| e.enrollment_epoch >= held).cloned().collect();
+    if kept.len() != handed.len() {
+        replace(&state.join(ENROLLMENT_HANDOFFS_FILE), &kept)?;
+    }
+    Ok(())
+}
 
 /// Profile label reported by the catalog and the binary; every surface
 /// states it.
@@ -327,6 +365,7 @@ impl Stack {
         let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() { Some(read(&signer_trust_file)?) } else { None };
         let signer_enrollment_file = state.join(SIGNER_ENROLLMENT_FILE);
         let signer_enrollment_saved: Option<MaterialEnrollment> = if signer_enrollment_file.exists() { Some(read(&signer_enrollment_file)?) } else { None };
+        let base_enrollment = signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone());
         let roots = TrustRoots {
             trust_config: match (&signer_trust_saved, &p.trust_config) {
                 // The configuration the signers last put in force: they
@@ -344,7 +383,7 @@ impl Stack {
             // The enrollment the signers last put in force, else (an install
             // before they kept one) the newest; `sync_signer_trust` hands
             // them a newer one through their delayed change path.
-            enrolled_materials: Some(signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone())),
+            enrolled_materials: Some(base_enrollment.clone()),
             max_clock_skew_seconds: 30,
         };
         // Every configuration the API handed the signers after the saved
@@ -358,6 +397,12 @@ impl Stack {
             .filter(|c| c.config_epoch > roots.trust_config.config_epoch)
             .collect();
         later_trust.sort_by_key(|c| c.config_epoch);
+        // The same for material enrollments: every one handed to the
+        // signers since the saved one, oldest first.
+        let mut later_enrollments: Vec<MaterialEnrollment> =
+            enrollment_handoffs(state)?.into_iter().filter(|e| e.enrollment_epoch > base_enrollment.enrollment_epoch).collect();
+        later_enrollments.sort_by_key(|e| e.enrollment_epoch);
+        later_enrollments.dedup();
         let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
@@ -431,14 +476,14 @@ impl Stack {
                     }),
                 )?);
                 let generations = Arc::new(FileGenerationStore::new(state.join(format!("generation-{i}.json"))));
-                let open = |trust_config: &oic_signer::SignerTrustConfig| {
+                let open = |trust_config: &oic_signer::SignerTrustConfig, enrollment: &MaterialEnrollment| {
                     Signer::open(
                         SignerIdentity {
                             participant_id: participant.clone(),
                             institution_id: inst(),
                             environment_id: environment_id.clone(),
                         },
-                        TrustRoots { trust_config: trust_config.clone(), ..roots.clone() },
+                        TrustRoots { trust_config: trust_config.clone(), enrolled_materials: Some(enrollment.clone()), ..roots.clone() },
                         BTreeMap::from([(p.profiles[key_index].adapter_id.clone(), adapter_list[key_index].clone())]),
                         provider.clone(),
                         ledger.clone(),
@@ -448,12 +493,16 @@ impl Stack {
                 // A refused open changes no floor, so the next candidate
                 // is tried from the same ledger state; the first error
                 // stands when none is the one this signer holds.
-                let mut opened = open(&roots.trust_config);
-                for c in &later_trust {
+                let mut opened = open(&roots.trust_config, &base_enrollment);
+                let candidates = std::iter::once(&roots.trust_config)
+                    .chain(&later_trust)
+                    .flat_map(|c| std::iter::once(&base_enrollment).chain(&later_enrollments).map(move |e| (c, e)))
+                    .skip(1);
+                for (c, e) in candidates {
                     if !matches!(&opened, Err(e) if e.code == ErrorCode::RecoveryRequired) {
                         break;
                     }
-                    if let Ok(s) = open(c) {
+                    if let Ok(s) = open(c, e) {
                         opened = Ok(s);
                     }
                 }
@@ -747,6 +796,12 @@ impl Stack {
                 }
             }
         };
+        let state = self.signer_enrollment_file.parent().ok_or_else(|| OicError::internal("state directory"))?;
+        if let Some(e) = &enrollment {
+            if self.signers.iter().any(|s| s.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch)) {
+                record_enrollment_handoff(state, e)?;
+            }
+        }
         for signer in &self.signers {
             if let Some(e) = &enrollment {
                 if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
@@ -779,6 +834,9 @@ impl Stack {
                 replace(&self.signer_enrollment_file, &in_force)?;
                 *enrollment_saved = Some(in_force);
             }
+        }
+        if let Some(held) = self.signers.iter().filter_map(|s| s.material_enrollment().map(|e| e.enrollment_epoch)).min() {
+            prune_enrollment_handoffs(state, held)?;
         }
         first_error.map_or(Ok(()), Err)
     }

@@ -201,6 +201,7 @@ impl LocalUsers {
         next.administrative_signatures = admins.sign_all(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
         self.store.advance_signed_material_enrollment(&next)?;
         replace(&self.state.join(ENROLLMENT_FILE), &next)?;
+        crate::record_enrollment_handoff(&self.state, &next)?;
         // The install's trust sets no expansion delay, so each signer puts
         // the wider enrollment in force at once.
         let now = oic_authorization_state::Clock::now(&oic_authorization_state::SystemClock);

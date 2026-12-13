@@ -1313,6 +1313,7 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     use oic_service_api::{EnrolledUser, PasskeyRegistration, UserNetwork};
     let install = Installation::new();
     let s = Server::start(&install, false).await;
+    let first_enrollment = fs::read(install.state.join("signer-enrollment.json")).unwrap();
     // Every user step below runs with the console's bearer only.
     let console = install.token("console");
     let handoff: Value = serde_json::from_slice(&fs::read(install.handoff.join("console.json")).unwrap()).unwrap();
@@ -1403,8 +1404,11 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let settled = s.control(&install, "solana", "user-pay-1-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 1_234_567);
 
-    // After a restart every signer reloads the user key and the enrollment.
+    // After a restart every signer reloads the user key and the enrollment,
+    // even after a stop before the stack saved the enrollment the signers
+    // put in force (Codex finding on PR #113): the saved one is the first.
     drop(s);
+    fs::write(install.state.join("signer-enrollment.json"), first_enrollment).unwrap();
     let s = Server::start(&install, false).await;
     let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &install.token("reader"), None).await).unwrap();
     assert_eq!(live.view.address_key, enrolled.view.address_key);
