@@ -138,7 +138,10 @@ fn setup(delay: u64) -> (World, EvmChain, tempfile::TempDir, Arc<Api<InMemoryAut
     let evm = evm_chain(&world);
     let mut p = policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]);
     p.privilege_expansion_delay_seconds = delay;
-    world.authority.set_policy(&world.sign_policy(p)).unwrap();
+    // Every administrator signs, so a signer quorum of three accepts it.
+    let h = oic_policy_kernel::policy_hash(&p).unwrap();
+    p.administrative_signatures = world.admins.iter().map(|(id, key)| sign(key, id, &h)).collect();
+    world.authority.set_policy(&p).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let api = api(&world, &evm.chain, &dir.path().join("api.sqlite"));
     let app = router(api.clone());
@@ -1213,8 +1216,16 @@ async fn enrollment_resign_prepares_a_higher_quorum() {
     assert_eq!(status, StatusCode::FORBIDDEN, "the enrollment carries only two: {refused}");
 
     assert_eq!(call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 0 }))).await.0, StatusCode::BAD_REQUEST);
+    // CodeRabbit finding on PR #113: a request for two, then for three,
+    // over the same content are two proposals; a repeat returns the first.
+    let (status, lower) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{lower}");
     let (status, resign) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 3 }))).await;
     assert_eq!(status, StatusCode::OK, "{resign}");
+    assert_eq!(resign["signed_hash"], lower["signed_hash"]);
+    assert_ne!(resign["proposal_id"], lower["proposal_id"]);
+    let (_, repeat) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(repeat["proposal_id"], resign["proposal_id"]);
     admin_approves(&app, &world, &resign, 0).await;
     let (_, two) = admin_approves(&app, &world, &resign, 1).await;
     assert_eq!(state(&two), "pending_approvals", "asked for three: {two}");
@@ -1224,6 +1235,48 @@ async fn enrollment_resign_prepares_a_higher_quorum() {
     assert_eq!((enrolled.enrollment_epoch, enrolled.administrative_signatures.len()), (Epoch(2), 3));
     assert_eq!(enrolled.assets, two_signed.assets, "nothing else changed");
 
+    let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+}
+
+/// CodeRabbit findings on PR #113: signers check the active policy against
+/// the governance they hold, so a quorum the active policy lacks is refused
+/// until a policy with more signatures is in force; and a signer
+/// administrator id the authority holds under another key is refused.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_needs`
+#[tokio::test]
+async fn signer_trust_needs_the_active_policy_quorum_and_the_authority_keys() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    let mut clash = genesis.clone();
+    clash.governance.admin_keys[2].1 = SigningKey::from_bytes(&[99; 32]).verifying_key();
+    let clash = oic_signer::sign_signer_trust_config(clash, &world.admins[..2]).unwrap();
+    assert_eq!(api.install_signer_trust(&clash).unwrap_err().code, ErrorCode::InvalidRequest);
+    api.install_signer_trust(&genesis).unwrap();
+
+    let two_signed = |epoch: u64| {
+        let mut p = world.authority.active_policy().unwrap().unwrap();
+        p.policy_epoch = Epoch(epoch);
+        p.administrative_signatures.clear();
+        p
+    };
+    let (_, p) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(two_signed(2)).unwrap())).await;
+    admin_approves(&app, &world, &p, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &p, 1).await.1), "active");
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the active policy carries only two: {refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("policy"), "{refused}");
+
+    // A policy all three signed goes in force (an API proposal goes in
+    // force at the authority's quorum of two; PR #117 adds re-signing).
+    let mut three = two_signed(3);
+    let h = oic_policy_kernel::policy_hash(&three).unwrap();
+    three.administrative_signatures = world.admins.iter().map(|(id, key)| sign(key, id, &h)).collect();
+    world.authority.set_policy(&three).unwrap();
     let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
 }

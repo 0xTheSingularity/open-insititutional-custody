@@ -75,6 +75,7 @@ impl<S: AuthorityStore> Api<S> {
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
         let authority = self.coordinator.authority().config();
         verify_signer_trust_config(config, &authority.institution_id, &authority.environment_id)?;
+        self.check_admin_ids(config)?;
         let _serial = crate::governance::GOVERNANCE_WRITES.lock();
         loop {
             match self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)? {
@@ -151,6 +152,7 @@ impl<S: AuthorityStore> Api<S> {
         check_signer_trust_shape(&config, &authority.institution_id, &authority.environment_id)?;
         let current = self.current_signer_trust()?;
         check_signer_trust_order(&current, &config)?;
+        self.check_admin_ids(&config)?;
         self.check_enrollment_under(&config)?;
         let diff = signer_trust_diff(Some(&current), &config);
         let hash = signer_trust_hash(&config)?;
@@ -166,15 +168,40 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Refuse (`InvalidSignature`) governance under which the installed
-    /// material enrollment lacks an administrative quorum; else a guard that
+    /// material enrollment or the active policy lacks an administrative
+    /// quorum: signers check both against the governance they hold, so they
+    /// would refuse every envelope under it. (A scheduled policy is checked
+    /// again when it falls due.) Else a guard that
     /// the enrollment checked is still the one stored, for the write that
-    /// relies on the check.
+    /// relies on the check (proposal steps hold `GOVERNANCE_WRITES`, so no
+    /// policy goes in force meanwhile). Other errors, such as a storage
+    /// failure, are returned as they are.
     fn check_enrollment_under(&self, config: &SignerTrustConfig) -> OicResult<Guard> {
+        let (keys, quorum) = (&config.governance.admin_keys, config.governance.admin_quorum);
+        if let Some(policy) = self.coordinator.authority().active_policy()? {
+            oic_policy_kernel::verify_policy_admin_signatures(&policy, keys, quorum).map_err(|e| {
+                OicError::invalid_signature(format!("policy epoch {} lacks this governance's administrative quorum; sign a policy with more administrators first: {}", policy.policy_epoch.0, e.detail))
+            })?;
+        }
         let enrollment = self.store.material_enrollment()?;
         if let Some(e) = &enrollment {
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &config.governance.admin_keys, config.governance.admin_quorum)?;
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(e, keys, quorum)?;
         }
         Guard::new(ENROLLMENT.0, ENROLLMENT.1, enrollment.as_ref())
+    }
+
+    /// Refuse (`InvalidRequest`) governance naming an administrator
+    /// credential id the authority holds under another key, or the reverse:
+    /// a policy or destination needs both quorums, and one credential's
+    /// single signature cannot verify under both keys.
+    fn check_admin_ids(&self, config: &SignerTrustConfig) -> OicResult<()> {
+        let authority = self.coordinator.authority().config();
+        for (id, key) in &config.governance.admin_keys {
+            if authority.admin_keys.iter().any(|(a, k)| a == id && k != key) {
+                return Err(OicError::invalid_request(format!("administrator {id} is the authority's under another key; use another credential id")));
+            }
+        }
+        Ok(())
     }
 
     /// The administrators of the signer governance in force and of every
@@ -263,7 +290,8 @@ impl<S: AuthorityStore> Api<S> {
         // checked against this configuration again.
         let enrollment = match self.check_enrollment_under(&signed) {
             Ok(guard) => guard,
-            Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+            Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+            Err(e) => return Err(e),
         };
         let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &scheduled);
         let guards = [Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, Some(&current))?, enrollment];
@@ -314,7 +342,8 @@ impl<S: AuthorityStore> Api<S> {
         }
         let enrollment = match self.check_enrollment_under(&signed) {
             Ok(guard) => guard,
-            Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+            Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+            Err(e) => return Err(e),
         };
         let settled = ConfigurationProposal { state: active, ..proposal.clone() };
         // The enrollment checked is part of the transaction too, and so is

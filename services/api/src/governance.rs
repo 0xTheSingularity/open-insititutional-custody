@@ -236,7 +236,7 @@ fn destination_record_id(id: &DestinationId, version: u32) -> String {
     format!("{id}#{version:010}")
 }
 
-fn proposal_id_for(hash: &Hash32) -> String {
+pub(crate) fn proposal_id_for(hash: &Hash32) -> String {
     format!("cfg-{}", &hash.to_hex()[..32])
 }
 
@@ -599,8 +599,14 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     pub(crate) fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
+        self.new_proposal_with_id(principal, proposal_id_for(&signed_hash), change, signed_hash, diff)
+    }
+
+    /// [`Self::new_proposal`] under `proposal_id`, for a change whose
+    /// `signed_hash` alone does not name it, such as a re-signing.
+    pub(crate) fn new_proposal_with_id(&self, principal: &ApiCredential, proposal_id: String, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
         let proposal = ConfigurationProposal {
-            proposal_id: proposal_id_for(&signed_hash),
+            proposal_id,
             change,
             signed_hash,
             diff,
@@ -770,7 +776,13 @@ impl<S: AuthorityStore> Api<S> {
                         // for those quorums too.
                         let mut signed = enrollment.clone();
                         signed.administrative_signatures = proposal.signatures.clone();
-                        matches!(self.store.check_signer_quorums_for(&signed), Err(e) if e.code == ErrorCode::InvalidSignature)
+                        // A storage error is returned, never taken as
+                        // a met quorum.
+                        match self.store.check_signer_quorums_for(&signed) {
+                            Ok(_) => false,
+                            Err(e) if e.code == ErrorCode::InvalidSignature => true,
+                            Err(e) => return Err(e),
+                        }
                     } =>
                     {
                         return Ok(proposal);
@@ -778,6 +790,10 @@ impl<S: AuthorityStore> Api<S> {
                     _ => {
                         let delay = authority.active_policy()?.map_or(0, |p| p.privilege_expansion_delay_seconds);
                         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
+                            // Persists the proposal itself, with the enrollment.
+                            if let ConfigurationChange::Enrollment { enrollment, .. } = &proposal.change {
+                                return self.activate_enrollment(proposal.clone(), enrollment, now);
+                            }
                             self.apply(&proposal, now)?
                         } else {
                             ProposalState::Scheduled { activates_at: UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?) }
@@ -859,7 +875,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
-            ConfigurationChange::Enrollment { enrollment, .. } => return self.activate_enrollment(proposal, enrollment, now),
+            ConfigurationChange::Enrollment { .. } => return Err(OicError::internal("enrollment re-signings are put in force by activate_enrollment")),
             ConfigurationChange::SignerTrust { .. } => return Err(OicError::internal("signer trust proposals are put in force by apply_signer_trust")),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();

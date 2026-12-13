@@ -18,6 +18,7 @@
 
 use crate::*;
 use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
+use oic_canonical_encoding::domain_hash;
 use oic_policy_kernel::{asset_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
 pub use oic_service_chain_rpc::tokens::{TokenDirectory, TokenFacts};
 
@@ -263,39 +264,54 @@ impl<S: AuthorityStore> Api<S> {
             widens: false,
         }]);
         let hash = material_enrollment_hash(&next)?;
-        self.new_proposal(principal, ConfigurationChange::Enrollment { enrollment: next, min_signatures: request.min_signatures }, hash, diff)
+        // The hash names only the content, so the id also names the
+        // requirement: a request asking for more signatures is its own
+        // proposal, and an exact repeat returns the first.
+        let round = domain_hash(domains::CONFIG_PROPOSAL, &("enrollment-resign", &hash, request.min_signatures))?;
+        self.new_proposal_with_id(principal, crate::governance::proposal_id_for(&round), ConfigurationChange::Enrollment { enrollment: next, min_signatures: request.min_signatures }, hash, diff)
     }
 
-    /// Put a re-signed enrollment in force: in one store transaction, guarded
-    /// as an asset activation is, it replaces the enrollment it was built on.
-    /// A repeat after a lost acknowledgement finds it in force and completes;
-    /// one built on an enrollment that has since moved is rejected.
-    pub(crate) fn activate_enrollment(&self, proposal: &ConfigurationProposal, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+    /// Put a re-signed enrollment in force and persist its proposal as
+    /// `Active` in one store transaction, guarded as an asset activation is:
+    /// a stop between the two can never leave the enrollment in force with
+    /// its proposal pending. A repeat after a lost acknowledgement finds it
+    /// in force and completes; one built on an enrollment that has since
+    /// moved is rejected.
+    pub(crate) fn activate_enrollment(&self, proposal: ConfigurationProposal, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
+        let active = ConfigurationProposal { state: ProposalState::Active { at: now, commit_sequence: None }, ..proposal.clone() };
         loop {
             let current = self.material_enrollment()?;
             if current == signed {
-                break;
+                return self.settle(proposal, active.state);
             }
             let mut base = current.clone();
             base.enrollment_epoch = enrollment.enrollment_epoch;
             base.administrative_signatures.clear();
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || base != *enrollment {
-                return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0) });
+                let reason = format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0);
+                return self.settle(proposal, ProposalState::Rejected { reason });
             }
             let guards = match self.store.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
-                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
+                Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),
             };
-            match self.store.replace_record_and_update_others((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), &guards, |_: MaterialEnrollment| None) {
-                Ok(()) => break,
-                Err(e) if e.code == ErrorCode::Conflict => continue,
+            let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &active);
+            match self.store.replace_two(swap, (ENROLLMENT.0, ENROLLMENT.1, &current, &signed), &guards, |_: ConfigurationProposal| None) {
+                Ok(()) => return Ok(active),
+                // The proposal or the enrollment moved: decide again from
+                // what is stored now.
+                Err(e) if e.code == ErrorCode::Conflict => {
+                    let stored: ConfigurationProposal = self.store.record("proposal", &proposal.proposal_id)?.ok_or_else(|| OicError::internal("enrollment proposal vanished"))?;
+                    if stored != proposal {
+                        return Ok(stored);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(ProposalState::Active { at: now, commit_sequence: None })
     }
 
     /// Install the deployment's admin-signed material enrollment, the one its
