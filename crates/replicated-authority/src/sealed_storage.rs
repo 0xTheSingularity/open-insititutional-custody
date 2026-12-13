@@ -344,6 +344,11 @@ struct State {
     /// slot may hold its only durable version, so it is rewritten only
     /// after a sync clears this set.
     unsynced: BTreeSet<u64>,
+    /// The blob may extend past `physical` with bytes a failed write or
+    /// resize, or a crash, left behind (possibly a complete authenticated
+    /// slot of an incomplete pair). They are cut off before the blob grows
+    /// or a resize returns, so they never become readable.
+    dirty: bool,
 }
 
 struct Chunk {
@@ -373,7 +378,7 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
             purpose: format!("OIC/AT_REST/d2-storage/v1/{partition}/{name}").into(),
             partition: partition.into(),
             name: name.into(),
-            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeSet::new() })),
+            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeSet::new(), dirty: false })),
         };
         let present = blob.read_physical(0, physical.min(HEADER) as usize).await?;
         if present != BLOB_HEADER[..] {
@@ -396,6 +401,13 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         // slot of the version before them.
         blob.inner.sync().await?;
         let mut state = blob.state.lock().await;
+        // Only whole pairs count; a trailing partial pair is an interrupted
+        // extension whose bytes are cut off before the blob grows.
+        let whole = HEADER + (physical - HEADER) / PAIR * PAIR;
+        if whole != physical {
+            state.physical = whole;
+            state.dirty = true;
+        }
         let mut index = (physical - HEADER) / PAIR;
         while index > 0 {
             index -= 1;
@@ -410,6 +422,16 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
 
     fn corrupt(&self, detail: &str) -> Error {
         Error::BlobCorrupt(self.partition.to_string(), self.name.to_string(), detail.to_string())
+    }
+
+    /// Cut off bytes a failed write or resize, or a crash, may have left
+    /// past the recorded physical end.
+    async fn settle(&self, state: &mut State) -> Result<(), Error> {
+        if state.dirty {
+            self.inner.resize(state.physical).await?;
+            state.dirty = false;
+        }
+        Ok(())
     }
 
     async fn read_physical(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
@@ -498,8 +520,12 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         if start + PAIR > state.physical {
             let mut whole = vec![0u8; PAIR as usize];
             whole[slot as usize * SLOT..(slot as usize + 1) * SLOT].copy_from_slice(&bytes);
+            self.settle(state).await?;
+            // A failed extension may land part of the pair past `physical`.
+            state.dirty = true;
             self.inner.write_at(start, IoBufs::from(whole), WriteOptions::default()).await?;
             state.physical = start + PAIR;
+            state.dirty = false;
         } else {
             self.inner.write_at(start + slot as u64 * SLOT as u64, IoBufs::from(bytes), WriteOptions::default()).await?;
         }
@@ -622,12 +648,22 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         let physical = HEADER + chunks * PAIR;
         // Compared with the physical length itself, not with a shrink of the
         // reported length: a failed append can leave authenticated pairs past
-        // it, and a resize must remove them too.
+        // it, and a resize must remove them too. Bytes past the recorded end
+        // are cut off first, so growing never brings them back.
+        self.settle(&mut state).await?;
         if state.physical != physical {
-            self.inner.resize(physical).await?;
+            state.dirty = true;
+            let resized = self.inner.resize(physical).await;
+            if resized.is_err() && physical > state.physical {
+                return resized;
+            }
+            // A shrink that failed may have cut the blob anywhere above
+            // `physical`: report no more than it, and cut again later.
             state.physical = physical;
             state.unsynced.retain(|&index| index < chunks);
             state.logical = state.logical.min(len);
+            resized?;
+            state.dirty = false;
         }
         if let Some((index, current)) = tail {
             let needed = (len - index * CHUNK as u64) as usize;
@@ -1320,6 +1356,42 @@ mod tests {
             drop(blob);
             let blob = open(&context, &key, b"u", armed).await;
             assert_eq!(blob.state.lock().await.logical, 0);
+        });
+    }
+
+    /// Codex review on PR #105: bytes a failed extension left past the
+    /// recorded end (here a complete authenticated slot of an incomplete
+    /// pair), in this handle or found at open after a crash, are cut off
+    /// before the blob grows, so a grown blob reads zeros there.
+    #[test]
+    fn a_failed_extension_never_becomes_readable_when_the_blob_grows() {
+        deterministic::Runner::default().start(|context| async move {
+            let key = AtRestKey::from_bytes([9; 32]);
+            let sealed = sealed_context(&context, key.clone()).await;
+            let secret = vec![0x42u8; 64];
+
+            // In one handle: the first pair's write lands only slot 0.
+            drop(sealed.open("p", b"v").await.unwrap());
+            let (inner, physical) = context.open("p", b"v").await.unwrap();
+            let armed = Arc::new(AtomicUsize::new(1));
+            let blob = SealedBlob::open(Tearing { inner, armed }, physical, key.clone(), "p", b"v", true).await.unwrap();
+            assert!(blob.write_at(0, secret.clone(), WriteOptions::default()).await.is_err());
+            blob.resize(0).await.unwrap();
+            blob.resize(2 * CHUNK as u64).await.unwrap();
+            assert_eq!(read(&blob, 0, 2 * CHUNK).await, vec![0; 2 * CHUNK], "a discarded chunk became readable");
+
+            // At open: a crash left slot 0 of an incomplete first pair.
+            let (blob, _) = sealed.open("p", b"w").await.unwrap();
+            blob.write_at(0, secret.clone(), WriteOptions::SYNC).await.unwrap();
+            drop(blob);
+            let (inner, _) = context.open("p", b"w").await.unwrap();
+            inner.resize(HEADER + SLOT as u64).await.unwrap();
+            inner.sync().await.unwrap();
+            drop(inner);
+            let (blob, len) = sealed.open("p", b"w").await.unwrap();
+            assert_eq!(len, 0);
+            blob.resize(2 * CHUNK as u64).await.unwrap();
+            assert_eq!(read(&blob, 0, 2 * CHUNK).await, vec![0; 2 * CHUNK], "a discarded chunk became readable");
         });
     }
 
