@@ -984,6 +984,62 @@ fn frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure() {
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "released: the exposure stays outstanding");
 }
 
+/// Aggregator whose own audit journal failed: it answers `RecoveryRequired`
+/// but keeps the culprits it found.
+struct JournalFails(Arc<dyn SignerEndpoint>, ParticipantId);
+
+impl SignerEndpoint for JournalFails {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+        self.0.open_session(e, m, now)
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        self.0.release(s, r, now)
+    }
+    fn aggregate(&self, _: &SigningSessionId, _: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        Err(OicError::new(ErrorCode::RecoveryRequired, "journal failed").with_culprits([self.1.clone()]))
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+#[test]
+fn an_aggregator_whose_journal_failed_still_has_every_session_aborted_and_the_culprits_recorded() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-journal", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(JournalFails(eps[0].clone(), pid(2)));
+    let store = mem_store();
+    let coord = coordinator(&world, c, eps, store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-journal", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+    assert_eq!(e.culprits, vec![pid(2)]);
+    let (state, recorded, session) = recorded_abort(&store, &family);
+    assert_eq!(state, LifecycleState::IssuanceUnknown);
+    assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+    assert_eq!(recorded.culprits, vec![pid(2)]);
+    for n in &c.nodes {
+        assert!(n.aborted(&session), "{} aborted the session", n.id);
+    }
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "released: the exposure stays outstanding");
+}
+
 /// signer-2 re-signs its own partial signature `sigma + 1` with its identity key.
 fn cggmp_cheat(session: &SigningSessionId, share: &Bytes) -> Bytes {
     use oic_crypto_provider_cggmp24_secp256k1::wire;
