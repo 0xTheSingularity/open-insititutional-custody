@@ -429,3 +429,61 @@ fn governance_diff_classifies_widening_and_narrowing() {
     assert!(!widens(&|g| g.approvers.clear()));
     assert!(widens(&|g| g.approvers[0].role = ApprovalRole::SecurityApprover));
 }
+
+/// Every diff entry administrators approve is readable: ids, hex keys and
+/// snake_case names, never Rust `Debug` output such as `FieldElement51(..)`.
+#[test]
+fn every_signer_trust_diff_entry_is_readable() {
+    let world = World::new();
+    let before = world.trust_roots(vec![evm_profile()]).trust_config;
+    let mut after = before.successor().unwrap();
+    let other = ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key();
+    let g = &mut after.governance;
+    g.admin_keys.push((CredentialId::unchecked("admin-new"), other));
+    g.admin_keys.remove(0);
+    g.admin_quorum = 1;
+    g.authority_pubkey = other;
+    g.authority_key_id = KeyId::unchecked("authority-key-2");
+    g.approvers[0].role = ApprovalRole::SecurityApprover;
+    g.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("passkey"),
+        person_id: CredentialId::unchecked("person-p"),
+        verifying_key: oic_policy_kernel::ApproverKey::WebAuthn {
+            public_key_sec1: Bytes(vec![2; 33]),
+            rp_id: "custody.example".into(),
+            allowed_origins: vec!["https://custody.example".into()],
+            backup_eligible: false,
+            aaguid: None,
+        },
+        role: ApprovalRole::TreasuryApprover,
+    });
+    after.accepted_verifier_builds.entry(AdapterId::unchecked("evm")).or_default().insert(Hash32([4; 32]));
+    let mut changed = after.chain_profiles[0].clone();
+    changed.network_binding = Bytes(vec![1, 2]);
+    changed.display_name = "renamed".into();
+    changed.accepted_versions.push("legacy".into());
+    changed.finality_depth += 1;
+    changed.accepted_trust_levels.push(EvidenceTrustLevel::SingleProvider);
+    after.chain_profiles = vec![changed, sol_profile()];
+    after.privilege_expansion_delay_seconds += 1;
+
+    let diff = signer_trust_diff(Some(&before), &after);
+    let values: Vec<&String> = diff.entries.iter().flat_map(|e| e.before.iter().chain(e.after.iter())).collect();
+    assert!(values.len() > 12, "{diff:?}");
+    for v in &values {
+        assert!(!v.contains(['{', '(']) && !v.contains("Bytes") && !v.contains("Key"), "Debug output in a diff: {v}");
+    }
+    let hex = |k: &ed25519_dalek::VerifyingKey| k.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let entry = |path: &str| diff.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no {path} in {diff:?}"));
+    assert_eq!(entry("governance.admin_keys[admin-new]").after, Some(hex(&other)));
+    assert_eq!(entry("governance.authority_pubkey").after, Some(hex(&other)));
+    assert_eq!(entry("governance.authority_key_id").after.as_deref(), Some("authority-key-2"));
+    assert_eq!(
+        entry("governance.approvers[passkey]").after.as_deref(),
+        Some(format!("credential passkey role=treasury_approver person=person-p key=webauthn es256 {} rp_id=custody.example origins=[https://custody.example] backup_eligible=false aaguid=none", "02".repeat(33)).as_str())
+    );
+    let p = |f: &str| format!("chain_profiles[{}].{f}", before.chain_profiles[0].chain_profile_id);
+    assert_eq!(entry(&p("network_binding")).after.as_deref(), Some("0102"));
+    assert_eq!(entry(&p("display_name")).after.as_deref(), Some("renamed"));
+    assert!(entry(&p("accepted_trust_levels")).after.as_deref().unwrap().contains("single_provider"));
+}

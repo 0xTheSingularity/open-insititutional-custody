@@ -49,7 +49,6 @@ use oic_domain_types::*;
 use oic_policy_kernel::count_quorum_signatures;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Debug;
 
 /// Who a signer takes administrative acts, receipts and approvals from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,11 +271,109 @@ pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &Signer
     Ok(())
 }
 
-fn show<T: Debug>(v: &T) -> String {
-    format!("{v:?}")
+/// How a diff shows a value to the administrators who approve it: ids and
+/// numbers as written, keys and byte strings as lowercase hex, enums by
+/// their snake_case API name (an exhaustive match, so a new variant must be
+/// named here). Never Rust `Debug` output.
+trait Readable {
+    fn readable(&self) -> String;
 }
 
-fn push<T: Debug + PartialEq>(out: &mut Vec<DiffEntry>, path: String, before: &T, after: &T, widens: bool) {
+macro_rules! readable_display {
+    ($($t:ty),*) => {$(impl Readable for $t {
+        fn readable(&self) -> String {
+            self.to_string()
+        }
+    })*};
+}
+readable_display!(String, u8, u64, AdapterId, NetworkId, KeyId, CredentialId);
+
+impl Readable for Bytes {
+    fn readable(&self) -> String {
+        self.to_hex()
+    }
+}
+
+impl Readable for VerifyingKey {
+    fn readable(&self) -> String {
+        hex_key(self)
+    }
+}
+
+impl Readable for EvidenceTrustLevel {
+    fn readable(&self) -> String {
+        match self {
+            EvidenceTrustLevel::ValidatingNode => "validating_node",
+            EvidenceTrustLevel::TrustedProviderCrossChecked => "trusted_provider_cross_checked",
+            EvidenceTrustLevel::SingleProvider => "single_provider",
+            EvidenceTrustLevel::DevelopmentSimulator => "development_simulator",
+        }
+        .into()
+    }
+}
+
+impl Readable for ApprovalRole {
+    fn readable(&self) -> String {
+        match self {
+            ApprovalRole::TreasuryApprover => "treasury_approver",
+            ApprovalRole::SecurityApprover => "security_approver",
+            ApprovalRole::Administrator => "administrator",
+            ApprovalRole::Automated => "automated",
+        }
+        .into()
+    }
+}
+
+impl<T: Readable> Readable for Vec<T> {
+    fn readable(&self) -> String {
+        format!("[{}]", self.iter().map(Readable::readable).collect::<Vec<_>>().join(", "))
+    }
+}
+
+impl Readable for ApproverCredential {
+    fn readable(&self) -> String {
+        let key = match &self.verifying_key {
+            oic_policy_kernel::ApproverKey::Ed25519(k) => format!("ed25519 {}", hex_key(k)),
+            oic_policy_kernel::ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, backup_eligible, aaguid } => format!(
+                "webauthn es256 {} rp_id={rp_id} origins={} backup_eligible={backup_eligible} aaguid={}",
+                public_key_sec1.to_hex(),
+                allowed_origins.readable(),
+                aaguid.as_ref().map_or_else(|| "none".to_string(), Bytes::to_hex),
+            ),
+        };
+        format!("credential {} role={} person={} key={key}", self.credential_id, self.role.readable(), self.person_id)
+    }
+}
+
+impl Readable for ChainProfile {
+    fn readable(&self) -> String {
+        // Exhaustive, so a new profile field is shown too.
+        let ChainProfile {
+            chain_profile_id,
+            adapter_id,
+            network_id,
+            network_binding,
+            display_name,
+            accepted_versions,
+            finality_commitment,
+            finality_depth,
+            max_evidence_age_seconds,
+            accepted_trust_levels,
+        } = self;
+        format!(
+            "profile {chain_profile_id} \"{display_name}\" adapter={adapter_id} network={network_id} binding={} versions={} finality={finality_commitment} depth={finality_depth} max_evidence_age_seconds={max_evidence_age_seconds} trust_levels={}",
+            network_binding.to_hex(),
+            accepted_versions.readable(),
+            accepted_trust_levels.readable(),
+        )
+    }
+}
+
+fn show<T: Readable>(v: &T) -> String {
+    v.readable()
+}
+
+fn push<T: Readable + PartialEq>(out: &mut Vec<DiffEntry>, path: String, before: &T, after: &T, widens: bool) {
     if before != after {
         out.push(DiffEntry { path, before: Some(show(before)), after: Some(show(after)), widens });
     }
@@ -288,7 +385,7 @@ fn gains<T: PartialEq>(before: &[T], after: &[T]) -> bool {
 
 /// One entry per keyed item added (widens), changed (widens) or removed
 /// (narrows) between `before` and `after`.
-fn keyed_diff<K: Ord + std::fmt::Display, V: Debug + PartialEq>(out: &mut Vec<DiffEntry>, name: &str, before: &BTreeMap<K, V>, after: &BTreeMap<K, V>) {
+fn keyed_diff<K: Ord + std::fmt::Display, V: Readable + PartialEq>(out: &mut Vec<DiffEntry>, name: &str, before: &BTreeMap<K, V>, after: &BTreeMap<K, V>) {
     for (k, a) in after {
         match before.get(k) {
             None => out.push(DiffEntry { path: format!("{name}[{k}]"), before: None, after: Some(show(a)), widens: true }),
@@ -312,7 +409,7 @@ fn governance_diff(out: &mut Vec<DiffEntry>, before: Option<&SignerGovernance>, 
     };
     let first = before.is_none();
     let b = before.unwrap_or(&empty);
-    let admins = |g: &SignerGovernance| g.admin_keys.iter().map(|(id, k)| (id.clone(), hex_key(k))).collect::<BTreeMap<_, _>>();
+    let admins = |g: &SignerGovernance| g.admin_keys.iter().map(|(id, k)| (id.clone(), *k)).collect::<BTreeMap<_, _>>();
     keyed_diff(out, "governance.admin_keys", &admins(b), &admins(after));
     if first {
         out.push(DiffEntry { path: "governance.admin_quorum".into(), before: None, after: Some(admin_quorum.to_string()), widens: true });
@@ -320,7 +417,7 @@ fn governance_diff(out: &mut Vec<DiffEntry>, before: Option<&SignerGovernance>, 
     } else {
         push(out, "governance.admin_quorum".into(), &b.admin_quorum, admin_quorum, *admin_quorum < b.admin_quorum);
         push(out, "governance.authority_key_id".into(), &b.authority_key_id, authority_key_id, true);
-        push(out, "governance.authority_pubkey".into(), &hex_key(&b.authority_pubkey), &hex_key(authority_pubkey), true);
+        push(out, "governance.authority_pubkey".into(), &b.authority_pubkey, authority_pubkey, true);
     }
     let approver_map = |g: &SignerGovernance| g.approvers.iter().map(|a| (a.credential_id.clone(), a.clone())).collect::<BTreeMap<_, _>>();
     keyed_diff(out, "governance.approvers", &approver_map(b), &approver_map(after));

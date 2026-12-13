@@ -794,6 +794,12 @@ async fn signer_trust_proposals_carry_governance_diffs_quorum_and_delay() {
     assert_eq!(proposal["signed_hash"], serde_json::to_value(signer_trust_hash(&wider).unwrap()).unwrap());
     let paths: Vec<&str> = proposal["diff"]["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
     assert_eq!(paths, ["governance.approvers[approver-3]"]);
+    let key: String = SigningKey::from_bytes(&[63; 32]).verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        proposal["diff"]["entries"][0]["after"],
+        json!(format!("credential approver-3 role=treasury_approver person=approver-3 key=ed25519 {key}")),
+        "administrators approve readable text, not Debug output"
+    );
 
     admin_approves(&app, &world, &superseded, 0).await;
     let (_, first) = admin_approves(&app, &world, &superseded, 2).await;

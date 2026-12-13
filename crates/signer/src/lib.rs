@@ -559,7 +559,7 @@ pub(crate) struct D1Authority {
 }
 
 enum SessionAuthorization {
-    D1(Box<AuthorityReceiptBody>, D1Authority),
+    D1(Box<AuthorityReceiptBody>, Box<D1Authority>),
     D2(Box<AuthorizationEnvelopeBody>),
 }
 
@@ -1150,7 +1150,7 @@ impl Signer {
     /// payload. Returns the backend's first step (never a share).
     pub fn open_session(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
         let (v, authority) = self.verify_recorded(env, m, now)?;
-        self.open_verified_session(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), authority))
+        self.open_verified_session(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), Box::new(authority)))
     }
 
     fn open_verified_session(
