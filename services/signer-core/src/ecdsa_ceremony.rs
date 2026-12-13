@@ -218,7 +218,10 @@ impl SignerCore {
     /// after [`SignerCore::open`]. Refusals: a second call, FROST ceremonies
     /// already enabled, a signer on another backend, or another provider
     /// instance → `UnsupportedCapability`; a missing or shared directory →
-    /// `InvalidRequest`.
+    /// `InvalidRequest`; a staged refresh share in `key_store` that does not
+    /// open → `RecoveryRequired`. A staged share newer than the loaded key
+    /// goes back into the provider, which freezes per-user changes until it
+    /// is resumed or discarded.
     pub fn with_ecdsa_ceremonies(mut self, provider: Arc<Cggmp24Secp256k1Provider>, key_store: PathBuf, primes: PrimeSource) -> OicResult<Self> {
         use std::os::unix::fs::PermissionsExt;
         if self.ecdsa_ceremonies.is_some()
@@ -232,6 +235,31 @@ impl SignerCore {
         let metadata = std::fs::symlink_metadata(&key_store).map_err(|_| rejected(ErrorCode::InvalidRequest))?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(rejected(ErrorCode::InvalidRequest));
+        }
+        // A share staged by a refresh that did not install before a restart
+        // can still be installed (`resume_refresh`) or discarded: put it back
+        // in the provider, whose staged refresh freezes per-user changes, so
+        // the users it carries cannot diverge from it in between.
+        for entry in std::fs::read_dir(&key_store).map_err(|_| rejected(ErrorCode::InvalidRequest))? {
+            let dir = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.path();
+            // A `.staging-*` directory is a write that crashed before its
+            // rename: nothing can install it.
+            if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-")) {
+                std::fs::remove_dir_all(&dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                sync_dir(&key_store)?;
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(dir.join("descriptor.bin")) else { continue };
+            let stored: KeyDescriptor = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+            if dir != staged_key_dir(&key_store, &stored.key_id, stored.key_epoch) {
+                continue;
+            }
+            if self.signer.loaded_key(&stored.key_id).is_some_and(|loaded| loaded.key_epoch >= stored.key_epoch) {
+                continue;
+            }
+            let share_name = ceremony_key_paths(&key_store, &stored.key_id, stored.key_epoch).1;
+            let blob = std::fs::read(dir.join(share_name.file_name().unwrap_or_default())).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+            provider.resume_refresh(&stored, &Bytes(blob)).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
         }
         self.ecdsa_ceremonies = Some(EcdsaCeremonyKeys { provider, key_store, primes });
         Ok(self)

@@ -29,7 +29,7 @@ use oic_membership::Node;
 use oic_membership::*;
 use oic_one_time_state_ledger::{FileKeyEpochFloor, InMemoryLedger};
 use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
-use oic_service_signer_core::{ceremony_key_paths, CeremonyStatus, CoreConfig, PrimeSource, SignerCore};
+use oic_service_signer_core::{ceremony_key_paths, staged_key_dir, CeremonyStatus, CoreConfig, PrimeSource, SignerCore};
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -126,7 +126,7 @@ fn member(dir: &Path, f: &Fixture, i: usize, loaded: bool) -> Member {
     Member { provider, signer: node.signer, keys }
 }
 
-/// Three signer nodes, key committees for epochs 1 to 3 (the whole
+/// Three signer nodes, key committees for epochs 1 to 4 (the whole
 /// committee each time), and the `mpc.ceremony` channel.
 fn roster(f: &Fixture, members: &[Member]) -> (SignedRoster, AdminTrust) {
     let backend = members[0].signer.backend().clone();
@@ -189,6 +189,7 @@ fn roster(f: &Fixture, members: &[Member]) -> (SignedRoster, AdminTrust) {
             committee(1),
             committee(2),
             committee(3),
+            committee(4),
             Committee { committee_id: CommitteeId::unchecked("authority"), kind: CommitteeKind::AuthorityD1, members: vec![node_id(4)], threshold: 1 },
         ],
         channel_acl: vec![ChannelSpec { channel: 21, sender_roles: vec![Role::Signer], receiver_roles: vec![Role::Signer], max_message_size: 65536, quota: 100 }],
@@ -435,4 +436,49 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     assert!([&replacement.provider, &members[2].provider].iter().all(|p| p.network_public(&old.key_id).unwrap() == public), "the repaired share joins the same share set");
     assert!(replacement.provider.registered_users(&old.key_id).contains(&root), "the repair carried the user's records to the target");
     assert!(!signs(&replacement.provider, &members[0].provider, &repaired, "repaired-1", [3; 32]), "validators alone never sign for a key with a registered user");
+
+    // --- node-2 stages epoch 4 and restarts before installing it. ---------
+    // Its peers install as soon as its result reaches them, so the staged
+    // share is the only copy of its new share: the restarted core puts it
+    // back in the provider, freezing user changes until it is resumed.
+    let refresh4 = open(&f, "refresh-4", 4, CeremonyProcedure::Refresh);
+    cores[0].core.open_ceremony(refresh4.clone()).unwrap();
+    let parties = [&cores[0], &repaired_core, &cores[2]];
+    let staged4 = staged_key_dir(&members[2].keys, &old.key_id, Epoch(4));
+    let mut relayed = std::collections::HashSet::new();
+    for sweep in 0.. {
+        assert!(sweep < 400, "the refresh to epoch 4 did not settle on node-0 and node-1");
+        let done = |c: &Core| matches!(c.core.ceremony_status(&refresh4.ceremony_id), Ok(CeremonyStatus::Complete(_)));
+        if done(parties[0]) && done(parties[1]) {
+            break;
+        }
+        for (from, c) in parties.iter().enumerate() {
+            let mut offset = 0;
+            while let Some(m) = c.core.outbound_at(offset) {
+                offset += 1;
+                // Once node-2 staged its share, nothing more reaches it.
+                if relayed.contains(&m.frame) || (m.to == node_id(2) && staged4.exists()) {
+                    continue;
+                }
+                relayed.insert(m.frame.clone());
+                let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+                let _ = parties[to].core.deliver_ceremony(&node_id(from), &m.frame);
+            }
+        }
+    }
+    assert!(staged4.exists() && matches!(cores[2].core.ceremony_status(&refresh4.ceremony_id), Ok(CeremonyStatus::Running)), "node-2 staged epoch 4 without installing it");
+    let mut restarted = member(dir.path(), &f, 2, false);
+    restarted.keys = members[2].keys.clone();
+    let (descriptor3, share3) = ceremony_key_paths(&restarted.keys, &old.key_id, Epoch(3));
+    let epoch3: KeyDescriptor = from_canonical_bytes(&std::fs::read(descriptor3).unwrap()).unwrap();
+    restarted.signer.load_key(&epoch3, &Bytes(std::fs::read(share3).unwrap())).unwrap();
+    let restarted_core = core(dir.path(), &f, &roster, &admins, 2, &restarted, "c");
+    assert_eq!(restarted.provider.staged_refresh(&old.key_id).map(|d| d.key_epoch), Some(Epoch(4)), "the restart restored the staged refresh");
+    let other = RootId::from_canonical_address("0x0000000000000000000000000000000000000042").unwrap();
+    let late = UserShareKey::derive(old.scheme, &other, &ShareSecret::from_prf_output([6; 32])).unwrap().register(&other, &mut rand::rngs::OsRng).unwrap();
+    assert_eq!(restarted.provider.register_user(&old.key_id, &late).unwrap_err().code, ErrorCode::ResourceConflict, "user changes stay frozen while a refresh is staged");
+    let resumed = restarted_core.core.resume_refresh(&old.key_id, Epoch(4)).unwrap();
+    assert_eq!((resumed.key_epoch, &resumed.public_key), (Epoch(4), &old.public_key));
+    assert_eq!(restarted.signer.loaded_key(&user.key_id()).unwrap(), user_at(&resumed), "the resumed share carries the user to epoch 4");
+    assert_eq!(restarted.provider.network_public(&old.key_id).unwrap(), members[0].provider.network_public(&old.key_id).unwrap(), "the resumed share joins its peers' share set");
 }
