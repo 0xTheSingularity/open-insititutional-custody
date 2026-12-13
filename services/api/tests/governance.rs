@@ -724,7 +724,7 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
         recovery_profile: key.recovery_profile.clone(),
         reason: "lost disk".into(),
         replaced: Some(target),
-        key_epoch: None,
+        key_epoch: Some(key.key_epoch),
     };
     for (backend, epoch) in [("frost-ed25519", key.key_epoch), ("cggmp24-secp256k1", Epoch(key.key_epoch.0 + 1))] {
         let key = KeyDescriptor { backend_id: backend.into(), ..key.clone() };
@@ -733,8 +733,9 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // A proposal made for an earlier epoch does not open on the current one.
     let stale = RecoveryCeremony { key_epoch: Some(Epoch(key.key_epoch.0 - 1)), ..replacement.clone() };
     assert_eq!(recovery_ceremony_open("p", &key, &stale, UnixSeconds(T0)).unwrap_err().code, ErrorCode::InvalidRequest);
-    let current = RecoveryCeremony { key_epoch: Some(key.key_epoch), ..replacement.clone() };
-    assert!(recovery_ceremony_open("p", &key, &current, UnixSeconds(T0)).is_ok());
+    // Nor does one stored before proposals recorded their epoch.
+    let unbound = RecoveryCeremony { key_epoch: None, ..replacement.clone() };
+    assert_eq!(recovery_ceremony_open("p", &key, &unbound, UnixSeconds(T0)).unwrap_err().code, ErrorCode::InvalidRequest);
 
     // Adding a new participant is a reshare, which signer cores do not run.
     let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;

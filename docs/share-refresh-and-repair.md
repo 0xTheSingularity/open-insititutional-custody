@@ -306,7 +306,8 @@ under test):
   `advance_material_enrollment`); activation does not send it to them.
   Until then the key signs nothing: its old shares are gone. A recovery
   proposal records the key epoch it was computed from (`key_epoch`, set by
-  the API) and is rejected at activation once the key has moved on. Each core records the result it derived per ceremony
+  the API) and is rejected at activation once the key has moved on; one
+  stored before this field existed is rejected too. Each core records the result it derived per ceremony
   id (`ceremony_record_path`, under `<key_store>/ceremonies/`) before it
   reports it, so after the in-memory status is swept (deadline or restart)
   the core still answers `Complete` for that id while it holds that exact

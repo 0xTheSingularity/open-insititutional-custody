@@ -76,8 +76,8 @@ pub struct RecoveryCeremony {
     pub replaced: Option<ParticipantId>,
     /// The key epoch the change is computed from. Optional in a request;
     /// the API sets it to the enrolled epoch (and refuses another), so
-    /// administrators sign it, and activation is rejected once the key has
-    /// moved to another epoch.
+    /// administrators sign it. Activation is rejected once the key has
+    /// moved to another epoch, and for a stored proposal without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_epoch: Option<Epoch>,
 }
@@ -121,6 +121,17 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
     }
 }
 
+/// Refuse (`InvalidRequest`) a recovery proposal not made for `key`'s
+/// enrolled epoch, including one stored before proposals recorded their
+/// epoch: administrators approved it against a key they may never have seen.
+fn check_bound_epoch(key: &KeyDescriptor, ceremony: &RecoveryCeremony) -> OicResult<()> {
+    match ceremony.key_epoch {
+        Some(epoch) if epoch == key.key_epoch => Ok(()),
+        Some(epoch) => Err(OicError::invalid_request(format!("the proposal was made for key epoch {}, but epoch {} is enrolled now; propose again", epoch.0, key.key_epoch.0))),
+        None => Err(OicError::invalid_request("the proposal records no key epoch (it predates epoch binding); propose again")),
+    }
+}
+
 /// The ceremony an active `ceremony` proposal for `key` runs: a refresh for
 /// rotation and recovery, at the key's next epoch, or a repair of `replaced`
 /// for share replacement, at the key's current epoch for FROST (which
@@ -128,9 +139,7 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
 /// repair is a refresh the target joins). `InvalidRequest` when the proposal
 /// names no ceremony the signer cores run.
 pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: &RecoveryCeremony, now: UnixSeconds) -> OicResult<CeremonyOpen> {
-    if let Some(epoch) = ceremony.key_epoch.filter(|e| *e != key.key_epoch) {
-        return Err(OicError::invalid_request(format!("the proposal was made for key epoch {}, but epoch {} is enrolled now; propose again", epoch.0, key.key_epoch.0)));
-    }
+    check_bound_epoch(key, ceremony)?;
     let procedure = match (ceremony.kind, &ceremony.replaced) {
         (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) if ceremony.new_participants.iter().all(|p| key.participants.contains(p)) => {
             CeremonyProcedure::Refresh
@@ -1049,8 +1058,13 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::RecoveryCeremony { ceremony } => {
+                let key = self.key(&ceremony.key_id)?;
+                // Separately provisioned tooling also runs only on the epoch
+                // the administrators approved.
+                if let Err(e) = check_bound_epoch(&key, ceremony) {
+                    return Ok(ProposalState::Rejected { reason: e.detail });
+                }
                 if let Some(runner) = &self.ceremonies {
-                    let key = self.key(&ceremony.key_id)?;
                     let open = match recovery_ceremony_open(&proposal.proposal_id, &key, ceremony, now) {
                         Ok(open) => open,
                         Err(e) => return Ok(ProposalState::Rejected { reason: e.detail }),
