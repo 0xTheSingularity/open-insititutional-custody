@@ -89,6 +89,12 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
+    // A change that fell due since the last request goes in force before
+    // the catalog reports what the signers hold.
+    let stack = s.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_signer_trust()).await.unwrap_or_else(|e| Err(io(e))) {
+        eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+    }
     Ok(Json(s.catalog()?))
 }
 async fn intents(

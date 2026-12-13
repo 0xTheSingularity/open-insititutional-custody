@@ -974,6 +974,30 @@ async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
     // stack keeps beside the configuration.
     let held: MaterialEnrollment = serde_json::from_slice(&std::fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
     assert_eq!(held.enrollment_epoch, Epoch(1));
+
+    // CodeRabbit finding on PR #113: snapshots ahead of what a signer holds
+    // (another signer took the scheduled configuration and a newer
+    // enrollment, under a delay this one still waits out) do not block its
+    // restart: it reopens with the older ones it holds.
+    drop(s);
+    let enrolled = held;
+    let mut ahead: oic_signer::SignerTrustConfig = serde_json::from_value(scheduled["change"]["signer_trust"]["config"].clone()).unwrap();
+    ahead.administrative_signatures = serde_json::from_value(scheduled["signatures"].clone()).unwrap();
+    std::fs::write(install.state.join("signer-trust.json"), serde_json::to_vec(&ahead).unwrap()).unwrap();
+    let keys: Value = serde_json::from_slice(&std::fs::read(install.state.join("development-admin-keys.json")).unwrap()).unwrap();
+    let admins: Vec<(CredentialId, SigningKey)> = serde_json::from_value::<Vec<(CredentialId, [u8; 32])>>(keys["admins"].clone())
+        .unwrap()
+        .into_iter()
+        .map(|(id, seed)| (id, SigningKey::from_bytes(&seed)))
+        .collect();
+    let mut newer = enrolled.clone();
+    newer.enrollment_epoch = Epoch(2);
+    let newer = oic_policy_kernel::sign_material_enrollment(newer, &admins).unwrap();
+    std::fs::write(install.state.join("signer-enrollment.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+    let s = Server::start(&install, false).await;
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).config_epoch, Epoch(3), "the signers reopen with the configuration they hold");
+    let reopened: MaterialEnrollment = serde_json::from_slice(&std::fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(reopened, enrolled, "and the enrollment they hold, saved again");
 }
 
 /// Codex finding on PR #113: when proposal B supersedes scheduled proposal

@@ -386,23 +386,30 @@ impl Stack {
             enrolled_materials: Some(base_enrollment.clone()),
             max_clock_skew_seconds: 30,
         };
-        // Every configuration the API handed the signers after the saved
-        // one, oldest first. A stop after a signer put one in force but
-        // before `sync_signer_trust` saved it leaves the file behind that
-        // signer's ledger floor; the signer opens with the one it holds.
-        let mut later_trust: Vec<oic_signer::SignerTrustConfig> = api_store
+        // Every other configuration the signers may hold, oldest first: the
+        // provisioned one and each the API handed them. A stop after a
+        // signer put one in force but before `sync_signer_trust` saved it
+        // leaves the file behind that signer's ledger floor, and a signer
+        // that refused one the others took stays behind it; each signer
+        // opens with the one it holds.
+        let mut other_trust: Vec<oic_signer::SignerTrustConfig> = api_store
             .signer_trust_proposal_records()?
             .iter()
             .filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust)
-            .filter(|c| c.config_epoch > roots.trust_config.config_epoch)
+            .chain(p.trust_config.clone())
+            .filter(|c| *c != roots.trust_config)
             .collect();
-        later_trust.sort_by_key(|c| c.config_epoch);
-        // The same for material enrollments: every one handed to the
-        // signers since the saved one, oldest first.
-        let mut later_enrollments: Vec<MaterialEnrollment> =
-            enrollment_handoffs(state)?.into_iter().filter(|e| e.enrollment_epoch > base_enrollment.enrollment_epoch).collect();
-        later_enrollments.sort_by_key(|e| e.enrollment_epoch);
-        later_enrollments.dedup();
+        other_trust.sort_by_key(|c| c.config_epoch);
+        other_trust.dedup();
+        // The same for material enrollments: the provisioned one, the
+        // newest, and each recorded as handed to the signers.
+        let mut other_enrollments: Vec<MaterialEnrollment> = enrollment_handoffs(state)?
+            .into_iter()
+            .chain([p.material_enrollment.clone(), enrolled.clone()])
+            .filter(|e| *e != base_enrollment)
+            .collect();
+        other_enrollments.sort_by_key(|e| e.enrollment_epoch);
+        other_enrollments.dedup();
         let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
@@ -495,8 +502,8 @@ impl Stack {
                 // stands when none is the one this signer holds.
                 let mut opened = open(&roots.trust_config, &base_enrollment);
                 let candidates = std::iter::once(&roots.trust_config)
-                    .chain(&later_trust)
-                    .flat_map(|c| std::iter::once(&base_enrollment).chain(&later_enrollments).map(move |e| (c, e)))
+                    .chain(&other_trust)
+                    .flat_map(|c| std::iter::once(&base_enrollment).chain(&other_enrollments).map(move |e| (c, e)))
                     .skip(1);
                 for (c, e) in candidates {
                     if !matches!(&opened, Err(e) if e.code == ErrorCode::RecoveryRequired) {
@@ -815,10 +822,18 @@ impl Stack {
             // A schedule the API rejected (superseded, or refused against
             // a newer enrollment) must never go in force: drop it before
             // activating due changes.
+            let mut discarded = true;
             for o in signer.scheduled_trust_changes() {
                 if o.kind == oic_signer::TrustChangeKind::SignerTrust && !selected.contains(&o.hash) {
-                    note(signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this signer trust proposal").map(|_| ()));
+                    let r = signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this signer trust proposal").map(|_| ());
+                    discarded &= r.is_ok();
+                    note(r);
                 }
+            }
+            // A schedule whose discard failed is still held: nothing goes
+            // in force on this signer until the next sync discards it.
+            if !discarded {
+                continue;
             }
             note(signer.activate_due_trust_changes(now).map(|_| ()));
             // The next epoch, after one went in force above.
