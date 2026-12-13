@@ -55,7 +55,7 @@
 //! request ([`SignerEndpoint::open_user_session`]) and each core's round-1
 //! message comes back to the user; the [`Issuance`] carries a
 //! [`UserCoSign`]: the validators' identity-attested round-1 commitments and
-//! the signing package, which `CoSignRecord::verify` checks against the
+//! the signing package, which [`UserCoSign::verify`] checks against the
 //! roster's identity keys. With networked cggmp24 validators the cores
 //! exchange their own rounds over the network, and every message to or from
 //! the user is relayed by the coordinator
@@ -118,6 +118,7 @@ use oic_adapter_api::{ChainAdapter, ChainProfile, VerifiedSignedTransaction};
 use oic_authorization_state::{Authority, Clock, ReleaseRequest, ReserveRequest, SignatureObservation};
 use oic_crypto_provider::{user_key_network, user_participant_id, ProtocolStep, UserKeyId};
 use oic_crypto_provider_frost_ed25519::user_share::{CoSignRecord, USER_PROTOCOL_VERSION};
+use oic_crypto_provider_frost_secp256k1_tr::user_share::CoSignRecord as TaprootCoSignRecord;
 use oic_domain_types::*;
 use oic_policy_kernel::{policy_hash, Decision};
 use oic_service_authority_rpc::AuthorityEndpoint;
@@ -194,17 +195,40 @@ pub struct Issuance {
 
 /// Who co-signed one super wallet user session (not audited; never use
 /// with real funds): the validators' identity-attested round-1 commitments
-/// and the FROST signing package that produced the signature.
+/// and the FROST signing package that produced the signature, in the
+/// suite the user key signs with.
 ///
-/// Use: `record.verify(&identities, &signing_package)` with the roster's
-/// validator identity keys returns the validators that took part and fails
-/// if any attestation, commitment or package participant does not match.
+/// Use: `co_sign.verify(&identities)` with the roster's validator identity
+/// keys returns the validators that took part and fails if any attestation,
+/// commitment or package participant does not match.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct UserCoSign {
-    /// The validators' identity-attested round-1 commitments.
-    pub record: CoSignRecord,
-    /// The serialized FROST signing package the signature was produced from.
-    pub signing_package: Bytes,
+pub enum UserCoSign {
+    /// FROST Ed25519 (`frost-ed25519`) user key.
+    Ed25519 {
+        /// The validators' identity-attested round-1 commitments.
+        record: CoSignRecord,
+        /// The serialized FROST signing package the signature was produced from.
+        signing_package: Bytes,
+    },
+    /// FROST BIP-340 Taproot (`frost-secp256k1-tr`) user key.
+    Taproot {
+        /// The validators' identity-attested round-1 commitments.
+        record: TaprootCoSignRecord,
+        /// The serialized FROST signing package the signature was produced from.
+        signing_package: Bytes,
+    },
+}
+
+impl UserCoSign {
+    /// Check every attestation against `identities` (participant → Ed25519
+    /// identity public key) and the signing package; return the validators
+    /// that co-signed.
+    pub fn verify(&self, identities: &BTreeMap<ParticipantId, [u8; 32]>) -> OicResult<Vec<ParticipantId>> {
+        match self {
+            UserCoSign::Ed25519 { record, signing_package } => record.verify(identities, signing_package),
+            UserCoSign::Taproot { record, signing_package } => record.verify(identities, signing_package),
+        }
+    }
 }
 
 /// Existing in-process authority API, preserved for API/broadcaster callers.
@@ -287,13 +311,20 @@ fn co_sign(
     network: &KeyId,
     party: &oic_crypto_provider::UserParty,
     payload: &NativeSigningPayload,
+    backend_id: &str,
     round1: &Round1,
     round2: &[Delivery],
 ) -> OicResult<UserCoSign> {
     let messages: Vec<_> = round1.values().flatten().cloned().collect();
-    let record = CoSignRecord::collect(session_id, network, party, payload.message_or_digest.as_slice(), &messages)?;
+    let message = payload.message_or_digest.as_slice();
     let signing_package = round2.first().map(|d| d.message.payload.clone()).ok_or_else(|| OicError::internal("the driver built no signing package"))?;
-    Ok(UserCoSign { record, signing_package })
+    match backend_id {
+        oic_crypto_provider_frost_ed25519::BACKEND_ID => Ok(UserCoSign::Ed25519 { record: CoSignRecord::collect(session_id, network, party, message, &messages)?, signing_package }),
+        oic_crypto_provider_frost_secp256k1_tr::suite::BACKEND_ID => {
+            Ok(UserCoSign::Taproot { record: TaprootCoSignRecord::collect(session_id, network, party, message, &messages)?, signing_package })
+        }
+        other => Err(OicError::internal(format!("no co-sign record for backend {other}"))),
+    }
 }
 
 fn exposure_limits(rule: &PolicyRule, claims: &ResourceClaims) -> Vec<(AssetId, ExposureLimit)> {
@@ -718,8 +749,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         // The co-sign record reads FROST round-1 commitments; a cggmp24
         // user session has none (its round messages are identity-signed).
         let co_sign = match &user {
-            Some((network, party)) if materials.key.backend_id == oic_crypto_provider_frost_ed25519::BACKEND_ID => {
-                Some(co_sign(session_id, network, party, payload, &round1, &round2)?)
+            Some((network, party)) if materials.key.backend_id != oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID => {
+                Some(co_sign(session_id, network, party, payload, &materials.key.backend_id, &round1, &round2)?)
             }
             _ => None,
         };
@@ -855,7 +886,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::internal("the user party answered the signing package before release"));
             }
         }
-        co_sign(session_id, network, party, ctx.payload, &round1, &round2)
+        co_sign(session_id, network, party, ctx.payload, &materials.key.backend_id, &round1, &round2)
     }
 
     /// A cggmp24 user session whose validators are networked cores: the

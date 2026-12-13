@@ -1324,7 +1324,8 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     assert_eq!(live.validator_identities, user_network.validator_identities);
     let issued = pay_from_user_wallet(&install, &s, &wallet, device(live.view.clone()), "user-pay-1").await;
     verify_native(&issued, "solana");
-    assert_eq!(issued.issuance.as_ref().unwrap().co_sign.as_ref().expect("co-sign record").record.entries.len(), 2);
+    let co_sign = &issued.issuance.as_ref().unwrap().co_sign;
+    assert!(matches!(co_sign, Some(oic_service_coordinator::UserCoSign::Ed25519 { record, .. }) if record.entries.len() == 2), "{co_sign:?}");
     s.control(&install, "solana", "user-pay-1-final", "advance", None).await;
     let settled = s.control(&install, "solana", "user-pay-1-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 1_234_567);

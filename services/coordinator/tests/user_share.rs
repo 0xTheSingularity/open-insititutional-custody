@@ -301,7 +301,7 @@ fn ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process() {
     assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
 
     let co_sign = issuance.co_sign.expect("a user session carries its co-sign record");
-    let named = co_sign.record.verify(&identities(&uc.providers), &co_sign.signing_package).unwrap();
+    let named = co_sign.verify(&identities(&uc.providers)).unwrap();
     assert_eq!(named, chosen.iter().map(|n| pid(*n)).collect::<Vec<_>>());
     for n in &uc.chain.nodes {
         assert_eq!(n.shares_produced(), usize::from(chosen.iter().any(|c| pid(*c) == n.id)), "{}", n.id);

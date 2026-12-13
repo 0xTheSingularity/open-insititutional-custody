@@ -93,6 +93,8 @@ struct UserChain {
     network: KeyDescriptor,
     view: UserKeyView,
     roots: TrustRoots,
+    /// Each validator's Ed25519 identity key, which attests its user-session commitments.
+    identities: BTreeMap<ParticipantId, [u8; 32]>,
 }
 
 fn user_chain(world: &World, utxos: &[u64]) -> UserChain {
@@ -174,7 +176,8 @@ fn user_chain(world: &World, utxos: &[u64]) -> UserChain {
             }
         }
     }
-    UserChain { chain, sim, network: dkg.descriptor, view, roots }
+    let identities = providers.iter().map(|p| (p.participant().clone(), p.identity_public_key().unwrap())).collect();
+    UserChain { chain, sim, network: dkg.descriptor, view, roots, identities }
 }
 
 fn coordinator_with_user(world: &World, uc: &UserChain, store: Arc<InMemoryOperationStore>) -> Coordinator<InMemoryAuthorityStore> {
@@ -227,6 +230,11 @@ fn user_plus_two_of_three_validators_spend_a_p2tr_output_through_the_coordinator
         let under = |x_only: &[u8]| k256::schnorr::VerifyingKey::from_bytes(x_only).unwrap().verify_raw(&digest, &sig).is_ok();
         assert!(under(uc.view.address_public_key().bytes.as_slice()), "signed under the user's output key");
         assert!(!under(uc.network.public_key.bytes.as_slice()), "not under the network key");
+        let co_sign = issuance.co_sign.as_ref().expect("a Taproot user session carries its co-sign record");
+        assert!(matches!(co_sign, UserCoSign::Taproot { .. }), "{co_sign:?}");
+        let mut expected: Vec<ParticipantId> = chosen.iter().map(|n| pid(*n)).collect();
+        expected.sort();
+        assert_eq!(co_sign.verify(&uc.identities).unwrap(), expected, "{chosen:?}");
 
         uc.sim.submit(signed).unwrap();
         uc.sim.mine().unwrap();
