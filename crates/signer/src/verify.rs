@@ -1,7 +1,7 @@
 //! Envelope verification (`Signer::verify_envelope`), in the binding order
 //! documented on [`crate::Signer::verify_envelope`]. Every check fails closed.
 
-use crate::{envelope_body_hash, public_key_hash, Signer, SigningMaterials, TrustRoots, VerifiedEnvelope};
+use crate::{envelope_body_hash, public_key_hash, D1Authority, Signer, SigningMaterials, TrustRoots, VerifiedEnvelope};
 use oic_adapter_api::{check_evidence_scope, decoded_operation_hash, evidence_hash, AuthorizationTarget, ChainAdapter, ChainProfile, VerifyContext};
 use oic_approval_verifier::verify_grants;
 use oic_authorization_state::{claims_hash, reservation_id_for, verify_receipt, ReceiptExpectation};
@@ -59,10 +59,13 @@ impl Signer {
     /// and session binding, candidate, policy epoch, institution/environment,
     /// reservation identity, and validity window (with bounded clock skew on
     /// `issued_at` only; expiry is never extended).
-    pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, want: &ReceiptBinding<'_>, now: UnixSeconds) -> OicResult<()> {
+    ///
+    /// `authority` is the D1 authority key to check against: the one in
+    /// force when a session opens, the one the session recorded afterwards.
+    /// `roots` is the caller's trust snapshot (for the clock-skew bound).
+    pub(crate) fn check_receipt(&self, r: &AuthorityReceipt, authority: &D1Authority, want: &ReceiptBinding<'_>, now: UnixSeconds, roots: &TrustRoots) -> OicResult<()> {
         let rb = &r.body;
-        let roots = self.roots();
-        ensure(r.authority_key_id == roots.authority_key_id, || {
+        ensure(r.authority_key_id == authority.key_id, || {
             OicError::invalid_signature(format!("receipt issued by authority key {} which is not the enrolled authority key", r.authority_key_id))
         })?;
         // A receipt over a different envelope body is a signature that does not
@@ -81,7 +84,7 @@ impl Signer {
         };
         verify_receipt(
             r,
-            &roots.authority_pubkey,
+            &authority.pubkey,
             &ReceiptExpectation {
                 kind: want.kind,
                 envelope_body_hash: want.envelope_body_hash,
@@ -115,15 +118,22 @@ impl Signer {
         Ok(())
     }
 
-    pub(crate) fn verify_inner(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<VerifiedEnvelope> {
+    /// Verify `env` against the trust in force; also returns the D1
+    /// authority key its Reserved receipt was checked against.
+    pub(crate) fn verify_inner(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<(VerifiedEnvelope, D1Authority)> {
         if self.finalized.is_some() {
             return Err(OicError::new(ErrorCode::SessionRejected, "D2 signer requires locally finalized authorization, not a D1 receipt"));
         }
         let roots = self.roots();
-        self.verify_body(&env.body, m, now, &roots.approvers, |derived| {
+        let authority = D1Authority { key_id: roots.governance().authority_key_id.clone(), pubkey: roots.governance().authority_pubkey };
+        // One snapshot for the whole verification: the authority key, the
+        // approvers and every policy, destination and profile check come
+        // from the same configuration even if a trust change activates now.
+        let v = self.verify_body(&env.body, m, now, &roots, &roots.governance().approvers, |derived| {
             let b = &env.body;
             self.check_receipt(
                 &env.authorization_state_receipt,
+                &authority,
                 &ReceiptBinding {
                     kind: ReceiptKind::Reserved,
                     envelope_body_hash: derived.envelope_body_hash,
@@ -138,8 +148,10 @@ impl Signer {
                     claims_hash: derived.claims_hash,
                 },
                 now,
+                &roots,
             )
-        })
+        })?;
+        Ok((v, authority))
     }
 
     pub(crate) fn verify_body(
@@ -147,6 +159,7 @@ impl Signer {
         b: &AuthorizationEnvelopeBody,
         m: &SigningMaterials,
         now: UnixSeconds,
+        roots: &TrustRoots,
         enrolled: &[oic_approval_verifier::ApproverCredential],
         check_reservation: impl FnOnce(&ReservationCommitment<'_>) -> OicResult<()>,
     ) -> OicResult<VerifiedEnvelope> {
@@ -192,9 +205,8 @@ impl Signer {
         ensure(validators.len() >= usize::from(m.key.threshold), scope("participant set is smaller than the key threshold"))?;
 
         // ---- 1 to 7. The checks an independent verifier also runs -------------
-        let roots = self.roots();
         let Derived { verified, decision, approvers, intent_hash: ih } =
-            derive((&id.institution_id, &id.environment_id), &roots, &self.adapters, b, m, now, enrolled)?;
+            derive((&id.institution_id, &id.environment_id), roots, &self.adapters, b, m, now, enrolled)?;
         let rule_id = match &decision {
             Decision::Allow { rule_id } => rule_id.clone(),
             Decision::RequireApprovals { required, satisfied, .. } => {
@@ -354,7 +366,7 @@ pub(crate) fn derive(
 
     // ---- 4. Policy ---------------------------------------------------------
     let pol = &m.policy;
-    verify_policy_admin_signatures(pol, &roots.admin_keys, roots.admin_quorum)?;
+    verify_policy_admin_signatures(pol, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
     ensure(
         pol.institution_id == *scope_id.0 && pol.environment_id == *scope_id.1,
         scope("policy belongs to another institution or environment"),
@@ -378,7 +390,7 @@ pub(crate) fn derive(
     // address under a registered destination id (closes the gap noted in
     // RFC 0001 §3.3 for zero-approval automated rules).
     let d = &m.destination;
-    verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
+    verify_destination_admin_signatures(d, &roots.governance().admin_keys, roots.governance().admin_quorum)?;
     ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
     ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
 

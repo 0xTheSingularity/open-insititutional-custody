@@ -235,15 +235,20 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         credentials: admin_keys.iter().map(|(id, key)| (id.clone(), public(key))).collect(),
     };
     let roots = ProvisionedRoots {
-        authority_key: authority_key.verifying_key().to_bytes(),
-        admins: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key().to_bytes())).collect(),
-        quorum: 2,
         // No chain profile yet and no expansion delay: the development
-        // topology enrolls records by restarting its signers.
+        // topology enrolls records by restarting its signers. Approvers
+        // start empty.
         trust_config: oic_signer::sign_signer_trust_config(
             oic_signer::SignerTrustConfig::genesis(
                 files::institution(),
                 files::environment(),
+                oic_signer::SignerGovernance {
+                    admin_keys: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key())).collect(),
+                    admin_quorum: 2,
+                    authority_key_id: files::authority_key_id(),
+                    authority_pubkey: authority_key.verifying_key(),
+                    approvers: vec![],
+                },
                 BTreeMap::from([(adapter.manifest().adapter_id, [build_hash].into())]),
                 vec![],
                 0,
@@ -402,7 +407,7 @@ mod tests {
                 institution_id: files::institution(),
                 environment_id: files::environment(),
             },
-            roots.into_roots().unwrap(),
+            roots.into_roots(),
             BTreeMap::new(),
             Arc::new(FrostEd25519Provider::with_os_rng(files::participant(0), [0; 32]).unwrap()),
             Arc::new(oic_one_time_state_ledger::InMemoryLedger::new()),
@@ -451,8 +456,8 @@ mod tests {
             let enrollment = enrolled.material_enrollment.clone();
             assert_eq!(enrollment.enrollment_epoch, Epoch(2));
             assert_eq!(enrollment.keys, [oic_policy_kernel::key_descriptor_hash(&descriptor).unwrap()].into());
-            let roots = enrolled.into_roots().unwrap();
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &roots.admin_keys, roots.admin_quorum).unwrap();
+            let governance = &enrolled.trust_config.governance;
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrollment, &governance.admin_keys, governance.admin_quorum).unwrap();
         }
         assert_eq!(open(files::read_canonical(&out.path().join("node-0"), "roots.bin").unwrap()), Ok(()));
     }

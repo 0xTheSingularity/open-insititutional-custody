@@ -42,6 +42,32 @@ const INTENT: &str = "intent";
 /// SQL `LIKE` pattern of a sealed body: the hex of "OIC/SEALED".
 const SEALED_LIKE: &str = "4f49432f5345414c4544%";
 
+/// What a multi-record write requires of the store, checked inside the
+/// write's transaction.
+pub(crate) enum Guard {
+    /// `(kind, id)` holds exactly `body` (`None`: no record).
+    Record { kind: String, id: String, body: Option<String> },
+    /// The records of `kind` whose body `matches` are exactly `bodies`
+    /// (by id): none changed, appeared or vanished.
+    Matching { kind: String, matches: fn(&str) -> bool, bodies: Vec<(String, String)> },
+}
+
+impl Guard {
+    /// Require `(kind, id)` to hold `value` (`None`: no record).
+    pub(crate) fn new<T: serde::Serialize>(kind: &str, id: &str, value: Option<&T>) -> OicResult<Self> {
+        Ok(Self::Record { kind: kind.into(), id: id.into(), body: value.map(serde_json::to_string).transpose().map_err(storage)? })
+    }
+
+    /// Require the records of `kind` that `matches` to be exactly
+    /// `records` (`(id, value)` pairs, as read).
+    pub(crate) fn matching<T: serde::Serialize>(kind: &str, matches: fn(&str) -> bool, records: &[(&str, &T)]) -> OicResult<Self> {
+        let mut bodies = records.iter().map(|(id, v)| Ok((id.to_string(), serde_json::to_string(v).map_err(storage)?))).collect::<OicResult<Vec<_>>>()?;
+        bodies.sort();
+        Ok(Self::Matching { kind: kind.into(), matches, bodies })
+    }
+}
+
+
 /// Convert database or serialization failures to `AuthorityUnavailable`.
 fn storage(error: impl std::fmt::Display) -> OicError {
     OicError::new(
@@ -230,6 +256,67 @@ impl ApiStore {
         }
     }
 
+    /// Inside `tx`: `Conflict` unless every guard holds, comparing decrypted
+    /// bodies (a sealed store gives every write a fresh ciphertext).
+    fn check_guards(&self, tx: &rusqlite::Transaction<'_>, guards: &[Guard]) -> OicResult<()> {
+        let conflict = |kind: &str, what: &str| OicError::new(ErrorCode::Conflict, format!("{kind} {what} changed concurrently; read its current state"));
+        for g in guards {
+            match g {
+                Guard::Record { kind, id, body } => {
+                    let stored: Option<String> =
+                        tx.query_row("SELECT body FROM api_records WHERE kind=?1 AND id=?2", params![kind, self.row(kind, id)], |row| row.get(0)).optional().map_err(storage)?;
+                    let held = stored.map(|b| self.decode_for(id, b)).transpose()?;
+                    if held != *body {
+                        return Err(conflict(kind, id));
+                    }
+                }
+                Guard::Matching { kind, matches, bodies } => {
+                    let mut held = Vec::new();
+                    for (id, body) in self.rows_in(tx, kind)? {
+                        if matches(&body) {
+                            held.push((id, body));
+                        }
+                    }
+                    held.sort();
+                    if held != *bodies {
+                        return Err(conflict(kind, "records"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inside `tx`: every record of `kind` as `(id, decrypted body)`.
+    fn rows_in(&self, tx: &rusqlite::Transaction<'_>, kind: &str) -> OicResult<Vec<(String, String)>> {
+        let mut stmt = tx.prepare("SELECT id, body FROM api_records WHERE kind=?1").map_err(storage)?;
+        let rows = stmt.query_map(params![kind], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(storage)?;
+        rows.map(|r| {
+            let (row_id, stored) = r.map_err(storage)?;
+            let (id, body) = self.decode_row(stored)?;
+            Ok((id.unwrap_or(row_id), body))
+        })
+        .collect()
+    }
+
+    /// Inside `tx`: replace every record of `kind` but `except` for which
+    /// `update` returns a new value.
+    fn update_others_in<T: serde::Serialize + serde::de::DeserializeOwned>(&self, tx: &rusqlite::Transaction<'_>, kind: &str, except: &str, update: impl Fn(T) -> Option<T>) -> OicResult<()> {
+        for (other_id, body) in self.rows_in(tx, kind)? {
+            if other_id == except {
+                continue;
+            }
+            let value: T = serde_json::from_str(&body).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt")))?;
+            if let Some(updated) = update(value) {
+                let updated = serde_json::to_string(&updated).map_err(storage)?;
+                if !self.swap(tx, "api_records", "kind=?1 AND id=?2", &[&kind, &self.row(kind, &other_id)], &other_id, &body, &updated)? {
+                    return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {other_id} changed concurrently; read its current state")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Inside `tx`: replace the body selected by `select` (whose plaintext
     /// must equal `old`) with `new`, updating only the exact stored row
     /// read. Returns whether it swapped. Comparing plaintext keeps
@@ -401,18 +488,69 @@ impl ApiStore {
         Ok(())
     }
 
+    /// In one SQLite transaction: compare-and-swap both `a = (kind, id, old,
+    /// new)` and `b`, and replace every other record of `a`'s kind for which
+    /// `update_others` returns a new value, provided every guard holds.
+    /// Returns `Conflict` and writes nothing when either stored body is no
+    /// longer its `old` or a guard fails.
+    pub(crate) fn replace_two<A: serde::Serialize + serde::de::DeserializeOwned, B: serde::Serialize>(
+        &self,
+        a: (&str, &str, &A, &A),
+        b: (&str, &str, &B, &B),
+        guards: &[Guard],
+        update_others: impl Fn(A) -> Option<A>,
+    ) -> OicResult<()> {
+        let (a_old, a_new) = (serde_json::to_string(a.2).map_err(storage)?, serde_json::to_string(a.3).map_err(storage)?);
+        let (b_old, b_new) = (serde_json::to_string(b.2).map_err(storage)?, serde_json::to_string(b.3).map_err(storage)?);
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        self.check_guards(&tx, guards)?;
+        self.update_others_in(&tx, a.0, a.1, update_others)?;
+        for (kind, id, old, new) in [(a.0, a.1, &a_old, &a_new), (b.0, b.1, &b_old, &b_new)] {
+            if !self.swap(&tx, "api_records", "kind=?1 AND id=?2", &[&kind, &self.row(kind, id)], id, old, new)? {
+                return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
+            }
+        }
+        tx.commit().map_err(storage)
+    }
+
+    /// In one SQLite transaction: compare-and-swap `(kind, id)` from `old` to
+    /// `new`, and replace every other record of `kind` for which `update`
+    /// returns a new value, provided every guard holds. The transaction
+    /// holds the write lock from its start, so `update` sees what concurrent
+    /// writers committed. Returns `Conflict` and writes nothing when the swap
+    /// or a guard fails.
+    pub(crate) fn replace_record_and_update_others<T: serde::Serialize + serde::de::DeserializeOwned>(
+        &self,
+        (kind, id, old, new): (&str, &str, &T, &T),
+        guards: &[Guard],
+        update: impl Fn(T) -> Option<T>,
+    ) -> OicResult<()> {
+        let old_body = serde_json::to_string(old).map_err(storage)?;
+        let new_body = serde_json::to_string(new).map_err(storage)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        self.check_guards(&tx, guards)?;
+        self.update_others_in(&tx, kind, id, update)?;
+        if !self.swap(&tx, "api_records", "kind=?1 AND id=?2", &[&kind, &self.row(kind, id)], id, &old_body, &new_body)? {
+            return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
+        }
+        tx.commit().map_err(storage)
+    }
+
     /// In one SQLite transaction: compare-and-swap `swap = (kind, id, old,
     /// new)` and insert `insert = (kind, id, value)`, which must not exist
-    /// yet. Returns `Conflict` and writes nothing when either check fails, so
-    /// two records that only make sense together are never split by a
-    /// concurrent writer or a crash.
-    pub(crate) fn replace_and_insert<A: serde::Serialize, B: serde::Serialize>(&self, swap: (&str, &str, &A, &A), insert: (&str, &str, &B)) -> OicResult<()> {
+    /// yet, provided every guard holds. Returns `Conflict` and writes nothing
+    /// when any check fails, so two records that only make sense together
+    /// are never split by a concurrent writer or a crash.
+    pub(crate) fn replace_and_insert<A: serde::Serialize, B: serde::Serialize>(&self, swap: (&str, &str, &A, &A), insert: (&str, &str, &B), guards: &[Guard]) -> OicResult<()> {
         let ((kind, id, old, new), (insert_kind, insert_id, value)) = (swap, insert);
         let old_body = serde_json::to_string(old).map_err(storage)?;
         let new_body = serde_json::to_string(new).map_err(storage)?;
         let insert_body = self.encode(insert_id, serde_json::to_string(value).map_err(storage)?)?;
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        self.check_guards(&tx, guards)?;
         let swapped = self.swap(&tx, "api_records", "kind=?1 AND id=?2", &[&kind, &self.row(kind, id)], id, &old_body, &new_body)?;
         let inserted = tx
             .execute("INSERT INTO api_records (kind,id,body) VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO NOTHING", params![insert_kind, self.row(insert_kind, insert_id), insert_body])

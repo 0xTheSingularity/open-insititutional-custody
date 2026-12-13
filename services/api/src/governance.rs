@@ -1,6 +1,7 @@
 //! Privileged configuration over the API (RFC 0001 §4.2, §13.1): vaults,
 //! wallet enrollment, destination and policy proposals, recovery-ceremony
-//! proposals, vault freeze, and reconciliation corrections.
+//! proposals, signer trust and governance proposals (`signer_trust.rs`),
+//! vault freeze, and reconciliation corrections.
 //!
 //! How to use: an `administer` credential proposes a change
 //! ([`Api::propose_destination`], [`Api::propose_policy`],
@@ -100,6 +101,14 @@ pub enum ConfigurationChange {
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
     Asset { asset: Asset, enrollment: MaterialEnrollment },
+    /// The material enrollment in force, one epoch up and otherwise
+    /// unchanged, to collect at least `min_signatures` administrator
+    /// signatures (see `assets.rs`): how administrators prepare an
+    /// enrollment for a higher quorum before raising it.
+    Enrollment { enrollment: MaterialEnrollment, min_signatures: u8 },
+    /// The next signer trust configuration, signer governance included;
+    /// administrators sign `signer_trust_hash` (see `signer_trust.rs`).
+    SignerTrust { config: Box<oic_signer::SignerTrustConfig> },
     /// Enrollment or revocation of a governed API credential (see
     /// `credentials.rs`); administrators sign the change's hash.
     ApiCredential { change: ApiCredentialChange },
@@ -233,6 +242,13 @@ fn destination_record_id(id: &DestinationId, version: u32) -> String {
 pub(crate) fn proposal_id_for(hash: &Hash32) -> String {
     format!("cfg-{}", &hash.to_hex()[..32])
 }
+
+/// Serializes, within this process, every configuration proposal step,
+/// every signature appended to a proposal and the signer trust installed at
+/// start: a check against the signer governance in force and the write that
+/// relies on it run with no signer trust change between them, and a step
+/// that puts a change in force persists it before another signature lands.
+pub(crate) static GOVERNANCE_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl<S: AuthorityStore> Api<S> {
     /// Every vault this deployment knows: the trusted catalog plus vaults
@@ -582,7 +598,13 @@ impl<S: AuthorityStore> Api<S> {
     /// Vaults whose access governs a proposal; `None` means institution-wide.
     fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
         Ok(match change {
-            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } | ConfigurationChange::ApiCredential { .. } => None,
+            ConfigurationChange::Destination { .. }
+            | ConfigurationChange::Policy { .. }
+            | ConfigurationChange::ApprovalCredential { .. }
+            | ConfigurationChange::Asset { .. }
+            | ConfigurationChange::Enrollment { .. }
+            | ConfigurationChange::SignerTrust { .. }
+            | ConfigurationChange::ApiCredential { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -596,8 +618,14 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     pub(crate) fn new_proposal(&self, principal: &ApiCredential, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
+        self.new_proposal_with_id(principal, proposal_id_for(&signed_hash), change, signed_hash, diff)
+    }
+
+    /// [`Self::new_proposal`] under `proposal_id`, for a change whose
+    /// `signed_hash` alone does not name it, such as a re-signing.
+    pub(crate) fn new_proposal_with_id(&self, principal: &ApiCredential, proposal_id: String, change: ConfigurationChange, signed_hash: Hash32, diff: ConfigDiff) -> OicResult<ConfigurationProposal> {
         let proposal = ConfigurationProposal {
-            proposal_id: proposal_id_for(&signed_hash),
+            proposal_id,
             change,
             signed_hash,
             diff,
@@ -626,16 +654,31 @@ impl<S: AuthorityStore> Api<S> {
     /// (`POST /v1/configuration-proposals/{id}/approvals`), requiring
     /// `administer` on the governed vaults, then advance the proposal.
     ///
-    /// The signature must verify under one of the authority's admin keys
-    /// (`InvalidSignature` otherwise). The same signature again is idempotent;
+    /// The signature must verify under one of the authority's admin keys,
+    /// or for a signer trust proposal under an administrator of the signer
+    /// governance in force or of the proposed one (`InvalidSignature`
+    /// otherwise). The same signature again is idempotent;
     /// a different signature from a credential that already signed is
     /// `Conflict`. Once the quorum is met the change activates or is
     /// scheduled, as returned in `state`.
     pub fn approve_configuration(&self, principal: &ApiCredential, id: &str, signature: CredentialSignature) -> OicResult<ConfigurationProposal> {
+        // The signature is appended under the lock that advancing holds: an
+        // append landing while a step puts the change in force would make
+        // that step's proposal write fail after the authority committed.
+        let _serial = GOVERNANCE_WRITES.lock();
         let old = self.configuration_proposal(principal, id)?;
         self.authorize_proposal(principal, &old, Scope::Administer)?;
-        let config = self.coordinator.authority().config();
-        if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &config.admin_keys) != 1 {
+        let admin_keys = match &old.change {
+            ConfigurationChange::SignerTrust { config } => self.signer_trust_admin_keys(config)?,
+            // Signers check enrollments, policies and destinations against
+            // their own administrators, so theirs count too; the authority's
+            // quorum is still counted over its own keys alone.
+            ConfigurationChange::Asset { .. } | ConfigurationChange::Enrollment { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
+                self.enrollment_signers()?
+            }
+            _ => self.coordinator.authority().config().admin_keys.clone(),
+        };
+        if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &admin_keys) != 1 {
             return Err(OicError::invalid_signature("not a valid administrator signature over this proposal"));
         }
         let mut new = old.clone();
@@ -650,7 +693,7 @@ impl<S: AuthorityStore> Api<S> {
                 self.store.replace_record("proposal", id, &old, &new)?;
             }
         }
-        self.advance(new)
+        self.advance_locked(new)
     }
 
     /// Apply a scheduled change whose delay has passed
@@ -670,14 +713,56 @@ impl<S: AuthorityStore> Api<S> {
         }
     }
 
+    /// Put in force every scheduled signer trust proposal whose delay has
+    /// passed, without an access check: for a deployment that hands signed
+    /// configurations to its signers, so the API's configuration in force
+    /// moves when theirs does and a competing proposal at the same epoch is
+    /// refused instead of replacing what the signers already hold. Call it
+    /// before handing configurations to signers.
+    pub fn activate_due_signer_trust(&self) -> OicResult<()> {
+        let now = self.clock.now();
+        for p in self.signer_trust_proposal_records()? {
+            if matches!(p.state, ProposalState::Scheduled { activates_at } if activates_at <= now) {
+                self.advance(p)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move a proposal forward as far as it can go now and persist each step.
+    ///
+    /// Holds [`GOVERNANCE_WRITES`] throughout: a policy or destination is
+    /// checked against the signer governance in force and then installed,
+    /// and a signer trust change scheduled or put in force between the two
+    /// would leave in force a change the signers refuse. Starts from the
+    /// stored proposal, which may have gained signatures since `proposal`
+    /// was read.
     fn advance(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
+        let _serial = GOVERNANCE_WRITES.lock();
+        let stored = self.store.record("proposal", &proposal.proposal_id)?.ok_or_else(|| OicError::internal("configuration proposal vanished"))?;
+        self.advance_locked(stored)
+    }
+
+    /// [`Self::advance`] for a caller holding [`GOVERNANCE_WRITES`] that
+    /// read `proposal` under it.
+    fn advance_locked(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
         let authority = self.coordinator.authority();
         let config = authority.config();
         let now = self.clock.now();
         let next = match &proposal.state {
             ProposalState::PendingApprovals => {
+                // Signer trust: the signers' own governance, quorum and delay.
+                if let ConfigurationChange::SignerTrust { config } = &proposal.change {
+                    return self.advance_signer_trust(proposal.clone(), config, now);
+                }
                 if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
+                    return Ok(proposal);
+                }
+                // Signers verify policies and destinations against their own
+                // governance: keep collecting until that quorum is met too.
+                if matches!(proposal.change, ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. })
+                    && !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)?
+                {
                     return Ok(proposal);
                 }
                 match &proposal.change {
@@ -698,9 +783,36 @@ impl<S: AuthorityStore> Api<S> {
                             Err(e) => return Err(e),
                         }
                     }
+                    // A re-signing waits for every signature it asked for.
+                    ConfigurationChange::Enrollment { min_signatures, .. }
+                        if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &self.enrollment_signers()?) < usize::from(*min_signatures) =>
+                    {
+                        return Ok(proposal);
+                    }
+                    ConfigurationChange::Asset { enrollment, .. } | ConfigurationChange::Enrollment { enrollment, .. } if {
+                        // Signers check the enrollment against their own
+                        // governance, and any scheduled for them: it waits
+                        // for those quorums too.
+                        let mut signed = enrollment.clone();
+                        signed.administrative_signatures = proposal.signatures.clone();
+                        // A storage error is returned, never taken as
+                        // a met quorum.
+                        match self.store.check_signer_quorums_for(&signed) {
+                            Ok(_) => false,
+                            Err(e) if e.code == ErrorCode::InvalidSignature => true,
+                            Err(e) => return Err(e),
+                        }
+                    } =>
+                    {
+                        return Ok(proposal);
+                    }
                     _ => {
                         let delay = authority.active_policy()?.map_or(0, |p| p.privilege_expansion_delay_seconds);
                         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
+                            // Persists the proposal itself, with the enrollment.
+                            if let ConfigurationChange::Enrollment { enrollment, .. } = &proposal.change {
+                                return self.activate_enrollment(proposal.clone(), enrollment, now);
+                            }
                             self.apply(&proposal, now)?
                         } else {
                             ProposalState::Scheduled { activates_at: UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?) }
@@ -713,6 +825,10 @@ impl<S: AuthorityStore> Api<S> {
                     let scheduled = authority.scheduled_policy()?;
                     if scheduled.as_ref().map(|s| s.policy_hash) != Some(proposal.signed_hash) {
                         ProposalState::Rejected { reason: "a newer policy superseded this scheduled change".into() }
+                    } else if !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)? {
+                        // Signer governance changed during the delay: the
+                        // signers would refuse this policy.
+                        ProposalState::Rejected { reason: "the signer governance in force no longer carries a quorum of this policy's signatures".into() }
                     } else {
                         match authority.activate_scheduled_policy() {
                             Ok(seq) => {
@@ -724,6 +840,13 @@ impl<S: AuthorityStore> Api<S> {
                         }
                     }
                 }
+                // Persists the proposal itself, with the configuration.
+                ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
+                // Signer governance may have changed during the delay: the
+                // signers verify a destination against the governance they hold.
+                ConfigurationChange::Destination { .. } if !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)? => {
+                    ProposalState::Rejected { reason: "the signer governance in force no longer carries a quorum of this destination's signatures".into() }
+                }
                 _ => self.apply(&proposal, now)?,
             },
             _ => return Ok(proposal),
@@ -732,7 +855,7 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Persist `proposal` moved to `state`.
-    fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
+    pub(crate) fn settle(&self, proposal: ConfigurationProposal, state: ProposalState) -> OicResult<ConfigurationProposal> {
         let mut new = proposal.clone();
         new.state = state;
         self.store.replace_record("proposal", &proposal.proposal_id, &proposal, &new)?;
@@ -772,6 +895,8 @@ impl<S: AuthorityStore> Api<S> {
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::ApiCredential { change } => return self.apply_api_credential(proposal, change, now),
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
+            ConfigurationChange::Enrollment { .. } => return Err(OicError::internal("enrollment re-signings are put in force by activate_enrollment")),
+            ConfigurationChange::SignerTrust { .. } => return Err(OicError::internal("signer trust proposals are put in force by apply_signer_trust")),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already

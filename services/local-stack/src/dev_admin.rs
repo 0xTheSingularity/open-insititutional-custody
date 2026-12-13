@@ -89,4 +89,11 @@ impl DevelopmentAdminKeys {
     pub(crate) fn quorum_sign(&self, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
         self.admins.iter().take(2).map(|(id, _)| self.admin_sign(id, hash)).collect()
     }
+
+    /// Signatures of every development administrator over `hash`, for an
+    /// object whose verifier counts its own roster's members among them
+    /// (signatures from credentials outside that roster do not count).
+    pub(crate) fn sign_all(&self, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
+        self.admins.iter().map(|(id, _)| self.admin_sign(id, hash)).collect()
+    }
 }

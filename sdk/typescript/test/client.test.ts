@@ -79,3 +79,24 @@ test("plain-http remote origins, dot-only ids and stalled polls are refused", as
   await assert.rejects(client.waitForFinal("family-1", { timeoutMs: 200 }));
   assert.ok(Date.now() - started < 2_000, "the deadline aborts the pending refresh");
 });
+
+test("signer trust and configuration proposal methods hit their documented routes", async () => {
+  const { calls, client } = recorder();
+  const config = { config_epoch: 2, administrative_signatures: [] } as never;
+  await client.getSignerTrust();
+  await client.listSignerTrustProposals();
+  await client.proposeSignerTrust(config);
+  await client.getConfigurationProposal("cfg-1");
+  await client.approveConfigurationProposal("cfg-1", { credential_id: "admin-1", signature: { scheme: "ed25519_pure", bytes: "0x00" } });
+  await client.activateConfigurationProposal("cfg/1");
+  assert.deepEqual(calls.map((c) => `${c.init.method} ${c.url}`), [
+    "GET https://api.test/v1/signer-trust",
+    "GET https://api.test/v1/signer-trust/proposals",
+    "POST https://api.test/v1/signer-trust/proposals",
+    "GET https://api.test/v1/configuration-proposals/cfg-1",
+    "POST https://api.test/v1/configuration-proposals/cfg-1/approvals",
+    "POST https://api.test/v1/configuration-proposals/cfg%2F1/activate",
+  ]);
+  assert.deepEqual(JSON.parse(calls[2].init.body as string), { config_epoch: 2, administrative_signatures: [] });
+  assert.equal(JSON.parse(calls[4].init.body as string).credential_id, "admin-1");
+});

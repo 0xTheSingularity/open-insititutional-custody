@@ -2,7 +2,8 @@
 //! administrative quorum, before/after diffs, and a privilege-expansion delay
 //! for widening changes; wallet enrollment that stays inactive until
 //! approved; freeze, halt, and unfreeze; recovery-ceremony proposals; the
-//! full scope set; and signed, sequenced, retried webhooks.
+//! full scope set; signer trust and signer governance proposals; and
+//! signed, sequenced, retried webhooks.
 #[path = "../../coordinator/tests/common/mod.rs"]
 mod common;
 use axum::{
@@ -144,7 +145,10 @@ fn setup(delay: u64) -> (World, EvmChain, tempfile::TempDir, Arc<Api<InMemoryAut
     let evm = evm_chain(&world);
     let mut p = policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]);
     p.privilege_expansion_delay_seconds = delay;
-    world.authority.set_policy(&world.sign_policy(p)).unwrap();
+    // Every administrator signs, so a signer quorum of three accepts it.
+    let h = oic_policy_kernel::policy_hash(&p).unwrap();
+    p.administrative_signatures = world.admins.iter().map(|(id, key)| sign(key, id, &h)).collect();
+    world.authority.set_policy(&p).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let api = api(&world, &evm.chain, &dir.path().join("api.sqlite"));
     let app = router(api.clone());
@@ -208,8 +212,10 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/api-credentials/proposals", Scope::Administer),
         ("/v1/api-credentials/x/revocations", Scope::Administer),
         ("/v1/approval-credentials/retirements", Scope::Administer),
+        ("/v1/signer-trust/proposals", Scope::Administer),
         ("/v1/assets/lookup", Scope::Administer),
         ("/v1/assets/proposals", Scope::Administer),
+        ("/v1/material-enrollment/proposals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/approvals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
@@ -268,7 +274,12 @@ async fn openapi_documents_every_routed_operation() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path} is documented but not routed");
         }
     }
-    let routed = include_str!("../src/http.rs").matches(".route(\"").count();
+    // One operation per method handler on each `.route(` line.
+    let routed: usize = include_str!("../src/http.rs")
+        .lines()
+        .filter(|l| l.contains(".route(\""))
+        .map(|l| [" get(", " post(", ".get(", ".post("].iter().map(|m| l.matches(m).count()).sum::<usize>())
+        .sum();
     assert_eq!(documented, routed, "every router route is documented in openapi.json");
 }
 
@@ -737,6 +748,604 @@ async fn mainnet_policy_is_held_to_the_stricter_floor() {
     let (_w, _e, _d, _api, testnet) = setup(0);
     let (status, accepted) = call(&testnet, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&weak).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "testnet keeps its own limits: {accepted}");
+}
+
+/// Signer trust and governance proposals (RFC 0001 §4.2): the next
+/// configuration is proposed unsigned against the one in force, with a
+/// before/after diff; a quorum of the signer administrators in force signs
+/// it; a widening change waits for the signer trust's own expansion delay,
+/// a narrowing one applies at once, and a removed administrator's signature
+/// no longer counts. A15: one administrator's signature leaves the proposal
+/// pending. A quorum-signed configuration passes the signers' own checks.
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust`
+#[tokio::test]
+async fn signer_trust_proposals_carry_governance_diffs_quorum_and_delay() {
+    use oic_signer::{signer_trust_hash, verify_signer_trust_config, verify_signer_trust_succession, SignerTrustConfig};
+    let (world, evm, _dir, api, app) = setup(0);
+    let (status, error) = call(&app, "GET", "/v1/signer-trust", "only-read", None).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &json!("UNSUPPORTED_CAPABILITY")), "nothing installed yet: {error}");
+    let mut genesis = world.trust_roots(vec![evm.chain.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+
+    let (status, view) = call(&app, "GET", "/v1/signer-trust", "only-read", None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(serde_json::from_value::<SignerTrustConfig>(view["current"].clone()).unwrap(), genesis);
+    assert_eq!(view["pending"], json!([]));
+
+    let next = |from: &SignerTrustConfig, f: &dyn Fn(&mut SignerTrustConfig)| {
+        let mut c = from.successor().unwrap();
+        f(&mut c);
+        c
+    };
+    let approver = |c: &mut SignerTrustConfig| {
+        c.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked("approver-3"),
+            person_id: CredentialId::unchecked("approver-3"),
+            verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        })
+    };
+    let wider = next(&genesis, &approver);
+    let body = |c: &SignerTrustConfig| Some(serde_json::to_value(c).unwrap());
+    assert_eq!(call(&app, "POST", "/v1/signer-trust/proposals", "only-read", body(&wider)).await.0, StatusCode::FORBIDDEN);
+    let signed = oic_signer::sign_signer_trust_config(wider.clone(), &world.admins[..2]).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&signed)).await.0, StatusCode::BAD_REQUEST, "signatures come from approvals");
+    let mut skipped = wider.clone();
+    skipped.config_epoch = Epoch(3);
+    assert_eq!(call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&skipped)).await.0, StatusCode::CONFLICT);
+    let rotated = next(&genesis, &|c| c.governance.admin_keys[0].1 = SigningKey::from_bytes(&[64; 32]).verifying_key());
+    let (status, error) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&rotated)).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &json!("INVALID_REQUEST")), "a key rotates under a new credential id: {error}");
+
+    // A second widening proposal at the same epoch, to be superseded.
+    let other = next(&genesis, &|c| {
+        approver(c);
+        c.privilege_expansion_delay_seconds = DELAY + 1;
+    });
+    let (_, superseded) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&other)).await;
+    let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&wider)).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    assert_eq!((state(&proposal), &proposal["diff"]["direction"]), ("pending_approvals".into(), &json!("widening")));
+    assert_eq!(proposal["signed_hash"], serde_json::to_value(signer_trust_hash(&wider).unwrap()).unwrap());
+    let paths: Vec<&str> = proposal["diff"]["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["governance.approvers[approver-3]"]);
+    let key: String = SigningKey::from_bytes(&[63; 32]).verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        proposal["diff"]["entries"][0]["after"],
+        json!(format!("credential approver-3 role=treasury_approver person=approver-3 key=ed25519 {key}")),
+        "administrators approve readable text, not Debug output"
+    );
+
+    admin_approves(&app, &world, &superseded, 0).await;
+    let (_, first) = admin_approves(&app, &world, &superseded, 2).await;
+    assert_eq!(state(&first), "scheduled", "{first}");
+    let (_, one) = admin_approves(&app, &world, &proposal, 0).await;
+    assert_eq!(state(&one), "pending_approvals", "{one}");
+    let (_, two) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(two["state"]["scheduled"]["activates_at"], json!(world.clock.now().0 + DELAY), "the signer trust's delay, not the policy's: {two}");
+    let (_, first) = call(&app, "GET", &format!("/v1/configuration-proposals/{}", superseded["proposal_id"].as_str().unwrap()), "only-read", None).await;
+    assert_eq!(state(&first), "rejected", "signers keep only the newest scheduled change: {first}");
+
+    // The quorum-signed configuration is what every signer checks again.
+    let record: ConfigurationProposal = serde_json::from_value(two.clone()).unwrap();
+    let handed = record.signed_signer_trust().unwrap();
+    verify_signer_trust_config(&handed, &inst(), &env_id()).unwrap();
+    verify_signer_trust_succession(&genesis, &handed).unwrap();
+    let (_, view) = call(&app, "GET", "/v1/signer-trust", "only-read", None).await;
+    assert_eq!(view["pending"].as_array().unwrap().iter().map(|p| p["proposal_id"].clone()).collect::<Vec<_>>(), vec![two["proposal_id"].clone()]);
+    assert_eq!(view["current"]["config_epoch"], json!(1), "not in force during the delay");
+
+    let activate = format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap());
+    assert_eq!(call(&app, "POST", &activate, "admin", None).await.0, StatusCode::CONFLICT);
+    world.clock.advance(DELAY);
+    let (status, active) = call(&app, "POST", &activate, "admin", None).await;
+    assert_eq!((status, state(&active)), (StatusCode::OK, "active".into()), "{active}");
+    assert_eq!(api.current_signer_trust().unwrap(), handed);
+    // A restart installs the epoch-1 configuration again; epoch 2 stays.
+    assert_eq!(api.install_signer_trust(&genesis).unwrap(), handed);
+
+    // Removing admin-3 narrows: in force at the quorum, no delay.
+    let removed = next(&handed, &|c| {
+        c.governance.admin_keys.retain(|(id, _)| id.as_str() != "admin-3");
+    });
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&removed)).await;
+    assert_eq!(proposal["diff"]["direction"], "narrowing", "{proposal}");
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(api.current_signer_trust().unwrap().config_epoch, Epoch(3));
+
+    // admin-3 is no longer an administrator of the signers.
+    let lower = next(&api.current_signer_trust().unwrap(), &|c| c.governance.admin_quorum = 1);
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&lower)).await;
+    assert_eq!(proposal["diff"]["direction"], "widening", "a lower quorum widens: {proposal}");
+    let (status, refused) = admin_approves(&app, &world, &proposal, 2).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+
+    let (status, all) = call(&app, "GET", "/v1/signer-trust/proposals", "only-read", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mut states: Vec<String> = all.as_array().unwrap().iter().map(state).collect();
+    states.sort();
+    assert_eq!(states, ["active", "active", "pending_approvals", "rejected"]);
+}
+
+/// A scheduled signer trust configuration activates only if the material
+/// enrollment in force then still carries a quorum of its administrators:
+/// one that changed during the delay is checked again, as the signers do.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_activation`
+#[tokio::test]
+async fn signer_trust_activation_rechecks_the_enrollment_in_force() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let enrollment = |epoch: u64, admins: &[(CredentialId, SigningKey)]| {
+        oic_policy_kernel::sign_material_enrollment(
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(epoch), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+            admins,
+        )
+        .unwrap()
+    };
+    api.install_material_enrollment(&enrollment(1, &world.admins)).unwrap();
+
+    // Widening (a new approver) that also raises the quorum to all three.
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("approver-3"),
+        person_id: CredentialId::unchecked("approver-3"),
+        verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &proposal, n).await;
+    }
+    let (_, scheduled) = call(&app, "GET", &format!("/v1/configuration-proposals/{}", proposal["proposal_id"].as_str().unwrap()), "only-read", None).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    // During the delay a newer enrollment signed by only two goes in force.
+    api.store.advance_material_enrollment(&enrollment(2, &world.admins[..2])).unwrap();
+    world.clock.advance(DELAY);
+    let activate = format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap());
+    let (status, done) = call(&app, "POST", &activate, "admin", None).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "rejected".into()), "{done}");
+    assert_eq!(api.current_signer_trust().unwrap(), genesis, "the signers could not activate it either");
+}
+
+/// While a signer trust configuration raising the administrator quorum is
+/// scheduled, an asset enrollment needs that quorum too: two signatures
+/// leave it pending rather than activating an enrollment that would later
+/// make the API reject the configuration while the signers put it in force.
+/// The third signature activates it, and the configuration then goes in
+/// force on schedule.
+///
+/// Verify: `cargo test -p oic-service-api --test governance enrollment_waits`
+#[tokio::test]
+async fn enrollment_waits_for_a_scheduled_signer_quorum() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("approver-3"),
+        person_id: CredentialId::unchecked("approver-3"),
+        verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    let trust_id = trust["proposal_id"].as_str().unwrap();
+    let (_, scheduled) = call(&app, "GET", &format!("/v1/configuration-proposals/{trust_id}"), "only-read", None).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    let body = json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" });
+    let (status, asset) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{asset}");
+    admin_approves(&app, &world, &asset, 0).await;
+    let (_, two) = admin_approves(&app, &world, &asset, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "the scheduled configuration needs three: {two}");
+    assert_eq!(api.store.material_enrollment().unwrap().unwrap(), provisioned);
+    let (_, three) = admin_approves(&app, &world, &asset, 2).await;
+    assert_eq!(state(&three), "active", "{three}");
+
+    world.clock.advance(DELAY);
+    let (status, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{trust_id}/activate"), "admin", None).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
+    let in_force = api.current_signer_trust().unwrap();
+    let enrolled = api.store.material_enrollment().unwrap().unwrap();
+    assert_eq!(enrolled.enrollment_epoch, Epoch(2));
+    oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrolled, &in_force.governance.admin_keys, in_force.governance.admin_quorum)
+        .expect("the signers accept the enrollment under the configuration they put in force");
+}
+
+/// Codex finding on PR #113: a narrowing configuration that goes in force
+/// at once rejects the widening one scheduled against the same
+/// predecessor in the same transaction. Otherwise the scheduled one, which
+/// can never activate, keeps its higher quorum gating other changes: here
+/// an asset enrollment with two signatures.
+///
+/// Verify: `cargo test -p oic-service-api --test governance immediate_signer_trust`
+#[tokio::test]
+async fn immediate_signer_trust_rejects_the_schedule_it_displaces() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("approver-3"),
+        person_id: CredentialId::unchecked("approver-3"),
+        verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let (_, scheduled) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &scheduled, n).await;
+    }
+    let scheduled_id = scheduled["proposal_id"].as_str().unwrap();
+    let (_, read) = call(&app, "GET", &format!("/v1/configuration-proposals/{scheduled_id}"), "only-read", None).await;
+    assert_eq!(state(&read), "scheduled", "{read}");
+
+    let mut narrower = genesis.successor().unwrap();
+    let removed = narrower.governance.admin_keys.pop().unwrap().0;
+    let (status, immediate) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&narrower).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{immediate}");
+    assert_eq!(immediate["diff"]["direction"], "narrowing", "{immediate}");
+    admin_approves(&app, &world, &immediate, 0).await;
+    let (_, done) = admin_approves(&app, &world, &immediate, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let (_, read) = call(&app, "GET", &format!("/v1/configuration-proposals/{scheduled_id}"), "only-read", None).await;
+    assert_eq!(state(&read), "rejected", "the displaced schedule can never activate: {read}");
+
+    // Two signatures from administrators still in force now suffice.
+    assert!(world.admins[..2].iter().all(|(id, _)| *id != removed));
+    let body = json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" });
+    let (_, asset) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(body)).await;
+    admin_approves(&app, &world, &asset, 0).await;
+    let (_, two) = admin_approves(&app, &world, &asset, 1).await;
+    assert_eq!(state(&two), "active", "{two}");
+}
+
+/// Codex finding on PR #113: a deployment that signs its own enrollment
+/// (the local stack's super wallet users) goes through the signer quorum
+/// check before anything is stored. Two signatures under a signer quorum
+/// of three are refused and the stored enrollment stays; three go
+/// in force; a stale epoch is a conflict.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
+#[tokio::test]
+async fn signed_enrollment_write_checks_the_signer_quorums_first() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let base = oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(base.clone(), &world.admins).unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    let (_, higher) = call(&app, "GET", &format!("/v1/configuration-proposals/{}", trust["proposal_id"].as_str().unwrap()), "only-read", None).await;
+    assert_eq!(state(&higher), "active", "a higher quorum narrows: {higher}");
+
+    let mut next = base;
+    next.enrollment_epoch = Epoch(2);
+    next.wallets.insert(Hash32([9; 32]));
+    let two = oic_policy_kernel::sign_material_enrollment(next.clone(), &world.admins[..2]).unwrap();
+    assert_eq!(api.store.advance_signed_material_enrollment(&two).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(api.store.material_enrollment().unwrap().unwrap(), provisioned, "nothing stored");
+    let three = oic_policy_kernel::sign_material_enrollment(next, &world.admins).unwrap();
+    api.store.advance_signed_material_enrollment(&three).unwrap();
+    assert_eq!(api.store.material_enrollment().unwrap().unwrap(), three);
+    assert_eq!(api.store.advance_signed_material_enrollment(&three).unwrap_err().code, ErrorCode::Conflict, "epoch 2 is no longer the next");
+}
+
+/// Codex finding on PR #113: a signer administrator outside the
+/// authority's admin keys can co-sign an asset enrollment, since signers
+/// check the enrollment against their own governance; the authority's
+/// quorum still counts only its own administrators.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_admin_cosigns`
+#[tokio::test]
+async fn signer_admin_cosigns_an_enrollment() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let outsider = (CredentialId::unchecked("signer-admin-4"), SigningKey::from_bytes(&[64; 32]));
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &[world.admins[0].clone(), world.admins[1].clone(), outsider.clone()]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    let body = json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" });
+    let (_, asset) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(body)).await;
+    let hash: Hash32 = serde_json::from_value(asset["signed_hash"].clone()).unwrap();
+    let approvals = format!("/v1/configuration-proposals/{}/approvals", asset["proposal_id"].as_str().unwrap());
+    let (status, one) = call(&app, "POST", &approvals, "admin", Some(serde_json::to_value(sign(&outsider.1, &outsider.0, &hash)).unwrap())).await;
+    assert_eq!((status, state(&one)), (StatusCode::OK, "pending_approvals".into()), "accepted, but not an authority administrator: {one}");
+    let (_, two) = admin_approves(&app, &world, &asset, 0).await;
+    assert_eq!(state(&two), "pending_approvals", "one authority administrator is not the authority's quorum: {two}");
+    let (_, three) = admin_approves(&app, &world, &asset, 1).await;
+    assert_eq!(state(&three), "active", "{three}");
+}
+
+/// Codex finding on PR #113: after signer governance rotates in an
+/// administrator the authority does not know, a policy proposal accepts that
+/// administrator's signature and stays pending until the signers' quorum is
+/// met as well as the authority's, so the policy it activates is one the
+/// signers accept.
+///
+/// Verify: `cargo test -p oic-service-api --test governance policy_waits_for_the_signer`
+#[tokio::test]
+async fn policy_waits_for_the_signer_quorum() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let outsider = (CredentialId::unchecked("signer-admin-4"), SigningKey::from_bytes(&[64; 32]));
+    // The signers' administrators: admin-1 and signer-admin-4, quorum 2.
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.governance.admin_keys = vec![(world.admins[0].0.clone(), world.admins[0].1.verifying_key()), (outsider.0.clone(), outsider.1.verifying_key())];
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &[world.admins[0].clone(), outsider.clone()]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+
+    let next = policy(2, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
+    let (status, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&next).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, two) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "the authority's quorum alone is not the signers': {two}");
+    let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+    let approvals = format!("/v1/configuration-proposals/{}/approvals", proposal["proposal_id"].as_str().unwrap());
+    let (status, done) = call(&app, "POST", &approvals, "admin", Some(serde_json::to_value(sign(&outsider.1, &outsider.0, &hash)).unwrap())).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
+    let active = world.authority.active_policy().unwrap().unwrap();
+    oic_policy_kernel::verify_policy_admin_signatures(&active, &genesis.governance.admin_keys, genesis.governance.admin_quorum)
+        .expect("the signers accept the policy the API activated");
+}
+
+/// Codex finding on PR #113: a policy scheduled with two signatures is
+/// rejected when it falls due after the signer quorum rose to three, since
+/// the signers would refuse it; the policy in force stays.
+///
+/// Verify: `cargo test -p oic-service-api --test governance scheduled_policy_rechecks`
+#[tokio::test]
+async fn scheduled_policy_rechecks_the_signer_quorum_when_due() {
+    let (world, evm, _dir, api, app) = setup(DELAY);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let wider = policy(2, vec![rule(&c.asset.asset_id, 1, 20_000_000)]);
+    let (_, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, scheduled) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    assert_eq!(api.current_signer_trust().unwrap().governance.admin_quorum, 3);
+
+    world.clock.advance(DELAY);
+    let (_, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap()), "admin", None).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert_eq!(world.authority.active_policy().unwrap().unwrap().policy_epoch, Epoch(1));
+}
+
+/// Codex finding on PR #113: a destination scheduled with two signatures
+/// is rejected when it falls due after the signer quorum rose to three,
+/// since the signers would refuse it; it is never stored.
+///
+/// Verify: `cargo test -p oic-service-api --test governance scheduled_destination_rechecks`
+#[tokio::test]
+async fn scheduled_destination_rechecks_the_signer_quorum_when_due() {
+    let (world, evm, _dir, api, app) = setup(DELAY);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let mut wider = c.destination.clone();
+    wider.version += 1;
+    wider.administrative_signatures.clear();
+    wider.address = c.wallet.address.clone();
+    wider.address_display = c.wallet.address_display.clone();
+    let (_, proposal) = call(&app, "POST", "/v1/destinations/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, scheduled) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    assert_eq!(api.current_signer_trust().unwrap().governance.admin_quorum, 3);
+
+    world.clock.advance(DELAY);
+    let (_, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap()), "admin", None).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert_eq!(api.destination_versions(&c.destination.destination_id).unwrap().len(), 1, "never stored");
+}
+
+/// Codex finding on PR #113: administrators can raise the signer quorum
+/// from two to three through the API. They first re-sign the enrollment in
+/// force with all three (`POST /v1/material-enrollment/proposals`), which
+/// stays pending until the third signature, then propose the higher quorum.
+///
+/// Verify: `cargo test -p oic-service-api --test governance enrollment_resign`
+#[tokio::test]
+async fn enrollment_resign_prepares_a_higher_quorum() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let two_signed = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    api.install_material_enrollment(&two_signed).unwrap();
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the enrollment carries only two: {refused}");
+
+    assert_eq!(call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 0 }))).await.0, StatusCode::BAD_REQUEST);
+    // CodeRabbit finding on PR #113: a request for two, then for three,
+    // over the same content are two proposals; a repeat returns the first.
+    let (status, lower) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{lower}");
+    let (status, resign) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{resign}");
+    assert_eq!(resign["signed_hash"], lower["signed_hash"]);
+    assert_ne!(resign["proposal_id"], lower["proposal_id"]);
+    let (_, repeat) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(repeat["proposal_id"], resign["proposal_id"]);
+    admin_approves(&app, &world, &resign, 0).await;
+    let (_, two) = admin_approves(&app, &world, &resign, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "asked for three: {two}");
+    let (_, three) = admin_approves(&app, &world, &resign, 2).await;
+    assert_eq!(state(&three), "active", "{three}");
+    let enrolled = api.store.material_enrollment().unwrap().unwrap();
+    assert_eq!((enrolled.enrollment_epoch, enrolled.administrative_signatures.len()), (Epoch(2), 3));
+    assert_eq!(enrolled.assets, two_signed.assets, "nothing else changed");
+
+    let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+}
+
+/// CodeRabbit findings on PR #113: signers check the active policy against
+/// the governance they hold, so a quorum the active policy lacks is refused
+/// until a policy with more signatures is in force; and a signer
+/// administrator id the authority holds under another key is refused.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_needs`
+#[tokio::test]
+async fn signer_trust_needs_the_active_policy_quorum_and_the_authority_keys() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    let mut clash = genesis.clone();
+    clash.governance.admin_keys[2].1 = SigningKey::from_bytes(&[99; 32]).verifying_key();
+    let clash = oic_signer::sign_signer_trust_config(clash, &world.admins[..2]).unwrap();
+    assert_eq!(api.install_signer_trust(&clash).unwrap_err().code, ErrorCode::InvalidRequest);
+    api.install_signer_trust(&genesis).unwrap();
+
+    let two_signed = |epoch: u64| {
+        let mut p = world.authority.active_policy().unwrap().unwrap();
+        p.policy_epoch = Epoch(epoch);
+        p.administrative_signatures.clear();
+        p
+    };
+    let (_, p) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(two_signed(2)).unwrap())).await;
+    admin_approves(&app, &world, &p, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &p, 1).await.1), "active");
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the active policy carries only two: {refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("policy"), "{refused}");
+
+    // A policy all three signed goes in force (an API proposal goes in
+    // force at the authority's quorum of two; PR #117 adds re-signing).
+    let mut three = two_signed(3);
+    let h = oic_policy_kernel::policy_hash(&three).unwrap();
+    three.administrative_signatures = world.admins.iter().map(|(id, key)| sign(key, id, &h)).collect();
+    world.authority.set_policy(&three).unwrap();
+    let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+}
+
+/// A proposal whose configuration went in force but whose state write was
+/// lost completes as active on the next approval, rather than being
+/// rejected as out of order.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_installed`
+#[tokio::test]
+async fn signer_trust_installed_before_its_state_write_completes() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![evm.chain.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let mut narrower = genesis.successor().unwrap();
+    narrower.governance.approvers.pop();
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&narrower).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    // The configuration went in force, then the process stopped.
+    api.install_signer_trust(&oic_signer::sign_signer_trust_config(narrower, &world.admins[..2]).unwrap()).unwrap();
+    let (status, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
+}
+
+/// Once a scheduled signer trust configuration is due, the deployment puts
+/// it in force in the API before handing configurations to signers, so a
+/// competing configuration at the same epoch is refused rather than
+/// replacing what the signers already hold.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_due`
+#[tokio::test]
+async fn signer_trust_due_activation_refuses_a_same_epoch_replacement() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let mut genesis = world.trust_roots(vec![evm.chain.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let wider = |seed: u8| {
+        let mut c = genesis.successor().unwrap();
+        c.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked(format!("approver-{seed}")),
+            person_id: CredentialId::unchecked(format!("approver-{seed}")),
+            verifying_key: SigningKey::from_bytes(&[seed; 32]).verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        });
+        serde_json::to_value(c).unwrap()
+    };
+    let (_, a) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(wider(61))).await;
+    admin_approves(&app, &world, &a, 0).await;
+    let (_, a) = admin_approves(&app, &world, &a, 1).await;
+    assert_eq!(state(&a), "scheduled", "{a}");
+    world.clock.advance(DELAY);
+    api.activate_due_signer_trust().unwrap();
+    assert_eq!(api.current_signer_trust().unwrap().config_epoch, Epoch(2));
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(wider(62))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "epoch 2 is taken: {refused}");
 }
 
 #[tokio::test]

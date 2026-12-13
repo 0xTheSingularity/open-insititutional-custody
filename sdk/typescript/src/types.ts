@@ -200,3 +200,74 @@ export interface AuditExport {
   operations: Record<string, unknown>;
   authority: Record<string, unknown>;
 }
+
+/** One administrator's signature over a proposal's `signed_hash`. */
+export interface CredentialSignature {
+  credential_id: string;
+  signature: SignatureBytes;
+}
+
+/** Ed25519 public key as its 32 bytes (how the API serializes signer keys). */
+export type Ed25519PublicKey = number[];
+
+/** Who signers take administrative acts, D1 receipts and approvals from. */
+export interface SignerGovernance {
+  /** `[credential_id, public key]` pairs; credential ids are unique. */
+  admin_keys: Array<[string, Ed25519PublicKey]>;
+  admin_quorum: number;
+  authority_key_id: string;
+  authority_pubkey: Ed25519PublicKey;
+  approvers: Array<{ credential_id: string; person_id: string; verifying_key: { ed25519: Ed25519PublicKey } | Record<string, unknown>; role: ApprovalRole }>;
+}
+
+/**
+ * What every signer accepts (`oic_signer::SignerTrustConfig`): its
+ * governance, verifier builds, chain profiles and the delay for widening
+ * changes, signed by the signer administrators.
+ */
+export interface SignerTrustConfig {
+  institution_id: string;
+  environment_id: string;
+  config_epoch: number;
+  /** `signer_trust_hash` of the configuration one epoch below; `null` at epoch 1. */
+  previous_config_hash: Hash32 | null;
+  governance: SignerGovernance;
+  /** Adapter id to accepted verifier build hashes. */
+  accepted_verifier_builds: Record<string, Hash32[]>;
+  chain_profiles: Array<Record<string, unknown>>;
+  privilege_expansion_delay_seconds: number;
+  /** Empty in a proposal body: administrators sign through approvals. */
+  administrative_signatures: CredentialSignature[];
+}
+
+/** Before/after diff of a configuration change. */
+export interface ConfigDiff {
+  entries: Array<{ path: string; before: string | null; after: string | null; widens: boolean }>;
+  direction: "widening" | "narrowing";
+}
+
+export type ProposalState =
+  | "pending_approvals"
+  | { scheduled: { activates_at: number } }
+  | { active: { at: number; commit_sequence: number | null } }
+  | { rejected: { reason: string } };
+
+/** A privileged configuration change (`GET /v1/configuration-proposals/{id}`). */
+export interface ConfigurationProposal {
+  proposal_id: string;
+  /** `{ signer_trust: { config } }`, `{ destination }`, `{ policy }`, `{ wallet }`, `{ recovery_ceremony }`, `{ approval_credential }` or `{ asset }`. */
+  change: { signer_trust: { config: SignerTrustConfig } } | Record<string, unknown>;
+  /** The 32 bytes administrators sign with Ed25519. */
+  signed_hash: Hash32;
+  diff: ConfigDiff;
+  proposed_by: string;
+  proposed_at: number;
+  signatures: CredentialSignature[];
+  state: ProposalState;
+}
+
+/** `GET /v1/signer-trust`: the configuration in force and the proposals not yet in force. */
+export interface SignerTrustStatus {
+  current: SignerTrustConfig;
+  pending: ConfigurationProposal[];
+}

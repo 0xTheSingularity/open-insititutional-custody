@@ -63,13 +63,57 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
 use storage::*;
+
+/// The signer trust configuration the signers put in force, once a signer
+/// trust proposal changed it (`Stack::sync_signer_trust`).
+const SIGNER_TRUST_FILE: &str = "signer-trust.json";
+/// The material enrollment the signers last put in force.
+const SIGNER_ENROLLMENT_FILE: &str = "signer-enrollment.json";
+/// Every material enrollment handed to the signers that some signer may
+/// hold in force beyond [`SIGNER_ENROLLMENT_FILE`]: written before the
+/// hand-off, pruned once every signer holds a newer one (the one in force
+/// stays, so a lost save of the checkpoint is recovered from it).
+const ENROLLMENT_HANDOFFS_FILE: &str = "signer-enrollment-handoffs.json";
+/// Serializes writes of [`ENROLLMENT_HANDOFFS_FILE`].
+static ENROLLMENT_HANDOFFS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The enrollments in `state`'s [`ENROLLMENT_HANDOFFS_FILE`].
+fn enrollment_handoffs(state: &Path) -> OicResult<Vec<MaterialEnrollment>> {
+    let path = state.join(ENROLLMENT_HANDOFFS_FILE);
+    if path.exists() { read(&path) } else { Ok(Vec::new()) }
+}
+
+/// Durably record `enrollment` in [`ENROLLMENT_HANDOFFS_FILE`] before a
+/// signer is handed it, so a stop after the signer puts it in force, before
+/// [`SIGNER_ENROLLMENT_FILE`] holds it, still opens that signer with it.
+pub(crate) fn record_enrollment_handoff(state: &Path, enrollment: &MaterialEnrollment) -> OicResult<()> {
+    let _serial = ENROLLMENT_HANDOFFS.lock().map_err(|_| OicError::internal("enrollment hand-off lock poisoned"))?;
+    let mut handed = enrollment_handoffs(state)?;
+    if !handed.contains(enrollment) {
+        handed.push(enrollment.clone());
+        replace(&state.join(ENROLLMENT_HANDOFFS_FILE), &handed)?;
+    }
+    Ok(())
+}
+
+/// Drop recorded hand-offs older than `held`, the oldest enrollment epoch
+/// any signer holds in force.
+fn prune_enrollment_handoffs(state: &Path, held: Epoch) -> OicResult<()> {
+    let _serial = ENROLLMENT_HANDOFFS.lock().map_err(|_| OicError::internal("enrollment hand-off lock poisoned"))?;
+    let handed = enrollment_handoffs(state)?;
+    let kept: Vec<MaterialEnrollment> = handed.iter().filter(|e| e.enrollment_epoch >= held).cloned().collect();
+    if kept.len() != handed.len() {
+        replace(&state.join(ENROLLMENT_HANDOFFS_FILE), &kept)?;
+    }
+    Ok(())
+}
 
 /// Profile label reported by the catalog and the binary; every surface
 /// states it.
@@ -89,13 +133,22 @@ pub struct Stack {
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
     /// Super wallet users on the Solana FROST key (see `users.rs`).
     users: Arc<users::LocalUsers>,
-    /// Asset hashes in the material enrollment the signers loaded at open.
-    /// A token enrolled later reaches the signers only after a restart.
-    signer_assets: std::collections::BTreeSet<Hash32>,
-    /// The admin-signed signer trust configuration the signers opened with.
-    signer_trust: oic_signer::SignerTrustConfig,
+    /// Every signer of the install, in participant order. Quorum-signed
+    /// signer trust proposals and newer material enrollments reach them
+    /// through [`Stack::sync_signer_trust`].
+    signers: Vec<Arc<Signer>>,
+    /// Where the signer trust configuration the signers put in force is
+    /// kept, so a restart opens them with it.
+    signer_trust_file: PathBuf,
+    /// What `signer_trust_file` durably holds (`None` before the first
+    /// write), so a failed write is retried on the next sync.
+    signer_trust_saved: std::sync::Mutex<Option<oic_signer::SignerTrustConfig>>,
+    /// Where the material enrollment the signers put in force is kept, and
+    /// what that file durably holds, as for the trust configuration.
+    signer_enrollment_file: PathBuf,
+    signer_enrollment_saved: std::sync::Mutex<Option<MaterialEnrollment>>,
     /// Every signer with its DEVELOPMENT domain-local halt (`signers.rs`).
-    signers: Arc<signers::LocalSigners>,
+    local_signers: Arc<signers::LocalSigners>,
     _lock: File,
 }
 
@@ -214,7 +267,14 @@ impl Stack {
                 "local stack storage: this install was provisioned before signers required an admin-signed material enrollment (schema 1), and it cannot be upgraded in place. It holds only development simulator funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
             ));
         }
-        let p: Provisioned = read_sealed(&state.join("provisioned.json"), &storage_key, PROVISIONED_PURPOSE)?;
+        let raw: Value = read_sealed(&state.join("provisioned.json"), &storage_key, PROVISIONED_PURPOSE)?;
+        if raw.get("trust_config").is_some_and(provision::earlier_trust_config) {
+            return Err(OicError::new(
+                ErrorCode::RecoveryRequired,
+                "local stack storage: this install's signers hold a signer trust configuration from before signer governance, and it cannot be upgraded in place: they bound its hash to its epoch, so they refuse the current shape. It holds only development funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+            ));
+        }
+        let p: Provisioned = serde_json::from_value(raw).map_err(io)?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
@@ -308,31 +368,58 @@ impl Stack {
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
         let api_store = Arc::new(ApiStore::open_sealed(state.join("api.sqlite"), inst(), environment_id.clone(), storage_key.clone()).map_err(migration)?);
-        // A token enrolled through `POST /v1/assets/proposals` or a super
-        // wallet user produced a newer admin-signed enrollment; the signers
-        // check its quorum again.
+        // The newest admin-signed enrollment, such as one a token enrolled
+        // through `POST /v1/assets/proposals` or a super wallet user produced.
         let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
-        let signer_assets = enrolled.assets.clone();
+        let signer_trust_file = state.join(SIGNER_TRUST_FILE);
+        let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() { Some(read(&signer_trust_file)?) } else { None };
+        let signer_enrollment_file = state.join(SIGNER_ENROLLMENT_FILE);
+        let signer_enrollment_saved: Option<MaterialEnrollment> = if signer_enrollment_file.exists() { Some(read(&signer_enrollment_file)?) } else { None };
+        let base_enrollment = signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone());
         let roots = TrustRoots {
-            authority_key_id: authority_key_id(),
-            authority_pubkey: authority.verifying_key(),
-            admin_keys: admins(&p)?,
-            admin_quorum: 2,
-            approvers: approver_credentials(&p)?,
-            trust_config: match &p.trust_config {
-                Some(c) => c.clone(),
-                None => {
+            trust_config: match (&signer_trust_saved, &p.trust_config) {
+                // The configuration the signers last put in force: they
+                // refuse to open with an older or a newer one.
+                (Some(c), _) | (None, Some(c)) => c.clone(),
+                (None, None) => {
                     let admin = dev_admin.as_ref().ok_or_else(|| {
                         OicError::invalid_request("this install predates signer trust configurations and has no development admin keys to sign one; bootstrap a new install")
                     })?;
-                    let mut c = provision::genesis_trust(&environment_id, &p.profiles);
+                    let mut c = provision::genesis_trust(&p, authority.verifying_key())?;
                     c.administrative_signatures = admin.quorum_sign(&oic_signer::signer_trust_hash(&c)?)?;
                     c
                 }
             },
-            enrolled_materials: Some(enrolled.clone()),
+            // The enrollment the signers last put in force, else (an install
+            // before they kept one) the newest; `sync_signer_trust` hands
+            // them a newer one through their delayed change path.
+            enrolled_materials: Some(base_enrollment.clone()),
             max_clock_skew_seconds: 30,
         };
+        // Every other configuration the signers may hold, oldest first: the
+        // provisioned one and each the API handed them. A stop after a
+        // signer put one in force but before `sync_signer_trust` saved it
+        // leaves the file behind that signer's ledger floor, and a signer
+        // that refused one the others took stays behind it; each signer
+        // opens with the one it holds.
+        let mut other_trust: Vec<oic_signer::SignerTrustConfig> = api_store
+            .signer_trust_proposal_records()?
+            .iter()
+            .filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust)
+            .chain(p.trust_config.clone())
+            .filter(|c| *c != roots.trust_config)
+            .collect();
+        other_trust.sort_by_key(|c| c.config_epoch);
+        other_trust.dedup();
+        // The same for material enrollments: the provisioned one, the
+        // newest, and each recorded as handed to the signers.
+        let mut other_enrollments: Vec<MaterialEnrollment> = enrollment_handoffs(state)?
+            .into_iter()
+            .chain([p.material_enrollment.clone(), enrolled.clone()])
+            .filter(|e| *e != base_enrollment)
+            .collect();
+        other_enrollments.sort_by_key(|e| e.enrollment_epoch);
+        other_enrollments.dedup();
         let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
         let mut local_signers = Vec::new();
@@ -401,29 +488,50 @@ impl Stack {
             }
             for ((participant, sealed), provider) in p.sealed[key_index].iter().zip(providers) {
                 let i = signers.len();
-                let signer = Arc::new(Signer::open(
-                    SignerIdentity {
-                        participant_id: participant.clone(),
-                        institution_id: inst(),
-                        environment_id: environment_id.clone(),
-                    },
-                    roots.clone(),
-                    BTreeMap::from([(
-                        p.profiles[key_index].adapter_id.clone(),
-                        adapter_list[key_index].clone(),
-                    )]),
-                    provider,
-                    Arc::new(FileLedger::open_fenced(
-                        state.join(format!("ledger-{i}")),
-                        Arc::new(AuthorityLedgerMark {
-                            authority: authority.clone(),
-                            ledger_id: format!("local-signer-ledger-{i}"),
-                        }),
-                    )?),
-                    Arc::new(FileGenerationStore::new(
-                        state.join(format!("generation-{i}.json")),
-                    )),
+                let ledger = Arc::new(FileLedger::open_fenced(
+                    state.join(format!("ledger-{i}")),
+                    Arc::new(AuthorityLedgerMark {
+                        authority: authority.clone(),
+                        ledger_id: format!("local-signer-ledger-{i}"),
+                    }),
                 )?);
+                let generations = Arc::new(FileGenerationStore::new(state.join(format!("generation-{i}.json"))));
+                let open = |trust_config: &oic_signer::SignerTrustConfig, enrollment: &MaterialEnrollment| {
+                    Signer::open(
+                        SignerIdentity {
+                            participant_id: participant.clone(),
+                            institution_id: inst(),
+                            environment_id: environment_id.clone(),
+                        },
+                        TrustRoots { trust_config: trust_config.clone(), enrolled_materials: Some(enrollment.clone()), ..roots.clone() },
+                        BTreeMap::from([(p.profiles[key_index].adapter_id.clone(), adapter_list[key_index].clone())]),
+                        provider.clone(),
+                        ledger.clone(),
+                        generations.clone(),
+                    )
+                };
+                // A refused open changes no floor, so the next candidate
+                // is tried from the same ledger state; the first error
+                // stands when none is the one this signer holds. Besides a
+                // pair the ledger refuses (RecoveryRequired), a pair whose
+                // enrollment lacks its configuration's quorum
+                // (InvalidSignature) is a mixed checkpoint: a stop between
+                // saving the configuration and the enrollment it needs.
+                let mut opened = open(&roots.trust_config, &base_enrollment);
+                let candidates = std::iter::once(&roots.trust_config)
+                    .chain(&other_trust)
+                    .flat_map(|c| std::iter::once(&base_enrollment).chain(&other_enrollments).map(move |e| (c, e)))
+                    .skip(1);
+                for (c, e) in candidates {
+                    if !matches!(&opened, Err(e) if matches!(e.code, ErrorCode::RecoveryRequired | ErrorCode::InvalidSignature)) {
+                        break;
+                    }
+                    if let Ok(s) = open(c, e) {
+                        opened = Ok(s);
+                    }
+                }
+                let signer = Arc::new(opened?
+                .with_trust_change_store(Arc::new(oic_signer::FileTrustChangeStore::new(state.join(format!("trust-changes-{i}.cbor")))))?);
                 signer.load_key(key, sealed)?;
                 let local = signers::LocalSigner::open(state, i, signer.clone(), key.clone(), clock.now())?;
                 endpoints.push(Arc::new(ReleaseFault {
@@ -642,6 +750,7 @@ impl Stack {
             wallet_locks: Default::default(),
         });
         api.install_material_enrollment(&enrolled)?;
+        api.install_signer_trust(&signers[0].trust_config())?;
         protect_files(state)?;
         let stack = Arc::new(Self {
             api,
@@ -654,15 +763,127 @@ impl Stack {
                 .to_bytes(),
             dev_admin,
             users,
-            signer_assets,
-            signer_trust: roots.trust_config.clone(),
-            signers: local_signers,
+            signers,
+            signer_trust_file,
+            signer_trust_saved: std::sync::Mutex::new(signer_trust_saved),
+            signer_enrollment_file,
+            signer_enrollment_saved: std::sync::Mutex::new(signer_enrollment_saved),
+            local_signers,
             _lock: lock,
         });
+        if let Err(e) = stack.sync_signer_trust() {
+            eprintln!("oic-local-stack: handing signer trust changes and enrollments to the signers: {e}");
+        }
         if live && !initial {
             spawn_live_scanner(&stack);
         }
         Ok(stack)
+    }
+    /// Hand every quorum-signed signer trust proposal the signers do not
+    /// hold yet to each signer, in epoch order, and the newest material
+    /// enrollment (an activated asset proposal advances the API's), then put
+    /// due ones in force.
+    ///
+    /// Each signer checks the quorum and order again and enforces the
+    /// expansion delay on its own clock; it keeps a scheduled change in its
+    /// trust change store, so a restart keeps the activation time. Whenever
+    /// the configuration in force differs from what `signer-trust.json`
+    /// holds it is written there (again after a failed write), and the next
+    /// open uses it; the enrollment in force goes to
+    /// `signer-enrollment.json` the same way, so a restart never opens the
+    /// signers with an enrollment they have not put in force (they refuse
+    /// it while a delay is set). Runs at open and after every request.
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
+    pub fn sync_signer_trust(&self) -> OicResult<()> {
+        // Held for the whole sync, so the in-force snapshots below and their
+        // writes cannot interleave with another request's sync and save an
+        // older epoch over a newer one.
+        let mut trust_saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
+        let mut enrollment_saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
+        // Due proposals go in force in the API first, the moment the
+        // signers would put them in force, so the API never accepts a
+        // replacement at an epoch the signers already filled.
+        self.api.activate_due_signer_trust()?;
+        let now = self.api.clock.now();
+        let mut signed: Vec<oic_signer::SignerTrustConfig> =
+            self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
+        signed.sort_by_key(|c| c.config_epoch);
+        let enrollment = self.api.store.material_enrollment()?;
+        // A refused change (say a configuration the signers' older enrollment
+        // lacks a quorum for) must not stop the others: due changes go in
+        // force first, every proposal is tried, and the first error is
+        // returned after the state in force is saved.
+        let mut first_error = None;
+        let mut note = |r: OicResult<()>| {
+            if let Err(e) = r {
+                first_error.get_or_insert(e);
+            }
+        };
+        let selected = signed.iter().map(oic_signer::signer_trust_hash).collect::<OicResult<std::collections::BTreeSet<Hash32>>>()?;
+        let deliver = |signer: &Signer, note: &mut dyn FnMut(OicResult<()>)| {
+            for config in &signed {
+                let in_force = signer.trust_config().config_epoch;
+                if config.config_epoch.0 == in_force.0 + 1 {
+                    note(signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now).map(|_| ()));
+                }
+            }
+        };
+        let state = self.signer_enrollment_file.parent().ok_or_else(|| OicError::internal("state directory"))?;
+        if let Some(e) = &enrollment {
+            if self.signers.iter().any(|s| s.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch)) {
+                record_enrollment_handoff(state, e)?;
+            }
+        }
+        for signer in &self.signers {
+            if let Some(e) = &enrollment {
+                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
+                    note(signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now).map(|_| ()));
+                }
+            }
+            // The API's proposals first: one the API selected at the same
+            // epoch replaces a schedule it superseded (say the process
+            // stopped between the API's commit and this hand-off).
+            deliver(signer, &mut note);
+            // A schedule the API rejected (superseded, or refused against
+            // a newer enrollment) must never go in force: drop it before
+            // activating due changes.
+            let mut discarded = true;
+            for o in signer.scheduled_trust_changes() {
+                if o.kind == oic_signer::TrustChangeKind::SignerTrust && !selected.contains(&o.hash) {
+                    let r = signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this signer trust proposal").map(|_| ());
+                    discarded &= r.is_ok();
+                    note(r);
+                }
+            }
+            // A schedule whose discard failed is still held: nothing goes
+            // in force on this signer until the next sync discards it.
+            if !discarded {
+                continue;
+            }
+            note(signer.activate_due_trust_changes(now).map(|_| ()));
+            // The next epoch, after one went in force above.
+            deliver(signer, &mut note);
+        }
+        let in_force = self.signer_trust_config();
+        if trust_saved.as_ref() != Some(&in_force) {
+            replace(&self.signer_trust_file, &in_force)?;
+            *trust_saved = Some(in_force);
+        }
+        if let Some(in_force) = self.signers[0].material_enrollment() {
+            if enrollment_saved.as_ref() != Some(&in_force) {
+                replace(&self.signer_enrollment_file, &in_force)?;
+                *enrollment_saved = Some(in_force);
+            }
+        }
+        if let Some(held) = self.signers.iter().filter_map(|s| s.material_enrollment().map(|e| e.enrollment_epoch)).min() {
+            prune_enrollment_handoffs(state, held)?;
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    /// The signer trust configuration the signers hold in force.
+    fn signer_trust_config(&self) -> oic_signer::SignerTrustConfig {
+        self.signers[0].trust_config()
     }
     /// The HTTP router: the `oic-service-api` routes merged with the
     /// `/local/v1/*` extensions. Every request first advances the
@@ -677,12 +898,13 @@ impl Stack {
     /// policy editor builds on the current rules. `wallets` lists the
     /// provisioned wallets and every API-enrolled one, such as a super
     /// wallet user's, so the console can send from it. `signer_assets`
-    /// lists the asset IDs the running signers can sign for: the signers
-    /// load the material enrollment once at open, so a token enrolled since
-    /// then is missing until the stack restarts, and a console shows it as
-    /// needing a restart instead of offering a send. `signer_trust_config`
-    /// is the admin-signed verifier builds and chain profiles the signers
-    /// accept (`oic_signer::SignerTrustConfig`).
+    /// lists the asset IDs the running signers can sign for: those in the
+    /// material enrollment the signers hold in force, so a token enrolled
+    /// while a privilege-expansion delay runs is missing until it passes,
+    /// and a console shows it as pending instead of offering a send. `signer_trust_config`
+    /// is the admin-signed signer governance, verifier builds and chain
+    /// profiles the signers hold in force (`oic_signer::SignerTrustConfig`);
+    /// pending changes are at `GET /v1/signer-trust`.
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop`
     pub fn catalog(&self) -> OicResult<Value> {
@@ -699,7 +921,8 @@ impl Stack {
         let mut wallets = p.wallets.clone();
         wallets.extend(self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)));
         // Registry assets the running signers can sign for; an enrolled token
-        // missing here needs a stack restart before it can be sent.
+        // missing here waits for the signers to put its enrollment in force.
+        let held = self.signers[0].material_enrollment().map(|e| e.assets).unwrap_or_default();
         let signer_assets: Vec<AssetId> = self
             .api
             .credentials
@@ -710,12 +933,12 @@ impl Stack {
             .into_iter()
             .map(|e| e.asset)
             .chain(p.assets.iter().cloned())
-            .filter(|a| oic_policy_kernel::asset_hash(a).is_ok_and(|h| self.signer_assets.contains(&h)))
+            .filter(|a| oic_policy_kernel::asset_hash(a).is_ok_and(|h| held.contains(&h)))
             .map(|a| a.asset_id)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust_config(),"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {

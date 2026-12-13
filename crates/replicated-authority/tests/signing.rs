@@ -47,15 +47,17 @@ fn signer(
         })
         .unwrap();
     assert_eq!(&generated.descriptor, key);
-    let roots = TrustRoots {
+    let governance = oic_signer::SignerGovernance {
+        admin_keys: fixture.executor.authority.admin_keys.clone(),
+        admin_quorum: 2,
         // Unrelated public key only: this test never constructs a D1 authority.
         authority_key_id: KeyId::unchecked("unused-d1"),
         authority_pubkey: SigningKey::from_bytes(&[199; 32]).verifying_key(),
-        admin_keys: fixture.executor.authority.admin_keys.clone(),
-        admin_quorum: 2,
         // Enrollment must come from the finalized log, not these local roots.
         approvers: vec![],
-        trust_config: common::registry_trust_config(&fixture.executor.registry, &fixture.executor.adapters, &fixture.profile),
+    };
+    let roots = TrustRoots {
+        trust_config: common::registry_trust_config(&fixture.executor.registry, &fixture.executor.adapters, &fixture.profile, governance),
         // The signer pins the same records the replica's registry pins.
         enrolled_materials: Some(common::registry_enrollment(&fixture.executor.registry)),
         max_clock_skew_seconds: 30,
