@@ -24,7 +24,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { AlertTriangle, Copy, LockKeyhole } from "lucide-react";
+import { AlertTriangle, Copy, LockKeyhole, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -3071,7 +3071,22 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
               });
             }}
           >
-            <h3 className="text-sm font-medium">Record a one-signer-loss drill</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-medium">Record a one-signer-loss drill</h3>
+              {/* Halts and test transfers happen outside this card; read them again without reloading the page. */}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  roster.reload();
+                  custody.reload();
+                  drills.reload();
+                }}
+              >
+                <RotateCw aria-hidden="true" /> Refresh evidence
+              </Button>
+            </div>
             {permitting.length === 0 ? (
               <p className="text-sm text-muted-foreground">No key here permits losing a signer.</p>
             ) : halted.length === 0 ? (

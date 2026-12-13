@@ -1727,17 +1727,27 @@ pub fn outstanding_reservations<S: AuthorityStore>(
 
 /// Like [`outstanding_reservations`], but only for `wallet`: reservations
 /// that do not name it are skipped instead of refused, so a pending
-/// transaction on another chain cannot block this wallet's check. A
-/// reservation that names `wallet` and another enrolled wallet is refused.
+/// transaction on another chain cannot block this wallet's check.
+/// `source` names the wallet a reservation's intent spends from when the
+/// caller knows it; that settles a UTXO, which names no owner, even with
+/// several wallets in one vault. Otherwise a reservation whose resources
+/// match `wallet` and another enrolled wallet is refused.
 pub fn wallet_reservations<S: AuthorityStore>(
     store: &S,
     wallets: &[ChainWallet],
     wallet: &ChainWallet,
     native_assets: &BTreeMap<NetworkId, AssetId>,
+    source: impl Fn(&IntentId) -> Option<ChainWalletId>,
 ) -> OicResult<BTreeMap<AssetId, Amount>> {
     store.read(|s| {
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
+            if let Some(owner) = source(&r.intent_id) {
+                if owner == wallet.chain_wallet_id {
+                    add_reserved(&mut totals, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
+                }
+                continue;
+            }
             if !reserves_wallet(&r.reservation, wallet) {
                 continue;
             }

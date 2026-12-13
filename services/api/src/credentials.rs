@@ -146,6 +146,8 @@ pub struct CredentialView {
 }
 
 const KIND: &str = "api_credential";
+/// Record kind that claims a governed credential's token hash for one proposal.
+const TOKEN_CLAIM: &str = "api_credential_token";
 /// The scopes a governed credential may hold.
 const SERVICE_SCOPES: [Scope; 7] = [Scope::Read, Scope::Propose, Scope::Submit, Scope::Broadcast, Scope::Approve, Scope::Audit, Scope::Reconcile];
 
@@ -278,7 +280,11 @@ impl<S: AuthorityStore> Api<S> {
             if self.credentials.iter().any(|c| c.credential_id == change.credential_id || c.token_hash == change.token_hash) {
                 return Ok(ProposalState::Rejected { reason: "the deployment roster now uses this credential id or token".into() });
             }
-            if self.store.records::<GovernedCredential>(KIND)?.iter().any(|g| g.proposal_id != proposal.proposal_id && g.change.token_hash == change.token_hash) {
+            // Claim the token hash in one insert, so two proposals naming
+            // the same hash cannot both activate even when applied at once.
+            // A claim stays with its proposal; a rejected enrollment's token
+            // is never reused because the console generates a new one.
+            if self.store.insert_record(TOKEN_CLAIM, &change.token_hash.to_hex(), &proposal.proposal_id)? != proposal.proposal_id {
                 return Ok(ProposalState::Rejected { reason: "another governed credential uses this token".into() });
             }
             if self.store.insert_record(KIND, id, &record)?.proposal_id != proposal.proposal_id {

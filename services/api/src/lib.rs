@@ -295,7 +295,7 @@ impl<S: AuthorityStore> Api<S> {
 
     /// The rostered credential with this token digest, else a governed one
     /// that is active and unexpired now (see `credentials.rs`).
-    fn credential(&self, token_hash: &Hash32) -> OicResult<Option<ApiCredential>> {
+    pub(crate) fn credential(&self, token_hash: &Hash32) -> OicResult<Option<ApiCredential>> {
         if let Some(c) = self.credentials.iter().find(|c| &c.token_hash == token_hash) {
             return Ok(Some(c.clone()));
         }
@@ -1220,7 +1220,9 @@ impl<S: AuthorityStore> Api<S> {
             .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
             .ok_or_else(|| OicError::budget("native requirement overflows"))?;
         let natives = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
-        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives)?
+        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives, |intent| {
+            self.store.get(intent).ok().map(|r| r.intent.chain_wallet_id)
+        })?
             .get(&native.asset_id)
             .copied()
             .unwrap_or_default();

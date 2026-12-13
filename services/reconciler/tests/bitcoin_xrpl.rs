@@ -656,5 +656,25 @@ fn wallet_reservations_skip_other_chains_and_count_their_own() {
     let natives = BTreeMap::from([(evm.clone(), native.clone())]);
     let wallets = [wallet.clone()];
     assert!(outstanding_reservations(&store, &wallets, &natives).is_err(), "the deployment-wide sum cannot attribute the XRPL reservation");
-    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives).unwrap(), BTreeMap::from([(native, Amount(75))]));
+    let unknown = |_: &IntentId| None;
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(75))]));
+
+    // A UTXO names no owner. With two Bitcoin wallets in one vault, the
+    // reservation's intent says which one spends; without it the
+    // attribution is ambiguous and refused.
+    let btc = NetworkId::unchecked("bitcoin-regtest");
+    let btc_native = AssetId::unchecked("native-btc");
+    let btc_wallet = |id: &str, byte: u8| ChainWallet { chain_wallet_id: ChainWalletId::unchecked(id), network_id: btc.clone(), chain_profile_id: ChainProfileId::unchecked("btc"), address: Bytes(vec![byte; 20]), ..wallet.clone() };
+    let (a, b) = (btc_wallet("btc-a", 1), btc_wallet("btc-b", 2));
+    let mut state = oic_authorization_state::AuthorityState::default();
+    let mut utxo = record("btc-1", NativeResource::BitcoinUtxo { network_id: btc.clone(), txid: Bytes(vec![9; 32]), vout: 0 }, 0, (btc.clone(), 300));
+    utxo.reservation.claims.asset_outflows = vec![AssetOutflow { asset_id: btc_native.clone(), amount_base_units: Amount(5_000) }];
+    state.reservations.insert(utxo.reservation.reservation_id.clone(), utxo);
+    let store = InMemoryAuthorityStore::from_state(state);
+    let natives = BTreeMap::from([(btc.clone(), btc_native.clone())]);
+    let wallets = [a.clone(), b.clone()];
+    let from_a = |i: &IntentId| (i.as_str() == "btc-1").then(|| a.chain_wallet_id.clone());
+    assert_eq!(wallet_reservations(&store, &wallets, &a, &natives, from_a).unwrap(), BTreeMap::from([(btc_native, Amount(5_300))]));
+    assert_eq!(wallet_reservations(&store, &wallets, &b, &natives, from_a).unwrap(), BTreeMap::new(), "wallet b's own spends are not blocked");
+    assert!(wallet_reservations(&store, &wallets, &b, &natives, unknown).is_err(), "an unattributable UTXO is still refused");
 }

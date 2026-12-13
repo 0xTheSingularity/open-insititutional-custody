@@ -61,10 +61,10 @@ fn require_scope<S: AuthorityStore>(
     p: &ApiCredential,
     scope: Scope,
 ) -> Result<(), HttpError> {
-    let held = api.credentials.iter().any(|c| {
-        c.token_hash == p.token_hash
-            && c.credential_id == p.credential_id
-            && c.scopes.iter().any(|s| s.grants(scope))
+    // The rostered credential or an active governed one (credentials.rs),
+    // rechecked now so a revoked or expired governed credential fails here.
+    let held = api.credential(&p.token_hash)?.is_some_and(|c| {
+        c.credential_id == p.credential_id && c.scopes.iter().any(|s| s.grants(scope))
     });
     if held {
         Ok(())

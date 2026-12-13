@@ -793,7 +793,7 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     // An expiring credential stops at its expiry without a revocation.
     let short = "short-lived-token";
     let (_, proposal) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(json!({
-        "credential_id": "one-day", "token_hash": sha256(short.as_bytes()), "vaults": [vault_id()], "scopes": ["read"],
+        "credential_id": "one-day", "token_hash": sha256(short.as_bytes()), "vaults": [vault_id()], "scopes": ["read", "propose"],
         "expires_at": world.clock.now().0 + DELAY + 60, "reason": "one audit export",
     }))).await;
     admin_approves(&app, &world, &proposal, 0).await;
@@ -801,11 +801,30 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     world.clock.advance(DELAY);
     call(&app, "POST", &format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap()), "admin", None).await;
     assert_eq!(call(&app, "GET", &wallet, short, None).await.0, StatusCode::OK);
+    // Its propose scope passes the HTTP scope gate: the malformed body is
+    // what the route refuses, not the credential.
+    assert_eq!(call(&app, "POST", "/v1/intents", short, Some(json!("malformed"))).await.0, StatusCode::BAD_REQUEST, "a governed propose scope reaches the write route");
     world.clock.advance(60);
     assert_eq!(call(&app, "GET", &wallet, short, None).await.0, StatusCode::UNAUTHORIZED);
     let rows = call(&app, "GET", "/v1/api-credentials", "admin", None).await.1;
     let expired = rows.as_array().unwrap().iter().find(|r| r["credential_id"] == "one-day").unwrap();
     assert_eq!(expired["state"], "expired");
+
+    // Two pending enrollments may name one token hash; only the first to
+    // activate claims it, so one bearer never maps to two credentials.
+    let shared = sha256(b"shared-token");
+    let enroll = |id: &str| json!({"credential_id": id, "token_hash": shared, "vaults": [vault_id()], "scopes": ["read"], "expires_at": world.clock.now().0 + 10 * DELAY, "reason": "twin"});
+    let (_, first) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(enroll("twin-a"))).await;
+    let (_, second) = call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(enroll("twin-b"))).await;
+    for p in [&first, &second] {
+        admin_approves(&app, &world, p, 0).await;
+        admin_approves(&app, &world, p, 1).await;
+    }
+    world.clock.advance(DELAY);
+    let activate = |p: &Value| format!("/v1/configuration-proposals/{}/activate", p["proposal_id"].as_str().unwrap());
+    assert_eq!(state(&call(&app, "POST", &activate(&first), "admin", None).await.1), "active");
+    let (_, lost) = call(&app, "POST", &activate(&second), "admin", None).await;
+    assert_eq!(lost["state"]["rejected"]["reason"], "another governed credential uses this token", "{lost}");
     // A deployment that reports no signers says so instead of an empty roster.
     let (status, error) = call(&app, "GET", "/v1/signers", "only-read", None).await;
     assert_eq!((status, error["code"].as_str()), (StatusCode::BAD_REQUEST, Some("UNSUPPORTED_CAPABILITY")));
