@@ -490,6 +490,8 @@ async fn recovery_ceremony_proposal_needs_the_recover_scope_and_admin_quorum() {
 struct Ceremonies {
     opened: Mutex<Vec<oic_peer_wire::CeremonyOpen>>,
     refuse: Mutex<Option<ErrorCode>>,
+    /// The descriptor each completed ceremony produced.
+    completed: Mutex<std::collections::BTreeMap<String, KeyDescriptor>>,
 }
 
 impl CeremonyRunner for Ceremonies {
@@ -499,6 +501,13 @@ impl CeremonyRunner for Ceremonies {
         }
         self.opened.lock().push(open);
         Ok(())
+    }
+
+    fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
+        if !self.opened.lock().iter().any(|o| o.ceremony_id == *id) {
+            return Err(OicError::new(ErrorCode::NotFound, "no such ceremony"));
+        }
+        Ok(self.completed.lock().get(id.as_str()).cloned())
     }
 }
 
@@ -514,7 +523,17 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]))).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let runner = Arc::new(Ceremonies::default());
-    let app = router(api_with(&world, &evm.chain, &dir.path().join("api.sqlite"), false, Some(runner.clone())));
+    let api = api_with(&world, &evm.chain, &dir.path().join("api.sqlite"), false, Some(runner.clone()));
+    let c = &evm.chain;
+    api.install_material_enrollment(
+        &oic_policy_kernel::sign_material_enrollment(
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+            &world.admins,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let app = router(api.clone());
     let key = &evm.chain.key;
     let ceremony = |kind: &str, participants: Value, replaced: Option<ParticipantId>, reason: &str| {
         let mut c = json!({
@@ -551,12 +570,55 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert_eq!((opened[0].ceremony.key_id.clone(), opened[0].ceremony.key_epoch), (key.key_id.clone(), Epoch(key.key_epoch.0 + 1)));
     assert_eq!(opened[0].ceremony.participants, key.participants);
 
+    // Until its descriptor is enrolled, the new epoch signs nothing: the
+    // enrollment is proposed from the completed ceremony and needs the
+    // admin quorum. It narrows (same participants), so it applies at quorum.
+    let enroll = format!("/v1/recovery-ceremonies/{id}/enrollment");
+    let (status, error) = call(&app, "POST", &enroll, "only-recover", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the ceremony still runs: {error}");
+    let refreshed = KeyDescriptor { key_epoch: Epoch(key.key_epoch.0 + 1), ..key.clone() };
+    runner.completed.lock().insert(format!("recovery-{id}"), refreshed.clone());
+    assert_eq!(call(&app, "POST", &enroll, "only-read", None).await.0, StatusCode::FORBIDDEN);
+    let (status, proposal) = call(&app, "POST", &enroll, "only-recover", None).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    assert_eq!(proposal["diff"]["direction"], "narrowing", "{proposal}");
+    assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, *key, "not enrolled before the quorum");
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, refreshed, "wallets now sign with the new epoch");
+    let enrollment = api.material_enrollment().unwrap();
+    assert_eq!(enrollment.enrollment_epoch, Epoch(2));
+    assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&refreshed).unwrap()));
+    assert!(!enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(key).unwrap()), "the retired epoch is unenrolled");
+    let (status, _) = call(&app, "POST", &enroll, "only-recover", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the same epoch is not enrolled twice");
+    let key = &refreshed;
+
     // Share replacement: a repair of the named participant's share.
     let target = key.participants[0].clone();
     let (_, done) = approve(ceremony("share_replacement", json!(key.participants), Some(target.clone()), "lost disk")).await;
     assert_eq!(state(&done), "active", "{done}");
     let helpers: Vec<ParticipantId> = key.participants.iter().filter(|p| **p != target).cloned().collect();
-    assert_eq!(runner.opened.lock()[1].procedure, oic_peer_wire::CeremonyProcedure::Repair { helpers, target });
+    assert_eq!(runner.opened.lock()[1].procedure, oic_peer_wire::CeremonyProcedure::Repair { helpers, target: target.clone() });
+    // It builds on the enrolled epoch 2, not on the catalog's retired epoch 1.
+    let next = if key.backend_id == "frost-ed25519" { key.key_epoch } else { Epoch(key.key_epoch.0 + 1) };
+    assert_eq!(runner.opened.lock()[1].ceremony.key_epoch, next);
+    // A FROST repair rebuilds the share at the epoch the helpers hold; a
+    // cggmp24 repair is a refresh the target joins, at the next epoch.
+    let replacement = RecoveryCeremony {
+        key_id: key.key_id.clone(),
+        kind: RecoveryCeremonyKind::ShareReplacement,
+        new_participants: key.participants.clone(),
+        new_threshold: key.threshold,
+        recovery_profile: key.recovery_profile.clone(),
+        reason: "lost disk".into(),
+        replaced: Some(target),
+    };
+    for (backend, epoch) in [("frost-ed25519", key.key_epoch), ("cggmp24-secp256k1", Epoch(key.key_epoch.0 + 1))] {
+        let key = KeyDescriptor { backend_id: backend.into(), ..key.clone() };
+        assert_eq!(recovery_ceremony_open("p", &key, &replacement, UnixSeconds(T0)).unwrap().ceremony.key_epoch, epoch, "{backend}");
+    }
 
     // Adding a new participant is a reshare, which signer cores do not run.
     let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;

@@ -277,16 +277,36 @@ under test):
 - **Node runner.** `oic-node provision --chain evm` generates a cggmp24
   2-of-3 chain key instead of a dev single key and lists key committees for
   epochs 1 to 8; `oic-node refresh` and `oic-node repair --target N` run the
-  ceremonies for either chain and enroll the new descriptor.
+  ceremonies for either chain and enroll the new descriptor, together with
+  every registered super wallet user's key descriptor at the new epoch.
+  The running cores take that enrollment at once
+  (`SignerCore::advance_material_enrollment`, over the core socket) and
+  `roots.bin` keeps it for restarts. A core that stopped after installing
+  a cggmp24 share (raising the durable floor) but before publishing it
+  resumes the staged share when it starts, instead of failing on the
+  retired one. After a FROST refresh or repair the core reloads each
+  registered user's key at the new epoch.
 - **API.** With `Api::ceremonies` set (an `ipc::Client` implements
   `CeremonyRunner`), an active `POST /v1/recovery-ceremonies/proposals`
   proposal opens `recovery-<proposal_id>`: `rotation` and `recovery` refresh,
   `share_replacement` with `replaced` repairs. A participant change the
-  cores cannot run, or a core's refusal, leaves the proposal `rejected`.
+  cores cannot run, or a core's refusal, leaves the proposal `rejected`
+  (a concurrent activation that finds the ceremony already open is not a
+  refusal). A refresh opens at the key's next epoch; a repair at the
+  current epoch for FROST and the next for cggmp24. Once the ceremony
+  completes, `POST /v1/recovery-ceremonies/{id}/enrollment` proposes the
+  next material enrollment with the new descriptor in place of the retired
+  one; when the admin quorum signs it (it narrows unless members were added
+  or the threshold lowered), wallets on the key sign with the new epoch and
+  later proposals build on it. Until then the key signs nothing: its old
+  shares are gone.
 - **Durable epoch floor.** Both providers take
   `with_epoch_floor(Arc<dyn KeyEpochFloor>)`; `FileKeyEpochFloor` keeps one
   file per key, and `oic-node` keeps it beside the ledger witness, outside
-  the node directory. A restored older share is refused
+  the node directory. A cggmp24 instance with a floor re-shares only
+  through the staged refresh: the unstaged committee-change path
+  (`reshare_start`) would raise the floor before its user records are
+  written, so it is refused there (`UnsupportedCapability`). A restored older share is refused
   (`a33_durable_floor_refuses_a_restored_old_share`,
   `durable_floor_refuses_a_restored_old_share`).
 - **Removed members.** A dealer left out of the refreshed committee must

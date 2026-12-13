@@ -151,6 +151,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/destinations/proposals", post(propose_destination::<S>))
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
+        .route("/v1/recovery-ceremonies/{id}/enrollment", post(propose_key_enrollment::<S>))
         .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
         .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
@@ -313,6 +314,16 @@ async fn propose_recovery<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Recover, "recovery ceremony", |a, p, c| a.propose_recovery_ceremony(p, c)).await
+}
+/// `POST /v1/recovery-ceremonies/{id}/enrollment` (recover on every vault using the key).
+async fn propose_key_enrollment<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Recover)?;
+    blocking(move || api.propose_key_enrollment(&p, &id)).await
 }
 /// `GET /v1/configuration-proposals/{id}` (read on the governed vaults).
 async fn configuration_proposal<S: AuthorityStore + 'static>(

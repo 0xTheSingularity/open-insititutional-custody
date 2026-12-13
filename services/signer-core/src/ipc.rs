@@ -44,6 +44,7 @@ enum Request {
     OpenCeremony(Box<CeremonyOpen>),
     DeliverCeremony { from: NodeId, frame: Bytes },
     CeremonyStatus { ceremony_id: SigningSessionId },
+    AdvanceEnrollment(Box<MaterialEnrollment>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +148,7 @@ impl Server {
             Request::OpenCeremony(open) => self.core.open_ceremony(*open).map(|_| Reply::Done),
             Request::DeliverCeremony { from, frame } => self.core.deliver_ceremony(&from, frame.as_slice()).map(|_| Reply::Done),
             Request::CeremonyStatus { ceremony_id } => self.core.ceremony_status(&ceremony_id).map(Reply::Ceremony),
+            Request::AdvanceEnrollment(enrollment) => self.core.advance_material_enrollment(*enrollment).map(|_| Reply::Done),
         };
         write(stream, &response)
     }
@@ -257,6 +259,15 @@ impl Client {
     pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
         match self.call(Request::CeremonyStatus { ceremony_id: ceremony_id.clone() })? {
             Reply::Ceremony(status) => Ok(status),
+            _ => Err(failure()),
+        }
+    }
+
+    /// Put a newer admin-signed material enrollment in force on the core's
+    /// running signer; see `SignerCore::advance_material_enrollment`.
+    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+        match self.call(Request::AdvanceEnrollment(Box::new(enrollment)))? {
+            Reply::Done => Ok(()),
             _ => Err(failure()),
         }
     }

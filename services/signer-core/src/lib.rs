@@ -41,7 +41,7 @@ pub mod ecdsa_ceremony;
 pub mod ipc;
 pub mod remote;
 
-pub use ceremony::{ceremony_key_paths, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
+pub use ceremony::{ceremony_key_paths, staged_key_dir, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 pub use ecdsa_ceremony::PrimeSource;
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -580,6 +580,23 @@ impl SignerCore {
             .append(self.config.node_id.as_str(), action, commitments, epoch, "")
             .map(|_| ())
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
+    }
+
+    /// Put a newer admin-signed material enrollment in force on this core's
+    /// signer without a restart, for example one that enrolls the key
+    /// epoch a refresh or repair produced. The signer's checks apply (quorum
+    /// signatures, institution and environment, a newer epoch raised as a
+    /// rollback-protected floor; see `Signer::advance_material_enrollment`);
+    /// the change is journaled as `signer.enrollment_advanced`. Keep the
+    /// enrollment where the next start reads its trust roots too.
+    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+        if self.state.lock().halt.halted {
+            return Err(rejected(ErrorCode::NodeHalted));
+        }
+        let hash = sha256(&canonical_bytes(&enrollment)?);
+        let epoch = enrollment.enrollment_epoch;
+        self.signer.advance_material_enrollment(enrollment)?;
+        self.journal("signer.enrollment_advanced", BTreeMap::from([("enrollment".into(), hash)]), epoch)
     }
 
     /// Apply a local emergency halt or unhalt (RFC 0003 §10.1); needs no consensus.

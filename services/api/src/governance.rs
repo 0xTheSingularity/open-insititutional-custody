@@ -85,6 +85,10 @@ pub trait CeremonyRunner: Send + Sync {
     /// the core's refusal (`Conflict` for a key already being refreshed or
     /// repaired, `InvalidRequest` for a committee the roster does not list).
     fn open(&self, open: CeremonyOpen) -> OicResult<()>;
+    /// The descriptor ceremony `id` produced on this runner's core, or
+    /// `None` while it runs. Errors: `NotFound` for a ceremony the core
+    /// does not know, `SessionRejected` for one it aborted.
+    fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>>;
 }
 
 impl CeremonyRunner for oic_service_signer_core::ipc::Client {
@@ -92,14 +96,27 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
         if self.ceremony_status(&open.ceremony_id).is_ok() {
             return Ok(());
         }
-        self.open_ceremony(open)
+        // A concurrent activation of the same proposal may open it between
+        // the probe and this call; the core then refuses the repeated id.
+        let id = open.ceremony_id.clone();
+        self.open_ceremony(open).or_else(|e| if self.ceremony_status(&id).is_ok() { Ok(()) } else { Err(e) })
+    }
+
+    fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
+        match self.ceremony_status(id)? {
+            oic_service_signer_core::CeremonyStatus::Complete(descriptor) => Ok(Some(*descriptor)),
+            oic_service_signer_core::CeremonyStatus::Running => Ok(None),
+            oic_service_signer_core::CeremonyStatus::Aborted => Err(OicError::new(ErrorCode::SessionRejected, "the signer cores aborted this ceremony")),
+        }
     }
 }
 
 /// The ceremony an active `ceremony` proposal for `key` runs: a refresh for
-/// rotation and recovery, a repair of `replaced` for share replacement, at
-/// the key's next epoch. `InvalidRequest` when the proposal names no
-/// ceremony the signer cores run.
+/// rotation and recovery, at the key's next epoch, or a repair of `replaced`
+/// for share replacement, at the key's current epoch for FROST (which
+/// rebuilds the lost share in place) and at the next one for cggmp24 (whose
+/// repair is a refresh the target joins). `InvalidRequest` when the proposal
+/// names no ceremony the signer cores run.
 pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: &RecoveryCeremony, now: UnixSeconds) -> OicResult<CeremonyOpen> {
     let procedure = match (ceremony.kind, &ceremony.replaced) {
         (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) => CeremonyProcedure::Refresh,
@@ -112,11 +129,16 @@ pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: 
             ))
         }
     };
+    let key_epoch = if matches!(procedure, CeremonyProcedure::Repair { .. }) && key.backend_id == oic_crypto_provider_frost_ed25519::BACKEND_ID {
+        key.key_epoch
+    } else {
+        Epoch(key.key_epoch.0.checked_add(1).ok_or_else(|| OicError::invalid_request("key epoch exhausted"))?)
+    };
     Ok(CeremonyOpen {
         ceremony_id: SigningSessionId::unchecked(format!("recovery-{proposal_id}")),
         ceremony: oic_crypto_provider::KeygenCeremony {
             key_id: key.key_id.clone(),
-            key_epoch: Epoch(key.key_epoch.0.checked_add(1).ok_or_else(|| OicError::invalid_request("key epoch exhausted"))?),
+            key_epoch,
             institution_id: key.institution_id.clone(),
             environment_id: key.environment_id.clone(),
             participants: ceremony.new_participants.clone(),
@@ -165,6 +187,10 @@ pub enum ConfigurationChange {
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
     Asset { asset: Asset, enrollment: MaterialEnrollment },
+    /// The key descriptor a completed recovery ceremony produced (a new
+    /// epoch of an enrolled key) and the next material enrollment that
+    /// lists it; administrators sign the enrollment's hash.
+    KeyEnrollment { key: Box<KeyDescriptor>, enrollment: MaterialEnrollment },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -213,6 +239,16 @@ pub struct EnrolledWallet {
     /// Its key descriptor.
     pub key: KeyDescriptor,
     /// The configuration proposal that activates it.
+    pub proposal_id: String,
+}
+
+/// The newest epoch of a key, enrolled by an activated key-enrollment
+/// proposal after a refresh or repair. Stored under kind `key`, id
+/// `<key_id>@<key_epoch>`; the newest supersedes the catalog's or the
+/// enrolled wallet's descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EnrolledKey {
+    pub key: KeyDescriptor,
     pub proposal_id: String,
 }
 
@@ -305,10 +341,16 @@ impl<S: AuthorityStore> Api<S> {
     pub fn wallet(&self, id: &ChainWalletId) -> OicResult<(ChainWallet, KeyDescriptor)> {
         if let Some(w) = self.catalog.wallets.get(id) {
             let key = self.catalog.keys.get(&w.key_id).ok_or_else(|| missing("key descriptor"))?;
-            return Ok((w.clone(), key.clone()));
+            return Ok((w.clone(), self.newest_epoch(key.clone())?));
         }
         let e: EnrolledWallet = self.store.record("wallet", id.as_str())?.ok_or_else(|| missing("wallet"))?;
-        Ok((e.wallet, e.key))
+        Ok((e.wallet, self.newest_epoch(e.key)?))
+    }
+
+    /// `key`, or the newer epoch of it a key-enrollment proposal enrolled.
+    fn newest_epoch(&self, key: KeyDescriptor) -> OicResult<KeyDescriptor> {
+        let newest = self.store.records::<EnrolledKey>("key")?.into_iter().map(|e| e.key).filter(|k| k.key_id == key.key_id).max_by_key(|k| k.key_epoch);
+        Ok(newest.filter(|k| k.key_epoch > key.key_epoch).unwrap_or(key))
     }
 
     /// Every wallet this deployment knows: the catalog plus API-enrolled
@@ -599,14 +641,15 @@ impl<S: AuthorityStore> Api<S> {
         Ok(proposals)
     }
 
-    fn key(&self, key_id: &KeyId) -> OicResult<KeyDescriptor> {
-        if let Some(k) = self.catalog.keys.get(key_id) {
-            return Ok(k.clone());
-        }
-        self.store.records::<EnrolledWallet>("wallet")?.into_iter().find(|e| &e.key.key_id == key_id).map(|e| e.key).ok_or_else(|| missing("key"))
+    pub(crate) fn key(&self, key_id: &KeyId) -> OicResult<KeyDescriptor> {
+        let key = match self.catalog.keys.get(key_id) {
+            Some(k) => k.clone(),
+            None => self.store.records::<EnrolledWallet>("wallet")?.into_iter().find(|e| &e.key.key_id == key_id).map(|e| e.key).ok_or_else(|| missing("key"))?,
+        };
+        self.newest_epoch(key)
     }
 
-    fn key_vaults(&self, key_id: &KeyId) -> OicResult<Vec<VaultId>> {
+    pub(crate) fn key_vaults(&self, key_id: &KeyId) -> OicResult<Vec<VaultId>> {
         let mut vaults: Vec<VaultId> = self.catalog.wallets.values().filter(|w| &w.key_id == key_id).map(|w| w.vault_id.clone()).collect();
         vaults.extend(self.store.records::<EnrolledWallet>("wallet")?.into_iter().filter(|e| &e.wallet.key_id == key_id).map(|e| e.wallet.vault_id));
         vaults.sort();
@@ -623,6 +666,7 @@ impl<S: AuthorityStore> Api<S> {
             ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
+            ConfigurationChange::KeyEnrollment { key, .. } => Some(self.key_vaults(&key.key_id)?),
         })
     }
 
@@ -822,6 +866,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
+            ConfigurationChange::KeyEnrollment { key, enrollment } => return self.activate_key(proposal, key, enrollment, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already

@@ -324,6 +324,15 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     let (roster, admins) = roster(&world, &sol, &members);
     let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "a")).collect();
 
+    // A super wallet user registered under the key, loaded into each signer.
+    let root = RootId::from_canonical_address("refresh-user").unwrap();
+    let registration = UserShareKey::derive(&root, &ShareSecret::from_prf_output([7; 32])).unwrap().register(&root, &mut StdRng::seed_from_u64(9)).unwrap();
+    let user_key = UserKeyId::new(root, old.scheme);
+    for m in &members {
+        m.provider.register_user(&old.key_id, &registration).unwrap();
+        assert_eq!(m.signer.load_user_key(&old.key_id, &user_key).unwrap().key_epoch, Epoch(1));
+    }
+
     // --- Refresh epoch 1 -> 2 over mpc.ceremony. -------------------------
     let refresh = open(&sol, "refresh-1", 2, CeremonyProcedure::Refresh);
     // The new epoch must be a roster committee, exactly as listed.
@@ -354,6 +363,8 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
         let journal = actions(&cores[i].audit);
         assert_eq!(journal.iter().filter(|a| *a == "signer.ceremony_opened").count(), 1);
         assert_eq!(journal.iter().filter(|a| *a == "signer.refresh_completed").count(), 1);
+        // The user's key moved to the new epoch with the network key.
+        assert_eq!(m.signer.loaded_key(&user_key.key_id()).unwrap().key_epoch, Epoch(2), "node-{i} kept the user key at the retired epoch");
     }
     signs(&members[0].provider, &members[2].provider, &new, "refreshed", b"after refresh").unwrap();
     // An old share kept elsewhere (a removed signer's copy) does not combine

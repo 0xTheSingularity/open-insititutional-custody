@@ -172,8 +172,38 @@ fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: Ceremon
     if descriptors.iter().any(|d| *d != descriptor) {
         return Err(OicError::internal("signers completed the ceremony with different descriptors"));
     }
-    enroll(base, &descriptor)?;
+    // The super wallet users' shares moved with the key, so their key
+    // descriptors at the new epoch are enrolled with it; the running cores
+    // take the new enrollment at once and `roots.bin` keeps it for restarts.
+    let mut enrolled = vec![descriptor.clone()];
+    enrolled.extend(user_descriptors(&signers[opener], &descriptor)?);
+    let enrollment = enroll_all(base, &enrolled)?;
+    for (index, client) in clients.iter().enumerate() {
+        client
+            .advance_material_enrollment(enrollment.clone())
+            .map_err(|e| OicError::new(e.code, format!("node-{index} did not take the new material enrollment ({}); restart it to load roots.bin", e.detail)))?;
+    }
     Ok(descriptor)
+}
+
+/// The key descriptors, at `network`'s epoch, of every super wallet user
+/// registered under `network`'s key in signer directory `dir` (none for an
+/// EVM topology). Reads the sealed per-user state without loading a share.
+fn user_descriptors(dir: &Path, network: &KeyDescriptor) -> OicResult<Vec<KeyDescriptor>> {
+    let config = files::read_config(dir)?;
+    if config.chain != files::Chain::Solana {
+        return Ok(Vec::new());
+    }
+    let roster: SignedRoster = files::read_canonical(dir, "roster.bin")?;
+    let provider = crate::corerun::provider(dir, &config, &roster)?;
+    provider
+        .registered_users(&network.key_id)
+        .into_iter()
+        .map(|root| {
+            let view = provider.user_view(&network.key_id, &root)?;
+            oic_crypto_provider::user_key_descriptor(network, &oic_crypto_provider::UserKeyId::new(root, network.scheme), view.address_public_key())
+        })
+        .collect()
 }
 
 /// Refresh (`target: None`) or repair (`target: Some(index)`) the chain key
@@ -257,11 +287,19 @@ pub fn refresh_or_repair(base: &Path, target: Option<usize>, now: UnixSeconds, b
 /// epoch above the current one that also enrolls `descriptor`, signed by
 /// two of the development admins.
 pub fn enroll(base: &Path, descriptor: &KeyDescriptor) -> OicResult<()> {
+    enroll_all(base, std::slice::from_ref(descriptor)).map(|_| ())
+}
+
+/// [`enroll`] for several descriptors in one new enrollment, which it
+/// returns.
+fn enroll_all(base: &Path, descriptors: &[KeyDescriptor]) -> OicResult<MaterialEnrollment> {
     let signers: Vec<std::path::PathBuf> = (0..crate::provision::SIGNERS).map(|i| base.join(format!("node-{i}"))).collect();
     let mut roots: ProvisionedRoots = files::read_canonical(&signers[0], "roots.bin")?;
     let mut enrollment = roots.material_enrollment.clone();
     enrollment.enrollment_epoch = Epoch(enrollment.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
-    enrollment.keys.insert(oic_policy_kernel::key_descriptor_hash(descriptor)?);
+    for descriptor in descriptors {
+        enrollment.keys.insert(oic_policy_kernel::key_descriptor_hash(descriptor)?);
+    }
     let admin_dir = base.join("admin-ceremony");
     let admins = (1..=2)
         .map(|n| {
@@ -273,5 +311,5 @@ pub fn enroll(base: &Path, descriptor: &KeyDescriptor) -> OicResult<()> {
     for dir in &signers {
         files::replace_canonical(&dir.join("roots.bin"), &roots)?;
     }
-    Ok(())
+    Ok(roots.material_enrollment)
 }

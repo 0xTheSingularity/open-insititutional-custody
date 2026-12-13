@@ -103,6 +103,10 @@ pub type PrimeSource = Arc<dyn Fn() -> OicResult<Option<Primes>> + Send + Sync>;
 const CHUNK: usize = 24 * 1024;
 /// Chunks one sender may hold out of order at this core.
 const MAX_HELD: usize = 4096;
+/// Largest reassembled stream item: the canonical decoder's own limit,
+/// checked before each append so a peer cannot make this core buffer more
+/// than it could ever decode.
+const MAX_ITEM: usize = oic_canonical_encoding::value::MAX_TOTAL_LEN;
 
 pub(crate) struct EcdsaCeremonyKeys {
     provider: Arc<Cggmp24Secp256k1Provider>,
@@ -307,11 +311,21 @@ impl SignerCore {
             || state.ecdsa_ceremonies.values().any(|other| other.open.ceremony.key_id == c.key_id && other.status == CeremonyStatus::Running)
             || ceremony_key_paths(&keys.key_store, &c.key_id, c.key_epoch).0.exists()
             || staged_key_dir(&keys.key_store, &c.key_id, c.key_epoch).exists()
+            // A refresh staged by an earlier ceremony whose outcome is
+            // unknown stays until it is resumed or discarded; refusing here,
+            // before any provider call, keeps this open's failure cleanup
+            // from touching it.
+            || keys.provider.staged_refresh(&c.key_id).is_some()
         {
             return Err(rejected(ErrorCode::Conflict));
         }
         if state.ecdsa_ceremonies.len() >= 4 {
-            state.ecdsa_ceremonies.retain(|_, other| other.status == CeremonyStatus::Running);
+            // A completed ceremony stays until its deadline: peers that have
+            // not yet derived still need the result it queued.
+            let now = self.clock.now();
+            state.ecdsa_ceremonies.retain(|_, other| {
+                other.status == CeremonyStatus::Running || (matches!(other.status, CeremonyStatus::Complete(_)) && !other.outbound.is_empty() && now < other.open.deadline)
+            });
             if state.ecdsa_ceremonies.len() >= 4 {
                 return Err(rejected(ErrorCode::Conflict));
             }
@@ -488,7 +502,12 @@ impl SignerCore {
             ceremony.next.insert(sender.clone(), next + 1);
             let chunk: Chunk = from_canonical_bytes(&bytes).map_err(|_| rejected(ErrorCode::InvalidRequest))?;
             let (buffer, count) = ceremony.partial.entry(sender.clone()).or_insert_with(|| (Zeroizing::new(Vec::new()), 0));
-            if chunk.parts == 0 || chunk.part != *count || chunk.part >= chunk.parts || chunk.data.0.len() > CHUNK {
+            if chunk.parts == 0
+                || chunk.part != *count
+                || chunk.part >= chunk.parts
+                || chunk.data.0.len() > CHUNK
+                || buffer.len() + chunk.data.0.len() > MAX_ITEM
+            {
                 return Err(rejected(ErrorCode::SessionRejected));
             }
             buffer.extend_from_slice(chunk.data.as_slice());
@@ -694,7 +713,17 @@ impl SignerCore {
             }
             keys.provider.install_refresh(key_id, key_epoch)?
         };
-        self.store_installed(keys, &descriptor, &sealed, loaded)?;
+        // A core resuming at start (`oic-node` after a stop between
+        // installing and publishing) has nothing loaded: it retires the
+        // newest older epoch still stored.
+        let retired = loaded.or_else(|| {
+            let older = |c: &oic_membership::Committee| match &c.kind {
+                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch => Some(*e),
+                _ => None,
+            };
+            self.config.roster.body.committees.iter().filter_map(older).filter(|e| ceremony_key_paths(&keys.key_store, key_id, *e).0.exists()).max()
+        });
+        self.store_installed(keys, &descriptor, &sealed, retired)?;
         let public = keys.provider.network_public(key_id)?;
         self.journal(
             "signer.refresh_resumed",
@@ -714,12 +743,18 @@ impl SignerCore {
             return Err(rejected(ErrorCode::Conflict));
         }
         let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
-        if !staged.exists() {
+        let on_disk = staged.exists();
+        let in_provider = keys.provider.staged_refresh(key_id).is_some_and(|d| d.key_epoch == key_epoch);
+        if !on_disk && !in_provider {
             return Err(rejected(ErrorCode::NotFound));
         }
-        std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        if on_disk {
+            std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        }
+        // A retry after a failed sync finds the copy gone and the provider
+        // stage for this epoch still held: sync again and clear only that.
         sync_dir(&keys.key_store)?;
-        if keys.provider.staged_refresh(key_id).is_some_and(|d| d.key_epoch == key_epoch) {
+        if in_provider {
             keys.provider.abort_refresh(key_id);
         }
         Ok(())

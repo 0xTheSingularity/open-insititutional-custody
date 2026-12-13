@@ -604,12 +604,15 @@ pub trait KeyEpochFloor: Send + Sync {
 /// ```
 pub struct FileKeyEpochFloor {
     dir: PathBuf,
+    /// Serializes `advance`: each call opens its own per-key mark, so the
+    /// mark's lock alone would let two advances race to a lower floor.
+    lock: Mutex<()>,
 }
 
 impl FileKeyEpochFloor {
     /// Use (or later create, mode 0700) the floor directory `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        FileKeyEpochFloor { dir: dir.into() }
+        FileKeyEpochFloor { dir: dir.into(), lock: Mutex::new(()) }
     }
 
     fn mark(&self, key_id: &KeyId) -> FileHighWater {
@@ -624,8 +627,14 @@ impl KeyEpochFloor for FileKeyEpochFloor {
 
     fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
         use std::os::unix::fs::DirBuilderExt;
+        let _held = self.lock.lock();
         if !self.dir.exists() {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(unavailable)?;
+            // Persist the new directory's entry, or a crash could lose the
+            // floor (and with it the refusal of retired shares).
+            if let Some(parent) = self.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::File::open(parent).and_then(|f| f.sync_all()).map_err(unavailable)?;
+            }
         }
         self.mark(key_id).advance(epoch.0)
     }

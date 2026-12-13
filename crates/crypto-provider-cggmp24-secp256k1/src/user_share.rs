@@ -1800,8 +1800,18 @@ impl Cggmp24Secp256k1Provider {
     /// From here until the ceremony finishes, fails or is aborted
     /// ([`Self::ceremony_abort`]), rotations and
     /// registrations under the key are refused (`ResourceConflict`), and the
-    /// finished step installs nothing if the records changed anyway.
+    /// finished step installs nothing if the records changed anyway. An
+    /// instance with a durable epoch floor (`with_epoch_floor`) refuses
+    /// (`UnsupportedCapability`); it re-shares through the staged refresh.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
+        // This path installs its output as it finishes. With a durable floor
+        // that would raise the floor before the user records are written,
+        // and a failed write would then leave neither epoch loadable; such
+        // an instance re-shares only through the staged refresh
+        // (`install_refresh`), which keeps a recoverable output first.
+        if self.epoch_floor.is_some() {
+            return Err(OicError::unsupported("an instance with a durable epoch floor re-shares only through the staged refresh"));
+        }
         self.reshare_start_staged(ceremony, old, deals, primes, None)
     }
 

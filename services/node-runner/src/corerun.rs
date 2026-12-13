@@ -47,8 +47,8 @@ use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes};
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{roster_hash, AdminTrust, SignedRoster};
-use oic_one_time_state_ledger::{FileHighWater, FileKeyEpochFloor, FileLedger};
-use oic_service_signer_core::{ceremony_key_paths, ipc, CoreConfig, SignerCore};
+use oic_one_time_state_ledger::{FileHighWater, FileKeyEpochFloor, FileLedger, KeyEpochFloor};
+use oic_service_signer_core::{ceremony_key_paths, ipc, staged_key_dir, CoreConfig, SignerCore};
 use oic_signer::{FileGenerationStore, Signer, SignerIdentity};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -145,7 +145,14 @@ pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>,
     // The chain key a networked ceremony generated earlier, if any, then
     // every super wallet user registered under it (`oic-node register-user`),
     // all before the ceremony store is scanned.
-    if let Some((descriptor, sealed)) = stored_chain_key(dir, &roster)? {
+    // A core that installed a refreshed share (raising the durable floor)
+    // but stopped before publishing it holds the retired epoch published and
+    // the new one staged at the floor: it resumes that one once the core is
+    // open instead of loading the retired share, which the floor refuses.
+    let stored = stored_chain_key(dir, &roster)?;
+    let floor = epoch_floor(&config)?.load(&files::key_id())?;
+    let resume = stored.as_ref().map(|(d, _)| d.key_epoch).filter(|e| *e < floor && staged_key_dir(&key_store, &files::key_id(), floor).exists()).map(|_| floor);
+    if let Some((descriptor, sealed)) = stored.filter(|_| resume.is_none()) {
         signer.load_key(&descriptor, &sealed)?;
         for root in frost.iter().flat_map(|p| p.registered_users(&descriptor.key_id)) {
             signer.load_user_key(&descriptor.key_id, &UserKeyId::new(root, SchemeId::Ed25519Pure))?;
@@ -182,6 +189,10 @@ pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>,
         (_, Some(p)) => core.with_ecdsa_ceremonies(p, key_store, prime_pool())?,
         _ => return Err(OicError::internal("no provider for this chain")),
     };
+    if let Some(epoch) = resume {
+        let descriptor = core.resume_refresh(&files::key_id(), epoch)?;
+        eprintln!("oic-node: resumed the share of {} staged at epoch {}", descriptor.key_id, epoch.0);
+    }
     Ok((Arc::new(core), signer, frost))
 }
 

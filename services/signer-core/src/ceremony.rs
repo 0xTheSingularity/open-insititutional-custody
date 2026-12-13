@@ -210,7 +210,7 @@ pub(crate) fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &B
 /// Where a refreshing core stages its new share before it announces its
 /// result: the epoch directory of [`ceremony_key_paths`] with `.staged`
 /// appended. Its files are named like the published ones.
-pub(crate) fn staged_key_dir(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> PathBuf {
+pub fn staged_key_dir(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> PathBuf {
     let (descriptor_path, _) = ceremony_key_paths(key_store, key_id, key_epoch);
     let mut dir = descriptor_path.parent().map(|d| d.as_os_str().to_owned()).unwrap_or_default();
     dir.push(".staged");
@@ -535,6 +535,7 @@ impl SignerCore {
             }
             return Err(error);
         }
+        self.reload_user_keys(keys, &descriptor)?;
         erase_stored_key(&keys.key_store, key_id, loaded)?;
         self.journal(
             "signer.refresh_resumed",
@@ -983,6 +984,7 @@ impl SignerCore {
             // `with_ceremonies` requires the signer's own provider instance,
             // so this installs the new epoch where the ceremony ran.
             self.signer.load_key(descriptor, sealed)?;
+            self.reload_user_keys(keys, descriptor)?;
         }
         if let Some(epoch) = ceremony.retired_epoch.filter(|epoch| *epoch != descriptor.key_epoch) {
             erase_stored_key(&keys.key_store, &descriptor.key_id, epoch)?;
@@ -996,6 +998,16 @@ impl SignerCore {
             descriptor.key_epoch,
         )?;
         ceremony.status = CeremonyStatus::Complete(Box::new(descriptor.clone()));
+        Ok(())
+    }
+
+    /// Load every super wallet user registered under `network`'s key into
+    /// the signer again, at `network`'s epoch, after a refresh or repair
+    /// installed it: the provider moved their shares with the network key.
+    fn reload_user_keys(&self, keys: &CeremonyKeys, network: &KeyDescriptor) -> OicResult<()> {
+        for root in keys.provider.registered_users(&network.key_id) {
+            self.signer.load_user_key(&network.key_id, &oic_crypto_provider::UserKeyId::new(root, network.scheme))?;
+        }
         Ok(())
     }
 
