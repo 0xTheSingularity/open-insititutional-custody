@@ -87,3 +87,40 @@ pub(crate) fn protect_files(path: &Path) -> OicResult<()> {
     }
     Ok(())
 }
+
+/// The state directory's at-rest key file (0600, never overwritten).
+pub(crate) const STORAGE_KEY: &str = "storage.key";
+/// Purpose label of the sealed `provisioned.json`.
+pub(crate) const PROVISIONED_PURPOSE: &str = "OIC/AT_REST/local-provisioned/v1";
+
+/// Advice for an installation whose Class C stores predate sealing.
+pub(crate) const MIGRATE: &str = "fix: stop the server and run `oic-local-stack seal-state --state <dir>` once; it seals every store in place and can be rerun after an interruption";
+
+/// Load the installation's at-rest key. A missing key file means the
+/// installation was provisioned before its stores were sealed at rest.
+pub(crate) fn storage_key(state: &Path) -> OicResult<oic_at_rest::AtRestKey> {
+    let path = state.join(STORAGE_KEY);
+    if !path.exists() {
+        return Err(io(format!("{} has no {STORAGE_KEY}: it was provisioned before its stores were sealed at rest. {MIGRATE}", state.display())));
+    }
+    oic_at_rest::AtRestKey::load(path)
+}
+
+/// Read a JSON file sealed with [`write_new_sealed`]; a plaintext one is
+/// `RecoveryRequired` with the migration advice.
+pub(crate) fn read_sealed<T: DeserializeOwned>(path: &Path, key: &oic_at_rest::AtRestKey, purpose: &str) -> OicResult<T> {
+    let metadata = fs::metadata(path).map_err(io)?;
+    if metadata.len() > 32 * 1024 * 1024 {
+        return Err(io("configuration exceeds 32 MiB"));
+    }
+    let bytes = fs::read(path).map_err(io)?;
+    if !oic_at_rest::is_sealed(&bytes) {
+        return Err(io(format!("{} is not sealed at rest. {MIGRATE}", path.display())));
+    }
+    serde_json::from_slice(&oic_at_rest::open(key, purpose, &bytes)?).map_err(io)
+}
+
+/// [`write_new`], sealed under `key` and `purpose`.
+pub(crate) fn write_new_sealed<T: Serialize>(path: &Path, value: &T, key: &oic_at_rest::AtRestKey, purpose: &str) -> OicResult<()> {
+    write_new_bytes(path, &oic_at_rest::seal(key, purpose, &serde_json::to_vec_pretty(value).map_err(io)?)?)
+}

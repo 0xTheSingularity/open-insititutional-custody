@@ -38,7 +38,7 @@ enum Command {
         #[arg(long)]
         approver_public_key: String,
         /// `simulator` (local chains, CI) or `testnet` (Sepolia, Solana
-        /// devnet, Bitcoin signet; run `keys` first). `mainnet` is refused
+        /// devnet, Bitcoin signet, XRPL testnet; run `keys` first). `mainnet` is refused
         /// unless the compiled, reviewed gate enables it.
         #[arg(long, default_value = "simulator", value_parser = ["simulator", "testnet", "mainnet"])]
         network: String,
@@ -46,6 +46,12 @@ enum Command {
     /// Run (once) the testnet 2-of-3 key ceremonies and print the funding
     /// addresses as JSON. Later runs print the same addresses.
     Keys {
+        #[arg(long)]
+        state: PathBuf,
+    },
+    /// Seal, once, an installation provisioned before its Class C stores
+    /// were encrypted at rest. Stop the server first; safe to rerun.
+    SealState {
         #[arg(long)]
         state: PathBuf,
     },
@@ -131,12 +137,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let addresses = tokio::task::spawn_blocking(move || {
                 let record = testnet::key_ceremony(&state)?;
                 let evidence_keys = testnet::evidence_keys(&state)?;
-                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false), &evidence_keys)?;
-                testnet::scan_anchors(&state, &chains)?;
+                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false), &evidence_keys, record.chain_count()? == 4)?;
+                testnet::scan_anchors(&state, &record, &chains)?;
                 testnet::addresses(&record)
             })
             .await??;
             println!("{}", serde_json::to_string_pretty(&addresses)?);
+        }
+        Command::SealState { state } => {
+            let report = tokio::task::spawn_blocking(move || oic_service_local_stack::seal_state(&state)).await??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Intent {
             catalog,

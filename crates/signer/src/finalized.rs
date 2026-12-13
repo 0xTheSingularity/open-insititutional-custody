@@ -119,7 +119,9 @@ impl Signer {
         now: UnixSeconds,
     ) -> OicResult<ProtocolStep> {
         let verified = self.verify_finalized_envelope(body, materials, log, now)?;
-        self.open_verified_session(body, materials, verified, SessionAuthorization::D2(Box::new(body.clone())))
+        verified.single_payload()?;
+        let mut opened = self.open_verified_sessions(body, materials, verified, SessionAuthorization::D2(Box::new(body.clone())))?;
+        Ok(opened.remove(0).1)
     }
 
     /// Recheck the latest local finalized history before releasing any buffered

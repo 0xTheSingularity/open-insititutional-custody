@@ -40,7 +40,7 @@ fn happy_path_signs_after_release_and_evm_accepts_signature() {
     assert_eq!(v.envelope_body_hash, envelope_body_hash(&env.body).unwrap());
     assert!(v.decision.is_allow());
     assert_eq!(v.approvers, vec![CredentialId::unchecked("approver-1")]);
-    assert_eq!(v.payload, env.body.native_signing_payloads[0]);
+    assert_eq!(v.payloads, env.body.native_signing_payloads);
     assert_eq!(v.verified.decoded_operation_hash, env.body.decoded_operation_hash);
 
     assert_eq!(c.node.signer.open_session(&env, &c.setup.m, now()).unwrap(), ProtocolStep::Waiting);

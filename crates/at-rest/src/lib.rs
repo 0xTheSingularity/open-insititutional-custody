@@ -137,19 +137,32 @@ impl AtRestKey {
         Self::create_file(path.as_ref())
     }
 
+    /// The key is written and fsynced as `<path>.creating-<random>`, then
+    /// hard-linked to `path` (which fails if `path` exists, so a key is never
+    /// overwritten and of concurrent creates exactly one wins), then the
+    /// directory is fsynced. `path` therefore never names a partly written
+    /// key: a crash leaves no key or a whole one, and data sealed under it
+    /// never outlives its directory entry. A staging file a crash left holds
+    /// a key that was never published, so nothing was sealed under it.
     #[cfg(unix)]
     fn create_file(path: &Path) -> OicResult<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| OicError::new(ErrorCode::Conflict, format!("at-rest key not created: {}", e.kind())))?;
-        file.write_all(bytes.as_ref())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| OicError::internal(format!("at-rest key write failed: {}", e.kind())))?;
+        let failed = |e: std::io::Error| OicError::internal(format!("at-rest key write failed: {}", e.kind()));
+        // One staging name per call, so concurrent creates of one path never
+        // write or publish each other's bytes.
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(format!(".creating-{}", nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let staging = std::path::PathBuf::from(staging);
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&staging).map_err(failed)?;
+        file.write_all(bytes.as_ref()).and_then(|_| file.sync_all()).map_err(failed)?;
+        drop(file);
+        let linked = std::fs::hard_link(&staging, path);
+        std::fs::remove_file(&staging).map_err(failed)?;
+        linked.map_err(|e| OicError::new(ErrorCode::Conflict, format!("at-rest key not created: {}", e.kind())))?;
+        sync_parent(path).map_err(failed)?;
         Ok(Self(Inner::Software(bytes)))
     }
 
@@ -275,6 +288,130 @@ pub fn open(key: &AtRestKey, purpose: &str, sealed: &[u8]) -> OicResult<Vec<u8>>
     Ok(plaintext.to_vec())
 }
 
+/// One sealed record as a line of lowercase hex (no newline), for
+/// append-only JSON-lines journals: a sealed record may contain `\n`, its
+/// hex encoding never does, so a torn tail is still recognized by its
+/// missing newline. Read it back with [`open_line`].
+pub fn seal_line(key: &AtRestKey, purpose: &str, plaintext: &[u8]) -> OicResult<Vec<u8>> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let sealed = seal(key, purpose, plaintext)?;
+    let mut line = Vec::with_capacity(sealed.len() * 2);
+    for byte in sealed {
+        line.push(DIGITS[(byte >> 4) as usize]);
+        line.push(DIGITS[(byte & 15) as usize]);
+    }
+    Ok(line)
+}
+
+/// Decrypt a line written by [`seal_line`] (without its newline). A line
+/// that is not hex, such as a plaintext JSON record written before the
+/// journal was sealed, or one that does not open under `key` and `purpose`,
+/// is `RecoveryRequired`.
+pub fn open_line(key: &AtRestKey, purpose: &str, line: &[u8]) -> OicResult<Vec<u8>> {
+    let sealed = unhex(line).ok_or_else(|| {
+        OicError::new(ErrorCode::RecoveryRequired, "journal line is not sealed (plaintext written before at-rest sealing?)")
+    })?;
+    open(key, purpose, &sealed)
+}
+
+/// Whether `line` starts like a [`seal_line`] line (the hex of a sealed
+/// record's magic). Plaintext JSON never does, so a store can tell a line
+/// written before sealing from a sealed one without trying the key.
+pub fn is_sealed_line(line: &[u8]) -> bool {
+    line.len() >= 2 * MAGIC.len() && unhex(&line[..2 * MAGIC.len()]).is_some_and(|prefix| is_sealed(&prefix))
+}
+
+fn unhex(line: &[u8]) -> Option<Vec<u8>> {
+    if line.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).filter(|_| !c.is_ascii_uppercase()).map(|d| d as u8);
+    line.chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+}
+
+/// One-shot migration of a whole-file store written before sealing: seal
+/// the file at `path` in place under `key` and `purpose`. Returns `true`
+/// when it rewrote the file and `false` when the file was already sealed
+/// and opens under `key`. Refuses (`RecoveryRequired`) a sealed file that
+/// does not open, and `NotFound` a missing file.
+///
+/// Crash safety: the sealed bytes go to `<path>.sealing` (mode 0600), which
+/// is fsynced and renamed over `path`, then the directory is fsynced. A
+/// crash leaves either the old plaintext or the sealed file, never a mix,
+/// and running the migration again finishes it. See
+/// `in_place_sealing_is_atomic_idempotent_and_refuses_a_foreign_key`.
+pub fn seal_file_in_place(path: impl AsRef<Path>, key: &AtRestKey, purpose: &str) -> OicResult<bool> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|e| file_error(path, e))?;
+    if is_sealed(&bytes) {
+        open(key, purpose, &bytes)?;
+        // A rerun after a crash that renamed but did not sync the directory
+        // reports success only once the rename is durable.
+        sync_parent(path).map_err(|e| file_error(path, e))?;
+        return Ok(false);
+    }
+    replace_file(path, &seal(key, purpose, &bytes)?)?;
+    Ok(true)
+}
+
+/// One-shot migration of a JSON-lines journal written before sealing:
+/// rewrite every complete plaintext line of `path` as a [`seal_line`] line.
+/// A torn final line (no newline) was never acknowledged and is dropped,
+/// as the journals' own open does. Lines that are already sealed must open
+/// under `key` (`RecoveryRequired` otherwise) and are kept as they are.
+/// Returns whether the file changed. Crash safety as for
+/// [`seal_file_in_place`].
+pub fn seal_lines_in_place(path: impl AsRef<Path>, key: &AtRestKey, purpose: &str) -> OicResult<bool> {
+    let path = path.as_ref();
+    let raw = std::fs::read(path).map_err(|e| file_error(path, e))?;
+    let complete = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    let mut changed = complete < raw.len();
+    for line in raw[..complete].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        if is_sealed_line(line) {
+            open_line(key, purpose, line)?;
+            out.extend_from_slice(line);
+        } else {
+            out.extend_from_slice(&seal_line(key, purpose, line)?);
+            changed = true;
+        }
+        out.push(b'\n');
+    }
+    if changed {
+        replace_file(path, &out)?;
+    } else {
+        // As in [`seal_file_in_place`]: an unchanged rerun makes the earlier
+        // rename durable before it reports success.
+        sync_parent(path).map_err(|e| file_error(path, e))?;
+    }
+    Ok(changed)
+}
+
+fn file_error(path: &Path, error: std::io::Error) -> OicError {
+    let code = if error.kind() == std::io::ErrorKind::NotFound { ErrorCode::NotFound } else { ErrorCode::AuthorityUnavailable };
+    OicError::new(code, format!("{}: {}", path.display(), error.kind()))
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> OicResult<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".sealing");
+    let temporary = std::path::PathBuf::from(temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary).map_err(|e| file_error(&temporary, e))?;
+    std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all()).map_err(|e| file_error(&temporary, e))?;
+    std::fs::rename(&temporary, path).map_err(|e| file_error(path, e))?;
+    sync_parent(path).map_err(|e| file_error(path, e))
+}
+
+/// fsync the directory holding `path`, so its entry survives a power loss.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let directory = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(directory).and_then(|d| d.sync_all())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +481,37 @@ mod tests {
         std::fs::write(&short, [0; 31]).unwrap();
         std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AtRestKey::load(&short).unwrap_err().code, ErrorCode::InvalidRequest);
+        // CodeRabbit review on PR #112: a crash mid-write leaves only the
+        // staging file, never a short key at the path, and a retry creates
+        // the key; no staging file remains after a create or a refusal.
+        let retried = dir.path().join("retried.key");
+        std::fs::write(dir.path().join("retried.key.creating-00"), [7; 5]).unwrap();
+        assert!(!retried.exists());
+        let key = AtRestKey::create(&retried).unwrap();
+        assert_eq!(std::fs::metadata(&retried).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(open(&AtRestKey::load(&retried).unwrap(), "p", &seal(&key, "p", b"y").unwrap()).unwrap(), b"y");
+        let staged: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".creating"))
+            .collect();
+        assert_eq!(staged, ["retried.key.creating-00"], "a create or a refusal leaves no staging file of its own");
+
+        // CodeRabbit review on PR #112: concurrent creates of one path never
+        // publish each other's bytes; exactly one wins, and its key is the
+        // one on disk.
+        for round in 0..20 {
+            let path = dir.path().join(format!("race-{round}.key"));
+            let results: Vec<OicResult<AtRestKey>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8).map(|_| s.spawn(|| AtRestKey::create(&path))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut winners = results.iter().filter_map(|r| r.as_ref().ok());
+            let winner = winners.next().expect("one create wins");
+            assert!(winners.next().is_none(), "round {round}: two creates won");
+            assert!(results.iter().filter_map(|r| r.as_ref().err()).all(|e| e.code == ErrorCode::Conflict));
+            assert_eq!(open(&AtRestKey::load(&path).unwrap(), "p", &seal(winner, "p", b"z").unwrap()).unwrap(), b"z", "round {round}");
+        }
     }
 
     #[test]
@@ -363,5 +531,46 @@ mod tests {
         let key = AtRestKey::protected(Arc::new(Unavailable));
         let sealed = seal(&key, "p", b"x").unwrap();
         assert_eq!(open(&key, "p", &sealed).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+    }
+
+    #[test]
+    fn sealed_lines_are_hex_and_refuse_plaintext() {
+        let key = AtRestKey::from_bytes([3; 32]);
+        let line = seal_line(&key, "p", b"{\"amount\":\"7\"}\n").unwrap();
+        assert!(line.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(is_sealed_line(&line) && !is_sealed_line(b"123456789012345678901234567890"));
+        assert_eq!(open_line(&key, "p", &line).unwrap(), b"{\"amount\":\"7\"}\n");
+        assert_eq!(open_line(&key, "p", b"{\"amount\":\"7\"}").unwrap_err().code, ErrorCode::RecoveryRequired);
+        assert_eq!(open_line(&AtRestKey::from_bytes([4; 32]), "p", &line).unwrap_err().code, ErrorCode::RecoveryRequired);
+    }
+
+    #[test]
+    fn in_place_sealing_is_atomic_idempotent_and_refuses_a_foreign_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = AtRestKey::from_bytes([3; 32]);
+        let file = dir.path().join("state.json");
+        std::fs::write(&file, b"{\"counterparty\":\"acme\"}").unwrap();
+        assert!(seal_file_in_place(&file, &key, "f").unwrap());
+        let sealed = std::fs::read(&file).unwrap();
+        assert!(!sealed.windows(4).any(|w| w == b"acme"));
+        assert_eq!(open(&key, "f", &sealed).unwrap(), b"{\"counterparty\":\"acme\"}");
+        assert!(!seal_file_in_place(&file, &key, "f").unwrap(), "a second run changes nothing");
+        assert_eq!(std::fs::read(&file).unwrap(), sealed);
+        assert_eq!(seal_file_in_place(&file, &AtRestKey::from_bytes([4; 32]), "f").unwrap_err().code, ErrorCode::RecoveryRequired);
+        assert!(!dir.path().join("state.json.sealing").exists());
+        assert_eq!(seal_file_in_place(dir.path().join("missing"), &key, "f").unwrap_err().code, ErrorCode::NotFound);
+
+        // A journal: one already-sealed line, two plaintext lines, a torn tail.
+        let journal = dir.path().join("log.jsonl");
+        let first = seal_line(&key, "j", b"{\"n\":1}").unwrap();
+        std::fs::write(&journal, [first.as_slice(), b"\n{\"n\":2,\"to\":\"acme\"}\n{\"n\":3}\n{\"n\":4"].concat()).unwrap();
+        assert!(seal_lines_in_place(&journal, &key, "j").unwrap());
+        let text = std::fs::read(&journal).unwrap();
+        assert!(!text.windows(4).any(|w| w == b"acme"));
+        let lines: Vec<_> = text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| open_line(&key, "j", l).unwrap()).collect();
+        assert_eq!(lines, vec![b"{\"n\":1}".to_vec(), b"{\"n\":2,\"to\":\"acme\"}".to_vec(), b"{\"n\":3}".to_vec()], "torn tail dropped, order kept");
+        assert!(text.starts_with(&first), "a sealed line is kept as written");
+        assert!(!seal_lines_in_place(&journal, &key, "j").unwrap());
+        assert_eq!(seal_lines_in_place(&journal, &AtRestKey::from_bytes([4; 32]), "j").unwrap_err().code, ErrorCode::RecoveryRequired);
     }
 }

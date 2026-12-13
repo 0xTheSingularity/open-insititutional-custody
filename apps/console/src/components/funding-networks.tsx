@@ -211,6 +211,7 @@ const rpcVariables: Record<string, string> = {
   "evm-11155111": "OIC_SEPOLIA_RPC_URL",
   "solana-EtWTRABZ": "OIC_SOLANA_DEVNET_RPC_URL",
   "bitcoin-signet": "OIC_BITCOIN_SIGNET_ESPLORA_URL",
+  "xrpl-testnet": "OIC_XRPL_TESTNET_RPC_URL",
 };
 
 /**
@@ -233,7 +234,7 @@ export function NetworksView({
     <div className="space-y-6">
       <p className="text-sm text-muted-foreground">
         {kind === "simulator"
-          ? "This install runs local simulators. Bootstrap with --network testnet to use Sepolia, Solana devnet and Bitcoin signet."
+          ? "This install runs local simulators. Bootstrap with --network testnet to use Sepolia, Solana devnet, Bitcoin signet and the XRPL testnet."
           : `Chosen at bootstrap. Checked ${age}s ago.`}
       </p>
       <div className="grid gap-4 lg:grid-cols-3">

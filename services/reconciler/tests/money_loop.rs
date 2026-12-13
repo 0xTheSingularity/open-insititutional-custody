@@ -1000,6 +1000,19 @@ fn solana_zero_gas_token_deposit_funding_sweep_restart_and_accounting() {
         0,
         "a shortage must not consume an attempt or create an intent"
     );
+    let gas_case = |r: &Reconciler| {
+        r.export()
+            .unwrap()
+            .cases
+            .into_values()
+            .filter(|c| c.kind == CaseKind::InsufficientGas && c.workflow_id.as_ref() == Some(&w.workflow_id))
+            .collect::<Vec<_>>()
+    };
+    let opened = gas_case(&r);
+    assert_eq!(opened.len(), 1, "an unfunded fee payer opens one insufficient-gas case");
+    assert_eq!(opened[0].state, CaseState::Open);
+    assert_eq!(opened[0].chain_wallet_id.as_ref(), Some(&funding.wallet.chain_wallet_id));
+    assert!(opened[0].amount_base_units.is_some_and(|a| a.0 > 0), "the case records the shortfall");
     sim.airdrop(&funding.wallet.address.as_slice().try_into().unwrap(), SOL)
         .unwrap();
     sim.advance_slots(7).unwrap();
@@ -1029,6 +1042,9 @@ fn solana_zero_gas_token_deposit_funding_sweep_restart_and_accounting() {
         )
         .unwrap()
         .unwrap();
+    let resolved = gas_case(&r);
+    assert_eq!(resolved.len(), 1, "funding resolves the same case instead of opening another");
+    assert_ne!(resolved[0].state, CaseState::Open, "the case resolves once the child is created");
     drop(r);
     let r = reconciler(Arc::new(OperationsStore::open(&path).unwrap()));
     assert_eq!(
@@ -2035,4 +2051,39 @@ fn support_asset_journals_a_token_added_after_enrollment_and_restart_keeps_it() 
     let mut changed = meme.clone();
     changed.decimals = 6;
     assert_eq!(r.support_asset(&changed).unwrap_err().code, ErrorCode::ResourceConflict);
+}
+
+/// Class C at rest (audit 0001-19): after the same observation, a sealed
+/// operations snapshot never holds the observed amount in clear (the
+/// plaintext snapshot does, as the control), reopens under its key with the
+/// same state, and refuses another key, a plaintext snapshot and plain open.
+#[test]
+fn sealed_operations_snapshot_hides_class_c_and_needs_its_key() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let native = native(c);
+    let dir = tempfile::tempdir().unwrap();
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x45; 32]);
+    let source = EvmBlocks(evm.sim.clone());
+    let observe = |store: OperationsStore| {
+        let r = reconciler(Arc::new(store));
+        enroll(&r, c, &native);
+        r.sync(&source).unwrap();
+        r.export().unwrap()
+    };
+    let marker = "1000000000000";
+    let plain = dir.path().join("plain.json");
+    observe(OperationsStore::open(&plain).unwrap());
+    assert!(std::fs::read_to_string(&plain).unwrap().contains(marker), "control: the plaintext snapshot holds the amount");
+    let sealed = dir.path().join("sealed.json");
+    let exported = observe(OperationsStore::open_sealed(&sealed, key()).unwrap());
+    let bytes = std::fs::read(&sealed).unwrap();
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()), "the sealed snapshot leaks the amount");
+    let reopened = OperationsStore::open_sealed(&sealed, key()).unwrap().export().unwrap();
+    assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&exported).unwrap());
+    let refused = |r: OicResult<OperationsStore>| r.err().unwrap().code;
+    assert_eq!(refused(OperationsStore::open_sealed(&sealed, oic_at_rest::AtRestKey::from_bytes([0x46; 32]))), ErrorCode::RecoveryRequired);
+    assert_eq!(refused(OperationsStore::open(&sealed)), ErrorCode::RecoveryRequired);
+    assert_eq!(refused(OperationsStore::open_sealed(&plain, key())), ErrorCode::RecoveryRequired);
 }

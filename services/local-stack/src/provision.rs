@@ -560,7 +560,13 @@ pub(crate) fn finish(
     let mut trust_config = genesis_trust(&p, SigningKey::from_bytes(&secrets.authority).verifying_key())?;
     trust_config.administrative_signatures = signatures(admin_keys, oic_signer::signer_trust_hash(&trust_config)?);
     p.trust_config = Some(trust_config);
-    write_new(&state.join("provisioned.json"), &p)?;
+    // The at-rest key comes first: every Class C store, starting with
+    // provisioned.json (destinations), is sealed under it. A key left by a
+    // bootstrap that crashed before provisioned.json sealed nothing yet, so
+    // it is reused rather than refused.
+    let key_path = state.join(STORAGE_KEY);
+    let storage_key = if key_path.exists() { oic_at_rest::AtRestKey::load(&key_path)? } else { oic_at_rest::AtRestKey::create(&key_path)? };
+    write_new_sealed(&state.join("provisioned.json"), &p, &storage_key, PROVISIONED_PURPOSE)?;
     write_new(&state.join("secrets.json"), secrets)?;
     // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the
     // local stack can finish governance flows (see dev_admin.rs).
@@ -692,6 +698,7 @@ struct DestinationSpec {
     evm: Option<String>,
     solana: Option<String>,
     bitcoin: Option<String>,
+    xrpl: Option<String>,
 }
 
 /// How to show a Bitcoin wallet script as the address an operator funds:
@@ -729,14 +736,28 @@ fn live_destination(chain: &str, spec: Option<&String>) -> OicResult<(Vec<u8>, S
             let script = oic_adapter_bitcoin::descriptor::WalletDescriptor::from_public_key(&pk)?.script_pubkey();
             Ok((script.clone(), oic_adapter_bitcoin::address::script_to_address(&script, AddressNetwork::Testnet)?))
         }
+        // A classic `r…` address; a destination tag is not configurable here.
+        ("xrpl", Some(a)) => {
+            let bytes = oic_adapter_xrpl::address::destination_bytes(&oic_adapter_xrpl::address::decode_classic(a)?, None);
+            Ok((bytes, a.clone()))
+        }
+        // A fresh account that does not exist yet: the first payment to it
+        // must cover the account reserve, which the adapter checks.
+        ("xrpl", None) => {
+            let account = oic_chain_simulator::xrpl::account_of(&SigningKey::from_bytes(&seed()));
+            let bytes = oic_adapter_xrpl::address::destination_bytes(&account, None);
+            let display = oic_adapter_xrpl::address::destination_display(&bytes)?;
+            Ok((bytes, display))
+        }
         _ => Err(OicError::invalid_request(format!("unknown chain {chain}"))),
     }
 }
 
 /// Provision a live testnet install from the key ceremony and scan anchors
 /// that `oic-local-stack keys` wrote into `state`. The ceremony's keys and
-/// sealed shares become the wallets; Sepolia ETH, devnet SOL, signet BTC
-/// and the [`tokens_from_env`] tokens become assets; every network gets one
+/// sealed shares become the wallets; Sepolia ETH, devnet SOL, signet BTC,
+/// testnet XRP (when the ceremony has an XRPL key) and the
+/// [`tokens_from_env`] tokens become assets; every network gets one
 /// admin-quorum-signed beneficiary. `kind` must be `Testnet`; `Mainnet` is
 /// refused unless the compiled gate is enabled (`crate::network`).
 ///
@@ -873,24 +894,25 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     let ceremony: testnet::KeyCeremonyRecord = read(&state.join(testnet::CEREMONY_FILE))
         .map_err(|_| OicError::invalid_request("run `oic-local-stack keys --state <dir>` first: it generates the keys and records the scan anchors"))?;
     let mut anchors: Vec<testnet::ScanAnchor> = read(&state.join(testnet::ANCHORS_FILE))?;
+    // A ceremony from before XRPL was added provisions three chains.
+    let count = ceremony.chain_count()?;
     let evidence_keys = testnet::evidence_keys(state)?;
-    let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled), &evidence_keys)?;
-    let profiles = vec![chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()];
+    let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled), &evidence_keys, count == 4)?;
+    let profiles = chains.profiles();
     // An anchor is valid when the live chain has its block, whatever profile
     // label it was recorded under (profile ids were renamed per network);
     // the reconciler checks the same hash again on every sync.
-    let sources: [&dyn oic_service_reconciler::BlockSource; 3] = [chains.evm.as_ref(), chains.solana.as_ref(), chains.bitcoin.as_ref()];
-    if anchors.len() != sources.len() {
-        return Err(io("scan-anchors.json must hold one anchor per chain: EVM, Solana, Bitcoin"));
+    if anchors.len() != count {
+        return Err(io("scan-anchors.json must hold one anchor per key in key-ceremony.json: EVM, Solana, Bitcoin, then XRPL"));
     }
-    for ((a, source), p) in anchors.iter_mut().zip(sources).zip(&profiles) {
+    for ((a, source), p) in anchors.iter_mut().zip(chains.block_sources()).zip(&profiles) {
         if source.block(a.height)?.state.hash != a.hash {
             return Err(OicError::scope(format!("the {} block at the recorded scan anchor height has a different hash; these keys were anchored on another network", p.display_name)));
         }
         a.chain_profile_id = p.chain_profile_id.clone();
     }
     let environment_id = ceremony.environment_id.clone();
-    let names = ["evm", "solana", "bitcoin"];
+    let names = testnet::CHAINS;
     let destination_spec: DestinationSpec = match std::env::var("OIC_TESTNET_DESTINATIONS").ok().filter(|v| !v.trim().is_empty()) {
         Some(v) => serde_json::from_str(&v).map_err(|e| OicError::invalid_request(format!("OIC_TESTNET_DESTINATIONS: {e}")))?,
         None => DestinationSpec::default(),
@@ -921,7 +943,7 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
             address_display: display,
             active: true,
         });
-        let (symbol, decimals) = [("ETH", 18), ("SOL", 9), ("BTC", 8)][i];
+        let (symbol, decimals) = [("ETH", 18), ("SOL", 9), ("BTC", 8), ("XRP", 6)][i];
         let native = AssetId::unchecked(format!("native-{}", names[i]));
         assets.push(Asset {
             asset_id: native.clone(),
@@ -939,13 +961,13 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
                     mint: Bytes(oic_adapter_solana::address::from_base58(&t.address)?.to_vec()),
                     token_program: Bytes(oic_adapter_solana::address::TOKEN_PROGRAM_ID.to_vec()),
                 },
-                _ => return Err(OicError::invalid_request("Bitcoin has no tokens")),
+                chain => return Err(OicError::invalid_request(format!("{chain} has no tokens in this profile"))),
             };
             let id = AssetId::unchecked(format!("{}-{}", names[i], t.symbol.to_ascii_lowercase()));
             allowed.push(id.clone());
             assets.push(Asset { asset_id: id, network_id: profiles[i].network_id.clone(), asset, decimals: t.decimals, symbol: t.symbol, behavior: AssetBehaviorProfile::Standard });
         }
-        let spec = [&destination_spec.evm, &destination_spec.solana, &destination_spec.bitcoin][i].as_ref();
+        let spec = [&destination_spec.evm, &destination_spec.solana, &destination_spec.bitcoin, &destination_spec.xrpl][i].as_ref();
         let (address, display) = live_destination(names[i], spec)?;
         let mut destination = CounterpartyDestination {
             destination_id: DestinationId::unchecked(format!("beneficiary-{}", names[i])),

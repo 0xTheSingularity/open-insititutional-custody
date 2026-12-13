@@ -64,8 +64,11 @@
 //!    `envelope_body_hash`, session, candidate, reservation, policy epoch,
 //!    institution/environment, validity window (skew applies to `issued_at`
 //!    only), and the issuance deadline.
-//! 9. **Payload selection**: exactly one payload for this key under the
-//!    backend's scheme.
+//! 9. **Payload selection**: every payload for this key under the backend's
+//!    scheme, with distinct payload indexes. [`Signer::open_session`] takes
+//!    exactly one; [`Signer::open_payload_sessions`] opens one backend
+//!    session per payload (RFC 0001 §3.3, multi-input Bitcoin), each under
+//!    [`payload_session_id`] and released by the envelope's one receipt.
 //!
 //! ## Session and message gating
 //!
@@ -503,8 +506,38 @@ pub struct VerifiedEnvelope {
     pub decision: Decision,
     /// Approvers whose grants were verified.
     pub approvers: Vec<CredentialId>,
-    /// The single payload this key signs.
-    pub payload: NativeSigningPayload,
+    /// The payloads this key signs, in the adapter's payload order: one for
+    /// most chains, one per input for a multi-input Bitcoin spend (RFC 0001
+    /// §3.3). Never empty.
+    pub payloads: Vec<NativeSigningPayload>,
+}
+
+impl VerifiedEnvelope {
+    /// The only payload this key signs; `UnsupportedCapability` for a
+    /// multi-payload envelope, which needs [`Signer::open_payload_sessions`].
+    pub fn single_payload(&self) -> OicResult<&NativeSigningPayload> {
+        match self.payloads.as_slice() {
+            [one] => Ok(one),
+            _ => Err(OicError::unsupported(format!(
+                "the envelope carries {} signing payloads for this key; this path signs exactly one",
+                self.payloads.len()
+            ))),
+        }
+    }
+}
+
+/// The backend session id of payload `payload_index` of an envelope whose
+/// `signer_session_id` is `envelope_session` and which carries
+/// `payload_count` payloads for the key: the envelope's own session id for a
+/// single payload (unchanged wire format), `<session>#p<index>` otherwise.
+/// Every payload session is bound to the same envelope and released by the
+/// same authority receipt; see [`Signer::open_payload_sessions`].
+pub fn payload_session_id(envelope_session: &SigningSessionId, payload_index: u16, payload_count: usize) -> OicResult<SigningSessionId> {
+    if payload_count == 1 {
+        return Ok(envelope_session.clone());
+    }
+    SigningSessionId::new(format!("{envelope_session}#p{payload_index}"))
+        .ok_or_else(|| OicError::invalid_request("the signer session id is too long to derive per-payload session ids"))
 }
 
 /// Audit events. They never carry secrets, shares, or transcript payloads.
@@ -541,6 +574,9 @@ pub type EventSink = Arc<dyn Fn(SignerEvent) + Send + Sync>;
 
 struct SessionRecord {
     envelope_body_hash: Hash32,
+    /// The envelope's `signer_session_id`, which receipts bind; differs from
+    /// the record's own id for a payload session of a multi-payload envelope.
+    envelope_session: SigningSessionId,
     authorization: SessionAuthorization,
     key_id: KeyId,
     key_epoch: Epoch,
@@ -564,6 +600,7 @@ pub(crate) struct D1Authority {
     pub(crate) pubkey: ed25519_dalek::VerifyingKey,
 }
 
+#[derive(Clone)]
 enum SessionAuthorization {
     D1(Box<AuthorityReceiptBody>, Box<D1Authority>),
     D2(Box<AuthorizationEnvelopeBody>),
@@ -1230,20 +1267,80 @@ impl Signer {
     }
 
     /// Verify the envelope and start the backend protocol for its single
-    /// payload. Returns the backend's first step (never a share).
+    /// payload. Returns the backend's first step (never a share). An envelope
+    /// with several payloads for the key is refused here
+    /// (`UnsupportedCapability`); open it with [`Self::open_payload_sessions`].
     pub fn open_session(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
         let (v, authority) = self.verify_recorded(env, m, now)?;
-        self.open_verified_session(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), Box::new(authority)))
+        v.single_payload()?;
+        let mut opened = self.open_verified_sessions(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), Box::new(authority)))?;
+        Ok(opened.remove(0).1)
     }
 
-    fn open_verified_session(
+    /// Verify the envelope once and start one backend session per payload
+    /// it carries for this key (RFC 0001 §3.3: a multi-input Bitcoin spend
+    /// has one payload per input). Returns each payload session's id
+    /// ([`payload_session_id`]) and first step, in payload order.
+    ///
+    /// Each payload session has its own one-time record, bound to its own
+    /// payload, and runs like a single-payload session: [`Self::receive`],
+    /// [`Self::release`] and [`Self::aggregate`] take the payload session id.
+    /// All of them are bound to the one envelope: the authority's release
+    /// receipt for the envelope's `signer_session_id` releases each of them,
+    /// and none can be opened again. If any payload session fails to open,
+    /// the ones already opened are aborted and their records burned.
+    /// A super wallet user key signs one payload per operation, so a
+    /// multi-payload envelope for one is refused (`UnsupportedCapability`).
+    pub fn open_payload_sessions(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        let (v, authority) = self.verify_recorded(env, m, now)?;
+        self.open_verified_sessions(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), Box::new(authority)))
+    }
+
+    fn open_verified_sessions(
         &self,
         b: &AuthorizationEnvelopeBody,
         m: &SigningMaterials,
         v: VerifiedEnvelope,
         authorization: SessionAuthorization,
+    ) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        let ids = v
+            .payloads
+            .iter()
+            .map(|p| payload_session_id(&b.signer_session_id, p.payload_index, v.payloads.len()))
+            .collect::<OicResult<Vec<_>>>()?;
+        if ids.len() > 1 && user_party(b, &m.key, &v.verified)?.is_some() {
+            return Err(OicError::unsupported("a super wallet user key co-signs exactly one payload per operation"));
+        }
+        {
+            let sessions = self.sessions.lock();
+            if let Some(id) = ids.iter().find(|id| sessions.contains_key(*id)) {
+                return Err(OicError::new(ErrorCode::Conflict, format!("session {id} was already opened; a retry needs a fresh session")));
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, payload) in ids.iter().zip(&v.payloads) {
+            match self.open_verified_session(id, b, m, &v, payload, authorization.clone()) {
+                Ok(step) => out.push((id.clone(), step)),
+                Err(e) => {
+                    for (opened, _) in &out {
+                        let _ = self.abort(opened);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_verified_session(
+        &self,
+        session_id: &SigningSessionId,
+        b: &AuthorizationEnvelopeBody,
+        m: &SigningMaterials,
+        v: &VerifiedEnvelope,
+        payload: &NativeSigningPayload,
+        authorization: SessionAuthorization,
     ) -> OicResult<ProtocolStep> {
-        let session_id = &b.signer_session_id;
         let mut events = Vec::new();
         let result = (|| {
             // A user key's session runs under its network key: the one-time
@@ -1256,9 +1353,9 @@ impl Signer {
             }
             let capture = CapturingLedger { inner: &*self.ledger, allocated: Mutex::new(Vec::new()) };
             let started = match &user {
-                None => self.provider.start_signing_session(session_id, &b.key_id, &v.payload, &b.participant_set, &capture, self.generation),
+                None => self.provider.start_signing_session(session_id, &b.key_id, payload, &b.participant_set, &capture, self.generation),
                 Some((network, party)) => {
-                    self.provider.start_user_signing_session(session_id, network, &v.payload, &b.participant_set, party, &capture, self.generation)
+                    self.provider.start_user_signing_session(session_id, network, payload, &b.participant_set, party, &capture, self.generation)
                 }
             };
             let allocated = capture.allocated.into_inner();
@@ -1293,12 +1390,13 @@ impl Signer {
             };
             let mut rec = SessionRecord {
                 envelope_body_hash: v.envelope_body_hash,
+                envelope_session: b.signer_session_id.clone(),
                 authorization,
                 key_id: protocol_key,
                 key_epoch: b.key_epoch,
                 public_key: m.key.public_key.clone(),
-                payload_hash: sha256(v.payload.message_or_digest.as_slice()),
-                payload: v.payload.clone(),
+                payload_hash: sha256(payload.message_or_digest.as_slice()),
+                payload: payload.clone(),
                 participants: b.participant_set.clone(),
                 record,
                 released: false,
@@ -1421,7 +1519,7 @@ impl Signer {
                 &ReceiptBinding {
                     kind: ReceiptKind::Release,
                     envelope_body_hash: rec.envelope_body_hash,
-                    signer_session_id: session_id,
+                    signer_session_id: &rec.envelope_session,
                     candidate_id: &reserved.candidate_id,
                     candidate_revision: reserved.candidate_revision,
                     reservation_id: &reserved.reservation_id,
@@ -1568,13 +1666,21 @@ impl Signer {
     }
 
     /// Abort a session: it never produces output afterwards and its one-time
-    /// record is burned. Idempotent.
+    /// record is burned. Given an envelope's `signer_session_id`, it also
+    /// aborts every payload session opened for that envelope
+    /// ([`Self::open_payload_sessions`]). Idempotent.
     pub fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
         let mut events = Vec::new();
         {
             let mut sessions = self.sessions.lock();
-            let rec = sessions.get_mut(session_id).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("unknown session {session_id}")))?;
-            self.abort_record(session_id, rec, "aborted by caller".into(), &mut events);
+            let mut found = false;
+            for (id, rec) in sessions.iter_mut().filter(|(id, rec)| *id == session_id || rec.envelope_session == *session_id) {
+                found = true;
+                self.abort_record(id, rec, "aborted by caller".into(), &mut events);
+            }
+            if !found {
+                return Err(OicError::new(ErrorCode::NotFound, format!("unknown session {session_id}")));
+            }
         }
         self.emit(events);
         Ok(())

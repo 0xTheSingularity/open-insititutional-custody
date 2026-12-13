@@ -35,6 +35,7 @@ oic-service-coordinator.workspace = true
 oic-service-broadcaster.workspace = true
 oic-service-reconciler.workspace = true
 oic-service-api.workspace = true
+parking_lot.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -48,6 +49,7 @@ reqwest.workspace = true
 fs2 = "=0.4.3"
 
 [dev-dependencies]
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
 tempfile.workspace = true
 oic-webauthn.workspace = true
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }

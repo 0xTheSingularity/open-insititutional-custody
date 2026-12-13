@@ -33,8 +33,8 @@ console passkeys belong to `localhost`). Later runs skip what is done and take
 a few seconds. `scripts/oic-up.sh status` and `scripts/oic-up.sh down`
 report and stop it.
 
-- `OIC_NETWORK=testnet` (default) uses Sepolia, Solana devnet and Bitcoin
-  signet; `OIC_NETWORK=simulator` uses local chains, for CI and offline work.
+- `OIC_NETWORK=testnet` (default) uses Sepolia, Solana devnet, Bitcoin
+  signet and the XRPL testnet; `OIC_NETWORK=simulator` uses local chains, for CI and offline work.
 - Without a terminal (CI, Amp orbs, Codespaces), set the
   `OIC_APPROVAL_PASSPHRASE` secret for the first run. The passphrase is
   never stored; you type it again only in the approver page.
@@ -260,6 +260,7 @@ is added.
 | `GET /local/v1/intents` | Read: array of persisted IntentId strings from authority state |
 | `GET /local/v1/status` | Read: poll broadcaster, reconcile, return `balances` and signed `checkpoints`; balances include chain, head, wallet_balance, beneficiary_balance, holdings |
 | `POST /local/v1/controls` | Separate operator bearer: `{id,chain,action,amount}` for `receive`/`fund_fees`, or `{id,chain,action:"advance",blocks:1..64}`; returns `{outcome,status}` |
+| `POST /local/v1/signers/{participant}/halt`, `.../resume` (body: `{"reason":"..."}`) | Separate operator bearer, standing in for that signer's domain operator: a DEVELOPMENT domain-local halt, written to `halt-<i>.json` before it applies and kept across restarts. The halted signer refuses every session; the API signs with another threshold subset of the key, or answers `NODE_HALTED` before reserving anything when too few remain. It is not a freeze. `GET /v1/signers` shows it |
 
 Catalog and intent discovery do not fabricate console-local custody truth.
 `/local/v1/status` is an explicit reconciliation refresh, not a passive health
@@ -357,7 +358,10 @@ and no duplicate journal entries. They are not D2 consensus/runtime tests.
 
 Supported scope is fixed native transfers to bootstrapped beneficiaries on two
 simulators. No real RPC, tokens, arbitrary enrollment, production threshold ECDSA,
-distributed signer administration, supported FROST recovery ceremony, SSO,
+distributed signer administration (the signer halt above is one process's
+stand-in for independent domains), supported FROST recovery ceremony (a
+recorded drill demonstrates signing without one halted FROST signer, not
+share recovery), SSO,
 release packaging or complete RFC004 setup/migration UI is claimed. Simulator
 journal limits are 20,000 commands and approximately 60 MiB; each new mutation
 replays prior commands, so this is a bounded trial, not a scalable chain store.
@@ -365,8 +369,8 @@ replays prior commands, so this is a bounded trial, not a scalable chain store.
 ### Testnet profile limits
 
 **Not audited; never use with real funds.** `bootstrap --network testnet`
-reads Sepolia, Solana devnet and Bitcoin signet. Fund its wallets the way the
-monitor can see:
+reads Sepolia, Solana devnet, Bitcoin signet and the XRPL testnet. Fund its
+wallets the way the monitor can see:
 
 - **Ethereum Sepolia: send ETH directly** from a faucet or wallet to the
   vault address. ETH that a contract forwards to the wallet (an internal
@@ -385,13 +389,25 @@ monitor can see:
   A balance the account already held shows as a reconciliation difference
   until a signed correction posts it, so fund a new token after enrolling
   it.
+- **XRPL testnet: fund the `r…` address from the XRPL testnet faucet**
+  (`https://faucet.altnet.rippletest.net/accounts`). The key is FROST
+  Ed25519 2-of-3 from the same `keys` ceremony. Native XRP only. The
+  default beneficiary is a fresh account, so the first payment to it must
+  be at least the account reserve; the adapter refuses a smaller one.
+  `OIC_TESTNET_DESTINATIONS` takes an `"xrpl"` classic address.
+- **A `keys` ceremony from before XRPL was added stays valid.** Its three
+  keys provision an install without XRPL. For XRPL, run `keys` with a new
+  state directory.
 - Provider URLs (`OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
-  `OIC_BITCOIN_SIGNET_ESPLORA_URL`) must be `https://`; plain `http://` is
+  `OIC_BITCOIN_SIGNET_ESPLORA_URL`, `OIC_XRPL_TESTNET_RPC_URL`) must be `https://`; plain `http://` is
   accepted only for a node on this machine (a loopback address or
   `localhost`).
 
 Verify: `cargo test -p oic-service-local-stack --lib` (the `live::tests`
-cover the Solana watch source and the URL check).
+cover the Solana watch source and the URL check). With network access,
+`cargo test -p oic-service-local-stack --test testnet_xrpl -- --ignored`
+runs one faucet-funded XRPL testnet payment through the ceremony,
+bootstrap, coordinator, broadcast and reconciliation.
 
 Continue with the [independent approval client](approval-client.md),
 [network integration contracts](signer-network.md), or

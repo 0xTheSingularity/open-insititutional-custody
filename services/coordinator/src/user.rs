@@ -4,7 +4,7 @@
 //! A super wallet user key `sw-user-key/<scheme>/<root>` signs only when its
 //! user party `sw-user:<root>` co-signs with at least `t` validators.
 //! [`UserSignerEndpoint`] is that party as a [`SignerEndpoint`] for FROST
-//! Ed25519, and [`Cggmp24UserSignerEndpoint`] for threshold ECDSA (EVM and
+//! Ed25519 and FROST BIP-340 Taproot, and [`Cggmp24UserSignerEndpoint`] for threshold ECDSA (EVM and
 //! Bitcoin P2WPKH). The FROST endpoint wraps
 //! the user's [`FrostEd25519UserSigner`], re-verifies every envelope with
 //! its own [`PolicyVerifier`], asks the user's passkey for an approval of
@@ -28,10 +28,11 @@
 //! `SignerEndpoint::open_user_session`).
 
 use crate::SignerEndpoint;
-use oic_crypto_provider::{user_session_approval_hash, OneTimeStateLedger, PeerMessage, ProtocolStep, UserParty};
+use oic_crypto_provider::{user_session_approval_hash, NativeNonceSlot, OneTimeStateLedger, PeerMessage, ProtocolStep, UserParty};
 use oic_crypto_provider_cggmp24_secp256k1::user_share::Cggmp24UserSigner;
 use oic_crypto_provider_cggmp24_secp256k1::wire as cggmp24_wire;
 use oic_crypto_provider_frost_ed25519::user_share::{FrostEd25519UserSigner, UserApproval};
+use oic_crypto_provider_frost_secp256k1_tr::user_share::{FrostTaprootUserSigner, UserApproval as TaprootUserApproval};
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_signer::{user_party, PolicyVerifier, SigningMaterials};
@@ -75,6 +76,66 @@ pub trait PasskeyPrompt: Send + Sync {
     /// bytes, or an error when the user declines or cannot be reached.
     fn approve(&self, request: &UserApprovalRequest) -> OicResult<Bytes>;
 }
+
+/// The user's FROST share holder: [`FrostEd25519UserSigner`] or, for
+/// Bitcoin Taproot, [`FrostTaprootUserSigner`] (not audited; never use with
+/// real funds). Both are the same `crates/crypto-provider-frost` code over
+/// different ciphersuites; this trait lets one [`UserSignerEndpoint`] drive
+/// either. `approval` is the canonical passkey assertion carrier
+/// (`oic_webauthn::encode_assertion`).
+pub trait FrostUserSide: Send + Sync {
+    /// `sw-user:<root hex>`.
+    fn participant(&self) -> &ParticipantId;
+    /// Start the user side of a session; returns its round-1 message.
+    fn start_approved_session(
+        &self,
+        session_id: &SigningSessionId,
+        payload: &NativeSigningPayload,
+        validators: &[ParticipantId],
+        slot: &NativeNonceSlot,
+        operation: &OperationFamilyId,
+        approval: Option<&[u8]>,
+    ) -> OicResult<PeerMessage>;
+    /// Feed one message; the share leaves only after `ledger` holds the claim.
+    fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep>;
+    /// Aggregate every party's share into the address key's signature.
+    fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes>;
+    /// Abort a session that has not released its share.
+    fn abort(&self, session_id: &SigningSessionId) -> OicResult<()>;
+}
+
+macro_rules! frost_user_side {
+    ($signer:ty, $approval:ident) => {
+        impl FrostUserSide for $signer {
+            fn participant(&self) -> &ParticipantId {
+                <$signer>::participant(self)
+            }
+            fn start_approved_session(
+                &self,
+                session_id: &SigningSessionId,
+                payload: &NativeSigningPayload,
+                validators: &[ParticipantId],
+                slot: &NativeNonceSlot,
+                operation: &OperationFamilyId,
+                approval: Option<&[u8]>,
+            ) -> OicResult<PeerMessage> {
+                <$signer>::start_approved_session(self, session_id, payload, validators, slot, operation, approval.map($approval::Encoded))
+            }
+            fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, ledger: &dyn OneTimeStateLedger) -> OicResult<ProtocolStep> {
+                <$signer>::advance(self, session_id, message, ledger)
+            }
+            fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+                <$signer>::aggregate(self, session_id, shares)
+            }
+            fn abort(&self, session_id: &SigningSessionId) -> OicResult<()> {
+                <$signer>::abort(self, session_id)
+            }
+        }
+    };
+}
+
+frost_user_side!(FrostEd25519UserSigner, UserApproval);
+frost_user_side!(FrostTaprootUserSigner, TaprootUserApproval);
 
 /// What the user side derives itself from a re-verified envelope.
 struct UserSession {
@@ -142,19 +203,20 @@ struct UserSessionState {
 ///
 /// It does not check the authority's release receipt: the validators do,
 /// and the user's share alone signs nothing. Its generation is always 0.
-pub struct UserSignerEndpoint {
-    signer: FrostEd25519UserSigner,
+pub struct UserSignerEndpoint<S: FrostUserSide = FrostEd25519UserSigner> {
+    signer: S,
     verifier: PolicyVerifier,
     ledger: Arc<dyn OneTimeStateLedger>,
     prompt: Option<Arc<dyn PasskeyPrompt>>,
     sessions: Mutex<BTreeMap<SigningSessionId, UserSessionState>>,
 }
 
-impl UserSignerEndpoint {
+impl<S: FrostUserSide> UserSignerEndpoint<S> {
     /// `ledger` is the user's own one-time ledger (for example a fenced
     /// `oic_one_time_state_ledger::FileLedger` on the user's device), never
-    /// a validator's.
-    pub fn new(signer: FrostEd25519UserSigner, verifier: PolicyVerifier, ledger: Arc<dyn OneTimeStateLedger>, prompt: Option<Arc<dyn PasskeyPrompt>>) -> Self {
+    /// a validator's. `signer` is a [`FrostEd25519UserSigner`] or a
+    /// [`FrostTaprootUserSigner`].
+    pub fn new(signer: S, verifier: PolicyVerifier, ledger: Arc<dyn OneTimeStateLedger>, prompt: Option<Arc<dyn PasskeyPrompt>>) -> Self {
         UserSignerEndpoint { signer, verifier, ledger, prompt, sessions: Mutex::new(BTreeMap::new()) }
     }
 
@@ -182,12 +244,12 @@ impl UserSignerEndpoint {
             &validators,
             &party.nonce_slot,
             &party.operation,
-            approval.as_ref().map(|a| UserApproval::Encoded(a.as_slice())),
+            approval.as_ref().map(|a| a.as_slice()),
         )
     }
 }
 
-impl SignerEndpoint for UserSignerEndpoint {
+impl<S: FrostUserSide> SignerEndpoint for UserSignerEndpoint<S> {
     fn participant_id(&self) -> ParticipantId {
         self.signer.participant().clone()
     }

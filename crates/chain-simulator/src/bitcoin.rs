@@ -7,11 +7,13 @@
 //!   faucet's P2WPKH script (key derived from the configured seed).
 //! * Transactions are parsed with the pinned adapter decoder
 //!   ([`oic_adapter_bitcoin::tx::Transaction`]) and must be canonical. Every
-//!   input must spend a *confirmed* P2WPKH output (chains of unconfirmed
-//!   transactions are not modelled) and carry the witness
-//!   `[strict-DER low-s signature || SIGHASH_ALL, compressed key]`, which is
-//!   verified against the BIP-143 digest. Other script types and sighash
-//!   modes are refused as not modelled.
+//!   input must spend a *confirmed* P2WPKH or P2TR output (chains of unconfirmed
+//!   transactions are not modelled). A P2WPKH input carries the witness
+//!   `[strict-DER low-s signature || SIGHASH_ALL, compressed key]`, verified
+//!   against the BIP-143 digest; a P2TR input carries one 64-byte BIP-340
+//!   key-path signature, verified under the output key against the BIP-341
+//!   `SIGHASH_DEFAULT` digest. Other script types, script paths, annexes and
+//!   sighash modes are refused as not modelled.
 //! * Submission is an acknowledgement into the mempool, never inclusion
 //!   (I10). Admission: not already known (`ResourceConflict`); outputs do not
 //!   exceed inputs; fee of at least 1 sat/vB; an input already spent in the
@@ -41,7 +43,7 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_bitcoin::descriptor::WalletDescriptor;
 use oic_adapter_bitcoin::evidence::{spent_key, tx_key, utxo_key, SpendObservation, TxObservation, UtxoEvidence, KEY_FEE_RATE, KEY_GENESIS_HASH};
 use oic_adapter_bitcoin::tx::{txid_display, txid_from_display, OutPoint, Transaction, TxIn, TxOut, SEQUENCE_RBF};
-use oic_adapter_bitcoin::{finality_view_anchor, network_binding_for_genesis, parse_witness_signature, ADAPTER_ID, VERSION_PSBT_P2WPKH};
+use oic_adapter_bitcoin::{finality_view_anchor, network_binding_for_genesis, parse_witness_signature, ADAPTER_ID, VERSION_PSBT_P2TR, VERSION_PSBT_P2WPKH};
 use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -86,11 +88,16 @@ pub struct BitcoinSimConfig {
     pub finality_depth: u64,
     /// Fee rate published as `fee_rate` evidence, in sat/vB.
     pub fee_rate: u64,
+    /// Whether [`BitcoinSimulator::profile`] also accepts P2TR (`rawtr()`)
+    /// wallets. Off by default, which keeps the P2WPKH-only profile (and its
+    /// hash) that existing enrollments pinned. Spends of P2TR outputs are
+    /// validated either way.
+    pub accept_taproot: bool,
 }
 
 impl Default for BitcoinSimConfig {
     fn default() -> Self {
-        BitcoinSimConfig { seed: [0; 32], finality_depth: DEFAULT_FINALITY_DEPTH, fee_rate: DEFAULT_FEE_RATE }
+        BitcoinSimConfig { seed: [0; 32], finality_depth: DEFAULT_FINALITY_DEPTH, fee_rate: DEFAULT_FEE_RATE, accept_taproot: false }
     }
 }
 
@@ -245,24 +252,41 @@ impl Inner {
             let (out, _) = utxos
                 .get(&input.prevout)
                 .ok_or_else(|| OicError::resource_conflict(format!("input {i} ({}) is not a confirmed unspent output", input.prevout.display())))?;
-            let kh: [u8; 20] = match out.script_pubkey.as_slice() {
-                [0x00, 0x14, rest @ ..] if rest.len() == 20 => rest.try_into().expect("20"),
-                _ => return Err(OicError::unsupported(format!("input {i} spends a non-P2WPKH output (not modelled)"))),
-            };
+            spent.push((input.prevout, out.clone()));
+        }
+        let spent_outputs: Vec<TxOut> = spent.iter().map(|(_, o)| o.clone()).collect();
+        for (i, (input, out)) in tx.inputs.iter().zip(&spent_outputs).enumerate() {
             if !input.script_sig.is_empty() {
                 return Err(OicError::unverifiable(format!("input {i} has a scriptSig for a native SegWit spend")));
             }
-            let [sig, pk] = input.witness.as_slice() else {
-                return Err(OicError::invalid_signature(format!("input {i} witness must be [signature, public key]")));
-            };
-            if oic_adapter_bitcoin::wire::hash160(pk) != kh {
-                return Err(OicError::invalid_signature(format!("input {i} witness key does not hash to the spent script")));
+            match out.script_pubkey.as_slice() {
+                [0x00, 0x14, rest @ ..] if rest.len() == 20 => {
+                    let kh: [u8; 20] = rest.try_into().expect("20");
+                    let [sig, pk] = input.witness.as_slice() else {
+                        return Err(OicError::invalid_signature(format!("input {i} witness must be [signature, public key]")));
+                    };
+                    if oic_adapter_bitcoin::wire::hash160(pk) != kh {
+                        return Err(OicError::invalid_signature(format!("input {i} witness key does not hash to the spent script")));
+                    }
+                    let s = parse_witness_signature(sig)?;
+                    let vk = VerifyingKey::from_sec1_bytes(pk).map_err(|_| OicError::invalid_signature(format!("input {i} witness key is not a secp256k1 point")))?;
+                    let digest = tx.p2wpkh_sighash_all(i, &kh, out.value)?;
+                    vk.verify_prehash(&digest, &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))?;
+                }
+                [0x51, 0x20, output_key @ ..] if output_key.len() == 32 => {
+                    // Key-path spend under SIGHASH_DEFAULT: the witness is one
+                    // 64-byte BIP-340 signature over the BIP-341 digest.
+                    let [sig] = input.witness.as_slice() else {
+                        return Err(OicError::invalid_signature(format!("input {i} witness must be one key-path signature (script paths and annexes are not modelled)")));
+                    };
+                    let s = k256::schnorr::Signature::try_from(sig.as_slice())
+                        .map_err(|_| OicError::invalid_signature(format!("input {i} key-path signature must be 64 bytes (SIGHASH_DEFAULT only)")))?;
+                    let vk = k256::schnorr::VerifyingKey::from_bytes(output_key).map_err(|_| OicError::invalid_signature(format!("input {i} spends an invalid output key")))?;
+                    let digest = tx.taproot_key_path_sighash_default(i, &spent_outputs)?;
+                    vk.verify_raw(&digest, &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))?;
+                }
+                _ => return Err(OicError::unsupported(format!("input {i} spends neither a P2WPKH nor a P2TR output (not modelled)"))),
             }
-            let s = parse_witness_signature(sig)?;
-            let vk = VerifyingKey::from_sec1_bytes(pk).map_err(|_| OicError::invalid_signature(format!("input {i} witness key is not a secp256k1 point")))?;
-            let digest = tx.p2wpkh_sighash_all(i, &kh, out.value)?;
-            vk.verify_prehash(&digest, &s).map_err(|_| OicError::invalid_signature(format!("input {i} signature does not verify")))?;
-            spent.push((input.prevout, out.clone()));
         }
         let total_in = spent.iter().try_fold(0u64, |a, (_, o)| a.checked_add(o.value)).ok_or_else(|| crate::overflow("input total"))?;
         let total_out = tx.outputs.iter().try_fold(0u64, |a, o| a.checked_add(o.value)).ok_or_else(|| crate::overflow("output total"))?;
@@ -531,7 +555,11 @@ impl BitcoinSimulator {
             network_id: NetworkId::unchecked(NETWORK_ID),
             network_binding: network_binding_for_genesis(&g.genesis_hash),
             display_name: "OIC Bitcoin development simulator — DEVELOPMENT ONLY".into(),
-            accepted_versions: vec![VERSION_PSBT_P2WPKH.to_string()],
+            accepted_versions: if g.cfg.accept_taproot {
+                vec![VERSION_PSBT_P2WPKH.to_string(), VERSION_PSBT_P2TR.to_string()]
+            } else {
+                vec![VERSION_PSBT_P2WPKH.to_string()]
+            },
             finality_commitment: FINALITY_COMMITMENT.to_string(),
             finality_depth: g.cfg.finality_depth,
             max_evidence_age_seconds: PROFILE_MAX_EVIDENCE_AGE_SECONDS,

@@ -162,7 +162,7 @@
             },
             "case_opened": {
               "type": "object", "required": ["case_id", "kind"], "additionalProperties": false,
-              "properties": { "case_id": { "$ref": "#/$defs/Id" }, "kind": { "enum": ["unknown_asset", "dust", "wrong_network", "missing_routing_reference", "retired_address", "inactive_address", "nonstandard_asset", "reorged", "reconciliation_difference", "workflow_exhausted"] } }
+              "properties": { "case_id": { "$ref": "#/$defs/Id" }, "kind": { "enum": ["unknown_asset", "dust", "wrong_network", "missing_routing_reference", "retired_address", "inactive_address", "nonstandard_asset", "reorged", "reconciliation_difference", "workflow_exhausted", "insufficient_gas"] } }
             },
             "case_resolved": { "type": "object", "required": ["case_id"], "additionalProperties": false, "properties": { "case_id": { "$ref": "#/$defs/Id" } } },
             "workflow_state_changed": {

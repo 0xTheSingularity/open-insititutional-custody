@@ -6,6 +6,7 @@ license.workspace = true
 description = "Finality-aware deposits, immutable money journal, reconciliation and bounded treasury workflows"
 
 [dependencies]
+oic-at-rest.workspace = true
 oic-domain-types.workspace = true
 oic-canonical-encoding.workspace = true
 oic-adapter-api.workspace = true

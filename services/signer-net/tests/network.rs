@@ -2014,7 +2014,7 @@ fn user_plus_signer_core_processes_sign(signers: u8, threshold: u16) {
     let co_sign = issued.co_sign.clone().expect("co-sign record");
     let identities: BTreeMap<ParticipantId, [u8; 32]> =
         (0..signers as usize).map(|i| (pid(i as u8 + 1), SigningKey::from_bytes(&identity_seed(i)).verifying_key().to_bytes())).collect();
-    assert_eq!(co_sign.record.verify(&identities, &co_sign.signing_package).unwrap(), validators);
+    assert_eq!(co_sign.verify(&identities).unwrap(), validators);
 
     // AC5: an Open (no user commitment) for the user key is refused by the core.
     let reply = harness

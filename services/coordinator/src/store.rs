@@ -235,16 +235,38 @@ struct FileInner {
     index: Index,
 }
 
+/// Purpose label authenticated into every sealed operation-store line.
+pub const SEALED_OPERATIONS_PURPOSE: &str = "OIC/AT_REST/coordinator-operations/v1";
+
 /// Append-only JSON-lines store with an `fsync` after every append.
+///
+/// [`FileOperationStore::open_sealed`] writes every line as
+/// `oic_at_rest::seal_line` (hex, never containing a newline, so torn-tail
+/// recovery is unchanged). Transitions hold identifiers, hashes and error
+/// text; error details are free text, so an installation that seals its
+/// other Class C stores seals this one too.
 pub struct FileOperationStore {
     path: PathBuf,
+    key: Option<oic_at_rest::AtRestKey>,
     inner: Mutex<FileInner>,
 }
 
 impl FileOperationStore {
     /// Open (creating if absent) and replay the log at `path`.
     pub fn open(path: impl AsRef<Path>) -> OicResult<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_keyed(path.as_ref(), None)
+    }
+
+    /// Open (creating if absent) a log sealed under `key`. A plaintext line,
+    /// a line sealed under another key, or a modified one is
+    /// `RecoveryRequired`; [`FileOperationStore::open`] refuses a sealed log.
+    /// Test: `tests/coordinator.rs::sealed_operation_store_needs_its_key_and_refuses_plaintext`.
+    pub fn open_sealed(path: impl AsRef<Path>, key: oic_at_rest::AtRestKey) -> OicResult<Self> {
+        Self::open_keyed(path.as_ref(), Some(key))
+    }
+
+    fn open_keyed(path: &Path, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
+        let path = path.to_path_buf();
         let existed = path.exists();
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(&path).map_err(|e| io_err("open", e))?;
         if !existed {
@@ -257,7 +279,13 @@ impl FileOperationStore {
         let complete = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let mut index = Index::default();
         for (n, line) in raw[..complete].split(|b| *b == b'\n').enumerate().filter(|(_, l)| !l.is_empty()) {
-            let t: Transition = serde_json::from_slice(line)
+            let plain = match (&key, oic_at_rest::is_sealed_line(line)) {
+                (Some(key), true) => oic_at_rest::open_line(key, SEALED_OPERATIONS_PURPOSE, line)?,
+                (None, false) => line.to_vec(),
+                (Some(_), false) => return Err(OicError::new(ErrorCode::RecoveryRequired, format!("operation store line {} is plaintext but this store is sealed; run the at-rest migration", n + 1))),
+                (None, true) => return Err(OicError::new(ErrorCode::RecoveryRequired, format!("operation store line {} is sealed; open the store with its at-rest key", n + 1))),
+            };
+            let t: Transition = serde_json::from_slice(&plain)
                 .map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("operation store line {} is malformed: {e}", n + 1)))?;
             index.check(&t).map_err(|e| OicError::new(ErrorCode::RecoveryRequired, format!("operation store line {} violates the log rules: {}", n + 1, e.detail)))?;
             index.insert(t);
@@ -269,7 +297,7 @@ impl FileOperationStore {
             file.sync_all().map_err(|e| io_err("sync", e))?;
         }
         file.seek(SeekFrom::End(0)).map_err(|e| io_err("seek", e))?;
-        Ok(FileOperationStore { path, inner: Mutex::new(FileInner { file, index }) })
+        Ok(FileOperationStore { path, key, inner: Mutex::new(FileInner { file, index }) })
     }
 
     /// The file this store appends to.
@@ -283,6 +311,9 @@ impl OperationStore for FileOperationStore {
         let mut g = self.inner.lock();
         g.index.check(&transition)?;
         let mut line = serde_json::to_vec(&transition).map_err(|e| OicError::internal(format!("operation store encode: {e}")))?;
+        if let Some(key) = &self.key {
+            line = oic_at_rest::seal_line(key, SEALED_OPERATIONS_PURPOSE, &line)?;
+        }
         line.push(b'\n');
         let len = g.file.metadata().map_err(|e| io_err("stat", e))?.len();
         if let Err(e) = g.file.write_all(&line).and_then(|_| g.file.sync_data()) {

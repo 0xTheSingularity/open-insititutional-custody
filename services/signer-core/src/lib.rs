@@ -808,7 +808,7 @@ impl SignerCore {
                             oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION
                         },
                         participants: body.participant_set.clone(),
-                        payload: verified.payload,
+                        payload: verified.single_payload()?.clone(),
                         deadline: body.issuance_deadline,
                         commitments: BTreeMap::new(),
                         received: BTreeMap::new(),

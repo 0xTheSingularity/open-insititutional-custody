@@ -1308,6 +1308,66 @@ mod tests {
         });
     }
 
+    /// An admission marker whose write became readable but whose sync
+    /// failed is synced when a retried `admit` finds it valid. Otherwise
+    /// data written after admission can outlive the marker in a crash, and
+    /// the next start refuses that storage as written before sealing.
+    #[test]
+    fn a_readable_but_unsynced_admission_marker_is_synced_before_admission() {
+        let key = AtRestKey::from_bytes([9; 32]);
+        let first = key.clone();
+        let epoch = commonware_consensus::types::Epoch::zero();
+        let (_, checkpoint) = deterministic::Runner::default().start_and_recover(|context| async move {
+            let fail_sync = Arc::new(AtomicBool::new(true));
+            let storage = VisibleStorage { inner: context.child("visible"), open: Default::default(), fail_sync: fail_sync.clone() };
+            assert!(admit(&storage, &first, "p", epoch).await.is_err(), "the marker sync fails");
+            fail_sync.store(false, Ordering::SeqCst);
+            admit(&storage, &first, "p", epoch).await.unwrap();
+            drop(storage);
+            // Data written and synced after admission; then a crash.
+            raw_write(&context, "p-blocks-values", b"block", vec![7; 32]).await;
+        });
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            admit(&context, &key, "p", epoch).await.expect("the admission marker survived the crash");
+        });
+    }
+
+    /// Opening a sealed blob syncs a version a previous process wrote but
+    /// did not sync, and that this process reads, before a rewrite targets
+    /// the slot holding the version before it. Otherwise a crash that tears
+    /// that rewrite loses both versions.
+    #[test]
+    fn reopening_a_blob_makes_a_readable_unsynced_version_durable_before_a_rewrite() {
+        let key = AtRestKey::from_bytes([9; 32]);
+        let first = key.clone();
+        let (_, checkpoint) = deterministic::Runner::default().start_and_recover(|context| async move {
+            let admission = admit(&context, &first, "p", commonware_consensus::types::Epoch::zero()).await.unwrap();
+            let storage = VisibleStorage { inner: context.child("visible"), open: Default::default(), fail_sync: Arc::new(AtomicBool::new(false)) };
+            let sealed = SealedContext::new(storage, &admission);
+            // A previous process: version 1 synced (slot 0), version 2 not (slot 1).
+            let (blob, _) = sealed.open("p", b"r").await.unwrap();
+            blob.write_at(0, b"first  version".to_vec(), WriteOptions::SYNC).await.unwrap();
+            blob.write_at(0, b"second version".to_vec(), WriteOptions::default()).await.unwrap();
+            drop(blob);
+            // This process reads version 2 and rewrites the chunk into slot 0.
+            let (blob, len) = sealed.open("p", b"r").await.unwrap();
+            assert_eq!(len, 14);
+            assert_eq!(read(&blob, 0, 14).await, b"second version");
+            blob.write_at(0, b"third  version".to_vec(), WriteOptions::default()).await.unwrap();
+            drop(blob);
+            drop(sealed);
+            // The crash tears that rewrite of slot 0.
+            let (inner, _) = context.open("p", b"r").await.unwrap();
+            inner.write_at(HEADER + 30, vec![0x5A; 40], WriteOptions::SYNC).await.unwrap();
+        });
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let sealed = sealed_context(&context, key).await;
+            let (blob, len) = sealed.open("p", b"r").await.unwrap();
+            assert_eq!(len, 14, "the chunk was lost");
+            assert_eq!(read(&blob, 0, 14).await, b"second version");
+        });
+    }
+
     /// A blob one of whose writes lands only its first half and then fails,
     /// as a device error or crash mid-write can leave it.
     #[derive(Clone)]
