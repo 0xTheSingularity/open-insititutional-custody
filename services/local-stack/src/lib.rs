@@ -448,6 +448,17 @@ impl Stack {
             .collect();
         other_trust.sort_by_key(|c| c.config_epoch);
         other_trust.dedup();
+        // The same for admin rosters: the provisioned one and each the API
+        // handed the signers.
+        let mut other_rosters: Vec<oic_signer::AdminRoster> = api_store
+            .admin_roster_proposal_records()?
+            .iter()
+            .filter_map(oic_service_api::ConfigurationProposal::signed_admin_roster)
+            .chain(p.admin_roster.clone())
+            .filter(|r| *r != roots.admin_roster)
+            .collect();
+        other_rosters.sort_by_key(|r| r.roster_epoch);
+        other_rosters.dedup();
         // The same for material enrollments: the provisioned one, the
         // newest, and each recorded as handed to the signers.
         let mut other_enrollments: Vec<MaterialEnrollment> = enrollment_handoffs(state)?
@@ -533,14 +544,19 @@ impl Stack {
                     }),
                 )?);
                 let generations = Arc::new(FileGenerationStore::new(state.join(format!("generation-{i}.json"))));
-                let open = |trust_config: &oic_signer::SignerTrustConfig, enrollment: &MaterialEnrollment| {
+                let open = |roster: &oic_signer::AdminRoster, trust_config: &oic_signer::SignerTrustConfig, enrollment: &MaterialEnrollment| {
                     Signer::open(
                         SignerIdentity {
                             participant_id: participant.clone(),
                             institution_id: inst(),
                             environment_id: environment_id.clone(),
                         },
-                        TrustRoots { trust_config: trust_config.clone(), enrolled_materials: Some(enrollment.clone()), ..roots.clone() },
+                        TrustRoots {
+                            admin_roster: roster.clone(),
+                            trust_config: trust_config.clone(),
+                            enrolled_materials: Some(enrollment.clone()),
+                            ..roots.clone()
+                        },
                         BTreeMap::from([(p.profiles[key_index].adapter_id.clone(), adapter_list[key_index].clone())]),
                         provider.clone(),
                         ledger.clone(),
@@ -554,16 +570,21 @@ impl Stack {
                 // enrollment lacks its configuration's quorum
                 // (InvalidSignature) is a mixed checkpoint: a stop between
                 // saving the configuration and the enrollment it needs.
-                let mut opened = open(&roots.trust_config, &base_enrollment);
-                let candidates = std::iter::once(&roots.trust_config)
-                    .chain(&other_trust)
-                    .flat_map(|c| std::iter::once(&base_enrollment).chain(&other_enrollments).map(move |e| (c, e)))
+                let mut opened = open(&roots.admin_roster, &roots.trust_config, &base_enrollment);
+                let (other_trust, other_enrollments, base_enrollment) = (&other_trust, &other_enrollments, &base_enrollment);
+                let candidates = std::iter::once(&roots.admin_roster)
+                    .chain(&other_rosters)
+                    .flat_map(|r| {
+                        std::iter::once(&roots.trust_config)
+                            .chain(other_trust)
+                            .flat_map(move |c| std::iter::once(base_enrollment).chain(other_enrollments).map(move |e| (r, c, e)))
+                    })
                     .skip(1);
-                for (c, e) in candidates {
+                for (r, c, e) in candidates {
                     if !matches!(&opened, Err(e) if matches!(e.code, ErrorCode::RecoveryRequired | ErrorCode::InvalidSignature)) {
                         break;
                     }
-                    if let Ok(s) = open(c, e) {
+                    if let Ok(s) = open(r, c, e) {
                         opened = Ok(s);
                     }
                 }

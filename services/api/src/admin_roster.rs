@@ -103,10 +103,7 @@ impl<S: AuthorityStore> Api<S> {
     /// deployment that hands quorum-signed rosters
     /// ([`ConfigurationProposal::signed_admin_roster`]) to its signers.
     pub fn admin_roster_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
-        let mut out: Vec<ConfigurationProposal> =
-            self.store.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::AdminRoster { .. })).collect();
-        out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
-        Ok(out)
+        self.store.admin_roster_proposal_records()
     }
 
     /// Propose the next administrative roster
@@ -348,5 +345,15 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         self.settle(proposal, state)
+    }
+}
+
+impl crate::ApiStore {
+    /// Every admin roster proposal, oldest first.
+    pub fn admin_roster_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
+        let mut out: Vec<ConfigurationProposal> =
+            self.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::AdminRoster { .. })).collect();
+        out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
+        Ok(out)
     }
 }

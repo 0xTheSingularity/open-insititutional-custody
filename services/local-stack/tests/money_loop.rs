@@ -2132,3 +2132,32 @@ async fn mixed_checkpoint_reopens_with_the_enrollment_the_signers_hold() {
     let saved: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
     assert_eq!(saved, resigned, "and the enrollment they hold, saved again");
 }
+
+/// Codex finding on PR #117: a stop after the signers put a roster in force
+/// but before `admin-roster.json` saved it leaves an older roster in the
+/// file, below each signer's roster floor. The signers still reopen with
+/// the roster they hold, taken from the API's roster proposals.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop roster_checkpoint`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roster_checkpoint_behind_the_signers_reopens_with_the_roster_they_hold() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let held = |v: &Value| serde_json::from_value::<oic_signer::AdminRoster>(v["admin_roster"].clone()).unwrap();
+    let genesis = held(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    let mut removed = genesis.successor().unwrap();
+    removed.admin_keys.retain(|(id, _)| id.as_str() != "local-admin-3");
+    let proposal = s.ok("POST", "/v1/admin-roster/proposals", &admin, Some(serde_json::to_value(&removed).unwrap())).await;
+    let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+    s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+    assert!(s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-2"}))).await["state"]["active"].is_object());
+    let now = held(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(now.roster_epoch, Epoch(2));
+
+    drop(s);
+    // The stop: the signers hold epoch 2, the file still names epoch 1.
+    fs::write(install.state.join("admin-roster.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let s = Server::start(&install, false).await;
+    let reopened = held(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(oic_signer::admin_roster_hash(&reopened).unwrap(), oic_signer::admin_roster_hash(&now).unwrap(), "the signers reopen with the roster they hold");
+}
