@@ -14,7 +14,8 @@
 //! Blob layout. A sealed blob starts with the 16-byte [`BLOB_HEADER`]; the
 //! logical bytes follow in [`CHUNK`]-byte chunks. Chunk `i` owns two slots of
 //! [`SLOT`] bytes at `16 + i * 2 * SLOT`. A slot is
-//! `u32 LE length || oic_at_rest::seal(key, purpose, index || version || len || data) || zeros`,
+//! `u32 LE length || sha256(sealed) || sealed || zeros` with
+//! `sealed = oic_at_rest::seal(key, purpose, index || version || len || data)`,
 //! where `purpose` names the partition and blob, so a chunk cannot be moved
 //! to another blob or position without failing authentication. Writes carry
 //! the version plus one and always go to the slot not holding the current
@@ -26,10 +27,13 @@
 //! contract). Reads use the authenticated slot with the higher version; a
 //! chunk with no authenticated slot reads as zeros, which is what an
 //! unsynced extension leaves behind, and the logical length ends at the last
-//! authenticated chunk. Only a slot that fails authentication
-//! (`RecoveryRequired` from `oic_at_rest::open`) counts as torn; any other
-//! key failure, such as a PKCS#11 token error, fails the read
-//! (`ReadFailed`) instead of reading as absent data. Nothing ever returns
+//! authenticated chunk. Only a slot whose record does not match its keyless
+//! SHA-256 counts as torn or never written. A slot whose record matches holds
+//! exactly the bytes a write produced, so if it then fails to open, whatever
+//! the key backend reports (a PKCS#11 device fault can look like a failed
+//! tag), the read fails (`ReadFailed`, or `BlobCorrupt` for a record that
+//! opens but does not belong at its position) instead of reading as absent
+//! data and returning an older version. Nothing ever returns
 //! bytes that did not authenticate under the key. Storage costs about twice
 //! the logical size.
 //!
@@ -59,6 +63,7 @@ use commonware_runtime::{
     Metrics, Name, ReadOptions, Spawner, Storage, Supervisor, WriteOptions, signal::Signal,
     telemetry::metrics::{Metric, Registered},
 };
+use commonware_cryptography::{Hasher as _, Sha256};
 use oic_at_rest::AtRestKey;
 use oic_domain_types::{ErrorCode, OicError, OicResult};
 use rand_core_commonware::{TryCryptoRng, TryRng};
@@ -80,7 +85,9 @@ const RECORD_HEADER: usize = 8 + 8 + 4;
 /// `KeyProtection` backend whose output exceeds this is refused on write.
 const SEAL_BUDGET: usize = 128;
 /// Physical bytes of one slot.
-pub const SLOT: usize = 4 + RECORD_HEADER + CHUNK + SEAL_BUDGET;
+pub const SLOT: usize = 4 + DIGEST + RECORD_HEADER + CHUNK + SEAL_BUDGET;
+/// Bytes of the keyless SHA-256 of a slot's sealed record.
+const DIGEST: usize = 32;
 const PAIR: u64 = 2 * SLOT as u64;
 const HEADER: u64 = BLOB_HEADER.len() as u64;
 /// The largest logical length whose sealed layout still has a
@@ -430,26 +437,27 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         Ok(best)
     }
 
-    /// The chunk in one slot; `None` when the slot is empty or does not
-    /// authenticate (torn or never written). A key failure other than
-    /// authentication is an error, never absent data.
+    /// The chunk in one slot; `None` only when the slot is empty or its
+    /// record does not match its keyless SHA-256 (torn or never written). A
+    /// complete record that does not open, for any reason the key backend
+    /// gives, is an error, never absent data (module docs).
     fn open_slot(&self, index: u64, slot: u8, bytes: &[u8]) -> Result<Option<Chunk>, Error> {
         let len = u32::from_le_bytes(bytes[..4].try_into().expect("slot holds a length")) as usize;
-        if len == 0 || len > SLOT - 4 {
+        if len == 0 || len > SLOT - 4 - DIGEST {
             return Ok(None);
         }
-        let plain = match oic_at_rest::open(&self.key, &self.purpose, &bytes[4..4 + len]) {
-            Ok(plain) => plain,
-            Err(error) if error.code == ErrorCode::RecoveryRequired => return Ok(None),
-            Err(_) => return Err(Error::ReadFailed),
-        };
-        if plain.len() < RECORD_HEADER || u64::from_le_bytes(plain[..8].try_into().expect("8 bytes")) != index {
+        let record = &bytes[4 + DIGEST..4 + DIGEST + len];
+        if Sha256::hash(&[record]).as_ref() != &bytes[4..4 + DIGEST] {
             return Ok(None);
+        }
+        let plain = oic_at_rest::open(&self.key, &self.purpose, record).map_err(|_| Error::ReadFailed)?;
+        if plain.len() < RECORD_HEADER || u64::from_le_bytes(plain[..8].try_into().expect("8 bytes")) != index {
+            return Err(self.corrupt("a sealed chunk record is stored at another position"));
         }
         let version = u64::from_le_bytes(plain[8..16].try_into().expect("8 bytes"));
         let data_len = u32::from_le_bytes(plain[16..20].try_into().expect("4 bytes")) as usize;
         if data_len > CHUNK || plain.len() != RECORD_HEADER + data_len {
-            return Ok(None);
+            return Err(self.corrupt("a sealed chunk record has an invalid length"));
         }
         Ok(Some(Chunk { slot, version, data: plain[RECORD_HEADER..].to_vec() }))
     }
@@ -477,11 +485,12 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         plain.extend_from_slice(&(data.len() as u32).to_le_bytes());
         plain.extend_from_slice(data);
         let sealed = oic_at_rest::seal(&self.key, &self.purpose, &plain).map_err(|_| Error::WriteFailed)?;
-        if sealed.len() > SLOT - 4 {
+        if sealed.len() > SLOT - 4 - DIGEST {
             return Err(self.corrupt("at-rest key output exceeds the sealed slot size"));
         }
         let mut bytes = Vec::with_capacity(SLOT);
         bytes.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(Sha256::hash(&[&sealed]).as_ref());
         bytes.extend_from_slice(&sealed);
         bytes.resize(SLOT, 0);
         let start = HEADER + index * PAIR;
@@ -837,11 +846,14 @@ mod tests {
             let (blob, _) = sealed.open("p", b"b").await.unwrap();
             assert_eq!(read(&blob, CHUNK as u64 - 10, secret.len()).await, secret, "the torn rewrite left the previous version");
 
-            // Another blob name cannot open these chunks (purpose binding).
+            // Another blob name cannot open these chunks (purpose binding):
+            // complete records that do not open fail the open, never read as
+            // absent.
             let (inner, _) = context.open("p", b"moved").await.unwrap();
             inner.write_at(0, disk.clone(), WriteOptions::SYNC).await.unwrap();
             drop(inner);
-            assert_eq!(sealed.open("p", b"moved").await.unwrap().1, 0, "moved chunks do not authenticate");
+            assert!(matches!(sealed.open("p", b"moved").await.err().unwrap(), Error::ReadFailed), "moved chunks do not authenticate");
+            assert_eq!(raw(&context, "p", b"moved").await, disk, "the refused blob was not modified");
         });
     }
 
@@ -1097,6 +1109,46 @@ mod tests {
         async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
             self.inner.scan(partition).await
         }
+    }
+
+    /// A key backend that cannot tell a failed tag from a device fault (as
+    /// SoftHSM2 reports both as CKR_GENERAL_ERROR) and answers
+    /// `RecoveryRequired` for a valid record while `ambiguous` is set.
+    struct Ambiguous(AtRestKey, AtomicBool);
+    impl oic_at_rest::KeyProtection for Ambiguous {
+        fn describe(&self) -> String {
+            "test:ambiguous".into()
+        }
+        fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+            oic_at_rest::KeyProtection::seal(&self.0, aad, plaintext)
+        }
+        fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<zeroize::Zeroizing<Vec<u8>>> {
+            if self.1.load(Ordering::SeqCst) {
+                return Err(OicError::new(ErrorCode::RecoveryRequired, "general error"));
+            }
+            oic_at_rest::KeyProtection::open(&self.0, aad, sealed)
+        }
+    }
+
+    /// CodeRabbit review on PR #105: a complete record that the key backend
+    /// reports as not opening (an ambiguous PKCS#11 failure) fails the read;
+    /// it never reads as an absent slot, which would return the chunk's
+    /// older version from the other slot.
+    #[test]
+    fn a_complete_record_that_does_not_open_fails_the_read_instead_of_reading_an_older_version() {
+        deterministic::Runner::default().start(|context| async move {
+            let backend = Arc::new(Ambiguous(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
+            let sealed = sealed_context(&context, AtRestKey::protected(backend.clone())).await;
+            let (blob, _) = sealed.open("p", b"a").await.unwrap();
+            blob.write_at(0, b"older".to_vec(), WriteOptions::SYNC).await.unwrap();
+            blob.write_at(0, b"newer".to_vec(), WriteOptions::SYNC).await.unwrap();
+            backend.1.store(true, Ordering::SeqCst);
+            assert!(matches!(blob.read_at(0, 5, ReadOptions::default()).await.err().unwrap(), Error::ReadFailed));
+            drop(blob);
+            assert!(matches!(sealed.open("p", b"a").await.err().unwrap(), Error::ReadFailed));
+            backend.1.store(false, Ordering::SeqCst);
+            assert_eq!(read(&sealed.open("p", b"a").await.unwrap().0, 0, 5).await, b"newer");
+        });
     }
 
     /// CodeRabbit follow-up on PR #105: a partition marker whose write
