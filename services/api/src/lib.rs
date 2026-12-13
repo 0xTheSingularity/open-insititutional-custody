@@ -490,6 +490,8 @@ impl<S: AuthorityStore> Api<S> {
         cancellation: bool,
     ) -> OicResult<(Arc<dyn ChainAdapter>, BuildInputs)> {
         let c = &self.catalog;
+        // A cancellation pays no one: it keeps the intent's historical
+        // destination binding even after a newer version was enrolled.
         let IntentOperation::AssetTransfer {
             asset_id,
             destination_id,
@@ -517,7 +519,7 @@ impl<S: AuthorityStore> Api<S> {
         // version (for example a replaced address) must not stay proposable
         // once a newer version is enrolled.
         let newest = versions.last().map_or(*destination_version, |d| d.version);
-        if *destination_version < newest {
+        if *destination_version < newest && !cancellation {
             return Err(OicError::policy_denied(format!(
                 "destination {destination_id:?} version {destination_version} is superseded by enrolled version {newest}; propose against the current version"
             )));
@@ -975,7 +977,8 @@ impl<S: AuthorityStore> Api<S> {
     /// the transfer wins the race it settles as usual.
     ///
     /// Repeating the call while the cancellation awaits submit returns the
-    /// same record; calling it after the cancellation was signed builds a
+    /// same record until its evidence is too old for policy, then rebuilds
+    /// it at a higher revision (fresh approval needed); calling it after the cancellation was signed builds a
     /// higher-fee cancellation. A fee replacement awaiting approval is
     /// dropped (it was never signed) and the cancellation replaces the last
     /// signed candidate. Refusals: `ResourceConflict` before the first
@@ -991,11 +994,18 @@ impl<S: AuthorityStore> Api<S> {
         let old = self.get(principal, id, Scope::Propose)?;
         let family = old.built.candidate.operation_family_id.clone();
         if old.dispatch == DispatchState::Ready && old.built.decoded.is_cancellation() {
-            return Ok(old);
+            // A waiting cancellation is returned while its evidence can still
+            // pass policy; once stale it can never be submitted, so it is
+            // rebuilt below from fresh evidence.
+            let evidence = &old.built.package.evidence;
+            let max_age = old.built.package.policy.max_evidence_age_seconds.min(evidence.max_staleness_seconds);
+            if self.clock.now().0.saturating_sub(evidence.observed_at.0) <= max_age {
+                return Ok(old);
+            }
         }
-        // The signed candidate to cancel. An unsigned replacement awaiting
-        // approval was never signed, so it is dropped and the cancellation
-        // replaces the last signed candidate instead.
+        // The signed candidate to cancel. An unsigned replacement or stale
+        // cancellation awaiting approval was never signed, so it is dropped
+        // and the cancellation replaces the last signed candidate instead.
         let (mut superseded, signed) = match (&old.dispatch, &old.issuance) {
             (DispatchState::Signed, Some(issuance)) => (
                 old.superseded.clone(),

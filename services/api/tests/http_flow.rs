@@ -2326,3 +2326,27 @@ async fn evm_http_cancellation_drops_an_unsigned_replacement() {
     assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
     assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0);
 }
+
+/// A waiting cancellation whose evidence became too old for policy can never
+/// be submitted, so a repeat rebuilds it from fresh evidence at a higher
+/// revision, still replacing the signed transfer.
+#[tokio::test]
+async fn evm_http_stale_cancellation_is_rebuilt() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-stale").await;
+    let cancellation = "/v1/intents/http-cancel-stale/cancellation";
+    let (status, first) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    world.clock.advance(3_600);
+    evm.sim.clock().advance(3_600).unwrap();
+    let (status, body) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+    assert_eq!((cancel.built.candidate.candidate_revision, cancel.superseded.len()), (3, 1));
+    assert_eq!(cancel.superseded[0].built.candidate, signed.built.candidate, "the signed transfer, not the stale cancellation");
+}

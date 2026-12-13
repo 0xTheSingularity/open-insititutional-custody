@@ -378,12 +378,6 @@ pub(crate) fn derive(
     let d = &m.destination;
     verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
     ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
-    // An admin-signed but superseded destination version is not in the
-    // current enrollment, so it is no longer signable.
-    ensure(
-        roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
-        scope("envelope destination_hash is not a currently enrolled destination version"),
-    )?;
     ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
 
     // ---- 5. Grants ---------------------------------------------------------
@@ -414,6 +408,14 @@ pub(crate) fn derive(
     // only as a cancellation of this intent (RFC 0001 §9.4), and the kernel
     // then accepts only exact grants over their preview.
     let cancellation = adapter.decode_candidate(cand, &vctx)?.is_cancellation();
+    // An admin-signed but superseded destination version is not in the
+    // current enrollment, so no payment to it is signable. A cancellation
+    // pays no one, so it keeps the intent's historical (still admin-signed
+    // and hash-bound) destination.
+    ensure(
+        cancellation || roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
+        scope("envelope destination_hash is not a currently enrolled destination version"),
+    )?;
     let bounded = !cancellation
         && !b.approval_grants.is_empty()
         && templates.len() == b.approval_grants.len()

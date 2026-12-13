@@ -821,6 +821,31 @@ fn superseded_destination_version_is_refused() {
     assert!(c.node.signer.verify_envelope(&env, &c.setup.m, now()).is_ok());
 }
 
+/// RFC 0001 §12.2: a cancellation pays no one, so a signed payment to a
+/// destination version that was superseded since can still be cancelled.
+/// The destination stays bound by its admin signatures and the envelope hash.
+#[test]
+fn cancellation_of_a_superseded_destination_version_verifies() {
+    let c = evm_case(0);
+    let mut newer = c.setup.m.clone();
+    newer.destination.version += 1;
+    newer.destination.address.0[0] ^= 0xff;
+    newer.destination = c.world.sign_destination(newer.destination);
+    let mut roots = c.world.trust_roots(vec![evm_profile()]);
+    roots.enrolled_materials = Some(c.world.enroll(&newer));
+    let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), Arc::new(InMemoryLedger::new()), Arc::new(InMemoryGenerationStore::new()));
+    node.signer.load_key(&c.key, &c.sealed).unwrap();
+    let mut ctx = build_ctx(&c.setup, &c.setup.m);
+    ctx.candidate_id = CandidateId::unchecked("cand-cancel");
+    ctx.candidate_revision = c.setup.m.candidate.candidate_revision + 1;
+    let mut m = c.setup.m.clone();
+    m.candidate = c.setup.adapter.build_cancellation(&ctx, &c.setup.m.candidate).unwrap();
+    let verified = c.setup.adapter.verify_candidate(&m.candidate, &oic_adapter_api::AuthorizationTarget::Cancellation(&m.intent), &c.setup.vctx(&m)).unwrap();
+    let body = c.setup.body_for(&m, &verified, vec![], "sess-cancel-superseded", vec![pid(1)], DEADLINE);
+    let env = c.setup.reserve(&c.world, body, &verified);
+    node.signer.verify_envelope(&env, &m, now()).unwrap();
+}
+
 /// A running signer takes a newer admin-signed material enrollment with
 /// `Signer::advance_material_enrollment`: an envelope for a key the opened
 /// enrollment omits is refused before and verifies after, without a
