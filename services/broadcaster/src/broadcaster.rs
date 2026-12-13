@@ -559,7 +559,7 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                 let seen = self.observe_source(&net, &source, &tx_id);
                 let observed = match &seen {
                     Ok(Seen::NotVisible) => SourceObservation::NotVisible,
-                    Ok(Seen::Included { state, execution_success, fee_paid }) => {
+                    Ok(Seen::Included { state, execution_success, fee_paid, .. }) => {
                         SourceObservation::Included { state: state.clone(), execution_success: *execution_success, fee_paid: *fee_paid }
                     }
                     Ok(Seen::Finalized(ChainObservation::Finalized { state, execution_success, fee_paid, effects_hash, .. })) => SourceObservation::Finalized {
