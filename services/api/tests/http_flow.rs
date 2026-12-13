@@ -2243,6 +2243,31 @@ async fn replace_waits_until_the_broadcaster_adopted_the_signed_candidate() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A signed transfer the broadcaster never received is not superseded by a
+/// cancellation either; a submit retry hands it over, then it cancels.
+#[tokio::test]
+async fn cancellation_waits_until_the_broadcaster_adopted_the_signed_candidate() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sqlite");
+    let first = evm_api(&world, &evm, &path);
+    let _ = signed_evm_intent(&world, c, &first, "http-cancel-adopt").await;
+    let restarted = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &path);
+    let app = router(restarted.clone());
+    let cancellation = "/v1/intents/http-cancel-adopt/cancellation";
+    let (status, error) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert!(restarted.store.get(&IntentId::unchecked("http-cancel-adopt")).unwrap().superseded.is_empty());
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-adopt/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+}
+
 #[tokio::test]
 async fn evm_http_cancellation_invalidates_the_signed_transfer() {
     let world = World::new();

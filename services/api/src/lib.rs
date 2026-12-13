@@ -918,16 +918,7 @@ impl<S: AuthorityStore> Api<S> {
                 ))
             }
         };
-        // Only a candidate the broadcaster adopted is watched and recovered
-        // from there; a signed one it never received stays current here so
-        // a submit retry hands it over first.
-        let current = self.broadcaster.record(&family)?.map(|r| r.candidate);
-        if current.as_ref() != Some(&signed.built.candidate) {
-            return Err(OicError::new(
-                ErrorCode::IssuanceUncertain,
-                "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace it",
-            ));
-        }
+        self.check_adopted(&family, &signed.built.candidate)?;
         self.check_replaceable(&family, false)?;
         // Above every revision built so far, including a dropped unsigned
         // replacement whose grants the authority may already hold.
@@ -1030,6 +1021,7 @@ impl<S: AuthorityStore> Api<S> {
                 ))
             }
         };
+        self.check_adopted(&family, &signed.built.candidate)?;
         self.check_replaceable(&family, true)?;
         self.broadcaster.request_cancel(&family)?;
         // Above every revision built so far, including a dropped unsigned
@@ -1070,6 +1062,19 @@ impl<S: AuthorityStore> Api<S> {
             self.broadcaster.submit_cancellation(family, &record.built.candidate, signed, profile)?;
         } else {
             self.broadcaster.submit(family, &record.built.candidate, signed, profile)?;
+        }
+        Ok(())
+    }
+
+    /// Supersede only a candidate the broadcaster adopted: it is watched and
+    /// recovered from there, while a signed one it never received stays
+    /// current here so a submit retry hands it over first.
+    fn check_adopted(&self, family: &OperationFamilyId, signed: &Candidate) -> OicResult<()> {
+        if self.broadcaster.record(family)?.map(|r| r.candidate).as_ref() != Some(signed) {
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace or cancel it",
+            ));
         }
         Ok(())
     }
