@@ -665,9 +665,14 @@ impl<S: AuthorityStore> Api<S> {
         self.newest_epoch(key)
     }
 
+    /// The vaults of every wallet on `key_id` and on the super wallet user
+    /// keys on it, which a refresh, repair or key enrollment of `key_id`
+    /// moves with it.
     pub(crate) fn key_vaults(&self, key_id: &KeyId) -> OicResult<Vec<VaultId>> {
-        let mut vaults: Vec<VaultId> = self.catalog.wallets.values().filter(|w| &w.key_id == key_id).map(|w| w.vault_id.clone()).collect();
-        vaults.extend(self.store.records::<EnrolledWallet>("wallet")?.into_iter().filter(|e| &e.wallet.key_id == key_id).map(|e| e.wallet.vault_id));
+        let mut keys: std::collections::BTreeSet<KeyId> = self.user_keys_on(key_id)?.into_iter().map(|k| k.key_id).collect();
+        keys.insert(key_id.clone());
+        let mut vaults: Vec<VaultId> = self.catalog.wallets.values().filter(|w| keys.contains(&w.key_id)).map(|w| w.vault_id.clone()).collect();
+        vaults.extend(self.store.records::<EnrolledWallet>("wallet")?.into_iter().filter(|e| keys.contains(&e.wallet.key_id)).map(|e| e.wallet.vault_id));
         vaults.sort();
         vaults.dedup();
         if vaults.is_empty() {

@@ -52,11 +52,12 @@ fn credentials() -> Vec<ApiCredential> {
         .collect();
     out.push(("proposer".into(), "proposer-1".into(), vec![Scope::Read, Scope::Propose, Scope::Submit]));
     out.push(("admin".into(), "api-admin".into(), vec![Scope::Read, Scope::Administer]));
+    out.push(("recover-all".into(), "recover-all".into(), vec![Scope::Recover]));
     out.into_iter()
         .map(|(token, id, scopes)| ApiCredential {
             token_hash: sha256(token.as_bytes()),
             // The administrator is provisioned ahead for a vault it may create.
-            vaults: if token == "admin" { vec![vault_id(), VaultId::unchecked("vault-3")] } else { vec![vault_id()] },
+            vaults: if token == "admin" || token == "recover-all" { vec![vault_id(), VaultId::unchecked("vault-3")] } else { vec![vault_id()] },
             credential_id: CredentialId::unchecked(id),
             scopes,
         })
@@ -535,15 +536,19 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // refresh moves its shares, so its enrollment moves with the network key.
     let user_id = oic_crypto_provider::UserKeyId::new(oic_crypto_provider::RootId::from_canonical_address("user-wallet-1").unwrap(), c.key.scheme);
     let user_key = oic_crypto_provider::user_key_descriptor(&c.key, &user_id, c.key.public_key.clone()).unwrap();
-    let user_wallet = ChainWallet { chain_wallet_id: ChainWalletId::unchecked("user-wallet-1"), key_id: user_key.key_id.clone(), ..c.wallet.clone() };
+    // Its wallet sits in another vault, which every ceremony and enrollment
+    // on the network key must also be authorized for.
+    let vault_3 = Vault { vault_id: VaultId::unchecked("vault-3"), display_name: "Users".into(), ..vault() };
+    let user_wallet = ChainWallet { chain_wallet_id: ChainWalletId::unchecked("user-wallet-1"), key_id: user_key.key_id.clone(), vault_id: vault_3.vault_id.clone(), ..c.wallet.clone() };
     {
         let catalog = &mut Arc::get_mut(&mut api).unwrap().catalog;
+        catalog.vaults.insert(vault_3.vault_id.clone(), vault_3.clone());
         catalog.keys.insert(user_key.key_id.clone(), user_key.clone());
         catalog.wallets.insert(user_wallet.chain_wallet_id.clone(), user_wallet.clone());
     }
     api.install_material_enrollment(
         &oic_policy_kernel::sign_material_enrollment(
-            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet, &user_wallet], [&vault()], [&c.key, &user_key], [&c.destination]).unwrap(),
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet, &user_wallet], [&vault(), &vault_3], [&c.key, &user_key], [&c.destination]).unwrap(),
             &world.admins,
         )
         .unwrap(),
@@ -568,13 +573,17 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     let approve = |c: Value| {
         let (app, world) = (app.clone(), &world);
         async move {
-            let (status, proposal) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "only-recover", Some(c)).await;
+            let (status, proposal) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover-all", Some(c)).await;
             assert_eq!(status, StatusCode::OK, "{proposal}");
             admin_approves(&app, world, &proposal, 0).await;
             let (_, done) = admin_approves(&app, world, &proposal, 1).await;
             (proposal["proposal_id"].as_str().unwrap().to_string(), done)
         }
     };
+
+    // Recover on the network key's vault alone does not cover the user wallet's.
+    let (status, error) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "only-recover", Some(ceremony("rotation", json!(key.participants), None, "x"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
 
     // Rotation: a refresh among the same participants at the next epoch.
     let (id, done) = approve(ceremony("rotation", json!(key.participants), None, "scheduled rotation")).await;
@@ -590,7 +599,8 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // enrollment is proposed from the completed ceremony and needs the
     // admin quorum. It narrows (same participants), so it applies at quorum.
     let enroll = format!("/v1/recovery-ceremonies/{id}/enrollment");
-    let (status, error) = call(&app, "POST", &enroll, "only-recover", None).await;
+    assert_eq!(call(&app, "POST", &enroll, "only-recover", None).await.0, StatusCode::FORBIDDEN, "the enrollment moves the user wallet's vault too");
+    let (status, error) = call(&app, "POST", &enroll, "recover-all", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "the ceremony still runs: {error}");
     let refreshed = KeyDescriptor { key_epoch: Epoch(key.key_epoch.0 + 1), ..key.clone() };
     runner.completed.lock().insert(format!("recovery-{id}"), refreshed.clone());
@@ -598,7 +608,7 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // targeted epoch is the durable outcome.
     *runner.swept.lock() = true;
     assert_eq!(call(&app, "POST", &enroll, "only-read", None).await.0, StatusCode::FORBIDDEN);
-    let (status, proposal) = call(&app, "POST", &enroll, "only-recover", None).await;
+    let (status, proposal) = call(&app, "POST", &enroll, "recover-all", None).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
     assert_eq!(proposal["diff"]["direction"], "narrowing", "{proposal}");
     assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, *key, "not enrolled before the quorum");
@@ -629,7 +639,7 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert!(!dropped.participants.contains(&api.participants(key).unwrap()[0]));
     let chosen = api.participants(&dropped).unwrap();
     assert!(chosen.len() >= usize::from(dropped.threshold) && chosen.iter().all(|p| dropped.participants.contains(p)), "{chosen:?}");
-    let (status, _) = call(&app, "POST", &enroll, "only-recover", None).await;
+    let (status, _) = call(&app, "POST", &enroll, "recover-all", None).await;
     assert_ne!(status, StatusCode::OK, "the same epoch is not enrolled twice");
     *runner.swept.lock() = false;
     let key = &refreshed;
@@ -671,7 +681,7 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert_eq!(runner.opened.lock().len(), 2);
 
     // `replaced` belongs only to a share replacement among the new participants.
-    let (status, _) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "only-recover", Some(ceremony("rotation", json!(key.participants), Some(key.participants[0].clone()), "x"))).await;
+    let (status, _) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover-all", Some(ceremony("rotation", json!(key.participants), Some(key.participants[0].clone()), "x"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 

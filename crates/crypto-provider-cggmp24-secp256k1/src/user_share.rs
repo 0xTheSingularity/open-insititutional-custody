@@ -1486,6 +1486,14 @@ impl Cggmp24Secp256k1Provider {
         Ok(view)
     }
 
+    /// The root ids of every user registered under network key `key_id`,
+    /// in order. A signer core calls it after a refresh or repair installed
+    /// a new epoch, to call `oic_signer::Signer::load_user_key` for each at
+    /// that epoch.
+    pub fn registered_users(&self, key_id: &KeyId) -> Vec<RootId> {
+        self.users.lock().keys().filter(|(k, _)| k == key_id).map(|(_, root)| *root).collect()
+    }
+
     /// The current public view of a registered user (`NotFound` otherwise).
     pub fn user_view(&self, key_id: &KeyId, root_id: &RootId) -> OicResult<UserKeyView> {
         self.users.lock().get(&(key_id.clone(), *root_id)).map(|r| r.view.clone()).ok_or_else(|| not_found(format!("root {root_id} is not registered")))

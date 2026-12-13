@@ -421,7 +421,7 @@ impl<S: AuthorityStore> Api<S> {
 
     /// The super wallet user keys on network key `network`, each at its
     /// newest enrolled epoch: from the catalog and from enrolled wallets.
-    fn user_keys_on(&self, network: &KeyId) -> OicResult<Vec<KeyDescriptor>> {
+    pub(crate) fn user_keys_on(&self, network: &KeyId) -> OicResult<Vec<KeyDescriptor>> {
         let mut out: BTreeMap<KeyId, KeyDescriptor> = BTreeMap::new();
         let enrolled = self.store.records::<EnrolledWallet>("wallet")?.into_iter().map(|e| e.key);
         for user in self.catalog.keys.values().cloned().chain(enrolled) {

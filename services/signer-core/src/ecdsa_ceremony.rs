@@ -652,14 +652,20 @@ impl SignerCore {
         Ok(())
     }
 
-    /// Store an installed share under its epoch directory, load it into the
-    /// signer (an exact reload in the provider), erase the stored copy of
+    /// Store an installed share under its epoch directory, load it and its
+    /// registered users' keys into the signer (an exact reload in the
+    /// provider), erase the stored copy of
     /// the epoch it retired and remove the staged copy.
     fn store_installed(&self, keys: &EcdsaCeremonyKeys, descriptor: &KeyDescriptor, sealed: &Bytes, retired: Option<Epoch>) -> OicResult<()> {
         if !ceremony_key_paths(&keys.key_store, &descriptor.key_id, descriptor.key_epoch).0.exists() {
             store_key(&keys.key_store, descriptor, sealed)?;
         }
         self.signer.load_key(descriptor, sealed)?;
+        // The provider moved the users' records with the network share: the
+        // signer takes their descriptors at the new epoch too.
+        for root in keys.provider.registered_users(&descriptor.key_id) {
+            self.signer.load_user_key(&descriptor.key_id, &oic_crypto_provider::UserKeyId::new(root, descriptor.scheme))?;
+        }
         if let Some(epoch) = retired.filter(|e| *e != descriptor.key_epoch) {
             erase_stored_key(&keys.key_store, &descriptor.key_id, epoch)?;
         }
