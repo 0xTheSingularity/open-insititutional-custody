@@ -586,6 +586,14 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     assert_eq!(reopened.core.ceremony_status(&refresh6.ceremony_id).unwrap(), CeremonyStatus::Aborted, "node-0's store of epoch 6 failed");
     assert_eq!(members[0].provider.network_public(&old.key_id).unwrap().descriptor, epoch6, "node-0's provider installed epoch 6");
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(5), "node-0's signer still serves epoch 5");
+    // The first resume loads epoch 6 but cannot erase epoch 5 (its directory
+    // is read-only); the retry finishes the retirement.
+    let epoch5_dir = ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(5)).0.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&epoch5_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap_err().code, ErrorCode::RecoveryRequired);
+    std::fs::set_permissions(&epoch5_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(6), "the failed resume loaded epoch 6");
+    assert!(epoch5_dir.exists(), "epoch 5 is still stored");
     let resumed6 = reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap();
     assert_eq!(resumed6, epoch6);
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap(), epoch6);
@@ -595,4 +603,7 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     assert!(!ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(5)).0.exists() && !staged6.exists(), "the retired and staged copies are gone");
     assert_eq!(reopened.core.ceremony_status(&refresh6.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(epoch6.clone())), "the resumed ceremony reads complete");
     assert_eq!(reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap_err().code, ErrorCode::NotFound, "nothing is left to resume");
+    // node-0's first process still caches the epoch-5 repair as complete
+    // (its deadline has not passed), but epoch 6 replaced that share set.
+    assert_eq!(cores[0].core.ceremony_status(&repair5.ceremony_id).unwrap_err().code, ErrorCode::NotFound, "a replaced epoch is no longer reported complete");
 }

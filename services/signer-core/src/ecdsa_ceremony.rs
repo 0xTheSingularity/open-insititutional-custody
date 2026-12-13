@@ -110,6 +110,9 @@ const MAX_ITEM: usize = oic_canonical_encoding::value::MAX_TOTAL_LEN;
 /// cggmp24 messages one sender may have buffered before this core starts
 /// its reshare; together they hold at most `MAX_ITEM` bytes.
 const MAX_EARLY: usize = 64;
+/// Frames one ceremony records from all its peers: far above a refresh's
+/// traffic (a few thousand chunks at 16 parties).
+const MAX_RECEIVED: usize = 1 << 16;
 
 pub(crate) struct EcdsaCeremonyKeys {
     pub(crate) provider: Arc<Cggmp24Secp256k1Provider>,
@@ -491,10 +494,16 @@ impl SignerCore {
             self.abort_ecdsa_ceremony(keys, ceremony);
             return Err(rejected(ErrorCode::SessionRejected));
         }
-        ceremony.received.insert((sender.clone(), round, sequence), hash);
+        // An ended ceremony records nothing more, and a running one holds a
+        // bounded number of frames.
         if ceremony.status != CeremonyStatus::Running {
             return Ok(());
         }
+        if ceremony.received.len() >= MAX_RECEIVED {
+            self.abort_ecdsa_ceremony(keys, ceremony);
+            return Err(rejected(ErrorCode::SessionRejected));
+        }
+        ceremony.received.insert((sender.clone(), round, sequence), hash);
         let step = (|| match round {
             CEREMONY_OPEN => {
                 let open: CeremonyOpen = from_canonical_bytes(message.payload.as_slice()).map_err(|_| rejected(ErrorCode::InvalidRequest))?;
@@ -733,7 +742,8 @@ impl SignerCore {
         let loaded = self.signer.loaded_key(key_id).map(|d| d.key_epoch);
         let older_stored = || {
             self.config.roster.body.committees.iter().filter_map(|c| match &c.kind {
-                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch && ceremony_key_paths(&keys.key_store, key_id, *e).0.exists() => Some(*e),
+                // By its directory: an erase that stopped part way leaves it.
+                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch && ceremony_key_paths(&keys.key_store, key_id, *e).0.parent().is_some_and(Path::exists) => Some(*e),
                 _ => None,
             })
         };

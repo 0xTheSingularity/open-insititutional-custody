@@ -261,7 +261,9 @@ pub(crate) fn sync_dir(dir: &Path) -> OicResult<()> {
 /// those (RFC 0001 §6.3).
 pub(crate) fn erase_stored_key(key_store: &Path, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, key_id, epoch);
-    for path in [&descriptor_path, &share_path] {
+    // The secret first: a failure part way leaves the descriptor, which
+    // marks the epoch as still to be erased.
+    for path in [&share_path, &descriptor_path] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -633,12 +635,18 @@ impl SignerCore {
                 .ok_or_else(|| rejected(ErrorCode::NotFound))
         };
         // An aborted ceremony whose staged share `resume_refresh` installed
-        // is `Complete` from its durable record, as after the sweep.
+        // is `Complete` from its durable record, as after the sweep. A cached
+        // `Complete` holds only while the signer still has that key loaded:
+        // a later refresh or repair replaced it otherwise.
+        let current = |status: CeremonyStatus| match status {
+            CeremonyStatus::Complete(d) if self.signer.loaded_key(&d.key_id).as_ref() != Some(&*d) => Err(rejected(ErrorCode::NotFound)),
+            status => Ok(status),
+        };
         if let Some(keys) = &self.ecdsa_ceremonies {
             let durable = || recorded(&keys.key_store, &|k| Ok(sha256(&canonical_bytes(&keys.provider.network_public(k)?)?)));
             return match self.ecdsa_ceremony_status(ceremony_id) {
                 Some(CeremonyStatus::Aborted) => Ok(durable().unwrap_or(CeremonyStatus::Aborted)),
-                Some(status) => Ok(status),
+                Some(status) => current(status),
                 None => durable(),
             };
         }
@@ -652,10 +660,10 @@ impl SignerCore {
             self.check_ceremony_deadline(ceremony);
             let status = ceremony.status.clone();
             drop(state);
-            return Ok(match status {
-                CeremonyStatus::Aborted => durable().unwrap_or(CeremonyStatus::Aborted),
-                status => status,
-            });
+            return match status {
+                CeremonyStatus::Aborted => Ok(durable().unwrap_or(CeremonyStatus::Aborted)),
+                status => current(status),
+            };
         }
         drop(state);
         durable()
