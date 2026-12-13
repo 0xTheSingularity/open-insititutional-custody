@@ -128,6 +128,25 @@ pub fn registry_enrollment(r: &oic_replicated_authority::Registry) -> MaterialEn
     e
 }
 
+/// Admin-quorum signer trust configuration accepting each adapter's own
+/// verifier build and `profile`, with no expansion delay.
+#[allow(dead_code)]
+pub fn registry_trust_config(
+    r: &oic_replicated_authority::Registry,
+    adapters: &BTreeMap<AdapterId, Arc<dyn oic_adapter_api::ChainAdapter>>,
+    profile: &oic_adapter_api::ChainProfile,
+) -> oic_signer::SignerTrustConfig {
+    let mut c = oic_signer::SignerTrustConfig::genesis(
+        r.vaults[0].institution_id.clone(),
+        r.vaults[0].environment_id.clone(),
+        adapters.iter().map(|(id, a)| (id.clone(), [a.manifest().verifier_build_hash].into())).collect(),
+        vec![profile.clone()],
+        0,
+    );
+    c.administrative_signatures = admin_signatures(oic_signer::signer_trust_hash(&c).unwrap());
+    c
+}
+
 pub fn admin_signatures(hash: Hash32) -> Vec<CredentialSignature> {
     [1, 2]
         .into_iter()

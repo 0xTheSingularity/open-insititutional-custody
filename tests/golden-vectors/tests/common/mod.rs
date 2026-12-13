@@ -200,19 +200,25 @@ impl World {
 
     pub fn trust_roots(&self, profiles: Vec<ChainProfile>) -> TrustRoots {
         let mut builds = BTreeMap::new();
-        builds.insert(AdapterId::unchecked("evm"), vec![oic_adapter_evm::verifier_build_hash()]);
-        builds.insert(AdapterId::unchecked("solana"), vec![oic_adapter_solana::verifier_build_hash()]);
+        builds.insert(AdapterId::unchecked("evm"), std::collections::BTreeSet::from([oic_adapter_evm::verifier_build_hash()]));
+        builds.insert(AdapterId::unchecked("solana"), std::collections::BTreeSet::from([oic_adapter_solana::verifier_build_hash()]));
         TrustRoots {
             authority_key_id: authority_key_id(),
             authority_pubkey: self.authority_sk.verifying_key(),
             admin_keys: self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(),
             admin_quorum: 2,
             approvers: self.approver_credentials(),
-            accepted_verifier_builds: builds,
-            chain_profiles: profiles,
+            trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,
         }
+    }
+
+    /// Change `roots.trust_config` with `f` and re-sign it with the admins
+    /// (a signer opened fresh accepts any first configuration).
+    pub fn resign_trust(&self, roots: &mut TrustRoots, f: impl FnOnce(&mut SignerTrustConfig)) {
+        f(&mut roots.trust_config);
+        roots.trust_config = sign_signer_trust_config(roots.trust_config.clone(), &self.admins).unwrap();
     }
 }
 
@@ -1258,6 +1264,16 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
     // DESTINATION (unsigned view; input carries the real admin signatures)
     out.push(v("destination-evm-admin-signed", d::DESTINATION, "CounterpartyDestination", &f.m.destination, f.envelope.body.destination_hash));
     out.push(v("destination-solana-admin-signed", d::DESTINATION, "CounterpartyDestination", &sol.destination, destination_hash(&sol.destination).unwrap()));
+
+    // SIGNER_TRUST: the genesis configuration the signer opened with, and
+    // its successor accepting the Solana profile with a one-day delay.
+    let genesis = w.trust_roots(vec![f.profile.clone()]).trust_config;
+    out.push(v("signer-trust-genesis", d::SIGNER_TRUST, "SignerTrustConfig", &genesis, oic_signer::signer_trust_hash(&genesis).unwrap()));
+    let mut next = genesis.successor().unwrap();
+    next.chain_profiles.push(sol_profile());
+    next.privilege_expansion_delay_seconds = DAY;
+    let next = oic_signer::sign_signer_trust_config(next, &w.admins[..2]).unwrap();
+    out.push(v("signer-trust-successor-widening", d::SIGNER_TRUST, "SignerTrustConfig", &next, oic_signer::signer_trust_hash(&next).unwrap()));
 
     // JOURNAL / OBSERVED_MOVEMENT / RECONCILIATION / WORKFLOW_TRIGGER / WEBHOOK
     let je1 = journal_entry_body();

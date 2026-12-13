@@ -135,6 +135,7 @@ fn every_domain_tag_has_vectors_in_its_own_file() {
         d::PUBLIC_KEY,
         d::CONFIG_PROPOSAL,
         d::DESTINATION,
+        d::SIGNER_TRUST,
         d::JOURNAL,
         d::OBSERVED_MOVEMENT,
         d::RECONCILIATION,
@@ -205,7 +206,7 @@ fn domain_vectors_decode_back_to_the_input() {
                 let mut expected = v.input.clone();
                 let obj = expected.as_object_mut().unwrap();
                 let omitted = match v.encoded_type.as_str() {
-                    "PolicyBundleUnsigned" | "DestinationUnsigned" => "administrative_signatures",
+                    "PolicyBundleUnsigned" | "DestinationUnsigned" | "SignerTrustConfigUnsigned" => "administrative_signatures",
                     "AuditEventIdPreimage" => "event_id",
                     other => panic!("unexpected view {other}"),
                 };

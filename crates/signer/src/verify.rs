@@ -316,7 +316,7 @@ pub(crate) fn derive(
 
     // ---- 2. Chain profile and evidence -----------------------------------
     let mut profile: Option<&ChainProfile> = None;
-    for p in &roots.chain_profiles {
+    for p in &roots.trust_config.chain_profiles {
         if p.chain_profile_id == b.chain_profile_id && p.hash()? == b.chain_profile_hash {
             profile = Some(p);
             break;
@@ -343,7 +343,7 @@ pub(crate) fn derive(
         manifest.verifier_build_hash == b.verifier_build_hash,
         code(ErrorCode::UnsupportedCapability, "pinned verifier build differs from the envelope"),
     )?;
-    let accepted = roots.accepted_verifier_builds.get(&b.adapter_id).is_some_and(|v| v.contains(&b.verifier_build_hash));
+    let accepted = roots.trust_config.accepts_build(&b.adapter_id, &b.verifier_build_hash);
     ensure(accepted, code(ErrorCode::UnsupportedCapability, "verifier build hash is not accepted by the trust roots"))?;
     ensure(
         cand.native_unsigned_bytes == b.native_unsigned_bytes,

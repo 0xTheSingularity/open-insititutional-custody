@@ -269,6 +269,33 @@ pub struct DestinationUnsignedOwned {
     pub activation_epoch: Epoch,
 }
 
+/// Every field of `oic_signer::SignerTrustConfig` except
+/// `administrative_signatures` (owned mirror of
+/// `oic_signer::SignerTrustConfigUnsigned`). [`decode`] returns this form
+/// for `SignerTrustConfigUnsigned`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerTrustConfigUnsignedOwned {
+    pub institution_id: InstitutionId,
+    pub environment_id: EnvironmentId,
+    pub config_epoch: Epoch,
+    pub previous_config_hash: Option<Hash32>,
+    pub accepted_verifier_builds: BTreeMap<AdapterId, std::collections::BTreeSet<Hash32>>,
+    pub chain_profiles: Vec<ChainProfile>,
+    pub privilege_expansion_delay_seconds: u64,
+}
+
+fn signer_trust_view(c: &oic_signer::SignerTrustConfig) -> SignerTrustConfigUnsignedOwned {
+    SignerTrustConfigUnsignedOwned {
+        institution_id: c.institution_id.clone(),
+        environment_id: c.environment_id.clone(),
+        config_epoch: c.config_epoch,
+        previous_config_hash: c.previous_config_hash,
+        accepted_verifier_builds: c.accepted_verifier_builds.clone(),
+        chain_profiles: c.chain_profiles.clone(),
+        privilege_expansion_delay_seconds: c.privilege_expansion_delay_seconds,
+    }
+}
+
 /// Owned mirror of `oic_policy_kernel::PreviewCommitment`, the preimage of
 /// the preview hash. [`decode`] returns this form for `PreviewCommitment`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +498,13 @@ pub fn compute(domain: &str, type_name: &str, input: &Value) -> OicResult<Comput
             ensure_eq(&borrowed, &out.canonical, "DestinationUnsigned mirror")?;
             (out, "oic_policy_kernel::destination_hash", "DestinationUnsigned")
         }
+        (d::SIGNER_TRUST, "SignerTrustConfig") => {
+            let c: oic_signer::SignerTrustConfig = parse(input)?;
+            let borrowed = canonical_bytes(&oic_signer::SignerTrustConfigUnsigned::from(&c))?;
+            let out = view(&c, &signer_trust_view(&c), oic_signer::signer_trust_hash)?;
+            ensure_eq(&borrowed, &out.canonical, "SignerTrustConfigUnsigned mirror")?;
+            (out, "oic_signer::signer_trust_hash", "SignerTrustConfigUnsigned")
+        }
         (d::JOURNAL, "JournalEntryBody") => {
             (whole(&parse::<JournalEntryBody>(input)?, generic(d::JOURNAL))?, "oic_canonical_encoding::domain_hash (no dedicated producer)", "JournalEntryBody")
         }
@@ -594,6 +628,7 @@ pub fn decode(encoded_type: &str, canonical: &[u8]) -> OicResult<Value> {
         "FreezeProposal" => dec::<FreezeProposal>(canonical),
         "UnfreezeProposal" => dec::<UnfreezeProposal>(canonical),
         "DestinationUnsigned" => dec::<DestinationUnsignedOwned>(canonical),
+        "SignerTrustConfigUnsigned" => dec::<SignerTrustConfigUnsignedOwned>(canonical),
         "JournalEntryBody" => dec::<JournalEntryBody>(canonical),
         "ObservedMovement" => dec::<ObservedMovement>(canonical),
         "ReconciliationCheckpointBody" => dec::<ReconciliationCheckpointBody>(canonical),

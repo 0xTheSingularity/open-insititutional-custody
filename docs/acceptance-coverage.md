@@ -28,7 +28,7 @@ uncited test may still cover a scenario.
 | A12 | Snapshot clone/rollback and duplicate active signer | `crates/authorization-state/src/receipts.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/generation.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/generation.rs`<br>`crates/signer/tests/solana.rs` |
 | A13 | Restore old preprocessing backup | `crates/authorization-state/src/receipts.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/one-time-state-ledger/src/lib.rs`<br>`crates/signer/src/lib.rs`<br>`crates/signer/tests/generation.rs` |
 | A14 | Old policy/configuration presented after privilege revocation | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs`<br>`crates/signer/tests/evm.rs` |
-| A15 | One admin adds a beneficiary or malicious image | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs` |
+| A15 | One admin adds a beneficiary or malicious image | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs`<br>`crates/signer/tests/trust_changes.rs` |
 | A16 | Emergency freeze races signature release | `crates/authorization-state/src/transition.rs`<br>`crates/authorization-state/tests/authority.rs` |
 | A17 | Approval expires after signature issuance | `crates/authorization-state/src/transition.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/signer/tests/evm.rs` |
 | A18 | Broadcaster claims failure while transaction lands | `crates/chain-simulator/src/lib.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/src/store.rs`<br>`services/broadcaster/tests/evm.rs` |

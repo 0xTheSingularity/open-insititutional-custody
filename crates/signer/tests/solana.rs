@@ -225,11 +225,14 @@ fn policy_verifier_reports_the_kernel_decision_and_refuses_forged_materials() {
     let mut forged = m.clone();
     forged.wallet.active = false;
     assert_eq!(code(verifier.evaluate(&body, &forged, now())), ErrorCode::ScopeMismatch);
-    // So is a body for another institution.
+    // So is a body for another institution, at a verifier whose own trust
+    // configuration is that institution's.
+    let mut other_roots = c.world.trust_roots(vec![c.setup.profile.clone()]);
+    c.world.resign_trust(&mut other_roots, |t| t.institution_id = InstitutionId::unchecked("other-institution"));
     let other = PolicyVerifier::new(
         InstitutionId::unchecked("other-institution"),
         env_id(),
-        c.world.trust_roots(vec![c.setup.profile.clone()]),
+        other_roots,
         Default::default(),
     )
     .unwrap();
