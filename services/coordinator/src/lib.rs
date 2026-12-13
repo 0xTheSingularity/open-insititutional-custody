@@ -201,7 +201,11 @@ pub struct Issuance {
 /// Use: `co_sign.verify(&identities)` with the roster's validator identity
 /// keys returns the validators that took part and fails if any attestation,
 /// commitment or package participant does not match.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// Serialized externally tagged (`{"Ed25519": {...}}`); an untagged
+/// `{"record", "signing_package"}` object, as stored before Taproot co-sign
+/// records existed, decodes as [`UserCoSign::Ed25519`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum UserCoSign {
     /// FROST Ed25519 (`frost-ed25519`) user key.
     Ed25519 {
@@ -217,6 +221,26 @@ pub enum UserCoSign {
         /// The serialized FROST signing package the signature was produced from.
         signing_package: Bytes,
     },
+}
+
+impl<'de> serde::Deserialize<'de> for UserCoSign {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        enum Tagged {
+            Ed25519 { record: CoSignRecord, signing_package: Bytes },
+            Taproot { record: TaprootCoSignRecord, signing_package: Bytes },
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Tagged(Tagged),
+            Legacy { record: CoSignRecord, signing_package: Bytes },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Tagged(Tagged::Ed25519 { record, signing_package }) | Wire::Legacy { record, signing_package } => UserCoSign::Ed25519 { record, signing_package },
+            Wire::Tagged(Tagged::Taproot { record, signing_package }) => UserCoSign::Taproot { record, signing_package },
+        })
+    }
 }
 
 impl UserCoSign {
@@ -588,6 +612,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             if payloads.len() > 1 && (user.is_some() || endpoints.iter().any(|(_, e)| e.exchanges_peer_messages())) {
                 return Err(OicError::unsupported("several signing payloads per envelope run only with local validator endpoints and a non-user key"));
+            }
+            // Every payload session of the envelope is live at once; a
+            // cggmp24 provider aborts its oldest running session beyond
+            // MAX_LIVE_SESSIONS, so a larger spend could never finish.
+            if key.backend_id == oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID && payloads.len() > oic_crypto_provider_cggmp24_secp256k1::MAX_LIVE_SESSIONS {
+                return Err(OicError::unsupported(format!(
+                    "{} signing payloads exceed the {} live cggmp24 sessions a signer runs at once; split the spend",
+                    payloads.len(),
+                    oic_crypto_provider_cggmp24_secp256k1::MAX_LIVE_SESSIONS
+                )));
             }
             Ok((rule.clone(), adapter, driver, endpoints, body, payloads))
         })();

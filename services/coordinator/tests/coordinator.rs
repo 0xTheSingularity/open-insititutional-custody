@@ -439,7 +439,11 @@ fn bitcoin_cggmp_chain_funded(world: &World, utxos: &[u64]) -> (Chain, Arc<Bitco
     let key = dkg.descriptor.clone();
     let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
     let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-cggmp");
-    for value in utxos {
+    for (i, value) in utxos.iter().enumerate() {
+        // Each fund spends one confirmed faucet output; mine before they run out.
+        if i > 0 && i % oic_chain_simulator::bitcoin::FAUCET_OUTPUTS as usize == 0 {
+            sim.mine().unwrap();
+        }
         sim.fund(wallet.address.as_slice(), *value).unwrap();
     }
     sim.mine().unwrap();
@@ -542,6 +546,32 @@ fn bitcoin_p2wpkh_two_inputs_sign_one_cggmp24_session_per_input_under_one_envelo
     let signer = &c.nodes[0].signer;
     assert_eq!(code(signer.open_session(&iss.envelope, &materials, now())), ErrorCode::UnsupportedCapability, "the single-payload path refuses two payloads");
     assert_eq!(code(signer.open_payload_sessions(&iss.envelope, &materials, now())), ErrorCode::Conflict, "an envelope's payload sessions open once");
+}
+
+/// A spend needing more inputs than a cggmp24 signer runs live sessions at
+/// once (`MAX_LIVE_SESSIONS`) is refused before reservation: opening every
+/// payload session would evict the first ones, so it could never sign.
+#[test]
+fn bitcoin_spend_beyond_the_cggmp24_live_session_limit_is_refused_before_reservation() {
+    let world = World::new();
+    let inputs = oic_crypto_provider_cggmp24_secp256k1::MAX_LIVE_SESSIONS + 1;
+    let (c, _sim) = bitcoin_cggmp_chain_funded(&world, &vec![10_000; inputs]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-many-in", 10_000 * (inputs as u128 - 1), 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let j = job(&world, &c, &pol, &intent, "cand-many-in", 1, vec![pid(1), pid(2)]);
+    assert_eq!(j.built.candidate.signing_payloads.len(), inputs, "the spend needs every UTXO");
+    let family = j.built.candidate.operation_family_id.clone();
+    let err = coord.execute(j).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedCapability, "{}", err.detail);
+    assert!(err.detail.contains("live cggmp24 sessions"), "{}", err.detail);
+    assert_eq!(store.lifecycle(&family), LifecycleState::Rejected);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO, "nothing was reserved");
+    for node in &c.nodes {
+        assert_eq!(node.shares_produced(), 0, "{}", node.id);
+    }
 }
 
 /// A coordinator that stops before release with a two-input Bitcoin job:

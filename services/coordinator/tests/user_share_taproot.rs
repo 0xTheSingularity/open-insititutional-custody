@@ -232,6 +232,7 @@ fn user_plus_two_of_three_validators_spend_a_p2tr_output_through_the_coordinator
         assert!(!under(uc.network.public_key.bytes.as_slice()), "not under the network key");
         let co_sign = issuance.co_sign.as_ref().expect("a Taproot user session carries its co-sign record");
         assert!(matches!(co_sign, UserCoSign::Taproot { .. }), "{co_sign:?}");
+        assert_eq!(&serde_json::from_value::<UserCoSign>(serde_json::to_value(co_sign).unwrap()).unwrap(), co_sign);
         let mut expected: Vec<ParticipantId> = chosen.iter().map(|n| pid(*n)).collect();
         expected.sort();
         assert_eq!(co_sign.verify(&uc.identities).unwrap(), expected, "{chosen:?}");

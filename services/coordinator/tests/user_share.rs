@@ -302,6 +302,10 @@ fn ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process() {
 
     let co_sign = issuance.co_sign.expect("a user session carries its co-sign record");
     let named = co_sign.verify(&identities(&uc.providers)).unwrap();
+    // A record stored before co-sign records were tagged by suite still decodes.
+    let tagged = serde_json::to_value(&co_sign).unwrap();
+    assert_eq!(serde_json::from_value::<UserCoSign>(tagged.clone()).unwrap(), co_sign);
+    assert_eq!(serde_json::from_value::<UserCoSign>(tagged["Ed25519"].clone()).unwrap(), co_sign, "legacy untagged record");
     assert_eq!(named, chosen.iter().map(|n| pid(*n)).collect::<Vec<_>>());
     for n in &uc.chain.nodes {
         assert_eq!(n.shares_produced(), usize::from(chosen.iter().any(|c| pid(*c) == n.id)), "{}", n.id);
