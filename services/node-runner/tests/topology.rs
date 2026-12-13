@@ -475,7 +475,7 @@ fn token_sealed_and_attested_topology_generates_its_key() {
     let descriptor = stored_descriptor(&base, 0);
     for index in 0..3 {
         assert_eq!(stored_descriptor(&base, index), descriptor);
-        let keys: Vec<_> = std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().map(|e| e.unwrap().path()).collect();
+        let keys: Vec<_> = std::fs::read_dir(base.join(format!("node-{index}/keys"))).unwrap().map(|e| e.unwrap().path()).filter(|dir| dir.join("share.sealed").exists()).collect();
         let sealed = std::fs::read(keys[0].join("share.sealed")).unwrap();
         // Sealed by the provider's key-protection path, inside the token.
         assert_eq!(&sealed[..8], b"OICSEAL2", "node-{index}'s share was not sealed by the token");

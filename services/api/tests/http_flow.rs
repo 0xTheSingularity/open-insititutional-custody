@@ -2243,3 +2243,105 @@ async fn replace_waits_until_the_broadcaster_adopted_the_signed_candidate() {
     let (status, body) = call(&app, "POST", replacement, "proposer", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// A ceremony runner whose every ceremony completed at `produced`.
+struct CompletedCeremonies {
+    produced: KeyDescriptor,
+}
+
+impl CeremonyRunner for CompletedCeremonies {
+    fn open(&self, _: oic_peer_wire::CeremonyOpen) -> OicResult<()> {
+        Ok(())
+    }
+
+    fn completed(&self, _: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
+        Ok(Some(self.produced.clone()))
+    }
+}
+
+/// A user registered before a refresh of the network key, who enrolls no
+/// wallet until after it, is handed the user key at the refreshed epoch
+/// (the validators moved the user's record with the network share), so a
+/// wallet enrolled with the returned descriptor matches what the signers
+/// load. Not audited; never use with real funds.
+///
+/// Verify: `cargo test -p oic-service-api --test http_flow user_without_a_wallet`
+#[tokio::test]
+async fn user_without_a_wallet_follows_a_network_key_refresh() {
+    use oic_crypto_provider::{user_key_descriptor, RootId, ShareSecret, UserKeyId};
+    let world = World::new();
+    let u = user_api_chain(&world);
+    let c = &u.sol.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 100 * SOL as u128)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = user_api(&world, &u, &dir.path().join("api.sqlite"));
+    let refreshed = KeyDescriptor { key_epoch: Epoch(u.network.key_epoch.0 + 1), ..u.network.clone() };
+    {
+        let a = Arc::get_mut(&mut api).unwrap();
+        a.ceremonies = Some(Arc::new(CompletedCeremonies { produced: refreshed.clone() }));
+        a.credentials.push(ApiCredential {
+            token_hash: sha256(b"recover"),
+            credential_id: CredentialId::unchecked("recover-1"),
+            vaults: vec![vault_id()],
+            scopes: vec![Scope::Read, Scope::Recover],
+        });
+    }
+    api.install_material_enrollment(&world.enroll(&c.asset, &c.wallet, &c.key, &c.destination)).unwrap();
+    let app = router(api.clone());
+
+    // The user registers at epoch 1 and enrolls no wallet.
+    let root = RootId::from_canonical_address("0x2222222222222222222222222222222222222222").unwrap();
+    let registration = oic_crypto_provider_frost_ed25519::user_share::UserShareKey::derive(&root, &ShareSecret::from_prf_output([10; 32]))
+        .unwrap()
+        .register(&root, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(8))
+        .unwrap();
+    let request = serde_json::to_value(UserEnrollmentRequest { network_key_id: u.network.key_id.clone(), registration, backup: None, escrow: None }).unwrap();
+    let (status, enrolled) = call(&app, "POST", "/v1/users", "admin", Some(request.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let enrolled: EnrolledUser = serde_json::from_value(enrolled).unwrap();
+    assert_eq!(enrolled.key.key_epoch, u.network.key_epoch);
+
+    // A rotation of the network key, its ceremony and its enrollment, each
+    // at the admin quorum.
+    let admins_sign = |proposal: serde_json::Value| {
+        let app = app.clone();
+        let world = &world;
+        async move {
+            let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+            let path = format!("/v1/configuration-proposals/{}/approvals", proposal["proposal_id"].as_str().unwrap());
+            let mut last = serde_json::Value::Null;
+            for (id, key) in &world.admins[..2] {
+                let signature = CredentialSignature { credential_id: id.clone(), signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(key.sign(&hash.0).to_bytes().to_vec()) } };
+                let (status, done) = call(&app, "POST", &path, "admin", Some(serde_json::to_value(signature).unwrap())).await;
+                assert_eq!(status, StatusCode::OK, "{done}");
+                last = done;
+            }
+            assert!(last["state"].get("active").is_some(), "{last}");
+        }
+    };
+    let rotation = serde_json::json!({
+        "key_id": u.network.key_id,
+        "kind": "rotation",
+        "new_participants": u.network.participants,
+        "new_threshold": u.network.threshold,
+        "recovery_profile": u.network.recovery_profile,
+        "reason": "scheduled rotation",
+    });
+    let (status, proposal) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover", Some(rotation)).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    admins_sign(proposal.clone()).await;
+    let path = format!("/v1/recovery-ceremonies/{}/enrollment", proposal["proposal_id"].as_str().unwrap());
+    let (status, enrollment) = call(&app, "POST", &path, "recover", None).await;
+    assert_eq!(status, StatusCode::OK, "{enrollment}");
+    admins_sign(enrollment).await;
+
+    // Every read of the user, and a repeated registration, now returns the
+    // user key at the refreshed epoch.
+    let moved = user_key_descriptor(&refreshed, &UserKeyId::new(root, SchemeId::Ed25519Pure), enrolled.key.public_key.clone()).unwrap();
+    let (status, read) = call(&app, "GET", &format!("/v1/users/{root}"), "admin", None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(serde_json::from_value::<EnrolledUser>(read).unwrap().key, moved);
+    let (status, again) = call(&app, "POST", "/v1/users", "admin", Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(serde_json::from_value::<EnrolledUser>(again).unwrap().key, moved);
+}

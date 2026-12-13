@@ -367,6 +367,11 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
         assert_eq!(m.signer.loaded_key(&user_key.key_id()).unwrap().key_epoch, Epoch(2), "node-{i} kept the user key at the retired epoch");
     }
     signs(&members[0].provider, &members[2].provider, &new, "refreshed", b"after refresh").unwrap();
+    // After a restart the core still reports the refresh by id, from its
+    // durable record of the share set it derived; unknown ids stay unknown.
+    let reopened = core(dir.path(), &world, &roster, &admins, 0, &members[0], "reopened");
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(new.clone())));
+    assert_eq!(reopened.core.ceremony_status(&SigningSessionId::unchecked("never-ran")).unwrap_err().code, ErrorCode::NotFound);
     // An old share kept elsewhere (a removed signer's copy) does not combine
     // with a refreshed one: the refreshed peer refuses its commitment
     // (crates/crypto-provider-frost-ed25519/tests/refresh.rs shows that the
@@ -558,7 +563,8 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     let (new_descriptor, _) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
     assert!(new_descriptor.exists());
     assert!(!ceremony_key_paths(&members[1].keys, &key_id, Epoch(1)).0.exists(), "the replaced epoch is erased");
-    assert_eq!(std::fs::read_dir(&members[1].keys).unwrap().count(), 1, "the staged directory was published");
+    let entries: Vec<_> = std::fs::read_dir(&members[1].keys).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "ceremonies").collect();
+    assert_eq!(entries.len(), 1, "the staged directory was published: {entries:?}");
     assert!(actions(&cores[1].audit).iter().any(|a| a == "signer.refresh_resumed"));
     signs(&members[0].provider, &members[1].provider, &new, "resumed", b"after resume").unwrap();
 }
@@ -692,6 +698,10 @@ fn a33_refused_resume_leaves_the_share_staged() {
     let (published, _) = ceremony_key_paths(&members[0].keys, &key_id, Epoch(3));
     assert!(!published.parent().unwrap().exists(), "the refused share is not left published");
     cores[0].core.discard_staged_refresh(&key_id, Epoch(3)).unwrap();
+    // The aborted ceremony recorded the result it derived, but its share set
+    // is gone: after a restart it is not reported complete.
+    let reopened = core(dir.path(), &world, &roster, &admins, 0, &members[0], "after-discard");
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap_err().code, ErrorCode::NotFound);
 }
 
 /// How to: check that a DKG abort keeps a staged refresh's deal freeze. A

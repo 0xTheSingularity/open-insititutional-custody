@@ -126,7 +126,7 @@ fn member(dir: &Path, f: &Fixture, i: usize, loaded: bool) -> Member {
     Member { provider, signer: node.signer, keys }
 }
 
-/// Three signer nodes, key committees for epochs 1 to 4 (the whole
+/// Three signer nodes, key committees for epochs 1 to 5 (the whole
 /// committee each time), and the `mpc.ceremony` channel.
 fn roster(f: &Fixture, members: &[Member]) -> (SignedRoster, AdminTrust) {
     let backend = members[0].signer.backend().clone();
@@ -190,6 +190,7 @@ fn roster(f: &Fixture, members: &[Member]) -> (SignedRoster, AdminTrust) {
             committee(2),
             committee(3),
             committee(4),
+            committee(5),
             Committee { committee_id: CommitteeId::unchecked("authority"), kind: CommitteeKind::AuthorityD1, members: vec![node_id(4)], threshold: 1 },
         ],
         channel_acl: vec![ChannelSpec { channel: 21, sender_roles: vec![Role::Signer], receiver_roles: vec![Role::Signer], max_message_size: 65536, quota: 100 }],
@@ -254,6 +255,7 @@ fn core(dir: &Path, f: &Fixture, roster: &SignedRoster, admins: &AdminTrust, i: 
 fn run(cores: &[&Core], id: &SigningSessionId) -> Vec<Option<CeremonyStatus>> {
     let lagging = node_id(cores.len() - 1);
     let mut relayed = std::collections::HashSet::new();
+    let mut refused: BTreeMap<usize, String> = BTreeMap::new();
     for sweep in 0..400 {
         let mut frames = Vec::new();
         for (from, c) in cores.iter().enumerate() {
@@ -272,14 +274,17 @@ fn run(cores: &[&Core], id: &SigningSessionId) -> Vec<Option<CeremonyStatus>> {
         for (from, frame) in frames {
             relayed.insert(frame.frame.clone());
             let to = (0..cores.len()).find(|i| node_id(*i) == frame.to).unwrap();
-            let _ = cores[to].core.deliver_ceremony(&from, &frame.frame);
+            if let Err(e) = cores[to].core.deliver_ceremony(&from, &frame.frame) {
+                refused.insert(to, format!("{:?}: {}", e.code, e.detail));
+            }
         }
         let statuses: Vec<Option<CeremonyStatus>> = cores.iter().map(|c| c.core.ceremony_status(id).ok()).collect();
         if sweep > 0 && statuses.iter().all(|s| !matches!(s, Some(CeremonyStatus::Running))) {
             return statuses;
         }
     }
-    panic!("ceremony {id} did not settle");
+    let statuses: Vec<Option<CeremonyStatus>> = cores.iter().map(|c| c.core.ceremony_status(id).ok()).collect();
+    panic!("ceremony {id} did not settle: {statuses:?}; last refusal per core: {refused:?}");
 }
 
 fn actions(audit: &FileAuditLog) -> Vec<String> {
@@ -490,4 +495,40 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     assert_eq!((resumed.key_epoch, &resumed.public_key), (Epoch(4), &old.public_key));
     assert_eq!(restarted.signer.loaded_key(&user.key_id()).unwrap(), user_at(&resumed), "the resumed share carries the user to epoch 4");
     assert_eq!(restarted.provider.network_public(&old.key_id).unwrap(), members[0].provider.network_public(&old.key_id).unwrap(), "the resumed share joins its peers' share set");
+    // The resumed core answers for the ceremony by id from its durable
+    // record, though this process never ran it.
+    assert_eq!(restarted_core.core.ceremony_status(&refresh4.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(resumed.clone())));
+
+    // --- node-1 loses its share again, now with the user registered. -----
+    // The replacement learns the user's record in the repair, and refuses a
+    // validators-only signature just as its peers do.
+    let second = member(dir.path(), &f, 1, false);
+    let second_core = core(dir.path(), &f, &roster, &admins, 1, &second, "d");
+    // The earlier ceremonies' deadlines pass first, so their queued frames
+    // are swept: a stale open of the epoch-3 repair would otherwise reach
+    // the share-less replacement, which would join it.
+    f.world.clock.advance(601);
+    let mut repair5 = open(&f, "repair-5", 5, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: pid(2) });
+    repair5.deadline = UnixSeconds(NOW + 601 + 600);
+    cores[0].core.open_ceremony(repair5.clone()).unwrap();
+    let parties = [&cores[0], &second_core, &restarted_core];
+    let statuses = run(&parties, &repair5.ceremony_id);
+    let epoch5 = match &statuses[0] {
+        Some(CeremonyStatus::Complete(d)) => (**d).clone(),
+        other => panic!("repair with a user did not complete: {other:?}"),
+    };
+    assert!(statuses.iter().all(|s| *s == Some(CeremonyStatus::Complete(Box::new(epoch5.clone())))), "{statuses:?}");
+    assert_eq!((epoch5.key_epoch, &epoch5.public_key), (Epoch(5), &old.public_key));
+    assert_eq!(second.provider.registered_users(&old.key_id), vec![root], "the replacement holds the user's record");
+    assert_eq!(second.signer.loaded_key(&user.key_id()).unwrap(), user_at(&epoch5), "the replacement serves the user key at the repaired epoch");
+    let refused = second.provider.start_signing_session(&SigningSessionId::unchecked("replacement-alone"), &old.key_id, &payload, &set, &InMemoryLedger::new(), Epoch(1)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ScopeMismatch, "{}", refused.detail);
+    assert!(refused.detail.contains("validators alone never sign"), "{}", refused.detail);
+    // After a restart, node-0 still reports the repair by id, and no longer
+    // reports ceremonies whose share sets it has since replaced.
+    let reopened = core(dir.path(), &f, &roster, &admins, 0, &members[0], "e");
+    assert_eq!(reopened.core.ceremony_status(&repair5.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(epoch5)));
+    for gone in [&refresh.ceremony_id, &refresh4.ceremony_id, &SigningSessionId::unchecked("never-ran")] {
+        assert_eq!(reopened.core.ceremony_status(gone).unwrap_err().code, ErrorCode::NotFound, "{gone}");
+    }
 }

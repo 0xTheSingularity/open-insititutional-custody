@@ -41,7 +41,7 @@ pub mod ecdsa_ceremony;
 pub mod ipc;
 pub mod remote;
 
-pub use ceremony::{ceremony_key_paths, staged_key_dir, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
+pub use ceremony::{ceremony_key_paths, ceremony_record_path, staged_key_dir, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 pub use ecdsa_ceremony::PrimeSource;
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -580,14 +580,6 @@ impl SignerCore {
             .append(self.config.node_id.as_str(), action, commitments, epoch, "")
             .map(|_| ())
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
-    }
-
-    /// The descriptor of `key_id` this core's signer has loaded, if any:
-    /// after a refresh or repair, the epoch it installed. Unlike a
-    /// ceremony's status, which is dropped at its deadline and on restart,
-    /// it reflects the stored share.
-    pub fn loaded_key(&self, key_id: &KeyId) -> Option<KeyDescriptor> {
-        self.signer.loaded_key(key_id)
     }
 
     /// The descriptors this core's signer has loaded for the super wallet

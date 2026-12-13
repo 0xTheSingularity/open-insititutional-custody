@@ -505,7 +505,9 @@ struct Ceremonies {
     refuse: Mutex<Option<ErrorCode>>,
     /// The descriptor each completed ceremony produced.
     completed: Mutex<std::collections::BTreeMap<String, KeyDescriptor>>,
-    /// The core dropped every ceremony status (deadline passed or restart).
+    /// The core dropped every ceremony status (deadline passed or restart):
+    /// it answers only from its durable record of the ceremonies it
+    /// completed and still holds the output of.
     swept: Mutex<bool>,
 }
 
@@ -519,14 +521,14 @@ impl CeremonyRunner for Ceremonies {
     }
 
     fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
-        if *self.swept.lock() || !self.opened.lock().iter().any(|o| o.ceremony_id == *id) {
+        let done = self.completed.lock().get(id.as_str()).cloned();
+        if *self.swept.lock() {
+            return done.map(Some).ok_or_else(|| OicError::new(ErrorCode::NotFound, "no record of this ceremony"));
+        }
+        if !self.opened.lock().iter().any(|o| o.ceremony_id == *id) {
             return Err(OicError::new(ErrorCode::NotFound, "no such ceremony"));
         }
-        Ok(self.completed.lock().get(id.as_str()).cloned())
-    }
-
-    fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>> {
-        Ok(self.completed.lock().values().filter(|k| k.key_id == *key_id).max_by_key(|k| k.key_epoch).cloned())
+        Ok(done)
     }
 }
 
@@ -615,10 +617,19 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     let (status, error) = call(&app, "POST", &enroll, "recover-all", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "the ceremony still runs: {error}");
     let refreshed = KeyDescriptor { key_epoch: Epoch(key.key_epoch.0 + 1), ..key.clone() };
-    runner.completed.lock().insert(format!("recovery-{id}"), refreshed.clone());
-    // The core already dropped the completed status: the loaded key at the
-    // targeted epoch is the durable outcome.
+    // A second rotation targets the same epoch: the first ceremony aborted
+    // (no record on the core) and this one produced epoch 2.
+    let (other, done) = approve(ceremony("rotation", json!(key.participants), None, "retry after abort")).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(runner.opened.lock()[1].ceremony.key_epoch, refreshed.key_epoch);
+    runner.completed.lock().insert(format!("recovery-{other}"), refreshed.clone());
+    // The core already dropped every ceremony status: it answers from its
+    // per-ceremony record, so the aborted proposal cannot enroll the other
+    // ceremony's key although it targeted the same epoch.
     *runner.swept.lock() = true;
+    let (status, error) = call(&app, "POST", &enroll, "recover-all", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    let enroll = format!("/v1/recovery-ceremonies/{other}/enrollment");
     assert_eq!(call(&app, "POST", &enroll, "only-read", None).await.0, StatusCode::FORBIDDEN);
     let (status, proposal) = call(&app, "POST", &enroll, "recover-all", None).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
@@ -661,10 +672,10 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     let (_, done) = approve(ceremony("share_replacement", json!(key.participants), Some(target.clone()), "lost disk")).await;
     assert_eq!(state(&done), "active", "{done}");
     let helpers: Vec<ParticipantId> = key.participants.iter().filter(|p| **p != target).cloned().collect();
-    assert_eq!(runner.opened.lock()[1].procedure, oic_peer_wire::CeremonyProcedure::Repair { helpers, target: target.clone() });
+    assert_eq!(runner.opened.lock()[2].procedure, oic_peer_wire::CeremonyProcedure::Repair { helpers, target: target.clone() });
     // It builds on the enrolled epoch 2, not on the catalog's retired epoch 1.
     let next = if key.backend_id == "frost-ed25519" { key.key_epoch } else { Epoch(key.key_epoch.0 + 1) };
-    assert_eq!(runner.opened.lock()[1].ceremony.key_epoch, next);
+    assert_eq!(runner.opened.lock()[2].ceremony.key_epoch, next);
     // A FROST repair rebuilds the share at the epoch the helpers hold; a
     // cggmp24 repair is a refresh the target joins, at the next epoch.
     let replacement = RecoveryCeremony {
@@ -684,13 +695,13 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // Adding a new participant is a reshare, which signer cores do not run.
     let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;
     assert_eq!(state(&done), "rejected", "{done}");
-    assert_eq!(runner.opened.lock().len(), 2);
+    assert_eq!(runner.opened.lock().len(), 3);
 
     // A core's refusal (a ceremony on this key is already running) rejects.
     *runner.refuse.lock() = Some(ErrorCode::Conflict);
     let (_, done) = approve(ceremony("recovery", json!(key.participants), None, "restore after incident")).await;
     assert_eq!(state(&done), "rejected", "{done}");
-    assert_eq!(runner.opened.lock().len(), 2);
+    assert_eq!(runner.opened.lock().len(), 3);
 
     // `replaced` belongs only to a share replacement among the new participants.
     let (status, _) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover-all", Some(ceremony("rotation", json!(key.participants), Some(key.participants[0].clone()), "x"))).await;

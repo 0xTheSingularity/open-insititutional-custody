@@ -317,23 +317,10 @@ impl<S: AuthorityStore> Api<S> {
         }
         let old = self.key(&ceremony.key_id)?;
         let ceremony_id = oic_domain_types::SigningSessionId::unchecked(format!("recovery-{id}"));
-        let key = match runner.completed(&ceremony_id) {
-            Ok(Some(key)) => key,
-            Ok(None) => return Err(OicError::new(ErrorCode::Conflict, "the ceremony is still running")),
-            // The core dropped the ceremony's status (its deadline passed, or
-            // it restarted): its loaded key is the stored outcome, accepted
-            // only at the epoch fixed when this ceremony opened. Cores never
-            // install a second share set at an epoch, so the loaded key at
-            // that epoch is this ceremony's.
-            Err(e) if e.code == ErrorCode::NotFound => {
-                let target: Epoch = self
-                    .store
-                    .record(crate::governance::CEREMONY_TARGET, id)?
-                    .ok_or_else(|| OicError::new(ErrorCode::NotFound, "this proposal opened no ceremony"))?;
-                runner.loaded_key(&ceremony.key_id)?.filter(|k| k.key_epoch == target).ok_or_else(|| OicError::new(ErrorCode::NotFound, "the signer cores hold no completed epoch of this ceremony"))?
-            }
-            Err(e) => return Err(e),
-        };
+        // The core answers by ceremony id, from its durable record once the
+        // status is swept, so another ceremony's output (even at the same
+        // epoch) is never enrolled under this proposal.
+        let key = runner.completed(&ceremony_id)?.ok_or_else(|| OicError::new(ErrorCode::Conflict, "the ceremony is still running"))?;
         if key.key_id != old.key_id || key.public_key != old.public_key || key.key_epoch <= old.key_epoch {
             return Err(OicError::invalid_request("the ceremony produced no newer epoch of the enrolled key"));
         }
@@ -510,6 +497,6 @@ impl<S: AuthorityStore> Api<S> {
 
 /// `user` (a super wallet user key) at `network`'s epoch, as the signer
 /// reloads it after a refresh or repair of `network`.
-fn moved_user_key(user: &KeyDescriptor, network: &KeyDescriptor) -> OicResult<KeyDescriptor> {
+pub(crate) fn moved_user_key(user: &KeyDescriptor, network: &KeyDescriptor) -> OicResult<KeyDescriptor> {
     oic_crypto_provider::user_key_descriptor(network, &oic_crypto_provider::UserKeyId::parse(&user.key_id)?, user.public_key.clone())
 }

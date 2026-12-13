@@ -299,7 +299,16 @@ under test):
   one; when the admin quorum signs it (it narrows unless members were added
   or the threshold lowered), wallets on the key sign with the new epoch and
   later proposals build on it. Until then the key signs nothing: its old
-  shares are gone.
+  shares are gone. Each core records the result it derived per ceremony
+  id (`ceremony_record_path`, under `<key_store>/ceremonies/`) before it
+  reports it, so after the in-memory status is swept (deadline or restart)
+  the core still answers `Complete` for that id while it holds that exact
+  share set (descriptor and public key package hash), including one it
+  installed with `resume_refresh`. An aborted ceremony's id is never
+  answered with another ceremony's output at the same epoch. Super wallet
+  users move with the network key whether or not they have a wallet yet:
+  `POST /v1/users` and `GET /v1/users/{root}` return the user key at the
+  network key's newest enrolled epoch.
 - **Durable epoch floor.** Both providers take
   `with_epoch_floor(Arc<dyn KeyEpochFloor>)`; `FileKeyEpochFloor` keeps one
   file per key, and `oic-node` keeps it beside the ledger witness, outside

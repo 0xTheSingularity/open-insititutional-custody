@@ -289,6 +289,48 @@ pub fn ceremony_key_paths(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) ->
     (dir.join("descriptor.bin"), dir.join("share.sealed"))
 }
 
+/// Where a core records the result it derived in ceremony `ceremony_id`
+/// (a DKG, a refresh, or the target's side of a repair; a FROST repair
+/// helper's key does not change, so it records nothing):
+/// `<key_store>/ceremonies/<hex SHA-256 of ceremony_id>`, canonical bytes of
+/// the [`CeremonyResult`] (descriptor and public key package hash), mode
+/// 0600 in a 0700 directory. Written before the core reports its result to
+/// any peer, so a completed or resumed ceremony is still known by id after
+/// its status is swept (`SignerCore::ceremony_status`).
+pub fn ceremony_record_path(key_store: &Path, ceremony_id: &SigningSessionId) -> PathBuf {
+    key_store.join("ceremonies").join(sha256(ceremony_id.as_str().as_bytes()).to_string())
+}
+
+/// Durably record `result` as ceremony `ceremony_id`'s (see [`ceremony_record_path`]).
+pub(crate) fn record_ceremony(key_store: &Path, ceremony_id: &SigningSessionId, result: &CeremonyResult) -> OicResult<()> {
+    let path = ceremony_record_path(key_store, ceremony_id);
+    let dir = path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
+    if !dir.exists() {
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+        sync_dir(key_store)?;
+    }
+    write_private(&path, &canonical_bytes(result)?)
+}
+
+/// The descriptor ceremony `ceremony_id` produced, from its record, if
+/// this core still holds exactly that share set: the loaded descriptor
+/// equals the recorded one and `loaded_package` (the hash of the loaded
+/// key's public key package) equals the recorded hash. A ceremony that
+/// staged a result and then aborted (its staged share discarded) or whose
+/// epoch a later ceremony replaced gives `None`, even when another
+/// ceremony reached the same epoch: the package hash differs.
+pub(crate) fn recorded_ceremony(
+    key_store: &Path,
+    ceremony_id: &SigningSessionId,
+    loaded: impl FnOnce(&KeyId) -> Option<KeyDescriptor>,
+    loaded_package: impl FnOnce(&KeyId) -> OicResult<Hash32>,
+) -> Option<KeyDescriptor> {
+    let bytes = std::fs::read(ceremony_record_path(key_store, ceremony_id)).ok()?;
+    let result: CeremonyResult = from_canonical_bytes(&bytes).ok()?;
+    let key_id = &result.descriptor.key_id;
+    (loaded(key_id).as_ref() == Some(&result.descriptor) && loaded_package(key_id).ok() == Some(result.public_key_package)).then_some(result.descriptor)
+}
+
 #[derive(Serialize)]
 struct DealingBinding<'a> {
     scope: &'a MessageScope,
@@ -580,16 +622,30 @@ impl SignerCore {
     }
 
     /// Report a ceremony this core knows: running, complete with its key
-    /// descriptor, or aborted. Unknown ids (including ceremonies swept after
-    /// their deadline; their stored key remains) → `NotFound`.
+    /// descriptor, or aborted. A ceremony whose status was swept (after its
+    /// deadline, or by a restart) is still `Complete` while this core holds
+    /// the exact share set it recorded deriving (`ceremony_record_path`),
+    /// including one installed by `resume_refresh`. Other ids → `NotFound`.
     pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
-        if self.ecdsa_ceremonies.is_some() {
-            return self.ecdsa_ceremony_status(ceremony_id).ok_or_else(|| rejected(ErrorCode::NotFound));
+        let recorded = |key_store: &Path, package: &dyn Fn(&KeyId) -> OicResult<Hash32>| {
+            recorded_ceremony(key_store, ceremony_id, |k| self.signer.loaded_key(k), package)
+                .map(|d| CeremonyStatus::Complete(Box::new(d)))
+                .ok_or_else(|| rejected(ErrorCode::NotFound))
+        };
+        if let Some(keys) = &self.ecdsa_ceremonies {
+            return match self.ecdsa_ceremony_status(ceremony_id) {
+                Some(status) => Ok(status),
+                None => recorded(&keys.key_store, &|k| Ok(sha256(&canonical_bytes(&keys.provider.network_public(k)?)?))),
+            };
         }
         let mut state = self.state.lock();
-        let ceremony = state.ceremonies.get_mut(ceremony_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
-        self.check_ceremony_deadline(ceremony);
-        Ok(ceremony.status.clone())
+        if let Some(ceremony) = state.ceremonies.get_mut(ceremony_id) {
+            self.check_ceremony_deadline(ceremony);
+            return Ok(ceremony.status.clone());
+        }
+        drop(state);
+        let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::NotFound))?;
+        recorded(&keys.key_store, &|k| Ok(sha256(keys.provider.network_public_package(k)?.as_slice())))
     }
 
     /// Accept one `mpc.ceremony` frame that the net process received on
@@ -889,6 +945,7 @@ impl SignerCore {
                     };
                     ceremony.secret.clear();
                     let result = CeremonyResult { descriptor, public_key_package: sha256(package.as_slice()) };
+                    record_ceremony(&keys.key_store, &ceremony.open.ceremony_id, &result)?;
                     let bytes = Bytes(canonical_bytes(&result)?);
                     for peer in ceremony.open.ceremony.participants.clone().iter().filter(|p| **p != me) {
                         let frame = self.ceremony_frame(&ceremony.open, peer, CEREMONY_RESULT, bytes.clone())?;
@@ -929,6 +986,7 @@ impl SignerCore {
                     ceremony.secret.clear();
                     let share = keys.provider.repair_part3(&ceremony.open.ceremony, &helpers, &contributions)?;
                     let result = CeremonyResult { descriptor: share.descriptor.clone(), public_key_package: sha256(share.public_key_package.as_slice()) };
+                    record_ceremony(&keys.key_store, &ceremony.open.ceremony_id, &result)?;
                     let bytes = Bytes(canonical_bytes(&result)?);
                     for helper in &helpers {
                         let frame = self.ceremony_frame(&ceremony.open, helper, CEREMONY_RESULT, bytes.clone())?;

@@ -64,7 +64,7 @@
 //! `tests/ecdsa_ceremony.rs` (`--release -- --ignored`, in the CI job
 //! "ECDSA user-share acceptance").
 
-use crate::ceremony::{erase_stored_key, open_dealing, seal_dealing, staged_key_dir, store_key, sync_dir, write_key_dir, CeremonyStatus};
+use crate::ceremony::{erase_stored_key, open_dealing, record_ceremony, seal_dealing, staged_key_dir, store_key, sync_dir, write_key_dir, CeremonyStatus};
 use crate::{rejected, ceremony_key_paths, Outbound, SignerCore, State, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
 use ed25519_dalek::VerifyingKey;
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
@@ -110,7 +110,7 @@ const MAX_ITEM: usize = oic_canonical_encoding::value::MAX_TOTAL_LEN;
 
 pub(crate) struct EcdsaCeremonyKeys {
     pub(crate) provider: Arc<Cggmp24Secp256k1Provider>,
-    key_store: PathBuf,
+    pub(crate) key_store: PathBuf,
     primes: PrimeSource,
 }
 
@@ -641,6 +641,7 @@ impl SignerCore {
         write_key_dir(&keys.key_store, &staged_key_dir(&keys.key_store, &key_id, descriptor.key_epoch), &descriptor, &staged)?;
         let public = keys.provider.staged_network_public(&key_id)?;
         let result = CeremonyResult { descriptor, public_key_package: sha256(&canonical_bytes(&public)?) };
+        record_ceremony(&keys.key_store, &ceremony.open.ceremony_id, &result)?;
         let bytes = Bytes(canonical_bytes(&result)?);
         let me = self.signer.identity().participant_id.clone();
         for peer in ceremony.parties().iter().filter(|p| **p != me) {
