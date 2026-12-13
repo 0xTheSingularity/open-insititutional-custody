@@ -202,13 +202,22 @@ not chain evidence. Ordered roster activation, committee handoff, and production
 qualification remain unfinished. Class C data is encrypted at rest (`oic-at-rest`,
 XChaCha20-Poly1305 under a per-node 0600 `storage.key`) in the D1 authority
 snapshot (`FileAuthorityStore::open_sealed`), the gateway content store
-(`oic_service_signer_net::content`), and the D2 follower's finalized journal
-(`FollowerConfig::storage_key`; a sealed journal refuses a wrong key or a
-plaintext record). The other D2 Commonware partitions (marshal block and
-certificate archives, the consensus vote journal and the equivocation journal)
-still hold confidential candidates and grants in plaintext and need an encrypted
-volume, and the coordinator's `FileOperationStore` holds only identifiers and
-hashes.
+(`oic_service_signer_net::content`), and every D2 partition that holds block
+content: the follower's finalized journal and, through
+`oic_replicated_authority::sealed_storage::SealedContext`, marshal's
+finalized-block archive and its notarized, verified and certified block
+caches. `FollowerConfig::storage_key` is mandatory; there is no plaintext
+mode. `runtime::start` refuses (`RecoveryRequired`) D2 storage written in
+plaintext before these archives were sealed, or sealed under another key,
+and leaves it unchanged. No shipped binary runs the D2 runtime yet, so this
+refusal, not a migration, covers older test deployments: move that storage
+aside and provision the node's D2 storage again. The certificate archive,
+the consensus vote journal and the equivocation journal hold only digests,
+votes and signatures (Class P), and the coordinator's `FileOperationStore`
+holds only identifiers and hashes. The single-host development stack
+(`oic-local-stack`, `oic demo`) is not a signer-network node and still writes
+Class C in plaintext: its authority snapshot, API database, operations
+snapshot, submission journal and provisioned destinations.
 
 ## Super wallet user keys in D2
 

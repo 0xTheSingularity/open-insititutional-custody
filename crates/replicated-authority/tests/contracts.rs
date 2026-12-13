@@ -798,7 +798,7 @@ fn follower_sync_reopen_independent_floor_and_gap_replay_contract() {
                 genesis_state: ReplicatedState::default(),
                 minimum_floor: floor,
                 local_now: now(),
-                storage_key: None,
+                storage_key: oic_at_rest::AtRestKey::from_bytes([0x5a; 32]),
             };
             let mut rng = TestRng::new(13);
             let mut follower = Follower::open(
@@ -1446,8 +1446,9 @@ async fn journal_files(context: &deterministic::Context, partition: &str) -> Vec
 }
 
 /// The D2 follower journal is sealed at rest: no record holds a block's
-/// plaintext (a plaintext journal of the same block does), replay needs the
-/// same key, and a sealed journal never reopens as plaintext.
+/// plaintext, replay needs the same key, and a journal written in plaintext
+/// before sealing (the control, which does hold the block) is refused rather
+/// than replayed or rewritten.
 #[test]
 fn sealed_follower_journal_hides_class_c_blocks_and_needs_its_key() {
     deterministic::Runner::default().start(|context| async move {
@@ -1459,7 +1460,7 @@ fn sealed_follower_journal_hides_class_c_blocks_and_needs_its_key() {
             .executor
             .propose_block(&genesis, ReplicatedState::default(), committee.context(&genesis, 1), &fixture.bootstrap(), now(), now())
             .unwrap();
-        let config = |partition: &str, key: Option<oic_at_rest::AtRestKey>| FollowerConfig {
+        let config = |partition: &str, key: [u8; 32]| FollowerConfig {
             partition: partition.into(),
             executor: fixture.executor.clone(),
             trust: committee.trust.clone(),
@@ -1467,27 +1468,40 @@ fn sealed_follower_journal_hides_class_c_blocks_and_needs_its_key() {
             genesis_state: ReplicatedState::default(),
             minimum_floor: FinalizedFloor::at(&genesis),
             local_now: now(),
-            storage_key: key,
+            storage_key: oic_at_rest::AtRestKey::from_bytes(key),
         };
-        let key = || Some(oic_at_rest::AtRestKey::from_bytes([44; 32]));
         let mut rng = TestRng::new(5);
-        for (label, partition, storage_key) in [("plain", "plain-follower", None), ("sealed", "sealed-follower", key())] {
-            let mut follower = Follower::open(context.child(label), config(partition, storage_key), &mut rng).await.unwrap();
-            assert!(follower.apply_finalized(&mut rng, block.clone(), committee.certify(&block), now()).await.unwrap());
-            let page = follower.read_page(FinalizedFloor::at(&genesis)).await.unwrap();
-            assert_eq!(page.entries.len(), 1, "{partition} serves its history");
+        let mut follower = Follower::open(context.child("sealed"), config("sealed-follower", [44; 32]), &mut rng).await.unwrap();
+        assert!(follower.apply_finalized(&mut rng, block.clone(), committee.certify(&block), now()).await.unwrap());
+        assert_eq!(follower.read_page(FinalizedFloor::at(&genesis)).await.unwrap().entries.len(), 1);
+        drop(follower);
+
+        // A journal record as the follower wrote it before sealing existed.
+        let entry = FinalizedEntry { block: Bytes(block.encode().to_vec()), finalization: Bytes(committee.certify(&block).encode().to_vec()), ancestors: Vec::new() };
+        {
+            use commonware_storage::journal::segmented::variable::{Config, Journal};
+            let page_cache = commonware_runtime::buffer::paged::CacheRef::from_pooler(&context, commonware_utils::NZU16!(4096), commonware_utils::NZUsize!(4));
+            let journal = Journal::<_, Vec<u8>>::init(
+                context.child("legacy"),
+                Config { partition: "legacy-follower".into(), compression: None, codec_config: ((..=4 * 1024 * 1024usize).into(), ()), page_cache, write_buffer: commonware_utils::NZUsize!(4096) },
+            )
+            .await
+            .unwrap();
+            let (journal, _, _) = journal.append(0, &canonical_bytes(&entry).unwrap()).await.unwrap();
+            journal.sync_all().await.unwrap();
         }
         let leaks = |files: Vec<(String, Vec<u8>)>| files.iter().any(|(_, bytes)| bytes.windows(marker.len()).any(|w| w == marker));
-        assert!(leaks(journal_files(&context, "plain-follower").await), "control: a plaintext journal holds the intent id");
+        let legacy = journal_files(&context, "legacy-follower").await;
+        assert!(leaks(legacy.clone()), "control: a plaintext journal holds the intent id");
         assert!(!leaks(journal_files(&context, "sealed-follower").await), "the sealed journal leaks the intent id");
 
-        let reopened = Follower::open(context.child("again"), config("sealed-follower", key()), &mut rng).await.unwrap();
+        let reopened = Follower::open(context.child("again"), config("sealed-follower", [44; 32]), &mut rng).await.unwrap();
         assert_eq!(reopened.floor(), FinalizedFloor::at(&block));
-        let wrong = Follower::open(context.child("wrong"), config("sealed-follower", Some(oic_at_rest::AtRestKey::from_bytes([45; 32]))), &mut rng).await;
+        drop(reopened);
+        let wrong = Follower::open(context.child("wrong"), config("sealed-follower", [45; 32]), &mut rng).await;
         assert_eq!(wrong.err().unwrap().code, ErrorCode::RecoveryRequired);
-        let plaintext = Follower::open(context.child("unkeyed"), config("sealed-follower", None), &mut rng).await;
+        let plaintext = Follower::open(context.child("unsealed"), config("legacy-follower", [44; 32]), &mut rng).await;
         assert_eq!(plaintext.err().unwrap().code, ErrorCode::RecoveryRequired);
-        let sealed_over_plain = Follower::open(context.child("swap"), config("plain-follower", key()), &mut rng).await;
-        assert_eq!(sealed_over_plain.err().unwrap().code, ErrorCode::RecoveryRequired);
+        assert_eq!(journal_files(&context, "legacy-follower").await, legacy, "a refused journal is left untouched");
     });
 }

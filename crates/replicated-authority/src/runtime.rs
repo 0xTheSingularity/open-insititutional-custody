@@ -1,9 +1,13 @@
 //! Runtime-owned composition of BETA Simplex, full-block marshal and the local
 //! re-executing follower. Supply roster-admitted networks whose peer identities
-//! map to committee vote keys. Transport credentials remain distinct. All storage
-//! partitions contain Class C data. The follower journal is sealed when
-//! `FollowerConfig::storage_key` is set; the marshal archives, vote journal and
-//! equivocation journal are not, and require an encrypted storage deployment.
+//! map to committee vote keys. Transport credentials remain distinct.
+//!
+//! Class C at rest (RFC 0003 §8.1): `FollowerConfig::storage_key` seals the
+//! follower journal records and, through [`crate::sealed_storage`], every
+//! blob of the finalized-block archive and of marshal (its block caches and
+//! metadata). The certificate archive, the Simplex vote journal and the
+//! equivocation journal hold only digests, votes and signatures (Class P).
+//! [`start`] refuses storage written before sealing or under another key.
 
 use crate::{
     AuthorityActivity, AuthorityBlock, EquivocationEvidence, FinalityTrust, FinalizedFloor,
@@ -38,6 +42,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{
     BufferPooler, Clock, Handle, Metrics, ReadOptions, Spawner, Storage, buffer::paged::CacheRef,
 };
+use crate::sealed_storage::SealedContext;
 use commonware_storage::archive::immutable;
 use commonware_storage::journal::segmented::variable;
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes};
@@ -311,6 +316,8 @@ where
         let genesis = config.follower.genesis.clone();
         let executor = config.follower.executor.clone();
         let partition = config.follower.partition.clone();
+        let storage_key = config.follower.storage_key.clone();
+        crate::sealed_storage::admit(&context, &storage_key, &partition).await?;
         config.follower.local_now = now(&context);
         let mut follower = Follower::open(context.child("follower"), config.follower, &mut context).await?;
         let mut evidence = EvidenceStore::open(context.child("equivocations"), format!("{partition}-equivocations"), &trust, &mut context).await?;
@@ -324,9 +331,9 @@ where
         let certificates = immutable::Archive::init(context.child("certificates"), archive_config(
             &format!("{partition}-certificates"), verifier.certificate_codec_config(), cache.clone(),
         )).await.map_err(|_| unavailable("certificate archive recovery failed"))?;
-        let blocks = immutable::Archive::init(context.child("blocks"), archive_config(&format!("{partition}-blocks"), (), cache.clone()))
+        let blocks = immutable::Archive::init(SealedContext::new(context.child("blocks"), storage_key.clone()), archive_config(&format!("{partition}-blocks"), (), cache.clone()))
             .await.map_err(|_| unavailable("block archive recovery failed"))?;
-        let (marshal, mailbox, floor) = Actor::<_, Standard<AuthorityBlock>, _, _, _, _, _, _>::init(context.child("marshal"), certificates, blocks, marshal::Config {
+        let (marshal, mailbox, floor) = Actor::<_, Standard<AuthorityBlock>, _, _, _, _, _, _>::init(SealedContext::new(context.child("marshal"), storage_key), certificates, blocks, marshal::Config {
             provider: ConstantProvider::<_, Epoch>::new(verifier.clone()), epocher: SingleEpoch(trust.epoch()),
             start: marshal::Start::Genesis(genesis.clone()), partition_prefix: format!("{partition}-marshal"), mailbox_size: NZUsize!(64),
             view_retention: ViewDelta::new(128), prunable_items_per_section: NZU64!(64), page_cache: cache.clone(),

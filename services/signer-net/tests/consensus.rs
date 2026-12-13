@@ -143,7 +143,7 @@ fn follower(fixture: &Fixture, committee: &Committee, index: usize, floor: Final
         genesis_state: ReplicatedState::default(),
         minimum_floor: floor,
         local_now: now(),
-        storage_key: None,
+        storage_key: oic_at_rest::AtRestKey::from_bytes([0x5a; 32]),
     }
 }
 
