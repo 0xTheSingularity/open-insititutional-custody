@@ -60,6 +60,9 @@ export const capabilities = {
   // escrow and delegate to agents. Pair escrow withdrawal and network
   // delegation with a passkey step-up (`stepUp`) using a unique action name.
   "superwallet.manage": ["security_admin"],
+  // Record a recovery drill whose evidence the custody API checks (RFC 004
+  // S22). The domain halt itself stays on the signer's own domain.
+  "recovery.record": ["security_admin", "domain_operator"],
 } as const satisfies Record<string, readonly Role[]>;
 /** One console capability name, such as `transfer.propose`. */
 export type Capability = keyof typeof capabilities;

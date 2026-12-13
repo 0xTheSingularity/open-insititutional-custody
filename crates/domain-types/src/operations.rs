@@ -437,6 +437,11 @@ pub enum CaseKind {
     ReconciliationDifference,
     /// Workflow stopped after its spend/attempt ceiling (§5).
     WorkflowExhausted,
+    /// A wallet's native funds after active reservations do not cover a
+    /// transfer's native amount and fee ceiling, so it was not signed
+    /// (RFC 0002 §5, RFC 004 S15). It resolves when the same work later
+    /// finds enough native funds.
+    InsufficientGas,
 }
 
 /// How urgent a [`DepositCase`] is.
@@ -459,13 +464,16 @@ pub enum CaseState {
     Open,
     /// Resolved under administrative authorization; `journal_entry_id` names
     /// the correcting entry when one was required (C19: never a silent rebalance).
+    /// An `InsufficientGas` case moves no funds and resolves when its work
+    /// finds enough native funds, with `resolved_by` empty.
     Resolved { resolution: String, resolved_by: Vec<CredentialId>, resolved_at: UnixSeconds, journal_entry_id: Option<JournalEntryId> },
 }
 
 /// Explicit exception for a movement or reconciliation difference (§4, §6).
 ///
 /// How to use it: the reconciler opens one for every quarantined movement,
-/// reconciliation difference, or exhausted workflow; resolve it under
+/// reconciliation difference, exhausted workflow, or work left unsigned for
+/// lack of native fee funds (`InsufficientGas`); resolve it under
 /// administrative authorization, with a correcting journal entry when one is
 /// needed. See `unknown_token_is_quarantined_and_differences_need_unique_admin_quorum`
 /// in `services/reconciler/tests/money_loop.rs`.

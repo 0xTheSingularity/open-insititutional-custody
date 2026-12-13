@@ -157,6 +157,12 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
         .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
+        .route("/v1/api-credentials", get(api_credentials::<S>))
+        .route("/v1/api-credentials/proposals", post(propose_api_credential::<S>))
+        .route("/v1/api-credentials/{id}/revocations", post(revoke_api_credential::<S>))
+        .route("/v1/signers", get(signers::<S>))
+        .route("/v1/recovery-drills", get(recovery_drills::<S>))
+        .route("/v1/recovery-drills", post(record_drill::<S>))
         .route("/v1/configuration-proposals/{id}", get(configuration_proposal::<S>))
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
@@ -319,6 +325,44 @@ async fn propose_recovery<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Recover, "recovery ceremony", |a, p, c| a.propose_recovery_ceremony(p, c)).await
+}
+/// `GET /v1/api-credentials` (administer or audit on every vault): the
+/// credential inventory, without tokens or token hashes.
+async fn api_credentials<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<CredentialView>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.api_credentials(&p)).await
+}
+/// `POST /v1/api-credentials/proposals` (administer on every vault): propose
+/// a governed, expiring credential from the SHA-256 of a caller-generated token.
+async fn propose_api_credential<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "API credential", |a, p, r| a.propose_api_credential(p, r)).await
+}
+/// `POST /v1/api-credentials/{id}/revocations` (administer on every vault):
+/// propose revoking a governed credential; it applies at the admin quorum.
+async fn revoke_api_credential<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "credential revocation", move |a, p, r| a.propose_api_credential_revocation(p, &CredentialId::new(id).ok_or_else(|| OicError::invalid_request("credential id"))?, r)).await
+}
+/// `GET /v1/signers` (read on every vault): each signer as its domain
+/// reports it, with its domain-local halt.
+async fn signers<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<SignerRoster>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.signer_roster(&p)).await
+}
+/// `GET /v1/recovery-drills` (read on every vault): recorded drills and
+/// whether each is stale.
+async fn recovery_drills<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<DrillView>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.recovery_drills(&p)).await
+}
+/// `POST /v1/recovery-drills` (recover on the transfer's vault): record a
+/// drill from a finalized transfer signed without a halted participant.
+async fn record_drill<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<RecoveryDrill>, HttpError> {
+    post_body(api, headers, body, Scope::Recover, "recovery drill", |a, p, r| a.record_drill(p, r)).await
 }
 /// `GET /v1/configuration-proposals/{id}` (read on the governed vaults).
 async fn configuration_proposal<S: AuthorityStore + 'static>(

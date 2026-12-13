@@ -1191,6 +1191,38 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Open an insufficient-gas case for work that was not signed because
+    /// native funds after reservations do not cover it, or leave the open
+    /// case with that id unchanged. Callers derive `case_id` from the work
+    /// (`insufficient-gas-<intent or workflow step>`), so repeated checks
+    /// open one case. `InvalidRequest` for any other kind.
+    pub fn open_insufficient_gas(&self, case: DepositCase) -> OicResult<()> {
+        if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {
+            return Err(OicError::invalid_request("not an open insufficient-gas case"));
+        }
+        self.store.transact(|s| self.case(s, case))
+    }
+
+    /// Resolve the open insufficient-gas case `case_id` once the same work
+    /// found enough native funds; nobody signs this resolution, so
+    /// `resolved_by` stays empty and `resolution` says what was observed.
+    /// A missing or already resolved case is left as it is.
+    pub fn resolve_insufficient_gas(&self, case_id: &CaseId, resolution: &str, now: UnixSeconds) -> OicResult<()> {
+        self.store.transact(|s| self.resolve_gas_case(s, case_id, resolution, now))
+    }
+
+    pub(crate) fn resolve_gas_case(&self, s: &mut OperationsExport, case_id: &CaseId, resolution: &str, now: UnixSeconds) -> OicResult<()> {
+        let Some(case) = s.cases.get(case_id) else { return Ok(()) };
+        if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {
+            return Ok(());
+        }
+        let mut case = case.clone();
+        case.state = CaseState::Resolved { resolution: resolution.to_string(), resolved_by: vec![], resolved_at: now, journal_entry_id: None };
+        self.event(s, LifecycleEventKind::CaseResolved { case_id: case_id.clone() }, now)?;
+        s.cases.insert(case_id.clone(), case);
+        Ok(())
+    }
+
     /// Sign the supplied hash bytes with the reconciler's Ed25519 service key.
     pub(crate) fn sign(&self, hash: Hash32) -> SignatureBytes {
         SignatureBytes {

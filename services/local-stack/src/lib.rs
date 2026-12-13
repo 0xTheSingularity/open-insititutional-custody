@@ -32,6 +32,7 @@ mod chain;
 mod dev_admin;
 mod http;
 mod provision;
+mod signers;
 mod storage;
 pub mod live;
 pub mod network;
@@ -93,6 +94,8 @@ pub struct Stack {
     signer_assets: std::collections::BTreeSet<Hash32>,
     /// The admin-signed signer trust configuration the signers opened with.
     signer_trust: oic_signer::SignerTrustConfig,
+    /// Every signer with its DEVELOPMENT domain-local halt (`signers.rs`).
+    signers: Arc<signers::LocalSigners>,
     _lock: File,
 }
 
@@ -332,6 +335,7 @@ impl Stack {
         };
         let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
+        let mut local_signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
         let mut identities = BTreeMap::new();
         // The Solana FROST validators, for super wallet users (`users.rs`).
@@ -419,10 +423,13 @@ impl Stack {
                     )),
                 )?);
                 signer.load_key(key, sealed)?;
+                let local = signers::LocalSigner::open(state, i, signer.clone(), key.clone())?;
                 endpoints.push(Arc::new(ReleaseFault {
                     inner: InProcessSigner(signer.clone()),
                     fail: fail.clone(),
+                    domain: local.clone(),
                 }));
+                local_signers.push(local);
                 signers.push(signer);
             }
         }
@@ -614,6 +621,7 @@ impl Stack {
             scopes,
         })
         .collect();
+        let local_signers = Arc::new(signers::LocalSigners { signers: local_signers, authority: authority.clone() });
         let api = Arc::new(Api {
             store: api_store,
             coordinator,
@@ -626,6 +634,7 @@ impl Stack {
             users: Some(desk),
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
+            signer_domains: Some(local_signers.clone() as Arc<dyn oic_service_api::SignerDomains>),
         });
         api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;
@@ -642,6 +651,7 @@ impl Stack {
             users,
             signer_assets,
             signer_trust: roots.trust_config.clone(),
+            signers: local_signers,
             _lock: lock,
         });
         if live && !initial {
@@ -1041,9 +1051,20 @@ impl ExternalHighWater for AuthorityLedgerMark {
     }
 }
 
+/// The in-process signer endpoint: refuses every session while its domain
+/// halted it, and carries the release fault tests inject.
 struct ReleaseFault {
     inner: InProcessSigner,
     fail: Arc<AtomicBool>,
+    domain: Arc<signers::LocalSigner>,
+}
+impl ReleaseFault {
+    fn running(&self) -> OicResult<()> {
+        if self.domain.halted() {
+            return Err(OicError::new(ErrorCode::NodeHalted, format!("{} is halted by its domain", self.inner.participant_id())));
+        }
+        Ok(())
+    }
 }
 impl SignerEndpoint for ReleaseFault {
     fn participant_id(&self) -> ParticipantId {
@@ -1058,6 +1079,7 @@ impl SignerEndpoint for ReleaseFault {
         m: &SigningMaterials,
         n: UnixSeconds,
     ) -> OicResult<ProtocolStep> {
+        self.running()?;
         self.inner.open_session(e, m, n)
     }
     fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
@@ -1069,6 +1091,7 @@ impl SignerEndpoint for ReleaseFault {
         r: &AuthorityReceipt,
         n: UnixSeconds,
     ) -> OicResult<Vec<ProtocolStep>> {
+        self.running()?;
         let output = self.inner.release(s, r, n)?;
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(OicError::new(ErrorCode::AuthorityUnavailable,"DEVELOPMENT fault after durable release/share output; coordinator acknowledgement lost"));

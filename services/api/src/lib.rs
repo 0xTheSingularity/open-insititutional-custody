@@ -33,14 +33,18 @@
 //! racing and recovery cases) and `tests/governance.rs`.
 mod assets;
 mod checks;
+mod credentials;
 mod governance;
 mod http;
+mod signers;
 mod store;
 mod users;
 mod webhooks;
 pub use assets::*;
 pub use checks::*;
+pub use credentials::*;
 pub use governance::*;
+pub use signers::*;
 pub use users::*;
 pub use http::router;
 pub use store::ApiStore;
@@ -268,6 +272,11 @@ pub struct Api<S: AuthorityStore> {
     /// `PreSignChecks::default()` configures none, so a screened vault or a
     /// rule with a co-signer fails closed.
     pub checks: PreSignChecks,
+    /// The signers this deployment runs, as their domains report them, for
+    /// `GET /v1/signers`, halt-aware participant selection and recovery
+    /// drills; `None` answers those routes `UnsupportedCapability` and
+    /// selects participants without halt state (see `signers.rs`).
+    pub signer_domains: Option<Arc<dyn SignerDomains>>,
 }
 
 /// Construct a not-found error for an absent catalog or operation record.
@@ -281,11 +290,16 @@ impl<S: AuthorityStore> Api<S> {
     /// checks are performed separately by `authorize`.
     pub fn authenticate(&self, token: &str) -> OicResult<ApiCredential> {
         let hash = sha256(token.as_bytes());
-        self.credentials
-            .iter()
-            .find(|c| c.token_hash == hash)
-            .cloned()
-            .ok_or_else(|| OicError::scope("invalid API credential"))
+        self.credential(&hash)?.ok_or_else(|| OicError::scope("invalid API credential"))
+    }
+
+    /// The rostered credential with this token digest, else a governed one
+    /// that is active and unexpired now (see `credentials.rs`).
+    fn credential(&self, token_hash: &Hash32) -> OicResult<Option<ApiCredential>> {
+        if let Some(c) = self.credentials.iter().find(|c| &c.token_hash == token_hash) {
+            return Ok(Some(c.clone()));
+        }
+        self.governed_credential(token_hash)
     }
 
     /// Check the active credential roster for the requested vault and permission.
@@ -305,9 +319,10 @@ impl<S: AuthorityStore> Api<S> {
             .check_scope(&config.institution_id, &config.environment_id)?;
         // Recheck the active roster instead of trusting a previously cloned
         // principal if an application retains it across credential rotation.
-        let Some(c) = self.credentials.iter().find(|c| {
-            c.token_hash == principal.token_hash
-                && c.credential_id == principal.credential_id
+        // A governed credential is rechecked too, so its revocation or
+        // expiry takes effect on the next call.
+        let Some(c) = self.credential(&principal.token_hash)?.filter(|c| {
+            c.credential_id == principal.credential_id
                 && c.scopes.iter().any(|s| s.grants(scope))
         }) else {
             return Err(OicError::scope(
@@ -792,6 +807,7 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         let participants = self.participants(&old.built.package.key)?;
+        self.check_native_funds(&old)?;
         let profile = self
             .catalog
             .profiles
@@ -1165,6 +1181,7 @@ impl<S: AuthorityStore> Api<S> {
                 new.dispatch = DispatchState::Cancelled;
                 self.store.replace(&old, &new)?;
                 if !signed {
+                    self.reconciler.resolve_insufficient_gas(&gas_case_id(id), "transfer cancelled before signing", self.clock.now())?;
                     return Ok(new);
                 }
             }
@@ -1175,4 +1192,69 @@ impl<S: AuthorityStore> Api<S> {
             "cancellation requested: no further broadcast or replacement, but the signed transaction may still execute; follow the operation for the outcome",
         ))
     }
+
+    /// Refuse before anything is reserved or signed when the wallet's
+    /// indexed native holdings, after active reservations, do not cover the
+    /// candidate's worst-case native outflow and fees, and open (once) an
+    /// `insufficient_gas` case; resolve that case when a later submit finds
+    /// enough. Skipped while the reconciler does not index the wallet's
+    /// native asset: an unknown balance is left to the chain, as before.
+    fn check_native_funds(&self, record: &IntentRecord) -> OicResult<()> {
+        let data = self.reconciler.export()?;
+        let (wallet, _) = self.wallet(&record.intent.chain_wallet_id)?;
+        let Some(native) = data.assets.values().find(|a| a.network_id == wallet.network_id && a.asset == AssetKind::Native) else {
+            return Ok(());
+        };
+        let indexed = data.cursors.contains_key(&wallet.chain_profile_id)
+            && data.enrollments.values().any(|e| e.address.chain_wallet_id.as_ref() == Some(&wallet.chain_wallet_id) && e.address.supported_assets.contains(&native.asset_id));
+        if !indexed {
+            return Ok(());
+        }
+        let claims = &record.built.verified.claims;
+        let required = claims
+            .asset_outflows
+            .iter()
+            .filter(|o| o.asset_id == native.asset_id)
+            .map(|o| o.amount_base_units)
+            .chain(claims.native_fees.iter().filter(|f| f.network_id == wallet.network_id).map(|f| f.amount_base_units))
+            .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
+            .ok_or_else(|| OicError::budget("native requirement overflows"))?;
+        let natives = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
+        let reserved = oic_service_reconciler::outstanding_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &natives)?
+            .get(&(wallet.chain_wallet_id.clone(), native.asset_id.clone()))
+            .copied()
+            .unwrap_or_default();
+        let available = self.reconciler.holdings(&wallet.chain_wallet_id, &native.asset_id, reserved)?.available;
+        let now = self.clock.now();
+        let case_id = gas_case_id(&record.intent.intent_id);
+        if available >= required {
+            return self.reconciler.resolve_insufficient_gas(&case_id, "native funds cover the transfer; it was dispatched", now);
+        }
+        let detail = format!(
+            "native available {} ({} after reservations of {}) < required {} for transfer {}; it was not signed",
+            available.0, native.asset_id, reserved.0, required.0, record.intent.intent_id
+        );
+        self.reconciler.open_insufficient_gas(DepositCase {
+            case_id: case_id.clone(),
+            kind: CaseKind::InsufficientGas,
+            severity: CaseSeverity::Warning,
+            chain_profile_id: wallet.chain_profile_id.clone(),
+            movement_id: None,
+            checkpoint_id: None,
+            workflow_id: None,
+            chain_wallet_id: Some(wallet.chain_wallet_id.clone()),
+            asset_id: Some(native.asset_id.clone()),
+            amount_base_units: Some(Amount(required.0 - available.0)),
+            detail: detail.clone(),
+            owner: "treasury-operations".into(),
+            state: CaseState::Open,
+            opened_at: now,
+        })?;
+        Err(OicError::resource_conflict(format!("insufficient native funds for network fees: {detail}; case {case_id}")))
+    }
+}
+
+/// The insufficient-gas case for one intent.
+fn gas_case_id(intent: &IntentId) -> CaseId {
+    CaseId::unchecked(format!("insufficient-gas-{intent}"))
 }

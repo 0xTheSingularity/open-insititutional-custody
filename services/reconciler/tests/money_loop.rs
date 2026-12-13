@@ -1000,6 +1000,19 @@ fn solana_zero_gas_token_deposit_funding_sweep_restart_and_accounting() {
         0,
         "a shortage must not consume an attempt or create an intent"
     );
+    let gas_case = |r: &Reconciler| {
+        r.export()
+            .unwrap()
+            .cases
+            .into_values()
+            .filter(|c| c.kind == CaseKind::InsufficientGas && c.workflow_id.as_ref() == Some(&w.workflow_id))
+            .collect::<Vec<_>>()
+    };
+    let opened = gas_case(&r);
+    assert_eq!(opened.len(), 1, "an unfunded fee payer opens one insufficient-gas case");
+    assert_eq!(opened[0].state, CaseState::Open);
+    assert_eq!(opened[0].chain_wallet_id.as_ref(), Some(&funding.wallet.chain_wallet_id));
+    assert!(opened[0].amount_base_units.is_some_and(|a| a.0 > 0), "the case records the shortfall");
     sim.airdrop(&funding.wallet.address.as_slice().try_into().unwrap(), SOL)
         .unwrap();
     sim.advance_slots(7).unwrap();
@@ -1029,6 +1042,9 @@ fn solana_zero_gas_token_deposit_funding_sweep_restart_and_accounting() {
         )
         .unwrap()
         .unwrap();
+    let resolved = gas_case(&r);
+    assert_eq!(resolved.len(), 1, "funding resolves the same case instead of opening another");
+    assert_ne!(resolved[0].state, CaseState::Open, "the case resolves once the child is created");
     drop(r);
     let r = reconciler(Arc::new(OperationsStore::open(&path).unwrap()));
     assert_eq!(

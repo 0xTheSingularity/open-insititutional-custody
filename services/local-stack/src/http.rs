@@ -66,6 +66,8 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
         .route("/local/v1/halt", post(halt))
         .route("/local/v1/halt/lift", post(lift_halt))
+        .route("/local/v1/signers/{participant}/halt", post(halt_signer))
+        .route("/local/v1/signers/{participant}/resume", post(resume_signer))
         .route("/local/v1/users/{root}/wallet", post(crate::users::enroll_wallet))
         .with_state(stack.clone());
     oic_service_api::router(stack.api.clone())
@@ -129,6 +131,39 @@ async fn control(
     .await
     .map_err(io)??;
     Ok(Json(result))
+}
+
+/// `POST /local/v1/signers/{participant}/halt` with `{"reason":...}` and the
+/// operator bearer, standing in for that signer's domain operator: a
+/// DEVELOPMENT domain-local halt (see `signers.rs`). It is not a freeze.
+async fn halt_signer(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(participant): Path<String>,
+    b: Result<Json<Reason>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::SignerStatus>, HttpError> {
+    domain_halt(s, &h, participant, true, body(b)?.reason).await
+}
+
+/// `POST /local/v1/signers/{participant}/resume`: as `halt_signer`, resuming.
+async fn resume_signer(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(participant): Path<String>,
+    b: Result<Json<Reason>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::SignerStatus>, HttpError> {
+    domain_halt(s, &h, participant, false, body(b)?.reason).await
+}
+
+async fn domain_halt(s: Arc<Stack>, h: &HeaderMap, participant: String, halted: bool, reason: String) -> Result<Json<oic_service_api::SignerStatus>, HttpError> {
+    if oic_canonical_encoding::sha256(bearer(h)?.as_bytes()) != s.operator_hash {
+        return Err(HttpError(StatusCode::FORBIDDEN, OicError::scope("the signer's domain operator credential is required")));
+    }
+    let participant = ParticipantId::new(participant).ok_or_else(|| OicError::invalid_request("participant id"))?;
+    let status = tokio::task::spawn_blocking(move || s.signers.set_halt(&participant, halted, "local-operator", &reason, s.api.clock.now()))
+        .await
+        .map_err(io)??;
+    Ok(Json(status))
 }
 
 // ---------------------------------------------------------------------------

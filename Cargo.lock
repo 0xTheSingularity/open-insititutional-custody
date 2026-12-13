@@ -5290,6 +5290,7 @@ dependencies = [
  "oic-signer",
  "oic-webauthn",
  "p256 0.13.2",
+ "parking_lot",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",

@@ -100,6 +100,9 @@ pub enum ConfigurationChange {
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
     Asset { asset: Asset, enrollment: MaterialEnrollment },
+    /// Enrollment or revocation of a governed API credential (see
+    /// `credentials.rs`); administrators sign the change's hash.
+    ApiCredential { change: ApiCredentialChange },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -227,7 +230,7 @@ fn destination_record_id(id: &DestinationId, version: u32) -> String {
     format!("{id}#{version:010}")
 }
 
-fn proposal_id_for(hash: &Hash32) -> String {
+pub(crate) fn proposal_id_for(hash: &Hash32) -> String {
     format!("cfg-{}", &hash.to_hex()[..32])
 }
 
@@ -289,13 +292,28 @@ impl<S: AuthorityStore> Api<S> {
     /// the first `threshold` participants of an API-enrolled key. For a
     /// super wallet user key (`POST /v1/users`) the user party
     /// `sw-user:<root>` follows the validators, so a newly enrolled user
-    /// signs without a catalog entry.
+    /// signs without a catalog entry. A participant its domain halted
+    /// ([`SignerDomains`]) is replaced by the next running one in key order,
+    /// so losing a permitted participant only reduces availability; fewer
+    /// running than the threshold is `NodeHalted`, before anything is
+    /// reserved.
     /// Verify: cargo test -p oic-service-api --test http_flow user_key
     pub(crate) fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
+        let halted = self.halted_participants()?;
         if let Some(p) = self.catalog.participants.get(&key.key_id) {
-            return Ok(p.clone());
+            if !p.iter().any(|p| halted.contains(p)) {
+                return Ok(p.clone());
+            }
         }
-        let mut participants: Vec<ParticipantId> = key.participants.iter().take(usize::from(key.threshold)).cloned().collect();
+        let running: Vec<ParticipantId> = key.participants.iter().filter(|p| !halted.contains(*p)).cloned().collect();
+        if running.len() < usize::from(key.threshold) {
+            let stopped: Vec<String> = key.participants.iter().filter(|p| halted.contains(*p)).map(|p| p.to_string()).collect();
+            return Err(OicError::new(
+                ErrorCode::NodeHalted,
+                format!("key {} needs {} signers but its domains halted {}", key.key_id, key.threshold, stopped.join(", ")),
+            ));
+        }
+        let mut participants: Vec<ParticipantId> = running.into_iter().take(usize::from(key.threshold)).collect();
         if oic_crypto_provider::user_key_network(key).is_some() {
             participants.push(oic_crypto_provider::user_participant_id(&oic_crypto_provider::UserKeyId::parse(&key.key_id)?.root_id));
         }
@@ -564,7 +582,7 @@ impl<S: AuthorityStore> Api<S> {
     /// Vaults whose access governs a proposal; `None` means institution-wide.
     fn proposal_vaults(&self, change: &ConfigurationChange) -> OicResult<Option<Vec<VaultId>>> {
         Ok(match change {
-            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } => None,
+            ConfigurationChange::Destination { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::ApprovalCredential { .. } | ConfigurationChange::Asset { .. } | ConfigurationChange::ApiCredential { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -752,6 +770,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
+            ConfigurationChange::ApiCredential { change } => return self.apply_api_credential(proposal, change, now),
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();

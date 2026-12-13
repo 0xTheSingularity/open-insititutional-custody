@@ -673,7 +673,12 @@ export function collectCases(
         ? ["Inspect the checkpoint and journal.", "Follow the authorized correction procedure; there is no Mark balanced."]
         : c.kind === "workflow_exhausted"
           ? ["Inspect the workflow and its child intents.", "Fix the underlying cause or propose a configuration change; resuming cannot raise the ceiling."]
-          : ["Inspect the movement evidence.", "Keep the funds out of available balance until resolved under administrative authority."],
+          : c.kind === "insufficient_gas"
+            ? [
+                "Fund the wallet's native asset by at least the shortfall through an ordinary approved transfer (or the fee-funding workflow).",
+                "Submit the same transfer again once the funding finalizes; the case resolves itself. Nothing was signed, so there is nothing to cancel on chain.",
+              ]
+            : ["Inspect the movement evidence.", "Keep the funds out of available balance until resolved under administrative authority."],
     backend_owner: c.owner || null,
     intent_id: null,
     operation_family_id: null,
