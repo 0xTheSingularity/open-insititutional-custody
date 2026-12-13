@@ -307,6 +307,14 @@ test("cases: an insufficient-gas case names the exact shortfall to fund", () => 
   assert.equal(c.kind, "insufficient_gas");
   assert.ok(c.safe_actions[0].includes("at least 1239767 base units of native-evm"), c.safe_actions[0]);
   assert.ok(c.safe_actions[0].includes("wallet wallet-evm"));
+  assert.equal(c.signature_may_exist, false);
+  assert.ok(c.safe_actions[1].includes("Nothing was signed"));
+  // A refused fee bump: the earlier candidate is signed and still live.
+  const bump = { intent: { intent_id: "i1" }, built: { candidate: { operation_family_id: "fam-1" } }, dispatch: "ready", superseded: [{}] };
+  const [b] = collectCases(readExport(exportFixture({ cases: { [gas.case_id]: gas } })), [bump as never], {}, defaultFreshness, 1000);
+  assert.equal(b.signature_may_exist, true);
+  assert.ok(!b.safe_actions[1].includes("Nothing was signed"), b.safe_actions[1]);
+  assert.ok(b.safe_actions[1].includes("1 earlier signed candidate is still live"), b.safe_actions[1]);
 });
 
 test("cases: an uncertain operation opens a case that says a signature may exist", () => {

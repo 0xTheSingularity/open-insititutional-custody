@@ -644,6 +644,14 @@ export function collectCases(
   policy: FreshnessPolicy,
   now: number,
 ): CaseView[] {
+  // The API names an insufficient-gas case after its intent. A fee
+  // replacement refused for funds still has signed earlier candidates on
+  // the network; only the replacement itself was not signed.
+  const bumpOf = (c: OperationsExport["cases"][number]) => {
+    if (c.kind !== "insufficient_gas" || !c.case_id.startsWith("insufficient-gas-")) return 0;
+    const intent = c.case_id.slice("insufficient-gas-".length);
+    return records.find((r) => r.intent.intent_id === intent)?.superseded?.length ?? 0;
+  };
   const cases: CaseView[] = exported.cases.map((c) => ({
     ref: `case:${c.case_id}`,
     kind: c.kind,
@@ -659,7 +667,7 @@ export function collectCases(
     ]
       .filter(Boolean)
       .join(" · "),
-    signature_may_exist: false,
+    signature_may_exist: bumpOf(c) > 0,
     evidence: [
       { label: `Reconciler case ${c.case_id}`, at: c.opened_at },
       ...(c.movement_id
@@ -678,7 +686,9 @@ export function collectCases(
                 c.amount_base_units && c.asset_id
                   ? `Fund ${c.chain_wallet_id ? `wallet ${c.chain_wallet_id}` : "the wallet"} with at least ${c.amount_base_units} base units of ${c.asset_id} (the shortfall) through an ordinary approved transfer (or the fee-funding workflow).`
                   : "Fund the wallet's native asset by at least the shortfall in the detail above through an ordinary approved transfer (or the fee-funding workflow).",
-                "Submit the same transfer again once the funding finalizes; the case resolves itself. Nothing was signed, so there is nothing to cancel on chain.",
+                bumpOf(c) > 0
+                  ? `Submit the fee replacement again once the funding finalizes; the case resolves itself. Only the replacement was not signed: ${bumpOf(c)} earlier signed ${bumpOf(c) === 1 ? "candidate is" : "candidates are"} still live and may execute, so do not treat this as an unsigned payment or create a new one.`
+                  : "Submit the same transfer again once the funding finalizes; the case resolves itself. Nothing was signed, so there is nothing to cancel on chain.",
               ]
             : ["Inspect the movement evidence.", "Keep the funds out of available balance until resolved under administrative authority."],
     backend_owner: c.owner || null,
