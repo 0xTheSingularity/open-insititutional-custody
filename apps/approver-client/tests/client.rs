@@ -18,8 +18,8 @@ use oic_domain_types::*;
 use oic_replicated_authority::AuthorityBlock;
 
 #[test]
-fn native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_both_chains() {
-    for chain in [Chain::Evm, Chain::Solana] {
+fn native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_every_chain() {
+    for chain in [Chain::Evm, Chain::Solana, Chain::Bitcoin, Chain::Xrpl] {
         let mut scenario = Scenario::new(chain);
         let mut client = scenario.client();
         let prepared = client
@@ -44,6 +44,28 @@ fn native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_both_
                 prepared.display.recipient_address_display,
                 "EUzYVniKtgNNgFweMtRA9vciTWtE8MDTRfh6ai6VvXoU"
             ),
+            // The simulator profile is regtest-like: `bcrt1q…` for the
+            // P2WPKH script, and it parses back to exactly that script.
+            Chain::Bitcoin => {
+                let shown = &prepared.display.recipient_address_display;
+                assert!(shown.starts_with("bcrt1q"), "{shown}");
+                assert_eq!(
+                    oic_adapter_bitcoin::address::address_to_script(
+                        shown,
+                        oic_adapter_bitcoin::address::AddressNetwork::Regtest
+                    )
+                    .unwrap(),
+                    d2::bitcoin_destination_script()
+                );
+            }
+            Chain::Xrpl => {
+                let shown = &prepared.display.recipient_address_display;
+                assert!(shown.starts_with('r'), "{shown}");
+                assert_eq!(
+                    oic_adapter_xrpl::address::decode_classic(shown).unwrap(),
+                    d2::xrpl_destination_account()
+                );
+            }
         }
         assert!(!client.confirmed(d2::now()).unwrap());
         let assertion = Assertion::new(prepared.challenge, ORIGIN, "localhost", 5, "webauthn.get");

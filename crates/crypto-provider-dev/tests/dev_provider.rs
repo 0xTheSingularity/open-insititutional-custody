@@ -147,6 +147,44 @@ fn secp256k1_sign_verify_and_evm_recovery() {
     assert!(p.verify_result(&res.descriptor.public_key, &other, &sig).is_err());
 }
 
+/// Bitcoin P2WPKH: the key, its sessions and its signatures carry
+/// `EcdsaSecp256k1Sha256dPrehashed`, the 64-byte `r || s` (Bitcoin has no
+/// recovery id) verifies under
+/// k256 over the 32-byte sighash, and an EVM-scheme provider, payload or
+/// signature is refused for it.
+#[test]
+fn secp256k1_sha256d_key_signs_bitcoin_digests_under_its_own_scheme() {
+    use k256::ecdsa::signature::hazmat::PrehashVerifier;
+    const BTC: SchemeId = SchemeId::EcdsaSecp256k1Sha256dPrehashed;
+    const EVM: SchemeId = SchemeId::EcdsaSecp256k1Keccak256Prehashed;
+    let (p, res) = setup(BTC, 21);
+    assert_eq!(res.descriptor.scheme, BTC);
+    assert_eq!(res.descriptor.public_key.scheme, BTC);
+    assert_eq!(p.capabilities().message_convention, MessageConvention::Prehashed32);
+    let ledger = InMemoryLedger::new();
+    let sighash = sha256(&sha256(b"bip143 preimage").0);
+    let sig = sign(&p, &ledger, 1, BTC, &sighash.0).unwrap();
+    assert_eq!(sig.scheme, BTC);
+    assert_eq!((sig.bytes.len(), signature_len(BTC)), (64, 64));
+    let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(res.descriptor.public_key.bytes.as_slice()).unwrap();
+    let ecdsa = k256::ecdsa::Signature::from_slice(sig.bytes.as_slice()).unwrap();
+    vk.verify_prehash(&sighash.0, &ecdsa).unwrap();
+    assert!(ecdsa.normalize_s().is_none(), "low-s, as BIP-146 requires");
+    p.verify_result(&res.descriptor.public_key, &payload(BTC, &sighash.0), &sig).unwrap();
+    let mut with_recid = sig.clone();
+    with_recid.bytes.0.push(0);
+    assert_eq!(p.verify_result(&res.descriptor.public_key, &payload(BTC, &sighash.0), &with_recid).unwrap_err().code, ErrorCode::InvalidSignature);
+
+    let as_evm = SignatureBytes { scheme: EVM, bytes: sig.bytes.clone() };
+    assert_eq!(p.verify_result(&res.descriptor.public_key, &payload(BTC, &sighash.0), &as_evm).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(
+        p.start_signing_session(&sid(2), &KeyId::unchecked("key-1"), &payload(EVM, &sighash.0), &[me()], &ledger, Epoch(1)).unwrap_err().code,
+        ErrorCode::UnsupportedCapability
+    );
+    let evm = provider(EVM, 22);
+    assert_eq!(evm.load_share(&res.descriptor, &me(), &res.sealed_shares[0].1).unwrap_err().code, ErrorCode::UnsupportedCapability);
+}
+
 #[test]
 fn secp256k1_rejects_non_digest_payload_and_high_s() {
     let (p, res) = setup(SchemeId::EcdsaSecp256k1Keccak256Prehashed, 8);

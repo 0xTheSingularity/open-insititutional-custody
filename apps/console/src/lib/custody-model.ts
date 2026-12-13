@@ -18,7 +18,9 @@ import {
 } from "./freshness";
 
 /** The chain family a catalog profile, wallet balance or status row is on. */
-export type ChainFamily = "evm" | "solana" | "bitcoin";
+export type ChainFamily = "evm" | "solana" | "bitcoin" | "xrpl";
+/** Every chain family a catalog or status may name. */
+export const chainFamilies: readonly string[] = ["evm", "solana", "bitcoin", "xrpl"];
 /** Environments the local stack provisions; each matches `network`. */
 export const environments = ["dev", "testnet", "mainnet"] as const;
 /** Chain identity of an asset, as the custody API serializes `AssetKind`:
@@ -746,7 +748,7 @@ export function readCatalog(value: unknown): LocalCatalog {
       "display_name",
       "network_binding",
     ]);
-    require(["evm", "solana", "bitcoin"].includes(String(p.adapter_id)));
+    require(chainFamilies.includes(String(p.adapter_id)));
   });
   policy(v.policy);
   Object.values(object(v.backend_limits)).forEach(text);
@@ -815,7 +817,7 @@ export function readStatus(value: unknown): LocalStatus {
   const v = object(value);
   list(v.balances).forEach((balance) => {
     const b = object(balance);
-    require(["evm", "solana", "bitcoin"].includes(String(b.chain)));
+    require(chainFamilies.includes(String(b.chain)));
     state(b.head);
     for (const key of ["error", "holdings_error"] as const)
       require(b[key] === undefined || b[key] === null || typeof b[key] === "string");

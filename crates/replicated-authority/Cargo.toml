@@ -37,6 +37,9 @@ serde.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+oic-adapter-bitcoin.workspace = true
+oic-adapter-xrpl.workspace = true
+oic-chain-simulator.workspace = true
 oic-service-builder.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true

@@ -17,8 +17,10 @@ oic-policy-kernel.workspace = true
 oic-authorization-state.workspace = true
 oic-approval-verifier.workspace = true
 oic-adapter-api.workspace = true
+oic-adapter-bitcoin.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true
+oic-adapter-xrpl.workspace = true
 oic-membership.workspace = true
 oic-webauthn.workspace = true
 oic-replicated-authority = { path = "../../crates/replicated-authority", default-features = false }
@@ -42,6 +44,7 @@ sha2.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+oic-chain-simulator.workspace = true
 oic-service-builder.workspace = true
 oic-crypto-provider.workspace = true
 oic-crypto-provider-dev.workspace = true

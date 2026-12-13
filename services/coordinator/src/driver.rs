@@ -362,7 +362,7 @@ impl BackendDriver for DevSingleKeyDriver {
     }
 
     fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
-        if key.backend_id != self.backend_id() || !matches!(key.scheme, SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure) {
+        if key.backend_id != self.backend_id() || !(key.scheme == SchemeId::Ed25519Pure || oic_crypto_provider_dev::SECP256K1_SCHEMES.contains(&key.scheme)) {
             return Err(OicError::unsupported("dev single-key driver requires a secp256k1 or Ed25519 key of the dev-single-key backend"));
         }
         distinct_members(key, participants)?;
@@ -418,9 +418,11 @@ impl BackendDriver for DevSingleKeyDriver {
 /// (round 6, the partial signature, never travels through the coordinator),
 /// and addressed as its round requires; they route broadcasts to every
 /// other participant and point-to-point messages to their recipient.
-/// [`BackendDriver::round2`] adds nothing. The coordinator test
-/// `evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair` runs it for EVM
-/// and `cosmos_cggmp24_2_of_3_end_to_end_for_every_signing_pair` for Cosmos.
+/// [`BackendDriver::round2`] adds nothing. The coordinator tests
+/// `evm_cggmp24_2_of_3_end_to_end_for_every_signing_pair`,
+/// `bitcoin_p2wpkh_cggmp24_2_of_3_end_to_end_for_every_signing_pair` and
+/// `cosmos_cggmp24_2_of_3_end_to_end_for_every_signing_pair` run it for EVM,
+/// Bitcoin and Cosmos.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cggmp24Secp256k1Driver;
 
@@ -610,8 +612,8 @@ impl BackendDriver for Cggmp24Secp256k1UserDriver {
 /// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
 /// any scheme in `oic_crypto_provider_cggmp24_secp256k1::SCHEMES` (EVM,
 /// Bitcoin P2WPKH, Cosmos) on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
-/// `EcdsaSecp256k1Keccak256Prehashed` or `Ed25519Pure` on `dev-single-key`
-/// → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
+/// `Ed25519Pure` or a scheme in `oic_crypto_provider_dev::SECP256K1_SCHEMES`
+/// (EVM, Bitcoin P2WPKH) on `dev-single-key` → [`DevSingleKeyDriver`]. Anything else is `UnsupportedCapability`.
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     if user_key_network(key).is_some() {
         return match (key.scheme, key.backend_id.as_str()) {
@@ -623,7 +625,7 @@ pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     match (key.scheme, key.backend_id.as_str()) {
         (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
         (scheme, cggmp24_backend::BACKEND_ID) if cggmp24_backend::SCHEMES.contains(&scheme) => Ok(Arc::new(Cggmp24Secp256k1Driver)),
-        (SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure, oic_crypto_provider_dev::BACKEND_ID) => Ok(Arc::new(DevSingleKeyDriver)),
+        (scheme, oic_crypto_provider_dev::BACKEND_ID) if scheme == SchemeId::Ed25519Pure || oic_crypto_provider_dev::SECP256K1_SCHEMES.contains(&scheme) => Ok(Arc::new(DevSingleKeyDriver)),
         (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for scheme {scheme:?} on backend `{backend}`"))),
     }
 }

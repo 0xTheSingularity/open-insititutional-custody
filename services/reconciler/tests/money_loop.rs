@@ -185,12 +185,16 @@ fn evm_receive_authorize_send_restart_backfill_and_reconcile_actual_fees() {
         )
         .unwrap();
     let tx = issue(&world, c, &pol, &intent, &r, &broadcaster, vec![pid(1)]);
+    // A pending enrollment proposal for the same address (inactive until
+    // activated) never takes the reservation from the active wallet.
+    let proposal = ChainWallet { chain_wallet_id: ChainWalletId::unchecked("proposed-same-address"), active: false, ..c.wallet.clone() };
     let reservations = outstanding_reservations(
         world.authority.store().as_ref(),
-        std::slice::from_ref(&c.wallet),
+        &[proposal.clone(), c.wallet.clone()],
         &BTreeMap::from([(c.profile.network_id.clone(), native.asset_id.clone())]),
     )
     .unwrap();
+    assert!(!reservations.keys().any(|(w, _)| w == &proposal.chain_wallet_id));
     assert_eq!(
         reservations[&(c.wallet.chain_wallet_id.clone(), c.asset.asset_id.clone())],
         Amount(1_234_567)

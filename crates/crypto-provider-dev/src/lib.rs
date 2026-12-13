@@ -7,8 +7,10 @@
 //! ## Security claim it makes
 //!
 //! * Signatures are genuine: secp256k1 ECDSA over a caller-supplied 32-byte
-//!   digest via `k256` (65 bytes `r ‖ s ‖ recid`, low-s enforced; scheme
-//!   `EcdsaSecp256k1Keccak256Prehashed`) or pure Ed25519 (RFC 8032) over the
+//!   digest via `k256` (low-s enforced; 65 bytes `r ‖ s ‖ recid` for
+//!   scheme `EcdsaSecp256k1Keccak256Prehashed` (EVM), 64 bytes `r ‖ s` for
+//!   `EcdsaSecp256k1Sha256dPrehashed` (Bitcoin P2WPKH, which carries no
+//!   recovery id; the adapter computes the BIP-143 digest)) or pure Ed25519 (RFC 8032) over the
 //!   full message via `ed25519-dalek` (64 bytes; scheme `Ed25519Pure`). They
 //!   verify under the chains' native verifiers unchanged.
 //! * The issuance boundary is exercised exactly as for a threshold backend:
@@ -74,6 +76,17 @@ use zeroize::Zeroizing;
 pub const BACKEND_ID: &str = "dev-single-key";
 /// `PeerMessage.protocol_version` for the single release round.
 pub const PROTOCOL_VERSION: &str = "oic-dev-single-key/1";
+/// The secp256k1 ECDSA schemes this provider signs: EVM
+/// (`EcdsaSecp256k1Keccak256Prehashed`) and Bitcoin P2WPKH
+/// (`EcdsaSecp256k1Sha256dPrehashed`). Both sign a 32-byte digest the
+/// chain adapter derived; the scheme tags the key and its signatures.
+pub const SECP256K1_SCHEMES: [SchemeId; 2] = [SchemeId::EcdsaSecp256k1Keccak256Prehashed, SchemeId::EcdsaSecp256k1Sha256dPrehashed];
+/// Length of this provider's secp256k1 signature for `scheme`: 65 bytes
+/// `r ‖ s ‖ recid` for EVM, 64 bytes `r ‖ s` for Bitcoin, whose witness
+/// carries no recovery id.
+pub fn signature_len(scheme: SchemeId) -> usize {
+    if scheme == SchemeId::EcdsaSecp256k1Keccak256Prehashed { 65 } else { 64 }
+}
 /// Pinned upstream crate versions (as resolved in the workspace `Cargo.lock`).
 pub const PINNED_VERSIONS: &str = "k256=0.13.4;ed25519-dalek=2.2.0;chacha20poly1305=0.10.1";
 /// `BackendDescriptor.security_note`; operator tooling must show it.
@@ -83,7 +96,8 @@ compromise of this instance or its sealing key is compromise of the key. Use onl
 /// Decrypted signing key, held in memory only. Both inner key types wipe
 /// their secret scalar on drop.
 enum Secret {
-    Secp256k1(EcdsaSigningKey),
+    /// The key and its scheme: one of [`SECP256K1_SCHEMES`].
+    Secp256k1(EcdsaSigningKey, SchemeId),
     Ed25519(ed25519_dalek::SigningKey),
 }
 
@@ -119,7 +133,7 @@ pub struct DevSingleKeyProvider {
 }
 
 impl DevSingleKeyProvider {
-    /// Create a provider for `scheme` (`EcdsaSecp256k1Keccak256Prehashed` or
+    /// Create a provider for `scheme` (one of [`SECP256K1_SCHEMES`] or
     /// `Ed25519Pure`) with a 32-byte share-sealing key and an injectable RNG
     /// (used for key generation and sealing nonces).
     pub fn new(scheme: SchemeId, sealing_key: [u8; 32], rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
@@ -137,7 +151,8 @@ impl DevSingleKeyProvider {
 
     fn build(scheme: SchemeId, sealing: SealingKey, rng: Box<dyn CryptoRngCore + Send>) -> OicResult<Self> {
         match scheme {
-            SchemeId::EcdsaSecp256k1Keccak256Prehashed | SchemeId::Ed25519Pure => {}
+            SchemeId::Ed25519Pure => {}
+            s if SECP256K1_SCHEMES.contains(&s) => {}
             other => return Err(OicError::unsupported(format!("{BACKEND_ID} does not support scheme {other:?}"))),
         }
         Ok(DevSingleKeyProvider {
@@ -172,7 +187,7 @@ impl DevSingleKeyProvider {
     }
 
     fn check_message_shape(&self, payload: &NativeSigningPayload) -> OicResult<()> {
-        if self.scheme == SchemeId::EcdsaSecp256k1Keccak256Prehashed && payload.message_or_digest.len() != 32 {
+        if SECP256K1_SCHEMES.contains(&self.scheme) && payload.message_or_digest.len() != 32 {
             return Err(OicError::invalid_request("prehashed secp256k1 payload must be exactly a 32-byte digest"));
         }
         Ok(())
@@ -187,8 +202,8 @@ impl DevSingleKeyProvider {
 
 fn public_key_of(secret: &Secret) -> PublicKey {
     match secret {
-        Secret::Secp256k1(sk) => PublicKey {
-            scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
+        Secret::Secp256k1(sk, scheme) => PublicKey {
+            scheme: *scheme,
             bytes: Bytes(sk.verifying_key().to_encoded_point(true).as_bytes().to_vec()),
         },
         Secret::Ed25519(sk) => PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(sk.verifying_key().to_bytes().to_vec()) },
@@ -197,7 +212,7 @@ fn public_key_of(secret: &Secret) -> PublicKey {
 
 fn secret_bytes(secret: &Secret) -> Zeroizing<[u8; 32]> {
     match secret {
-        Secret::Secp256k1(sk) => Zeroizing::new(sk.to_bytes().into()),
+        Secret::Secp256k1(sk, _) => Zeroizing::new(sk.to_bytes().into()),
         Secret::Ed25519(sk) => Zeroizing::new(sk.to_bytes()),
     }
 }
@@ -206,26 +221,29 @@ fn secret_from_bytes(scheme: SchemeId, bytes: &[u8]) -> OicResult<Secret> {
     let arr: Zeroizing<[u8; 32]> =
         Zeroizing::new(bytes.try_into().map_err(|_| OicError::invalid_request("unsealed share has the wrong length"))?);
     match scheme {
-        SchemeId::EcdsaSecp256k1Keccak256Prehashed => EcdsaSigningKey::from_bytes((&*arr).into())
-            .map(Secret::Secp256k1)
+        s if SECP256K1_SCHEMES.contains(&s) => EcdsaSigningKey::from_bytes((&*arr).into())
+            .map(|k| Secret::Secp256k1(k, s))
             .map_err(|_| OicError::invalid_request("unsealed share is not a valid secp256k1 scalar")),
         SchemeId::Ed25519Pure => Ok(Secret::Ed25519(ed25519_dalek::SigningKey::from_bytes(&arr))),
         other => Err(OicError::unsupported(format!("scheme {other:?}"))),
     }
 }
 
-/// Sign; for ECDSA returns `r ‖ s ‖ recid` with `s` normalized to the low half.
+/// Sign; for ECDSA returns `r ‖ s ‖ recid` with `s` normalized to the low
+/// half, without `recid` for Bitcoin ([`signature_len`]).
 fn sign_with(secret: &Secret, message: &[u8]) -> OicResult<SignatureBytes> {
     match secret {
-        Secret::Secp256k1(sk) => {
+        Secret::Secp256k1(sk, scheme) => {
             let (sig, recid) = sk.sign_prehash_recoverable(message).map_err(|_| OicError::internal("ECDSA signing failed"))?;
             let (sig, recid) = match sig.normalize_s() {
                 Some(low) => (low, RecoveryId::new(!recid.is_y_odd(), recid.is_x_reduced())),
                 None => (sig, recid),
             };
             let mut b = sig.to_bytes().to_vec();
-            b.push(recid.to_byte());
-            Ok(SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(b) })
+            if signature_len(*scheme) == 65 {
+                b.push(recid.to_byte());
+            }
+            Ok(SignatureBytes { scheme: *scheme, bytes: Bytes(b) })
         }
         Secret::Ed25519(sk) => {
             use ed25519_dalek::Signer;
@@ -240,10 +258,11 @@ fn verify_native(public_key: &PublicKey, message: &[u8], signature: &SignatureBy
         return Err(OicError::invalid_signature("signature scheme does not match public key scheme"));
     }
     match public_key.scheme {
-        SchemeId::EcdsaSecp256k1Keccak256Prehashed => {
+        s if SECP256K1_SCHEMES.contains(&s) => {
             let b = signature.bytes.as_slice();
-            if b.len() != 65 {
-                return Err(OicError::invalid_signature("secp256k1 signature must be 65 bytes r||s||recid"));
+            let want = signature_len(s);
+            if b.len() != want {
+                return Err(OicError::invalid_signature(format!("{s:?} signature must be {want} bytes")));
             }
             if message.len() != 32 {
                 return Err(OicError::invalid_request("prehashed secp256k1 message must be 32 bytes"));
@@ -252,13 +271,16 @@ fn verify_native(public_key: &PublicKey, message: &[u8], signature: &SignatureBy
             if sig.normalize_s().is_some() {
                 return Err(OicError::invalid_signature("high-s signature rejected"));
             }
-            let recid = RecoveryId::from_byte(b[64])
-                .filter(|r| r.to_byte() <= 1)
-                .ok_or_else(|| OicError::invalid_signature("recovery id must be 0 or 1"))?;
             let vk = EcdsaVerifyingKey::from_sec1_bytes(public_key.bytes.as_slice())
                 .map_err(|_| OicError::invalid_request("public key is not a valid secp256k1 point"))?;
             use k256::ecdsa::signature::hazmat::PrehashVerifier;
             vk.verify_prehash(message, &sig).map_err(|_| OicError::invalid_signature("ECDSA verification failed"))?;
+            if want == 64 {
+                return Ok(());
+            }
+            let recid = RecoveryId::from_byte(b[64])
+                .filter(|r| r.to_byte() <= 1)
+                .ok_or_else(|| OicError::invalid_signature("recovery id must be 0 or 1"))?;
             let recovered = EcdsaVerifyingKey::recover_from_prehash(message, &sig, recid)
                 .map_err(|_| OicError::invalid_signature("public key recovery failed"))?;
             if recovered != vk {
@@ -305,7 +327,7 @@ impl CryptoProvider for DevSingleKeyProvider {
         let mut guard = self.rng.lock();
         let mut rng: &mut (dyn CryptoRngCore + Send) = &mut **guard;
         let secret = match self.scheme {
-            SchemeId::EcdsaSecp256k1Keccak256Prehashed => Secret::Secp256k1(EcdsaSigningKey::random(&mut rng)),
+            s if SECP256K1_SCHEMES.contains(&s) => Secret::Secp256k1(EcdsaSigningKey::random(&mut rng), s),
             _ => Secret::Ed25519(ed25519_dalek::SigningKey::generate(&mut rng)),
         };
         let raw = secret_bytes(&secret);

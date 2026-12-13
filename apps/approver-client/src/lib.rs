@@ -43,8 +43,9 @@
 //! # Tests that show it
 //!
 //! `tests/client.rs` (`cargo test -p oic-approver-client --test client`):
-//! `native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_both_chains`
-//! is the whole flow on EVM and Solana; the other tests cover each refusal.
+//! `native_operation_and_browser_grant_are_confirmed_only_after_ordering_on_every_chain`
+//! is the whole flow on EVM, Solana, Bitcoin and XRPL; the other tests cover
+//! each refusal.
 //! `tests/browser.mjs` drives the WASM build in Chromium with a virtual
 //! authenticator.
 
@@ -122,8 +123,9 @@ pub struct Provision {
     /// Installed vaults, wallets, keys, assets, destinations, and chain
     /// profiles; a package must use objects from it.
     pub registry: Registry,
-    /// Approved verifier build hash per adapter. Only the EVM and Solana
-    /// adapters compiled into this crate can be named, and each must match.
+    /// Approved verifier build hash per adapter. Only the EVM, Solana,
+    /// Bitcoin and XRPL adapters compiled into this crate can be named, and
+    /// each must match.
     pub adapter_builds: BTreeMap<AdapterId, Hash32>,
     /// Admin-signed fixed consensus committee.
     pub roster: SignedRoster,
@@ -297,6 +299,14 @@ impl Client {
             (
                 AdapterId::unchecked(oic_adapter_solana::ADAPTER_ID),
                 Arc::new(oic_adapter_solana::SolanaAdapter) as Arc<dyn ChainAdapter>,
+            ),
+            (
+                AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+                Arc::new(oic_adapter_bitcoin::BitcoinAdapter) as Arc<dyn ChainAdapter>,
+            ),
+            (
+                AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+                Arc::new(oic_adapter_xrpl::XrplAdapter) as Arc<dyn ChainAdapter>,
             ),
         ]);
         adapters.retain(|id, _| provision.adapter_builds.contains_key(id));

@@ -1,5 +1,5 @@
 //! End-to-end test: run the real `oic` binary's `demo` subcommand and assert the
-//! full custody flow ran — both chains settled, the theft was blocked, and a
+//! full custody flow ran — all four chains settled, the theft was blocked, and a
 //! non-empty signed audit journal was produced.
 //!
 //! Run with `cargo test -p oic-cli --test demo`. Each test spawns the binary
@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-/// `oic demo` exits 0 and prints both settlement sections, THEFT BLOCKED,
+/// `oic demo` exits 0 and prints every settlement section, THEFT BLOCKED,
 /// and an audit journal line with at least one entry.
 #[test]
 fn oic_demo_runs_full_flow_and_blocks_theft() {
@@ -26,23 +26,17 @@ fn oic_demo_runs_full_flow_and_blocks_theft() {
         output.status.code()
     );
 
-    // Both chains settled.
-    assert!(
-        stdout.contains("[1/2] EVM transfer"),
-        "missing EVM settlement section:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("EVM SETTLED"),
-        "EVM did not settle:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("[2/2] Solana transfer"),
-        "missing Solana settlement section:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("Solana SETTLED"),
-        "Solana did not settle:\n{stdout}"
-    );
+    // Every chain settled.
+    for (n, chain) in ["EVM", "Solana", "Bitcoin", "XRPL"].into_iter().enumerate() {
+        assert!(
+            stdout.contains(&format!("[{}/4] {chain} transfer", n + 1)),
+            "missing {chain} settlement section:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("{chain} SETTLED")),
+            "{chain} did not settle:\n{stdout}"
+        );
+    }
 
     // The headline whoa.
     assert!(
@@ -88,6 +82,8 @@ fn oic_demo_check_reports_each_assertion_and_passes() {
         "PASS  dev-only guard",
         "PASS  EVM transfer settled",
         "PASS  Solana transfer settled",
+        "PASS  Bitcoin transfer settled",
+        "PASS  XRPL transfer settled",
         "PASS  theft blocked",
         "PASS  audit export verified",
     ] {

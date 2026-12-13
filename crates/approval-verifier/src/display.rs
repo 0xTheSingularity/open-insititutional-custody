@@ -186,13 +186,40 @@ pub fn format_amount(base_units: u128, decimals: u8) -> String {
     }
 }
 
+/// Human form of a chain-native address on `profile`'s network: as
+/// [`format_native_address`], except that a Bitcoin scriptPubKey becomes
+/// its payment address for the profile's network (`bc1…` on
+/// `bitcoin-mainnet`, `tb1…` on `bitcoin-signet` and `bitcoin-testnet4`,
+/// `bcrt1…` on `bitcoin-regtest` and the `bitcoin-devsim` simulator).
+///
+/// A script with no standard address is `UnverifiableTransaction`; a
+/// Bitcoin network not listed here is `UnsupportedCapability`.
+pub fn format_profile_address(profile: &oic_adapter_api::ChainProfile, bytes: &[u8]) -> OicResult<String> {
+    if profile.adapter_id.as_str() != oic_adapter_bitcoin::ADAPTER_ID {
+        return format_native_address(&profile.adapter_id, bytes);
+    }
+    use oic_adapter_bitcoin::address::{script_to_address, AddressNetwork};
+    let network = match profile.network_id.as_str() {
+        "bitcoin-mainnet" => AddressNetwork::Mainnet,
+        "bitcoin-signet" | "bitcoin-testnet4" => AddressNetwork::Testnet,
+        "bitcoin-regtest" | "bitcoin-devsim" => AddressNetwork::Regtest,
+        other => return Err(OicError::unsupported(format!("no Bitcoin address prefix for network `{other}`"))),
+    };
+    script_to_address(bytes, network).map_err(|e| OicError::unverifiable(format!("Bitcoin script has no payment address: {}", e.detail)))
+}
+
 /// Human form of a chain-native address for a pinned adapter: EIP-55 for
-/// `evm` (20 bytes), base58 for `solana` (32 bytes).
+/// `evm` (20 bytes), base58 for `solana` (32 bytes), the classic `r…`
+/// address for `xrpl` (20-byte AccountID, or 24 bytes with a destination
+/// tag shown as `?dt=<tag>`). Bitcoin needs its network: use
+/// [`format_profile_address`].
 ///
 /// A wrong length is `UnverifiableTransaction`; another adapter is
 /// `UnsupportedCapability`.
 pub fn format_native_address(adapter_id: &AdapterId, bytes: &[u8]) -> OicResult<String> {
     match adapter_id.as_str() {
+        oic_adapter_xrpl::ADAPTER_ID => oic_adapter_xrpl::address::destination_display(bytes)
+            .map_err(|_| OicError::unverifiable(format!("XRPL address must be 20 or 24 bytes, got {}", bytes.len()))),
         oic_adapter_evm::ADAPTER_ID => {
             let a: [u8; 20] = bytes.try_into().map_err(|_| OicError::unverifiable(format!("EVM address must be 20 bytes, got {}", bytes.len())))?;
             Ok(eip55(&a))
@@ -401,7 +428,32 @@ mod tests {
         assert_eq!(format_native_address(&sol, &[0u8; 32]).unwrap(), "11111111111111111111111111111111");
         assert_eq!(format_native_address(&evm, &[0u8; 32]).unwrap_err().code, ErrorCode::UnverifiableTransaction);
         assert_eq!(format_native_address(&sol, &[0u8; 20]).unwrap_err().code, ErrorCode::UnverifiableTransaction);
-        assert_eq!(format_native_address(&AdapterId::unchecked("xrpl"), &[0u8; 20]).unwrap_err().code, ErrorCode::UnsupportedCapability);
+        assert_eq!(format_native_address(&AdapterId::unchecked("cosmos"), &[0u8; 20]).unwrap_err().code, ErrorCode::UnsupportedCapability);
+
+        // XRPL: the classic address of the AccountID, with a destination tag.
+        // Genesis account rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh is AccountID b5f762798a53d543a014caf8b297cff8f2f937e8.
+        let xrpl = AdapterId::unchecked("xrpl");
+        let genesis = hex::decode("b5f762798a53d543a014caf8b297cff8f2f937e8").unwrap();
+        assert_eq!(format_native_address(&xrpl, &genesis).unwrap(), "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
+        let mut tagged = genesis.clone();
+        tagged.extend_from_slice(&12u32.to_be_bytes());
+        assert_eq!(format_native_address(&xrpl, &tagged).unwrap(), "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh?dt=12");
+        assert_eq!(format_native_address(&xrpl, &[0u8; 21]).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+
+        // Bitcoin: the profile's network picks the prefix (BIP-173 P2WPKH vector).
+        let script = hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
+        let btc = |network: &str| {
+            use oic_adapter_bitcoin::network::{chain_profile, BitcoinNetwork};
+            let mut profile = chain_profile(BitcoinNetwork::Regtest, &[oic_adapter_bitcoin::VERSION_PSBT_P2WPKH], false).unwrap();
+            profile.network_id = NetworkId::unchecked(network);
+            profile
+        };
+        assert_eq!(format_profile_address(&btc("bitcoin-mainnet"), &script).unwrap(), "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        assert_eq!(format_profile_address(&btc("bitcoin-signet"), &script).unwrap(), "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx");
+        assert!(format_profile_address(&btc("bitcoin-devsim"), &script).unwrap().starts_with("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7k"));
+        assert_eq!(format_profile_address(&btc("bitcoin-elsewhere"), &script).unwrap_err().code, ErrorCode::UnsupportedCapability);
+        assert_eq!(format_profile_address(&btc("bitcoin-mainnet"), &[0x6a, 0x01, 0x00]).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+        assert_eq!(format_native_address(&AdapterId::unchecked("bitcoin"), &script).unwrap_err().code, ErrorCode::UnsupportedCapability, "Bitcoin needs its network");
 
         assert_eq!(format_asset_identity(&AssetKind::Native).unwrap(), "native");
         assert_eq!(

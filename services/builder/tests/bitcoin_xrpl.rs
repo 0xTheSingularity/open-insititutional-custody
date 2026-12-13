@@ -1,8 +1,7 @@
 //! Builder end to end for the Bitcoin and XRPL adapters: simulator evidence
 //! source -> build -> evaluate, with the exact items each adapter reads,
-//! and the sources' refusals. No signer nodes: no signing backend
-//! implements Bitcoin's SHA-256d ECDSA scheme yet, and the XRPL path
-//! reuses the Ed25519 backends the Solana tests already exercise.
+//! and the sources' refusals. No signer nodes here: the coordinator tests
+//! sign Bitcoin with cggmp24 and XRPL with FROST Ed25519 end to end.
 
 mod common;
 

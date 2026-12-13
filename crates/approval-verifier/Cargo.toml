@@ -12,6 +12,8 @@ oic-policy-kernel = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 hex = { workspace = true }

@@ -392,7 +392,12 @@ fn bitcoin_sha256d_key_signs_and_stays_separate() {
     let shares: Vec<(ParticipantId, Bytes)> = run.shares.into_iter().collect();
     let sig = ps[1].aggregate(&sid("btc-1"), &shares).unwrap();
     assert_eq!(sig.scheme, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
-    verify_k256(&d.public_key, &digest, &sig);
+    // Bitcoin carries no recovery id: 64 bytes `r || s`, low s, which the
+    // adapter DER-encodes into the witness.
+    assert_eq!((sig.bytes.len(), signature_len(SchemeId::EcdsaSecp256k1Sha256dPrehashed)), (64, 64));
+    let s = EcdsaSignature::from_slice(sig.bytes.as_slice()).unwrap();
+    assert!(s.normalize_s().is_none(), "s must be low");
+    VerifyingKey::from_sec1_bytes(d.public_key.bytes.as_slice()).unwrap().verify_prehash(&digest, &s).expect("k256 accepts the threshold signature");
     ps[0].verify_result(&d.public_key, &btc_payload, &sig).unwrap();
 
     // Schemes do not cross: an EVM instance refuses the Bitcoin share and
