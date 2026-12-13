@@ -475,13 +475,15 @@ impl<S: AuthorityStore> Api<S> {
                 moves.push((user, moved));
             }
         }
-        let wallets = self.wallets()?;
+        // Each wallet with the key it was enrolled on: only a wallet on the
+        // same key ID and group public key moves with the refresh.
+        let wallets = self.wallets()?.into_iter().map(|w| Ok((self.wallet(&w.chain_wallet_id)?.1.public_key, w))).collect::<OicResult<Vec<_>>>()?;
         for (from, to) in &moves {
             next.keys.remove(&key_descriptor_hash(from)?);
             next.keys.insert(key_descriptor_hash(to)?);
             // Wallets on the key sign at its new epoch from activation on, so
             // their enrolled hashes (which bind the key epoch) move with it.
-            for wallet in wallets.iter().filter(|w| w.key_id == to.key_id) {
+            for (_, wallet) in wallets.iter().filter(|(public_key, w)| w.key_id == to.key_id && *public_key == to.public_key) {
                 if next.wallets.remove(&chain_wallet_hash(&ChainWallet { key_epoch: from.key_epoch, ..wallet.clone() })?) {
                     next.wallets.insert(chain_wallet_hash(&ChainWallet { key_epoch: to.key_epoch, ..wallet.clone() })?);
                 }

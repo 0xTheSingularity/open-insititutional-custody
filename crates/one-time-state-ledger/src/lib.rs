@@ -586,7 +586,10 @@ pub trait KeyEpochFloor: Send + Sync {
     /// step: an install checked against the floor cannot pass after another
     /// instance raised it. Implementations shared between instances must
     /// override this to hold their lock across the check and the write.
+    /// Refuses (`InvalidRequest`) epoch 0, which `load` cannot tell from no
+    /// floor: key epochs start at 1.
     fn raise_to(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        refuse_epoch_zero(key_id, epoch)?;
         refuse_below(key_id, epoch, self.load(key_id)?)?;
         self.advance(key_id, epoch)
     }
@@ -594,11 +597,22 @@ pub trait KeyEpochFloor: Send + Sync {
     /// (`ResourceConflict`) when `key_id` already has a floor, as one step,
     /// so two instances cannot both create a key under one key ID.
     /// Implementations shared between instances must override this to hold
-    /// their lock across the check and the write.
+    /// their lock across the check and the write. Refuses (`InvalidRequest`)
+    /// epoch 0, as [`Self::raise_to`] does.
     fn claim(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        refuse_epoch_zero(key_id, epoch)?;
         refuse_taken(key_id, self.load(key_id)?)?;
         self.advance(key_id, epoch)
     }
+}
+
+/// An epoch-0 floor would read as no floor, so a share at epoch 0 could
+/// be replaced by a fresh key under its ID: a durable floor takes none.
+fn refuse_epoch_zero(key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+    if epoch == Epoch(0) {
+        return Err(OicError::invalid_request(format!("key {key_id} epoch 0 has no durable floor; key epochs start at 1")));
+    }
+    Ok(())
 }
 
 fn refuse_taken(key_id: &KeyId, floor: Epoch) -> OicResult<()> {
@@ -644,10 +658,6 @@ fn refuse_below(key_id: &KeyId, epoch: Epoch, floor: Epoch) -> OicResult<()> {
 /// ```
 pub struct FileKeyEpochFloor {
     dir: PathBuf,
-    /// The nearest ancestor of `dir` (or `dir` itself) that existed when
-    /// this instance was made: the directories synced on an advance run
-    /// from `dir` up to it, so ancestors above it need not be readable.
-    anchor: PathBuf,
     /// Serializes `advance` within this instance; the `.lock` file in the
     /// directory serializes it across instances and processes.
     lock: Mutex<()>,
@@ -656,9 +666,46 @@ pub struct FileKeyEpochFloor {
 impl FileKeyEpochFloor {
     /// Use (or later create, mode 0700) the floor directory `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        let dir: PathBuf = dir.into();
-        let anchor = dir.ancestors().find(|a| as_dir(a).exists()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        FileKeyEpochFloor { dir, anchor, lock: Mutex::new(()) }
+        FileKeyEpochFloor { dir: dir.into(), lock: Mutex::new(()) }
+    }
+
+    /// Create `dir` (mode 0700) with its `.anchor` file naming the nearest
+    /// ancestor that already existed, the directory that holds the first
+    /// new entry. The directory is assembled under a temporary name and
+    /// renamed into place, so whenever `dir` exists its `.anchor` does too.
+    fn create(&self) -> OicResult<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let anchor = self.dir.ancestors().skip(1).find(|a| as_dir(a).exists()).unwrap_or(Path::new("")).to_path_buf();
+        let parent = as_dir(self.dir.parent().unwrap_or(Path::new(""))).to_path_buf();
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).map_err(unavailable)?;
+        let name = self.dir.file_name().ok_or_else(|| OicError::invalid_request("floor directory has no name"))?;
+        let mut temp = name.to_os_string();
+        temp.push(format!(".creating-{}", std::process::id()));
+        let staging = parent.join(temp);
+        let _ = fs::remove_dir_all(&staging);
+        fs::DirBuilder::new().mode(0o700).create(&staging).map_err(unavailable)?;
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(staging.join(".anchor")).map_err(unavailable)?;
+        file.write_all(anchor.as_os_str().as_bytes()).and_then(|_| file.sync_all()).map_err(unavailable)?;
+        fs::File::open(&staging).and_then(|f| f.sync_all()).map_err(unavailable)?;
+        match fs::rename(&staging, &self.dir) {
+            Ok(()) => Ok(()),
+            // Another instance created it first: use theirs.
+            Err(_) if self.dir.join(".anchor").exists() => fs::remove_dir_all(&staging).map_err(unavailable),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    /// The ancestor up to which an advance syncs: the one `.anchor` names,
+    /// or `dir` itself for a directory made by other means (an operator,
+    /// or an earlier release that synced every ancestor before any floor).
+    fn anchor(&self) -> OicResult<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        match fs::read(self.dir.join(".anchor")) {
+            Ok(bytes) => Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.dir.clone()),
+            Err(e) => Err(unavailable(e)),
+        }
     }
 
     fn mark(&self, key_id: &KeyId) -> FileHighWater {
@@ -688,25 +735,31 @@ impl FileKeyEpochFloor {
     /// Raise the floor of `key_id` to `epoch` under both locks, after
     /// `check` against the floor read under them.
     fn locked(&self, key_id: &KeyId, epoch: Epoch, check: FloorCheck) -> OicResult<()> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        if !matches!(check, FloorCheck::None) {
+            refuse_epoch_zero(key_id, epoch)?;
+        }
         let _held = self.lock.lock();
         if !self.dir.exists() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(unavailable)?;
+            self.create()?;
         }
         // Other instances, in this or another process, may use the same
         // directory: an exclusive lock on its lock file covers the whole
         // read, compare and write, so no advance can lower the floor.
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(self.dir.join(".lock")).map_err(unavailable)?;
         lock.lock().map_err(unavailable)?;
-        // Persist every directory entry this instance may have created on
-        // the way to the floor (the directories from `dir` up to the
-        // pre-existing `anchor`, which holds the first new entry), or a
-        // crash could lose one and with it the refusal of retired shares.
-        // Synced on every advance, not only after creating them, so a retry
-        // after a failed sync syncs again; advances are rare.
+        // Persist every directory entry created on the way to the floor
+        // (the directories from `dir` up to the pre-existing anchor, which
+        // holds the first new entry), or a crash could lose one and with it
+        // the refusal of retired shares. The anchor is recorded in `dir`, so
+        // any later instance syncs the same chain: synced on every advance,
+        // not only after creating them, a retry after a failed sync syncs
+        // again; advances are rare. Ancestors above the anchor are never
+        // opened, so they need not be readable.
+        let anchor = self.anchor()?;
         for dir in self.dir.ancestors() {
             fs::File::open(as_dir(dir)).and_then(|f| f.sync_all()).map_err(unavailable)?;
-            if dir == self.anchor {
+            if dir == anchor {
                 break;
             }
         }
@@ -1008,6 +1061,38 @@ mod tests {
         a.claim(&fresh, Epoch(1)).unwrap();
         assert_eq!(b.claim(&fresh, Epoch(1)).unwrap_err().code, ErrorCode::ResourceConflict);
         assert_eq!(b.claim(&key, Epoch(7)).unwrap_err().code, ErrorCode::ResourceConflict);
+        // Epoch 0 reads as no floor, so neither step takes it.
+        let zero = KeyId::unchecked("zero");
+        assert_eq!(a.raise_to(&zero, Epoch(0)).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(a.claim(&zero, Epoch(0)).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+
+    /// A parent sync that failed after the floor directory was created is
+    /// repeated by a new instance: the anchor it syncs up to is recorded in
+    /// the directory, not taken from what exists when the instance opens.
+    #[test]
+    fn a_new_instance_repeats_a_failed_parent_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let witness = root.path().join("witness");
+        fs::create_dir(&witness).unwrap();
+        let key = KeyId::unchecked("k");
+        // Write and search, not read: the floor directory can be created
+        // under `witness`, but `witness` cannot be opened to sync it.
+        fs::set_permissions(&witness, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::File::open(&witness).is_ok() {
+            // A privileged runner ignores the mode; nothing to fault here.
+            fs::set_permissions(&witness, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = FileKeyEpochFloor::new(witness.join("floors"));
+        assert_eq!(first.advance(&key, Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+        assert!(witness.join("floors").exists(), "the directory was created before the sync failed");
+        let second = FileKeyEpochFloor::new(witness.join("floors"));
+        assert_eq!(second.advance(&key, Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable, "the new instance syncs the parent again");
+        fs::set_permissions(&witness, fs::Permissions::from_mode(0o700)).unwrap();
+        second.advance(&key, Epoch(1)).unwrap();
+        assert_eq!(second.load(&key).unwrap(), Epoch(1));
     }
 
     /// The floor directory's creation is synced up to the nearest ancestor
