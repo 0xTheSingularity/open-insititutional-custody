@@ -143,13 +143,14 @@ impl<S: AuthorityStore> Api<S> {
 
     /// Refuse (`InvalidSignature`) a roster under which the installed
     /// material enrollment, the signer trust configuration in force or a
-    /// scheduled one, or the active or a scheduled policy lacks an
-    /// administrative quorum: signers check each against the roster they
+    /// scheduled one, the active or a scheduled policy, or an enrolled
+    /// destination lacks an administrative quorum: signers check each against the roster they
     /// hold and would refuse it, leaving them on another roster than the
     /// authority or unable to sign. Else guards that what was checked is
     /// still stored, for the write that relies on the check. Prepare a
     /// higher quorum by re-signing first (`POST /v1/material-enrollment/proposals`,
-    /// `POST /v1/signer-trust/resign`, `POST /v1/policies/resign`).
+    /// `POST /v1/signer-trust/resign`, `POST /v1/policies/resign`,
+    /// `POST /v1/destinations/resign`).
     fn check_trust_under(&self, roster: &AdminRoster) -> OicResult<Vec<Guard>> {
         let enrollment = self.store.material_enrollment()?;
         if let Some(e) = &enrollment {
@@ -173,6 +174,16 @@ impl<S: AuthorityStore> Api<S> {
         for bundle in authority.active_policy()?.iter().chain(authority.scheduled_policy()?.map(|s| s.bundle).as_ref()) {
             oic_policy_kernel::verify_policy_admin_signatures(bundle, &roster.admin_keys, roster.admin_quorum).map_err(|e| {
                 OicError::invalid_signature(format!("policy epoch {} lacks the proposed roster's quorum; re-sign it first: {}", bundle.policy_epoch.0, e.detail))
+            })?;
+        }
+        // Signers verify every destination they sign to against the roster
+        // too. Re-signing only adds signatures, so no guard is needed.
+        for d in self.enrolled_destinations()? {
+            oic_policy_kernel::verify_destination_admin_signatures(&d, &roster.admin_keys, roster.admin_quorum).map_err(|e| {
+                OicError::invalid_signature(format!(
+                    "destination {} version {} lacks the proposed roster's quorum; re-sign it first: {}",
+                    d.destination_id, d.version, e.detail
+                ))
             })?;
         }
         fn signer_trust_proposal(body: &str) -> bool {
@@ -311,6 +322,16 @@ impl<S: AuthorityStore> Api<S> {
                 Err(e) => return Err(e),
             }
         };
+        // A rejected roster must not stay scheduled in the authority: the
+        // quorum checks of later proposals read that schedule. Only this
+        // roster is dropped; a replacement stays (`NotFound`).
+        if matches!(state, ProposalState::Rejected { .. }) {
+            match authority.discard_scheduled_admin_roster(proposal.signed_hash) {
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.settle(proposal, state)
     }
 }

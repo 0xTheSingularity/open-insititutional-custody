@@ -83,12 +83,29 @@ pub struct ApproverRetirement {
     pub reason: String,
 }
 
+/// Body of `POST /v1/destinations/resign`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DestinationResign {
+    /// The destination whose newest enrolled version is signed again.
+    pub destination_id: DestinationId,
+    /// Administrator signatures the re-signed version must carry.
+    pub min_signatures: u8,
+}
+
 /// One privileged configuration change awaiting or past its quorum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigurationChange {
     /// A new destination version; `administrative_signatures` are filled from approvals.
-    Destination { destination: CounterpartyDestination },
+    /// `min_signatures` is set by a re-signing (`POST /v1/destinations/resign`)
+    /// of an enrolled version: the proposal waits for that many administrator
+    /// signatures and then replaces the stored copy's signatures.
+    Destination {
+        destination: CounterpartyDestination,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_signatures: Option<u8>,
+    },
     /// A policy bundle; `administrative_signatures` are filled from approvals.
     /// `min_signatures` is set by a re-signing (`POST /v1/policies/resign`):
     /// the proposal waits for that many administrator signatures.
@@ -314,7 +331,17 @@ impl<S: AuthorityStore> Api<S> {
             self.catalog.destinations.range((id.clone(), 0)..=(id.clone(), u32::MAX)).map(|((_, v), d)| (*v, d.clone())).collect();
         for d in self.store.records::<CounterpartyDestination>("destination")? {
             if &d.destination_id == id {
-                out.entry(d.version).or_insert(d);
+                match out.get(&d.version) {
+                    // A re-signed copy of the same version (same hash, more
+                    // signatures) replaces the provisioned one.
+                    Some(c) if destination_hash(c)? == destination_hash(&d)? => {
+                        out.insert(d.version, d);
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.insert(d.version, d);
+                    }
+                }
             }
         }
         Ok(out.into_values().collect())
@@ -484,7 +511,60 @@ impl<S: AuthorityStore> Api<S> {
         }
         let diff = destination_diff(newest, &destination);
         let hash = destination_hash(&destination)?;
-        self.new_proposal(principal, ConfigurationChange::Destination { destination }, hash, diff)
+        self.new_proposal(principal, ConfigurationChange::Destination { destination, min_signatures: None }, hash, diff)
+    }
+
+    /// Every destination version signers accept: those whose hash the
+    /// material enrollment in force lists, as the API holds them.
+    pub(crate) fn enrolled_destinations(&self) -> OicResult<Vec<CounterpartyDestination>> {
+        let Some(enrollment) = self.store.material_enrollment()? else { return Ok(Vec::new()) };
+        let mut ids: std::collections::BTreeSet<DestinationId> = self.catalog.destinations.keys().map(|(id, _)| id.clone()).collect();
+        ids.extend(self.store.records::<CounterpartyDestination>("destination")?.into_iter().map(|d| d.destination_id));
+        let mut out = Vec::new();
+        for id in ids {
+            for d in self.destination_versions(&id)? {
+                if enrollment.destinations.contains(&destination_hash(&d)?) {
+                    out.push(d);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Propose signing an enrolled destination version again, unchanged
+    /// (`POST /v1/destinations/resign`, body `{"destination_id", "min_signatures"}`),
+    /// requiring `administer` on every vault. Its `destination_hash` stays
+    /// the one the enrollment lists; the proposal stays `pending_approvals`
+    /// until at least `min_signatures` of the roster in force signed, then
+    /// replaces the stored copy's signatures at once (nothing widens). Use it
+    /// before raising the roster's quorum, which signers accept only when the
+    /// destinations they verify carry it. `NotFound` when no enrolled version
+    /// of the id exists (the newest enrolled one is re-signed);
+    /// `InvalidRequest` for `min_signatures` 0 or above the roster's size.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
+    pub fn propose_destination_resign(&self, principal: &ApiCredential, request: DestinationResign) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let admins = self.coordinator.authority().admin_roster()?.admin_keys.len();
+        if request.min_signatures == 0 || usize::from(request.min_signatures) > admins {
+            return Err(OicError::invalid_request(format!("min_signatures must be between 1 and the {admins} administrators in force")));
+        }
+        let current = self
+            .enrolled_destinations()?
+            .into_iter()
+            .filter(|d| d.destination_id == request.destination_id)
+            .max_by_key(|d| d.version)
+            .ok_or_else(|| OicError::new(ErrorCode::NotFound, "no enrolled version of this destination"))?;
+        let mut next = current.clone();
+        next.administrative_signatures.clear();
+        let diff = ConfigDiff::from_entries(vec![DiffEntry {
+            path: "administrative_signatures".into(),
+            before: Some(format!("{} signatures", current.administrative_signatures.len())),
+            after: Some(format!("at least {} signatures", request.min_signatures)),
+            widens: false,
+        }]);
+        let hash = destination_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::Destination { destination: next, min_signatures: Some(request.min_signatures) }, hash, diff)
     }
 
     /// Propose a policy bundle (`POST /v1/policies/proposals`), requiring
@@ -831,7 +911,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 match &proposal.change {
                     // A re-signing waits for every signature it asked for.
-                    ConfigurationChange::Policy { min_signatures: Some(n), .. }
+                    ConfigurationChange::Policy { min_signatures: Some(n), .. } | ConfigurationChange::Destination { min_signatures: Some(n), .. }
                         if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(*n) =>
                     {
                         return Ok(proposal);
@@ -949,7 +1029,20 @@ impl<S: AuthorityStore> Api<S> {
     /// Put a non-policy change in force; the caller persists the state.
     fn apply(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
         match &proposal.change {
-            ConfigurationChange::Destination { destination } => {
+            ConfigurationChange::Destination { destination, min_signatures: Some(_) } => {
+                // A re-signing: the same version, now with more signatures.
+                let mut signed = destination.clone();
+                signed.administrative_signatures = proposal.signatures.clone();
+                let id = destination_record_id(&signed.destination_id, signed.version);
+                let stored = self.store.insert_record("destination", &id, &signed)?;
+                if stored != signed {
+                    if destination_hash(&stored)? != proposal.signed_hash {
+                        return Ok(ProposalState::Rejected { reason: "another destination is stored under this version".into() });
+                    }
+                    self.store.replace_record("destination", &id, &stored, &signed)?;
+                }
+            }
+            ConfigurationChange::Destination { destination, min_signatures: None } => {
                 let mut signed = destination.clone();
                 signed.administrative_signatures = proposal.signatures.clone();
                 let id = destination_record_id(&signed.destination_id, signed.version);

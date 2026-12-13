@@ -302,6 +302,8 @@ pub enum AuthorityCommand {
     ProposeAdminRoster { roster: oic_policy_kernel::AdminRoster },
     /// `Authority::activate_scheduled_admin_roster`.
     ActivateScheduledAdminRoster,
+    /// `Authority::discard_scheduled_admin_roster`.
+    DiscardScheduledAdminRoster { roster_hash: Hash32 },
     /// `Authority::change_credential`.
     ChangeCredential { proposal: crate::CredentialChange, signatures: Vec<CredentialSignature> },
     /// `Authority::approve`.
@@ -393,6 +395,7 @@ pub fn apply(
         AuthorityCommand::ActivateScheduledPolicy => AuthorityOutput::Committed(transition.activate_scheduled_policy()?),
         AuthorityCommand::ProposeAdminRoster { roster } => AuthorityOutput::PolicyChange(transition.propose_admin_roster(&roster)?),
         AuthorityCommand::ActivateScheduledAdminRoster => AuthorityOutput::Committed(transition.activate_scheduled_admin_roster()?),
+        AuthorityCommand::DiscardScheduledAdminRoster { roster_hash } => AuthorityOutput::Committed(transition.discard_scheduled_admin_roster(roster_hash)?),
         AuthorityCommand::ChangeCredential { proposal, signatures } => {
             let (sequence, event) = transition.tx(|st, _| crate::approvals::change_credential(config, st, proposal, &signatures))?;
             transition.emit(event);
@@ -743,6 +746,23 @@ impl Transition<'_> {
         }
         let h = self.check_admin_roster(&scheduled.roster)?;
         self.put_roster_in_force(&scheduled.roster, h)
+    }
+
+    /// Drop the scheduled roster whose hash is `roster_hash`, one the
+    /// administrators' proposal rejected when it fell due. `NotFound` when
+    /// no roster or another one is scheduled: a replacement stays.
+    pub fn discard_scheduled_admin_roster(&self, roster_hash: Hash32) -> OicResult<u64> {
+        let (seq, d) = self.tx(|st, _| {
+            if st.scheduled_admin_roster.as_ref().map(|s| s.roster_hash) != Some(roster_hash) {
+                return Err(err(ErrorCode::NotFound, "this admin roster is not scheduled"));
+            }
+            let d = st.scheduled_admin_roster.take();
+            Ok((Self::commit(st), d))
+        })?;
+        if let Some(d) = d {
+            self.emit(AuthorityEvent::AdminRosterScheduleDiscarded { roster_epoch: d.roster.roster_epoch, roster_hash: d.roster_hash, commit_sequence: seq });
+        }
+        Ok(seq)
     }
 
     // -----------------------------------------------------------------------

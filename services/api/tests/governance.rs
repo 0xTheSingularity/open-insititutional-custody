@@ -140,11 +140,20 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
 }
 
 /// A world whose active policy (epoch 1) imposes `delay` on widening
-/// changes; all three provisioned administrators signed it, so a roster
-/// that raises the quorum or drops one of them keeps it valid.
+/// changes; all three provisioned administrators signed it and the
+/// destination, so a roster that raises the quorum or drops one of them
+/// keeps both valid.
 fn setup(delay: u64) -> (World, EvmChain, tempfile::TempDir, Arc<Api<InMemoryAuthorityStore>>, Router) {
+    setup_signed(delay, 3)
+}
+
+/// As [`setup`], with the destination signed by the first `signers`
+/// administrators only.
+fn setup_signed(delay: u64, signers: usize) -> (World, EvmChain, tempfile::TempDir, Arc<Api<InMemoryAuthorityStore>>, Router) {
     let world = World::new();
-    let evm = evm_chain(&world);
+    let mut evm = evm_chain(&world);
+    let dh = oic_policy_kernel::destination_hash(&evm.chain.destination).unwrap();
+    evm.chain.destination.administrative_signatures = world.admins[..signers].iter().map(|(id, key)| sign(key, id, &dh)).collect();
     let mut p = policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]);
     p.privilege_expansion_delay_seconds = delay;
     let h = oic_policy_kernel::policy_hash(&p).unwrap();
@@ -977,7 +986,8 @@ async fn admin_roster_proposals_carry_diffs_quorum_and_delay() {
 
 /// A scheduled roster activates only if the material enrollment in force
 /// then still carries a quorum of its administrators: one that changed
-/// during the delay is checked again, as the signers do.
+/// during the delay is checked again, as the signers do. A rejected roster
+/// leaves the authority's schedule too.
 ///
 /// Verify: `cargo test -p oic-service-api --test governance admin_roster_activation`
 #[tokio::test]
@@ -1009,6 +1019,13 @@ async fn admin_roster_activation_rechecks_the_enrollment_in_force() {
     let (status, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{id}/activate"), "admin", None).await;
     assert_eq!((status, state(&done)), (StatusCode::OK, "rejected".into()), "{done}");
     assert_eq!(world.authority.admin_roster().unwrap(), genesis, "the signers could not activate it either");
+    // Codex finding on PR #117: the authority drops the rejected schedule,
+    // so later changes need only the quorum in force again.
+    assert_eq!(world.authority.scheduled_admin_roster().unwrap(), None);
+    let (_, resign) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 2 }))).await;
+    admin_approves(&app, &world, &resign, 0).await;
+    let (_, two) = admin_approves(&app, &world, &resign, 1).await;
+    assert_eq!(state(&two), "active", "two of the roster in force suffice: {two}");
 }
 
 /// While a roster raising the administrator quorum is scheduled, an asset
@@ -1444,7 +1461,7 @@ async fn scheduled_destination_is_rechecked_against_the_roster_in_force() {
 /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
 #[tokio::test]
 async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
-    let (world, evm, _dir, api, app) = setup(0);
+    let (world, evm, _dir, api, app) = setup_signed(0, 2);
     let c = &evm.chain;
     let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
     api.install_signer_trust(&genesis).unwrap();
@@ -1492,6 +1509,21 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
     assert_eq!(state(&admin_approves(&app, &world, &resign, 2).await.1), "active");
     let active = world.authority.active_policy().unwrap().unwrap();
     assert_eq!((active.policy_epoch, active.administrative_signatures.len(), &active.rules), (Epoch(3), 3, &policy.rules));
+
+    // And every enrolled destination: re-sign the same version.
+    let (status, refused) = propose_roster(&app, &higher).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the destination carries only two: {refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("destination"), "{refused}");
+    let body = json!({ "destination_id": c.destination.destination_id, "min_signatures": 3 });
+    assert_eq!(call(&app, "POST", "/v1/destinations/resign", "admin", Some(json!({ "destination_id": "nope", "min_signatures": 3 }))).await.0, StatusCode::NOT_FOUND);
+    let (status, resign) = call(&app, "POST", "/v1/destinations/resign", "admin", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{resign}");
+    assert_eq!(resign["signed_hash"], json!(oic_policy_kernel::destination_hash(&c.destination).unwrap()), "the enrolled hash stays");
+    admin_approves(&app, &world, &resign, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &resign, 1).await.1), "pending_approvals", "asked for three");
+    assert_eq!(state(&admin_approves(&app, &world, &resign, 2).await.1), "active");
+    let versions = api.destination_versions(&c.destination.destination_id).unwrap();
+    assert_eq!((versions.len(), versions[0].administrative_signatures.len()), (1, 3), "the re-signed copy replaces the provisioned one");
 
     let (status, proposal) = propose_roster(&app, &higher).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");

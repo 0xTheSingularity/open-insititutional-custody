@@ -208,6 +208,14 @@ impl<S: AuthorityStore> Authority<S> {
         Ok(sequence)
     }
 
+    /// Drop the scheduled roster whose hash is `roster_hash` without putting
+    /// it in force. Returns the commit sequence; `NotFound` when no roster
+    /// or another roster is scheduled, which then stays.
+    pub fn discard_scheduled_admin_roster(&self, roster_hash: Hash32) -> OicResult<u64> {
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::DiscardScheduledAdminRoster { roster_hash })? else { unreachable!() };
+        Ok(sequence)
+    }
+
     /// The administrative roster in force: every administrative signature
     /// this authority checks counts against it.
     pub fn admin_roster(&self) -> OicResult<oic_policy_kernel::AdminRoster> {

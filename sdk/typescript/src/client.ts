@@ -346,6 +346,16 @@ export class OicClient {
   async proposePolicyResign(minSignatures: number): Promise<ConfigurationProposal> {
     return this.request("POST", "/v1/policies/resign", { min_signatures: minSignatures });
   }
+
+  /**
+   * `POST /v1/destinations/resign` (administer on every vault): re-sign the
+   * newest enrolled version of `destinationId` unchanged, pending until
+   * `minSignatures` administrators signed. Do this before raising the
+   * roster's quorum or removing an administrator who signed the destination.
+   */
+  async proposeDestinationResign(destinationId: string, minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/destinations/resign", { destination_id: destinationId, min_signatures: minSignatures });
+  }
 }
 
 export interface TransferParams {

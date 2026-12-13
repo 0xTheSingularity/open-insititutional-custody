@@ -95,6 +95,7 @@ test("signer trust, admin roster and configuration proposal methods hit their do
   await client.proposeEnrollmentResign(3);
   await client.proposeSignerTrustResign(3);
   await client.proposePolicyResign(3);
+  await client.proposeDestinationResign("dest-1", 3);
   assert.deepEqual(calls.map((c) => `${c.init.method} ${c.url}`), [
     "GET https://api.test/v1/signer-trust",
     "GET https://api.test/v1/signer-trust/proposals",
@@ -108,11 +109,13 @@ test("signer trust, admin roster and configuration proposal methods hit their do
     "POST https://api.test/v1/material-enrollment/proposals",
     "POST https://api.test/v1/signer-trust/resign",
     "POST https://api.test/v1/policies/resign",
+    "POST https://api.test/v1/destinations/resign",
   ]);
   assert.deepEqual(JSON.parse(calls[8].init.body as string), { roster_epoch: 2, administrative_signatures: [] });
   assert.deepEqual(JSON.parse(calls[9].init.body as string), { min_signatures: 3 });
   assert.deepEqual(JSON.parse(calls[10].init.body as string), { min_signatures: 3 });
   assert.deepEqual(JSON.parse(calls[11].init.body as string), { min_signatures: 3 });
+  assert.deepEqual(JSON.parse(calls[12].init.body as string), { destination_id: "dest-1", min_signatures: 3 });
   assert.deepEqual(JSON.parse(calls[2].init.body as string), { config_epoch: 2, administrative_signatures: [] });
   assert.equal(JSON.parse(calls[4].init.body as string).credential_id, "admin-1");
 });

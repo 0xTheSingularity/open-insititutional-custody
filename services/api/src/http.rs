@@ -157,6 +157,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/material-enrollment/proposals", post(propose_enrollment_resign::<S>))
         .route("/v1/signer-trust/resign", post(propose_signer_trust_resign::<S>))
         .route("/v1/policies/resign", post(propose_policy_resign::<S>))
+        .route("/v1/destinations/resign", post(propose_destination_resign::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
         .route("/v1/vaults", post(create_vault::<S>))
@@ -336,6 +337,11 @@ async fn propose_approver_retirement<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "retirement", |a, p, r| a.propose_approver_retirement(p, r)).await
+}
+/// `POST /v1/destinations/resign` (administer on every vault): collect more
+/// administrator signatures on an enrolled destination version.
+async fn propose_destination_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "destination re-signing", |a, p, r| a.propose_destination_resign(p, r)).await
 }
 /// `POST /v1/policies/resign` (administer on every vault): collect more
 /// administrator signatures on the active policy.

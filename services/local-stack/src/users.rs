@@ -412,8 +412,13 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
     // finishes the enrollment and the monitoring once the admins sign.
     s.users.check_enrollable(std::slice::from_ref(&key), std::slice::from_ref(&wallet))?;
     let proposal = s.api.enroll_wallet(&admin, &wallet.vault_id, wallet.clone(), key.clone())?;
-    for signature in keys.quorum_sign(&proposal.signed_hash)? {
-        s.api.approve_configuration(&admin, &proposal.proposal_id, signature)?;
+    // The administrators on the roster in force, until the quorum is met
+    // (a later approval of a settled proposal is a conflict).
+    let roster = s.api.coordinator.authority().admin_roster()?;
+    for signature in keys.roster_sign(&roster, &proposal.signed_hash)? {
+        if s.api.approve_configuration(&admin, &proposal.proposal_id, signature)?.state != oic_service_api::ProposalState::PendingApprovals {
+            break;
+        }
     }
     let (wallet, _) = s.api.wallet(&wallet.chain_wallet_id)?;
     if !wallet.active {
