@@ -13,7 +13,8 @@ use oic_chain_simulator::SimClock;
 use oic_crypto_provider::{DistributedKeyResult, KeygenCeremony, PeerMessage, ProtocolStep};
 use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
 use oic_chain_simulator::cosmos::{CosmosSimConfig, CosmosSimulator};
-use oic_service_builder::{CosmosSimulatorEvidence, EvmSimulatorEvidence};
+use oic_chain_simulator::bitcoin::{BitcoinSimConfig, BitcoinSimulator};
+use oic_service_builder::{BitcoinSimulatorEvidence, CosmosSimulatorEvidence, EvmSimulatorEvidence};
 use oic_domain_types::*;
 use oic_policy_kernel::Decision;
 use oic_service_coordinator::*;
@@ -393,6 +394,182 @@ fn cosmos_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
         }
         assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
     }
+}
+
+/// One cggmp24 2-of-3 key ceremony for Bitcoin P2WPKH
+/// (`EcdsaSecp256k1Sha256dPrehashed`), enrolled for `network`.
+fn bitcoin_cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
+    static KEY: OnceLock<DistributedKeyResult> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let primes: Vec<oic_crypto_provider_cggmp24_secp256k1::Primes> =
+            serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+        let providers: Vec<Cggmp24Secp256k1Provider> = (1..=3)
+            .map(|i| Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(i), [0x60 + i; 32], Box::new(rand::rngs::OsRng)).unwrap())
+            .collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+        oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+            &refs,
+            &KeygenCeremony {
+                key_id: KeyId::unchecked("key-btc-cggmp"),
+                key_epoch: Epoch(1),
+                institution_id: inst(),
+                environment_id: env_id(),
+                participants: (1..=3).map(pid).collect(),
+                threshold: 2,
+                networks: vec![network.clone()],
+                recovery_profile: "dkg".into(),
+            },
+            primes,
+        )
+        .unwrap()
+    })
+}
+
+/// Bitcoin simulator with a cggmp24 2-of-3 P2WPKH wallet holding one
+/// 400 000-sat UTXO, and three signer nodes.
+fn bitcoin_cggmp_chain(world: &World) -> (Chain, Arc<BitcoinSimulator>) {
+    let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([6; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let dkg = bitcoin_cggmp_key(&profile.network_id);
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-cggmp");
+    sim.fund(wallet.address.as_slice(), 400_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-btc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 8,
+        symbol: "BTC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = btc_dest_script();
+    let display = oic_adapter_bitcoin::address::script_to_address(&dest, oic_adapter_bitcoin::address::AddressNetwork::Regtest).unwrap();
+    let destination = world.sign_destination(destination(&profile, "dest-btc", dest, display));
+    let nodes = cggmp_nodes(world, dkg, SchemeId::EcdsaSecp256k1Sha256dPrehashed, &profile, &adapter, &asset, &wallet, &destination);
+    (Chain { profile, adapter, source: Arc::new(BitcoinSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes }, sim)
+}
+
+fn btc_dest_script() -> Vec<u8> {
+    oic_chain_simulator::bitcoin::script_of(&k256::ecdsa::SigningKey::from_bytes(&[0x44u8; 32].into()).unwrap())
+}
+
+/// Bitcoin P2WPKH threshold signing: for every signing pair, the coordinator
+/// runs cggmp24 over the BIP-143 SIGHASH_ALL digest the signers derived
+/// from the PSBT, the adapter assembles the witness, and both the
+/// simulator and libbitcoinconsensus accept the spend.
+#[test]
+fn bitcoin_p2wpkh_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
+    for set in [[1u8, 2], [2, 3], [3, 1]] {
+        let world = World::new();
+        let (c, sim) = bitcoin_cggmp_chain(&world);
+        assert_eq!(c.key.scheme, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-1", 150_000, 10_000, ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let store = mem_store();
+        let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+        let participants: Vec<ParticipantId> = set.iter().map(|n| pid(*n)).collect();
+        let j = job(&world, &c, &pol, &intent, "cand-1", 1, participants.clone());
+        let family = j.built.candidate.operation_family_id.clone();
+        let iss = coord.execute(j).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        let signed = iss.signed.signed.signed_bytes.as_slice();
+
+        // Independent check: Bitcoin Core's script interpreter.
+        let spent = sim.utxos(c.wallet.address.as_slice());
+        assert_eq!(spent.len(), 1);
+        bitcoinconsensus::verify(c.wallet.address.as_slice(), spent[0].1.value, signed, None, 0).unwrap_or_else(|e| panic!("{set:?}: libbitcoinconsensus {e:?}"));
+
+        let id = sim.submit(signed).unwrap();
+        assert_eq!(id, iss.signed.signed.chain_tx_id);
+        sim.mine().unwrap();
+        let received = sim.balance_at(&sim.head(), &btc_dest_script(), &AssetKind::Native).unwrap();
+        assert_eq!(received, Amount(150_000), "{set:?}");
+        for node in &c.nodes {
+            assert_eq!(node.shares_produced(), usize::from(participants.contains(&node.id)), "{set:?} {}", node.id);
+        }
+        assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
+}
+
+/// XRPL threshold signing through the coordinator: FROST Ed25519 2-of-3
+/// signs the Payment's signing blob, the adapter inserts `TxnSignature`,
+/// and the simulated ledger validates it with strict Ed25519 and applies it.
+#[test]
+fn xrpl_frost_2_of_3_end_to_end_through_the_coordinator() {
+    use oic_adapter_xrpl::address::{destination_bytes, destination_display};
+    use oic_chain_simulator::xrpl::{account_of, XrplSimConfig, XrplSimulator};
+    let world = World::new();
+    let sim = Arc::new(XrplSimulator::new(XrplSimConfig::with_seed([8; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let ids: Vec<ParticipantId> = (1..=3).map(pid).collect();
+    let providers: Vec<Arc<oic_crypto_provider_frost_ed25519::FrostEd25519Provider>> =
+        ids.iter().enumerate().map(|(i, p)| Arc::new(oic_crypto_provider_frost_ed25519::FrostEd25519Provider::with_os_rng(p.clone(), [0x70 + i as u8; 32]).unwrap())).collect();
+    let refs: Vec<_> = providers.iter().map(|p| p.as_ref()).collect();
+    let dkg = oic_crypto_provider_frost_ed25519::run_dkg(
+        &refs,
+        &KeygenCeremony {
+            key_id: KeyId::unchecked("key-xrpl"),
+            key_epoch: Epoch(1),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: ids.clone(),
+            threshold: 2,
+            networks: vec![profile.network_id.clone()],
+            recovery_profile: "dkg".into(),
+        },
+    )
+    .unwrap();
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_xrpl::XrplAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-xrpl");
+    let account: [u8; 20] = wallet.address.as_slice()[..20].try_into().unwrap();
+    sim.fund(account, 50_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-xrp"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 6,
+        symbol: "XRP".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest_account = account_of(&SigningKey::from_bytes(&[0x77; 32]));
+    let dest = destination_bytes(&dest_account, Some(12));
+    let destination = world.sign_destination(destination(&profile, "dest-xrpl", dest.clone(), destination_display(&dest).unwrap()));
+    let mut nodes = Vec::new();
+    for (p, provider) in ids.iter().zip(&providers) {
+        let mut roots = world.trust_roots(vec![profile.clone()]);
+        roots.accepted_verifier_builds.insert(profile.adapter_id.clone(), vec![adapter.manifest().verifier_build_hash]);
+        roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+        let node = open_node(p, roots, adapter.clone(), provider.clone());
+        node.signer.load_key(&key, &dkg.sealed_shares.iter().find(|(q, _)| q == p).unwrap().1).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let c = Chain { profile, adapter, source: Arc::new(oic_service_builder::XrplSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
+    let pol = signed_policy(&world, &c.asset, 1, 100_000_000);
+    let intent = c.intent("intent-1", 2_000_000, 100, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let j = job(&world, &c, &pol, &intent, "cand-1", 1, vec![pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    let iss = coord.execute(j).unwrap();
+    assert_eq!(sim.submit(iss.signed.signed.signed_bytes.as_slice()).unwrap(), iss.signed.signed.chain_tx_id);
+    let ledger = sim.close_ledger().unwrap();
+    assert_eq!(ledger.transactions.len(), 1);
+    assert_eq!(ledger.transactions[0].result, "tesSUCCESS");
+    assert_eq!(sim.account(&dest_account).balance, 2_000_000);
+    assert_eq!(c.nodes[0].shares_produced(), 0, "the signer outside the set produced nothing");
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
 }
 
 #[test]

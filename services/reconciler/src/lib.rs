@@ -1692,6 +1692,9 @@ pub fn outstanding_reservations<S: AuthorityStore>(
                             fee_payer,
                             ..
                         } => network_id == &w.network_id && fee_payer == &w.address,
+                        NativeResource::XrplSequence {
+                            network_id, account, ..
+                        } => network_id == &w.network_id && account == &w.address,
                         // A UTXO names no owner: attribute it to the
                         // reservation's vault wallet on that network, and
                         // refuse below if more than one wallet matches.

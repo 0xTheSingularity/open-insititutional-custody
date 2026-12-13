@@ -59,9 +59,12 @@ uncited test may still cover a scenario.
 
 ## The ids with no reference, triaged
 
-**Chain families without adapters (2).** A25 and A26 (Bitcoin) test an
-adapter that does not exist yet. They become reachable when RFC 0002 Gate E
-adds that chain, not before. A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
+**Chain families without adapters (0).** A25 and A26 left this list when
+`oic-adapter-bitcoin` landed; its `tests/adapter.rs` rejects external outputs
+labelled as change and unauthorized sighash modes or input values. Bitcoin
+P2WPKH and XRPL now run through the signer, coordinator, local stack, cli and
+approver client (`services/coordinator/tests/coordinator.rs`,
+`services/local-stack/tests/money_loop.rs`). A27 (Cosmos), A28 (Sui) and A29 (Aptos) left
 this list when Gate E added `oic-adapter-cosmos`, `oic-adapter-sui` and
 `oic-adapter-aptos`; each crate's `tests/adapter.rs` has an `a27_`, `a28_`
 or `a29_` test that rejects every variant the row names.

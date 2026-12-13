@@ -53,6 +53,8 @@ oic-approval-verifier.workspace = true
 oic-one-time-state-ledger.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true
+oic-adapter-bitcoin.workspace = true
+oic-adapter-xrpl.workspace = true
 tempfile.workspace = true
 oic-approver-client = { path = "../../apps/approver-client" }
 oic-webauthn.workspace = true

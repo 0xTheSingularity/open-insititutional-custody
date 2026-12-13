@@ -1163,8 +1163,8 @@ impl Cggmp24UserSigner {
 
     /// Combine every party's partial signature (each a signed round-4
     /// message, after this signer released its own) into a low-s signature
-    /// of [`crate::signature_len`] bytes (`r || s || recid`, or `r || s`
-    /// for Cosmos) verified with `k256` under the
+    /// of [`crate::signature_len`] bytes (`r || s || recid` for EVM, or
+    /// `r || s` for Bitcoin and Cosmos) verified with `k256` under the
     /// address key. As on a validator ([`CryptoProvider::aggregate`]), each
     /// partial is first checked against its sender's signed round-3 values;
     /// a bad one fails with `MisbehavingParticipant` naming exactly its

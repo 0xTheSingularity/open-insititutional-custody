@@ -4,13 +4,16 @@ use crate::storage::{io, replace};
 use oic_adapter_api::SignedTransaction;
 use oic_canonical_encoding::sha256;
 use oic_chain_simulator::{
+    bitcoin::{BitcoinSimConfig, BitcoinSimulator},
     evm::{EvmSimConfig, EvmSimulator},
     solana::{SolanaSimConfig, SolanaSimulator},
+    xrpl::{XrplSimConfig, XrplSimulator},
     SimClock,
 };
 use oic_domain_types::*;
 use oic_service_broadcaster::{
-    ChainClient, Commitment, EvmSimulatorClient, PossiblyIssued, SolanaSimulatorClient,
+    BitcoinSimulatorClient, ChainClient, Commitment, EvmSimulatorClient, PossiblyIssued,
+    SolanaSimulatorClient, XrplSimulatorClient,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +24,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Which local simulator a control targets (`"evm"` or `"solana"`).
+/// Which local simulator a control targets (`"evm"`, `"solana"`,
+/// `"bitcoin"` or `"xrpl"`). Installs bootstrapped before the Bitcoin and
+/// XRPL simulators existed refuse those two with `InvalidRequest`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Chain {
@@ -29,6 +34,23 @@ pub enum Chain {
     Evm,
     /// The Solana simulator.
     Solana,
+    /// The Bitcoin (P2WPKH) simulator.
+    Bitcoin,
+    /// The XRP Ledger simulator.
+    Xrpl,
+}
+
+impl Chain {
+    /// Position of this chain's key, wallet and profile in a provisioned
+    /// install: EVM, Solana, Bitcoin, XRPL.
+    pub(crate) const ALL: [Chain; 4] = [Chain::Evm, Chain::Solana, Chain::Bitcoin, Chain::Xrpl];
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+    /// The name `/local/v1/status` and controls use.
+    pub(crate) fn name(self) -> &'static str {
+        ["evm", "solana", "bitcoin", "xrpl"][self.index()]
+    }
 }
 
 /// What a [`Control`] does, tagged by `"action"` in JSON.
@@ -40,8 +62,8 @@ pub enum Action {
     Receive { amount: Amount },
     /// Same transfer as `Receive`, used to fund network fees.
     FundFees { amount: Amount },
-    /// Mine `blocks` EVM blocks or advance that many Solana slots; `blocks`
-    /// must be in 1..=64.
+    /// Mine `blocks` EVM or Bitcoin blocks, advance that many Solana slots
+    /// or close that many XRPL ledgers; `blocks` must be in 1..=64.
     Advance { blocks: u8 },
     /// Accept the next signed submission but drop its acknowledgement.
     /// Refused unless the stack was started with `--enable-faults`.
@@ -96,6 +118,80 @@ pub struct Outcome {
     pub evm_head: Option<StateReference>,
     /// Solana head after the mutation.
     pub solana_head: Option<StateReference>,
+    /// Bitcoin head after the mutation; absent in installs without the
+    /// Bitcoin simulator, so their journals replay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitcoin_head: Option<StateReference>,
+    /// XRPL head after the mutation; absent like `bitcoin_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xrpl_head: Option<StateReference>,
+}
+
+/// What the durable simulators start from: genesis time, seeds and the
+/// provisioned wallets they fund. `ledgers` is `None` for installs
+/// bootstrapped with only the EVM and Solana simulators.
+#[derive(Clone)]
+pub(crate) struct SimSetup {
+    pub genesis: UnixSeconds,
+    pub seeds: ([u8; 32], [u8; 32]),
+    pub evm_wallet: [u8; 20],
+    pub solana_wallet: [u8; 32],
+    pub ledgers: Option<LedgerSetup>,
+}
+
+/// The Bitcoin and XRPL simulators' seeds and the wallets they fund: the
+/// wallet's P2WPKH script and its XRPL AccountID.
+#[derive(Clone)]
+pub(crate) struct LedgerSetup {
+    pub bitcoin_seed: [u8; 32],
+    pub xrpl_seed: [u8; 32],
+    pub bitcoin_script: Vec<u8>,
+    pub xrpl_account: [u8; 20],
+}
+
+/// The simulators behind an open install.
+#[derive(Clone)]
+pub(crate) struct Sims {
+    pub evm: Arc<EvmSimulator>,
+    pub solana: Arc<SolanaSimulator>,
+    pub bitcoin: Option<Arc<BitcoinSimulator>>,
+    pub xrpl: Option<Arc<XrplSimulator>>,
+}
+
+impl Sims {
+    fn bitcoin(&self) -> OicResult<&Arc<BitcoinSimulator>> {
+        self.bitcoin.as_ref().ok_or_else(missing_ledgers)
+    }
+    fn xrpl(&self) -> OicResult<&Arc<XrplSimulator>> {
+        self.xrpl.as_ref().ok_or_else(missing_ledgers)
+    }
+    fn set_clocks(&self, at: UnixSeconds) -> OicResult<()> {
+        self.evm.clock().set(at)?;
+        self.solana.clock().set(at)?;
+        if let Some(b) = &self.bitcoin {
+            b.clock().set(at)?;
+        }
+        if let Some(x) = &self.xrpl {
+            x.clock().set(at)?;
+        }
+        Ok(())
+    }
+    fn latest_clock(&self) -> UnixSeconds {
+        let mut at = self.evm.clock().now().max(self.solana.clock().now());
+        if let Some(b) = &self.bitcoin {
+            at = at.max(b.clock().now());
+        }
+        if let Some(x) = &self.xrpl {
+            at = at.max(x.clock().now());
+        }
+        at
+    }
+}
+
+fn missing_ledgers() -> OicError {
+    OicError::invalid_request(
+        "this install was bootstrapped before the Bitcoin and XRPL simulators existed; bootstrap a new install to use them",
+    )
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -109,37 +205,37 @@ struct Entry {
 }
 
 struct Pair {
-    evm: Arc<EvmSimulator>,
-    solana: Arc<SolanaSimulator>,
+    sims: Sims,
     evm_wallet: [u8; 20],
     solana_wallet: [u8; 32],
-    fault: [bool; 2],
+    bitcoin_script: Vec<u8>,
+    xrpl_account: [u8; 20],
+    fault: [bool; 4],
 }
 impl Pair {
-    fn new(
-        genesis: UnixSeconds,
-        evm_seed: [u8; 32],
-        solana_seed: [u8; 32],
-        evm_wallet: [u8; 20],
-        solana_wallet: [u8; 32],
-    ) -> OicResult<Self> {
+    fn new(setup: &SimSetup) -> OicResult<Self> {
+        let clock = || SimClock::new(setup.genesis);
+        let ledgers = setup.ledgers.as_ref();
         Ok(Self {
-            evm: Arc::new(EvmSimulator::new(
-                EvmSimConfig::with_seed(evm_seed),
-                SimClock::new(genesis),
-            )?),
-            solana: Arc::new(SolanaSimulator::new(
-                SolanaSimConfig::with_seed(solana_seed),
-                SimClock::new(genesis),
-            )?),
-            evm_wallet,
-            solana_wallet,
-            fault: [false; 2],
+            sims: Sims {
+                evm: Arc::new(EvmSimulator::new(EvmSimConfig::with_seed(setup.seeds.0), clock())?),
+                solana: Arc::new(SolanaSimulator::new(SolanaSimConfig::with_seed(setup.seeds.1), clock())?),
+                bitcoin: ledgers
+                    .map(|l| BitcoinSimulator::new(BitcoinSimConfig::with_seed(l.bitcoin_seed), clock()).map(Arc::new))
+                    .transpose()?,
+                xrpl: ledgers
+                    .map(|l| XrplSimulator::new(XrplSimConfig::with_seed(l.xrpl_seed), clock()).map(Arc::new))
+                    .transpose()?,
+            },
+            evm_wallet: setup.evm_wallet,
+            solana_wallet: setup.solana_wallet,
+            bitcoin_script: ledgers.map(|l| l.bitcoin_script.clone()).unwrap_or_default(),
+            xrpl_account: ledgers.map(|l| l.xrpl_account).unwrap_or_default(),
+            fault: [false; 4],
         })
     }
     fn apply(&mut self, mutation: &Mutation, at: UnixSeconds) -> OicResult<Outcome> {
-        self.evm.clock().set(at)?;
-        self.solana.clock().set(at)?;
+        self.sims.set_clocks(at)?;
         let mut result = Outcome::default();
         match mutation {
             Mutation::Control(c) if c.to.is_some() && !matches!(c.action, Action::Receive { .. } | Action::FundFees { .. }) => {
@@ -152,21 +248,23 @@ impl Pair {
                             "development funding amount outside bounds",
                         ));
                     }
+                    if c.to.is_some() && c.chain != Chain::Solana {
+                        return Err(OicError::invalid_request("\"to\" is for Solana funding only"));
+                    }
+                    let small = |what: &str| -> OicResult<u64> {
+                        amount.0.try_into().map_err(|_| OicError::invalid_request(format!("{what} exceed u64")))
+                    };
                     result.tx_id = Some(match c.chain {
-                        Chain::Evm if c.to.is_some() => {
-                            return Err(OicError::invalid_request("\"to\" is for Solana funding only"))
-                        }
-                        Chain::Evm => self.evm.fund(self.evm_wallet, amount.0)?,
-                        Chain::Solana => self.solana.airdrop(
+                        Chain::Evm => self.sims.evm.fund(self.evm_wallet, amount.0)?,
+                        Chain::Solana => self.sims.solana.airdrop(
                             &match &c.to {
                                 Some(to) => to.as_slice().try_into().map_err(|_| OicError::invalid_request("\"to\" must be 32 bytes"))?,
                                 None => self.solana_wallet,
                             },
-                            amount
-                                .0
-                                .try_into()
-                                .map_err(|_| OicError::invalid_request("lamports exceed u64"))?,
+                            small("lamports")?,
                         )?,
+                        Chain::Bitcoin => self.sims.bitcoin()?.fund(&self.bitcoin_script, small("satoshis")?)?,
+                        Chain::Xrpl => self.sims.xrpl()?.fund(self.xrpl_account, small("drops")?)?,
                     });
                 }
                 Action::Advance { blocks } => {
@@ -175,34 +273,40 @@ impl Pair {
                     }
                     match c.chain {
                         Chain::Evm => {
-                            self.evm.mine_blocks(u64::from(blocks))?;
+                            self.sims.evm.mine_blocks(u64::from(blocks))?;
                         }
                         Chain::Solana => {
-                            self.solana.advance_slots(u64::from(blocks))?;
+                            self.sims.solana.advance_slots(u64::from(blocks))?;
+                        }
+                        Chain::Bitcoin => {
+                            self.sims.bitcoin()?.mine_blocks(u64::from(blocks))?;
+                        }
+                        Chain::Xrpl => {
+                            self.sims.xrpl()?.close_ledgers(u32::from(blocks))?;
                         }
                     }
                 }
                 Action::LoseNextSubmissionAck => {
-                    self.fault[match c.chain {
-                        Chain::Evm => 0,
-                        Chain::Solana => 1,
-                    }] = true
+                    if matches!(c.chain, Chain::Bitcoin | Chain::Xrpl) && self.sims.bitcoin.is_none() {
+                        return Err(missing_ledgers());
+                    }
+                    self.fault[c.chain.index()] = true
                 }
             },
             Mutation::Submit { chain, bytes } => {
                 result.tx_id = Some(match chain {
-                    Chain::Evm => self.evm.submit(bytes.as_slice())?,
-                    Chain::Solana => self.solana.submit(bytes.as_slice())?,
+                    Chain::Evm => self.sims.evm.submit(bytes.as_slice())?,
+                    Chain::Solana => self.sims.solana.submit(bytes.as_slice())?,
+                    Chain::Bitcoin => self.sims.bitcoin()?.submit(bytes.as_slice())?,
+                    Chain::Xrpl => self.sims.xrpl()?.submit(bytes.as_slice())?,
                 });
-                let index = match chain {
-                    Chain::Evm => 0,
-                    Chain::Solana => 1,
-                };
-                result.lost_ack = std::mem::take(&mut self.fault[index]);
+                result.lost_ack = std::mem::take(&mut self.fault[chain.index()]);
             }
         }
-        result.evm_head = Some(self.evm.head());
-        result.solana_head = Some(self.solana.head());
+        result.evm_head = Some(self.sims.evm.head());
+        result.solana_head = Some(self.sims.solana.head());
+        result.bitcoin_head = self.sims.bitcoin.as_ref().map(|b| b.head());
+        result.xrpl_head = self.sims.xrpl.as_ref().map(|x| x.head());
         Ok(result)
     }
 }
@@ -217,17 +321,10 @@ struct Journal {
 pub(crate) struct DurableChains {
     inner: Mutex<Journal>,
     floor: PathBuf,
-    genesis: UnixSeconds,
-    seeds: ([u8; 32], [u8; 32]),
-    wallets: ([u8; 20], [u8; 32]),
+    setup: SimSetup,
 }
 impl DurableChains {
-    pub(crate) fn open(
-        path: &Path,
-        genesis: UnixSeconds,
-        seeds: ([u8; 32], [u8; 32]),
-        wallets: ([u8; 20], [u8; 32]),
-    ) -> OicResult<Arc<Self>> {
+    pub(crate) fn open(path: &Path, setup: SimSetup) -> OicResult<Arc<Self>> {
         let floor = path.with_extension("floor");
         let minimum: u64 = if floor.exists() {
             crate::storage::read(&floor)?
@@ -247,7 +344,7 @@ impl DurableChains {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io)?;
         let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let mut pair = Pair::new(genesis, seeds.0, seeds.1, wallets.0, wallets.1)?;
+        let mut pair = Pair::new(&setup)?;
         let mut entries: Vec<Entry> = Vec::new();
         let mut last = Hash32::ZERO;
         for line in bytes[..complete]
@@ -284,9 +381,7 @@ impl DurableChains {
                 poisoned: false,
             }),
             floor,
-            genesis,
-            seeds,
-            wallets,
+            setup,
         }))
     }
     fn apply(&self, id: String, mutation: Mutation, at: UnixSeconds) -> OicResult<Outcome> {
@@ -306,9 +401,7 @@ impl DurableChains {
                 ..existing.outcome.clone()
             });
         }
-        let at = at
-            .max(journal.pair.evm.clock().now())
-            .max(journal.pair.solana.clock().now());
+        let at = at.max(journal.pair.sims.latest_clock());
         if journal.entries.len() >= 20_000
             || journal.file.metadata().map_err(io)?.len() > 60 * 1024 * 1024
         {
@@ -316,13 +409,7 @@ impl DurableChains {
         }
         // Validate deterministically against a fresh replay before persisting a
         // command. Rejected RPCs must not make the journal unrecoverable.
-        let mut scratch = Pair::new(
-            self.genesis,
-            self.seeds.0,
-            self.seeds.1,
-            self.wallets.0,
-            self.wallets.1,
-        )?;
+        let mut scratch = Pair::new(&self.setup)?;
         for e in &journal.entries {
             scratch.apply(&e.mutation, e.at)?;
         }
@@ -364,27 +451,28 @@ impl DurableChains {
             at,
         )
     }
-    pub(crate) fn simulators(&self) -> OicResult<(Arc<EvmSimulator>, Arc<SolanaSimulator>)> {
+    pub(crate) fn simulators(&self) -> OicResult<Sims> {
         let j = self.inner.lock().map_err(io)?;
-        Ok((j.pair.evm.clone(), j.pair.solana.clone()))
+        Ok(j.pair.sims.clone())
     }
     pub(crate) fn tick(&self, now: UnixSeconds) -> OicResult<()> {
         let j = self.inner.lock().map_err(io)?;
         if j.poisoned {
             return Err(io("ambiguous simulator write; restart required"));
         }
-        j.pair.evm.clock().set(now)?;
-        j.pair.solana.clock().set(now)
+        j.pair.sims.set_clocks(now)
     }
     pub(crate) fn client(
         self: &Arc<Self>,
         chain: Chain,
         clock: Arc<dyn oic_authorization_state::Clock>,
     ) -> OicResult<Arc<dyn ChainClient>> {
-        let (evm, solana) = self.simulators()?;
+        let sims = self.simulators()?;
         let delegate: Arc<dyn ChainClient> = match chain {
-            Chain::Evm => Arc::new(EvmSimulatorClient::new(evm)),
-            Chain::Solana => Arc::new(SolanaSimulatorClient::new(solana)),
+            Chain::Evm => Arc::new(EvmSimulatorClient::new(sims.evm)),
+            Chain::Solana => Arc::new(SolanaSimulatorClient::new(sims.solana)),
+            Chain::Bitcoin => Arc::new(BitcoinSimulatorClient::new(sims.bitcoin()?.clone())),
+            Chain::Xrpl => Arc::new(XrplSimulatorClient::new(sims.xrpl()?.clone())),
         };
         Ok(Arc::new(DurableClient {
             journal: self.clone(),

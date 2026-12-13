@@ -19,9 +19,9 @@
 //!
 //! The demo bootstraps a development stack in a temp dir, serves its router
 //! on an ephemeral loopback port, and drives it over HTTP: an EVM transfer
-//! (development single-key secp256k1, 1-of-1) and a Solana transfer (FROST
-//! ed25519 2-of-3) each settle after an independent approver recomputes and
-//! signs the operation. It then tampers with the EVM approval package's
+//! and a Bitcoin P2WPKH transfer (development single-key secp256k1, 1-of-1),
+//! a Solana transfer and an XRP Ledger payment (FROST ed25519 2-of-3) each
+//! settle after an independent approver recomputes and signs the operation. It then tampers with the EVM approval package's
 //! amount and requires the independent verifier to refuse it, and finally
 //! verifies the `OperationsExport` audit journal and its signed events and
 //! checkpoints.
@@ -153,8 +153,17 @@ const EVM_FEE: u128 = 21_000 * 1_100_000_000; // gas * price, per the EVM simula
 /// Expected Solana network fee in lamports.
 const SOL_FEE: u128 = 5_200; // lamports, per the Solana simulator profile
 
+/// The chains the demo settles, in catalog order: name, label, backend.
+const CHAINS: [(&str, &str, &str); 4] = [
+    ("evm", "EVM", "DEVELOPMENT single-key secp256k1, 1-of-1"),
+    ("solana", "Solana", "FROST ed25519 2-of-3"),
+    ("bitcoin", "Bitcoin", "DEVELOPMENT single-key secp256k1 (P2WPKH), 1-of-1"),
+    ("xrpl", "XRPL", "FROST ed25519 2-of-3"),
+];
+
 /// The whole demo: bootstrap a throwaway stack, refuse a non-dev stack,
-/// settle EVM then Solana, prove the tampered package is refused, and verify
+/// settle EVM, Solana, Bitcoin and XRPL in turn, prove the tampered package
+/// is refused, and verify
 /// the audit export. Each step's failure is returned with context naming the
 /// step; nothing is retried.
 async fn run_demo(check: bool) -> Result<()> {
@@ -207,37 +216,22 @@ async fn run_demo(check: bool) -> Result<()> {
 
     report.header(&catalog);
 
-    // (2) EVM transfer — DEVELOPMENT single-key secp256k1 (NOT threshold).
-    let evm = settle(
-        &h,
-        &verifier,
-        &approver_key,
-        "evm",
-        0,
-        "DEVELOPMENT single-key secp256k1, 1-of-1",
-    )
-    .await
-    .context("EVM settlement")?;
-    report.settlement(1, "EVM", &evm);
+    // (2) One transfer per chain: the secp256k1 chains on DEVELOPMENT
+    // single keys (NOT threshold), the Ed25519 chains on FROST 2-of-3.
+    let mut settled = Vec::new();
+    for (index, (chain, name, label)) in CHAINS.into_iter().enumerate() {
+        let s = settle(&h, &verifier, &approver_key, chain, index, label)
+            .await
+            .with_context(|| format!("{name} settlement"))?;
+        report.settlement(index + 1, name, &s);
+        settled.push(s);
+    }
 
-    // (3) Solana transfer — FROST ed25519 2-of-3 threshold.
-    let solana = settle(
-        &h,
-        &verifier,
-        &approver_key,
-        "solana",
-        1,
-        "FROST ed25519 2-of-3",
-    )
-    .await
-    .context("Solana settlement")?;
-    report.settlement(2, "Solana", &solana);
-
-    // (4) THEFT BLOCKED — the headline security property.
-    let refusal = attempt_theft(&verifier, &approver_key, &evm)?;
+    // (3) THEFT BLOCKED — the headline security property.
+    let refusal = attempt_theft(&verifier, &approver_key, &settled[0])?;
     report.theft_blocked(&refusal);
 
-    // (5) Audit log — the signed OperationsExport journal.
+    // (4) Audit log — the signed OperationsExport journal.
     let export = h
         .ok("GET", "/v1/export", &h.tokens["reader"], None)
         .await
@@ -380,7 +374,8 @@ struct Settlement {
     display: ApprovalDisplay,
 }
 
-/// Run one transfer end to end on `chain` (`evm` or `solana`), using the
+/// Run one transfer end to end on `chain` (`evm`, `solana`, `bitcoin` or
+/// `xrpl`), using the
 /// catalog's wallet, asset, and destination at `index`: fund and finalize the
 /// wallet, post the intent, have the independent verifier render and approve
 /// the preview, submit, finalize, and check that the beneficiary received
@@ -523,7 +518,13 @@ async fn settle(
         bail!("{chain}: beneficiary balance {beneficiary} != {TRANSFER}");
     }
     let wallet_after = amount(&balance["wallet_balance"])?;
-    let fee = if chain == "evm" { EVM_FEE } else { SOL_FEE };
+    let fee = match chain {
+        "evm" => EVM_FEE,
+        "solana" => SOL_FEE,
+        // A Bitcoin fee (inputs minus outputs) and an XRPL `Fee` are fixed
+        // in the signed bytes: exactly the fee the approver saw.
+        _ => display.max_native_fee_base_units.parse().context("approved network fee")?,
+    };
     if wallet_after != wallet_before - TRANSFER - fee {
         bail!(
             "{chain}: wallet debit mismatch: before {wallet_before}, after {wallet_after}, \
@@ -587,8 +588,8 @@ fn token(handoff: &Path, name: &str) -> Result<String> {
 }
 
 /// Build the independent verifier from the handoff `trust.json`: its
-/// administrative keys, chain profiles, the EVM and Solana adapters, and an
-/// administrative quorum of 2.
+/// administrative keys, chain profiles, the EVM, Solana, Bitcoin and XRPL
+/// adapters, and an administrative quorum of 2.
 fn build_verifier(handoff: &Path) -> Result<IndependentVerifier> {
     let trust: Value = serde_json::from_slice(&fs::read(handoff.join("trust.json"))?)
         .context("parse handoff trust.json")?;
@@ -613,6 +614,14 @@ fn build_verifier(handoff: &Path) -> Result<IndependentVerifier> {
             AdapterId::unchecked("solana"),
             Arc::new(oic_adapter_solana::SolanaAdapter) as Arc<dyn ChainAdapter>,
         ),
+        (
+            AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
+            Arc::new(oic_adapter_bitcoin::BitcoinAdapter) as Arc<dyn ChainAdapter>,
+        ),
+        (
+            AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
+            Arc::new(oic_adapter_xrpl::XrplAdapter) as Arc<dyn ChainAdapter>,
+        ),
     ]);
     let profiles: Vec<ChainProfile> = serde_json::from_value(trust["chain_profiles"].clone())?;
     Ok(IndependentVerifier::new(adapters, profiles, admins, 2))
@@ -633,14 +642,13 @@ fn print_header(catalog: &Value) {
         "environment: {}   [dev-only guard passed — see trust_sufficient in crates/policy-kernel/src/lib.rs]",
         catalog["environment_id"].as_str().unwrap_or("?")
     );
-    println!(
-        "backend:     evm    = {}",
-        catalog["backend_limits"]["evm"].as_str().unwrap_or("?")
-    );
-    println!(
-        "             solana = {}",
-        catalog["backend_limits"]["solana"].as_str().unwrap_or("?")
-    );
+    for (i, (chain, _, _)) in CHAINS.iter().enumerate() {
+        println!(
+            "{:<13}{chain:<8}= {}",
+            if i == 0 { "backend:" } else { "" },
+            catalog["backend_limits"][chain].as_str().unwrap_or("?")
+        );
+    }
     println!();
     println!("What each party verified:");
     println!("  • Independent approver — recomputed the operation from the candidate BYTES,");
@@ -653,7 +661,7 @@ fn print_header(catalog: &Value) {
 /// Narrated mode: one transfer's receipt.
 fn print_settlement(n: usize, chain: &str, s: &Settlement) {
     println!();
-    println!("[{n}/2] {chain} transfer  —  {}", s.label);
+    println!("[{n}/{}] {chain} transfer  —  {}", CHAINS.len(), s.label);
     println!(
         "       amount:      {} base units  ({}, {})",
         s.amount_base_units, s.symbol, s.amount_display
