@@ -132,6 +132,7 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
     pub fn advance_signed_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         loop {
             let current = self.store.material_enrollment()?.ok_or_else(|| OicError::unsupported("no material enrollment is installed"))?;
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
@@ -278,6 +279,7 @@ impl<S: AuthorityStore> Api<S> {
     /// in force and completes; one built on an enrollment that has since
     /// moved is rejected.
     pub(crate) fn activate_enrollment(&self, proposal: ConfigurationProposal, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
         let active = ConfigurationProposal { state: ProposalState::Active { at: now, commit_sequence: None }, ..proposal.clone() };
@@ -321,6 +323,7 @@ impl<S: AuthorityStore> Api<S> {
     /// authority's administrative quorum did not sign, and (`ScopeMismatch`)
     /// one for another institution or environment.
     pub fn install_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<MaterialEnrollment> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let config = self.coordinator.authority().config();
         if enrollment.institution_id != config.institution_id || enrollment.environment_id != config.environment_id {
             return Err(OicError::scope("material enrollment belongs to another institution or environment"));
@@ -374,6 +377,7 @@ impl<S: AuthorityStore> Api<S> {
     /// did not sign ([`Api::check_signer_quorums_for`]). The caller persists
     /// the returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
         let record = EnrolledAsset { asset: asset.clone(), proposal_id: proposal.proposal_id.clone() };

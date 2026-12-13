@@ -39,13 +39,15 @@ use crate::governance::is_final;
 use oic_authorization_state::{admin_roster_diff, PolicyChangeOutcome, ScheduledAdminRoster};
 use oic_signer::{admin_roster_hash, check_admin_roster_order, check_admin_roster_shape, verify_admin_roster, verify_admin_roster_succession, AdminRoster};
 
-/// Serializes the authority's roster scheduling with the API store's record
-/// of it. The authority keeps one scheduled roster and the store marks one
-/// proposal scheduled; two approvals racing between those two writes could
-/// otherwise leave the authority holding one roster and the store the other.
-/// The authority is a single fenced writer in this process, so a process-wide
-/// lock covers every writer.
-static ROSTER_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Serializes roster changes with the writes they depend on. A roster is
+/// checked against the enrollment, signer trust configuration and
+/// destinations in the API store and then written to the authority; every
+/// write of those objects takes this lock, so none lands between the check
+/// and the authority write (guards checked after the authority committed
+/// would be too late). It also keeps the authority's scheduled roster and
+/// the store's scheduled proposal the same. The authority is a single fenced
+/// writer in this process, so a process-wide lock covers every writer.
+pub(crate) static ROSTER_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Body of `GET /v1/admin-roster`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +284,19 @@ impl<S: AuthorityStore> Api<S> {
             Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
         };
         let state = match authority.propose_admin_roster(&signed) {
-            Ok(PolicyChangeOutcome::Activated { commit_sequence }) => ProposalState::Active { at: now, commit_sequence: Some(commit_sequence) },
+            Ok(PolicyChangeOutcome::Activated { commit_sequence }) => {
+                // Putting it in force cleared the authority's schedule:
+                // scheduled roster proposals are obsolete, or their quorum
+                // would keep gating other changes.
+                let active = ConfigurationProposal { state: ProposalState::Active { at: now, commit_sequence: Some(commit_sequence) }, ..proposal.clone() };
+                let reason = format!("admin roster proposal {} went in force first", proposal.proposal_id);
+                let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &active);
+                self.store.replace_record_and_update_others(swap, &[], |other: ConfigurationProposal| {
+                    (matches!(other.change, ConfigurationChange::AdminRoster { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
+                        .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
+                })?;
+                return Ok(active);
+            }
             Ok(PolicyChangeOutcome::Scheduled { activates_at, .. }) => {
                 let scheduled = ConfigurationProposal { state: ProposalState::Scheduled { activates_at }, ..proposal.clone() };
                 let reason = format!("superseded by admin roster proposal {}", proposal.proposal_id);

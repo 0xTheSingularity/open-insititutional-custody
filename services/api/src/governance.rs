@@ -1030,6 +1030,7 @@ impl<S: AuthorityStore> Api<S> {
     fn apply(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
         match &proposal.change {
             ConfigurationChange::Destination { destination, min_signatures: Some(_) } => {
+                let _serial = crate::admin_roster::ROSTER_WRITES.lock();
                 // A re-signing: the same version, now with more signatures.
                 let mut signed = destination.clone();
                 signed.administrative_signatures = proposal.signatures.clone();
@@ -1043,6 +1044,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ConfigurationChange::Destination { destination, min_signatures: None } => {
+                let _serial = crate::admin_roster::ROSTER_WRITES.lock();
                 let mut signed = destination.clone();
                 signed.administrative_signatures = proposal.signatures.clone();
                 let id = destination_record_id(&signed.destination_id, signed.version);

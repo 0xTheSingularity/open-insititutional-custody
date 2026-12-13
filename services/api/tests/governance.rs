@@ -1028,6 +1028,49 @@ async fn admin_roster_activation_rechecks_the_enrollment_in_force() {
     assert_eq!(state(&two), "active", "two of the roster in force suffice: {two}");
 }
 
+/// Codex finding on PR #117: a narrowing roster that goes in force while a
+/// widening one is scheduled clears the authority's schedule, and the
+/// scheduled proposal is rejected with it, so its quorum stops gating
+/// other changes.
+///
+/// Verify: `cargo test -p oic-service-api --test governance immediate_roster`
+#[tokio::test]
+async fn immediate_roster_rejects_the_displaced_schedule() {
+    let (world, evm, _dir, api, app) = setup(DELAY);
+    let c = &evm.chain;
+    api.install_material_enrollment(
+        &oic_policy_kernel::sign_material_enrollment(
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+            &world.admins,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let genesis = world.authority.admin_roster().unwrap();
+    let (_, wider) = propose_roster(&app, &with_admin4(&genesis, 3)).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &wider, n).await;
+    }
+    let wider_id = wider["proposal_id"].as_str().unwrap();
+    let get = |id: String| { let app = app.clone(); async move { call(&app, "GET", &format!("/v1/configuration-proposals/{id}"), "only-read", None).await.1 } };
+    assert_eq!(state(&get(wider_id.into()).await), "scheduled");
+
+    let mut narrower = genesis.successor().unwrap();
+    narrower.admin_keys.retain(|(id, _)| id.as_str() != "admin-3");
+    let (status, proposal) = propose_roster(&app, &narrower).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(world.authority.scheduled_admin_roster().unwrap(), None);
+    assert_eq!(state(&get(wider_id.into()).await), "rejected", "the displaced proposal");
+
+    let (_, resign) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 2 }))).await;
+    admin_approves(&app, &world, &resign, 0).await;
+    let (_, two) = admin_approves(&app, &world, &resign, 1).await;
+    assert_eq!(state(&two), "active", "the displaced roster's quorum of three no longer counts: {two}");
+}
+
 /// While a roster raising the administrator quorum is scheduled, an asset
 /// enrollment needs that quorum too: two signatures leave it pending rather
 /// than activating an enrollment that would later make the API reject the

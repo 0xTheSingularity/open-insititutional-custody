@@ -72,6 +72,7 @@ impl<S: AuthorityStore> Api<S> {
     /// one for another institution or environment, or without its own
     /// administrative quorum (`InvalidRequest`, `InvalidSignature`).
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
+        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
         let authority = self.coordinator.authority();
         verify_signer_trust_config(config, &authority.admin_roster()?, &authority.config().institution_id, &authority.config().environment_id)?;
         let _serial = crate::governance::GOVERNANCE_WRITES.lock();
@@ -256,6 +257,8 @@ impl<S: AuthorityStore> Api<S> {
         let ConfigurationChange::SignerTrust { config, .. } = &proposal.change else {
             return Err(OicError::internal("not a signer trust proposal"));
         };
+        // Held until the write, released before a retry (not reentrant).
+        let serial = crate::admin_roster::ROSTER_WRITES.lock();
         let mut signed = SignerTrustConfig::clone(config);
         signed.administrative_signatures = proposal.signatures.clone();
         let current = self.current_signer_trust()?;
@@ -288,6 +291,7 @@ impl<S: AuthorityStore> Api<S> {
                 if stored != proposal {
                     return Ok(stored);
                 }
+                drop(serial);
                 self.apply_signer_trust(stored, now)
             }
             Err(e) => Err(e),
