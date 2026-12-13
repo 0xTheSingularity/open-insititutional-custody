@@ -925,7 +925,26 @@ impl SignerCore {
                     if !matches!(session.outcome, Some(SessionResult::Share(_)) | Some(SessionResult::Complete(_))) {
                         return Err(rejected(ErrorCode::SessionRejected));
                     }
-                    Ok(SessionResult::Complete(self.signer.aggregate(session_id, shares)?))
+                    match self.signer.aggregate(session_id, shares) {
+                        Ok(signature) => Ok(SessionResult::Complete(signature)),
+                        // Identifiable abort (RFC 0001 §14, signer participation
+                        // evidence): journal who the provider named before the
+                        // error, with its culprits, goes back to the coordinator.
+                        Err(e) if e.code == ErrorCode::MisbehavingParticipant && !e.culprits.is_empty() => {
+                            let names = e.culprits.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(",");
+                            match self.config.audit.append(
+                                self.config.node_id.as_str(),
+                                "signer.misbehaving_participant",
+                                BTreeMap::from([("envelope".into(), session.envelope_hash), ("session".into(), sha256(session_id.as_str().as_bytes()))]),
+                                session.policy_epoch,
+                                &format!("culprits={names}"),
+                            ) {
+                                Ok(_) => Err(e),
+                                Err(_) => Err(rejected(ErrorCode::RecoveryRequired)),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 SessionControl::Abort { session_id, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
@@ -968,7 +987,8 @@ impl SignerCore {
             ok => ok,
         };
         // Do not send detailed adapter/backend inputs back to a net process.
-        SessionReply { request_id, result: result.map_err(|e| rejected(e.code)) }
+        // Culprits are participant ids, not secrets: they stay (RFC 0001 §6.1).
+        SessionReply { request_id, result: result.map_err(|e| rejected(e.code).with_culprits(e.culprits)) }
     }
 
     /// Journal a refused session open at power-of-two counts per sender. The
