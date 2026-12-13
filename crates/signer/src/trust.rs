@@ -359,13 +359,40 @@ impl Readable for ChainProfile {
             finality_depth,
             max_evidence_age_seconds,
             accepted_trust_levels,
+            evidence_sources,
         } = self;
         format!(
-            "profile {chain_profile_id} \"{display_name}\" adapter={adapter_id} network={network_id} binding={} versions={} finality={finality_commitment} depth={finality_depth} max_evidence_age_seconds={max_evidence_age_seconds} trust_levels={}",
+            "profile {chain_profile_id} \"{display_name}\" adapter={adapter_id} network={network_id} binding={} versions={} finality={finality_commitment} depth={finality_depth} max_evidence_age_seconds={max_evidence_age_seconds} trust_levels={} evidence_sources={}",
             network_binding.to_hex(),
             accepted_versions.readable(),
             accepted_trust_levels.readable(),
+            evidence_sources.readable(),
         )
+    }
+}
+
+impl Readable for EnrolledEvidenceSource {
+    fn readable(&self) -> String {
+        let EnrolledEvidenceSource { source_id, failure_domain, kind, public_key } = self;
+        let kind = match kind {
+            EvidenceSourceKind::ValidatingNode => "validating_node",
+            EvidenceSourceKind::Provider => "provider",
+        };
+        format!("source {source_id} kind={kind} failure_domain={failure_domain} key={} {}", public_key.scheme.readable(), public_key.bytes.to_hex())
+    }
+}
+
+impl Readable for SchemeId {
+    fn readable(&self) -> String {
+        match self {
+            SchemeId::EcdsaSecp256k1Keccak256Prehashed => "ecdsa_secp256k1_keccak256_prehashed",
+            SchemeId::Ed25519Pure => "ed25519_pure",
+            SchemeId::WebAuthnEs256 => "web_authn_es256",
+            SchemeId::SchnorrBip340 => "schnorr_bip340",
+            SchemeId::EcdsaSecp256k1Sha256dPrehashed => "ecdsa_secp256k1_sha256d_prehashed",
+            SchemeId::EcdsaSecp256k1Sha256Prehashed => "ecdsa_secp256k1_sha256_prehashed",
+        }
+        .into()
     }
 }
 

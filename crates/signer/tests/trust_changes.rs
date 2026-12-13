@@ -263,6 +263,11 @@ fn signer_trust_diff_classifies_evidence_sources() {
     let lost = diff(&|s| s.retain(|x| x.source_id.as_str() != "node-b"));
     assert_eq!(lost.direction, ChangeDirection::Narrowing);
     assert_eq!((lost.entries.len(), lost.entries[0].after.clone()), (1, None));
+    assert_eq!(
+        gained.entries[0].after.as_deref(),
+        Some(format!("source node-c kind=validating_node failure_domain=node-c-operator key=ed25519_pure {}", "03".repeat(32)).as_str()),
+        "a source reads as a display string"
+    );
     assert_eq!(diff(&|s| s[0].public_key.bytes = Bytes(vec![9; 32])).direction, ChangeDirection::Widening, "a new key under an id");
     assert_eq!(diff(&|s| s[0].kind = EvidenceSourceKind::Provider).direction, ChangeDirection::Widening);
     assert_eq!(diff(&|s| s[1] = source("node-c", 3)).direction, ChangeDirection::Widening, "a swap gains a source");
