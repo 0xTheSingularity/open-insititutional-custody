@@ -674,10 +674,7 @@ impl<S: AuthorityStore> Api<S> {
             ProposalState::PendingApprovals => {
                 // Signer trust: the signers' own governance, quorum and delay.
                 if let ConfigurationChange::SignerTrust { config } = &proposal.change {
-                    return match self.signer_trust_quorum(&proposal, config, now)? {
-                        Some(state) => self.settle(proposal, state),
-                        None => Ok(proposal),
-                    };
+                    return self.advance_signer_trust(proposal.clone(), config, now);
                 }
                 if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
                     return Ok(proposal);

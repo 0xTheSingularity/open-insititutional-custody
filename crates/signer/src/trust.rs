@@ -237,16 +237,33 @@ pub fn check_signer_trust_shape(c: &SignerTrustConfig, institution_id: &Institut
     Ok(())
 }
 
-/// Check that `next` follows `current`: exactly one epoch above it, naming
-/// its hash (`Conflict` otherwise), and signed by a quorum of `current`'s
-/// administrative keys (`InvalidSignature`).
-pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
+/// Check, without signatures, that `next` can follow `current`: exactly one
+/// epoch above it and naming its hash (`Conflict` otherwise), and keeping
+/// the key of every administrator credential it keeps (`InvalidRequest`).
+/// A changed key under the same credential id could never collect both the
+/// predecessor's and its own quorum, since a credential signs once: rotate
+/// a key by adding it under a new credential id, then removing the old one.
+pub fn check_signer_trust_order(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
     if next.config_epoch.0 != current.config_epoch.0.saturating_add(1) || next.previous_config_hash != Some(signer_trust_hash(current)?) {
         return Err(OicError::new(
             ErrorCode::Conflict,
-            format!("signer trust configuration epoch {} does not follow the configuration {} in force", next.config_epoch, current.config_epoch),
+            format!("signer trust configuration must be epoch {} naming the configuration {} in force", current.config_epoch.0 + 1, current.config_epoch),
         ));
     }
+    let before: BTreeMap<_, _> = current.governance.admin_keys.iter().map(|(id, k)| (id, k)).collect();
+    if let Some((id, _)) = next.governance.admin_keys.iter().find(|(id, k)| before.get(id).is_some_and(|old| *old != k)) {
+        return Err(OicError::invalid_request(format!(
+            "administrator {id} keeps its credential id with a new key; add the new key under a new credential id, then remove the old one"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that `next` follows `current` ([`check_signer_trust_order`]) and
+/// is signed by a quorum of `current`'s administrative keys
+/// (`InvalidSignature`).
+pub fn verify_signer_trust_succession(current: &SignerTrustConfig, next: &SignerTrustConfig) -> OicResult<()> {
+    check_signer_trust_order(current, next)?;
     let g = &current.governance;
     let n = count_quorum_signatures(&signer_trust_hash(next)?.0, &next.administrative_signatures, &g.admin_keys);
     if n < usize::from(g.admin_quorum) {

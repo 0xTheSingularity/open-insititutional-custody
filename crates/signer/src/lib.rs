@@ -283,6 +283,11 @@ fn floor_vs(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, genera
     Ok(if floor_at_most(ledger, &key, 0, &session)? { None } else { Some(Ordering::Greater) })
 }
 
+/// Floor name of the activation time a signer recorded for `change`.
+fn activation_floor(change: &TrustChange) -> OicResult<String> {
+    Ok(format!("trust change {:?} epoch {} {} activates at", change.kind(), change.epoch().0, &change.hash()?.to_hex()[..16]))
+}
+
 fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
     let h = domain_hash(domains::SIGNER_FENCE, participant)?;
     KeyId::new(format!("oic-signer-fence/{}", &h.to_hex()[..32])).ok_or_else(|| OicError::internal("fence key id"))
@@ -950,8 +955,7 @@ impl Signer {
     /// Raise a rollback-protected floor for `change`'s activation time, so a
     /// store edited (or restored) to an earlier time is refused.
     fn ratchet_activation(&self, change: &TrustChange, activates_at: UnixSeconds) -> OicResult<()> {
-        let name = format!("trust change {:?} epoch {} {} activates at", change.kind(), change.epoch().0, &change.hash()?.to_hex()[..16]);
-        ratchet_floor(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &name, activates_at.0)
+        ratchet_floor(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &activation_floor(change)?, activates_at.0)
     }
 
     /// Keep scheduled trust changes in `store` from now on, and reload the
@@ -962,7 +966,9 @@ impl Signer {
     /// stored change is checked again against the trust in force (quorum,
     /// order, scope) and its diff recomputed; one that no longer applies,
     /// for example because a newer object went in force, is dropped with a
-    /// `TrustChangeDiscarded` event. A stored activation time earlier than
+    /// `TrustChangeDiscarded` event, as is one this signer never scheduled
+    /// (no activation time in its one-time ledger), so an edited store cannot
+    /// add a change that skips the delay. A stored activation time earlier than
     /// the one this signer recorded in its one-time ledger is refused with
     /// `RecoveryRequired`, so editing or restoring the store cannot shorten
     /// the delay; a store that lost a change only makes the next proposal
@@ -982,7 +988,16 @@ impl Signer {
             if outcome.kind != kind || outcome.epoch != epoch || outcome.hash != hash || pending.contains_key(&kind) {
                 return Err(OicError::new(ErrorCode::RecoveryRequired, "trust change store entry does not match its change, or repeats a kind"));
             }
+            let scheduled_here = floor_vs(self.ledger.as_ref(), &self.identity.participant_id, self.generation, &activation_floor(&change)?, activates_at.0)?.is_some();
             match self.check_trust_change(&roots, &change) {
+                // Scheduling records the floor before storing the change, so
+                // a change without one was never scheduled by this signer.
+                Ok(_) if !scheduled_here => events.push(SignerEvent::TrustChangeDiscarded {
+                    kind,
+                    epoch,
+                    hash,
+                    reason: "this signer never scheduled the stored change; propose it again to start its delay".into(),
+                }),
                 Ok((_, diff)) => {
                     self.ratchet_activation(&change, activates_at)?;
                     let outcome = TrustChangeOutcome { kind, epoch, hash, diff, state: TrustChangeState::Scheduled { activates_at } };

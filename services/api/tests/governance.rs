@@ -778,6 +778,9 @@ async fn signer_trust_proposals_carry_governance_diffs_quorum_and_delay() {
     let mut skipped = wider.clone();
     skipped.config_epoch = Epoch(3);
     assert_eq!(call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&skipped)).await.0, StatusCode::CONFLICT);
+    let rotated = next(&genesis, &|c| c.governance.admin_keys[0].1 = SigningKey::from_bytes(&[64; 32]).verifying_key());
+    let (status, error) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", body(&rotated)).await;
+    assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &json!("INVALID_REQUEST")), "a key rotates under a new credential id: {error}");
 
     // A second widening proposal at the same epoch, to be superseded.
     let other = next(&genesis, &|c| {

@@ -322,7 +322,23 @@ fn restart_keeps_a_scheduled_change_and_its_activation_time() {
     assert!(third.scheduled_trust_changes().is_empty());
     assert!(FileTrustChangeStore::new(&path).load().unwrap().is_empty(), "activation clears the store");
     drop(third);
-    assert_eq!(reopen(&d, TrustRoots { trust_config: wider, ..d.roots.clone() }), Ok(()), "the activated configuration reopens");
+    assert_eq!(reopen(&d, TrustRoots { trust_config: wider.clone(), ..d.roots.clone() }), Ok(()), "the activated configuration reopens");
+
+    // A validly signed change written into the store, which this signer
+    // never scheduled, is discarded rather than activated without its delay.
+    let mut wider2 = wider.successor().unwrap();
+    wider2.chain_profiles[0].accepted_versions.push("v-next".into());
+    let wider2 = sign(&d.c.world, wider2);
+    let mut injected = stored[0].clone();
+    injected.outcome.epoch = wider2.config_epoch;
+    injected.outcome.hash = signer_trust_hash(&wider2).unwrap();
+    injected.outcome.state = TrustChangeState::Scheduled { activates_at: t0 };
+    injected.change = TrustChange::SignerTrust(wider2);
+    store.store(&[injected]).unwrap();
+    let fourth = reopen_with_store(&d, TrustRoots { trust_config: wider.clone(), ..d.roots.clone() }, Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    assert!(fourth.scheduled_trust_changes().is_empty(), "an unscheduled stored change is dropped");
+    assert!(fourth.activate_due_trust_changes(due).unwrap().is_empty());
+    assert_eq!(fourth.trust_config(), wider);
 }
 
 /// Governance follows the same rules: adding an approver or lowering the
@@ -378,6 +394,12 @@ fn governance_changes_are_quorum_signed_by_the_admins_in_force_and_delay_widenin
     let out = s.propose_trust_change(TrustChange::SignerTrust(by_removed), t0).unwrap();
     assert_eq!(out.diff.direction, ChangeDirection::Widening, "a lower quorum widens");
     assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
+
+    // A new key under a kept credential id could never collect both the
+    // predecessor's and its own quorum: refused, rotate under a new id.
+    let mut rotated = s.trust_config().successor().unwrap();
+    rotated.governance.admin_keys[0].1 = ed25519_dalek::SigningKey::from_bytes(&[78; 32]).verifying_key();
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(sign_signer_trust_config(rotated, &w.admins[1..3]).unwrap()), t0)), ErrorCode::InvalidRequest);
 }
 
 /// The governance diff: new or changed admin keys, approvers and authority

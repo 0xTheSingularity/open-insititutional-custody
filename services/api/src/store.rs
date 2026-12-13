@@ -209,6 +209,41 @@ impl ApiStore {
         Ok(())
     }
 
+    /// In one SQLite transaction: compare-and-swap `(kind, id)` from `old` to
+    /// `new`, and replace every other record of `kind` for which `update`
+    /// returns a new value. The transaction holds the write lock from its
+    /// start, so `update` sees what concurrent writers committed. Returns
+    /// `Conflict` and writes nothing when the swap fails.
+    pub(crate) fn replace_record_and_update_others<T: serde::Serialize + serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+        old: &T,
+        new: &T,
+        update: impl Fn(T) -> Option<T>,
+    ) -> OicResult<()> {
+        let old_body = serde_json::to_string(old).map_err(storage)?;
+        let new_body = serde_json::to_string(new).map_err(storage)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        let others: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, body FROM api_records WHERE kind=?1 AND id<>?2").map_err(storage)?;
+            let rows = stmt.query_map(params![kind, id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage)?;
+            rows.collect::<Result<_, _>>().map_err(storage)?
+        };
+        for (other_id, body) in others {
+            let value: T = serde_json::from_str(&body).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt")))?;
+            if let Some(updated) = update(value) {
+                let updated = serde_json::to_string(&updated).map_err(storage)?;
+                tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3", params![updated, kind, other_id]).map_err(storage)?;
+            }
+        }
+        if tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3 AND body=?4", params![new_body, kind, id, old_body]).map_err(storage)? != 1 {
+            return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
+        }
+        tx.commit().map_err(storage)
+    }
+
     /// In one SQLite transaction: compare-and-swap `swap = (kind, id, old,
     /// new)` and insert `insert = (kind, id, value)`, which must not exist
     /// yet. Returns `Conflict` and writes nothing when either check fails, so

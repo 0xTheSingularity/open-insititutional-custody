@@ -101,6 +101,9 @@ pub struct Stack {
     /// Where the signer trust configuration the signers put in force is
     /// kept, so a restart opens them with it.
     signer_trust_file: PathBuf,
+    /// What `signer_trust_file` durably holds (`None` before the first
+    /// write), so a failed write is retried on the next sync.
+    signer_trust_saved: std::sync::Mutex<Option<oic_signer::SignerTrustConfig>>,
     _lock: File,
 }
 
@@ -319,13 +322,13 @@ impl Stack {
         let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
         let signer_assets = enrolled.assets.clone();
         let signer_trust_file = state.join(SIGNER_TRUST_FILE);
+        let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() { Some(read(&signer_trust_file)?) } else { None };
         let roots = TrustRoots {
-            trust_config: match &p.trust_config {
+            trust_config: match (&signer_trust_saved, &p.trust_config) {
                 // The configuration the signers last put in force: they
                 // refuse to open with an older or a newer one.
-                _ if signer_trust_file.exists() => read(&signer_trust_file)?,
-                Some(c) => c.clone(),
-                None => {
+                (Some(c), _) | (None, Some(c)) => c.clone(),
+                (None, None) => {
                     let admin = dev_admin.as_ref().ok_or_else(|| {
                         OicError::invalid_request("this install predates signer trust configurations and has no development admin keys to sign one; bootstrap a new install")
                     })?;
@@ -652,6 +655,7 @@ impl Stack {
             signer_assets,
             signers,
             signer_trust_file,
+            signer_trust_saved: std::sync::Mutex::new(signer_trust_saved),
             _lock: lock,
         });
         if let Err(e) = stack.sync_signer_trust() {
@@ -667,9 +671,10 @@ impl Stack {
     ///
     /// Each signer checks the quorum and order again and enforces the
     /// expansion delay on its own clock; it keeps a scheduled change in its
-    /// trust change store, so a restart keeps the activation time. When the
-    /// configuration in force changes it is written to `signer-trust.json`,
-    /// which the next open uses. Runs at open and after every request.
+    /// trust change store, so a restart keeps the activation time. Whenever
+    /// the configuration in force differs from what `signer-trust.json`
+    /// holds it is written there (again after a failed write), and the next
+    /// open uses it. Runs at open and after every request.
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
     pub fn sync_signer_trust(&self) -> OicResult<()> {
@@ -677,7 +682,6 @@ impl Stack {
         let mut signed: Vec<oic_signer::SignerTrustConfig> =
             self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
         signed.sort_by_key(|c| c.config_epoch);
-        let before = self.signer_trust_config();
         for signer in &self.signers {
             for config in &signed {
                 let in_force = signer.trust_config().config_epoch;
@@ -687,9 +691,11 @@ impl Stack {
             }
             signer.activate_due_trust_changes(now)?;
         }
-        let after = self.signer_trust_config();
-        if after != before {
-            replace(&self.signer_trust_file, &after)?;
+        let in_force = self.signer_trust_config();
+        let mut saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
+        if saved.as_ref() != Some(&in_force) {
+            replace(&self.signer_trust_file, &in_force)?;
+            *saved = Some(in_force);
         }
         Ok(())
     }

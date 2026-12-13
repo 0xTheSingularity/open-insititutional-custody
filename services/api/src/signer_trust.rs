@@ -34,7 +34,7 @@
 
 use crate::*;
 use oic_authorization_state::ChangeDirection;
-use oic_signer::{check_signer_trust_shape, signer_trust_diff, signer_trust_hash, verify_signer_trust_config, verify_signer_trust_succession, SignerTrustConfig};
+use oic_signer::{check_signer_trust_order, check_signer_trust_shape, signer_trust_diff, signer_trust_hash, verify_signer_trust_config, verify_signer_trust_succession, SignerTrustConfig};
 
 const SIGNER_TRUST: (&str, &str) = ("signer_trust", "current");
 
@@ -138,7 +138,8 @@ impl<S: AuthorityStore> Api<S> {
     /// The configuration must carry no signatures, name this institution and
     /// environment, pass the signers' content checks, and follow the
     /// configuration in force: exactly one epoch above it and naming its hash
-    /// (`Conflict` otherwise). The material enrollment in force must carry a
+    /// (`Conflict` otherwise), and an administrator it keeps keeps its key
+    /// (`InvalidRequest`; rotate a key under a new credential id). The material enrollment in force must carry a
     /// quorum of the proposed administrators, as signers require
     /// (`InvalidSignature`; have the remaining administrators sign a newer
     /// enrollment first). Administrators sign `signer_trust_hash`. The diff
@@ -151,9 +152,7 @@ impl<S: AuthorityStore> Api<S> {
         let authority = self.coordinator.authority().config();
         check_signer_trust_shape(&config, &authority.institution_id, &authority.environment_id)?;
         let current = self.current_signer_trust()?;
-        if config.config_epoch.0 != current.config_epoch.0.saturating_add(1) || config.previous_config_hash != Some(signer_trust_hash(&current)?) {
-            return Err(OicError::new(ErrorCode::Conflict, format!("signer trust configuration must be epoch {} naming the configuration in force", current.config_epoch.0 + 1)));
-        }
+        check_signer_trust_order(&current, &config)?;
         self.check_enrollment_under(&config)?;
         let diff = signer_trust_diff(Some(&current), &config);
         let hash = signer_trust_hash(&config)?;
@@ -177,14 +176,15 @@ impl<S: AuthorityStore> Api<S> {
         }
     }
 
-    /// The next state of a signer trust proposal collecting signatures:
-    /// unchanged below either quorum, rejected once the configuration in
-    /// force moved past its predecessor or when the material enrollment in
-    /// force lacks a quorum of its administrators, else in force now
-    /// (narrowing or no delay) or scheduled. A signer keeps only the newest
-    /// scheduled configuration, so scheduling one rejects every other
-    /// scheduled signer trust proposal.
-    pub(crate) fn signer_trust_quorum(&self, proposal: &ConfigurationProposal, config: &SignerTrustConfig, now: UnixSeconds) -> OicResult<Option<ProposalState>> {
+    /// Move a signer trust proposal collecting signatures forward and
+    /// persist it: unchanged below either quorum, rejected once the
+    /// configuration in force moved past its predecessor or when the
+    /// material enrollment in force lacks a quorum of its administrators,
+    /// else in force now (narrowing or no delay) or scheduled. A signer keeps
+    /// only the newest scheduled configuration, so scheduling one rejects
+    /// every other scheduled signer trust proposal in the same transaction:
+    /// two proposals reaching quorum together leave one scheduled.
+    pub(crate) fn advance_signer_trust(&self, proposal: ConfigurationProposal, config: &SignerTrustConfig, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
         let current = self.current_signer_trust()?;
         let mut signed = config.clone();
         signed.administrative_signatures = proposal.signatures.clone();
@@ -192,25 +192,27 @@ impl<S: AuthorityStore> Api<S> {
         for check in [verify_signer_trust_succession(&current, &signed), verify_signer_trust_config(&signed, &authority.institution_id, &authority.environment_id)] {
             match check {
                 Ok(()) => {}
-                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(None),
-                Err(e) => return Ok(Some(ProposalState::Rejected { reason: e.detail })),
+                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(proposal),
+                Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
             }
         }
         if let Err(e) = self.check_enrollment_under(&signed) {
-            return Ok(Some(ProposalState::Rejected { reason: e.detail }));
+            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
         }
         let delay = current.privilege_expansion_delay_seconds;
         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
-            return Ok(Some(self.apply_signer_trust(proposal, now)?));
+            let state = self.apply_signer_trust(&proposal, now)?;
+            return self.settle(proposal, state);
         }
         let activates_at = UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?);
-        for other in self.signer_trust_proposal_records()? {
-            if other.proposal_id != proposal.proposal_id && matches!(other.state, ProposalState::Scheduled { .. }) {
-                let reason = format!("superseded by signer trust proposal {}", proposal.proposal_id);
-                self.settle(other, ProposalState::Rejected { reason })?;
-            }
-        }
-        Ok(Some(ProposalState::Scheduled { activates_at }))
+        let mut scheduled = proposal.clone();
+        scheduled.state = ProposalState::Scheduled { activates_at };
+        let reason = format!("superseded by signer trust proposal {}", proposal.proposal_id);
+        self.store.replace_record_and_update_others("proposal", &proposal.proposal_id, &proposal, &scheduled, |other: ConfigurationProposal| {
+            (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
+                .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
+        })?;
+        Ok(scheduled)
     }
 
     /// Put a quorum-signed signer trust proposal in force: replace the stored
