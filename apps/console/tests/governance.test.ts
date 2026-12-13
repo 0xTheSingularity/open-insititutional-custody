@@ -52,6 +52,10 @@ async function world(t: TestContext) {
       return response.end(JSON.stringify({ proposal_id: "cfg-0123456789ab", change: { policy: { bundle: body } }, state: "pending_approvals", signatures: [] }));
     if (url === "/v1/api-credentials/proposals")
       return response.end(JSON.stringify({ proposal_id: "cfg-c0ffee0123456789", change: { api_credential: { change: { ...body, revoke: false } } }, state: "pending_approvals", signatures: [] }));
+    const revocation = /^\/v1\/api-credentials\/([^/]+)\/revocations$/.exec(url ?? "");
+    if (revocation)
+      return response.end(JSON.stringify({ proposal_id: "cfg-dead0123456789ab", change: { api_credential: { change: { credential_id: decodeURIComponent(revocation[1]), scopes: ["read"], vaults: [vault], reason: body.reason, revoke: true } } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/api-credentials" && request.method === "GET") return response.end("[]");
     if (url === "/v1/recovery-drills" && request.method === "GET") return response.end("[]");
     if (url === "/v1/signers") return response.end(JSON.stringify({ deployment: "fake", signers: [] }));
     if (url === "/v1/recovery-drills" && request.method === "POST") {
@@ -242,6 +246,15 @@ test("an API credential is proposed from a browser-generated token hash through 
   const change = made.body.change as { status: string; summary: string; action: { kind: string; proposal_id: string } };
   assert.deepEqual([change.status, change.action.kind, change.action.proposal_id], ["pending", "custody", "cfg-c0ffee0123456789"]);
   assert.match(change.summary, /settlement-bot \(read\)/);
+
+  // An id the API enrolled outside the console can still be revoked here.
+  const revoked = await custody(`api-credentials/${encodeURIComponent("Reports.V2")}/revocations`, naman, "POST", { reason: "report retired" });
+  assert.equal(revoked.status, 201, JSON.stringify(revoked.body));
+  assert.equal(seen.at(-1)!.url, "/v1/api-credentials/Reports.V2/revocations");
+
+  // The inventory spans every vault, so a member scoped to some vaults cannot read it.
+  assert.equal((await custody("api-credentials", auditor)).status, 200);
+  assert.equal((await custody("api-credentials", signIn(directory, ["auditor"], [vault]))).status, 403);
 });
 
 test("signers are status for everyone; a drill refusal explains the checks", async (t) => {

@@ -1329,7 +1329,7 @@ async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case
     verify_native(&signed, "evm");
     let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
     let resolved = &gas_cases(&export)[0]["state"]["resolved"];
-    assert_eq!((resolved["resolution"].as_str(), resolved["resolved_by"].as_array().map(Vec::len)), (Some("native funds cover the transfer; it was dispatched"), Some(0)));
+    assert_eq!((resolved["resolution"].as_str(), resolved["resolved_by"].as_array().map(Vec::len)), (Some("native funds covered the transfer when it was sent to signing"), Some(0)));
 }
 
 /// Codex finding on PR #110: a fee replacement is charged once with the

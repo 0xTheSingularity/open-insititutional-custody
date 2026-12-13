@@ -87,7 +87,7 @@ function route(path: string, method: string): Route | null {
     const id = decodeURIComponent(revoke[1]);
     // Any id the API enrolls (1 to 128 printable ASCII characters without
     // spaces) can be revoked, including ones enrolled outside the console.
-    if (!/^[\x21-\x7e]{1,128}$/.test(id)) return null;
+    if (!/^[\x21-\x7e]{1,128}$/.test(id) || id === "." || id === "..") return null;
     return { method, capability: "config.request", upstream: `/v1/api-credentials/${encodeURIComponent(id)}/revocations`, kind: "revoke", id };
   }
   if (path === "recovery-drills" && method === "POST") return { method, capability: "recovery.record", upstream: "/v1/recovery-drills", kind: "drill" };

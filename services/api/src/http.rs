@@ -35,35 +35,45 @@ impl IntoResponse for HttpError {
 }
 
 /// Authenticate a bearer token with the exact `Bearer ` header-value prefix.
-/// Missing, malformed, and unknown credentials all become HTTP 401.
-fn principal<S: AuthorityStore>(
-    api: &Api<S>,
+/// Missing, malformed, and unknown credentials all become HTTP 401. The
+/// lookup can read the API store (governed credentials), so it runs off the
+/// async worker.
+async fn principal<S: AuthorityStore + 'static>(
+    api: &Arc<Api<S>>,
     headers: &HeaderMap,
 ) -> Result<ApiCredential, HttpError> {
+    let unauthorized = || HttpError(StatusCode::UNAUTHORIZED, OicError::scope("bearer credential required"));
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    token.and_then(|t| api.authenticate(t).ok()).ok_or_else(|| {
-        HttpError(
-            StatusCode::UNAUTHORIZED,
-            OicError::scope("bearer credential required"),
-        )
-    })
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(unauthorized)?
+        .to_string();
+    let api = api.clone();
+    tokio::task::spawn_blocking(move || api.authenticate(&token).ok())
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unauthorized)
 }
 
 /// Reject a caller whose credential holds `scope` on no vault at all, before
 /// the request body is parsed. An under-scoped caller then receives HTTP 403
 /// whether or not the body is well-formed, so parse success is not an oracle.
 /// The full vault-specific check still runs inside the domain call.
-fn require_scope<S: AuthorityStore>(
-    api: &Api<S>,
+async fn require_scope<S: AuthorityStore + 'static>(
+    api: &Arc<Api<S>>,
     p: &ApiCredential,
     scope: Scope,
 ) -> Result<(), HttpError> {
     // The rostered credential or an active governed one (credentials.rs),
-    // rechecked now so a revoked or expired governed credential fails here.
-    let held = api.credential(&p.token_hash)?.is_some_and(|c| {
+    // rechecked now so a revoked or expired governed credential fails here;
+    // off the async worker, as it can read the API store.
+    let (api, token_hash) = (api.clone(), p.token_hash);
+    let current = tokio::task::spawn_blocking(move || api.credential(&token_hash))
+        .await
+        .map_err(|_| HttpError::from(OicError::internal("API worker stopped")))??;
+    let held = current.is_some_and(|c| {
         c.credential_id == p.credential_id && c.scopes.iter().any(|s| s.grants(scope))
     });
     if held {
@@ -210,8 +220,8 @@ where
     B: serde::de::DeserializeOwned + Send + 'static,
     R: Serialize + Send + 'static,
 {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, scope)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, scope).await?;
     let parsed: B = parse_json(what, &headers, body)?;
     blocking(move || f(&api, &p, parsed)).await
 }
@@ -276,7 +286,7 @@ async fn propose_destination<S: AuthorityStore + 'static>(
 }
 /// `GET /v1/assets` (read on any vault): enrolled and proposed assets.
 async fn assets<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<AssetEntry>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.list_assets(&p)).await
 }
 /// `POST /v1/assets/lookup` (administer on every vault): read a token from chain.
@@ -289,7 +299,7 @@ async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>
 }
 /// `GET /v1/material-enrollment` (administer on every vault): the newest signed enrollment.
 async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<MaterialEnrollment>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         api.authorize_institution(&p, Scope::Administer)?;
         api.material_enrollment()
@@ -298,7 +308,7 @@ async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<
 }
 /// `GET /v1/wallets/{id}/chain-balances` (read on the wallet's vault): balances read from chain now.
 async fn chain_balances<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.chain_balances(&p, &ChainWalletId::unchecked(id))).await
 }
 /// `POST /v1/approval-credentials/retirements` (administer on every vault):
@@ -329,7 +339,7 @@ async fn propose_recovery<S: AuthorityStore + 'static>(
 /// `GET /v1/api-credentials` (administer or audit on every vault): the
 /// credential inventory, without tokens or token hashes.
 async fn api_credentials<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<CredentialView>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.api_credentials(&p)).await
 }
 /// `POST /v1/api-credentials/proposals` (administer on every vault): propose
@@ -350,13 +360,13 @@ async fn revoke_api_credential<S: AuthorityStore + 'static>(
 /// `GET /v1/signers` (read on every vault): each signer as its domain
 /// reports it, with its domain-local halt.
 async fn signers<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<SignerRoster>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.signer_roster(&p)).await
 }
 /// `GET /v1/recovery-drills` (read on every vault): recorded drills and
 /// whether each is stale.
 async fn recovery_drills<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<DrillView>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.recovery_drills(&p)).await
 }
 /// `POST /v1/recovery-drills` (recover on the transfer's vault): record a
@@ -370,7 +380,7 @@ async fn configuration_proposal<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.configuration_proposal(&p, &id)).await
 }
 /// `POST /v1/configuration-proposals/{id}/approvals` (administer; body is one admin signature).
@@ -388,8 +398,8 @@ async fn activate_configuration<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Administer)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Administer).await?;
     blocking(move || api.activate_configuration(&p, &id)).await
 }
 /// `POST /v1/reconciliation/corrections` (reconcile on the wallet's vault).
@@ -411,12 +421,12 @@ async fn subscribe_webhook<S: AuthorityStore + 'static>(
 /// `GET /v1/webhooks` (audit on every vault): every subscription with its
 /// cursor and delivery health.
 async fn webhooks<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<WebhookView>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.webhooks(&p)).await
 }
 /// `GET /v1/freezes` (read on a vault): freezes in force the caller may see.
 async fn freezes<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<FreezeView>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.freezes(&p)).await
 }
 /// `GET /v1/webhooks/{id}` (audit on every vault): a subscription and its cursor.
@@ -425,7 +435,7 @@ async fn webhook<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<WebhookSubscription>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.webhook(&p, &id)).await
 }
 /// `POST /v1/users` (manage_users or administer on every vault): enroll a super wallet
@@ -439,7 +449,7 @@ async fn enrolled_user<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<EnrolledUser>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.enrolled_user(&p, &id)).await
 }
 /// `POST /v1/users/{root}/passkeys` (manage_users or administer on every vault): register the approval passkey.
@@ -457,8 +467,8 @@ async fn user_sessions<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<PendingUserStep>>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Submit)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Submit).await?;
     blocking(move || api.user_sessions(&p, &id)).await
 }
 /// `POST /v1/users/{root}/sessions/{session}` (submit on the wallet's vault): the device's answer.
@@ -480,7 +490,7 @@ async fn user_network<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<UserNetwork>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.user_network(&p, &id)).await
 }
 
@@ -546,7 +556,7 @@ async fn wallet<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ChainWallet>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         let (wallet, _) = api.wallet(&ChainWalletId::unchecked(id))?;
         api.authorize(&p, &wallet.vault_id, Scope::Read)?;
@@ -561,8 +571,8 @@ async fn create<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Propose)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Propose).await?;
     let intent: Intent = parse_json("intent", &headers, body)?;
     let key = headers
         .get("idempotency-key")
@@ -577,7 +587,7 @@ async fn intent<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.get(&p, &IntentId::unchecked(id), Scope::Read)).await
 }
 /// Return the stored approval package with read access to its vault.
@@ -586,7 +596,7 @@ async fn preview<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ApprovalPackage>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         Ok(api
             .get(&p, &IntentId::unchecked(id), Scope::Read)?
@@ -601,7 +611,7 @@ async fn intent_checks<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.checks(&p, &IntentId::unchecked(id))).await
 }
 /// `POST /v1/intents/{id}/screening` (propose): screen again after `Unavailable`.
@@ -610,8 +620,8 @@ async fn rescreen<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<oic_authorization_state::RecordedCheck>>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Propose)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Propose).await?;
     blocking(move || api.rescreen(&p, &IntentId::unchecked(id))).await
 }
 /// Accept a signed approval grant using the authenticated approver identity.
@@ -621,8 +631,8 @@ async fn approve<S: AuthorityStore + 'static>(
     Path(id): Path<String>,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Approve)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Approve).await?;
     let grant: ApprovalGrant = parse_json("approval", &headers, body)?;
     blocking(move || api.approve(&p, &IntentId::unchecked(id), grant)).await
 }
@@ -632,7 +642,7 @@ async fn submit<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.submit(&p, &IntentId::unchecked(id))).await
 }
 /// Cancel an intent before dispatch using propose access to its vault.
@@ -641,7 +651,7 @@ async fn cancel<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.cancel(&p, &IntentId::unchecked(id))).await
 }
 
@@ -652,7 +662,7 @@ async fn replace<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || api.replace(&p, &IntentId::unchecked(id))).await
 }
 
@@ -690,7 +700,7 @@ async fn operation<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         let id = operation_scope(&api, &p, &id, Scope::Read)?;
         Ok(json!({ "operation_family_id": id, "lifecycle": api.lifecycle(&id)?, "issuance": api.coordinator.store().operation(&id), "submission": api.broadcaster.record(&id)? }))
@@ -705,7 +715,7 @@ async fn refresh<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<LifecycleState>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         let id = operation_scope(&api, &p, &id, Scope::Broadcast)?;
         let state = api.broadcaster.poll(&id)?;
@@ -733,8 +743,8 @@ async fn rebroadcast<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<oic_service_broadcaster::SubmissionRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
-    require_scope(&api, &p, Scope::Broadcast)?;
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Broadcast).await?;
     blocking(move || {
         let id = operation_scope(&api, &p, &id, Scope::Broadcast)?;
         let record = api.broadcaster.rebroadcast(&id)?;
@@ -756,7 +766,7 @@ async fn sources<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<oic_service_broadcaster::SourceReport>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         let id = operation_scope(&api, &p, &id, Scope::Read)?;
         api.broadcaster.source_views(&id)
@@ -769,7 +779,7 @@ async fn evidence<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<IntentRecord>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         let id = operation_scope(&api, &p, &id, Scope::Read)?;
         let intent = api
@@ -789,7 +799,7 @@ async fn balances<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || {
         // Catalog and API-enrolled wallets alike (see Api::wallet).
         let (wallet, _) = api.wallet(&ChainWalletId::unchecked(id))?;
@@ -851,7 +861,7 @@ async fn events<S: AuthorityStore + 'static>(
     headers: HeaderMap,
     replay: Result<Query<Replay>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Vec<LifecycleEvent>>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     let Query(replay) =
         replay.map_err(|_| OicError::invalid_request("invalid event cursor or limit"))?;
     blocking(move || {
@@ -866,6 +876,6 @@ async fn export<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let p = principal(&api, &headers)?;
+    let p = principal(&api, &headers).await?;
     blocking(move || { institution_read(&api, &p)?; Ok(json!({ "schema_version": 1, "operations": api.reconciler.export()?, "authority": api.coordinator.authority().checkpoint()? })) }).await
 }

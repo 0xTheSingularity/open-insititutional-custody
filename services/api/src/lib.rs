@@ -928,6 +928,9 @@ impl<S: AuthorityStore> Api<S> {
             let evidence = &old.built.package.evidence;
             let max_age = old.built.package.policy.max_evidence_age_seconds.min(evidence.max_staleness_seconds);
             if self.clock.now().0.saturating_sub(evidence.observed_at.0) <= max_age {
+                // A rebuild that stored this revision may have failed to
+                // close the dropped revisions' cases; close them now.
+                self.resolve_earlier_gas_cases(&old, "replaced by a rebuilt candidate before it was signed")?;
                 return Ok(old);
             }
         }
@@ -1287,10 +1290,7 @@ impl<S: AuthorityStore> Api<S> {
         let case_id = gas_case_id(record);
         // Earlier unsigned revisions were dropped; their cases close here
         // too, should the rebuild that dropped them have failed to.
-        for revision in 1..record.built.candidate.candidate_revision {
-            let earlier = CaseId::unchecked(format!("insufficient-gas-{}-r{revision}", record.intent.intent_id));
-            self.reconciler.resolve_insufficient_gas(&earlier, "superseded by a later candidate", now)?;
-        }
+        self.resolve_earlier_gas_cases(record, "superseded by a later candidate")?;
         if available >= required {
             return self.reconciler.resolve_insufficient_gas(&case_id, "native funds covered the transfer when it was sent to signing", now);
         }
@@ -1322,8 +1322,16 @@ impl<S: AuthorityStore> Api<S> {
     /// Resolve the shortage cases of `record`'s current candidate and every
     /// earlier revision; missing or resolved cases are left as they are.
     fn resolve_gas_cases(&self, record: &IntentRecord, resolution: &str) -> OicResult<()> {
+        self.resolve_earlier_gas_cases(record, resolution)?;
+        self.reconciler.resolve_insufficient_gas(&gas_case_id(record), resolution, self.clock.now())
+    }
+
+    /// Resolve the shortage cases of every revision before `record`'s
+    /// current candidate: those candidates were dropped unsigned or are
+    /// signed and superseded, so none is waiting for funds.
+    fn resolve_earlier_gas_cases(&self, record: &IntentRecord, resolution: &str) -> OicResult<()> {
         let now = self.clock.now();
-        for revision in 1..=record.built.candidate.candidate_revision {
+        for revision in 1..record.built.candidate.candidate_revision {
             let id = CaseId::unchecked(format!("insufficient-gas-{}-r{revision}", record.intent.intent_id));
             self.reconciler.resolve_insufficient_gas(&id, resolution, now)?;
         }

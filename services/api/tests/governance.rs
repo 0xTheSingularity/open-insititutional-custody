@@ -750,7 +750,7 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     let mut past = request.clone();
     past["expires_at"] = json!(world.clock.now().0);
     assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(past)).await.0, StatusCode::BAD_REQUEST);
-    for id in ["", "two words"] {
+    for id in ["", "two words", ".", ".."] {
         let mut unaddressable = request.clone();
         unaddressable["credential_id"] = json!(id);
         assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(unaddressable)).await.0, StatusCode::BAD_REQUEST, "{id:?} could never be revoked by path");
