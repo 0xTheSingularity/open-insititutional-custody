@@ -137,25 +137,31 @@ impl AtRestKey {
         Self::create_file(path.as_ref())
     }
 
+    /// The key is written and fsynced as `<path>.creating`, then hard-linked
+    /// to `path` (which fails if `path` exists, so a key is never
+    /// overwritten), then the directory is fsynced. `path` therefore never
+    /// names a partly written key: a crash leaves no key or a whole one, and
+    /// data sealed under it never outlives its directory entry. A staging
+    /// file a crash left was never published and is replaced.
     #[cfg(unix)]
     fn create_file(path: &Path) -> OicResult<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| OicError::new(ErrorCode::Conflict, format!("at-rest key not created: {}", e.kind())))?;
-        file.write_all(bytes.as_ref())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| OicError::internal(format!("at-rest key write failed: {}", e.kind())))?;
-        // The directory entry too: data sealed under this key must never
-        // outlive the key across a power loss.
-        let directory = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        std::fs::File::open(directory)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| OicError::internal(format!("at-rest key directory sync failed: {}", e.kind())))?;
+        let failed = |e: std::io::Error| OicError::internal(format!("at-rest key write failed: {}", e.kind()));
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(".creating");
+        let staging = std::path::PathBuf::from(staging);
+        match std::fs::remove_file(&staging) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&staging).map_err(failed)?;
+        file.write_all(bytes.as_ref()).and_then(|_| file.sync_all()).map_err(failed)?;
+        drop(file);
+        let linked = std::fs::hard_link(&staging, path);
+        std::fs::remove_file(&staging).map_err(failed)?;
+        linked.map_err(|e| OicError::new(ErrorCode::Conflict, format!("at-rest key not created: {}", e.kind())))?;
+        sync_parent(path).map_err(failed)?;
         Ok(Self(Inner::Software(bytes)))
     }
 
@@ -338,6 +344,9 @@ pub fn seal_file_in_place(path: impl AsRef<Path>, key: &AtRestKey, purpose: &str
     let bytes = std::fs::read(path).map_err(|e| file_error(path, e))?;
     if is_sealed(&bytes) {
         open(key, purpose, &bytes)?;
+        // A rerun after a crash that renamed but did not sync the directory
+        // reports success only once the rename is durable.
+        sync_parent(path).map_err(|e| file_error(path, e))?;
         return Ok(false);
     }
     replace_file(path, &seal(key, purpose, &bytes)?)?;
@@ -369,6 +378,10 @@ pub fn seal_lines_in_place(path: impl AsRef<Path>, key: &AtRestKey, purpose: &st
     }
     if changed {
         replace_file(path, &out)?;
+    } else {
+        // As in [`seal_file_in_place`]: an unchanged rerun makes the earlier
+        // rename durable before it reports success.
+        sync_parent(path).map_err(|e| file_error(path, e))?;
     }
     Ok(changed)
 }
@@ -389,8 +402,13 @@ fn replace_file(path: &Path, bytes: &[u8]) -> OicResult<()> {
     let mut file = options.open(&temporary).map_err(|e| file_error(&temporary, e))?;
     std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all()).map_err(|e| file_error(&temporary, e))?;
     std::fs::rename(&temporary, path).map_err(|e| file_error(path, e))?;
+    sync_parent(path).map_err(|e| file_error(path, e))
+}
+
+/// fsync the directory holding `path`, so its entry survives a power loss.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
     let directory = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::File::open(directory).and_then(|d| d.sync_all()).map_err(|e| file_error(directory, e))
+    std::fs::File::open(directory).and_then(|d| d.sync_all())
 }
 
 #[cfg(test)]
@@ -462,6 +480,17 @@ mod tests {
         std::fs::write(&short, [0; 31]).unwrap();
         std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AtRestKey::load(&short).unwrap_err().code, ErrorCode::InvalidRequest);
+        // CodeRabbit review on PR #112: a crash mid-write leaves only the
+        // staging file, never a short key at the path, and a retry creates
+        // the key; no staging file remains after a create or a refusal.
+        let retried = dir.path().join("retried.key");
+        std::fs::write(dir.path().join("retried.key.creating"), [7; 5]).unwrap();
+        assert!(!retried.exists());
+        let key = AtRestKey::create(&retried).unwrap();
+        assert_eq!(std::fs::metadata(&retried).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(open(&AtRestKey::load(&retried).unwrap(), "p", &seal(&key, "p", b"y").unwrap()).unwrap(), b"y");
+        assert!(!dir.path().join("retried.key.creating").exists());
+        assert!(!dir.path().join("storage.key.creating").exists());
     }
 
     #[test]

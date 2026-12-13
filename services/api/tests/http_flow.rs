@@ -2443,14 +2443,14 @@ async fn sealed_store_hides_class_c_bodies_and_migrates_in_place() {
         files.iter().any(|b| [marker.as_str(), intent_id.as_str()].iter().any(|n| b.windows(n.len()).any(|w| w == n.as_bytes())))
     };
     assert!(files().iter().any(|b| b.windows(intent_id.len()).any(|w| w == intent_id.as_bytes())), "control: the plaintext store holds the intent id");
-    assert!(leaks(files()), "control: the plaintext store holds the candidate");
+    assert!(files().iter().any(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes())), "control: the plaintext store holds the candidate");
     let key = || oic_at_rest::AtRestKey::from_bytes([0x47; 32]);
     assert_eq!(ApiStore::open_sealed(&path, inst(), env_id(), key()).err().unwrap().code, ErrorCode::RecoveryRequired);
     assert!(ApiStore::seal_in_place(&path, &key()).unwrap() > 0);
     assert!(!leaks(files()), "plaintext survived the migration");
     assert_eq!(ApiStore::seal_in_place(&path, &key()).unwrap(), 0, "a second run seals nothing");
     let store = ApiStore::open_sealed(&path, inst(), env_id(), key()).unwrap();
-    assert_eq!(store.get(&signed.intent.intent_id).unwrap().intent, signed.intent);
+    assert_eq!(store.get(&signed.intent.intent_id).unwrap(), signed, "the migration keeps the whole record");
     drop(store);
     assert_eq!(ApiStore::open(&path, inst(), env_id()).err().unwrap().code, ErrorCode::RecoveryRequired);
     // Another key cannot open the row-tag key, so the store refuses at open.

@@ -157,6 +157,10 @@ impl ApiStore {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS api_index (singleton INTEGER PRIMARY KEY CHECK(singleton=1), sealed TEXT NOT NULL);")
             .map_err(storage)?;
+        // Only a database that has been sealed has a row-tag key: its first
+        // sealed open, or a migration that committed, created it. Every row
+        // of such a database must be a sealed record.
+        let was_sealed: bool = tx.query_row("SELECT count(*) FROM api_index", [], |r| r.get::<_, i64>(0)).map_err(storage)? > 0;
         let index = index_key(&tx, key, true)?;
         let mut sealed = 0;
         for (table, kind_column) in [("api_intents", None), ("api_records", Some("kind"))] {
@@ -173,6 +177,9 @@ impl ApiStore {
                         return Err(OicError::new(ErrorCode::RecoveryRequired, format!("sealed {kind} row is filed under another tag")));
                     }
                     continue;
+                }
+                if was_sealed {
+                    return Err(OicError::new(ErrorCode::RecoveryRequired, format!("sealed API database holds a {kind} row that is not a sealed record")));
                 }
                 let line = seal_body(key, &id, &body)?;
                 tx.execute(&format!("UPDATE {table} SET id=?1, body=?2 WHERE rowid=?3"), params![tag(&index, &kind, &id), line, rowid]).map_err(storage)?;
@@ -213,9 +220,14 @@ impl ApiStore {
         }
     }
 
-    /// The serialized body a stored body holds.
-    fn decode(&self, stored: String) -> OicResult<String> {
-        self.decode_row(stored).map(|(_, body)| body)
+    /// The serialized body stored in the row read for `id`. A sealed body must
+    /// carry `id`, so a body moved to another record's row is
+    /// `RecoveryRequired`, never returned as that record.
+    fn decode_for(&self, id: &str, stored: String) -> OicResult<String> {
+        match self.decode_row(stored)? {
+            (Some(sealed_id), _) if sealed_id != id => Err(OicError::new(ErrorCode::RecoveryRequired, "sealed API record is filed under another record's row")),
+            (_, body) => Ok(body),
+        }
     }
 
     /// Inside `tx`: replace the body selected by `select` (whose plaintext
@@ -229,7 +241,7 @@ impl ApiStore {
             .optional()
             .map_err(storage)?;
         let Some((rowid, stored)) = stored else { return Ok(false) };
-        if self.decode(stored.clone())? != old {
+        if self.decode_for(id, stored.clone())? != old {
             return Ok(false);
         }
         let updated = tx
@@ -264,7 +276,7 @@ impl ApiStore {
             )
             .optional()
             .map_err(storage)?;
-        let body = self.decode(body.ok_or_else(|| OicError::new(ErrorCode::NotFound, "intent"))?)?;
+        let body = self.decode_for(id.as_str(), body.ok_or_else(|| OicError::new(ErrorCode::NotFound, "intent"))?)?;
         serde_json::from_str(&body).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "API intent record is corrupt"))
     }
 
@@ -324,7 +336,7 @@ impl ApiStore {
             .query_row("SELECT body FROM api_records WHERE kind=?1 AND id=?2", params![kind, self.row(kind, id)], |row| row.get(0))
             .optional()
             .map_err(storage)?;
-        body.map(|b| serde_json::from_str(&self.decode(b)?).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt"))))
+        body.map(|b| serde_json::from_str(&self.decode_for(id, b)?).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {kind} record is corrupt"))))
             .transpose()
     }
 
@@ -508,4 +520,40 @@ fn truncate_wal(db: &Connection, path: &Path) -> OicResult<()> {
         return Err(storage("another connection holds api.sqlite open, so its WAL could not be truncated; stop it and run the migration again"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed(path: &Path) -> ApiStore {
+        ApiStore::open_sealed(path, InstitutionId::unchecked("inst"), EnvironmentId::unchecked("env"), oic_at_rest::AtRestKey::from_bytes([3; 32])).unwrap()
+    }
+
+    /// CodeRabbit review on PR #112: a sealed body copied into another
+    /// record's row (by a writer without the key) is refused on read, never
+    /// returned as that record; and a sealed database whose row is no longer
+    /// a sealed record is refused by the migration instead of re-filed.
+    #[test]
+    fn sealed_rows_are_bound_to_their_record_and_the_migration_refuses_a_damaged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sqlite");
+        let store = sealed(&path);
+        store.insert_record("vault", "a", &"alpha".to_string()).unwrap();
+        store.insert_record("vault", "b", &"beta".to_string()).unwrap();
+        let body = |id: &str| -> String {
+            store.db.lock().query_row("SELECT body FROM api_records WHERE kind='vault' AND id=?1", [store.row("vault", id)], |r| r.get(0)).unwrap()
+        };
+        let (a, b) = (body("a"), body("b"));
+        store.db.lock().execute("UPDATE api_records SET body=?1 WHERE id=?2", params![b, store.row("vault", "a")]).unwrap();
+        assert_eq!(store.record::<String>("vault", "a").unwrap_err().code, ErrorCode::RecoveryRequired);
+        assert_eq!(store.replace_record("vault", "a", &"beta".to_string(), &"gamma".to_string()).unwrap_err().code, ErrorCode::RecoveryRequired);
+        assert_eq!(store.record::<String>("vault", "b").unwrap(), Some("beta".to_string()));
+
+        // A body that lost its sealed-record prefix.
+        store.db.lock().execute("UPDATE api_records SET body=?1 WHERE id=?2", params![&a[2..], store.row("vault", "a")]).unwrap();
+        drop(store);
+        let refused = ApiStore::seal_in_place(&path, &oic_at_rest::AtRestKey::from_bytes([3; 32])).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RecoveryRequired, "{}", refused.detail);
+    }
 }
