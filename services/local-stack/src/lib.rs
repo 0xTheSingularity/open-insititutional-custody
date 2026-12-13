@@ -379,7 +379,22 @@ impl Stack {
         // through `POST /v1/assets/proposals` or a super wallet user produced.
         let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
         let signer_trust_file = state.join(SIGNER_TRUST_FILE);
-        let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() { Some(read(&signer_trust_file)?) } else { None };
+        let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() {
+            let saved: serde_json::Value = read(&signer_trust_file)?;
+            // Saved before admin rosters (administrators in the signer
+            // governance, signed under OIC/SIGNER_TRUST/v2). The signers'
+            // trust change stores and the API store hold that configuration
+            // and its proposals too, all signed over the earlier encoding.
+            if saved.get("governance").is_some_and(|g| g.get("admin_keys").is_some()) {
+                return Err(OicError::new(
+                    ErrorCode::RecoveryRequired,
+                    "local stack storage: this install saved a signer trust configuration before administrators moved to the admin roster, and it cannot be upgraded in place: the signers and the API hold it signed over the earlier encoding. It holds only development funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+                ));
+            }
+            Some(serde_json::from_value(saved).map_err(io)?)
+        } else {
+            None
+        };
         let signer_enrollment_file = state.join(SIGNER_ENROLLMENT_FILE);
         let signer_enrollment_saved: Option<MaterialEnrollment> = if signer_enrollment_file.exists() { Some(read(&signer_enrollment_file)?) } else { None };
         let base_enrollment = signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone());

@@ -1256,6 +1256,26 @@ fn earlier_trust_config_refuses_to_open_and_malformed_is_invalid() {
     assert!(err.detail.contains("trust_config"), "{}", err.detail);
 }
 
+/// Codex finding on PR #117: an install that saved its signer trust
+/// configuration before the admin roster (administrators in the signer
+/// governance, signed under the earlier encoding) refuses to open with a
+/// recovery instruction instead of failing inside the signers.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust_saved_before`
+#[test]
+fn signer_trust_saved_before_the_admin_roster_refuses_to_open() {
+    let install = Installation::new();
+    let open = || oic_service_local_stack::Stack::open(&install.state, false, false);
+    drop(open().unwrap());
+    let file = install.state.join("signer-trust.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["governance"]["admin_keys"] = json!([]);
+    saved["governance"]["admin_quorum"] = json!(2);
+    fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let err = open().err().expect("a signer trust configuration saved before the admin roster must not open");
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
+    assert!(err.detail.contains("bootstrap.sh"), "{}", err.detail);
+}
+
 /// Opening a state directory without provisioned.json gives advice that
 /// matches what is in it: any store means restore, the key ceremony alone
 /// means keep it and rerun bootstrap, nothing at all means bootstrap.
