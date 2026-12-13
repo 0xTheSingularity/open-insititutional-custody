@@ -1332,6 +1332,53 @@ async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case
     assert_eq!((resolved["resolution"].as_str(), resolved["resolved_by"].as_array().map(Vec::len)), (Some("native funds cover the transfer; it was dispatched"), Some(0)));
 }
 
+/// Codex finding on PR #110: a fee replacement is charged once with the
+/// candidates it replaces, not on top of them. The wallet holds enough for
+/// either candidate but not for both.
+#[tokio::test]
+async fn fee_replacement_needs_funds_for_one_candidate_not_both() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-funds", false).await;
+    let console = install.token("console");
+    let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    // 10_000_000 wei arrived with the payment; bring the wallet to the
+    // amount plus 1.5 fees. The replacement bumps the fee by a tenth.
+    s.control(&install, "evm", "bump-funding", "fund_fees", Some(1_234_567 + fee * 3 / 2 - 10_000_000)).await;
+    s.control(&install, "evm", "bump-funding-finality", "advance", None).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-funds/submit", &console, None).await).unwrap();
+    verify_native(&signed, "evm");
+    let replaced: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-funds/replacement", &console, None).await).unwrap();
+    let bumped_fee = replaced.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    assert!(bumped_fee > fee && bumped_fee <= fee * 3 / 2, "{bumped_fee} vs {fee}");
+    approve_current(&install, &s, "bump-funds").await;
+    let (status, body) = s.call("POST", "/v1/intents/bump-funds/submit", &console, None).await;
+    assert_eq!(status, StatusCode::OK, "the replacement fits beside nothing but its own family: {body}");
+    let bumped: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(bumped.issuance.as_ref().unwrap().signed.signed.candidate_revision, 2);
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    assert!(!export["operations"]["cases"].as_object().unwrap().values().any(|c| c["kind"] == "insufficient_gas"), "{export}");
+}
+
+/// Approve the intent's current candidate with the independent verifier.
+async fn approve_current(install: &Installation, s: &Server, id: &str) {
+    let package: ApprovalPackage = serde_json::from_value(s.ok("GET", &format!("/v1/intents/{id}/preview"), &install.token("approval"), None).await).unwrap();
+    let verifier = install.verifier();
+    let now = SystemClock.now();
+    let display = verifier.render(&inputs(&package), now).unwrap();
+    let grant = verifier
+        .approve(
+            &display,
+            &inputs(&package),
+            (CredentialId::unchecked("independent-approver"), ApprovalRole::TreasuryApprover, &install.key),
+            GrantId::unchecked(format!("grant-{id}-{}", package.candidate.candidate_revision)),
+            now,
+            120,
+        )
+        .unwrap();
+    s.ok("POST", &format!("/v1/intents/{id}/approvals"), &install.token("approval"), Some(serde_json::to_value(&grant).unwrap())).await;
+}
+
 #[tokio::test]
 async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     let install = Installation::new();

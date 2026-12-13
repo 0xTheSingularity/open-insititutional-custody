@@ -1731,17 +1731,23 @@ pub fn outstanding_reservations<S: AuthorityStore>(
 /// `source` names the wallet a reservation's intent spends from when the
 /// caller knows it; that settles a UTXO, which names no owner, even with
 /// several wallets in one vault. Otherwise a reservation whose resources
-/// match `wallet` and another enrolled wallet is refused.
+/// match `wallet` and another enrolled wallet is refused. Reservations of
+/// `exclude_family` are left out, so a replacement is not charged on top of
+/// the candidates it replaces.
 pub fn wallet_reservations<S: AuthorityStore>(
     store: &S,
     wallets: &[ChainWallet],
     wallet: &ChainWallet,
     native_assets: &BTreeMap<NetworkId, AssetId>,
+    exclude_family: Option<&OperationFamilyId>,
     source: impl Fn(&IntentId) -> Option<ChainWalletId>,
 ) -> OicResult<BTreeMap<AssetId, Amount>> {
     store.read(|s| {
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
+            if exclude_family == Some(&r.reservation.operation_family_id) {
+                continue;
+            }
             if let Some(owner) = source(&r.intent_id) {
                 if owner == wallet.chain_wallet_id {
                     add_reserved(&mut totals, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;

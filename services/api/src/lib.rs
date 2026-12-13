@@ -1210,17 +1210,36 @@ impl<S: AuthorityStore> Api<S> {
         if !indexed {
             return Ok(());
         }
-        let claims = &record.built.verified.claims;
-        let required = claims
-            .asset_outflows
-            .iter()
-            .filter(|o| o.asset_id == native.asset_id)
-            .map(|o| o.amount_base_units)
-            .chain(claims.native_fees.iter().filter(|f| f.network_id == wallet.network_id).map(|f| f.amount_base_units))
-            .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
-            .ok_or_else(|| OicError::budget("native requirement overflows"))?;
+        let requirement = |claims: &ResourceClaims| {
+            claims
+                .asset_outflows
+                .iter()
+                .filter(|o| o.asset_id == native.asset_id)
+                .map(|o| o.amount_base_units)
+                .chain(claims.native_fees.iter().filter(|f| f.network_id == wallet.network_id).map(|f| f.amount_base_units))
+                .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
+                .ok_or_else(|| OicError::budget("native requirement overflows"))
+        };
+        let mut required = requirement(&record.built.verified.claims)?;
+        // A replacement and the candidates it replaces can never both
+        // execute: the family is charged once, at its largest candidate,
+        // instead of the replacement on top of the still-active originals.
+        let family = &record.built.candidate.operation_family_id;
+        let replacing = (!record.superseded.is_empty()).then_some(family);
+        if replacing.is_some() {
+            let siblings: Vec<ResourceClaims> = self.coordinator.authority().store().read(|s| {
+                s.reservations
+                    .values()
+                    .filter(|r| r.state.is_active() && &r.reservation.operation_family_id == family)
+                    .map(|r| r.reservation.claims.clone())
+                    .collect()
+            })?;
+            for claims in &siblings {
+                required = required.max(requirement(claims)?);
+            }
+        }
         let natives = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
-        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives, |intent| {
+        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives, replacing, |intent| {
             self.store.get(intent).ok().map(|r| r.intent.chain_wallet_id)
         })?
             .get(&native.asset_id)
