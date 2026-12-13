@@ -428,13 +428,20 @@ fn bitcoin_cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
 /// Bitcoin simulator with a cggmp24 2-of-3 P2WPKH wallet holding one
 /// 400 000-sat UTXO, and three signer nodes.
 fn bitcoin_cggmp_chain(world: &World) -> (Chain, Arc<BitcoinSimulator>) {
+    bitcoin_cggmp_chain_funded(world, &[400_000])
+}
+
+/// The cggmp24 Bitcoin chain with one wallet UTXO per entry of `utxos`.
+fn bitcoin_cggmp_chain_funded(world: &World, utxos: &[u64]) -> (Chain, Arc<BitcoinSimulator>) {
     let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([6; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
     let profile = sim.profile();
     let dkg = bitcoin_cggmp_key(&profile.network_id);
     let key = dkg.descriptor.clone();
     let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
     let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-cggmp");
-    sim.fund(wallet.address.as_slice(), 400_000).unwrap();
+    for value in utxos {
+        sim.fund(wallet.address.as_slice(), *value).unwrap();
+    }
     sim.mine().unwrap();
     let asset = Asset {
         asset_id: AssetId::unchecked("devsim-btc"),
@@ -490,6 +497,76 @@ fn bitcoin_p2wpkh_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
             assert_eq!(node.shares_produced(), usize::from(participants.contains(&node.id)), "{set:?} {}", node.id);
         }
         assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
+}
+
+/// RFC 0001 §3.3 multi-input Bitcoin: a spend that needs two wallet UTXOs
+/// carries two BIP-143 payloads under one envelope. Every signer verifies
+/// the envelope once and runs one cggmp24 session per input
+/// (`<session>#p0`, `<session>#p1`), each with its own one-time record and
+/// released by the authority's one receipt; the adapter assembles both
+/// witnesses and libbitcoinconsensus accepts each input. The envelope can
+/// be opened neither again nor through the single-payload path.
+#[test]
+fn bitcoin_p2wpkh_two_inputs_sign_one_cggmp24_session_per_input_under_one_envelope() {
+    let world = World::new();
+    let (c, sim) = bitcoin_cggmp_chain_funded(&world, &[100_000, 100_000]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-2in", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let participants = vec![pid(1), pid(2)];
+    let j = job(&world, &c, &pol, &intent, "cand-2in", 1, participants.clone());
+    let materials = oic_service_builder::signing_materials(&j.built.package);
+    let family = j.built.candidate.operation_family_id.clone();
+    let iss = coord.execute(j).unwrap();
+    let payloads = &iss.envelope.body.native_signing_payloads;
+    assert_eq!(payloads.iter().map(|p| p.payload_index).collect::<Vec<_>>(), vec![0, 1]);
+    assert_ne!(payloads[0].message_or_digest, payloads[1].message_or_digest, "each input has its own sighash");
+
+    // Both inputs spend 100,000-sat outputs of the wallet script.
+    let signed = iss.signed.signed.signed_bytes.as_slice();
+    for input in 0..2 {
+        bitcoinconsensus::verify(c.wallet.address.as_slice(), 100_000, signed, None, input).unwrap_or_else(|e| panic!("input {input}: libbitcoinconsensus {e:?}"));
+    }
+    sim.submit(signed).unwrap();
+    sim.mine().unwrap();
+    assert_eq!(sim.balance_at(&sim.head(), &btc_dest_script(), &AssetKind::Native).unwrap(), Amount(150_000));
+    assert!(sim.utxos(c.wallet.address.as_slice()).iter().all(|(_, out)| out.value < 100_000), "both funding outputs are spent");
+    for node in &c.nodes {
+        assert_eq!(node.shares_produced(), if participants.contains(&node.id) { 2 } else { 0 }, "{}", node.id);
+    }
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+
+    let signer = &c.nodes[0].signer;
+    assert_eq!(code(signer.open_session(&iss.envelope, &materials, now())), ErrorCode::UnsupportedCapability, "the single-payload path refuses two payloads");
+    assert_eq!(code(signer.open_payload_sessions(&iss.envelope, &materials, now())), ErrorCode::Conflict, "an envelope's payload sessions open once");
+}
+
+/// A coordinator that stops before release with a two-input Bitcoin job:
+/// recovery aborts the envelope's session, which aborts both payload
+/// sessions at every signer that opened them, and frees the exposure.
+#[test]
+fn coordinator_restart_aborts_every_payload_session_of_a_stranded_two_input_spend() {
+    let world = World::new();
+    let (c, _sim) = bitcoin_cggmp_chain_funded(&world, &[100_000, 100_000]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-2in-crash", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, &c, &pol, &intent, "cand-2in-crash", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, &c, j, false);
+    let restarted = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let recovered = restarted.recover();
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::Authorized, LifecycleState::AbortedBeforeIssuance));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+    let session = store.operation(&family).unwrap().session_id.unwrap();
+    for node in &c.nodes[..2] {
+        for index in 0..2 {
+            let payload_session = oic_signer::payload_session_id(&session, index, 2).unwrap();
+            assert!(node.aborted(&payload_session), "{} {payload_session}", node.id);
+        }
+        assert_eq!(node.shares_produced(), 0);
     }
 }
 

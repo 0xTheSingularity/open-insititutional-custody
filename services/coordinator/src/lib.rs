@@ -125,12 +125,20 @@ use oic_signer::envelope_body_hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+/// One backend session of a job: the envelope's own session for a single
+/// payload, or one payload session per payload (RFC 0001 §3.3).
+struct PayloadRun {
+    session_id: SigningSessionId,
+    payload: NativeSigningPayload,
+    /// Every message delivered before release (what
+    /// [`BackendDriver::attribute`] reads; empty for networked endpoints).
+    transcript: Vec<oic_crypto_provider::PeerMessage>,
+}
+
 /// What post-release identifiable abort needs from the pre-release phase.
 struct Attribution<'a> {
     driver: &'a dyn BackendDriver,
-    payload: &'a NativeSigningPayload,
     materials: &'a oic_signer::SigningMaterials,
-    transcript: &'a [oic_crypto_provider::PeerMessage],
 }
 
 /// Upper bound on messages the coordinator delivers before release in one
@@ -539,13 +547,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             let session_id = SigningSessionId::new(format!("sess-{}", uuid::Uuid::new_v4())).ok_or_else(|| OicError::internal("session id"))?;
             let body = envelope_body(built, adapter.as_ref(), &job.profile, job.grants.clone(), session_id, job.participant_set.clone(), job.issuance_deadline)?;
-            let payload = match body.native_signing_payloads.iter().filter(|p| p.required_key_id == key.key_id && p.scheme_id == key.scheme).collect::<Vec<_>>().as_slice() {
-                [one] => (*one).clone(),
-                _ => return Err(OicError::unsupported("the candidate must carry exactly one signing payload for the key")),
-            };
-            Ok((rule.clone(), adapter, driver, endpoints, body, payload))
+            let payloads: Vec<NativeSigningPayload> = body.native_signing_payloads.iter().filter(|p| p.required_key_id == key.key_id && p.scheme_id == key.scheme).cloned().collect();
+            if payloads.is_empty() {
+                return Err(OicError::unsupported("the candidate carries no signing payload for the key"));
+            }
+            if payloads.len() > 1 && (user.is_some() || endpoints.iter().any(|(_, e)| e.exchanges_peer_messages())) {
+                return Err(OicError::unsupported("several signing payloads per envelope run only with local validator endpoints and a non-user key"));
+            }
+            Ok((rule.clone(), adapter, driver, endpoints, body, payloads))
         })();
-        let (rule, adapter, driver, endpoints, body, payload) = prepared.map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
+        let (rule, adapter, driver, endpoints, body, payloads) = prepared.map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
         if let Some(gate) = &self.attestation {
             gate.require(&body, &signing_materials(&built.package)).map_err(|e| self.refuse(built, LifecycleState::Rejected, e))?;
         }
@@ -587,8 +598,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
         // 4. Sessions, round 1, share-round delivery (buffered by signers).
         let materials = signing_materials(&built.package);
-        let pre = self.pre_release(&envelope, &materials, &payload, built, driver.as_ref(), &endpoints, &mut opened);
-        let (transcript, co_sign) = match pre.and_then(|t| self.record(&jr, LifecycleState::Authorized, None, None, None).map(|_| t)) {
+        let pre = self.pre_release(&envelope, &materials, &payloads, built, driver.as_ref(), &endpoints, &mut opened);
+        let (runs, co_sign) = match pre.and_then(|t| self.record(&jr, LifecycleState::Authorized, None, None, None).map(|_| t)) {
             Ok(t) => t,
             Err(e) => return Err(self.abort_before_issuance(&jr, &opened, e)),
         };
@@ -618,8 +629,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let post = self
             .record(&jr, LifecycleState::IssuanceCommitted, Some(issuance_record.issuance_id.clone()), None, None)
             .and_then(|_| {
-                let ctx = Attribution { driver: driver.as_ref(), payload: &payload, materials: &materials, transcript: &transcript };
-                self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints, &ctx)
+                let ctx = Attribution { driver: driver.as_ref(), materials: &materials };
+                self.post_release(&envelope, &release_receipt, built, adapter.as_ref(), &endpoints, &runs, &ctx)
             })
             .and_then(|signed| {
                 // Order the observation at the authority before reporting it
@@ -649,31 +660,35 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
     /// Open every session, relay round 1, and deliver the share-round
     /// messages. Every endpoint whose session opened is pushed to `opened`.
-    /// Returns every message delivered (the public transcript that
-    /// [`BackendDriver::attribute`] reads; empty for networked endpoints)
-    /// and, for a user key, the co-sign record of the session.
+    /// Returns one [`PayloadRun`] per backend session and, for a user key,
+    /// the co-sign record of the session.
     #[allow(clippy::too_many_arguments)]
     fn pre_release(
         &self,
         envelope: &AuthorizationEnvelope,
         materials: &oic_signer::SigningMaterials,
-        payload: &NativeSigningPayload,
+        payloads: &[NativeSigningPayload],
         built: &BuiltCandidate,
         driver: &dyn BackendDriver,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
         opened: &mut Vec<Arc<dyn SignerEndpoint>>,
-    ) -> OicResult<(Vec<oic_crypto_provider::PeerMessage>, Option<UserCoSign>)> {
+    ) -> OicResult<(Vec<PayloadRun>, Option<UserCoSign>)> {
         let session_id = &envelope.body.signer_session_id;
         let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
+        let payload = match payloads {
+            [one] => one,
+            several => return self.pre_release_payloads(envelope, materials, several, driver, endpoints, &generations, opened).map(|runs| (runs, None)),
+        };
+        let run = |transcript| vec![PayloadRun { session_id: session_id.clone(), payload: payload.clone(), transcript }];
         let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
         let now = self.clock.now();
         let user = oic_signer::user_party(&envelope.body, &materials.key, &built.verified)?;
         let networked = endpoints.iter().any(|(_, e)| e.exchanges_peer_messages());
         if let (Some((_, party)), true, oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID) = (&user, networked, materials.key.backend_id.as_str()) {
-            return self.pre_release_relayed_user(envelope, materials, party, endpoints, opened).map(|()| (Vec::new(), None));
+            return self.pre_release_relayed_user(envelope, materials, party, endpoints, opened).map(|()| (run(Vec::new()), None));
         }
         if let (Some((network, party)), true) = (&user, networked) {
-            return self.pre_release_networked_user(envelope, materials, network, party, driver, &ctx, endpoints, opened).map(|c| (Vec::new(), Some(c)));
+            return self.pre_release_networked_user(envelope, materials, network, party, driver, &ctx, endpoints, opened).map(|c| (run(Vec::new()), Some(c)));
         }
         let mut round1 = Round1::new();
         for (p, ep) in endpoints {
@@ -693,7 +708,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             for (_, ep) in endpoints {
                 ep.await_prepared(session_id)?;
             }
-            return Ok((Vec::new(), None));
+            return Ok((run(Vec::new()), None));
         }
         let round2 = driver.round2(&ctx, &round1)?;
         // The co-sign record reads FROST round-1 commitments; a cggmp24
@@ -704,7 +719,18 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             _ => None,
         };
-        let mut queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(round2).collect();
+        let queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(round2).collect();
+        Ok((run(Self::deliver(driver, &ctx, endpoints, queue)?), co_sign))
+    }
+
+    /// Deliver `queue` and every reply the driver routes, until nothing is
+    /// left; returns the messages delivered.
+    fn deliver(
+        driver: &dyn BackendDriver,
+        ctx: &SessionContext<'_>,
+        endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        mut queue: VecDeque<Delivery>,
+    ) -> OicResult<Vec<oic_crypto_provider::PeerMessage>> {
         let mut delivered = 0usize;
         let mut transcript = Vec::new();
         while let Some(d) = queue.pop_front() {
@@ -713,14 +739,64 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::internal(format!("more than {MAX_PRE_RELEASE_DELIVERIES} pre-release deliveries in one session")));
             }
             let ep = endpoints.iter().find(|(p, _)| *p == d.to).map(|(_, e)| e).ok_or_else(|| OicError::internal(format!("driver addressed non-participant {}", d.to)))?;
-            match ep.receive(session_id, &d.message)? {
+            match ep.receive(ctx.session_id, &d.message)? {
                 ProtocolStep::Waiting => {}
-                ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(&ctx, &d.to, messages)?),
+                ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(ctx, &d.to, messages)?),
                 other => return Err(OicError::internal(format!("{} answered a pre-release message with {other:?}", d.to))),
             }
             transcript.push(d.message);
         }
-        Ok((transcript, co_sign))
+        Ok(transcript)
+    }
+
+    /// Several payloads for the key (RFC 0001 §3.3, a multi-input Bitcoin
+    /// spend): every local validator verifies the envelope once and opens
+    /// one payload session per payload
+    /// ([`SignerEndpoint::open_payload_sessions`]); each payload session
+    /// then runs its rounds like a single-payload session. Only local
+    /// validator endpoints and non-user keys reach here (checked before
+    /// reservation).
+    #[allow(clippy::too_many_arguments)]
+    fn pre_release_payloads(
+        &self,
+        envelope: &AuthorizationEnvelope,
+        materials: &oic_signer::SigningMaterials,
+        payloads: &[NativeSigningPayload],
+        driver: &dyn BackendDriver,
+        endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        generations: &BTreeMap<ParticipantId, Epoch>,
+        opened: &mut Vec<Arc<dyn SignerEndpoint>>,
+    ) -> OicResult<Vec<PayloadRun>> {
+        let ids = payloads
+            .iter()
+            .map(|p| oic_signer::payload_session_id(&envelope.body.signer_session_id, p.payload_index, payloads.len()))
+            .collect::<OicResult<Vec<_>>>()?;
+        let now = self.clock.now();
+        let mut round1: Vec<Round1> = vec![Round1::new(); payloads.len()];
+        for (p, ep) in endpoints {
+            let steps = ep.open_payload_sessions(envelope, materials, now)?;
+            opened.push(ep.clone());
+            if steps.iter().map(|(id, _)| id).ne(ids.iter()) {
+                return Err(OicError::internal(format!("{p} opened payload sessions other than the envelope's")));
+            }
+            for (slot, (_, step)) in round1.iter_mut().zip(steps) {
+                let msgs = match step {
+                    ProtocolStep::Send(msgs) => msgs,
+                    ProtocolStep::Waiting => Vec::new(),
+                    other => return Err(OicError::internal(format!("{p} answered open_payload_sessions with {other:?}"))),
+                };
+                slot.insert(p.clone(), msgs);
+            }
+        }
+        let mut runs = Vec::with_capacity(payloads.len());
+        for ((session_id, payload), round1) in ids.into_iter().zip(payloads).zip(round1) {
+            let ctx = SessionContext { session_id: &session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations };
+            let round2 = driver.round2(&ctx, &round1)?;
+            let queue: VecDeque<Delivery> = driver.relay_round1(&ctx, &round1)?.into_iter().chain(round2).collect();
+            let transcript = Self::deliver(driver, &ctx, endpoints, queue)?;
+            runs.push(PayloadRun { session_id, payload: payload.clone(), transcript });
+        }
+        Ok(runs)
     }
 
     /// A user session whose validators are networked cores: the user (a
@@ -861,8 +937,11 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         }
     }
 
-    /// Deliver the authority's release receipt, collect one output per
-    /// participant, aggregate, assemble, and verify natively.
+    /// Deliver the authority's release receipt to every payload session,
+    /// collect one output per participant and session, aggregate each
+    /// session, assemble the signatures in payload order, and verify
+    /// natively.
+    #[allow(clippy::too_many_arguments)]
     fn post_release(
         &self,
         envelope: &AuthorizationEnvelope,
@@ -870,33 +949,37 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         built: &BuiltCandidate,
         adapter: &dyn ChainAdapter,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
+        runs: &[PayloadRun],
         attribution: &Attribution<'_>,
     ) -> OicResult<VerifiedSignedTransaction> {
-        let session_id = &envelope.body.signer_session_id;
         let now = self.clock.now();
-        let mut shares = Vec::with_capacity(endpoints.len());
-        for (p, ep) in endpoints {
-            let steps = ep.release(session_id, release_receipt, now)?;
-            let outputs: Vec<ProtocolStep> = steps.into_iter().filter(|s| *s != ProtocolStep::Waiting).collect();
-            let share = match outputs.as_slice() {
-                [ProtocolStep::Share(b)] => b.clone(),
-                [ProtocolStep::Complete(sig)] => sig.bytes.clone(),
-                other => return Err(OicError::internal(format!("{p} produced {other:?} on release instead of one share"))),
-            };
-            shares.push((p.clone(), share));
-        }
-        let (aggregator_id, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
-        let signature = match aggregator.aggregate(session_id, &shares) {
-            Ok(sig) => sig,
-            // A signer whose own journal failed answers RecoveryRequired but keeps
-            // the culprits it found; the cleanup below must still run.
-            Err(e) if e.code == ErrorCode::MisbehavingParticipant || !e.culprits.is_empty() => {
-                return Err(self.identifiable_abort(envelope, endpoints, aggregator_id, &shares, attribution, e));
+        let mut signatures = Vec::with_capacity(runs.len());
+        for run in runs {
+            let session_id = &run.session_id;
+            let mut shares = Vec::with_capacity(endpoints.len());
+            for (p, ep) in endpoints {
+                let steps = ep.release(session_id, release_receipt, now)?;
+                let outputs: Vec<ProtocolStep> = steps.into_iter().filter(|s| *s != ProtocolStep::Waiting).collect();
+                let share = match outputs.as_slice() {
+                    [ProtocolStep::Share(b)] => b.clone(),
+                    [ProtocolStep::Complete(sig)] => sig.bytes.clone(),
+                    other => return Err(OicError::internal(format!("{p} produced {other:?} on release of {session_id} instead of one share"))),
+                };
+                shares.push((p.clone(), share));
             }
-            Err(e) => return Err(e),
-        };
+            let (aggregator_id, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
+            match aggregator.aggregate(session_id, &shares) {
+                Ok(sig) => signatures.push(sig),
+                // A signer whose own journal failed answers RecoveryRequired but keeps
+                // the culprits it found; the cleanup below must still run.
+                Err(e) if e.code == ErrorCode::MisbehavingParticipant || !e.culprits.is_empty() => {
+                    return Err(self.identifiable_abort(envelope, endpoints, aggregator_id, &shares, run, attribution, e));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let key = &built.package.key;
-        let signed = adapter.assemble_signed_transaction(&built.candidate, key, &[signature])?;
+        let signed = adapter.assemble_signed_transaction(&built.candidate, key, &signatures)?;
         adapter.verify_signed_transaction(&signed, &built.candidate, key)
     }
 
@@ -911,12 +994,14 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// driver can attribute, the culprits are the coordinator's own
     /// recomputation from the signed transcript; if that finds no bad share
     /// while the aggregator blamed someone, the aggregator itself is named.
+    #[allow(clippy::too_many_arguments)]
     fn identifiable_abort(
         &self,
         envelope: &AuthorizationEnvelope,
         endpoints: &[(ParticipantId, Arc<dyn SignerEndpoint>)],
         aggregator: &ParticipantId,
         shares: &[(ParticipantId, Bytes)],
+        run: &PayloadRun,
         a: &Attribution<'_>,
         reported: OicError,
     ) -> OicError {
@@ -928,16 +1013,16 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         }
         let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
         let ctx = SessionContext {
-            session_id: &envelope.body.signer_session_id,
+            session_id: &run.session_id,
             key: &a.materials.key,
-            payload: a.payload,
+            payload: &run.payload,
             participants: &envelope.body.participant_set,
             generations: &generations,
         };
         let checked = if self.identities.is_empty() {
             Err(OicError::unsupported("no participant identities configured"))
         } else {
-            a.driver.attribute(&ctx, a.transcript, shares, &self.identities)
+            a.driver.attribute(&ctx, &run.transcript, shares, &self.identities)
         };
         let names = |c: &[ParticipantId]| c.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
         let (culprits, how) = match checked {
