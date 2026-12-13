@@ -238,6 +238,11 @@ fn init_trust_pins_this_build_and_foreign_builds_are_refused() {
     assert_eq!(loaded.accepted_verifier_builds, compiled_verifier_builds());
     assert_eq!(loaded.accepted_verifier_builds[&AdapterId::unchecked("evm")], vec![oic_adapter_evm::verifier_build_hash()]);
     assert_eq!(loaded.accepted_verifier_builds[&AdapterId::unchecked("solana")], vec![oic_adapter_solana::verifier_build_hash()]);
+    // Every chain the local stack provisions is pinned, so `oic-approve`
+    // accepts the trust file a four-chain simulator install hands off.
+    for adapter in ["bitcoin", "xrpl"] {
+        assert!(loaded.accepted_verifier_builds.contains_key(&AdapterId::unchecked(adapter)), "{adapter}");
+    }
     assert!(String::from_utf8(out).unwrap().contains(&format!("pinned verifier build: evm {}", oic_adapter_evm::verifier_build_hash())));
 
     // Never overwrites.

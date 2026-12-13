@@ -27,6 +27,7 @@ oic-adapter-api = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
 oic-approval-verifier = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-signer = { workspace = true, optional = true }
