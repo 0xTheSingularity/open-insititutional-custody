@@ -644,13 +644,14 @@ export function collectCases(
   policy: FreshnessPolicy,
   now: number,
 ): CaseView[] {
-  // The API names an insufficient-gas case after its intent. A fee
-  // replacement refused for funds still has signed earlier candidates on
-  // the network; only the replacement itself was not signed.
+  // The API names an insufficient-gas case after its intent and candidate
+  // revision (`insufficient-gas-<intent>-r<revision>`). A replacement is
+  // built only over a signed candidate, so revision n refused for funds
+  // leaves n - 1 earlier signed candidates live; only it was not signed.
   const bumpOf = (c: OperationsExport["cases"][number]) => {
-    if (c.kind !== "insufficient_gas" || !c.case_id.startsWith("insufficient-gas-")) return 0;
-    const intent = c.case_id.slice("insufficient-gas-".length);
-    return records.find((r) => r.intent.intent_id === intent)?.superseded?.length ?? 0;
+    const m = c.kind === "insufficient_gas" ? /^insufficient-gas-(.+)-r(\d+)$/.exec(c.case_id) : null;
+    if (!m || !records.some((r) => r.intent.intent_id === m[1])) return 0;
+    return Number(m[2]) - 1;
   };
   const cases: CaseView[] = exported.cases.map((c) => ({
     ref: `case:${c.case_id}`,

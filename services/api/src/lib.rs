@@ -1180,8 +1180,12 @@ impl<S: AuthorityStore> Api<S> {
                 let mut new = old.clone();
                 new.dispatch = DispatchState::Cancelled;
                 self.store.replace(&old, &new)?;
+                // The current candidate was never signed, so a shortage
+                // case for it has nothing left to fund.
+                if old.issuance.is_none() {
+                    self.reconciler.resolve_insufficient_gas(&gas_case_id(&old), "cancelled before this candidate was signed", self.clock.now())?;
+                }
                 if !signed {
-                    self.reconciler.resolve_insufficient_gas(&gas_case_id(id), "transfer cancelled before signing", self.clock.now())?;
                     return Ok(new);
                 }
             }
@@ -1247,7 +1251,7 @@ impl<S: AuthorityStore> Api<S> {
             .unwrap_or_default();
         let available = self.reconciler.holdings(&wallet.chain_wallet_id, &native.asset_id, reserved)?.available;
         let now = self.clock.now();
-        let case_id = gas_case_id(&record.intent.intent_id);
+        let case_id = gas_case_id(record);
         if available >= required {
             return self.reconciler.resolve_insufficient_gas(&case_id, "native funds cover the transfer; it was dispatched", now);
         }
@@ -1275,7 +1279,10 @@ impl<S: AuthorityStore> Api<S> {
     }
 }
 
-/// The insufficient-gas case for one intent.
-fn gas_case_id(intent: &IntentId) -> CaseId {
-    CaseId::unchecked(format!("insufficient-gas-{intent}"))
+/// The insufficient-gas case for the intent's current candidate. A
+/// candidate is checked until it is dispatched or cancelled, so repeated
+/// checks open one case; a later fee replacement's shortage is a new case
+/// instead of the earlier, resolved one.
+fn gas_case_id(record: &IntentRecord) -> CaseId {
+    CaseId::unchecked(format!("insufficient-gas-{}-r{}", record.intent.intent_id, record.built.candidate.candidate_revision))
 }

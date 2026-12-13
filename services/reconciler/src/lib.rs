@@ -1194,7 +1194,8 @@ impl Reconciler {
     /// Open an insufficient-gas case for work that was not signed because
     /// native funds after reservations do not cover it, or leave the open
     /// case with that id unchanged. Callers derive `case_id` from the work
-    /// (`insufficient-gas-<intent or workflow step>`), so repeated checks
+    /// (`insufficient-gas-<intent>-r<candidate revision>` or
+    /// `insufficient-gas-<workflow>-<step>`), so repeated checks
     /// open one case. `InvalidRequest` for any other kind.
     pub fn open_insufficient_gas(&self, case: DepositCase) -> OicResult<()> {
         if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {

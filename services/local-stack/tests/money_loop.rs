@@ -1316,7 +1316,7 @@ async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case
     let cases = gas_cases(&export);
     assert_eq!(cases.len(), 1, "a repeated refusal keeps one case: {cases:?}");
     let case = &cases[0];
-    assert_eq!((case["case_id"].as_str(), case["state"].as_str(), case["chain_wallet_id"].as_str()), (Some("insufficient-gas-no-gas"), Some("open"), Some(record.intent.chain_wallet_id.as_str())));
+    assert_eq!((case["case_id"].as_str(), case["state"].as_str(), case["chain_wallet_id"].as_str()), (Some("insufficient-gas-no-gas-r1"), Some("open"), Some(record.intent.chain_wallet_id.as_str())));
     // Only 10_000_000 wei arrived; the transfer needs 1_234_567 plus its
     // worst-case fee, so the shortfall is that fee minus the 8_765_433 left over.
     let shortfall = amount(&case["amount_base_units"]);
@@ -1358,6 +1358,34 @@ async fn fee_replacement_needs_funds_for_one_candidate_not_both() {
     assert_eq!(bumped.issuance.as_ref().unwrap().signed.signed.candidate_revision, 2);
     let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
     assert!(!export["operations"]["cases"].as_object().unwrap().values().any(|c| c["kind"] == "insufficient_gas"), "{export}");
+}
+
+/// Codex finding on PR #110: a fee replacement short of funds opens its own
+/// case instead of hiding behind the original's resolved one.
+#[tokio::test]
+async fn a_refused_fee_bump_opens_its_own_case_after_the_original_was_funded() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-short", false).await;
+    let console = install.token("console");
+    let gas = |export: &Value, id: &str| export["operations"]["cases"][id].clone();
+    assert_eq!(s.call("POST", "/v1/intents/bump-short/submit", &console, None).await.0, StatusCode::CONFLICT);
+    // Exactly the amount plus the original's fee: the original fits, a
+    // bump that raises the fee by at least a tenth does not.
+    let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
+    s.control(&install, "evm", "short-funding", "fund_fees", Some(1_234_567 + fee - 10_000_000)).await;
+    s.control(&install, "evm", "short-funding-finality", "advance", None).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/bump-short/submit", &console, None).await).unwrap();
+    verify_native(&signed, "evm");
+    s.ok("POST", "/v1/intents/bump-short/replacement", &console, None).await;
+    approve_current(&install, &s, "bump-short").await;
+    let (status, error) = s.call("POST", "/v1/intents/bump-short/submit", &console, None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("RESOURCE_CONFLICT")), "{error}");
+    let export = s.ok("GET", "/v1/export", &install.token("reader"), None).await;
+    assert!(gas(&export, "insufficient-gas-bump-short-r1")["state"]["resolved"].is_object(), "{export}");
+    let bump = gas(&export, "insufficient-gas-bump-short-r2");
+    assert_eq!(bump["state"].as_str(), Some("open"), "{export}");
+    assert!(amount(&bump["amount_base_units"]) > 0, "{bump}");
 }
 
 /// Approve the intent's current candidate with the independent verifier.

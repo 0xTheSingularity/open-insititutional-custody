@@ -299,7 +299,7 @@ test("workflow view: paused reason, remaining allowance never negative, unmet de
 
 test("cases: an insufficient-gas case names the exact shortfall to fund", () => {
   const gas = {
-    case_id: "insufficient-gas-i1", kind: "insufficient_gas", severity: "warning", chain_profile_id: "evm-devsim-v1",
+    case_id: "insufficient-gas-i1-r1", kind: "insufficient_gas", severity: "warning", chain_profile_id: "evm-devsim-v1",
     movement_id: null, checkpoint_id: null, workflow_id: null, chain_wallet_id: "wallet-evm", asset_id: "native-evm",
     amount_base_units: "1239767", detail: "available 0 < required 1239767", owner: "treasury-operations", state: { open: null }, opened_at: 900,
   };
@@ -309,9 +309,10 @@ test("cases: an insufficient-gas case names the exact shortfall to fund", () => 
   assert.ok(c.safe_actions[0].includes("wallet wallet-evm"));
   assert.equal(c.signature_may_exist, false);
   assert.ok(c.safe_actions[1].includes("Nothing was signed"));
-  // A refused fee bump: the earlier candidate is signed and still live.
+  // A refused fee bump (revision 2): the original is signed and still live.
   const bump = { intent: { intent_id: "i1" }, built: { candidate: { operation_family_id: "fam-1" } }, dispatch: "ready", superseded: [{}] };
-  const [b] = collectCases(readExport(exportFixture({ cases: { [gas.case_id]: gas } })), [bump as never], {}, defaultFreshness, 1000);
+  const bumpGas = { ...gas, case_id: "insufficient-gas-i1-r2" };
+  const [b] = collectCases(readExport(exportFixture({ cases: { [bumpGas.case_id]: bumpGas } })), [bump as never], {}, defaultFreshness, 1000);
   assert.equal(b.signature_may_exist, true);
   assert.ok(!b.safe_actions[1].includes("Nothing was signed"), b.safe_actions[1]);
   assert.ok(b.safe_actions[1].includes("1 earlier signed candidate is still live"), b.safe_actions[1]);
