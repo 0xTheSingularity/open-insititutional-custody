@@ -3239,6 +3239,28 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                     {c.revocation_proposal_id && (
                       <div className="mt-1 text-xs text-muted-foreground">Revocation awaiting admin approval at Team &amp; access → Pending changes.</div>
                     )}
+                    {/* The custody proposal stays pending after its console
+                        change expired or was rejected; this opens a new
+                        console quorum for it (an open one is reused). */}
+                    {author && c.revocation_proposal_id && c.state === "active" && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        Not on Pending changes because its approval expired or was rejected?
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={action.busy}
+                          onClick={() =>
+                            void action.run(async () => {
+                              await custodyRequest(`configuration-proposals/${encodeURIComponent(c.revocation_proposal_id!)}/reopen`, { method: "POST" });
+                              rows.reload();
+                              return `Revocation of ${c.credential_id} is waiting for a second admin at Team & access → Pending changes.`;
+                            })
+                          }
+                        >
+                          Ask admins again
+                        </Button>
+                      </div>
+                    )}
                     {author && c.source === "governed" && c.state === "active" && !c.revocation_proposal_id && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <Input
