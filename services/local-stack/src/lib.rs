@@ -1200,10 +1200,11 @@ pub fn seal_state(state: &Path) -> OicResult<SealReport> {
             removed_temporaries.push(name);
         }
     }
-    if !removed_temporaries.is_empty() {
-        File::open(state).and_then(|d| d.sync_all()).map_err(io)?;
-        removed_temporaries.sort();
-    }
+    removed_temporaries.sort();
+    // Before any store is sealed: the removals, and storage.key's directory
+    // entry even when an earlier run that crashed created it, so no sealed
+    // file can outlive its key across a power loss.
+    File::open(state).and_then(|d| d.sync_all()).map_err(io)?;
     let mut sealed_files = Vec::new();
     for (name, purpose) in [
         ("provisioned.json", storage::PROVISIONED_PURPOSE),

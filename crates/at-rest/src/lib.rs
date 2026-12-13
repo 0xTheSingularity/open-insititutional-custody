@@ -150,6 +150,12 @@ impl AtRestKey {
         file.write_all(bytes.as_ref())
             .and_then(|_| file.sync_all())
             .map_err(|e| OicError::internal(format!("at-rest key write failed: {}", e.kind())))?;
+        // The directory entry too: data sealed under this key must never
+        // outlive the key across a power loss.
+        let directory = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::File::open(directory)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| OicError::internal(format!("at-rest key directory sync failed: {}", e.kind())))?;
         Ok(Self(Inner::Software(bytes)))
     }
 
