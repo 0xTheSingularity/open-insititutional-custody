@@ -944,8 +944,13 @@ impl Signer {
         let mut pending = self.pending_trust.lock();
         let Some(p) = pending.get(&kind).filter(|p| p.outcome.hash == hash) else { return Ok(false) };
         let epoch = p.outcome.epoch;
-        pending.remove(&kind);
-        self.persist_scheduled(&pending)?;
+        // Keep the entry until the store no longer holds it, so a retry after
+        // a failed write writes again rather than reporting nothing to drop.
+        let removed = pending.remove(&kind).expect("found above");
+        if let Err(e) = self.persist_scheduled(&pending) {
+            pending.insert(kind, removed);
+            return Err(e);
+        }
         drop(pending);
         self.emit(vec![SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: reason.into() }]);
         Ok(true)

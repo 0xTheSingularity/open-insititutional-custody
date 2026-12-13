@@ -546,3 +546,25 @@ fn discard_drops_only_the_named_scheduled_change() {
     assert!(s.activate_due_trust_changes(UnixSeconds(t0.0 + DELAY)).unwrap().is_empty());
     assert_eq!(s.trust_config(), held);
 }
+
+/// Codex finding on PR #113: a cancellation whose store write failed keeps
+/// the change scheduled, so retrying it writes again and a restart cannot
+/// restore a change the caller cancelled.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes discard`
+#[test]
+fn discard_retries_a_failed_store_write() {
+    let d = delayed();
+    let store = Arc::new(FlakyStore { inner: InMemoryTrustChangeStore::default(), fail: false.into() });
+    let s = reopen_with_store(&d, d.roots.clone(), store.clone()).unwrap();
+    let mut wider = s.trust_config().successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let out = s.propose_trust_change(TrustChange::SignerTrust(sign(&d.c.world, wider)), now()).unwrap();
+    assert_eq!(store.load().unwrap().len(), 1);
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(code(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected")), ErrorCode::Internal);
+    assert_eq!(s.scheduled_trust_changes().len(), 1, "still scheduled while the store holds it");
+    assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap(), "the retry writes again");
+    assert!(store.load().unwrap().is_empty());
+    assert!(reopen_with_store(&d, d.roots.clone(), store).unwrap().scheduled_trust_changes().is_empty(), "a restart restores nothing");
+}
