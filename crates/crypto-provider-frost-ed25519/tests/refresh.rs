@@ -720,3 +720,31 @@ fn a33_refresh_is_bound_to_its_source_share_set() {
     let err = vs[0].refresh_part3(&key, &others(&round1, vs[0].participant()), &inbox[vs[0].participant()]).unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceConflict);
 }
+
+/// A33, durable floor: a validator that installed the refreshed epoch
+/// records it outside its share store, so a fresh process of the same
+/// validator restored from a backup taken before the refresh refuses the
+/// old share. Without the floor the old share would load.
+#[test]
+fn a33_durable_floor_refuses_a_restored_old_share() {
+    use oic_one_time_state_ledger::FileKeyEpochFloor;
+    use std::sync::Arc;
+    let (vs, dkg) = network();
+    let refreshed = run_refresh(&vs.iter().collect::<Vec<_>>(), &ceremony(&["v1", "v2", "v3"], 2, 2)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let floors = dir.path().join("floors");
+
+    let moved = instance("v1", 50).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    moved.load_share(&refreshed.descriptor, &pid("v1"), sealed(&refreshed, "v1")).unwrap();
+    drop(moved);
+
+    // A restart restored from the old backup: same validator, same floor.
+    let restarted = instance("v1", 51).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    let err = restarted.load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict, "{}", err.detail);
+    assert!(err.detail.contains("durable floor"), "{}", err.detail);
+    restarted.load_share(&refreshed.descriptor, &pid("v1"), sealed(&refreshed, "v1")).expect("the current epoch still loads");
+
+    // The memory-only floor of a fresh instance would have let it in.
+    instance("v1", 52).load_share(&dkg.descriptor, &pid("v1"), sealed(&dkg, "v1")).expect("without a durable floor the old share loads");
+}

@@ -6,8 +6,11 @@ simulators. It cannot move real funds. It is not a production installation,
 RFC003 D2 deployment, institutional SSO, or the whole RFC004 product.
 The separate D2 development check below exercises live replicated approvals.
 
-EVM uses development **1-of-1 secp256k1**. Solana uses actual **2-of-3 FROST
-Ed25519**, but all shares and the D1 authority run under one local OS account.
+EVM uses **cggmp24 2-of-3 threshold ECDSA** (not audited; never use with real
+funds; bootstrap generates each participant's Paillier primes, about a minute).
+Solana uses actual **2-of-3 FROST Ed25519**. All shares and the D1 authority
+run under one local OS account. An install bootstrapped with the earlier
+1-of-1 EVM key refuses to open; bootstrap a new one.
 The profile's institution is `local-institution`, environment is `dev`, vault
 is `operating`, proposer is `local-proposer`, and independent approver is
 `independent-approver`. No production roots should be reused here.

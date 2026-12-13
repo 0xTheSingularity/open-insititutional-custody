@@ -46,7 +46,7 @@ uncited test may still cover a scenario.
 | A30 | False finality or conflicting RPC evidence | `crates/chain-simulator/src/aptos.rs`<br>`crates/chain-simulator/src/bitcoin.rs`<br>`crates/chain-simulator/src/cosmos.rs`<br>`crates/chain-simulator/src/evm.rs`<br>`crates/chain-simulator/src/sui.rs`<br>`crates/chain-simulator/src/xrpl.rs`<br>`crates/chain-simulator/tests/evm.rs`<br>`crates/chain-simulator/tests/solana.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/client.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/cosmos_move.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A31 | Reorg reverses previously observed inclusion | `crates/chain-simulator/src/lib.rs`<br>`crates/chain-simulator/tests/bitcoin.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/tests/bitcoin_xrpl.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A32 | Loss of a permitted signer domain | `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` |
-| A33 | Removed signer retains old material | `crates/crypto-provider-frost-ed25519/src/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/user_share.rs`<br>`services/signer-core/src/ceremony.rs`<br>`services/signer-core/tests/ceremony.rs` |
+| A33 | Removed signer retains old material | `crates/crypto-provider-frost-ed25519/src/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/refresh.rs`<br>`crates/crypto-provider-frost-ed25519/tests/user_share.rs`<br>`services/signer-core/src/ceremony.rs`<br>`services/signer-core/tests/ceremony.rs`<br>`services/signer-core/src/ecdsa_ceremony.rs`<br>`services/signer-core/tests/ecdsa_ceremony.rs`<br>`crates/crypto-provider-cggmp24-secp256k1/tests/refresh.rs`<br>`services/node-runner/tests/topology.rs`<br>`services/api/tests/governance.rs` |
 | A34 | All approvers use compromised primary web frontend | `apps/independent-approval-client/src/lib.rs`<br>`apps/independent-approval-client/tests/approval_client.rs`<br>`crates/approval-verifier/src/display.rs`<br>`crates/approval-verifier/tests/display.rs` |
 | A35 | Incoming/outgoing effect differs from expected contract behavior | `services/reconciler/tests/money_loop.rs` |
 | A36 | Signed transaction held across daily budget reset | `crates/authorization-state/tests/authority.rs`<br>`crates/policy-kernel/src/tests.rs` |
@@ -72,9 +72,12 @@ backend gained share refresh and lost-share repair as signer-core ceremonies
 keeps the key, that a removed member's old share no longer combines with new
 ones, and that `t` old shares still sign, which is why migration stays the
 answer to a stolen threshold; that decision is not automated. cggmp24
-(EVM, Bitcoin) now has both through the provider API only, as this
-repository's own construction awaiting Naman's specialist review
-(`crates/crypto-provider-cggmp24-secp256k1/tests/refresh.rs`).
+(EVM, Bitcoin) now runs both as signer-core ceremonies too
+(`services/signer-core/tests/ecdsa_ceremony.rs`), reachable from
+`oic-node refresh` / `oic-node repair` and from an active API
+recovery-ceremony proposal, with the retired-epoch floor kept durably. The
+cggmp24 construction is this repository's own and awaits Naman's specialist
+review; not audited, never use with real funds.
 
 A32 and A38 left this list the same way A35 did: the
 `crates/crypto-provider-frost-ed25519/tests/frost_provider.rs` tests now cite

@@ -1418,7 +1418,7 @@ impl ReshareUser {
     }
 }
 
-fn network_public_of(k: &LoadedKey) -> OicResult<NetworkPublic> {
+pub(crate) fn network_public_of(k: &LoadedKey) -> OicResult<NetworkPublic> {
     let vss = k.share.core.vss_setup.as_ref().ok_or_else(|| OicError::internal("network key share without VSS setup"))?;
     Ok(NetworkPublic {
         descriptor: k.descriptor.clone(),

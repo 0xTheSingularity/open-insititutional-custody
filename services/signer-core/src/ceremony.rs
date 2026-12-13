@@ -95,7 +95,7 @@ use chacha20poly1305::{aead::Aead, aead::Payload, ChaCha20Poly1305, KeyInit};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
-use oic_crypto_provider::{is_user_participant, PeerMessage};
+use oic_crypto_provider::is_user_participant;
 use oic_crypto_provider_frost_ed25519::{CeremonyRun, FrostEd25519Provider, RepairContribution};
 use oic_domain_types::*;
 use oic_membership::CommitteeKind;
@@ -201,7 +201,7 @@ fn round_allowed(open: &CeremonyOpen, me: &ParticipantId, sender: &ParticipantId
 /// write leaves nothing that blocks a retry (the staging directory is
 /// removed). The rename refuses a directory that already holds files, so an
 /// already published key is never overwritten.
-fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
+pub(crate) fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
     let (descriptor_path, _) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     let dir = descriptor_path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
     write_key_dir(key_store, dir, descriptor, sealed)
@@ -210,7 +210,7 @@ fn store_key(key_store: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> Oi
 /// Where a refreshing core stages its new share before it announces its
 /// result: the epoch directory of [`ceremony_key_paths`] with `.staged`
 /// appended. Its files are named like the published ones.
-fn staged_key_dir(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> PathBuf {
+pub(crate) fn staged_key_dir(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> PathBuf {
     let (descriptor_path, _) = ceremony_key_paths(key_store, key_id, key_epoch);
     let mut dir = descriptor_path.parent().map(|d| d.as_os_str().to_owned()).unwrap_or_default();
     dir.push(".staged");
@@ -228,7 +228,7 @@ fn publish_staged(key_store: &Path, key_id: &KeyId, key_epoch: Epoch) -> OicResu
 
 /// Write `descriptor` and `sealed` into `dir` under `key_store` through a
 /// private staging directory renamed into place only when both are written.
-fn write_key_dir(key_store: &Path, dir: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
+pub(crate) fn write_key_dir(key_store: &Path, dir: &Path, descriptor: &KeyDescriptor, sealed: &Bytes) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, &descriptor.key_id, descriptor.key_epoch);
     // Private like the key store itself: only this core may read the share.
     let staging = tempfile::Builder::new()
@@ -248,7 +248,7 @@ fn write_key_dir(key_store: &Path, dir: &Path, descriptor: &KeyDescriptor, seale
     sync_dir(key_store)
 }
 
-fn sync_dir(dir: &Path) -> OicResult<()> {
+pub(crate) fn sync_dir(dir: &Path) -> OicResult<()> {
     std::fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))
 }
 
@@ -259,7 +259,7 @@ fn sync_dir(dir: &Path) -> OicResult<()> {
 /// power cut after `Complete` does not bring the retired share back.
 /// Unlinking does not scrub the disk or backups; the operator destroys
 /// those (RFC 0001 §6.3).
-fn erase_stored_key(key_store: &Path, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+pub(crate) fn erase_stored_key(key_store: &Path, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
     let (descriptor_path, share_path) = ceremony_key_paths(key_store, key_id, epoch);
     for path in [&descriptor_path, &share_path] {
         match std::fs::remove_file(path) {
@@ -337,7 +337,7 @@ pub(crate) fn open_dealing(own: &SigningKey, binding: &Hash32, bytes: &[u8]) -> 
         .map_err(|_| rejected(ErrorCode::InvalidSignature))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> OicResult<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> OicResult<()> {
     let parent = path.parent().ok_or_else(|| rejected(ErrorCode::RecoveryRequired))?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
     file.write_all(bytes).and_then(|_| file.as_file().sync_all()).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
@@ -364,6 +364,7 @@ impl SignerCore {
     pub fn with_ceremonies(mut self, provider: Arc<FrostEd25519Provider>, key_store: PathBuf) -> OicResult<Self> {
         use std::os::unix::fs::PermissionsExt;
         if self.ceremonies.is_some()
+            || self.ecdsa_ceremonies.is_some()
             || self.signer.backend().backend_id != oic_crypto_provider_frost_ed25519::BACKEND_ID
             || provider.participant() != &self.signer.identity().participant_id
             || !self.signer.uses_provider(&provider)
@@ -423,6 +424,9 @@ impl SignerCore {
     /// poll [`SignerCore::ceremony_status`] for the result. Refusals are
     /// listed in the module docs.
     pub fn open_ceremony(&self, open: CeremonyOpen) -> OicResult<()> {
+        if self.ecdsa_ceremonies.is_some() {
+            return self.open_ecdsa_ceremony(open);
+        }
         let mut state = self.state.lock();
         if state.halt.halted {
             return Err(rejected(ErrorCode::NodeHalted));
@@ -461,6 +465,9 @@ impl SignerCore {
     /// [`Self::discard_staged_refresh`] only when every member has stopped
     /// and none published or loaded it. Verify: `cargo test -p oic-service-signer-core --test ceremony a33_refresh_core_that_misses_the_last_result_resumes`.
     pub fn resume_refresh(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<KeyDescriptor> {
+        if let Some(keys) = &self.ecdsa_ceremonies {
+            return self.resume_ecdsa_refresh(keys, key_id, key_epoch);
+        }
         let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::UnsupportedCapability))?;
         let state = self.state.lock();
         if state.halt.halted {
@@ -547,6 +554,9 @@ impl SignerCore {
     /// on this share (see [`Self::resume_refresh`]). Refusals: a refresh of
     /// the key still running → `Conflict`; nothing staged → `NotFound`.
     pub fn discard_staged_refresh(&self, key_id: &KeyId, key_epoch: Epoch) -> OicResult<()> {
+        if let Some(keys) = &self.ecdsa_ceremonies {
+            return self.discard_ecdsa_staged(keys, key_id, key_epoch);
+        }
         let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::UnsupportedCapability))?;
         let state = self.state.lock();
         if state.ceremonies.values().any(|c| c.open.ceremony.key_id == *key_id && c.status == CeremonyStatus::Running) {
@@ -572,6 +582,9 @@ impl SignerCore {
     /// descriptor, or aborted. Unknown ids (including ceremonies swept after
     /// their deadline; their stored key remains) → `NotFound`.
     pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
+        if self.ecdsa_ceremonies.is_some() {
+            return self.ecdsa_ceremony_status(ceremony_id).ok_or_else(|| rejected(ErrorCode::NotFound));
+        }
         let mut state = self.state.lock();
         let ceremony = state.ceremonies.get_mut(ceremony_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
         self.check_ceremony_deadline(ceremony);
@@ -592,6 +605,9 @@ impl SignerCore {
     /// harmless; a different message for the same round aborts the ceremony
     /// and returns `SessionRejected`.
     pub fn deliver_ceremony(&self, from: &NodeId, frame: &[u8]) -> OicResult<()> {
+        if let Some(keys) = &self.ecdsa_ceremonies {
+            return self.deliver_ecdsa_ceremony(keys, from, frame);
+        }
         let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::UnsupportedCapability))?;
         if !self.config.roster.allows(CEREMONY_CHANNEL, from, &self.config.node_id) {
             return Err(rejected(ErrorCode::PeerNotAdmitted));
@@ -1039,6 +1055,11 @@ impl SignerCore {
                 self.abort_ceremony(keys, ceremony);
             }
         }
+        if let Some(keys) = &self.ecdsa_ceremonies {
+            for ceremony in state.ecdsa_ceremonies.values_mut() {
+                self.abort_ecdsa_ceremony(keys, ceremony);
+            }
+        }
     }
 
     pub(crate) fn check_ceremony_deadline(&self, ceremony: &mut Ceremony) {
@@ -1049,7 +1070,7 @@ impl SignerCore {
         }
     }
 
-    fn dealing_binding(&self, open: &CeremonyOpen, from: &ParticipantId, to: &ParticipantId) -> OicResult<Hash32> {
+    pub(crate) fn dealing_binding(&self, open: &CeremonyOpen, from: &ParticipantId, to: &ParticipantId) -> OicResult<Hash32> {
         domain_hash(
             "OIC/DKG_DEALING/v1",
             &DealingBinding {
@@ -1075,23 +1096,7 @@ impl SignerCore {
     }
 
     fn ceremony_frame(&self, open: &CeremonyOpen, to: &ParticipantId, round: u16, payload: Bytes) -> OicResult<Outbound> {
-        let node = self.config.roster.participant(to).ok_or_else(|| rejected(ErrorCode::PeerNotAdmitted))?;
-        let message = PeerMessage {
-            session_id: open.ceremony_id.clone(),
-            key_id: open.ceremony.key_id.clone(),
-            key_epoch: open.ceremony.key_epoch,
-            from: self.signer.identity().participant_id.clone(),
-            from_generation: self.signer.generation(),
-            to: Some(to.clone()),
-            round,
-            sequence: round as u64,
-            protocol_version: CEREMONY_PROTOCOL_VERSION.into(),
-            payload,
-        };
-        let frame = SignedPeerMessage::sign(message, self.scope.clone(), &self.participant_key)
-            .and_then(|m| m.encode_point_to_point(FrameKind::MpcCeremony, MAX_BODY_LEN))
-            .map_err(|_| rejected(ErrorCode::InvalidRequest))?;
-        Ok(Outbound { to: node.node_id.clone(), channel: CEREMONY_CHANNEL, frame })
+        self.peer_frame(open, to, round, round as u64, CEREMONY_PROTOCOL_VERSION, payload)
     }
 }
 

@@ -253,16 +253,50 @@ under test):
 - `lost_share_is_repaired_by_t_helpers_and_signs`.
 - `descriptor_declares_refresh_and_repair`.
 
-### Not built for cggmp24
+### Signer core, node and API wiring
 
-- **Signer core and node.** The signer-core refresh and repair ceremonies
-  are typed to the FROST provider, so cggmp24 runs only through the
-  provider API; `oic-node` has no command for it, and nothing stores the
-  staged blob for you.
-- **Durable epoch floor.** As for FROST, the retired-epoch record is in
-  memory: a fresh process restored from an old backup loads the old share.
+- **Signer core.** `SignerCore::with_ecdsa_ceremonies(provider, key_store,
+  primes)` runs `CeremonyProcedure::Refresh` and `::Repair` for a cggmp24
+  key over `mpc.ceremony` (`services/signer-core/src/ecdsa_ceremony.rs`).
+  Every committee member deals in a refresh; in a repair the helpers deal
+  and the target joins the refresh to the next epoch, so helpers plus
+  target must be the whole new committee. Round-2 payloads are encrypted
+  to their recipient and chunked in sender order. Each core stages the
+  provider's blob (`<epoch dir>.staged`) before it sends its result, then
+  installs, stores, loads, erases the old epoch and journals
+  `signer.refresh_completed`, `signer.repair_completed` or
+  `signer.repair_helped`. `resume_refresh` and `discard_staged_refresh`
+  work as for FROST. `primes` hands out each run's fresh Paillier primes
+  without blocking (`Ok(None)` while none is ready; the ceremony waits and
+  every outbound sweep asks again); `oic-node` keeps a background pool that
+  generates the next set ahead of time.
+  The networked cggmp24 DKG is not offered (`UnsupportedCapability`).
+- **Validator signing through signer cores.** cggmp24 sessions without a
+  user now run between signer cores too, their rounds carried core-to-core
+  on `mpc.sign` (`cggmp24_validator_session_over_private_ipc_signs_native_evm`).
+- **Node runner.** `oic-node provision --chain evm` generates a cggmp24
+  2-of-3 chain key instead of a dev single key and lists key committees for
+  epochs 1 to 8; `oic-node refresh` and `oic-node repair --target N` run the
+  ceremonies for either chain and enroll the new descriptor.
+- **API.** With `Api::ceremonies` set (an `ipc::Client` implements
+  `CeremonyRunner`), an active `POST /v1/recovery-ceremonies/proposals`
+  proposal opens `recovery-<proposal_id>`: `rotation` and `recovery` refresh,
+  `share_replacement` with `replaced` repairs. A participant change the
+  cores cannot run, or a core's refusal, leaves the proposal `rejected`.
+- **Durable epoch floor.** Both providers take
+  `with_epoch_floor(Arc<dyn KeyEpochFloor>)`; `FileKeyEpochFloor` keeps one
+  file per key, and `oic-node` keeps it beside the ledger witness, outside
+  the node directory. A restored older share is refused
+  (`a33_durable_floor_refuses_a_restored_old_share`,
+  `durable_floor_refuses_a_restored_old_share`).
 - **Removed members.** A dealer left out of the refreshed committee must
   call `erase_key`; destroying its backups is up to the operator.
+
+Tests: `cargo test --release --locked -p oic-service-signer-core --test
+ecdsa_ceremony -- --ignored` (three cores refresh 1 → 2 and repair a lost
+member at epoch 3, signatures checked with `k256`), and
+`evm_topology_refreshes_and_repairs_its_cggmp24_key_across_real_processes`
+in `services/node-runner/tests/topology.rs` (ignored; topology CI job).
 
 ## What is still open
 
@@ -274,30 +308,27 @@ under test):
   replacement and asset migration remain the only answer, and are not
   automated. A33's "migration required when threshold could remain
   compromised" is an operator decision, not code.
-- **Durable epoch floor.** The provider's refusal of a retired epoch is
-  in memory. A fresh instance restored from an old backup loads the old
-  share; peers that refreshed still refuse it, but nothing on the restored
-  node does. Persisting the floor (for example in the fenced one-time-state
-  ledger) is not built.
+- **Durable epoch floor scope.** The floor is durable only where a
+  `KeyEpochFloor` is configured (`oic-node` does; in-process callers must
+  pass one). It lives beside the ledger witness, so restoring the witness
+  directory together with the node directory still lowers it.
 - **Residual copies.** A removed member's own copy of its old share, its
   backups and disk blocks are outside this code; erasing the stored file
   only unlinks it. The operator must destroy them.
-- **Wiring.** `oic-node` (`services/node-runner`) runs only the DKG
-  ceremony; it has no refresh or repair command, and its core loads the key
-  of the first roster committee for the chain key. The API's
-  `POST /v1/recovery-ceremonies/proposals` authorizes but does not run a
-  ceremony. Signing with a refreshed key through the signer needs a new
-  material enrollment that lists the new descriptor epoch. The ceremony test
-  runs in-process cores, not real sockets.
+- **Wiring limits.** The ceremony tests run in-process cores; the node
+  runner tests run real processes. The local stack runs its co-resident
+  signers in one process, so it has no ceremony runner (`ceremonies: None`).
+  A participant set change other than dropping members (a reshare to new
+  holders) is not run by signer cores.
 - **Repair blame.** A bad contribution aborts the repair without naming the
   helper; retry with another helper set.
 - **Per-user state.** Keys whose validators hold rotation addends, escrow
   shares, backup shares or held pending-rotation shares refuse refresh; move
   them with the committee change (`reshare_deal` / `reshare_receive`).
-- **cggmp24 (EVM, Bitcoin)** refresh and repair run through the provider
-  API only (see "cggmp24 secp256k1" above): no signer-core ceremony, node
-  command or durable epoch floor, and the construction awaits Naman's
-  specialist review.
+- **cggmp24 (EVM, Bitcoin) construction.** The reshare has no complaint
+  round or dealer-set agreement and relies on departed validators erasing
+  their shares; it awaits Naman's specialist review. Not audited; never use
+  with real funds.
 - **Partial completion across cores.** A refresh is not atomic across
   cores: a core erases its old epoch once it holds every result, while a
   peer that misses the last result aborts at the deadline (or crashes).
@@ -344,7 +375,7 @@ under test):
      staged share.
 
   Still manual: nothing detects the split or runs these steps (`oic-node`
-  has no command for them). Not audited; never use with real funds.
+  has no command for them; `oic-node refresh` only opens a new ceremony). Not audited; never use with real funds.
 - **Retirement after a failed resume.** If `resume_refresh` fails inside
   `Signer::load_key` after the provider took the share, a retry finishes the
   load, even if a per-user deal landed on the new epoch in between (the

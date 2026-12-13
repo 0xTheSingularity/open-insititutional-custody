@@ -1,7 +1,6 @@
 use crate::{storage::*, *};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
-use oic_crypto_provider::{CryptoProvider, KeygenCeremony};
-use oic_crypto_provider_dev::DevSingleKeyProvider;
+use oic_crypto_provider::KeygenCeremony;
 use oic_crypto_provider_frost_ed25519::{run_dkg, FrostEd25519Provider};
 use oic_policy_kernel::{destination_hash, material_enrollment, material_enrollment_hash, policy_hash};
 use rand::{rngs::OsRng, RngCore};
@@ -62,6 +61,11 @@ pub(crate) struct Secrets {
     /// bootstrapped before it existed; they get no auditor credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auditor: Option<String>,
+    /// Simulator installs: the Ed25519 seed each cggmp24 EVM participant
+    /// signs its round messages with, in participant order. Empty in live
+    /// installs (their key-ceremony record holds them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<[u8; 32]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -212,8 +216,10 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             "bootstrap requires empty private directories; never rerun on an existing installation",
         ));
     }
+    // Sealing keys: three for the cggmp24 EVM shares, then three for FROST.
     let secrets = Secrets {
-        sealing: (0..4).map(|_| seed()).collect(),
+        sealing: (0..SIMULATOR_SEALING_KEYS).map(|_| seed()).collect(),
+        identities: (0..3).map(|_| seed()).collect(),
         ..new_secrets()
     };
     let admin_keys = new_admin_keys();
@@ -244,20 +250,43 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
                 .into(),
         }
     };
-    let dev = DevSingleKeyProvider::with_os_rng(
-        SchemeId::EcdsaSecp256k1Keccak256Prehashed,
-        secrets.sealing[0],
+    // EVM: cggmp24 2-of-3 threshold ECDSA among three co-resident
+    // participants (not audited; never use with real funds). Each one's
+    // Paillier primes are generated on its own thread (about a minute).
+    let evm_ids: Vec<_> = (1..=3)
+        .map(|i| ParticipantId::unchecked(format!("local-evm-{i}")))
+        .collect();
+    let evm_providers = evm_ids
+        .iter()
+        .enumerate()
+        .map(|(i, p)| evm_provider(p, secrets.sealing[i], secrets.identities[i]))
+        .collect::<OicResult<Vec<_>>>()?;
+    for a in &evm_providers {
+        for b in &evm_providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key()?)?;
+            }
+        }
+    }
+    let primes = std::thread::scope(|s| {
+        let handles: Vec<_> = evm_ids
+            .iter()
+            .map(|_| s.spawn(|| oic_crypto_provider_cggmp24_secp256k1::Primes::generate(&mut rand::rngs::OsRng)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| io("prime generation thread panicked")))
+            .collect::<OicResult<Vec<_>>>()
+    })?;
+    let evm_key = oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+        &evm_providers.iter().collect::<Vec<_>>(),
+        &ceremony("local-evm", evm_ids, 2, profiles[0].network_id.clone()),
+        primes,
     )?;
-    let evm_key = dev.generate_distributed_key(&ceremony(
-        "local-evm",
-        vec![ParticipantId::unchecked("local-evm-1")],
-        1,
-        profiles[0].network_id.clone(),
-    ))?;
     let providers: Vec<_> = ids
         .iter()
         .enumerate()
-        .map(|(i, p)| FrostEd25519Provider::with_os_rng(p.clone(), secrets.sealing[i + 1]))
+        .map(|(i, p)| FrostEd25519Provider::with_os_rng(p.clone(), secrets.sealing[i + 3]))
         .collect::<OicResult<_>>()?;
     let sol_key = run_dkg(
         &providers.iter().collect::<Vec<_>>(),
@@ -342,6 +371,28 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
     )
 }
 
+/// Sealing keys of a simulator install: three cggmp24 EVM shares, then
+/// three FROST Solana shares.
+pub(crate) const SIMULATOR_SEALING_KEYS: usize = 6;
+
+/// A simulator install's cggmp24 EVM provider for `participant`: shares
+/// sealed under `sealing`, round messages signed with the identity `seed`.
+/// The caller pins the other participants' identities.
+pub(crate) fn evm_provider(
+    participant: &ParticipantId,
+    sealing: [u8; 32],
+    seed: [u8; 32],
+) -> OicResult<oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider> {
+    let provider = oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider::for_scheme(
+        SchemeId::EcdsaSecp256k1Keccak256Prehashed,
+        participant.clone(),
+        sealing,
+        Box::new(rand::rngs::OsRng),
+    )?;
+    provider.set_identity_key(seed);
+    Ok(provider)
+}
+
 /// Fresh bearers and service keys; `sealing` is empty (live profiles keep
 /// their share sealing keys in the key-ceremony record).
 pub(crate) fn new_secrets() -> Secrets {
@@ -355,6 +406,7 @@ pub(crate) fn new_secrets() -> Secrets {
         operator: bearer(),
         administrator: Some(bearer()),
         auditor: Some(bearer()),
+        identities: Vec::new(),
     }
 }
 

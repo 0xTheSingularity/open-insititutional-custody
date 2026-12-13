@@ -25,6 +25,7 @@ use oic_authorization_state::{
 };
 use oic_canonical_encoding::domain_hash;
 use oic_policy_kernel::{count_quorum_signatures, destination_hash, policy_hash};
+use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
 use oic_service_reconciler::JournalCorrection;
 
 /// The kind of key ceremony a recovery proposal authorizes (RFC 0001 §7.4).
@@ -44,9 +45,15 @@ pub enum RecoveryCeremonyKind {
 /// How to use: post it to `POST /v1/recovery-ceremonies/proposals` with the
 /// key's new participant set and threshold. It becomes an approved
 /// configuration proposal after the administrative quorum signs and the
-/// expansion delay passes; the ceremony itself runs in the separately
-/// provisioned key-ceremony tooling, which must check the proposal is
-/// `active` before it starts.
+/// expansion delay passes. With a [`CeremonyRunner`] configured
+/// (`Api::ceremonies`), activation opens the signer-core ceremony
+/// `recovery-<proposal_id>` at the key's next epoch: `rotation` and
+/// `recovery` run a share refresh among `new_participants` (members may be
+/// dropped, none added), `share_replacement` repairs the lost share of
+/// `replaced` with every other participant helping. Without a runner the
+/// ceremony runs in separately provisioned key-ceremony tooling, which must
+/// check the proposal is `active` before it starts. Not audited; never use
+/// with real funds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryCeremony {
@@ -62,6 +69,64 @@ pub struct RecoveryCeremony {
     pub recovery_profile: String,
     /// Why, recorded in the proposal.
     pub reason: String,
+    /// `share_replacement` only: the participant whose lost share the
+    /// ceremony repairs; it must be one of `new_participants`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<ParticipantId>,
+}
+
+/// Opens the signer-core key ceremony an active recovery-ceremony proposal
+/// authorizes (RFC 0001 §6.1, §7.4). [`oic_service_signer_core::ipc::Client`]
+/// implements it over a signer core's local socket; any one core of the
+/// key's committee relays the open to the others.
+pub trait CeremonyRunner: Send + Sync {
+    /// Open `open`. Opening a ceremony this runner already opened with the
+    /// same id succeeds, so a retried activation does not fail. Errors:
+    /// the core's refusal (`Conflict` for a key already being refreshed or
+    /// repaired, `InvalidRequest` for a committee the roster does not list).
+    fn open(&self, open: CeremonyOpen) -> OicResult<()>;
+}
+
+impl CeremonyRunner for oic_service_signer_core::ipc::Client {
+    fn open(&self, open: CeremonyOpen) -> OicResult<()> {
+        if self.ceremony_status(&open.ceremony_id).is_ok() {
+            return Ok(());
+        }
+        self.open_ceremony(open)
+    }
+}
+
+/// The ceremony an active `ceremony` proposal for `key` runs: a refresh for
+/// rotation and recovery, a repair of `replaced` for share replacement, at
+/// the key's next epoch. `InvalidRequest` when the proposal names no
+/// ceremony the signer cores run.
+pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: &RecoveryCeremony, now: UnixSeconds) -> OicResult<CeremonyOpen> {
+    let procedure = match (ceremony.kind, &ceremony.replaced) {
+        (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) => CeremonyProcedure::Refresh,
+        (RecoveryCeremonyKind::ShareReplacement, Some(target)) if ceremony.new_participants == key.participants && key.participants.contains(target) => {
+            CeremonyProcedure::Repair { helpers: key.participants.iter().filter(|p| *p != target).cloned().collect(), target: target.clone() }
+        }
+        _ => {
+            return Err(OicError::invalid_request(
+                "signer cores refresh among existing participants or repair one named participant's share of the same set; other changes need a new key",
+            ))
+        }
+    };
+    Ok(CeremonyOpen {
+        ceremony_id: SigningSessionId::unchecked(format!("recovery-{proposal_id}")),
+        ceremony: oic_crypto_provider::KeygenCeremony {
+            key_id: key.key_id.clone(),
+            key_epoch: Epoch(key.key_epoch.0.checked_add(1).ok_or_else(|| OicError::invalid_request("key epoch exhausted"))?),
+            institution_id: key.institution_id.clone(),
+            environment_id: key.environment_id.clone(),
+            participants: ceremony.new_participants.clone(),
+            threshold: ceremony.new_threshold,
+            networks: key.networks.clone(),
+            recovery_profile: ceremony.recovery_profile.clone(),
+        },
+        procedure,
+        deadline: UnixSeconds(now.0.saturating_add(oic_service_signer_core::MAX_CEREMONY_SECONDS)),
+    })
 }
 
 /// A request to retire every active custody approval credential of one
@@ -467,8 +532,11 @@ impl<S: AuthorityStore> Api<S> {
             || usize::from(ceremony.new_threshold) > ceremony.new_participants.len()
             || ceremony.reason.trim().is_empty()
             || ceremony.recovery_profile.trim().is_empty()
+            || ceremony.replaced.as_ref().is_some_and(|r| ceremony.kind != RecoveryCeremonyKind::ShareReplacement || !ceremony.new_participants.contains(r))
         {
-            return Err(OicError::invalid_request("ceremony needs distinct participants, a threshold within them, a recovery profile, and a reason"));
+            return Err(OicError::invalid_request(
+                "ceremony needs distinct participants, a threshold within them, a recovery profile, a reason, and `replaced` only for a share replacement among them",
+            ));
         }
         let entry = |path: &str, before: String, after: String| DiffEntry { path: format!("keys[{}].{path}", key.key_id), before: Some(before), after: Some(after), widens: true };
         let mut entries = vec![entry("ceremony", "none".into(), format!("{:?}: {}", ceremony.kind, ceremony.reason))];
@@ -480,6 +548,9 @@ impl<S: AuthorityStore> Api<S> {
         }
         if key.recovery_profile != ceremony.recovery_profile {
             entries.push(entry("recovery_profile", key.recovery_profile.clone(), ceremony.recovery_profile.clone()));
+        }
+        if let Some(replaced) = &ceremony.replaced {
+            entries.push(entry("replaced_share", "held".into(), format!("{replaced} repaired")));
         }
         let hash = domain_hash(domains::CONFIG_PROPOSAL, &("recovery-ceremony", &ceremony))?;
         self.new_proposal(principal, ConfigurationChange::RecoveryCeremony { ceremony }, hash, ConfigDiff { entries, direction: ChangeDirection::Widening })
@@ -736,7 +807,20 @@ impl<S: AuthorityStore> Api<S> {
                     self.store.replace_record("wallet", wallet.chain_wallet_id.as_str(), &old, &new)?;
                 }
             }
-            ConfigurationChange::RecoveryCeremony { .. } => {}
+            ConfigurationChange::RecoveryCeremony { ceremony } => {
+                if let Some(runner) = &self.ceremonies {
+                    let key = self.key(&ceremony.key_id)?;
+                    let open = match recovery_ceremony_open(&proposal.proposal_id, &key, ceremony, now) {
+                        Ok(open) => open,
+                        Err(e) => return Ok(ProposalState::Rejected { reason: e.detail }),
+                    };
+                    match runner.open(open) {
+                        Ok(()) => {}
+                        Err(e) if is_final(&e) || e.code == ErrorCode::Conflict => return Ok(ProposalState::Rejected { reason: e.to_string() }),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();

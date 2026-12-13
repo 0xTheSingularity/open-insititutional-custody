@@ -23,9 +23,11 @@ oic-tee-attestation = { workspace = true }
 oic-authorization-state = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true }
+oic-crypto-provider-cggmp24-secp256k1 = { workspace = true }
 oic-one-time-state-ledger = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-solana = { workspace = true }
+oic-adapter-evm = { workspace = true }
 oic-peer-wire = { workspace = true }
 oic-service-signer-net = { workspace = true }
 oic-service-witness = { workspace = true }

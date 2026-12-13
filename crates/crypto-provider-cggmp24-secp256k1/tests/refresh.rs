@@ -306,3 +306,33 @@ fn lost_share_is_repaired_by_t_helpers_and_signs() {
     let deal = n.vs[0].refresh_deal(&n.key_id, &[pid("v1"), pid("v2")], &outsider.iter().map(|s| pid(s)).collect::<Vec<_>>());
     assert_eq!(deal.unwrap_err().code, ErrorCode::ScopeMismatch);
 }
+
+/// A33, durable floor: an instance that installed the refreshed epoch
+/// records it outside its share store, so a fresh process of the same
+/// validator restored from a backup taken before the refresh refuses the
+/// old share. Without the floor the old share would load.
+#[test]
+fn durable_floor_refuses_a_restored_old_share() {
+    use oic_one_time_state_ledger::FileKeyEpochFloor;
+    use std::sync::Arc;
+    let n = Net::new(EVM, "net-floor", &names("v", 3), 2, validator_primes(), 1_200);
+    let old = n.vs[0].network_public(&n.key_id).unwrap();
+    let c = ceremony(n.key_id.as_str(), &names("v", 3), 2, 2);
+    let out = run_refresh(&n.refs(), &n.refs(), &c, &old, validator_primes()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let floors = dir.path().join("floors");
+
+    let moved = provider(EVM, "v1", 1_200).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    moved.load_share(&out.descriptor, &pid("v1"), &out.sealed_shares[0].1).unwrap();
+    drop(moved);
+
+    // A restart restored from the old backup: same validator, same floor.
+    let restarted = provider(EVM, "v1", 1_200).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    let err = restarted.load_share(&n.dkg.descriptor, &pid("v1"), &n.dkg.sealed_shares[0].1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict, "{}", err.detail);
+    assert!(err.detail.contains("durable floor"), "{}", err.detail);
+    restarted.load_share(&out.descriptor, &pid("v1"), &out.sealed_shares[0].1).expect("the current epoch still loads");
+
+    // The memory-only floor of a fresh instance would have let it in.
+    provider(EVM, "v1", 1_200).load_share(&n.dkg.descriptor, &pid("v1"), &n.dkg.sealed_shares[0].1).expect("without a durable floor the old share loads");
+}

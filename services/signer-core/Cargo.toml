@@ -41,6 +41,8 @@ oic-adapter-api.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true
 rand.workspace = true
+k256.workspace = true
+serde_json.workspace = true
 commonware-consensus = "=2026.9.0"
 commonware-cryptography = { version = "=2026.9.0", features = ["std"] }
 commonware-parallel = "=2026.9.0"

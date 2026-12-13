@@ -566,6 +566,71 @@ impl ExternalHighWater for FileHighWater {
     }
 }
 
+/// The retired-epoch floor of threshold keys: per key, the newest key epoch
+/// a provider instance installed, kept on storage outside its share store
+/// (RFC 0001 §6.1, §7.4; A33).
+///
+/// A refresh retires the old share epoch. Providers refuse a retired epoch
+/// in memory; with a floor (`with_epoch_floor` on the FROST and cggmp24
+/// providers) they also check and raise this durable record, so a fresh
+/// process restored from an old backup refuses the retired share too.
+/// Implementations must make `advance` durable before returning and must
+/// never lower the floor: a lower epoch is a no-op, not an error.
+pub trait KeyEpochFloor: Send + Sync {
+    /// The newest epoch recorded for `key_id`; `Epoch(0)` when none was.
+    fn load(&self, key_id: &KeyId) -> OicResult<Epoch>;
+    /// Durably raise `key_id`'s floor to at least `epoch`.
+    fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()>;
+}
+
+/// [`KeyEpochFloor`] kept as one [`FileHighWater`] file per key in a
+/// directory: `<dir>/<hex SHA-256 of key_id>.epoch`, written atomically.
+///
+/// Put the directory beside the ledger's external mark, outside the node
+/// directory and its backups, for the same reason as [`FileHighWater`]:
+/// in the same directory as the shares it is restored with them.
+/// `oic-node provision` places it under `<out>/ledger-witness/`.
+///
+/// ```
+/// use oic_domain_types::{Epoch, KeyId};
+/// use oic_one_time_state_ledger::{FileKeyEpochFloor, KeyEpochFloor};
+/// let dir = tempfile::tempdir().unwrap();
+/// let floor = FileKeyEpochFloor::new(dir.path().join("floors"));
+/// let key = KeyId::unchecked("key-sol");
+/// assert_eq!(floor.load(&key).unwrap(), Epoch(0));
+/// floor.advance(&key, Epoch(2)).unwrap();
+/// floor.advance(&key, Epoch(1)).unwrap(); // never lowers
+/// assert_eq!(FileKeyEpochFloor::new(dir.path().join("floors")).load(&key).unwrap(), Epoch(2));
+/// ```
+pub struct FileKeyEpochFloor {
+    dir: PathBuf,
+}
+
+impl FileKeyEpochFloor {
+    /// Use (or later create, mode 0700) the floor directory `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        FileKeyEpochFloor { dir: dir.into() }
+    }
+
+    fn mark(&self, key_id: &KeyId) -> FileHighWater {
+        FileHighWater::new(self.dir.join(format!("{}.epoch", sha256(key_id.as_str().as_bytes()).to_hex())))
+    }
+}
+
+impl KeyEpochFloor for FileKeyEpochFloor {
+    fn load(&self, key_id: &KeyId) -> OicResult<Epoch> {
+        self.mark(key_id).load().map(Epoch)
+    }
+
+    fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        if !self.dir.exists() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(unavailable)?;
+        }
+        self.mark(key_id).advance(epoch.0)
+    }
+}
+
 impl FileLedger {
     /// Open (or create) the log at `path` and replay it. Fails with
     /// `RecoveryRequired` if the log is corrupt, or if the replayed mutation

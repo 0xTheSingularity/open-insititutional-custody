@@ -92,11 +92,12 @@ impl TokenDirectory for FixedTokens {
 }
 
 fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuthorityStore>> {
-    api_with(world, c, path, false)
+    api_with(world, c, path, false, None)
 }
 
-/// As [`api`]; `mainnet` declares the chain's network a mainnet.
-fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> Arc<Api<InMemoryAuthorityStore>> {
+/// As [`api`]; `mainnet` declares the chain's network a mainnet and
+/// `ceremonies` opens the ceremonies active recovery proposals authorize.
+fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool, ceremonies: Option<Arc<dyn CeremonyRunner>>) -> Arc<Api<InMemoryAuthorityStore>> {
     let mut catalog = Catalog::default();
     if mainnet {
         catalog.mainnet_networks.insert(c.asset.network_id.clone());
@@ -128,6 +129,7 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
         users: None,
         tokens: [(c.asset.network_id.clone(), Arc::new(FixedTokens(c.asset.network_id.clone())) as Arc<dyn TokenDirectory>)].into(),
         checks: PreSignChecks::default(),
+        ceremonies,
     })
 }
 
@@ -483,6 +485,95 @@ async fn recovery_ceremony_proposal_needs_the_recover_scope_and_admin_quorum() {
     assert_eq!(state(&done), "active", "{done}");
 }
 
+/// Records every ceremony the API opens; refuses with `refuse` when set.
+#[derive(Default)]
+struct Ceremonies {
+    opened: Mutex<Vec<oic_peer_wire::CeremonyOpen>>,
+    refuse: Mutex<Option<ErrorCode>>,
+}
+
+impl CeremonyRunner for Ceremonies {
+    fn open(&self, open: oic_peer_wire::CeremonyOpen) -> OicResult<()> {
+        if let Some(code) = *self.refuse.lock() {
+            return Err(OicError::new(code, "refused"));
+        }
+        self.opened.lock().push(open);
+        Ok(())
+    }
+}
+
+/// RFC 0001 §6.1/§7.4 over the API: an active recovery-ceremony proposal
+/// opens exactly the signer-core ceremony it authorizes, at the key's next
+/// epoch; a change the signer cores cannot run, or a core's refusal, leaves
+/// the proposal rejected rather than active. Not audited; never use with
+/// real funds.
+#[tokio::test]
+async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(Ceremonies::default());
+    let app = router(api_with(&world, &evm.chain, &dir.path().join("api.sqlite"), false, Some(runner.clone())));
+    let key = &evm.chain.key;
+    let ceremony = |kind: &str, participants: Value, replaced: Option<ParticipantId>, reason: &str| {
+        let mut c = json!({
+            "key_id": key.key_id,
+            "kind": kind,
+            "new_participants": participants,
+            "new_threshold": key.threshold,
+            "recovery_profile": key.recovery_profile,
+            "reason": reason,
+        });
+        if let Some(r) = replaced {
+            c["replaced"] = json!(r);
+        }
+        c
+    };
+    let approve = |c: Value| {
+        let (app, world) = (app.clone(), &world);
+        async move {
+            let (status, proposal) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "only-recover", Some(c)).await;
+            assert_eq!(status, StatusCode::OK, "{proposal}");
+            admin_approves(&app, world, &proposal, 0).await;
+            let (_, done) = admin_approves(&app, world, &proposal, 1).await;
+            (proposal["proposal_id"].as_str().unwrap().to_string(), done)
+        }
+    };
+
+    // Rotation: a refresh among the same participants at the next epoch.
+    let (id, done) = approve(ceremony("rotation", json!(key.participants), None, "scheduled rotation")).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let opened = runner.opened.lock().clone();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].ceremony_id.as_str(), format!("recovery-{id}"));
+    assert_eq!(opened[0].procedure, oic_peer_wire::CeremonyProcedure::Refresh);
+    assert_eq!((opened[0].ceremony.key_id.clone(), opened[0].ceremony.key_epoch), (key.key_id.clone(), Epoch(key.key_epoch.0 + 1)));
+    assert_eq!(opened[0].ceremony.participants, key.participants);
+
+    // Share replacement: a repair of the named participant's share.
+    let target = key.participants[0].clone();
+    let (_, done) = approve(ceremony("share_replacement", json!(key.participants), Some(target.clone()), "lost disk")).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let helpers: Vec<ParticipantId> = key.participants.iter().filter(|p| **p != target).cloned().collect();
+    assert_eq!(runner.opened.lock()[1].procedure, oic_peer_wire::CeremonyProcedure::Repair { helpers, target });
+
+    // Adding a new participant is a reshare, which signer cores do not run.
+    let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert_eq!(runner.opened.lock().len(), 2);
+
+    // A core's refusal (a ceremony on this key is already running) rejects.
+    *runner.refuse.lock() = Some(ErrorCode::Conflict);
+    let (_, done) = approve(ceremony("recovery", json!(key.participants), None, "restore after incident")).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert_eq!(runner.opened.lock().len(), 2);
+
+    // `replaced` belongs only to a share replacement among the new participants.
+    let (status, _) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "only-recover", Some(ceremony("rotation", json!(key.participants), Some(key.participants[0].clone()), "x"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// Records each POST; answers 500 once for `fail_sequence`.
 struct Recorder {
     posts: Mutex<Vec<(String, u64)>>,
@@ -674,7 +765,7 @@ async fn mainnet_policy_is_held_to_the_stricter_floor() {
     let c = &evm.chain;
     world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]))).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let app = router(api_with(&world, c, &dir.path().join("api.sqlite"), true));
+    let app = router(api_with(&world, c, &dir.path().join("api.sqlite"), true, None));
     let weak = policy(2, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
     let (status, error) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&weak).unwrap())).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
@@ -682,7 +773,7 @@ async fn mainnet_policy_is_held_to_the_stricter_floor() {
 
     // The active (provisioned) policy is weak, so a token on this mainnet
     // network cannot be enrolled under it.
-    let api = api_with(&world, c, &dir.path().join("api-2.sqlite"), true);
+    let api = api_with(&world, c, &dir.path().join("api-2.sqlite"), true, None);
     let (status, error) = call(&router(api), "POST", "/v1/assets/proposals", "admin", Some(json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" }))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
 

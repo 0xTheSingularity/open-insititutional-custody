@@ -4,7 +4,7 @@
 //! Not audited; never use it with real funds.
 //!
 //! One process runs the API, one D1 authority, the coordinator with
-//! co-resident signers (EVM 1-of-1 development key, Solana FROST 2-of-3), the
+//! co-resident signers (EVM cggmp24 2-of-3, Solana FROST 2-of-3), the
 //! broadcaster, the reconciler and durable EVM and Solana simulators, all on
 //! local files under one state directory.
 //!
@@ -44,7 +44,6 @@ use oic_authorization_state::{
     Authority, AuthorityConfig, AuthorityStore, Clock, FileAuthorityStore, SystemClock,
 };
 use oic_crypto_provider::{CryptoProvider, PeerMessage, ProtocolStep};
-use oic_crypto_provider_dev::DevSingleKeyProvider;
 use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::{ExternalHighWater, FileLedger};
@@ -207,6 +206,12 @@ impl Stack {
         }
         let p: Provisioned = read(&state.join("provisioned.json"))?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
+        if p.keys.first().is_some_and(|k| k.backend_id == oic_crypto_provider_dev::BACKEND_ID) {
+            return Err(OicError::new(
+                ErrorCode::RecoveryRequired,
+                "local stack storage: this install's EVM wallet uses the development single-key backend, which the local stack no longer runs (EVM is now cggmp24 2-of-3), and it cannot be converted in place. It holds only development simulator funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+            ));
+        }
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
         let chain_count = if live { 3 } else { 2 };
@@ -217,7 +222,7 @@ impl Stack {
             || p.profiles.len() != chain_count
             || p.destinations.len() < chain_count
             || p.assets.len() < chain_count
-            || (!live && secrets.sealing.len() != 4)
+            || (!live && (secrets.sealing.len() != provision::SIMULATOR_SEALING_KEYS || secrets.identities.len() != p.sealed[0].len()))
         {
             return Err(io("invalid local provisioning format"));
         }
@@ -314,10 +319,12 @@ impl Stack {
             for (share_index, (participant, _)) in p.sealed[key_index].iter().enumerate() {
                 let i = signers.len() + share_index;
                 let provider: Arc<dyn CryptoProvider> = match &ceremony {
-                    None if key_index == 0 => Arc::new(DevSingleKeyProvider::with_os_rng(
-                        SchemeId::EcdsaSecp256k1Keccak256Prehashed,
-                        secrets.sealing[i],
-                    )?),
+                    None if key_index == 0 => {
+                        let provider = Arc::new(provision::evm_provider(participant, secrets.sealing[i], secrets.identities[share_index])?);
+                        identities.insert(participant.clone(), provider.identity_public_key()?);
+                        cggmp.push(provider.clone());
+                        provider
+                    }
                     None => {
                         let frost = users::provider(state, &secrets.sealing[i], participant, i, &authority)?;
                         validators.push(frost.clone());
@@ -582,6 +589,8 @@ impl Stack {
             users: Some(desk),
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
+            // Co-resident in-process signers run no signer-core ceremonies.
+            ceremonies: None,
         });
         api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;
@@ -626,7 +635,7 @@ impl Stack {
     pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
         let backend_limits = match p.network {
-            NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
+            NetworkKind::Simulator => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one development process","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };
         let policy = self.api.coordinator.authority().active_policy().ok().flatten().unwrap_or_else(|| p.policy.clone());

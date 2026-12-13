@@ -51,6 +51,9 @@ pub fn register(base: &Path, registration: &UserRegistration) -> OicResult<UserK
         if std::os::unix::net::UnixStream::connect(dir.join("core.sock")).is_ok() {
             return Err(OicError::new(ErrorCode::Conflict, format!("node-{index} is running: stop the signers before `register-user`")));
         }
+        if config.chain != files::Chain::Solana {
+            return Err(OicError::unsupported("super wallet users are registered only in Solana (FROST) topologies"));
+        }
         let roster: SignedRoster = files::read_canonical(&dir, "roster.bin")?;
         let provider = crate::corerun::provider(&dir, &config, &roster)?;
         let (descriptor, sealed) = crate::corerun::stored_chain_key(&dir, &roster)?
@@ -101,7 +104,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let base = out.path().join("topology");
         let addresses: Vec<std::net::SocketAddr> = (0..6).map(|i| format!("127.0.0.1:{}", 47000 + i).parse().unwrap()).collect();
-        crate::provision::provision(&base, &addresses, crate::wall_clock(), &crate::provision::ProvisionOptions { pkcs11: None, tee: None }).unwrap();
+        crate::provision::provision(&base, &addresses, crate::wall_clock(), &crate::provision::ProvisionOptions::default()).unwrap();
         let roster: SignedRoster = files::read_canonical(&base.join("node-0"), "roster.bin").unwrap();
         let committee = roster.body.committees.iter().find(|c| matches!(&c.kind, CommitteeKind::Key { key_id, .. } if *key_id == files::key_id())).unwrap();
         let CommitteeKind::Key { key_id, key_epoch, participants, .. } = &committee.kind else { unreachable!() };
@@ -170,6 +173,7 @@ mod tests {
             // One open per directory: like a restarted process, the core
             // reads everything from disk (a second open would need a readmit).
             let (_core, signer, provider) = crate::corerun::open(&dir, &base.join(format!("halt-floors/node-{index}"))).unwrap();
+            let provider = provider.expect("a Solana topology has a FROST provider");
             assert_eq!(signer.loaded_key(&user.key_id()), Some(expected.clone()), "node-{index} serves the user key");
             assert_eq!(provider.user_view(&network.key_id, &root).unwrap(), view);
             let peer = ed25519_dalek::SigningKey::from_bytes(&files::read_key32(&dir, "peer.key").unwrap());

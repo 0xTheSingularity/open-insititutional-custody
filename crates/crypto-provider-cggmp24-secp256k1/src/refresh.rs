@@ -196,6 +196,16 @@ impl Cggmp24Secp256k1Provider {
         self.staged.lock().get(key_id).map(|s| s.descriptor.clone())
     }
 
+    /// The public state (descriptor, every member's public share and
+    /// evaluation point) of the refresh staged for `key_id`, so members can
+    /// check they staged the same share set before any installs it.
+    /// `NotFound` when nothing is staged.
+    pub fn staged_network_public(&self, key_id: &KeyId) -> OicResult<NetworkPublic> {
+        let staged = self.staged.lock();
+        let s = staged.get(key_id).ok_or_else(|| not_found(format!("no refresh of {key_id} is staged")))?;
+        crate::user_share::network_public_of(&crate::LoadedKey { descriptor: s.descriptor.clone(), share: std::sync::Arc::new(s.share.clone()) })
+    }
+
     /// Install the refresh of `key_id` to `epoch` staged here: the new share
     /// and per-user records replace the old ones, open sessions of older
     /// epochs abort, the older epochs are retired, and the user freeze

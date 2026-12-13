@@ -714,6 +714,8 @@ pub struct Cggmp24Secp256k1Provider {
     floors: Mutex<BTreeMap<KeyId, (Epoch, Hash32)>>,
     /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
     user_store: Mutex<Option<user_state::UserStateFile>>,
+    /// Durable copy of the epochs in `floors` (see [`Self::with_epoch_floor`]).
+    epoch_floor: Option<Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -768,7 +770,36 @@ impl Cggmp24Secp256k1Provider {
             staged: Mutex::new(BTreeMap::new()),
             floors: Mutex::new(BTreeMap::new()),
             user_store: Mutex::new(None),
+            epoch_floor: None,
         }
+    }
+
+    /// Keep the retired-epoch floor durably in `floor` as well as in
+    /// memory (A33): every install (load, key ceremony, reshare or refresh)
+    /// raises it before the share is installed, and an epoch below it is
+    /// refused (`ResourceConflict`), also in a fresh process restored from
+    /// a backup taken before a refresh. Put `floor` on storage that is not
+    /// restored with the share store (see
+    /// `oic_one_time_state_ledger::FileKeyEpochFloor`). A read or write
+    /// failure refuses the install (`AuthorityUnavailable`). Test:
+    /// `durable_floor_refuses_a_restored_old_share` (`--test refresh`).
+    pub fn with_epoch_floor(mut self, floor: Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>) -> Self {
+        self.epoch_floor = Some(floor);
+        self
+    }
+
+    /// Refuse an epoch below the durable floor, then raise the floor to it.
+    /// Called under the floors lock, after [`check_epoch_floor`].
+    fn advance_durable_floor(&self, descriptor: &KeyDescriptor) -> OicResult<()> {
+        let Some(store) = &self.epoch_floor else { return Ok(()) };
+        let durable = store.load(&descriptor.key_id)?;
+        if descriptor.key_epoch < durable {
+            return Err(OicError::resource_conflict(format!(
+                "key {} epoch {} is retired on this instance (durable floor {})",
+                descriptor.key_id, descriptor.key_epoch.0, durable.0
+            )));
+        }
+        store.advance(&descriptor.key_id, descriptor.key_epoch)
     }
 
     /// [`Self::new`] for another secp256k1 prehashed scheme in [`SCHEMES`]:
@@ -933,6 +964,7 @@ impl Cggmp24Secp256k1Provider {
         let material = share_material(&share)?;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        self.advance_durable_floor(descriptor)?;
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())
     }
@@ -949,6 +981,10 @@ impl Cggmp24Secp256k1Provider {
         let material = share_material(&share)?;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        // Raised before the user records are sealed: if that write fails,
+        // the output stays staged and a retry (or a resume after a
+        // restart) installs it at the floor epoch.
+        self.advance_durable_floor(descriptor)?;
         self.install_users(&descriptor.key_id, users)?;
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())

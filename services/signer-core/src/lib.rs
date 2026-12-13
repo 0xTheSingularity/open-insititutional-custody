@@ -37,17 +37,21 @@
 //! Verify: `cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa`
 
 pub mod ceremony;
+pub mod ecdsa_ceremony;
 pub mod ipc;
 pub mod remote;
 
 pub use ceremony::{ceremony_key_paths, CeremonyStatus, CEREMONY_CHANNEL, MAX_CEREMONY_SECONDS};
+pub use ecdsa_ceremony::PrimeSource;
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use oic_audit::{AuditLog, FileAuditLog};
 use oic_authorization_state::Clock;
 use oic_canonical_encoding::{canonical_bytes, domain_hash, from_canonical_bytes, sha256};
 use oic_crypto_provider::{is_user_participant, user_key_network, user_participant_id, PeerMessage, ProtocolStep, UserKeyId};
-use oic_crypto_provider_cggmp24_secp256k1::{user_share::USER_PROTOCOL_VERSION as CGGMP24_USER_PROTOCOL, wire as cggmp24_wire};
+use oic_crypto_provider_cggmp24_secp256k1::{
+    user_share::USER_PROTOCOL_VERSION as CGGMP24_USER_PROTOCOL, wire as cggmp24_wire, PROTOCOL_VERSION as CGGMP24_PROTOCOL,
+};
 use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, USER_PROTOCOL_VERSION};
 use oic_domain_types::*;
 use oic_membership::{roster_hash, validate_roster, AdminTrust, CommitteeKind, Role, SignedRoster};
@@ -150,9 +154,15 @@ struct NetworkSession {
 }
 
 impl NetworkSession {
+    /// Whether this is a cggmp24 session: its rounds 1a to 3 travel
+    /// core-to-core on `mpc.sign` in sender order, with or without a user.
+    fn relayed(&self) -> bool {
+        self.protocol == CGGMP24_USER_PROTOCOL || self.protocol == CGGMP24_PROTOCOL
+    }
+
     /// Whether the user's messages travel through the coordinator in
     /// `OpenUserRelay`/`UserRelay` (cggmp24 user sessions).
-    fn relayed(&self) -> bool {
+    fn has_relayed_user(&self) -> bool {
         self.protocol == CGGMP24_USER_PROTOCOL
     }
 }
@@ -169,6 +179,8 @@ struct State {
     halt: HaltState,
     sessions: BTreeMap<SigningSessionId, NetworkSession>,
     ceremonies: BTreeMap<SigningSessionId, ceremony::Ceremony>,
+    /// cggmp24 refresh and repair ceremonies ([`ecdsa_ceremony`]).
+    ecdsa_ceremonies: BTreeMap<SigningSessionId, ecdsa_ceremony::EcdsaCeremony>,
     /// Refused session opens per roster node since start; journaled at
     /// powers of two so a misbehaving gateway cannot fill the journal.
     rejected_opens: BTreeMap<NodeId, u64>,
@@ -338,6 +350,7 @@ pub struct SignerCore {
     finalized_log: Option<tokio::sync::watch::Receiver<Option<VerifiedLog>>>,
     build_hash: Hash32,
     ceremonies: Option<ceremony::CeremonyKeys>,
+    ecdsa_ceremonies: Option<ecdsa_ceremony::EcdsaCeremonyKeys>,
 }
 
 /// Credentials the roster lists as administrators of `node_id`'s trust domain.
@@ -445,11 +458,12 @@ impl SignerCore {
             halt,
             sessions: BTreeMap::new(),
             ceremonies: BTreeMap::new(),
+            ecdsa_ceremonies: BTreeMap::new(),
             rejected_opens: BTreeMap::new(),
             rejected_opens_unadmitted: 0,
             sessions_aborted: 0,
         };
-        let core = Self { signer, config, participant_key, scope, clock, state: Mutex::new(state), finalized_log: None, build_hash, ceremonies: None };
+        let core = Self { signer, config, participant_key, scope, clock, state: Mutex::new(state), finalized_log: None, build_hash, ceremonies: None, ecdsa_ceremonies: None };
         core.journal("node.roster_applied", BTreeMap::from([("roster".into(), core.scope.roster_hash)]), Epoch(0))?;
         Ok(core)
     }
@@ -747,10 +761,12 @@ impl SignerCore {
                     {
                         return Err(rejected(ErrorCode::ScopeMismatch));
                     }
-                    // cggmp24 signs here only as a relayed user session; dev
-                    // and FROST never do.
+                    // cggmp24 exchanges its rounds core-to-core, as a
+                    // validator-only session or with a relayed user; only a
+                    // cggmp24 user session relays the user's messages.
                     let relayed = backend.backend_id == oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID;
-                    if relayed != user_messages.is_some()
+                    if (user_messages.is_some() && !relayed)
+                        || (relayed && user_commitment.is_some())
                         || (!relayed
                             && backend.backend_id != oic_crypto_provider_dev::BACKEND_ID
                             && backend.backend_id != oic_crypto_provider_frost_ed25519::BACKEND_ID)
@@ -778,8 +794,10 @@ impl SignerCore {
                         key_id: committee_key.clone(),
                         key_epoch: materials.key.key_epoch,
                         backend: materials.key.backend_id.clone(),
-                        protocol: if relayed {
+                        protocol: if relayed && user.is_some() {
                             CGGMP24_USER_PROTOCOL
+                        } else if relayed {
+                            CGGMP24_PROTOCOL
                         } else if user.is_some() {
                             USER_PROTOCOL_VERSION
                         } else {
@@ -935,7 +953,7 @@ impl SignerCore {
                 SessionControl::UserRelay { session_id, user_messages, .. } => {
                     let session = state.sessions.get_mut(session_id).ok_or_else(|| rejected(ErrorCode::NotFound))?;
                     self.check_deadline(session_id, session, &mut state.sessions_aborted)?;
-                    if !session.relayed() {
+                    if !session.has_relayed_user() {
                         return Err(rejected(ErrorCode::InvalidRequest));
                     }
                     if matches!(session.outcome, Some(SessionResult::Aborted)) {
@@ -1049,7 +1067,9 @@ impl SignerCore {
                 Some(to) if is_user_participant(&to) => session.to_user.push_back(message),
                 Some(to) => self.send_to(session, &to, message)?,
                 None => {
-                    session.to_user.push_back(message.clone());
+                    if session.has_relayed_user() {
+                        session.to_user.push_back(message.clone());
+                    }
                     self.fanout(session, message)?;
                 }
             }
@@ -1296,12 +1316,23 @@ impl SignerCore {
                 self.check_ceremony_deadline(&mut ceremony);
             }
         }
+        let expired: Vec<SigningSessionId> = state.ecdsa_ceremonies.iter().filter(|(_, c)| now >= c.deadline()).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            if let Some(mut ceremony) = state.ecdsa_ceremonies.remove(&id) {
+                self.check_ecdsa_deadline(&mut ceremony);
+            }
+        }
+        // A cggmp24 ceremony waiting for primes starts once they are ready.
+        if offset == 0 {
+            self.retry_ecdsa_starts(&mut state.ecdsa_ceremonies);
+        }
         state
             .sessions
             .values()
             .filter(|s| self.clock.now() < s.deadline)
             .flat_map(|s| s.outbound.iter())
             .chain(state.ceremonies.values().flat_map(|c| c.outbound.iter()))
+            .chain(state.ecdsa_ceremonies.values().flat_map(|c| c.outbound.iter()))
             .nth(offset)
             .map(|m| Outbound { to: m.to.clone(), channel: m.channel, frame: m.frame.clone() })
     }
