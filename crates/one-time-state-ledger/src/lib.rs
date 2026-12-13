@@ -697,19 +697,33 @@ impl FileKeyEpochFloor {
             return Err(OicError::invalid_request(format!("floor directory parent {} is itself a floor directory", parent.display())));
         }
         let name = self.dir.file_name().ok_or_else(|| OicError::invalid_request("floor directory has no name"))?;
+        // A staging name of its own per attempt (process id and a counter):
+        // `create_new`-style `mkdir` fails rather than reuse a directory, and
+        // this never removes a staging directory another attempt may own.
+        static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut temp = name.to_os_string();
-        temp.push(format!(".creating-{}", std::process::id()));
+        temp.push(format!(".creating-{}-{}", std::process::id(), ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let staging = parent.join(temp);
-        let _ = fs::remove_dir_all(&staging);
         fs::DirBuilder::new().mode(0o700).create(&staging).map_err(unavailable)?;
-        let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(staging.join(".anchor")).map_err(unavailable)?;
-        file.write_all(anchor.as_os_str().as_bytes()).and_then(|_| file.sync_all()).map_err(unavailable)?;
-        fs::File::open(&staging).and_then(|f| f.sync_all()).map_err(unavailable)?;
+        let staged = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(staging.join(".anchor"))?;
+            file.write_all(anchor.as_os_str().as_bytes())?;
+            file.sync_all()?;
+            fs::File::open(&staging)?.sync_all()
+        })();
+        if let Err(e) = staged {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(unavailable(e));
+        }
         match fs::rename(&staging, &self.dir) {
             Ok(()) => Ok(()),
-            // Another instance created it first: use theirs.
+            // Another instance created it first (with its `.anchor`, so the
+            // rename onto a non-empty directory failed): use theirs.
             Err(_) if self.dir.join(".anchor").exists() => fs::remove_dir_all(&staging).map_err(unavailable),
-            Err(e) => Err(unavailable(e)),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(unavailable(e))
+            }
         }
     }
 
@@ -1128,6 +1142,37 @@ mod tests {
         let nested = FileKeyEpochFloor::new(root.path().join("new").join("floors"));
         assert_eq!(nested.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::InvalidRequest);
         assert!(!root.path().join("new").join("floors").exists());
+    }
+
+    /// Instances in one process that create the same floor directory at
+    /// once each stage under a name of their own: whichever rename wins,
+    /// the directory holds its `.anchor`, every instance records its floor
+    /// and no staging directory is left behind.
+    #[test]
+    fn concurrent_instances_create_one_anchored_floor() {
+        for round in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("floors");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8u64)
+                .map(|i| {
+                    let (dir, barrier) = (dir.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let floor = FileKeyEpochFloor::new(dir);
+                        barrier.wait();
+                        floor.advance(&KeyId::unchecked(format!("k{i}")), Epoch(i + 1))
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap().unwrap();
+            }
+            assert_eq!(fs::read(dir.join(".anchor")).unwrap(), root.path().as_os_str().as_encoded_bytes(), "round {round}");
+            let left: Vec<_> = fs::read_dir(root.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, vec![std::ffi::OsString::from("floors")], "round {round}");
+            let floor = FileKeyEpochFloor::new(&dir);
+            assert!((0..8u64).all(|i| floor.load(&KeyId::unchecked(format!("k{i}"))).unwrap() == Epoch(i + 1)), "round {round}");
+        }
     }
 
     /// The floor directory's creation is synced up to the nearest ancestor
