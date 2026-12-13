@@ -781,6 +781,11 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 // Persists the proposal itself, with the configuration.
                 ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
+                // Signer governance may have changed during the delay: the
+                // signers verify a destination against the governance they hold.
+                ConfigurationChange::Destination { .. } if !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)? => {
+                    ProposalState::Rejected { reason: "the signer governance in force no longer carries a quorum of this destination's signatures".into() }
+                }
                 _ => self.apply(&proposal, now)?,
             },
             _ => return Ok(proposal),
