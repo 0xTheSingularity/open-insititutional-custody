@@ -20,6 +20,7 @@
 //! `services/local-stack/tests/money_loop.rs::halting_one_frost_signer_still_signs_and_records_a_drill`.
 
 use crate::*;
+use oic_authorization_state::ReservationState;
 use oic_crypto_provider::BackendDescriptor;
 use oic_canonical_encoding::domain_hash;
 
@@ -255,9 +256,21 @@ impl<S: AuthorityStore> Api<S> {
             return Err(OicError::policy_denied("the lost participant signed this transfer"));
         }
         let family = envelope.operation_family_id.clone();
-        let lifecycle = self.coordinator.authority().store().read(|s| s.families.get(&family).map(|f| f.lifecycle))?;
-        if lifecycle != Some(LifecycleState::FinalizedSuccess) {
-            return Err(OicError::policy_denied(format!("the transfer has not finalized successfully on chain (lifecycle {lifecycle:?})")));
+        // The exact candidate this envelope released must be the one that
+        // finalized: when an earlier candidate of the family finalizes
+        // instead, the family succeeds but this candidate is invalidated,
+        // and the transaction on chain may carry the halted signer.
+        let candidate = self.coordinator.authority().store().read(|s| {
+            s.reservations.get(&envelope.budget_reservation_id).map(|r| (r.state.clone(), r.candidate_lifecycle))
+        })?;
+        match candidate {
+            Some((ReservationState::Settled { success: true, .. }, _)) => {}
+            other => {
+                let lifecycle = other.map(|(_, l)| l);
+                return Err(OicError::policy_denied(format!(
+                    "the candidate this release signed has not finalized successfully on chain (lifecycle {lifecycle:?})"
+                )));
+            }
         }
         let released_at = issuance.release_receipt.body.issued_at;
         let signers = self.domains()?.signers()?;
