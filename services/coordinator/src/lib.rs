@@ -519,10 +519,15 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 Err(OicError::new(ErrorCode::SessionRejected, format!("{p} answered after the signed session deadline")).with_unresponsive([p.clone()]))
             }
             Ok(v) => Ok(v),
-            Err(e) if e.code != ErrorCode::MisbehavingParticipant && e.culprits.is_empty() && (e.code == ErrorCode::AuthorityUnavailable || late) => {
-                Err(e.with_unresponsive([p.clone()]))
+            // Whatever an endpoint says about its own evidence stays an
+            // accusation: only this coordinator marks culprits confirmed.
+            Err(mut e) => {
+                e.culprits_confirmed = false;
+                if e.code != ErrorCode::MisbehavingParticipant && e.culprits.is_empty() && (e.code == ErrorCode::AuthorityUnavailable || late) {
+                    e = e.with_unresponsive([p.clone()]);
+                }
+                Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -556,7 +561,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         // they only rank the accused behind the others.
         let accused: BTreeSet<&ParticipantId> = errors().filter(|e| !e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
         let latest_silent: BTreeSet<&ParticipantId> = transitions.iter().rev().find_map(|t| t.error.as_ref()).map(|e| e.unresponsive.iter().collect()).unwrap_or_default();
-        let (users, validators): (Vec<&ParticipantId>, Vec<&ParticipantId>) = candidates.iter().partition(|p| oic_crypto_provider::is_user_participant(p));
+        let mut seen = BTreeSet::new();
+        let (users, validators): (Vec<&ParticipantId>, Vec<&ParticipantId>) = candidates.iter().filter(|p| seen.insert(*p)).partition(|p| oic_crypto_provider::is_user_participant(p));
         let usable = |p: &&ParticipantId| key.participants.contains(p) && !culprits.contains(*p);
         let mut ranked: Vec<&ParticipantId> = validators.iter().copied().filter(usable).collect();
         ranked.sort_by_key(|p| latest_silent.contains(*p) || accused.contains(*p)); // stable: candidate order inside each group
@@ -861,6 +867,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     ) -> OicResult<UserCoSign> {
         let session_id = ctx.session_id;
         let now = self.clock.now();
+        let deadline = envelope.body.issuance_deadline;
         let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
         let user_round1 = match user.open_session(envelope, materials, now)? {
             ProtocolStep::Send(messages) => match <[_; 1]>::try_from(messages) {
@@ -872,7 +879,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         opened.push(user.clone());
         let mut round1 = Round1::from([(party.participant.clone(), vec![user_round1.clone()])]);
         for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
-            let message = ep.open_user_session(envelope, materials, now, &user_round1)?;
+            let message = self.timed(Some(deadline), p, false, || ep.open_user_session(envelope, materials, now, &user_round1))?;
             opened.push(ep.clone());
             if message.from != *p || message.key_id != *network || message.protocol_version != USER_PROTOCOL_VERSION {
                 return Err(OicError::internal(format!("{p} returned a round-1 message that is not its own user-session commitment")));
@@ -887,8 +894,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 }
             }
         }
-        for (_, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
-            ep.await_prepared(session_id)?;
+        for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
+            self.timed(None, p, false, || ep.await_prepared(session_id))?;
         }
         for d in round2.iter().filter(|d| d.to == party.participant) {
             if user.receive(session_id, &d.message)? != ProtocolStep::Waiting {
@@ -918,6 +925,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let key = &materials.key;
         let network = user_key_network(key).ok_or_else(|| OicError::internal("not a user key"))?;
         let now = self.clock.now();
+        let deadline = envelope.body.issuance_deadline;
         let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
         let cores: Vec<&(ParticipantId, Arc<dyn SignerEndpoint>)> = endpoints.iter().filter(|(p, _)| *p != party.participant).collect();
         // The user's messages for each core, in emission order.
@@ -943,7 +951,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let mut from_cores = Vec::new();
         for (p, ep) in &cores {
             let first = std::mem::take(to_core.get_mut(p).expect("queue per core"));
-            let (messages, ready) = ep.open_user_relay(envelope, materials, now, &first)?;
+            let (messages, ready) = self.timed(Some(deadline), p, false, || ep.open_user_relay(envelope, materials, now, &first))?;
             opened.push(ep.clone());
             prepared.insert(p.clone(), ready);
             from_cores.push((p.clone(), messages));
@@ -974,7 +982,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             for (p, ep) in &cores {
                 let batch = std::mem::take(to_core.get_mut(p).expect("queue per core"));
-                let (messages, ready) = ep.user_relay(session_id, key, &batch)?;
+                let (messages, ready) = self.timed(Some(deadline), p, false, || ep.user_relay(session_id, key, &batch))?;
                 prepared.insert(p.clone(), ready);
                 from_cores.push((p.clone(), messages));
             }

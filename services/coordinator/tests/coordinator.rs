@@ -1311,6 +1311,60 @@ impl SignerEndpoint for Unreachable {
     }
 }
 
+/// An endpoint that vouches for its own accusation: it refuses `open_session`
+/// naming signer-3 and claiming it confirmed the culprit.
+struct VouchesForItself(Arc<dyn SignerEndpoint>);
+
+impl SignerEndpoint for VouchesForItself {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn open_session(&self, _: &AuthorizationEnvelope, _: &SigningMaterials, _: UnixSeconds) -> OicResult<ProtocolStep> {
+        Err(OicError::misbehaving(vec![pid(3)], "signer-3 sent a bad round").with_confirmed_culprits())
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        self.0.release(s, r, now)
+    }
+    fn aggregate(&self, s: &SigningSessionId, sh: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.0.aggregate(s, sh)
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+/// A signer cannot mark its own accusation confirmed: the flag is cleared at
+/// the endpoint boundary, so the named participant is ranked last on a retry
+/// but never excluded.
+#[test]
+fn a_signer_cannot_vouch_for_its_own_accusation() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-vouch", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(VouchesForItself(eps[0].clone()));
+    let store = mem_store();
+    let coord = coordinator(&world, c, eps, store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-vouch", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.culprits, vec![pid(3)], "the accusation is still reported");
+    assert!(!e.culprits_confirmed, "{e:?}");
+    assert!(!store.operation(&family).unwrap().last_error.unwrap().culprits_confirmed);
+    // signer-3 is not excluded: with only signer-3 and signer-1 offered, both are picked.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(3), pid(1)]).unwrap(), vec![pid(1), pid(3)]);
+}
+
 /// An endpoint whose `open_session` crosses the session's signed deadline:
 /// the clock passes it before the inner call (the signer then refuses) or
 /// after it (the answer is merely late).
@@ -1376,6 +1430,9 @@ fn an_unreachable_signer_is_named_unresponsive_and_the_retry_signs_without_it() 
 
     let next = coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap();
     assert_eq!(next, vec![pid(2), pid(3)], "the silent signer goes last and the key's threshold decides the size");
+    // A repeated candidate counts once.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(1), pid(2), pid(2), pid(3)]).unwrap(), next);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(2), pid(3)]).unwrap(), next);
     // Silence is not a ban: with no one else available it is still picked.
     assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2)]).unwrap(), vec![pid(2), pid(1)]);
     let retry = job(&world, c, &pol, &intent, "cand-retry", 1, next);
