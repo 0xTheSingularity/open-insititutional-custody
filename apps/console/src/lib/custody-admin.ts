@@ -31,9 +31,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { AuthError, audit, authenticate, requireCapability, type Principal } from "./auth";
 import type { Capability } from "./roles";
-import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange } from "./admin-changes";
+import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet } from "./admin-changes";
+import type { PolicyDraft } from "./console-routes";
 import { custodyConfig } from "./custody-server";
-import { openStore } from "./store";
+import { validateDraft, type ActivePolicy } from "./policy";
+import { getRecord, openStore, putRecord } from "./store";
 
 const TIMEOUT_MS = 30000;
 const MAX_BODY = 256 * 1024;
@@ -56,9 +58,35 @@ const explain: Record<string, string> = {
   INVALID_SIGNATURE: "A custody admin signature was refused.",
 };
 
-type Route = { method: "GET" | "POST"; capability: Capability; upstream: string; kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen"; id?: string };
+type Route = {
+  method: "GET" | "POST";
+  capability: Capability;
+  upstream: string;
+  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook";
+  id?: string;
+  /** Freeze routes: `global` or the vault id. */
+  scope?: string;
+};
+
+const VAULT = /^[A-Za-z0-9_-]{1,128}$/;
 
 function route(path: string, method: string): Route | null {
+  const draft = /^policy-drafts\/([a-z0-9-]{1,64})\/propose$/.exec(path);
+  if (draft && method === "POST") return { method, capability: "config.request", upstream: "/v1/policies/proposals", kind: "draft", id: draft[1] };
+  if (path === "webhooks") {
+    if (method === "GET") return { method, capability: "admin.read", upstream: "/v1/webhooks", kind: "webhooks" };
+    if (method === "POST") return { method, capability: "config.request", upstream: "/v1/webhooks", kind: "webhook" };
+  }
+  const freeze = /^freezes\/(global|vaults\/([^/]+))(\/lift-request|\/lift)?$/.exec(path);
+  if (freeze && method === "POST") {
+    const vault = freeze[2] === undefined ? null : decodeURIComponent(freeze[2]);
+    if (vault !== null && !VAULT.test(vault)) return null;
+    const scope = vault ?? "global";
+    const base = vault === null ? "/local/v1/halt" : `/local/v1/vaults/${encodeURIComponent(vault)}`;
+    if (!freeze[3]) return { method, capability: "freeze.respond", upstream: vault === null ? base : `${base}/freeze`, kind: "freeze", scope };
+    if (freeze[3] === "/lift-request") return { method, capability: "people.manage", upstream: "/v1/freezes", kind: "lift-request", scope };
+    return { method, capability: "people.manage", upstream: vault === null ? `${base}/lift` : `${base}/unfreeze`, kind: "lift", scope };
+  }
   if (method === "POST" && path === "assets/lookup") return { method, capability: "config.request", upstream: "/v1/assets/lookup", kind: "lookup" };
   if (method === "POST" && path === "assets/proposals") return { method, capability: "config.request", upstream: "/v1/assets/proposals", kind: "asset" };
   if (method === "POST" && path === "policies/proposals") return { method, capability: "config.request", upstream: "/v1/policies/proposals", kind: "policy" };
@@ -73,8 +101,21 @@ function route(path: string, method: string): Route | null {
 
 /** Whether `path` is one of these admin routes (`custody-server.ts` hands them here). */
 export function isCustodyAdminPath(path: string): boolean {
-  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?)$/.test(path);
+  return /^(assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
 }
+
+/** A freeze in force as `GET /v1/freezes` lists it; `scope` is `"global"` or `{ vault: { vault_id } }`. */
+type FreezeView = { scope: unknown; at_commit_sequence: number; by: string; reason: string; unfreeze_hash: string };
+
+/** `global` or the vault id of a listed freeze. */
+export function freezeScopeKey(scope: unknown): string | null {
+  if (scope === "global") return "global";
+  const id = (scope as { vault?: { vault_id?: unknown } } | null)?.vault?.vault_id;
+  return typeof id === "string" ? id : null;
+}
+
+const plain = (v: unknown, max: number) =>
+  typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v) ? v.trim() : null;
 
 /** Rebuild the upstream body from the fields each route allows. */
 function upstreamBody(kind: Route["kind"], value: Record<string, unknown>): Record<string, unknown> {
@@ -85,6 +126,23 @@ function upstreamBody(kind: Route["kind"], value: Record<string, unknown>): Reco
     return v.trim();
   };
   if (kind === "lookup") return { network_id: text("network_id", 128), address: text("address", 128) };
+  if (kind === "freeze") {
+    const reason = plain(value.reason, 300);
+    if (!reason) throw new AuthError(422, "State the reason for the freeze (up to 300 characters). It is signed into the freeze record.");
+    return { reason };
+  }
+  if (kind === "webhook") {
+    const id = plain(value.subscription_id, 128);
+    const url = plain(value.url, 2048);
+    const kinds = value.kinds;
+    if (!id || !/^[\x21-\x7e]+$/.test(id)) throw new AuthError(422, "Enter a subscription id of visible ASCII characters.");
+    if (!url) throw new AuthError(422, "Enter the https endpoint URL.");
+    if (!Array.isArray(kinds) || kinds.length > 32 || !kinds.every((k) => typeof k === "string" && /^[a-z_.]{1,64}$/.test(k)))
+      throw new AuthError(422, "Choose event kinds, or none for every kind.");
+    const after = value.after_sequence ?? 0;
+    if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) throw new AuthError(422, "Start after a sequence number of 0 or more.");
+    return { subscription_id: id, url, kinds, after_sequence: after };
+  }
   if (kind === "asset") {
     const asset_id = text("asset_id", 128)!;
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(asset_id)) throw new AuthError(422, "Use lowercase letters, digits, dots, dashes or underscores for the token id.");
@@ -151,18 +209,24 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   const r = route(path, request.method);
   if (!r) return fail(404, "Custody route or action is not available.");
   const config = custodyConfig(env);
-  const admin = env.OIC_CONSOLE_CUSTODY_ADMIN_TOKEN;
+  const webhooks = r.kind === "webhooks" || r.kind === "webhook";
+  const admin = webhooks ? env.OIC_CONSOLE_CUSTODY_AUDIT_TOKEN : env.OIC_CONSOLE_CUSTODY_ADMIN_TOKEN;
   if (!config || !env.OIC_CONSOLE_STATE_DIR) return fail(503, "The local custody connection is not configured.");
   if (!admin || !BEARER.test(admin))
-    return fail(503, "Token and policy proposals need OIC_CONSOLE_CUSTODY_ADMIN_TOKEN, a custody credential with administer on every vault.");
+    return fail(
+      503,
+      webhooks
+        ? "Webhook subscriptions need OIC_CONSOLE_CUSTODY_AUDIT_TOKEN, a custody credential with audit on every vault (the stack's auditor.json)."
+        : "Governance actions need OIC_CONSOLE_CUSTODY_ADMIN_TOKEN, a custody credential with administer and recover on every vault (the stack's administrator.json).",
+    );
   let principal: Principal;
   try {
     principal = withDb(env, (db) => {
       const p = authenticate(db, request);
       requireCapability(p, r.capability);
-      if (r.kind !== "read" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
-      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen") && custodyVoters(db) < ADMIN_QUORUM)
-        throw new AuthError(409, `Token and policy changes need ${ADMIN_QUORUM} active admins to approve them. Invite a second admin first.`);
+      if (r.kind !== "read" && r.kind !== "webhooks" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
+      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request") && custodyVoters(db) < ADMIN_QUORUM)
+        throw new AuthError(409, `This change needs ${ADMIN_QUORUM} active admins to approve it. Invite a second admin first.`);
       if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))
         throw new AuthError(409, "The console admin quorum has not approved this proposal yet. Approve it at Team & access → Pending changes.");
       return p;
@@ -171,6 +235,14 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     if (e instanceof AuthError) return fail(e.status, e.message);
     return fail(500, "Console identity storage is unavailable.");
   }
+
+  if (r.kind === "webhooks") {
+    const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
+    if (!got) return fail(502, "The custody service is unavailable.");
+    return got.status === 200 ? Response.json(got.value, { headers }) : refusal(got.status, got.value, "The custody service could not list webhook subscriptions.");
+  }
+  if (r.kind === "draft") return proposeDraft(principal, r, config.origin, admin, env);
+  if (r.kind === "lift-request" || r.kind === "lift") return liftFreeze(principal, r, config.origin, admin, env);
 
   if (r.kind === "read") {
     const got = await upstream(config.origin, admin, r.upstream, "GET").catch(() => null);
@@ -191,7 +263,15 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     }
   }
   try {
-    withDb(env, (db) => audit(db, principal.username, `custody.${r.kind}`, r.id ?? String(body?.asset_id ?? body?.address ?? body?.policy_epoch ?? ""), "sent to the custody service"));
+    withDb(env, (db) =>
+      audit(
+        db,
+        principal.username,
+        r.kind === "freeze" ? (r.scope === "global" ? "freeze.halt" : "freeze.vault") : `custody.${r.kind}`,
+        r.id ?? r.scope ?? String(body?.asset_id ?? body?.address ?? body?.policy_epoch ?? body?.subscription_id ?? ""),
+        r.kind === "freeze" ? `sent to the custody service: ${String(body?.reason)}` : "sent to the custody service",
+      ),
+    );
   } catch {
     return fail(500, "Console audit storage is unavailable. Nothing was sent.");
   }
@@ -255,15 +335,124 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     return Response.json(got.value, { headers });
   }
 
+  if (r.kind === "freeze") {
+    const got = await upstream(config.origin, admin, r.upstream, "POST", body).catch(() => null);
+    if (!got) return fail(502, "The custody service did not confirm the freeze. Read the freezes in force before freezing again.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the freeze.");
+    const receipt = got.value as { commit_sequence?: unknown };
+    withDb(env, (db) => audit(db, principal.username, "freeze.committed", r.scope!, `commit ${String(receipt.commit_sequence)}`));
+    return Response.json(got.value, { headers });
+  }
+
   const got = await upstream(config.origin, admin, r.upstream, "POST", body).catch(() => null);
-  if (!got) return fail(502, r.kind === "lookup" ? "The custody service is unavailable." : "The custody service did not confirm the proposal. Look for it at Team & access → Pending changes before proposing again.");
+  if (!got) return fail(502, r.kind === "lookup" ? "The custody service is unavailable." : r.kind === "webhook" ? "The custody service did not confirm the subscription. Reload the list before subscribing again." : "The custody service did not confirm the proposal. Look for it at Team & access → Pending changes before proposing again.");
   if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the request.");
-  if (r.kind === "lookup") return Response.json(got.value, { headers });
+  if (r.kind === "lookup" || r.kind === "webhook") return Response.json(got.value, { headers });
   const proposal = got.value as Record<string, unknown>;
   const id = String(proposal.proposal_id ?? "");
   if (!PROPOSAL.test(id)) return fail(502, "The custody service returned an unreadable proposal.");
   try {
     const change = withDb(env, (db) => proposeCustodyChange(db, principal, id, summaryOf(r.kind, body!, proposal)));
+    return Response.json({ proposal, change }, { status: 201, headers });
+  } catch (e) {
+    return fail(e instanceof AuthError ? e.status : 500, e instanceof AuthError ? e.message : "The console could not record the admin change.");
+  }
+}
+
+/** Read the freeze in force for `scope` (`global` or a vault id), or null. */
+async function currentFreeze(origin: string, bearer: string, scope: string): Promise<FreezeView | null> {
+  const got = await upstream(origin, bearer, "/v1/freezes", "GET");
+  if (got.status !== 200 || !Array.isArray(got.value)) throw new Error("freezes unreadable");
+  return (got.value as FreezeView[]).find((f) => freezeScopeKey(f.scope) === scope) ?? null;
+}
+
+/**
+ * `freezes/{scope}/lift-request` opens the console admin quorum to lift the
+ * freeze in force now; `freezes/{scope}/lift` lifts it once that quorum
+ * approved exactly this freeze (same commit point), by having the custody
+ * admin quorum sign its UnfreezeProposal through the local route.
+ */
+async function liftFreeze(principal: Principal, r: Route, origin: string, admin: string, env: Readonly<Record<string, string | undefined>>): Promise<Response> {
+  const scope = r.scope!;
+  let freeze: FreezeView | null;
+  try {
+    freeze = await currentFreeze(origin, admin, scope);
+  } catch {
+    return fail(502, "The custody service did not list the freezes in force. Nothing was sent.");
+  }
+  if (!freeze) return fail(409, scope === "global" ? "No global halt is in force." : `Vault ${scope} is not frozen.`);
+  const what = scope === "global" ? "the global halt" : `the freeze of vault ${scope}`;
+  if (r.kind === "lift-request") {
+    try {
+      const change = withDb(env, (db) =>
+        proposeUnfreezeChange(db, principal, scope, freeze.at_commit_sequence, `Lift ${what} (commit ${freeze.at_commit_sequence}: ${freeze.reason})`),
+      );
+      return Response.json({ freeze, change }, { status: 201, headers });
+    } catch (e) {
+      return fail(e instanceof AuthError ? e.status : 500, e instanceof AuthError ? e.message : "The console could not record the admin change.");
+    }
+  }
+  try {
+    const met = withDb(env, (db) => {
+      const ok = unfreezeQuorumMet(db, scope, freeze.at_commit_sequence);
+      if (ok) audit(db, principal.username, "freeze.lift", scope, `commit ${freeze.at_commit_sequence} sent to the custody service`);
+      return ok;
+    });
+    if (!met)
+      return fail(409, `The console admin quorum has not approved lifting ${what} committed at ${freeze.at_commit_sequence}. Request the lift and have another admin approve it.`);
+  } catch {
+    return fail(500, "Console audit storage is unavailable. Nothing was sent.");
+  }
+  const got = await upstream(origin, admin, r.upstream, "POST").catch(() => null);
+  if (!got) return fail(502, "The custody service did not confirm the lift. Read the freezes in force before lifting again.");
+  if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused to lift the freeze.");
+  withDb(env, (db) => audit(db, principal.username, "freeze.lifted", scope, `authority commit ${String(got.value)}`));
+  return Response.json({ lifted: scope, commit_sequence: got.value }, { headers });
+}
+
+/**
+ * `policy-drafts/{id}/propose`: send a saved draft to the custody service as
+ * the next policy epoch and open the console admin quorum for it. Refuses a
+ * draft whose base epoch is no longer the active one (stale base), and one
+ * that no longer validates against the catalog. Records the proposal id on
+ * the draft, which then can no longer be edited.
+ */
+async function proposeDraft(principal: Principal, r: Route, origin: string, admin: string, env: Readonly<Record<string, string | undefined>>): Promise<Response> {
+  const saved = withDb(env, (db) => getRecord<PolicyDraft>(db, "policy-draft", r.id!));
+  if (!saved) return fail(422, "No such draft.");
+  if (saved.value.status !== "draft") return fail(409, saved.value.status === "proposed" ? "This draft was already proposed." : "This draft was withdrawn.");
+  const catalog = await upstream(origin, admin, "/local/v1/catalog", "GET").catch(() => null);
+  if (!catalog || catalog.status !== 200) return fail(502, "The custody service did not return the active policy. Nothing was sent.");
+  const c = catalog.value as { policy: ActivePolicy; vaults: { vault_id: string }[]; assets: { asset_id: string }[]; destinations: { destination_id: string }[] };
+  const active = c.policy;
+  if (active.policy_epoch !== saved.value.base_policy_epoch)
+    return fail(409, `Stale base: this draft started from policy epoch ${saved.value.base_policy_epoch}, and epoch ${active.policy_epoch} is active now. Start a new draft from the active policy.`);
+  const errors = validateDraft(saved.value.content, {
+    vaults: c.vaults.map((v) => v.vault_id),
+    assets: c.assets.map((a) => a.asset_id),
+    destinations: [...new Set(c.destinations.map((d) => d.destination_id))],
+  });
+  if (errors.length) return fail(422, errors.join(" "));
+  const bundle = { ...active, ...saved.value.content, policy_epoch: active.policy_epoch + 1, administrative_signatures: [] };
+  try {
+    withDb(env, (db) => audit(db, principal.username, "policy.draft_propose", r.id!, `epoch ${bundle.policy_epoch} sent to the custody service`));
+  } catch {
+    return fail(500, "Console audit storage is unavailable. Nothing was sent.");
+  }
+  const got = await upstream(origin, admin, r.upstream, "POST", bundle).catch(() => null);
+  if (!got) return fail(502, "The custody service did not confirm the proposal. Look for it at Team & access → Pending changes before proposing again.");
+  if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the proposal.");
+  const proposal = got.value as Record<string, unknown>;
+  const id = String(proposal.proposal_id ?? "");
+  if (!PROPOSAL.test(id)) return fail(502, "The custody service returned an unreadable proposal.");
+  try {
+    const change = withDb(env, (db) => {
+      const opened = proposeCustodyChange(db, principal, id, `Activate policy epoch ${bundle.policy_epoch} from draft "${saved.value.title}"`);
+      const draft: PolicyDraft = { ...saved.value, status: "proposed", proposal_id: id, updated_by: principal.user_id, updated_at: Math.floor(Date.now() / 1000) };
+      if (putRecord(db, "policy-draft", draft.draft_id, draft, saved.revision) === null)
+        throw new AuthError(409, "The draft changed while it was proposed. The custody proposal is open; find it at Team & access → Pending changes.");
+      return opened;
+    });
     return Response.json({ proposal, change }, { status: 201, headers });
   } catch (e) {
     return fail(e instanceof AuthError ? e.status : 500, e instanceof AuthError ? e.message : "The console could not record the admin change.");

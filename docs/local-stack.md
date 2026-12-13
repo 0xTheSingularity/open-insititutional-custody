@@ -120,8 +120,11 @@ It contains exactly two variables: `OIC_CONSOLE_CUSTODY_ORIGIN`
 Read/Propose/Submit bearer).
 
 The console's governance screens (policy and destination proposals, freeze,
-halt) use the separate `administrator.json` bearer, held server-side like the
-console token:
+halt) use the separate `administrator.json` bearer as
+`OIC_CONSOLE_CUSTODY_ADMIN_TOKEN`, and its webhook screen uses the
+`auditor.json` bearer as `OIC_CONSOLE_CUSTODY_AUDIT_TOKEN`. Both are held
+server-side like the console token; `scripts/oic-up.sh console` sets them from
+the install's handoff files. Calling the custody API directly:
 
 ```bash
 ADMIN_TOKEN=$(jq -r .token "$INSTALL/handoff/administrator.json")

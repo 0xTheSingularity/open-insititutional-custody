@@ -87,6 +87,33 @@ pub struct WebhookDelivery {
     pub stopped: Option<String>,
 }
 
+/// Delivery health of one subscription, written by every
+/// [`Api::deliver_webhooks`] pass that had something to send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookDeliveryStatus {
+    /// When a pass last tried to deliver to this subscription.
+    pub last_attempt_at: UnixSeconds,
+    /// When an event was last acknowledged with a 2xx response.
+    pub last_success_at: Option<UnixSeconds>,
+    /// Events acknowledged over every pass.
+    pub delivered_total: u64,
+    /// Passes in a row that stopped on a failure; 0 after a clean pass.
+    pub consecutive_failures: u32,
+    /// Why the last failing pass stopped (HTTP status or transport error and
+    /// the sequence it stopped at); `None` after a clean pass.
+    pub last_failure: Option<String>,
+}
+
+/// One row of `GET /v1/webhooks`: the subscription with its cursor and its
+/// delivery health (`None` until a pass had something to deliver).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookView {
+    /// The subscription, with `acknowledged_sequence` as its cursor.
+    pub subscription: WebhookSubscription,
+    /// Delivery health.
+    pub delivery: Option<WebhookDeliveryStatus>,
+}
+
 /// The snake_case name of an event kind, as matched by `WebhookRequest::kinds`.
 pub fn event_kind_name(kind: &LifecycleEventKind) -> String {
     match serde_json::to_value(kind) {
@@ -174,6 +201,17 @@ impl<S: AuthorityStore> Api<S> {
         self.store.record("webhook", id)?.ok_or_else(|| missing("webhook subscription"))
     }
 
+    /// Every subscription with its cursor and delivery health
+    /// (`GET /v1/webhooks`), requiring `audit` on every vault. Ordered by id.
+    pub fn webhooks(&self, principal: &ApiCredential) -> OicResult<Vec<WebhookView>> {
+        self.authorize_institution(principal, Scope::Audit)?;
+        self.store
+            .records::<WebhookSubscription>("webhook")?
+            .into_iter()
+            .map(|subscription| Ok(WebhookView { delivery: self.store.record("webhook-delivery", subscription.subscription_id.as_str())?, subscription }))
+            .collect()
+    }
+
     /// Deliver pending events to every active subscription once; see the
     /// module documentation for the protocol. Store and event-log errors
     /// propagate; transport errors and non-2xx responses are reported per
@@ -186,6 +224,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             let mut current = sub.clone();
             let mut delivered = 0u64;
+            let mut attempted = false;
             let mut stopped = None;
             'events: for event in self.reconciler.events_since(sub.acknowledged_sequence, max_events.clamp(1, 1000))? {
                 let kind = event_kind_name(&event.body.kind);
@@ -196,6 +235,7 @@ impl<S: AuthorityStore> Api<S> {
                         ("oic-signing-key-id", event.signing_key_id.to_string()),
                         ("oic-subscription-id", current.subscription_id.to_string()),
                     ];
+                    attempted = true;
                     match transport.post(&current.url, &headers, &body) {
                         Ok(status) if (200..300).contains(&status) => delivered += 1,
                         Ok(status) => {
@@ -212,6 +252,19 @@ impl<S: AuthorityStore> Api<S> {
                 next.acknowledged_sequence = event.body.sequence;
                 self.store.replace_record("webhook", current.subscription_id.as_str(), &current, &next)?;
                 current = next;
+            }
+            if attempted {
+                let id = current.subscription_id.as_str();
+                let now = self.clock.now();
+                let before: Option<WebhookDeliveryStatus> = self.store.record("webhook-delivery", id)?;
+                let status = WebhookDeliveryStatus {
+                    last_attempt_at: now,
+                    last_success_at: if delivered > 0 { Some(now) } else { before.as_ref().and_then(|b| b.last_success_at) },
+                    delivered_total: before.as_ref().map_or(0, |b| b.delivered_total) + delivered,
+                    consecutive_failures: if stopped.is_some() { before.as_ref().map_or(0, |b| b.consecutive_failures).saturating_add(1) } else { 0 },
+                    last_failure: stopped.clone(),
+                };
+                self.store.put_record("webhook-delivery", id, &status)?;
             }
             out.push(WebhookDelivery { subscription_id: current.subscription_id.clone(), delivered, acknowledged_sequence: current.acknowledged_sequence, stopped });
         }

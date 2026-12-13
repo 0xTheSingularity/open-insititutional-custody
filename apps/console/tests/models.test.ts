@@ -10,6 +10,7 @@ import {
   collectCases,
   readEvent,
   readExport,
+  rebroadcastAllowed,
   receiveTargets,
   workflowView,
   type Workflow,
@@ -314,6 +315,38 @@ test("cases: an uncertain operation opens a case that says a signature may exist
   assert.ok(op.safe_actions.some((a) => /Do not cancel, re-sign/.test(a)));
   assert.ok(!op.safe_actions.some((a) => /^(Retry|Cancel|Mark balanced)/.test(a)));
   assert.ok(cases.some((c) => c.ref === "index:evm-devsim-v1" && c.kind === "stale_index"));
+  // No submission record: nothing was handed to a chain, so nothing to rebroadcast.
+  assert.ok(!op.safe_actions.some((a) => /Rebroadcast/.test(a)));
+
+  const submission = (over: Record<string, unknown>) => ({
+    chain_profile_id: "evm-devsim-v1",
+    signed: { chain_tx_id: "0xabc", signed_bytes: "0x01" },
+    attempts: [{ attempt: 1, started_at: 900, outcome: "unknown" }],
+    quarantined: false,
+    last_observation: null,
+    updated_at: 950,
+    ...over,
+  });
+  const at = (lifecycle: string, sub: unknown) =>
+    collectCases(readExport(exportFixture()), [record as never], { i1: { lifecycle, issuance: null, submission: sub, operation_family_id: "fam-1" } as never }, defaultFreshness, 1000)
+      .find((c) => c.ref === "operation:fam-1");
+  const op2 = { lifecycle: "SUBMISSION_UNKNOWN", issuance: null, submission: submission({}), operation_family_id: "fam-1" } as never;
+  assert.equal(rebroadcastAllowed(op2), true);
+  assert.ok(at("SUBMISSION_UNKNOWN", submission({}))!.safe_actions.some((a) => /Rebroadcast the identical signed transaction/.test(a)));
+  assert.equal(rebroadcastAllowed({ ...(op2 as object), lifecycle: "REORGED" } as never), true);
+  assert.equal(rebroadcastAllowed({ ...(op2 as object), lifecycle: "REPLACEMENT_PENDING" } as never), false, "a replacement is not the same bytes");
+  assert.equal(rebroadcastAllowed({ ...(op2 as object), submission: submission({ cancel_requested_at: 960 }) } as never), false);
+
+  // A quarantined family is an RPC-disagreement case naming both sources, with no rebroadcast.
+  const quarantined = submission({ quarantined: true, last_observation: { conflict: { sources: ["rpc-a", "rpc-b"], detail: "rpc-a included, rpc-b not visible" } } });
+  assert.equal(rebroadcastAllowed({ ...(op2 as object), submission: quarantined } as never), false);
+  const disagreement = at("SUBMISSION_UNKNOWN", quarantined)!;
+  assert.deepEqual([disagreement.kind, disagreement.signature_may_exist, disagreement.open], ["rpc_disagreement", true, true]);
+  assert.match(disagreement.evidence[0].label, /rpc-a, rpc-b/);
+  assert.equal(disagreement.detail, "rpc-a included, rpc-b not visible");
+  assert.ok(disagreement.safe_actions.some((a) => /^Do not rebroadcast/.test(a)));
+  // Quarantine opens a case even when the lifecycle itself looks settled.
+  assert.equal(at("CONFIRMED", quarantined)?.kind, "rpc_disagreement");
 });
 
 test("migration: canary gaps and receipt matching reject near misses", () => {

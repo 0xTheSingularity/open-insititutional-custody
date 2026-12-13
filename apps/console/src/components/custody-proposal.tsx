@@ -10,8 +10,25 @@ export type CustodyProposal = {
   proposal_id: string;
   change: { asset?: { asset: LocalAsset } } & Record<string, unknown>;
   diff: { entries: { path: string; before: string | null; after: string | null; widens: boolean }[] };
+  /** The 32 bytes (hex) each administrator's own key signs. */
+  signed_hash?: string;
+  signatures?: { credential_id: string }[];
   state: unknown;
 };
+
+/** The activation receipt of an active proposal: when, and the authority commit for a policy. */
+export function activeReceipt(state: unknown): { at: number; commit_sequence: number | null } | null {
+  if (!state || typeof state !== "object" || !("active" in state)) return null;
+  const active = (state as { active: { at?: unknown; commit_sequence?: unknown } }).active;
+  if (typeof active.at !== "number") return null;
+  return { at: active.at, commit_sequence: typeof active.commit_sequence === "number" ? active.commit_sequence : null };
+}
+
+/** Why a rejected proposal can no longer apply, or null. */
+export function rejectedReason(state: unknown): string | null {
+  if (!state || typeof state !== "object" || !("rejected" in state)) return null;
+  return String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "no reason given");
+}
 
 /** Unix seconds a scheduled proposal becomes due, or null. */
 export function scheduledAt(state: unknown): number | null {
@@ -92,6 +109,8 @@ export function CustodyProposalDetails({
   const asset = proposal.change.asset?.asset;
   const identity = asset && assetIdentity(asset.asset);
   const due = scheduledAt(proposal.state);
+  const receipt = activeReceipt(proposal.state);
+  const rejected = rejectedReason(proposal.state);
   return (
     <div className="space-y-3 rounded-md bg-muted/40 p-3 text-sm">
       {asset && identity && (
@@ -120,9 +139,28 @@ export function CustodyProposalDetails({
         ))}
         {proposal.diff.entries.length === 0 && <li className="text-muted-foreground">No field changes.</li>}
       </ul>
+      {proposal.state === "pending_approvals" && (
+        <p className="text-muted-foreground">
+          Waiting for custody administrator signatures: {proposal.signatures?.length ?? 0} recorded.
+        </p>
+      )}
       {due !== null && (
         <p className="text-muted-foreground">
           Signed; takes effect once an admin activates it after {new Date(due * 1000).toLocaleString()}.
+        </p>
+      )}
+      {receipt && (
+        <p className="text-success">
+          In force since {new Date(receipt.at * 1000).toLocaleString()}
+          {receipt.commit_sequence !== null ? ` · authority commit ${receipt.commit_sequence} (activation receipt)` : ""}
+          {proposal.signatures?.length ? ` · ${proposal.signatures.length} administrator signatures` : ""}.
+        </p>
+      )}
+      {rejected && <p className="text-destructive">Rejected by the custody service: {rejected}. The active configuration did not change.</p>}
+      {proposal.signed_hash && (
+        <p className="break-all text-xs text-muted-foreground">
+          Administrators sign <span className="font-mono">{proposal.signed_hash}</span> with their own keys; check it
+          against the change above before signing.
         </p>
       )}
     </div>

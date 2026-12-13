@@ -180,6 +180,18 @@ impl ApiStore {
         self.record(kind, id)?.ok_or_else(|| OicError::internal("inserted API record vanished"))
     }
 
+    /// Write a record whether or not one exists under `(kind, id)`. Only for
+    /// derived status the API owns alone (webhook delivery health), never
+    /// for configuration, which goes through [`Self::replace_record`].
+    pub(crate) fn put_record<T: serde::Serialize>(&self, kind: &str, id: &str, value: &T) -> OicResult<()> {
+        let body = serde_json::to_string(value).map_err(storage)?;
+        self.db
+            .lock()
+            .execute("INSERT INTO api_records (kind,id,body) VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body", params![kind, id, body])
+            .map_err(storage)?;
+        Ok(())
+    }
+
     /// Compare-and-swap one record from `old` to `new`. Returns `Conflict`
     /// when the stored body is no longer `old`, so two API processes cannot
     /// both apply one configuration step.

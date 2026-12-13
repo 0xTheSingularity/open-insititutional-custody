@@ -566,6 +566,54 @@ export type CaseView = {
   detail: string;
 };
 
+/** The broadcaster's submission record, as `GET operations/{family}` returns it under `submission`. */
+export type SubmissionView = {
+  chain_profile_id: string;
+  signed: { chain_tx_id: string; signed_bytes: string };
+  attempts: { attempt: number; started_at: number; outcome: Record<string, unknown> | string }[];
+  quarantined: boolean;
+  cancel_requested_at?: number;
+  last_observation: Record<string, unknown> | null;
+  updated_at: number;
+};
+
+/** The submission record of `op`, or null when nothing was handed to a chain or the shape is unexpected. */
+export function submissionOf(op: CustodyOperation): SubmissionView | null {
+  const s = op.submission as SubmissionView | null;
+  if (
+    !s ||
+    typeof s !== "object" ||
+    typeof s.signed?.chain_tx_id !== "string" ||
+    typeof s.signed?.signed_bytes !== "string" ||
+    !Array.isArray(s.attempts) ||
+    typeof s.quarantined !== "boolean"
+  )
+    return null;
+  return s;
+}
+
+/** Sources and detail of a recorded `Conflict` observation, or null. */
+export function conflictOf(sub: SubmissionView | null): { sources: string[]; detail: string } | null {
+  const c = sub?.last_observation?.conflict as { sources?: unknown; detail?: unknown } | undefined;
+  return c && Array.isArray(c.sources) ? { sources: c.sources.map(String), detail: String(c.detail ?? "") } : null;
+}
+
+/**
+ * Whether the identical signed transaction may be handed to the chain again
+ * (RFC 004 F6): a submission record exists, nothing quarantined it, no
+ * cancellation was requested, and the outcome is uncertain or the
+ * transaction was dropped by a reorg. The custody service rechecks all of it.
+ */
+export function rebroadcastAllowed(op: CustodyOperation): boolean {
+  const sub = submissionOf(op);
+  return (
+    !!sub &&
+    !sub.quarantined &&
+    sub.cancel_requested_at === undefined &&
+    ["ISSUANCE_UNKNOWN", "SUBMISSION_UNKNOWN", "REORGED"].includes(op.lifecycle)
+  );
+}
+
 const uncertain = new Set([
   "ISSUANCE_UNKNOWN",
   "SUBMISSION_UNKNOWN",
@@ -630,8 +678,38 @@ export function collectCases(
     const family = record.built.candidate.operation_family_id;
     const dispatching = record.dispatch === "dispatching";
     const issuanceUncertain = record.last_error?.code === "ISSUANCE_UNCERTAIN";
-    if (!uncertain.has(op.lifecycle) && !dispatching && !issuanceUncertain) continue;
+    const sub = submissionOf(op);
+    const conflict = sub?.quarantined ? conflictOf(sub) : null;
+    if (!uncertain.has(op.lifecycle) && !dispatching && !issuanceUncertain && !sub?.quarantined) continue;
     const submission = (op as unknown as { submission: null | { updated_at?: number } }).submission;
+    const scope = `${record.intent.vault_id} · ${record.intent.chain_wallet_id} · ${record.intent.operation.asset_transfer.amount_base_units} base units of ${record.intent.operation.asset_transfer.asset_id} plus fee up to ${record.intent.constraints.max_network_fee_base_units}`;
+    if (sub?.quarantined) {
+      cases.push({
+        ref: `operation:${family}`,
+        kind: "rpc_disagreement",
+        title: "Evidence sources disagree",
+        severity: "critical",
+        open: true,
+        opened_at: sub.updated_at,
+        scope,
+        signature_may_exist: true,
+        evidence: [
+          { label: `Conflicting sources: ${conflict?.sources.join(", ") || "not recorded"}`, at: sub.updated_at },
+          { label: `Operation lifecycle ${op.lifecycle} (frozen at the last agreed observation)`, at: null },
+          { label: `Transaction ${sub.signed.chain_tx_id}`, at: null },
+        ],
+        safe_actions: [
+          "Keep principal and maximum fee reserved: the custody service quarantined this operation and accepts no further chain evidence for it.",
+          "Compare what each evidence source reports below, and restore or replace the source that is wrong.",
+          "Do not rebroadcast, cancel, re-sign or mark it failed; resolving a quarantine needs authoritative chain evidence through the recovery procedure.",
+        ],
+        backend_owner: null,
+        intent_id: record.intent.intent_id,
+        operation_family_id: family,
+        detail: conflict?.detail || "The configured evidence sources reported different observations for this transaction.",
+      });
+      continue;
+    }
     cases.push({
       ref: `operation:${family}`,
       kind: op.lifecycle === "REORGED" ? "reorged" : "uncertain_outcome",
@@ -644,7 +722,7 @@ export function collectCases(
       severity: "critical",
       open: true,
       opened_at: submission?.updated_at ?? record.intent.created_at,
-      scope: `${record.intent.vault_id} · ${record.intent.chain_wallet_id} · ${record.intent.operation.asset_transfer.amount_base_units} base units of ${record.intent.operation.asset_transfer.asset_id} plus fee up to ${record.intent.constraints.max_network_fee_base_units}`,
+      scope,
       signature_may_exist: true,
       evidence: [
         { label: `Operation lifecycle ${op.lifecycle}`, at: submission?.updated_at ?? null },
@@ -654,7 +732,8 @@ export function collectCases(
       safe_actions: [
         "Keep principal and maximum fee reserved.",
         "Check evidence (refresh chain observation).",
-        "Inspect the submission attempts and download operation evidence.",
+        "Inspect the submission attempts and compare what each evidence source reports.",
+        ...(rebroadcastAllowed(op) ? ["Rebroadcast the identical signed transaction: the same bytes, never a new signature."] : []),
         "Do not cancel, re-sign or create a replacement payment.",
       ],
       backend_owner: null,

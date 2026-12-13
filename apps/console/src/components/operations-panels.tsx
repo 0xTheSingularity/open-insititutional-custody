@@ -42,6 +42,7 @@ import { consoleApi, can, type Principal } from "@/lib/console-client";
 import {
   lifecycleDisplay,
   matchesQuery,
+  readOperation,
   type CustodyIntentRecord,
   type CustodyOperation,
   type LocalCatalog,
@@ -49,6 +50,9 @@ import {
 import {
   collectCases,
   operationTimeline,
+  rebroadcastAllowed,
+  submissionOf,
+  type SubmissionView,
   receiveTargets,
   workflowView,
   type CaseView,
@@ -568,6 +572,7 @@ export function CaseDetail({ data, caseRef }: { data: PanelData; caseRef: string
               <Link href={`/transfers/${encodeURIComponent(c.intent_id)}`}>Inspect the transfer and its attempts</Link>
             </Button>
           )}
+          {c.operation_family_id && <OperationEvidence family={c.operation_family_id} principal={data.principal} />}
           <section className="space-y-3 border-t pt-5" aria-label="Case owner">
             <h3 className="font-medium">Responsible owner</h3>
             <p className="text-sm">
@@ -614,6 +619,273 @@ export function CaseDetail({ data, caseRef }: { data: PanelData; caseRef: string
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+type SourceReport = {
+  chain_tx_id: string;
+  read_at: number;
+  agree: boolean;
+  sources: {
+    source: string;
+    observed:
+      | { status: "not_visible" }
+      | { status: "included" | "finalized"; state: { height: number; hash: string; commitment: string }; execution_success: boolean }
+      | { status: "unavailable"; code: string; detail: string };
+  }[];
+};
+
+/** SHA-256 (hex) of hex-encoded bytes, to show that a rebroadcast sends the same bytes. */
+async function bytesDigest(hex: string): Promise<string> {
+  const clean = hex.replace(/^0x/, "");
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function attemptOutcome(outcome: SubmissionView["attempts"][number]["outcome"]): string {
+  if (typeof outcome === "string") return outcome === "pending" ? "Pending: sent, no reply recorded yet" : outcome;
+  const [kind, value] = Object.entries(outcome)[0] ?? ["unknown", {}];
+  const v = value as { tx_id?: string; at?: number; code?: string; detail?: string; recovered_at?: number };
+  if (kind === "acknowledged") return `Acknowledged as ${v.tx_id} at ${time(v.at ?? 0)}`;
+  if (kind === "error_reported") return `RPC reported ${v.code} at ${time(v.at ?? 0)}: not proof the bytes were refused`;
+  if (kind === "interrupted") return `Interrupted by a restart; found ${time(v.recovered_at ?? 0)}`;
+  return kind;
+}
+
+function sourceReading(o: SourceReport["sources"][number]["observed"]): string {
+  if (o.status === "not_visible") return "Not on its canonical chain";
+  if (o.status === "unavailable") return `No usable answer (${o.code})`;
+  return `${o.status === "finalized" ? "Finalized" : "Included"} at height ${o.state.height}${o.execution_success ? "" : ", execution failed"}`;
+}
+
+/**
+ * The broadcaster's last recorded chain observation in words. A reorg keeps
+ * the replaced block (RFC 004 F6: the old observation is preserved).
+ */
+function recordedObservation(o: Record<string, unknown> | null): string {
+  if (!o) return "None recorded yet";
+  const [kind, raw] = Object.entries(o)[0] ?? ["", null];
+  const v = (raw ?? {}) as { state?: { height?: number }; previous_state?: { height?: number; hash?: string }; reason?: string; sources?: string[] };
+  switch (kind) {
+    case "submitted":
+      return "Accepted by an evidence source; not yet in a block";
+    case "included":
+      return `Included at height ${v.state?.height}`;
+    case "finalized":
+      return `Finalized at height ${v.state?.height}`;
+    case "reorged":
+      return `Was included at height ${v.previous_state?.height} (block ${String(v.previous_state?.hash ?? "").slice(0, 18)}…); that block was replaced`;
+    case "definitively_invalidated":
+      return `Proven never to execute: ${v.reason}`;
+    case "conflict":
+      return `Sources disagreed: ${(v.sources ?? []).join(", ")}`;
+    default:
+      return kind || "None recorded yet";
+  }
+}
+
+/**
+ * The submission and evidence-source view of one operation case (RFC 004 F6):
+ * the recorded signed transaction, every hand-off to the chain, what each
+ * configured evidence source reports now, and Rebroadcast identical signed
+ * transaction when the custody service can do it safely. Reads
+ * `operations/{family}` and `operations/{family}/sources`; posts
+ * `operations/{family}/rebroadcast` (operation.refresh).
+ */
+function OperationEvidence({ family, principal }: { family: string; principal: Principal | null }) {
+  const [op, setOp] = useState<CustodyOperation | null>(null);
+  const [report, setReport] = useState<SourceReport | null>(null);
+  const [digest, setDigest] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [version, setVersion] = useState(0);
+  const id = encodeURIComponent(family);
+  useEffect(() => {
+    let live = true;
+    Promise.all([custodyRequest(`operations/${id}`), custodyRequest(`operations/${id}/sources`).catch((e: Error) => e)])
+      .then(async ([operation, sources]) => {
+        const read = readOperation(operation);
+        const sub = submissionOf(read);
+        const d = sub ? await bytesDigest(sub.signed.signed_bytes) : "";
+        if (!live) return;
+        setOp(read);
+        setDigest(d);
+        setReport(sources instanceof Error ? null : (sources as SourceReport));
+        setError(sources instanceof Error && sub ? `Evidence sources could not be read: ${sources.message}` : "");
+      })
+      .catch((e: Error) => live && setError(e.message));
+    return () => {
+      live = false;
+    };
+  }, [id, version]);
+  const sub = op ? submissionOf(op) : null;
+  const allowed = op ? rebroadcastAllowed(op) : false;
+  const permitted = can(principal, "operation.refresh");
+  const reason = !op
+    ? ""
+    : !sub
+      ? "No signed transaction is recorded for this operation yet."
+      : sub.quarantined
+        ? "Not offered: evidence sources disagreed, so the custody service quarantined this operation."
+        : sub.cancel_requested_at !== undefined
+          ? "Not offered: a cancellation was requested, so the custody service stops helping this transaction land."
+          : !allowed
+            ? `Not offered while the operation is ${lifecycleDisplay[op.lifecycle].label.toLowerCase()}; rebroadcast is for uncertain or reorged outcomes.`
+            : !permitted
+              ? "Rebroadcasting needs the treasury operator or security administrator role."
+              : "";
+
+  async function rebroadcast() {
+    if (!sub) return;
+    setBusy(true);
+    setResult(null);
+    try {
+      const record = (await custodyRequest(`operations/${id}/rebroadcast`, { method: "POST" })) as SubmissionView & { lifecycle: string };
+      const after = await bytesDigest(record.signed.signed_bytes);
+      const last = record.attempts[record.attempts.length - 1];
+      setResult(
+        after === digest
+          ? {
+              ok: true,
+              text: `Attempt ${last.attempt}: ${attemptOutcome(last.outcome)}. Same signed bytes (SHA-256 ${after.slice(0, 16)}…); no new signature. Lifecycle now ${record.lifecycle}.${
+                ["ISSUANCE_UNKNOWN", "SUBMISSION_UNKNOWN", "REORGED", "REPLACEMENT_PENDING"].includes(record.lifecycle)
+                  ? ""
+                  : " The outcome is no longer uncertain, so this case closes when the page is reloaded; funds stay reserved until the chain settles it."
+              }`,
+            }
+          : { ok: false, text: "The custody service reported different signed bytes. Stop and escalate; do not rebroadcast again." },
+      );
+    } catch (e) {
+      setResult({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(false);
+      setVersion((v) => v + 1);
+    }
+  }
+
+  return (
+    <section className="space-y-4 border-t pt-5" aria-label="Submission and evidence sources">
+      <h3 className="font-medium">Signed transaction and evidence sources</h3>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {!op && !error && <p className="text-sm text-muted-foreground">Reading the operation…</p>}
+      {sub && (
+        <>
+          <dl className="grid gap-x-6 gap-y-2 text-sm md:grid-cols-[max-content_minmax(0,1fr)]">
+            <dt className="text-muted-foreground">Transaction</dt>
+            <dd className="break-all font-mono text-xs">{sub.signed.chain_tx_id}</dd>
+            <dt className="text-muted-foreground">Signed bytes</dt>
+            <dd className="break-all font-mono text-xs">
+              {sub.signed.signed_bytes.replace(/^0x/, "").length / 2} bytes · SHA-256 {digest}
+            </dd>
+            <dt className="text-muted-foreground">Last recorded observation</dt>
+            <dd>
+              {recordedObservation(sub.last_observation)} · {time(sub.updated_at)}
+            </dd>
+          </dl>
+          <Table>
+            <TableCaption>Every hand-off of these bytes to the chain, oldest first.</TableCaption>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Attempt</TableHead>
+                <TableHead>Started</TableHead>
+                <TableHead>Outcome</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {sub.attempts.map((a) => (
+                <TableRow key={a.attempt}>
+                  <TableCell>{a.attempt}</TableCell>
+                  <TableCell>{time(a.started_at)}</TableCell>
+                  <TableCell className="whitespace-normal">{attemptOutcome(a.outcome)}</TableCell>
+                </TableRow>
+              ))}
+              {sub.attempts.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={3}>Never handed to the chain by this service; a signature may still exist.</TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </>
+      )}
+      {report && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <Badge
+              variant="outline"
+              className={
+                report.agree
+                  ? report.sources.length === 1
+                    ? tone.attention
+                    : tone.success
+                  : report.sources.some((s) => s.observed.status === "unavailable") &&
+                      new Set(report.sources.filter((s) => s.observed.status !== "unavailable").map((s) => s.observed.status)).size <= 1
+                    ? tone.attention
+                    : tone.danger
+              }
+            >
+              {report.agree
+                ? report.sources.length === 1
+                  ? "One source configured: nothing to compare against"
+                  : `All ${report.sources.length} sources agree`
+                : report.sources.some((s) => s.observed.status === "unavailable")
+                  ? "Not every source answered"
+                  : "Sources disagree"}
+            </Badge>
+            <span className="text-xs text-muted-foreground">Read {time(report.read_at)}; reading changes nothing.</span>
+            <Button size="sm" variant="outline" onClick={() => setVersion((v) => v + 1)}>
+              Check sources again
+            </Button>
+          </div>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Evidence source</TableHead>
+                <TableHead>Reports</TableHead>
+                <TableHead>Block</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {report.sources.map((s) => (
+                <TableRow key={s.source}>
+                  <TableCell className="font-mono text-xs">{s.source}</TableCell>
+                  <TableCell className="whitespace-normal">{sourceReading(s.observed)}</TableCell>
+                  <TableCell className="break-all font-mono text-xs">
+                    {"state" in s.observed ? `${s.observed.state.commitment} · ${s.observed.state.hash.slice(0, 18)}…` : "—"}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          {!report.agree && (
+            <p className="text-sm">
+              Disagreeing sources block this operation: when the custody service sees this on its next
+              check it quarantines the operation and keeps the funds reserved. Find out which source is
+              wrong and restore it; a single source is never taken over another.
+            </p>
+          )}
+        </div>
+      )}
+      {op && (
+        <div className="space-y-2">
+          <Button disabled={!!reason || busy} aria-describedby="rebroadcast-reason" onClick={() => void rebroadcast()}>
+            Rebroadcast identical signed transaction
+          </Button>
+          <p id="rebroadcast-reason" className="text-xs text-muted-foreground">
+            {reason ||
+              "Hands the same signed bytes to the network again. No new signature is created and the funds stay reserved until the chain settles it."}
+          </p>
+          {result && (
+            <p role="status" className={`text-sm ${result.ok ? "text-success" : "text-destructive"}`}>
+              {result.text}
+            </p>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 

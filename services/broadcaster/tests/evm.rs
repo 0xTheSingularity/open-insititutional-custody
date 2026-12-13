@@ -272,6 +272,51 @@ fn a30_conflicting_sources_quarantine_and_never_release() {
 }
 
 #[test]
+fn source_views_report_each_source_without_feeding() {
+    let f = fixture();
+    let honest = EvidenceSourceId::unchecked(SOURCE_ID);
+    let liar = EvidenceSourceId::unchecked("devsim-evm-liar");
+    let client = EvmSimulatorClient::with_sources(f.sim.clone(), vec![honest.clone(), liar.clone()]).unwrap();
+    let b = broadcaster(&f, Arc::new(client), Arc::new(MemorySubmissionStore::new()));
+    let fam = f.t.family();
+    b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id).unwrap();
+    f.sim.mine_blocks(1).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::Included);
+    let before = b.record(&fam).unwrap().unwrap();
+
+    // The liar says the included transaction is not on its chain.
+    let hash = parse_tx_id(&f.verified.signed.chain_tx_id).unwrap();
+    let missing = TxObservation {
+        included: false,
+        block_height: 0,
+        block_hash: Bytes(Vec::new()),
+        success: false,
+        gas_used: 0,
+        effective_gas_price: Amount::ZERO,
+        l1_fee: Amount::ZERO,
+        operator_fee: Amount::ZERO,
+        confirmations: 0,
+        nonce_consumed_by: None,
+    };
+    f.sim.set_lie(&liar, hash, missing).unwrap();
+    let report = b.source_views(&fam).unwrap();
+    assert!(!report.agree);
+    assert_eq!(report.chain_tx_id, f.verified.signed.chain_tx_id);
+    assert_eq!(report.sources.len(), 2);
+    assert_eq!(report.sources[0].source, honest);
+    assert!(matches!(report.sources[0].observed, SourceObservation::Included { execution_success: true, .. }));
+    assert_eq!(report.sources[1].source, liar);
+    assert_eq!(report.sources[1].observed, SourceObservation::NotVisible);
+    // Reading fed nothing: no quarantine, record unchanged.
+    assert!(!f.auth.family(&fam).unwrap().quarantined);
+    assert_eq!(b.record(&fam).unwrap().unwrap(), before);
+
+    f.sim.clear_lies(&liar);
+    assert!(b.source_views(&fam).unwrap().agree);
+    assert_eq!(b.source_views(&OperationFamilyId::unchecked("fam-none")).unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[test]
 fn crash_before_ack_reopens_as_submission_unknown_then_resolves() {
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
