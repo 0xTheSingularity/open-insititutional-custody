@@ -1083,8 +1083,11 @@ impl Cggmp24Secp256k1Provider {
         let n = ceremony.participants.len() as u16;
         let t = ceremony.threshold;
         // Under `ceremonies`, which a finishing ceremony holds while it
-        // installs its key, so a key installed after this check cannot slip
-        // past it. Every path takes `ceremonies` before the locks this takes.
+        // installs its key, so another ceremony cannot install this key ID
+        // after the check. `load_share` does not take `ceremonies`: a share
+        // it loads meanwhile is refused when this ceremony finishes
+        // (`install_fresh`). Every path takes `ceremonies` before the locks
+        // this takes.
         let mut ceremonies = self.ceremonies.lock();
         self.refuse_key_id_reuse(&ceremony.key_id)?;
         if ceremonies.contains_key(&ceremony.key_id) {
