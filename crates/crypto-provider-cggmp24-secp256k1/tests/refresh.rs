@@ -365,4 +365,27 @@ fn key_generation_refuses_a_held_key_id() {
     // A new key ID still starts.
     let fresh = ceremony("net-reuse-2", &names("v", 3), 2, 1);
     restarted.dkg_start(&fresh, validator_primes().remove(0)).expect("a new key ID starts");
+
+    // A share for the key ID loaded while a key generation for it runs
+    // (`load_share` does not wait for the ceremony) is not replaced when
+    // it finishes, though the new epoch is above the loaded one.
+    let racing: Vec<_> = (0..3).map(|i| provider(EVM, &format!("v{}", i + 1), 1_300 + i)).collect();
+    let epoch2 = ceremony(n.key_id.as_str(), &names("v", 3), 2, 2);
+    let mut queue: VecDeque<CeremonyMessage> = VecDeque::new();
+    for (p, primes) in racing.iter().zip(validator_primes()) {
+        queue.extend(p.dkg_start(&epoch2, primes).unwrap());
+    }
+    racing[0].load_share(&n.dkg.descriptor, &pid("v1"), &n.dkg.sealed_shares[0].1).unwrap();
+    let mut refused = Vec::new();
+    while let Some(m) = queue.pop_front() {
+        for (i, p) in racing.iter().enumerate().filter(|(_, p)| *p.participant() != m.from && m.to.as_ref().is_none_or(|to| to == p.participant())) {
+            match p.dkg_receive(&epoch2.key_id, &m) {
+                Ok(step) => queue.extend(step.outgoing),
+                Err(e) => refused.push((i, e)),
+            }
+        }
+    }
+    let (i, err) = refused.first().expect("v1 refuses to finish");
+    assert_eq!((*i, err.code), (0, ErrorCode::ResourceConflict), "{}", err.detail);
+    assert_eq!(racing[0].network_public(&n.key_id).unwrap().descriptor, n.dkg.descriptor, "the loaded key is untouched");
 }
