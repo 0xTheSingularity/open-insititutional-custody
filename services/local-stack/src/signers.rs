@@ -33,15 +33,17 @@ pub(crate) struct LocalSigner {
     key: KeyDescriptor,
     path: PathBuf,
     halt: Mutex<DomainHalt>,
+    /// When this process opened the signer's current generation.
+    opened_at: UnixSeconds,
 }
 
 impl LocalSigner {
     /// Load the signer's recorded halt from `state/halt-<index>.json`; a
     /// signer never halted is running.
-    pub(crate) fn open(state: &Path, index: usize, signer: Arc<Signer>, key: KeyDescriptor) -> OicResult<Arc<Self>> {
+    pub(crate) fn open(state: &Path, index: usize, signer: Arc<Signer>, key: KeyDescriptor, opened_at: UnixSeconds) -> OicResult<Arc<Self>> {
         let path = state.join(format!("halt-{index}.json"));
         let halt = if path.is_file() { read(&path)? } else { DomainHalt::Running { sequence: 0 } };
-        Ok(Arc::new(Self { index, signer, key, path, halt: Mutex::new(halt) }))
+        Ok(Arc::new(Self { index, signer, key, path, halt: Mutex::new(halt), opened_at }))
     }
 
     /// Whether its domain halted it.
@@ -100,6 +102,7 @@ impl LocalSigners {
             key_threshold: s.key.threshold,
             key_participants: s.key.participants.len() as u16,
             generation: s.signer.generation(),
+            generation_since: s.opened_at,
             backend: s.signer.backend().clone(),
             verifier_builds: s.signer.verifier_builds(),
             ledger_mark: Some(self.authority.ledger_mark(&ledger_id)?),

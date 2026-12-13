@@ -1363,6 +1363,7 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     assert_eq!(set.len(), 2);
     assert!(!set.iter().any(|p| p.as_str() == frost[0]), "{set:?}");
     let drill = json!({"failure_class":"one_permitted_signer_loss","intent_id":"drill-pay","lost_participant":frost[0],"note":"2-of-3 FROST transfer with one signer halted"});
+    let drill_request = drill.clone();
     let (status, early) = s.call("POST", "/v1/recovery-drills", &admin, Some(drill.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT, "an unsettled transfer proves nothing yet: {early}");
     s.control(&install, "solana", "drill-final", "advance", None).await;
@@ -1395,6 +1396,10 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     // describes the signers as deployed.
     let drills = s.ok("GET", "/v1/recovery-drills", &reader, None).await;
     assert!(drills[0]["stale_reason"].as_str().is_some_and(|r| r.contains("restarted as generation")), "{drills}");
+    // Evidence released before the signers' current generations cannot be
+    // recorded as a drill of the signers running now.
+    let (status, error) = s.call("POST", "/v1/recovery-drills", &admin, Some(drill_request.clone())).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("POLICY_DENIED")), "{error}");
     let roster = s.ok("GET", "/v1/signers", &reader, None).await;
     let halted: Vec<&str> = roster["signers"].as_array().unwrap().iter().filter(|s| s["halt"]["state"] == "halted").map(|s| s["participant_id"].as_str().unwrap()).collect();
     assert_eq!(halted, vec![frost[0].as_str(), frost[1].as_str()]);

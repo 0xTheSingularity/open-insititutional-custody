@@ -423,7 +423,7 @@ impl Stack {
                     )),
                 )?);
                 signer.load_key(key, sealed)?;
-                let local = signers::LocalSigner::open(state, i, signer.clone(), key.clone())?;
+                let local = signers::LocalSigner::open(state, i, signer.clone(), key.clone(), clock.now())?;
                 endpoints.push(Arc::new(ReleaseFault {
                     inner: InProcessSigner(signer.clone()),
                     fail: fail.clone(),

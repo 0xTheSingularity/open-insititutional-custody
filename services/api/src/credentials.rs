@@ -186,6 +186,11 @@ impl<S: AuthorityStore> Api<S> {
         if request.reason.trim().is_empty() {
             return Err(OicError::invalid_request("a credential needs a reason"));
         }
+        // The same check the revocation route applies to its path, so every
+        // enrolled credential can be revoked.
+        if CredentialId::new(request.credential_id.as_str()).is_none() {
+            return Err(OicError::invalid_request("a credential id is 1 to 128 printable ASCII characters without spaces"));
+        }
         if request.vaults.is_empty() || request.scopes.is_empty() {
             return Err(OicError::invalid_request("a credential needs at least one vault and one scope"));
         }
