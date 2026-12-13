@@ -95,6 +95,9 @@ fn fixture(dir: &Path) -> Fixture {
         fixture_primes(),
     )
     .unwrap();
+    // Each node's floor directory goes inside it, as `oic-node` keeps its
+    // floor beside the ledger witness: a floor needs an existing parent.
+    std::fs::DirBuilder::new().mode(0o700).create(dir.join("floors")).unwrap();
     Fixture { world, profile, adapter: Arc::new(oic_adapter_evm::EvmAdapter), key: dkg.descriptor, sealed: dkg.sealed_shares, floors: dir.join("floors") }
 }
 

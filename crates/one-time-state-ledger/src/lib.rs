@@ -664,21 +664,26 @@ pub struct FileKeyEpochFloor {
 }
 
 impl FileKeyEpochFloor {
-    /// Use (or later create, mode 0700) the floor directory `dir`.
+    /// Use (or later create, mode 0700) the floor directory `dir`, whose
+    /// parent must exist: `oic-node` keeps it beside the ledger witness.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         FileKeyEpochFloor { dir: dir.into(), lock: Mutex::new(()) }
     }
 
-    /// Create `dir` (mode 0700) with its `.anchor` file naming the nearest
-    /// ancestor that already existed, the directory that holds the first
-    /// new entry. The directory is assembled under a temporary name and
+    /// Create `dir` (mode 0700) with its `.anchor` file naming its parent,
+    /// the directory that holds the new entry. The parent must already
+    /// exist (`AuthorityUnavailable` otherwise): this never creates one,
+    /// because another instance could take a parent it had not yet synced
+    /// for durable. The directory is assembled under a temporary name and
     /// renamed into place, so whenever `dir` exists its `.anchor` does too.
     fn create(&self) -> OicResult<()> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let anchor = self.dir.ancestors().skip(1).find(|a| as_dir(a).exists()).unwrap_or(Path::new("")).to_path_buf();
-        let parent = as_dir(self.dir.parent().unwrap_or(Path::new(""))).to_path_buf();
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).map_err(unavailable)?;
+        let anchor = self.dir.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = as_dir(&anchor).to_path_buf();
+        if !parent.is_dir() {
+            return Err(unavailable(format!("floor directory parent {} does not exist; create it (it holds the ledger witness)", parent.display())));
+        }
         let name = self.dir.file_name().ok_or_else(|| OicError::invalid_request("floor directory has no name"))?;
         let mut temp = name.to_os_string();
         temp.push(format!(".creating-{}", std::process::id()));
@@ -1093,6 +1098,17 @@ mod tests {
         fs::set_permissions(&witness, fs::Permissions::from_mode(0o700)).unwrap();
         second.advance(&key, Epoch(1)).unwrap();
         assert_eq!(second.load(&key).unwrap(), Epoch(1));
+    }
+
+    /// A floor directory is only made inside a parent that already exists:
+    /// a parent this code created could be taken as another instance's
+    /// anchor before its own entry was synced.
+    #[test]
+    fn a_floor_needs_an_existing_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let floor = FileKeyEpochFloor::new(root.path().join("missing").join("floors"));
+        assert_eq!(floor.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+        assert!(!root.path().join("missing").exists(), "no parent was created");
     }
 
     /// The floor directory's creation is synced up to the nearest ancestor
