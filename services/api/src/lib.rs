@@ -961,6 +961,11 @@ impl<S: AuthorityStore> Api<S> {
         new.dispatch = DispatchState::Ready;
         new.last_error = None;
         self.store.replace(&old, &new)?;
+        // An unsigned replacement rebuilt here is dropped, so its shortage
+        // case has nothing left to fund; the new revision is checked anew.
+        if old.issuance.is_none() {
+            self.reconciler.resolve_insufficient_gas(&gas_case_id(&old), "replaced by a rebuilt candidate before it was signed", self.clock.now())?;
+        }
         self.publish_operation(&new)?;
         Ok(new)
     }
