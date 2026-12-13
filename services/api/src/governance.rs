@@ -253,10 +253,14 @@ pub struct EnrolledWallet {
 /// The newest epoch of a key, enrolled by an activated key-enrollment
 /// proposal after a refresh or repair. Stored under kind `key`, id
 /// `<key_id>@<key_epoch>`; the newest supersedes the catalog's or the
-/// enrolled wallet's descriptor.
+/// enrolled wallet's descriptor, for the key and for each of `users`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EnrolledKey {
     pub key: KeyDescriptor,
+    /// The super wallet user keys on this network key, moved to its new
+    /// epoch with it (`oic_crypto_provider::user_key_descriptor`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<KeyDescriptor>,
     pub proposal_id: String,
 }
 
@@ -356,8 +360,8 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// `key`, or the newer epoch of it a key-enrollment proposal enrolled.
-    fn newest_epoch(&self, key: KeyDescriptor) -> OicResult<KeyDescriptor> {
-        let newest = self.store.records::<EnrolledKey>("key")?.into_iter().map(|e| e.key).filter(|k| k.key_id == key.key_id).max_by_key(|k| k.key_epoch);
+    pub(crate) fn newest_epoch(&self, key: KeyDescriptor) -> OicResult<KeyDescriptor> {
+        let newest = self.store.records::<EnrolledKey>("key")?.into_iter().flat_map(|e| std::iter::once(e.key).chain(e.users)).filter(|k| k.key_id == key.key_id).max_by_key(|k| k.key_epoch);
         Ok(newest.filter(|k| k.key_epoch > key.key_epoch).unwrap_or(key))
     }
 

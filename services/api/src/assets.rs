@@ -295,7 +295,9 @@ impl<S: AuthorityStore> Api<S> {
     ///
     /// Reads the completed ceremony `recovery-{id}` from the signer cores
     /// and proposes the next material enrollment with the new descriptor's
-    /// hash in place of the retired one. Signer cores retire the old shares
+    /// hash in place of the retired one, and likewise for each enrolled
+    /// super wallet user key on it (`user_key_descriptor` at the new epoch)
+    /// and every wallet on those keys. Signer cores retire the old shares
     /// as the ceremony completes, so the key cannot sign again until this
     /// activates; it narrows (applies at quorum) unless the ceremony added
     /// participants or lowered the threshold. Refusals: no signer cores
@@ -332,24 +334,39 @@ impl<S: AuthorityStore> Api<S> {
         }
         let mut next = self.material_enrollment()?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
-        next.keys.remove(&key_descriptor_hash(&old)?);
-        next.keys.insert(key_descriptor_hash(&key)?);
-        // Wallets on the key sign at its new epoch from activation on, so
-        // their enrolled hashes (which bind the key epoch) move with it.
-        for wallet in self.wallets()?.into_iter().filter(|w| w.key_id == key.key_id) {
-            if next.wallets.remove(&chain_wallet_hash(&ChainWallet { key_epoch: old.key_epoch, ..wallet.clone() })?) {
-                next.wallets.insert(chain_wallet_hash(&ChainWallet { key_epoch: key.key_epoch, ..wallet })?);
+        // The super wallet user keys on the network key move with it: the
+        // signer cores reload them at the new epoch as the ceremony installs.
+        let mut moves = vec![(old.clone(), key.clone())];
+        for user in self.user_keys_on(&key.key_id)? {
+            if user.key_epoch == old.key_epoch && next.keys.contains(&key_descriptor_hash(&user)?) {
+                let moved = moved_user_key(&user, &key)?;
+                moves.push((user, moved));
+            }
+        }
+        let wallets = self.wallets()?;
+        for (from, to) in &moves {
+            next.keys.remove(&key_descriptor_hash(from)?);
+            next.keys.insert(key_descriptor_hash(to)?);
+            // Wallets on the key sign at its new epoch from activation on, so
+            // their enrolled hashes (which bind the key epoch) move with it.
+            for wallet in wallets.iter().filter(|w| w.key_id == to.key_id) {
+                if next.wallets.remove(&chain_wallet_hash(&ChainWallet { key_epoch: from.key_epoch, ..wallet.clone() })?) {
+                    next.wallets.insert(chain_wallet_hash(&ChainWallet { key_epoch: to.key_epoch, ..wallet.clone() })?);
+                }
             }
         }
         next.administrative_signatures.clear();
         let widens = !key.participants.iter().all(|p| old.participants.contains(p)) || key.threshold < old.threshold;
         let diff = ConfigDiff {
-            entries: vec![DiffEntry {
-                path: format!("keys[{}].epoch", key.key_id),
-                before: Some(format!("{} ({}-of-{})", old.key_epoch.0, old.threshold, old.participants.len())),
-                after: Some(format!("{} ({}-of-{})", key.key_epoch.0, key.threshold, key.participants.len())),
-                widens,
-            }],
+            entries: moves
+                .iter()
+                .map(|(from, to)| DiffEntry {
+                    path: format!("keys[{}].epoch", to.key_id),
+                    before: Some(format!("{} ({}-of-{})", from.key_epoch.0, from.threshold, from.participants.len())),
+                    after: Some(format!("{} ({}-of-{})", to.key_epoch.0, to.threshold, to.participants.len())),
+                    widens,
+                })
+                .collect(),
             direction: if widens { ChangeDirection::Widening } else { ChangeDirection::Narrowing },
         };
         let hash = material_enrollment_hash(&next)?;
@@ -365,7 +382,20 @@ impl<S: AuthorityStore> Api<S> {
     pub(crate) fn activate_key(&self, proposal: &ConfigurationProposal, key: &KeyDescriptor, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
-        let record = EnrolledKey { key: key.clone(), proposal_id: proposal.proposal_id.clone() };
+        // The enrolled user keys on the network key, at its new epoch (a
+        // repeat finds them there already). One still enrolled at the
+        // retired epoch was enrolled after this proposal and would stop
+        // signing, so the proposal is rejected.
+        let mut users = Vec::new();
+        for user in self.user_keys_on(&key.key_id)?.into_iter().filter(|u| u.key_epoch <= key.key_epoch) {
+            let moved = moved_user_key(&user, key)?;
+            if enrollment.keys.contains(&key_descriptor_hash(&moved)?) {
+                users.push(moved);
+            } else if enrollment.keys.contains(&key_descriptor_hash(&user)?) {
+                return Ok(ProposalState::Rejected { reason: format!("user key {} is still at epoch {} in this enrollment; propose the key again", user.key_id, user.key_epoch.0) });
+            }
+        }
+        let record = EnrolledKey { key: key.clone(), users, proposal_id: proposal.proposal_id.clone() };
         let record_id = format!("{}@{}", key.key_id, key.key_epoch.0);
         loop {
             match self.store.record::<EnrolledKey>("key", &record_id)? {
@@ -387,6 +417,19 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         Ok(ProposalState::Active { at: now, commit_sequence: None })
+    }
+
+    /// The super wallet user keys on network key `network`, each at its
+    /// newest enrolled epoch: from the catalog and from enrolled wallets.
+    fn user_keys_on(&self, network: &KeyId) -> OicResult<Vec<KeyDescriptor>> {
+        let mut out: BTreeMap<KeyId, KeyDescriptor> = BTreeMap::new();
+        let enrolled = self.store.records::<EnrolledWallet>("wallet")?.into_iter().map(|e| e.key);
+        for user in self.catalog.keys.values().cloned().chain(enrolled) {
+            if oic_crypto_provider::user_key_network(&user).as_ref() == Some(network) && !out.contains_key(&user.key_id) {
+                out.insert(user.key_id.clone(), self.newest_epoch(user)?);
+            }
+        }
+        Ok(out.into_values().collect())
     }
 
     /// Refuse (`PolicyDenied`) `bundle` when it is weaker than the mainnet
@@ -448,4 +491,10 @@ impl<S: AuthorityStore> Api<S> {
             Err(OicError::scope("no vault access"))
         }
     }
+}
+
+/// `user` (a super wallet user key) at `network`'s epoch, as the signer
+/// reloads it after a refresh or repair of `network`.
+fn moved_user_key(user: &KeyDescriptor, network: &KeyDescriptor) -> OicResult<KeyDescriptor> {
+    oic_crypto_provider::user_key_descriptor(network, &oic_crypto_provider::UserKeyId::parse(&user.key_id)?, user.public_key.clone())
 }

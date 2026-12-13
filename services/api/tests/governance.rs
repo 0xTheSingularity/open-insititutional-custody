@@ -529,11 +529,21 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]))).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let runner = Arc::new(Ceremonies::default());
-    let api = api_with(&world, &evm.chain, &dir.path().join("api.sqlite"), false, Some(runner.clone()));
+    let mut api = api_with(&world, &evm.chain, &dir.path().join("api.sqlite"), false, Some(runner.clone()));
     let c = &evm.chain;
+    // A super wallet user key on the network key, with its own wallet: a
+    // refresh moves its shares, so its enrollment moves with the network key.
+    let user_id = oic_crypto_provider::UserKeyId::new(oic_crypto_provider::RootId::from_canonical_address("user-wallet-1").unwrap(), c.key.scheme);
+    let user_key = oic_crypto_provider::user_key_descriptor(&c.key, &user_id, c.key.public_key.clone()).unwrap();
+    let user_wallet = ChainWallet { chain_wallet_id: ChainWalletId::unchecked("user-wallet-1"), key_id: user_key.key_id.clone(), ..c.wallet.clone() };
+    {
+        let catalog = &mut Arc::get_mut(&mut api).unwrap().catalog;
+        catalog.keys.insert(user_key.key_id.clone(), user_key.clone());
+        catalog.wallets.insert(user_wallet.chain_wallet_id.clone(), user_wallet.clone());
+    }
     api.install_material_enrollment(
         &oic_policy_kernel::sign_material_enrollment(
-            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet, &user_wallet], [&vault()], [&c.key, &user_key], [&c.destination]).unwrap(),
             &world.admins,
         )
         .unwrap(),
@@ -602,6 +612,13 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert!(!enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(key).unwrap()), "the retired epoch is unenrolled");
     let wallet_at = |epoch: u64| oic_policy_kernel::chain_wallet_hash(&ChainWallet { key_epoch: Epoch(epoch), ..c.wallet.clone() }).unwrap();
     assert!(enrollment.wallets.contains(&wallet_at(2)) && !enrollment.wallets.contains(&wallet_at(1)), "the wallet moved to the new key epoch");
+    // The user key and its wallet moved with it, as the signer cores reload them.
+    let user_refreshed = oic_crypto_provider::user_key_descriptor(&refreshed, &user_id, c.key.public_key.clone()).unwrap();
+    assert_eq!(api.wallet(&user_wallet.chain_wallet_id).unwrap(), (ChainWallet { key_epoch: Epoch(2), ..user_wallet.clone() }, user_refreshed.clone()));
+    assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&user_refreshed).unwrap()));
+    assert!(!enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&user_key).unwrap()), "the user key's retired epoch is unenrolled");
+    let user_wallet_at = |epoch: u64| oic_policy_kernel::chain_wallet_hash(&ChainWallet { key_epoch: Epoch(epoch), ..user_wallet.clone() }).unwrap();
+    assert!(enrollment.wallets.contains(&user_wallet_at(2)) && !enrollment.wallets.contains(&user_wallet_at(1)), "the user wallet moved to the new key epoch");
     // A transfer from the wallet now builds against the new epoch.
     let (status, created) = call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(c.intent("after-refresh", 1, 10u128.pow(16), ApprovalMode::ExactCandidate)).unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{created}");
