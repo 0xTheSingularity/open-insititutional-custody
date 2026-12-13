@@ -1197,11 +1197,19 @@ impl Reconciler {
     /// (`insufficient-gas-<intent>-r<candidate revision>` or
     /// `insufficient-gas-<workflow>-<step>`), so repeated checks
     /// open one case. `InvalidRequest` for any other kind.
+    ///
+    /// A resolved case with that id is opened again with the new shortfall
+    /// (and a `CaseOpened` event): the same work fell short once more.
     pub fn open_insufficient_gas(&self, case: DepositCase) -> OicResult<()> {
         if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {
             return Err(OicError::invalid_request("not an open insufficient-gas case"));
         }
-        self.store.transact(|s| self.case(s, case))
+        self.store.transact(|s| {
+            if s.cases.get(&case.case_id).is_some_and(|c| c.kind == CaseKind::InsufficientGas && c.state != CaseState::Open) {
+                s.cases.remove(&case.case_id);
+            }
+            self.case(s, case)
+        })
     }
 
     /// Resolve the open insufficient-gas case `case_id` once the same work
@@ -1744,27 +1752,45 @@ pub fn wallet_reservations<S: AuthorityStore>(
     source: impl Fn(&IntentId) -> Option<ChainWalletId>,
 ) -> OicResult<BTreeMap<AssetId, Amount>> {
     store.read(|s| {
-        let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
-        for r in s.reservations.values().filter(|r| r.state.is_active()) {
+        // Same-family candidates on one exclusive claim (a fee bump over the
+        // same nonce or inputs) can never both execute: like the authority,
+        // charge each such group at its largest candidate, per asset.
+        let mut groups = BTreeMap::<(ReservationId, Option<(OperationFamilyId, oic_authorization_state::ExposureClaimMode)>), BTreeMap<(ChainWalletId, AssetId), Amount>>::new();
+        for (id, r) in s.reservations.iter().filter(|(_, r)| r.state.is_active()) {
             if exclude_family == Some(&r.reservation.operation_family_id) {
                 continue;
             }
-            if let Some(owner) = source(&r.intent_id) {
-                if owner == wallet.chain_wallet_id {
-                    add_reserved(&mut totals, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
+            let counted = match source(&r.intent_id) {
+                Some(owner) => owner == wallet.chain_wallet_id,
+                None => {
+                    let others = wallets.iter().filter(|w| w.chain_wallet_id != wallet.chain_wallet_id);
+                    reserves_wallet(&r.reservation, wallet)
+                        && source_wallet(&r.reservation, std::iter::once(wallet).chain(others))?.chain_wallet_id == wallet.chain_wallet_id
                 }
+            };
+            if !counted {
                 continue;
             }
-            if !reserves_wallet(&r.reservation, wallet) {
-                continue;
+            let mode = r.effective_claim_mode();
+            let key = if mode == oic_authorization_state::ExposureClaimMode::Additive {
+                (id.clone(), None)
+            } else {
+                (ReservationId::unchecked(String::new()), Some((r.reservation.operation_family_id.clone(), mode)))
+            };
+            let mut own = BTreeMap::new();
+            add_reserved(&mut own, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
+            let group = groups.entry(key).or_default();
+            for (asset, amount) in own {
+                let max = group.entry(asset).or_default();
+                *max = (*max).max(amount);
             }
-            let others = wallets.iter().filter(|w| w.chain_wallet_id != wallet.chain_wallet_id);
-            if source_wallet(&r.reservation, std::iter::once(wallet).chain(others))?.chain_wallet_id != wallet.chain_wallet_id {
-                continue;
-            }
-            add_reserved(&mut totals, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
         }
-        Ok(totals.into_iter().map(|((_, asset), amount)| (asset, amount)).collect())
+        let mut totals = BTreeMap::<AssetId, Amount>::new();
+        for ((_, asset), amount) in groups.into_values().flatten() {
+            let total = totals.entry(asset).or_default();
+            *total = total.checked_add(amount).ok_or_else(|| OicError::unverifiable("reservation overflow"))?;
+        }
+        Ok(totals)
     })?
 }
 

@@ -635,6 +635,7 @@ impl Stack {
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
             signer_domains: Some(local_signers.clone() as Arc<dyn oic_service_api::SignerDomains>),
+            wallet_locks: Default::default(),
         });
         api.install_material_enrollment(&enrolled)?;
         protect_files(state)?;

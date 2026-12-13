@@ -659,6 +659,22 @@ fn wallet_reservations_skip_other_chains_and_count_their_own() {
     let unknown = |_: &IntentId| None;
     assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, None, unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(75))]));
 
+    // A fee bump over the same nonce in the same family can never execute
+    // beside the original: the family is charged at its larger candidate
+    // (70 + 10), not both (75 + 80). A different nonce still adds.
+    let mut state = oic_authorization_state::AuthorityState::default();
+    let nonce = |n| NativeResource::EvmNonce { network_id: evm.clone(), sender: wallet.address.clone(), nonce: n };
+    let mut bump = record("evm-1-bump", nonce(4), 70, (evm.clone(), 10));
+    bump.reservation.operation_family_id = OperationFamilyId::unchecked("evm-1");
+    bump.intent_id = IntentId::unchecked("evm-1");
+    for r in [record("evm-1", nonce(4), 70, (evm.clone(), 5)), bump, record("evm-2", nonce(5), 30, (evm.clone(), 2))] {
+        state.reservations.insert(r.reservation.reservation_id.clone(), r);
+    }
+    let store = InMemoryAuthorityStore::from_state(state);
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, None, unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(80 + 32))]));
+    let family = OperationFamilyId::unchecked("evm-1");
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives, Some(&family), unknown).unwrap(), BTreeMap::from([(native.clone(), Amount(32))]));
+
     // A UTXO names no owner. With two Bitcoin wallets in one vault, the
     // reservation's intent says which one spends; without it the
     // attribution is ambiguous and refused.

@@ -154,9 +154,23 @@ const SERVICE_SCOPES: [Scope; 7] = [Scope::Read, Scope::Propose, Scope::Submit, 
 impl<S: AuthorityStore> Api<S> {
     /// A governed credential that authenticates now: activated, not revoked,
     /// not expired.
+    ///
+    /// Keyed lookups only: the token-hash claim names the enrolling
+    /// proposal, whose change names the credential id. A bearer that is not
+    /// enrolled costs one missing-key read, not a scan of the history.
     pub(crate) fn governed_credential(&self, token_hash: &Hash32) -> OicResult<Option<ApiCredential>> {
         let now = self.clock.now();
-        Ok(self.store.records::<GovernedCredential>(KIND)?.into_iter().find(|g| &g.change.token_hash == token_hash && g.revoked.is_none() && now < g.change.expires_at).map(|g| ApiCredential {
+        let Some(proposal_id) = self.store.record::<String>(TOKEN_CLAIM, &token_hash.to_hex())? else {
+            return Ok(None);
+        };
+        let Some(proposal) = self.store.record::<ConfigurationProposal>("proposal", &proposal_id)? else {
+            return Ok(None);
+        };
+        let ConfigurationChange::ApiCredential { change } = &proposal.change else {
+            return Ok(None);
+        };
+        let enrolled = self.store.record::<GovernedCredential>(KIND, change.credential_id.as_str())?;
+        Ok(enrolled.filter(|g| g.proposal_id == proposal_id && &g.change.token_hash == token_hash && g.revoked.is_none() && now < g.change.expires_at).map(|g| ApiCredential {
             token_hash: g.change.token_hash,
             credential_id: g.change.credential_id,
             vaults: g.change.vaults,
@@ -281,6 +295,15 @@ impl<S: AuthorityStore> Api<S> {
             new.revoked = Some(CredentialRevoked { at: now, proposal_id: proposal.proposal_id.clone(), reason: change.reason.clone() });
             self.store.replace_record(KIND, id, &old, &new)?;
         } else {
+            // A retry after the enrollment was written keeps its receipt.
+            if let Some(existing) = self.store.record::<GovernedCredential>(KIND, id)?.filter(|g| g.proposal_id == proposal.proposal_id) {
+                return Ok(ProposalState::Active { at: existing.active_at, commit_sequence: None });
+            }
+            // A credential that expired while it waited for quorum or the
+            // widening delay would activate without ever authenticating.
+            if now >= change.expires_at {
+                return Ok(ProposalState::Rejected { reason: "the credential expired before it could activate".into() });
+            }
             let record = GovernedCredential { change: change.clone(), proposal_id: proposal.proposal_id.clone(), active_at: now, revoked: None };
             if self.credentials.iter().any(|c| c.credential_id == change.credential_id || c.token_hash == change.token_hash) {
                 return Ok(ProposalState::Rejected { reason: "the deployment roster now uses this credential id or token".into() });

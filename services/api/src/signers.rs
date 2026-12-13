@@ -281,14 +281,18 @@ impl<S: AuthorityStore> Api<S> {
         let DomainHalt::Halted { sequence, at, .. } = &lost.halt else {
             return Err(OicError::policy_denied("the lost participant is not halted by its domain; record the drill before resuming it"));
         };
-        if *at > released_at {
-            return Err(OicError::policy_denied("the participant was halted after the transfer was released"));
+        // Times are whole seconds: a halt in the release's second may have
+        // come after it, so only a strictly earlier halt is evidence.
+        if *at >= released_at {
+            return Err(OicError::policy_denied("the participant was not halted before the transfer was released (a halt in the same second cannot be ordered); sign a new test transfer"));
         }
         // The drill records the signers as deployed now, so they must be the
         // generations that were running when the transfer was released; a
         // restart (and with it any backend or verifier change) since then
-        // leaves the evidence about signers that no longer run.
-        if let Some(s) = signers.iter().find(|s| key.participants.contains(&s.participant_id) && s.generation_since > released_at) {
+        // leaves the evidence about signers that no longer run. A start in
+        // the release's second cannot be ordered against it, so it counts
+        // as after.
+        if let Some(s) = signers.iter().find(|s| key.participants.contains(&s.participant_id) && s.generation_since >= released_at) {
             return Err(OicError::policy_denied(format!(
                 "{} restarted as generation {} after the transfer was released; sign a new test transfer and record the drill again",
                 s.participant_id, s.generation.0

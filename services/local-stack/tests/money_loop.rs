@@ -1431,6 +1431,9 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     assert_eq!((halted["halt"]["state"].as_str(), halted["halt"]["sequence"].as_u64()), (Some("halted"), Some(1)));
     assert_eq!(s.call("POST", &halt(&frost[0]), &operator, reason.clone()).await.0, StatusCode::CONFLICT);
     assert_eq!(s.ok("GET", "/v1/freezes", &reader, None).await, json!([]));
+    // Drill evidence needs the halt in an earlier whole second than the
+    // release; a halt in the release's second cannot be ordered against it.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
     // The other two FROST signers still meet the 2-of-3 threshold.
     prepare(&install, &s, "solana", "drill-pay").await;

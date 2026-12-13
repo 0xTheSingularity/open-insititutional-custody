@@ -129,6 +129,7 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
         tokens: [(c.asset.network_id.clone(), Arc::new(FixedTokens(c.asset.network_id.clone())) as Arc<dyn TokenDirectory>)].into(),
         checks: PreSignChecks::default(),
         signer_domains: None,
+        wallet_locks: Default::default(),
     })
 }
 
