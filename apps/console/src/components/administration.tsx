@@ -2896,8 +2896,14 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
   const [refresh, setRefresh] = useState(0);
   const mayRequest = can(principal, "config.request");
   const mayActivate = can(principal, "people.manage");
+  // The console forwards activation only for a proposal its own admin
+  // quorum approved; one signed through the custody API is activated there.
+  const changes = useConsole<AdminChange[]>("admin-changes", can(principal, "admin.read"));
+  const consoleApproved = (id: string) =>
+    !!changes.data?.some((c) => c.action.kind === "custody" && c.action.proposal_id === id && c.status === "applied");
   const reload = () => {
     trust.reload();
+    changes.reload();
     setRefresh((n) => n + 1);
   };
   const current = trust.data?.current;
@@ -2986,6 +2992,12 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
                     <p className="text-xs text-muted-foreground">
                       Quorum signed; the widening delay ends {time(due)}. Until an admin activates it, the signers keep
                       epoch {current?.config_epoch}.
+                      {changes.data && !consoleApproved(p.proposal_id) && (
+                        <>
+                          {" "}It was signed through the custody API, not approved in this console, so activate it there
+                          after the delay: <span className="font-mono">POST /v1/configuration-proposals/{p.proposal_id}/activate</span>.
+                        </>
+                      )}
                     </p>
                   )}
                   <CustodyProposalDetails proposalId={p.proposal_id} refreshKey={refresh} />
@@ -3005,7 +3017,7 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
                         Open for approval
                       </Button>
                     )}
-                    {due !== null && mayActivate && (
+                    {due !== null && mayActivate && consoleApproved(p.proposal_id) && (
                       <Button
                         size="sm"
                         disabled={action.busy || due > now}
