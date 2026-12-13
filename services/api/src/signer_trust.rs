@@ -216,8 +216,11 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Put a quorum-signed signer trust proposal in force: replace the stored
-    /// configuration if it is still the proposal's predecessor. A repeat
-    /// after a lost acknowledgement finds it in force and completes.
+    /// configuration if it is still the proposal's predecessor and the
+    /// material enrollment in force still carries a quorum of its
+    /// administrators (it may have changed during a delay; signers refuse
+    /// the configuration then, so it is rejected). A repeat after a lost
+    /// acknowledgement finds it in force and completes.
     pub(crate) fn apply_signer_trust(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
         let ConfigurationChange::SignerTrust { config } = &proposal.change else {
             return Err(OicError::internal("not a signer trust proposal"));
@@ -230,6 +233,9 @@ impl<S: AuthorityStore> Api<S> {
         }
         if signed.previous_config_hash != Some(signer_trust_hash(&current)?) {
             return Ok(ProposalState::Rejected { reason: format!("signer trust configuration epoch {} went in force first", current.config_epoch.0) });
+        }
+        if let Err(e) = self.check_enrollment_under(&signed) {
+            return Ok(ProposalState::Rejected { reason: e.detail });
         }
         match self.store.replace_record(SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed) {
             Ok(()) => Ok(ProposalState::Active { at: now, commit_sequence: None }),

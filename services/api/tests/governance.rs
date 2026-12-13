@@ -847,3 +847,50 @@ async fn signer_trust_proposals_carry_governance_diffs_quorum_and_delay() {
     states.sort();
     assert_eq!(states, ["active", "active", "pending_approvals", "rejected"]);
 }
+
+/// A scheduled signer trust configuration activates only if the material
+/// enrollment in force then still carries a quorum of its administrators:
+/// one that changed during the delay is checked again, as the signers do.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_activation`
+#[tokio::test]
+async fn signer_trust_activation_rechecks_the_enrollment_in_force() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let enrollment = |epoch: u64, admins: &[(CredentialId, SigningKey)]| {
+        oic_policy_kernel::sign_material_enrollment(
+            oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(epoch), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+            admins,
+        )
+        .unwrap()
+    };
+    api.install_material_enrollment(&enrollment(1, &world.admins)).unwrap();
+
+    // Widening (a new approver) that also raises the quorum to all three.
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("approver-3"),
+        person_id: CredentialId::unchecked("approver-3"),
+        verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &proposal, n).await;
+    }
+    let (_, scheduled) = call(&app, "GET", &format!("/v1/configuration-proposals/{}", proposal["proposal_id"].as_str().unwrap()), "only-read", None).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    // During the delay a newer enrollment signed by only two goes in force.
+    api.store.advance_material_enrollment(&enrollment(2, &world.admins[..2])).unwrap();
+    world.clock.advance(DELAY);
+    let activate = format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap());
+    let (status, done) = call(&app, "POST", &activate, "admin", None).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "rejected".into()), "{done}");
+    assert_eq!(api.current_signer_trust().unwrap(), genesis, "the signers could not activate it either");
+}

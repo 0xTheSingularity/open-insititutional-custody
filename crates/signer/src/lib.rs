@@ -549,8 +549,17 @@ struct SessionRecord {
     buffered: Vec<PeerMessage>,
 }
 
+/// The D1 authority key a session's Reserved receipt verified under. Its
+/// Release receipt is checked against the same key, so an authority-key
+/// trust change activating mid-session does not strand it.
+#[derive(Clone, Debug)]
+pub(crate) struct D1Authority {
+    pub(crate) key_id: KeyId,
+    pub(crate) pubkey: ed25519_dalek::VerifyingKey,
+}
+
 enum SessionAuthorization {
-    D1(Box<AuthorityReceiptBody>),
+    D1(Box<AuthorityReceiptBody>, D1Authority),
     D2(Box<AuthorizationEnvelopeBody>),
 }
 
@@ -829,7 +838,9 @@ impl Signer {
     /// a newer enrollment first. Activation raises a
     /// rollback-protected floor for the epoch in the one-time ledger and
     /// binds the hash to it, so an older or different object at that epoch
-    /// is refused later. Sessions already verified keep running.
+    /// is refused later. Sessions already verified keep running: a D1
+    /// session checks its Release receipt against the authority key its
+    /// Reserved receipt verified under, even after an authority-key change.
     ///
     /// Verify: `cargo test -p oic-signer --test trust_changes`
     pub fn propose_trust_change(&self, change: TrustChange, now: UnixSeconds) -> OicResult<TrustChangeOutcome> {
@@ -1115,13 +1126,18 @@ impl Signer {
     /// Independently verify an envelope against the referenced objects. See
     /// the crate docs for the check order.
     pub fn verify_envelope(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<VerifiedEnvelope> {
+        self.verify_recorded(env, m, now).map(|(v, _)| v)
+    }
+
+    /// [`Signer::verify_envelope`], also returning the authority key used.
+    fn verify_recorded(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<(VerifiedEnvelope, D1Authority)> {
         match self.verify_inner(env, m, now) {
-            Ok(v) => {
+            Ok((v, authority)) => {
                 self.emit(vec![SignerEvent::EnvelopeVerified {
                     envelope_body_hash: v.envelope_body_hash,
                     session: env.body.signer_session_id.clone(),
                 }]);
-                Ok(v)
+                Ok((v, authority))
             }
             Err(e) => {
                 self.emit(vec![SignerEvent::EnvelopeRejected { code: e.code, detail: e.detail.clone() }]);
@@ -1133,8 +1149,8 @@ impl Signer {
     /// Verify the envelope and start the backend protocol for its single
     /// payload. Returns the backend's first step (never a share).
     pub fn open_session(&self, env: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
-        let v = self.verify_envelope(env, m, now)?;
-        self.open_verified_session(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone())))
+        let (v, authority) = self.verify_recorded(env, m, now)?;
+        self.open_verified_session(&env.body, m, v, SessionAuthorization::D1(Box::new(env.authorization_state_receipt.body.clone()), authority))
     }
 
     fn open_verified_session(
@@ -1313,11 +1329,12 @@ impl Signer {
             if rec.released {
                 return Err(OicError::new(ErrorCode::Conflict, "session already released"));
             }
-            let SessionAuthorization::D1(reserved) = &rec.authorization else {
+            let SessionAuthorization::D1(reserved, authority) = &rec.authorization else {
                 return Err(OicError::new(ErrorCode::SessionRejected, "D1 receipt cannot release a D2 session"));
             };
             self.check_receipt(
                 release_receipt,
+                authority,
                 &ReceiptBinding {
                     kind: ReceiptKind::Release,
                     envelope_body_hash: rec.envelope_body_hash,

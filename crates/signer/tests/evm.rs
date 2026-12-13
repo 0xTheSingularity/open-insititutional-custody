@@ -947,3 +947,25 @@ fn older_material_enrollment_epoch_is_refused_after_a_newer_one() {
     assert_eq!(open(revoked), Ok(()));
     assert_eq!(open(at_epoch(6)), Err(ErrorCode::RecoveryRequired), "epoch 6 is bound to the revoking manifest");
 }
+
+/// A D1 session verified under one authority key still releases with that
+/// authority's Release receipt after a trust change puts another key in
+/// force; new sessions need the new key.
+#[test]
+fn authority_key_change_keeps_open_sessions_releasable() {
+    let c = evm_case(1);
+    let env = c.setup.authorize(&c.world, "sess-rotate", vec![pid(1)]);
+    let s = &env.body.signer_session_id;
+    c.node.signer.open_session(&env, &c.setup.m, now()).unwrap();
+    c.node.signer.receive(s, &dev_release_msg(&c.node, &env)).unwrap();
+
+    let mut next = c.node.signer.trust_config().successor().unwrap();
+    next.governance.authority_pubkey = ed25519_dalek::SigningKey::from_bytes(&[88; 32]).verifying_key();
+    let next = sign_signer_trust_config(next, &c.world.admins[..2]).unwrap();
+    let out = c.node.signer.propose_trust_change(TrustChange::SignerTrust(next), now()).unwrap();
+    assert!(matches!(out.state, TrustChangeState::Active { .. }), "{out:?}");
+
+    let steps = c.node.signer.release(s, &c.world.release(&env), now()).unwrap();
+    assert!(matches!(steps.as_slice(), [ProtocolStep::Complete(_)]), "{steps:?}");
+    assert_eq!(code(c.node.signer.verify_envelope(&env, &c.setup.m, now())), ErrorCode::InvalidSignature, "new verifications need the key in force");
+}
