@@ -1087,8 +1087,16 @@ async fn existing_plaintext_install_is_migrated_once_and_holds_no_class_c_plaint
     assert_eq!(leaks(&install.state, &needles), Vec::<String>::new(), "a sealed install leaks Class C");
 
     unseal_to_legacy(&install.state);
+    // A legacy process stopped between writing a snapshot temporary and
+    // renaming it (Codex finding on PR #112): the authority store's
+    // `<path>.tmp` and the reconciler's tempfile `.tmpXXXXXX` each hold a
+    // whole plaintext snapshot.
+    let interrupted = [("authority.json", "authority.json.tmp"), ("authority.json.hwm", "authority.json.hwm.tmp"), ("operations.json", ".tmpQx7Zk2")];
+    for (store, temporary) in interrupted {
+        fs::copy(install.state.join(store), install.state.join(temporary)).unwrap();
+    }
     let legacy = leaks(&install.state, &needles);
-    for store in ["provisioned.json", "api.sqlite", "coordinator.jsonl", "submissions.jsonl"] {
+    for store in ["provisioned.json", "api.sqlite", "coordinator.jsonl", "submissions.jsonl", "authority.json.tmp"] {
         assert!(legacy.iter().any(|l| l.starts_with(&format!("{store}: "))), "control: {store} missing from {legacy:?}");
     }
     let refused = oic_service_local_stack::Stack::open(&install.state, false, false).err().expect("a plaintext install must not open");
@@ -1100,10 +1108,14 @@ async fn existing_plaintext_install_is_migrated_once_and_holds_no_class_c_plaint
     assert!(report["sealed_api_records"].as_u64().unwrap() > 0, "{report}");
     let sealed: Vec<&str> = report["sealed_files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(sealed, ["provisioned.json", "authority.json", "operations.json", "coordinator.jsonl", "submissions.jsonl"], "{report}");
+    assert_eq!(report["removed_temporaries"], json!([".tmpQx7Zk2", "authority.json.hwm.tmp", "authority.json.tmp"]), "{report}");
+    for (_, temporary) in interrupted {
+        assert!(!install.state.join(temporary).exists(), "{temporary} survived the migration");
+    }
     assert_eq!(leaks(&install.state, &needles), Vec::<String>::new(), "the migration left Class C plaintext");
 
     let again = seal_state(&install);
-    assert_eq!(again, json!({"created_key": false, "sealed_files": [], "sealed_api_records": 0}));
+    assert_eq!(again, json!({"created_key": false, "sealed_files": [], "sealed_api_records": 0, "removed_temporaries": []}));
 
     let s = Server::start(&install, false).await;
     let reread: IntentRecord = serde_json::from_value(

@@ -1146,6 +1146,18 @@ pub struct SealReport {
     pub sealed_files: Vec<String>,
     /// API records sealed in `api.sqlite`.
     pub sealed_api_records: usize,
+    /// Snapshot temporaries an interrupted write left behind, removed.
+    pub removed_temporaries: Vec<String>,
+}
+
+/// Whether `name` in the state directory is a snapshot temporary a write
+/// never renamed into place: the authority store's `authority.json.tmp`
+/// and `authority.json.hwm.tmp`, or a reconciler `operations.json` /
+/// `operations.hwm` temporary, which `tempfile` names `.tmp` and six
+/// alphanumeric characters. No other state-root writer uses these names.
+fn snapshot_temporary(name: &str) -> bool {
+    matches!(name, "authority.json.tmp" | "authority.json.hwm.tmp")
+        || name.strip_prefix(".tmp").is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// One-shot migration of an installation provisioned before its Class C
@@ -1154,6 +1166,13 @@ pub struct SealReport {
 /// seals `provisioned.json`, `authority.json`, `operations.json`,
 /// `coordinator.jsonl`, `submissions.jsonl` and every `api.sqlite` body in
 /// place.
+///
+/// A process stopped between writing a snapshot temporary and renaming it
+/// leaves that temporary, which can hold a whole plaintext snapshot. No
+/// store reads it: the write was never acknowledged, the authority store
+/// moves its high-water mark only after the rename, and the reconciler,
+/// which writes its fence first, refuses the older snapshot with or
+/// without the temporary. So it is removed first, with a directory fsync.
 ///
 /// Crash safety: each file is replaced atomically (temporary file, fsync,
 /// rename, directory fsync) and `api.sqlite` in one transaction, so a crash
@@ -1172,6 +1191,19 @@ pub fn seal_state(state: &Path) -> OicResult<SealReport> {
     let key_path = state.join(storage::STORAGE_KEY);
     let created_key = !key_path.exists();
     let key = if created_key { oic_at_rest::AtRestKey::create(&key_path)? } else { oic_at_rest::AtRestKey::load(&key_path)? };
+    let mut removed_temporaries = Vec::new();
+    for entry in std::fs::read_dir(state).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if snapshot_temporary(&name) && entry.file_type().map_err(io)?.is_file() {
+            std::fs::remove_file(entry.path()).map_err(io)?;
+            removed_temporaries.push(name);
+        }
+    }
+    if !removed_temporaries.is_empty() {
+        File::open(state).and_then(|d| d.sync_all()).map_err(io)?;
+        removed_temporaries.sort();
+    }
     let mut sealed_files = Vec::new();
     for (name, purpose) in [
         ("provisioned.json", storage::PROVISIONED_PURPOSE),
@@ -1191,5 +1223,5 @@ pub fn seal_state(state: &Path) -> OicResult<SealReport> {
         }
     }
     let sealed_api_records = ApiStore::seal_in_place(state.join("api.sqlite"), &key)?;
-    Ok(SealReport { created_key, sealed_files, sealed_api_records })
+    Ok(SealReport { created_key, sealed_files, sealed_api_records, removed_temporaries })
 }
