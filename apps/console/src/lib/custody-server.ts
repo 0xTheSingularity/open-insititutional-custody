@@ -55,6 +55,7 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "freezes") return "/v1/freezes";
   if (method === "GET" && path === "signers") return "/v1/signers";
   if (method === "GET" && path === "recovery-drills") return "/v1/recovery-drills";
+  if (method === "GET" && path === "signer-trust") return "/v1/signer-trust";
   if (method === "POST" && path === "intents") return "/v1/intents";
   if (method === "POST" && path === "approval-credentials/retirements")
     return "/v1/approval-credentials/retirements";
@@ -217,6 +218,10 @@ async function scopeResponse(
   if (path === "signers") return text;
   if (path === "recovery-drills")
     throw new AuthError(403, "Recovery drills name transfers from every vault, and your access is limited to specific vaults.");
+  // The custody API reads signer trust only with read on every vault, as
+  // it names every approver in the institution.
+  if (path === "signer-trust")
+    throw new AuthError(403, "Signer trust names every approver in the institution, and your access is limited to specific vaults.");
   if (path === "events" || path === "export")
     throw new AuthError(
       403,
@@ -661,6 +666,19 @@ export async function handleCustody(
             ? `The custody service reported ${code}: ${meaning}. ${unknown}`
             : unknown,
           true,
+        );
+      }
+      if (path === "signer-trust" && (response.status === 404 || response.status === 400)) {
+        // 404: this custody service predates signer trust governance;
+        // 400 UNSUPPORTED_CAPABILITY: it has not installed a configuration.
+        const code = response.status === 400 ? ((await response.json().catch(() => null)) as { code?: unknown } | null)?.code : undefined;
+        return failure(
+          response.status,
+          response.status === 404
+            ? "This custody service does not expose signer trust governance (GET /v1/signer-trust), so signer trust changes cannot be shown here."
+            : code === "UNSUPPORTED_CAPABILITY"
+              ? "This deployment has not installed a signer trust configuration, so there is nothing in force and no change to review."
+              : `The custody service could not return this record (${response.status}).`,
         );
       }
       await response.body?.cancel();

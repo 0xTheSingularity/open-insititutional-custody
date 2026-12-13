@@ -30,6 +30,7 @@ async function world(t: TestContext) {
     drill: { status: 409, body: { code: "POLICY_DENIED", detail: "the lost participant signed this transfer" } as unknown },
     rebroadcast: { status: 200, body: { signed: { chain_tx_id: "0xabc", signed_bytes: "0x01" }, attempts: [] } as unknown },
     inventory: "[]",
+    trust: null as null | { status: number; body: unknown },
   };
   const server = createServer(async (request, response) => {
     let raw = "";
@@ -62,6 +63,12 @@ async function world(t: TestContext) {
     if (url === "/v1/configuration-proposals/cfg-0123456789ab")
       return response.end(JSON.stringify({ proposal_id: "cfg-0123456789ab", change: { policy: { bundle: {} } }, state: "pending_approvals", signatures: [] }));
     if (url === "/v1/recovery-drills" && request.method === "GET") return response.end("[]");
+    if (url === "/v1/signer-trust" && fake.trust) {
+      response.statusCode = fake.trust.status;
+      return response.end(JSON.stringify(fake.trust.body));
+    }
+    if (url === "/v1/configuration-proposals/cfg-7275737430303032")
+      return response.end(JSON.stringify({ proposal_id: "cfg-7275737430303032", change: { signer_trust: { config: { config_epoch: 2 } } }, diff: { direction: "widening", entries: [{ path: "governance.approvers[ops-2]", before: null, after: "treasury_approver", widens: true }] }, state: "pending_approvals", signatures: [] }));
     if (url === "/v1/signers") return response.end(JSON.stringify({ deployment: "fake", signers: [] }));
     if (url === "/v1/recovery-drills" && request.method === "POST") {
       response.statusCode = fake.drill.status;
@@ -288,4 +295,25 @@ test("signers are status for everyone; a drill refusal explains the checks", asy
   assert.equal(refused.status, 409);
   assert.match(String(refused.body.error), /halted by its domain before the transfer was released/);
   assert.equal((seen.at(-1)!.body as { failure_class: string }).failure_class, "one_permitted_signer_loss", "only the checkable class is sent");
+});
+
+test("signer trust is read for every vault; a missing route or config is explained; its proposals open a console quorum", async (t) => {
+  const { seen, fake, custody, directory } = await world(t);
+  const naman = signIn(directory, ["security_admin"]);
+  signIn(directory, ["security_admin"]);
+  const missing = await custody("signer-trust", naman);
+  assert.equal(missing.status, 404);
+  assert.match(String(missing.body.error), /does not expose signer trust governance/);
+  fake.trust = { status: 400, body: { code: "UNSUPPORTED_CAPABILITY", detail: "no signer trust installed" } };
+  assert.match(String((await custody("signer-trust", naman)).body.error), /has not installed a signer trust configuration/);
+  fake.trust = { status: 200, body: { current: { config_epoch: 1 }, pending: [] } };
+  assert.equal((await custody("signer-trust", naman)).status, 200);
+  assert.equal(seen.at(-1)!.auth, "Bearer console-read-bearer");
+  const scoped = signIn(directory, ["viewer"], [vault]);
+  assert.equal((await custody("signer-trust", scoped)).status, 403, "signer trust names approvers from every vault");
+  const opened = await custody("configuration-proposals/cfg-7275737430303032/reopen", naman, "POST");
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const change = opened.body.change as { action: { proposal_id: string }; summary: string };
+  assert.equal(change.action.proposal_id, "cfg-7275737430303032");
+  assert.equal(change.summary, "Signer trust epoch 2 (widens): governance.approvers[ops-2]");
 });
