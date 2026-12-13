@@ -131,7 +131,7 @@ fn open_rejects_misconfiguration() {
     let world = World::new();
     let ledger: Arc<dyn OneTimeStateLedger> = Arc::new(InMemoryLedger::new());
     let mut roots = world.trust_roots(vec![evm_profile()]);
-    roots.admin_quorum = 0;
+    world.resign_trust(&mut roots, |t| t.governance.admin_quorum = 0);
     let r = Signer::open(identity(&pid(1)), roots, adapters(), dev(), ledger.clone(), Arc::new(InMemoryGenerationStore::new()));
     assert_eq!(r.err().unwrap().code, ErrorCode::InvalidRequest);
     let mut wrong: BTreeMap<AdapterId, Arc<dyn ChainAdapter>> = BTreeMap::new();

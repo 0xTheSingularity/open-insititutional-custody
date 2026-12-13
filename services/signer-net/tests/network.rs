@@ -109,14 +109,11 @@ fn private_write(path: &Path, bytes: &[u8]) {
     file.sync_all().unwrap();
 }
 
-// Public, out-of-band trust configuration. It contains no signing key.
+// Public, out-of-band trust configuration. It contains no signing key; the
+// admin keys, quorum, D1 authority key and approvers travel inside the
+// admin-signed `trust` configuration.
 #[derive(Clone, Serialize, Deserialize)]
 struct PublicRoots {
-    authority_id: KeyId,
-    authority_key: [u8; 32],
-    admins: Vec<(CredentialId, [u8; 32])>,
-    quorum: u8,
-    approvers: Vec<(CredentialId, [u8; 32], ApprovalRole)>,
     trust: oic_signer::SignerTrustConfig,
     /// Enrolled asset, wallet, and vault hashes, in that order.
     materials: Option<MaterialEnrollment>,
@@ -124,61 +121,12 @@ struct PublicRoots {
 }
 impl From<TrustRoots> for PublicRoots {
     fn from(roots: TrustRoots) -> Self {
-        Self {
-            authority_id: roots.authority_key_id,
-            authority_key: roots.authority_pubkey.to_bytes(),
-            admins: roots
-                .admin_keys
-                .into_iter()
-                .map(|(id, key)| (id, key.to_bytes()))
-                .collect(),
-            quorum: roots.admin_quorum,
-            approvers: roots
-                .approvers
-                .into_iter()
-                .map(|c| {
-                    let key = match c.verifying_key {
-                        oic_approval_verifier::ApproverKey::Ed25519(key) => key.to_bytes(),
-                        oic_approval_verifier::ApproverKey::WebAuthn { .. } => {
-                            panic!("network fixture supports only Ed25519 approvers")
-                        }
-                    };
-                    (c.credential_id, key, c.role)
-                })
-                .collect(),
-            trust: roots.trust_config,
-            materials: roots.enrolled_materials,
-            skew: roots.max_clock_skew_seconds,
-        }
+        Self { trust: roots.trust_config, materials: roots.enrolled_materials, skew: roots.max_clock_skew_seconds }
     }
 }
 impl PublicRoots {
     fn into_roots(self) -> TrustRoots {
-        TrustRoots {
-            authority_key_id: self.authority_id,
-            authority_pubkey: VerifyingKey::from_bytes(&self.authority_key).unwrap(),
-            admin_keys: self
-                .admins
-                .into_iter()
-                .map(|(id, key)| (id, VerifyingKey::from_bytes(&key).unwrap()))
-                .collect(),
-            admin_quorum: self.quorum,
-            approvers: self
-                .approvers
-                .into_iter()
-                .map(
-                    |(credential_id, key, role)| oic_approval_verifier::ApproverCredential {
-                        person_id: credential_id.clone(),
-                        credential_id,
-                        verifying_key: VerifyingKey::from_bytes(&key).unwrap().into(),
-                        role,
-                    },
-                )
-                .collect(),
-            trust_config: self.trust,
-            enrolled_materials: self.materials,
-            max_clock_skew_seconds: self.skew,
-        }
+        TrustRoots { trust_config: self.trust, enrolled_materials: self.materials, max_clock_skew_seconds: self.skew }
     }
 }
 

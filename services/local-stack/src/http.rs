@@ -79,10 +79,24 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
     if let Err(e) = s.chains.tick(s.api.clock.now()) {
         return HttpError::from(e).into_response();
     }
-    next.run(request).await
+    let response = next.run(request).await;
+    // A request may have met a signer trust proposal's quorum, and time may
+    // have made a scheduled change due. A signer that refuses a change keeps
+    // the configuration in force, which the catalog reports.
+    let stack = s.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_signer_trust()).await.unwrap_or_else(|e| Err(io(e))) {
+        eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+    }
+    response
 }
 async fn catalog(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
     read_scope(&s, &h)?;
+    // A change that fell due since the last request goes in force before
+    // the catalog reports what the signers hold.
+    let stack = s.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_signer_trust()).await.unwrap_or_else(|e| Err(io(e))) {
+        eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+    }
     Ok(Json(s.catalog()?))
 }
 async fn intents(
@@ -160,7 +174,7 @@ async fn domain_halt(s: Arc<Stack>, h: &HeaderMap, participant: String, halted: 
         return Err(HttpError(StatusCode::FORBIDDEN, OicError::scope("the signer's domain operator credential is required")));
     }
     let participant = ParticipantId::new(participant).ok_or_else(|| OicError::invalid_request("participant id"))?;
-    let status = tokio::task::spawn_blocking(move || s.signers.set_halt(&participant, halted, "local-operator", &reason, s.api.clock.now()))
+    let status = tokio::task::spawn_blocking(move || s.local_signers.set_halt(&participant, halted, "local-operator", &reason, s.api.clock.now()))
         .await
         .map_err(io)??;
     Ok(Json(status))

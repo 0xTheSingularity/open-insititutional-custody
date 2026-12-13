@@ -23,6 +23,7 @@ oic-crypto-provider-frost-ed25519.workspace = true
 oic-signer.workspace = true
 oic-peer-wire.workspace = true
 oic-service-signer-core.workspace = true
+ed25519-dalek.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -40,7 +41,6 @@ reqwest = { workspace = true, features = ["blocking"] }
 rand.workspace = true
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
-ed25519-dalek.workspace = true
 oic-crypto-provider-dev.workspace = true
 oic-one-time-state-ledger.workspace = true
 oic-adapter-evm.workspace = true

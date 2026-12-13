@@ -2,7 +2,8 @@
  * `OicClient`: a typed client over every custody route of `services/api`
  * that an integrator needs: vaults, addresses (chain wallets), balances,
  * transfers (native, ERC-20 and SPL alike), approvals, screening and
- * co-signer verdicts, webhooks and audit export. Not audited; never use with
+ * co-signer verdicts, configuration proposals including signer trust and
+ * signer governance, webhooks and audit export. Not audited; never use with
  * real funds. Mainnet stays refused by the server unless `mainnet_enabled` is on.
  *
  * How to use:
@@ -30,6 +31,8 @@ import {
   type AuditExport,
   type Balances,
   type ChainWallet,
+  type ConfigurationProposal,
+  type CredentialSignature,
   type Intent,
   type IntentRecord,
   type LifecycleEvent,
@@ -37,6 +40,8 @@ import {
   type Operation,
   type OicErrorBody,
   type RecordedCheck,
+  type SignerTrustConfig,
+  type SignerTrustStatus,
   type Vault,
   type WebhookRequest,
   type WebhookSubscription,
@@ -249,6 +254,44 @@ export class OicClient {
   /** `GET /v1/export` (read on every vault): operational records and a signed authority checkpoint, for audit. */
   exportAudit(): Promise<AuditExport> {
     return this.request("GET", "/v1/export");
+  }
+
+  // Configuration proposals ------------------------------------------------
+
+  /** `GET /v1/configuration-proposals/{id}` (read on the governed vaults): diff, signatures and state. */
+  async getConfigurationProposal(proposalId: string): Promise<ConfigurationProposal> {
+    return this.request("GET", `/v1/configuration-proposals/${OicClient.id(proposalId)}`);
+  }
+
+  /** `POST /v1/configuration-proposals/{id}/approvals` (administer): add one administrator's signature over `signed_hash`, signed with the administrator's own key. */
+  async approveConfigurationProposal(proposalId: string, signature: CredentialSignature): Promise<ConfigurationProposal> {
+    return this.request("POST", `/v1/configuration-proposals/${OicClient.id(proposalId)}/approvals`, signature);
+  }
+
+  /** `POST /v1/configuration-proposals/{id}/activate` (administer): apply a scheduled change once its delay passed (409 `POLICY_DENIED` before). */
+  async activateConfigurationProposal(proposalId: string): Promise<ConfigurationProposal> {
+    return this.request("POST", `/v1/configuration-proposals/${OicClient.id(proposalId)}/activate`);
+  }
+
+  /** `GET /v1/signer-trust` (read on every vault): the signer trust configuration in force and its pending proposals. */
+  async getSignerTrust(): Promise<SignerTrustStatus> {
+    return this.request("GET", "/v1/signer-trust");
+  }
+
+  /** `GET /v1/signer-trust/proposals` (read on every vault): every signer trust proposal, oldest first. */
+  async listSignerTrustProposals(): Promise<ConfigurationProposal[]> {
+    return this.request("GET", "/v1/signer-trust/proposals");
+  }
+
+  /**
+   * `POST /v1/signer-trust/proposals` (administer on every vault): propose the
+   * next signer trust configuration, unsigned, one epoch above the one in
+   * force and naming its hash. Governance changes (admin keys, quorum, D1
+   * authority key, approvers) appear in `diff` under `governance.*`; a
+   * widening change waits for the signer trust's own delay after quorum.
+   */
+  async proposeSignerTrust(config: SignerTrustConfig): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/signer-trust/proposals", config);
   }
 }
 

@@ -267,7 +267,7 @@ async fn prepare_with(install: &Installation, s: &Server, chain: &str, id: &str,
         assert!(c.get(forbidden).is_none());
     }
     // The signers loaded the provisioned enrollment, so they sign for every
-    // provisioned asset; a token enrolled later appears after a restart.
+    // provisioned asset; a token enrolled later appears once they put it in force.
     let provisioned: Vec<&Value> = c["assets"].as_array().unwrap().iter().map(|a| &a["asset_id"]).collect();
     let signer: Vec<&Value> = c["signer_assets"].as_array().unwrap().iter().collect();
     assert_eq!(signer.len(), 4, "{c}");
@@ -982,6 +982,156 @@ async fn development_governance_flows_finish_end_to_end() {
     assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await.0, StatusCode::NOT_FOUND);
 }
 
+/// Signer trust and governance proposals reach the running signers
+/// (RFC 0001 §4.2): removing an administrator and lengthening the delay
+/// narrow and go in force at the quorum; adding an approver then widens and
+/// waits on the signers' own clock. A restart reopens the signers with the
+/// configuration they put in force and keeps the scheduled change.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
+#[tokio::test]
+async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
+    let install = Installation::new();
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let s = Server::start(&install, false).await;
+    let in_force = |catalog: &Value| serde_json::from_value::<oic_signer::SignerTrustConfig>(catalog["signer_trust_config"].clone()).unwrap();
+    let genesis = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    let view = s.ok("GET", "/v1/signer-trust", &reader, None).await;
+    assert_eq!(serde_json::from_value::<oic_signer::SignerTrustConfig>(view["current"].clone()).unwrap(), genesis);
+
+    async fn adopt(s: &Server, admin: &str, config: &oic_signer::SignerTrustConfig) -> Value {
+        let proposal = s.ok("POST", "/v1/signer-trust/proposals", admin, Some(serde_json::to_value(config).unwrap())).await;
+        let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-2"}))).await
+    }
+    let mut removed = genesis.successor().unwrap();
+    removed.governance.admin_keys.retain(|(id, _)| id.as_str() != "local-admin-3");
+    let done = adopt(&s, &admin, &removed).await;
+    assert!(done["state"]["active"].is_object() && done["diff"]["direction"] == "narrowing", "{done}");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!((held.config_epoch, held.governance.admin_keys.len()), (Epoch(2), 2), "the signers put it in force");
+
+    let mut slower = held.successor().unwrap();
+    slower.privilege_expansion_delay_seconds = 3_600;
+    assert!(adopt(&s, &admin, &slower).await["state"]["active"].is_object(), "a longer delay narrows");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(held.config_epoch, Epoch(3));
+
+    let mut wider = held.successor().unwrap();
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("second-approver"),
+        person_id: CredentialId::unchecked("second-approver"),
+        verifying_key: SigningKey::from_bytes(&[5; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let scheduled = adopt(&s, &admin, &wider).await;
+    assert!(scheduled["state"]["scheduled"].is_object(), "{scheduled}");
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).config_epoch, Epoch(3), "waits for the delay");
+
+    drop(s);
+    // Codex finding on PR #113: a stop after the signers put epochs 2 and
+    // 3 in force but before the stack saved them leaves the genesis
+    // configuration in signer-trust.json; the signers still reopen with
+    // what they hold.
+    std::fs::write(install.state.join("signer-trust.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let s = Server::start(&install, false).await;
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await), held, "the signers reopen with what they put in force");
+    let view = s.ok("GET", "/v1/signer-trust", &reader, None).await;
+    assert_eq!(view["pending"].as_array().unwrap().iter().map(|p| p["proposal_id"].clone()).collect::<Vec<_>>(), vec![scheduled["proposal_id"].clone()]);
+    assert_eq!(s.ok("GET", "/v1/signer-trust/proposals", &reader, None).await.as_array().unwrap().len(), 3);
+    let store = oic_signer::FileTrustChangeStore::new(install.state.join("trust-changes-0.cbor"));
+    let kept = oic_signer::TrustChangeStore::load(&store).unwrap();
+    assert_eq!(kept.len(), 1, "the signer keeps the scheduled change across the restart");
+    assert_eq!(kept[0].outcome.epoch, Epoch(4));
+    // The signers reopen with the enrollment they put in force, which the
+    // stack keeps beside the configuration.
+    let held: MaterialEnrollment = serde_json::from_slice(&std::fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(held.enrollment_epoch, Epoch(1));
+
+    // CodeRabbit finding on PR #113: snapshots ahead of what a signer holds
+    // (another signer took the scheduled configuration and a newer
+    // enrollment, under a delay this one still waits out) do not block its
+    // restart: it reopens with the older ones it holds.
+    drop(s);
+    let enrolled = held;
+    let mut ahead: oic_signer::SignerTrustConfig = serde_json::from_value(scheduled["change"]["signer_trust"]["config"].clone()).unwrap();
+    ahead.administrative_signatures = serde_json::from_value(scheduled["signatures"].clone()).unwrap();
+    std::fs::write(install.state.join("signer-trust.json"), serde_json::to_vec(&ahead).unwrap()).unwrap();
+    let keys: Value = serde_json::from_slice(&std::fs::read(install.state.join("development-admin-keys.json")).unwrap()).unwrap();
+    let admins: Vec<(CredentialId, SigningKey)> = serde_json::from_value::<Vec<(CredentialId, [u8; 32])>>(keys["admins"].clone())
+        .unwrap()
+        .into_iter()
+        .map(|(id, seed)| (id, SigningKey::from_bytes(&seed)))
+        .collect();
+    let mut newer = enrolled.clone();
+    newer.enrollment_epoch = Epoch(2);
+    let newer = oic_policy_kernel::sign_material_enrollment(newer, &admins).unwrap();
+    std::fs::write(install.state.join("signer-enrollment.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+    let s = Server::start(&install, false).await;
+    assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).config_epoch, Epoch(3), "the signers reopen with the configuration they hold");
+    let reopened: MaterialEnrollment = serde_json::from_slice(&std::fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(reopened, enrolled, "and the enrollment they hold, saved again");
+}
+
+/// Codex finding on PR #113: when proposal B supersedes scheduled proposal
+/// A in the API and the process stops before B reaches the signers, their
+/// stores still hold A. After both are due, a restart must put B in force
+/// on the signers, never A.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop superseded_schedule`
+#[tokio::test]
+async fn superseded_schedule_never_reaches_the_signers_after_a_restart() {
+    let install = Installation::new();
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let s = Server::start(&install, false).await;
+    let in_force = |catalog: &Value| serde_json::from_value::<oic_signer::SignerTrustConfig>(catalog["signer_trust_config"].clone()).unwrap();
+    async fn adopt(s: &Server, admin: &str, config: &oic_signer::SignerTrustConfig) -> Value {
+        let proposal = s.ok("POST", "/v1/signer-trust/proposals", admin, Some(serde_json::to_value(config).unwrap())).await;
+        let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-2"}))).await
+    }
+    // A must still be scheduled when B reaches its quorum; on a loaded
+    // machine proposing and approving B took more than 2 seconds, A went in
+    // force first and B was refused as stale.
+    const DELAY: u64 = 10;
+    let mut slower = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).successor().unwrap();
+    slower.privilege_expansion_delay_seconds = DELAY;
+    assert!(adopt(&s, &admin, &slower).await["state"]["active"].is_object(), "a longer delay narrows");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    let with_approver = |id: &str, seed: u8| {
+        let mut c = held.successor().unwrap();
+        c.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked(id),
+            person_id: CredentialId::unchecked(id),
+            verifying_key: SigningKey::from_bytes(&[seed; 32]).verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        });
+        c
+    };
+    assert!(adopt(&s, &admin, &with_approver("approver-a", 6)).await["state"]["scheduled"].is_object());
+    let stores: Vec<PathBuf> = (0..8).map(|i| install.state.join(format!("trust-changes-{i}.cbor"))).filter(|p| p.exists()).collect();
+    assert!(!stores.is_empty());
+    let before_b: Vec<Vec<u8>> = stores.iter().map(|p| fs::read(p).unwrap()).collect();
+    assert!(adopt(&s, &admin, &with_approver("approver-b", 7)).await["state"]["scheduled"].is_object());
+    drop(s);
+    // The stop came before B reached the signers: their stores hold A.
+    for (p, bytes) in stores.iter().zip(&before_b) {
+        fs::write(p, bytes).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(DELAY + 1)).await;
+
+    let s = Server::start(&install, false).await;
+    let names = |c: &oic_signer::SignerTrustConfig| c.governance.approvers.iter().map(|a| a.credential_id.to_string()).collect::<Vec<_>>();
+    let now = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert!(!names(&now).contains(&"approver-a".to_string()), "the API rejected A: {:?}", names(&now));
+    // B now waits its delay on the signers' own clock, then goes in force.
+    tokio::time::sleep(Duration::from_secs(DELAY + 1)).await;
+    s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    let now = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(now.config_epoch, Epoch(held.config_epoch.0 + 1));
+    assert!(names(&now).contains(&"approver-b".to_string()) && !names(&now).contains(&"approver-a".to_string()), "{:?}", names(&now));
+}
+
 async fn assert_open_rejected(install: &Installation) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
         .arg("start")
@@ -1026,6 +1176,35 @@ fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
     }
     let err = open().err().expect("a rolled-back signer ledger must not open");
     assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
+}
+
+/// CodeRabbit findings on PR #113: an install provisioned before signer
+/// governance (its signers bound that configuration's hash) refuses to open
+/// with a recovery instruction, and a malformed configuration is refused
+/// rather than replaced by a new genesis.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop earlier_trust_config`
+#[test]
+fn earlier_trust_config_refuses_to_open_and_malformed_is_invalid() {
+    let install = Installation::new();
+    let open = || oic_service_local_stack::Stack::open(&install.state, false, false);
+    drop(open().unwrap());
+    let path = install.state.join("provisioned.json");
+    // provisioned.json is sealed at rest under the install's storage key.
+    let key = oic_at_rest::AtRestKey::load(install.state.join("storage.key")).unwrap();
+    const PURPOSE: &str = "OIC/AT_REST/local-provisioned/v1";
+    let provisioned: Value = serde_json::from_slice(&oic_at_rest::open(&key, PURPOSE, &fs::read(&path).unwrap()).unwrap()).unwrap();
+    let write = |v: &Value| fs::write(&path, oic_at_rest::seal(&key, PURPOSE, &serde_json::to_vec(v).unwrap()).unwrap()).unwrap();
+    let mut earlier = provisioned.clone();
+    earlier["trust_config"].as_object_mut().unwrap().remove("governance");
+    write(&earlier);
+    let err = open().err().expect("an install from before signer governance must not open");
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
+    assert!(err.detail.contains("bootstrap.sh"), "{}", err.detail);
+    let mut malformed = provisioned;
+    malformed["trust_config"] = json!(false);
+    write(&malformed);
+    let err = open().err().expect("a malformed configuration must not open");
+    assert!(err.detail.contains("trust_config"), "{}", err.detail);
 }
 
 /// Opening a state directory without provisioned.json gives advice that
@@ -1266,18 +1445,25 @@ fn device_verifier(install: &Installation, catalog: &Value, enrollment: &Materia
         .iter()
         .map(|v| (serde_json::from_value(v["credential_id"].clone()).unwrap(), key(v["public_key_hex"].as_str().unwrap())))
         .collect();
+    let trust_config: oic_signer::SignerTrustConfig = serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap();
+    // The catalog's signed governance must be the one handed off out of band.
+    assert_eq!(
+        trust_config.governance,
+        oic_signer::SignerGovernance {
+            admin_keys,
+            admin_quorum: 2,
+            authority_key_id: KeyId::unchecked("local-d1-authority"),
+            authority_pubkey: key(catalog["authority_verifying_key"].as_str().unwrap()),
+            approvers: vec![oic_approval_verifier::ApproverCredential {
+                credential_id: CredentialId::unchecked("independent-approver"),
+                person_id: CredentialId::unchecked("independent-approver"),
+                verifying_key: install.key.verifying_key().into(),
+                role: ApprovalRole::TreasuryApprover,
+            }],
+        }
+    );
     let roots = oic_signer::TrustRoots {
-        authority_key_id: KeyId::unchecked("local-d1-authority"),
-        authority_pubkey: key(catalog["authority_verifying_key"].as_str().unwrap()),
-        admin_keys,
-        admin_quorum: 2,
-        approvers: vec![oic_approval_verifier::ApproverCredential {
-            credential_id: CredentialId::unchecked("independent-approver"),
-            person_id: CredentialId::unchecked("independent-approver"),
-            verifying_key: install.key.verifying_key().into(),
-            role: ApprovalRole::TreasuryApprover,
-        }],
-        trust_config: serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap(),
+        trust_config,
         enrolled_materials: Some(enrollment.clone()),
         max_clock_skew_seconds: 30,
     };
@@ -1412,6 +1598,7 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     use oic_service_api::{EnrolledUser, PasskeyRegistration, UserNetwork};
     let install = Installation::new();
     let s = Server::start(&install, false).await;
+    let first_enrollment = fs::read(install.state.join("signer-enrollment.json")).unwrap();
     // Every user step below runs with the console's bearer only.
     let console = install.token("console");
     let handoff: Value = serde_json::from_slice(&fs::read(install.handoff.join("console.json")).unwrap()).unwrap();
@@ -1439,7 +1626,8 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let path = format!("/local/v1/users/{root}/wallet");
     assert_eq!(s.call("POST", &path, &install.token("reader"), None).await.0, StatusCode::FORBIDDEN);
     let reply = s.ok("POST", &path, &console, None).await;
-    assert_eq!(reply.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["material_enrollment", "wallet"]);
+    assert_eq!(reply.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["material_enrollment", "signers_activate_at", "wallet"]);
+    assert_eq!(reply["signers_activate_at"], Value::Null, "the install's signers set no expansion delay, so they hold it in force");
     let wallet: ChainWallet = serde_json::from_value(reply["wallet"].clone()).unwrap();
     let enrollment: MaterialEnrollment = serde_json::from_value(reply["material_enrollment"].clone()).unwrap();
     let key = enrolled.key.clone();
@@ -1503,8 +1691,11 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     let settled = s.control(&install, "solana", "user-pay-1-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 1_234_567);
 
-    // After a restart every signer reloads the user key and the enrollment.
+    // After a restart every signer reloads the user key and the enrollment,
+    // even after a stop before the stack saved the enrollment the signers
+    // put in force (Codex finding on PR #113): the saved one is the first.
     drop(s);
+    fs::write(install.state.join("signer-enrollment.json"), first_enrollment).unwrap();
     let s = Server::start(&install, false).await;
     let live: EnrolledUser = serde_json::from_value(s.ok("GET", &format!("/v1/users/{root}"), &install.token("reader"), None).await).unwrap();
     assert_eq!(live.view.address_key, enrolled.view.address_key);
@@ -1513,6 +1704,112 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     s.control(&install, "solana", "user-pay-2-final", "advance", None).await;
     let settled = s.control(&install, "solana", "user-pay-2-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 2 * 1_234_567);
+}
+
+/// CodeRabbit finding on PR #113: when the development admins still make up
+/// the D1 quorum but not the signer quorum (an outside administrator now
+/// holds the signer roster with local-admin-3), the wallet route refuses
+/// before the wallet goes active, so no active wallet is left without
+/// deposit monitoring.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet_refused`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn super_wallet_refused_by_the_signer_quorum_leaves_no_active_wallet() {
+    use oic_service_api::EnrolledUser;
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
+    let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
+    let root = user_root();
+    let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
+    let _: EnrolledUser =
+        serde_json::from_value(s.ok("POST", "/v1/users", &console, Some(json!({ "network_key_id": network.key_id, "registration": registration }))).await).unwrap();
+
+    let outsider = (CredentialId::unchecked("outside-admin"), SigningKey::from_bytes(&[11; 32]));
+    let approve = |proposal: Value, local: &'static [&'static str], outside: bool| {
+        let (s, admin, outsider) = (&s, admin.clone(), outsider.clone());
+        async move {
+            let id = proposal["proposal_id"].as_str().unwrap().to_string();
+            let mut last = proposal.clone();
+            // The outside administrator signs first: the local ones may
+            // already make up a quorum.
+            if outside {
+                let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+                let signature = CredentialSignature {
+                    credential_id: outsider.0.clone(),
+                    signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(ed25519_dalek::Signer::sign(&outsider.1, &hash.0).to_bytes().to_vec()) },
+                };
+                last = s.ok("POST", &format!("/v1/configuration-proposals/{id}/approvals"), &admin, Some(serde_json::to_value(signature).unwrap())).await;
+            }
+            for c in local {
+                last = s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": c }))).await;
+            }
+            assert!(last["state"]["active"].is_object(), "{last}");
+        }
+    };
+    let in_force = || async { serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap() };
+    // The outside administrator joins the signer roster.
+    let mut joined = in_force().await.successor().unwrap();
+    joined.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, &["local-admin-1", "local-admin-2"], false).await;
+    // It signs the enrollment and the policy with local-admin-3 (and
+    // local-admin-1 for the D1 quorum), so it and local-admin-3 alone can
+    // make up the signer roster.
+    let resign = s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({ "min_signatures": 3 }))).await;
+    approve(resign, &["local-admin-1", "local-admin-3"], true).await;
+    let mut policy = s.ok("GET", "/local/v1/catalog", &reader, None).await["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, &["local-admin-1", "local-admin-3"], true).await;
+    let mut narrowed = in_force().await.successor().unwrap();
+    narrowed.governance.admin_keys.retain(|(id, _)| id.as_str() == "local-admin-3" || *id == outsider.0);
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&narrowed).unwrap())).await, &["local-admin-3"], true).await;
+    assert_eq!(in_force().await.governance.admin_keys.len(), 2);
+
+    let (status, body) = s.call("POST", &format!("/local/v1/users/{root}/wallet"), &console, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let wallet = format!("/v1/wallets/sw-user-wallet-{}", root.to_hex());
+    let (status, body) = s.call("GET", &wallet, &reader, None).await;
+    assert!(status == StatusCode::NOT_FOUND || body["active"] == json!(false), "the refusal left the wallet active: {body}");
+}
+
+/// CodeRabbit findings on PR #113: under a signer privilege expansion
+/// delay the wallet route reports when the signers put the wider
+/// enrollment in force (deposits are monitored meanwhile), and a repeat
+/// after a call that stopped before `material-enrollment.json` took the
+/// enrollment finishes that write.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet_scheduled`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn super_wallet_scheduled_by_the_signers_reports_when_and_a_repeat_finishes() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let mut slower = serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap().successor().unwrap();
+    slower.privilege_expansion_delay_seconds = 3_600;
+    let proposal = s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&slower).unwrap())).await;
+    let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+    s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+    assert!(s.ok("POST", &approve, &admin, Some(json!({"credential_id": "local-admin-2"}))).await["state"]["active"].is_object(), "a longer delay narrows");
+
+    let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
+    let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
+    let root = user_root();
+    let registration = user_share().register(&root, &mut rand::rngs::OsRng).unwrap();
+    s.ok("POST", "/v1/users", &console, Some(json!({ "network_key_id": network.key_id, "registration": registration }))).await;
+    let file = install.state.join("material-enrollment.json");
+    let before = fs::read(&file).unwrap();
+
+    let started = SystemClock.now().0;
+    let path = format!("/local/v1/users/{root}/wallet");
+    let reply = s.ok("POST", &path, &console, None).await;
+    assert_eq!(reply["wallet"]["active"], json!(true), "{reply}");
+    let at = reply["signers_activate_at"].as_u64().expect("the signers scheduled the wider enrollment");
+    assert!((started + 3_600..=SystemClock.now().0 + 3_600).contains(&at), "{at}");
+    // A stop after the API store took the enrollment, before the file did.
+    fs::write(&file, &before).unwrap();
+    assert_eq!(s.ok("POST", &path, &console, None).await, reply, "the repeat reports the same schedule");
+    let filed: MaterialEnrollment = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&filed).unwrap(), reply["material_enrollment"], "the repeat finishes the file write");
 }
 
 #[tokio::test]
@@ -1706,4 +2003,67 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     s.ok("POST", &resume, &operator, reason).await;
     let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/below-threshold/submit", &console, None).await).unwrap();
     verify_native(&signed, "solana");
+}
+
+/// Codex finding on PR #113: a stop after saving a higher-quorum signer
+/// trust configuration but before saving the re-signed enrollment it needs
+/// leaves `signer-enrollment.json` with an enrollment that lacks the new
+/// quorum. The signers still reopen with the pair they hold, taken from
+/// the recorded hand-offs.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop mixed_checkpoint`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_checkpoint_reopens_with_the_enrollment_the_signers_hold() {
+    let install = Installation::new();
+    let first_enrollment = fs::read(install.state.join("signer-enrollment.json")).unwrap();
+    let s = Server::start(&install, false).await;
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let outsider = (CredentialId::unchecked("outside-admin"), SigningKey::from_bytes(&[12; 32]));
+    let approve = |proposal: Value, outside: bool| {
+        let (s, admin, outsider) = (&s, admin.clone(), outsider.clone());
+        async move {
+            let id = proposal["proposal_id"].as_str().unwrap().to_string();
+            let mut last = proposal.clone();
+            // The outside administrator first: the local ones may already
+            // make up the authority's quorum.
+            if outside {
+                let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+                let signature = CredentialSignature {
+                    credential_id: outsider.0.clone(),
+                    signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(ed25519_dalek::Signer::sign(&outsider.1, &hash.0).to_bytes().to_vec()) },
+                };
+                last = s.ok("POST", &format!("/v1/configuration-proposals/{id}/approvals"), &admin, Some(serde_json::to_value(signature).unwrap())).await;
+            }
+            for c in ["local-admin-1", "local-admin-2"] {
+                last = s.ok("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({ "credential_id": c }))).await;
+            }
+            assert!(last["state"]["active"].is_object(), "{last}");
+        }
+    };
+    let in_force = || async { serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap() };
+    // A fourth signer administrator, so the policy and the enrollment can
+    // carry three signer signatures, then a quorum of three.
+    let mut joined = in_force().await.successor().unwrap();
+    joined.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, false).await;
+    let mut policy = s.ok("GET", "/local/v1/catalog", &reader, None).await["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    approve(s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await, true).await;
+    approve(s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({ "min_signatures": 3 }))).await, true).await;
+    let mut higher = in_force().await.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    approve(s.ok("POST", "/v1/signer-trust/proposals", &admin, Some(serde_json::to_value(&higher).unwrap())).await, true).await;
+    let held = in_force().await;
+    assert_eq!(held.governance.admin_quorum, 3);
+    let resigned: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(resigned.enrollment_epoch, Epoch(2));
+
+    drop(s);
+    // The stop: the configuration was saved, the enrollment it needs was not.
+    fs::write(install.state.join("signer-enrollment.json"), &first_enrollment).unwrap();
+    let s = Server::start(&install, false).await;
+    let reopened = serde_json::from_value::<oic_signer::SignerTrustConfig>(s.ok("GET", "/v1/signer-trust", &reader, None).await["current"].clone()).unwrap();
+    assert_eq!(reopened, held, "the signers reopen with the configuration they hold");
+    let saved: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(saved, resigned, "and the enrollment they hold, saved again");
 }

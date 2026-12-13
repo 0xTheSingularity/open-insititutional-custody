@@ -170,15 +170,57 @@ impl LocalUsers {
     /// API store's, which an activated asset proposal also advances): the
     /// development admins sign it one epoch higher, the API store and
     /// [`ENROLLMENT_FILE`] keep it, and every signer takes it. Returns the
-    /// enrollment in force. `Conflict` when an asset proposal moved it at
-    /// the same moment; repeat the call.
-    fn enroll(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<MaterialEnrollment> {
+    /// enrollment in force in the API and, when a signer's privilege
+    /// expansion delay scheduled it, the latest time a signer puts it in
+    /// force (`None` once every signer holds it). A repeat after a partial
+    /// earlier call finishes the file write and the signer hand-off.
+    /// `Conflict` when an asset proposal moved it at the same moment; repeat
+    /// the call. `InvalidSignature`, with nothing stored, when the
+    /// development admins do not make up the quorum of the signer governance
+    /// in force or scheduled.
+    fn enroll(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<(MaterialEnrollment, Option<UnixSeconds>)> {
         let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
+        self.catch_up(&mut current)?;
+        let Some(next) = self.signed_next(&current, keys, wallets)? else {
+            // The store may hold it from an earlier call that stopped before
+            // the file or the signers took it.
+            let pending = self.hand_off(&current)?;
+            return Ok((current.clone(), pending));
+        };
+        // The checked write refuses, before anything is stored, an
+        // enrollment the signer quorums in force or scheduled lack.
+        self.store.advance_signed_material_enrollment(&next)?;
+        let pending = self.hand_off(&next)?;
+        *current = next.clone();
+        Ok((next, pending))
+    }
+
+    /// `InvalidSignature` when the development admins could not sign the
+    /// enrollment that adds `keys` and `wallets` with the signer quorums in
+    /// force or scheduled; stores nothing.
+    fn check_enrollable(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<()> {
+        let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
+        self.catch_up(&mut current)?;
+        match self.signed_next(&current, keys, wallets)? {
+            Some(next) => self.store.check_signer_quorums(&next),
+            None => Ok(()),
+        }
+    }
+
+    /// Move `current` up to the API store's enrollment when that is newer.
+    fn catch_up(&self, current: &mut MaterialEnrollment) -> OicResult<()> {
         if let Some(stored) = self.store.material_enrollment()? {
             if stored.enrollment_epoch > current.enrollment_epoch {
                 *current = stored;
             }
         }
+        Ok(())
+    }
+
+    /// `current` with `keys` and `wallets` added, one epoch higher and
+    /// signed by every development admin (the signers count those in their
+    /// governance); `None` when `current` holds them all.
+    fn signed_next(&self, current: &MaterialEnrollment, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<Option<MaterialEnrollment>> {
         let mut next = current.clone();
         for k in keys {
             next.keys.insert(oic_policy_kernel::key_descriptor_hash(k)?);
@@ -187,25 +229,40 @@ impl LocalUsers {
             next.wallets.insert(oic_policy_kernel::chain_wallet_hash(w)?);
         }
         if next.keys == current.keys && next.wallets == current.wallets {
-            return Ok(current.clone());
+            return Ok(None);
         }
         let admins = self.admins.as_ref().ok_or_else(|| {
             OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to sign for super wallet users")
         })?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
-        next.administrative_signatures = admins.quorum_sign(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
-        if self.store.advance_material_enrollment(&next)? != next {
-            return Err(OicError::new(ErrorCode::Conflict, "the material enrollment moved while this one was signed; repeat the request"));
+        next.administrative_signatures = admins.sign_all(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
+        Ok(Some(next))
+    }
+
+    /// Keep `enrollment`, already stored in the API, in [`ENROLLMENT_FILE`]
+    /// and hand it to every signer holding an older one. Repeats are
+    /// harmless: a signer reports the outcome it already holds. Returns the
+    /// latest time a signer's privilege expansion delay puts it in force,
+    /// `None` when every signer holds it in force.
+    fn hand_off(&self, enrollment: &MaterialEnrollment) -> OicResult<Option<UnixSeconds>> {
+        let path = self.state.join(ENROLLMENT_FILE);
+        let filed: Option<MaterialEnrollment> = if path.exists() { Some(read(&path)?) } else { None };
+        if filed.as_ref() != Some(enrollment) {
+            replace(&path, enrollment)?;
         }
-        replace(&self.state.join(ENROLLMENT_FILE), &next)?;
-        // The install's trust sets no expansion delay, so each signer puts
-        // the wider enrollment in force at once.
+        let behind = |s: &Signer| s.material_enrollment().is_none_or(|held| held.enrollment_epoch < enrollment.enrollment_epoch);
+        if self.signers.iter().any(|s| behind(s)) {
+            crate::record_enrollment_handoff(&self.state, enrollment)?;
+        }
         let now = oic_authorization_state::Clock::now(&oic_authorization_state::SystemClock);
-        for signer in &self.signers {
-            signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(next.clone()), now)?;
+        let mut pending = None;
+        for signer in self.signers.iter().filter(|s| behind(s)) {
+            let outcome = signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(enrollment.clone()), now)?;
+            if let oic_signer::TrustChangeState::Scheduled { activates_at } = outcome.state {
+                pending = pending.max(Some(activates_at));
+            }
         }
-        *current = next.clone();
-        Ok(next)
+        Ok(pending)
     }
 
     /// The user key descriptor every validator loaded for `root`.
@@ -287,14 +344,18 @@ impl UserRegistry for LocalUsers {
 }
 
 /// Reply of `POST /local/v1/users/{root}/wallet`: the user's active
-/// Solana wallet at `X_u` and the material enrollment every signer now
-/// holds (a device's envelope verifier needs it).
+/// Solana wallet at `X_u`, the material enrollment in force in the API (a
+/// device's envelope verifier needs it), and `signers_activate_at`: `null`
+/// when every signer holds that enrollment in force, otherwise the time
+/// the signers' privilege expansion delay puts it in force; until then the
+/// signers refuse envelopes from the wallet, while deposits are monitored.
 ///
 /// Verify: `cargo test -p oic-service-local-stack --test money_loop super_wallet`
 #[derive(serde::Serialize)]
 pub(crate) struct UserWallet {
     wallet: ChainWallet,
     material_enrollment: MaterialEnrollment,
+    signers_activate_at: Option<UnixSeconds>,
 }
 
 /// The wallet id of `root`'s Solana wallet: `sw-user-wallet-<root hex>`.
@@ -329,6 +390,12 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
         address_display,
         active: false,
     };
+    // Refuse before the wallet goes active in the API when the development
+    // admins lack a signer quorum, so a refusal leaves no active wallet
+    // without deposit monitoring. Should signer governance change between
+    // this check and the enrollment, the wallet stays active and a repeat
+    // finishes the enrollment and the monitoring once the admins sign.
+    s.users.check_enrollable(std::slice::from_ref(&key), std::slice::from_ref(&wallet))?;
     let proposal = s.api.enroll_wallet(&admin, &wallet.vault_id, wallet.clone(), key.clone())?;
     for signature in keys.quorum_sign(&proposal.signed_hash)? {
         s.api.approve_configuration(&admin, &proposal.proposal_id, signature)?;
@@ -337,12 +404,12 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
     if !wallet.active {
         return Err(OicError::policy_denied("the wallet enrollment is scheduled by the policy's privilege expansion delay; call again once it activates"));
     }
-    let material_enrollment = s.users.enroll(&[key], std::slice::from_ref(&wallet))?;
+    let (material_enrollment, signers_activate_at) = s.users.enroll(&[key], std::slice::from_ref(&wallet))?;
     // The reconciler watches the address for the network's native coin, so
     // funding it shows in the journal and in reconciliation checkpoints.
     let native: Vec<Asset> = s.provisioned.assets.iter().filter(|a| a.network_id == wallet.network_id && a.asset == AssetKind::Native).cloned().collect();
     s.monitor(&wallet, &native)?;
-    Ok(UserWallet { wallet, material_enrollment })
+    Ok(UserWallet { wallet, material_enrollment, signers_activate_at })
 }
 
 /// `POST /local/v1/users/{root}/wallet` (`manage_users` or `administer` on
@@ -350,8 +417,10 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
 /// in vault `operating` (id `sw-user-wallet-<root hex>`), approve the
 /// configuration proposal with both development admins, and add the user
 /// key and the wallet to the material enrollment of every running signer.
-/// Replies `{wallet, material_enrollment}`; calling it again returns the
-/// same wallet. 401 without a valid bearer, 403 without the scope, 404 for
+/// Replies `{wallet, material_enrollment, signers_activate_at}` (see
+/// [`UserWallet`]); calling it again returns the same wallet and finishes
+/// an enrollment an earlier call left half done. 403 when the development
+/// admins lack the signer quorum, before the wallet goes active. 401 without a valid bearer, 403 without the scope, 404 for
 /// a user the validators do not hold, 409 for an install without
 /// `development-admin-keys.json` or a scheduled (not yet active) wallet.
 ///

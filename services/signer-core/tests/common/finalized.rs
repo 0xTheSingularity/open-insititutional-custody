@@ -79,14 +79,20 @@ impl Contract {
         let signer = Signer::open(
             signer::identity(&signer::pid(index as u8 + 1)),
             TrustRoots {
-                // D2 disables D1 entrypoints; this unused public field does
-                // not require creating any D1 receipt signing key.
-                authority_key_id: fixture.executor.authority.authority_key_id.clone(),
-                authority_pubkey: admins[0].1,
-                admin_keys: admins,
-                admin_quorum: 2,
-                approvers: vec![],
-                trust_config: common::registry_trust_config(&fixture.executor.registry, &fixture.executor.adapters, &fixture.profile),
+                trust_config: common::registry_trust_config(
+                    &fixture.executor.registry,
+                    &fixture.executor.adapters,
+                    &fixture.profile,
+                    oic_signer::SignerGovernance {
+                        // D2 disables D1 entrypoints; this unused public field
+                        // does not require creating any D1 receipt signing key.
+                        authority_key_id: fixture.executor.authority.authority_key_id.clone(),
+                        authority_pubkey: admins[0].1,
+                        admin_keys: admins,
+                        admin_quorum: 2,
+                        approvers: vec![],
+                    },
+                ),
                 // The signer pins the same records the replica's registry pins.
                 enrolled_materials: Some(common::registry_enrollment(&fixture.executor.registry)),
                 max_clock_skew_seconds: 30,
