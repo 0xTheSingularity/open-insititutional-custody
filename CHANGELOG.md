@@ -20,7 +20,22 @@ includes one candidate. A replacement whose evidence went stale is rebuilt
 at the next revision on the next call. Cancel after a signature is a
 recorded request (`ISSUANCE_UNCERTAIN`), never a guarantee; it moves the
 record to `cancelled`, so a replacement being submitted at that moment is
-not signed. An active same-nonce EVM cancel transaction is not built yet.
+not signed.
+
+**Same-nonce EVM cancellation (RFC 0001 §12.2; not audited).**
+`POST /v1/intents/{id}/cancellation` records a cancel request and builds the
+next revision as a 0-value, data-free self-transfer at the signed nonce with
+both fees raised at least 10%. Adapters decode it as
+`DecodedOperation::Cancellation` and verify it only against the new
+`AuthorizationTarget::Cancellation`; the policy kernel, signers and the
+approval client accept only exact grants for it, and the approval display
+shows `operation_kind: cancellation` with a warning. Submit sends it with
+`Broadcaster::submit_cancellation`. When the chain finalizes it the family
+settles as `DEFINITIVELY_INVALIDATED`, the transfer's asset reservation is
+released and only the fee is charged; if the transfer lands first it settles
+as usual. Other chains and the Arbitrum fee model answer
+`UNSUPPORTED_CAPABILITY`. The EVM verifier build id changed
+(`...-allowances-cancel-v4`), so golden vector hashes changed.
 
 **Cosmos exit transactions (`oic-adapter-cosmos`, module `exit`; not
 audited).** `ExitGrant` builds the pre-signed exit of a super wallet: an

@@ -468,6 +468,25 @@ fn own_finalized_grant_for_a_different_preview_stays_refused() {
     assert_eq!(error.code, ErrorCode::PolicyDenied);
 }
 
+/// RFC 0001 §9.4: a replacement or cancellation is a new candidate, so the
+/// credential's grant for an earlier revision does not block approving it.
+#[test]
+fn own_grant_for_an_earlier_revision_does_not_block_a_replacement() {
+    let mut scenario = Scenario::new(Chain::Solana);
+    let mut client = scenario.client();
+    let now = d2::now();
+    let mut body = grant_body(&scenario, "grant-earlier-revision", &credential(), Hash32([5; 32]));
+    body.scope = GrantScope::ExactCandidate { candidate_id: CandidateId::unchecked("cand-earlier"), candidate_revision: 0, preview_hash: Hash32([5; 32]) };
+    let assertion = Assertion::new(oic_policy_kernel::grant_signing_hash(&body).unwrap(), ORIGIN, "localhost", 5, "webauthn.get");
+    let grant = ApprovalGrant {
+        body,
+        signature: SignatureBytes { scheme: SchemeId::WebAuthnEs256, bytes: oic_webauthn::encode_assertion(assertion.raw()).unwrap().into() },
+    };
+    let entry = scenario.order(&[approve(&scenario, grant)]).unwrap();
+    client.apply(&entry, now).unwrap();
+    client.prepare(scenario.fixture.built.package.clone(), credential_id(), Hash32([7; 32]), now).unwrap();
+}
+
 #[test]
 fn prepared_card_reports_intent_hash_and_evidence_age_from_verified_bytes() {
     for chain in [Chain::Evm, Chain::Solana] {

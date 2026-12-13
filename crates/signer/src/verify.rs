@@ -378,12 +378,6 @@ pub(crate) fn derive(
     let d = &m.destination;
     verify_destination_admin_signatures(d, &roots.admin_keys, roots.admin_quorum)?;
     ensure(destination_hash(d)? == b.destination_hash, scope("destination does not hash to the envelope destination_hash"))?;
-    // An admin-signed but superseded destination version is not in the
-    // current enrollment, so it is no longer signable.
-    ensure(
-        roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
-        scope("envelope destination_hash is not a currently enrolled destination version"),
-    )?;
     ensure(d.network_id == w.network_id, scope("destination is registered on a different network than the wallet"))?;
 
     // ---- 5. Grants ---------------------------------------------------------
@@ -408,10 +402,27 @@ pub(crate) fn derive(
             GrantScope::ExactCandidate { .. } => None,
         })
         .collect();
-    let bounded = !b.approval_grants.is_empty()
+    let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
+    // The target follows from the native bytes, never from a label the
+    // coordinator supplies: bytes that decode to a cancellation are verified
+    // only as a cancellation of this intent (RFC 0001 §9.4), and the kernel
+    // then accepts only exact grants over their preview.
+    let cancellation = adapter.decode_candidate(cand, &vctx)?.is_cancellation();
+    // An admin-signed but superseded destination version is not in the
+    // current enrollment, so no payment to it is signable. A cancellation
+    // pays no one, so it keeps the intent's historical (still admin-signed
+    // and hash-bound) destination.
+    ensure(
+        cancellation || roots.enrolled_materials.as_ref().is_some_and(|e| e.destinations.contains(&b.destination_hash)),
+        scope("envelope destination_hash is not a currently enrolled destination version"),
+    )?;
+    let bounded = !cancellation
+        && !b.approval_grants.is_empty()
         && templates.len() == b.approval_grants.len()
         && it.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer;
-    let target = if bounded {
+    let target = if cancellation {
+        AuthorizationTarget::Cancellation(it)
+    } else if bounded {
         let first = templates[0];
         ensure(templates.iter().all(|t| *t == first), scope("bounded grants carry different templates"))?;
         ensure(
@@ -428,7 +439,6 @@ pub(crate) fn derive(
         &m.destination.destination_id == destination_id && m.destination.version == *destination_version,
         scope("destination id/version differs from the intent"),
     )?;
-    let vctx = VerifyContext { profile, wallet: w, key: &m.key, asset: &m.asset, destination: &m.destination, evidence: &m.evidence };
     let verified = adapter.verify_candidate(cand, &target, &vctx)?;
     ensure(
         decoded_operation_hash(&verified.decoded)? == verified.decoded_operation_hash,

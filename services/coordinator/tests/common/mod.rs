@@ -420,6 +420,7 @@ impl Chain {
             amount_base_units: Amount::ZERO,
             lookup_tables: vec![],
             replaced: vec![],
+            cancellation: false,
         }
     }
 

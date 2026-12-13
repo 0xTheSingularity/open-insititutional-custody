@@ -943,6 +943,9 @@ impl ChainAdapter for BitcoinAdapter {
             AuthorizationTarget::Template(_) => {
                 return Err(OicError::unsupported("bounded templates are not defined for Bitcoin; approve the exact candidate"))
             }
+            AuthorizationTarget::Cancellation(_) => {
+                return Err(OicError::unsupported("Bitcoin has no on-chain cancellation candidate"))
+            }
         };
         if intent.chain_profile_id != profile.chain_profile_id || candidate.intent_id != intent.intent_id {
             return Err(OicError::scope("candidate/intent/profile binding mismatch"));

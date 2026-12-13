@@ -161,7 +161,7 @@ export class OicClient {
     return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/submit`);
   }
 
-  /** `POST /v1/intents/{id}/cancel` (propose): cancel before dispatch; after signing it is only a request. */
+  /** `POST /v1/intents/{id}/cancel` (propose): cancel before dispatch; after signing it is only a request (see `buildCancellation`). */
   cancel(intentId: string): Promise<IntentRecord> {
     return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/cancel`);
   }
@@ -169,6 +169,11 @@ export class OicClient {
   /** `POST /v1/intents/{id}/replacement` (propose): build a higher-fee revision of a signed candidate; approve and submit it like the first. */
   replace(intentId: string): Promise<IntentRecord> {
     return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/replacement`);
+  }
+
+  /** `POST /v1/intents/{id}/cancellation` (propose): build a same-resource cancellation of a signed candidate (EVM: 0-value self-transfer at its nonce); approve it exactly and submit it. */
+  buildCancellation(intentId: string): Promise<IntentRecord> {
+    return this.request("POST", `/v1/intents/${OicClient.id(intentId)}/cancellation`);
   }
 
   // Approvals and pre-sign checks -------------------------------------------

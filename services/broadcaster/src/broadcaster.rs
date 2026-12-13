@@ -200,7 +200,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// a family already included or resolved, is added to `superseded`.
     /// `poll` then watches every candidate and `resolve_unknown` accounts
     /// for it, so a released bump is never left untracked. Broadcast it
-    /// with [`Self::rebroadcast`] (once), or let the original confirm.
+    /// with [`Self::rebroadcast`] (once), or let the original confirm. The
+    /// raw bytes carry no cancellation label, so after a cancel request
+    /// `rebroadcast` refuses an adopted cancellation: hand it over with
+    /// [`Self::submit_cancellation`], which labels it and sends it. Test:
+    /// `tests/evm.rs::recovered_cancellation_is_sent_by_submit_cancellation`.
     /// Adopting it again returns the record unchanged, so it is never
     /// broadcast twice. Refusals: `NotFound` when the authority lists no
     /// possibly issued candidate with that id and revision;
@@ -231,6 +235,7 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
             updated_at: now,
             superseded: vec![],
             cancel_requested_at: None,
+            cancellation_candidate_ids: vec![],
         };
         self.put(&mut rec)?;
         Ok(rec)
@@ -295,6 +300,35 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// quarantined family. Only a `VerifiedSignedTransaction` (checked by the
     /// adapter) can be submitted.
     pub fn submit(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &VerifiedSignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
+        self.submit_kind(family, candidate, signed, profile_id, false)
+    }
+
+    /// Broadcast a cancellation candidate of `family` (RFC 0001 §12.2): a
+    /// same-resource transaction that moves no asset (EVM: a 0-value
+    /// self-transfer at the replaced nonce, built by
+    /// `oic_service_builder::build_cancellation`). Once final it consumes
+    /// the resource, so the chain itself proves every other candidate of the
+    /// family invalid and the authority settles the family as
+    /// `DEFINITIVELY_INVALIDATED` with only the fee charged.
+    ///
+    /// How to use: call it instead of [`Self::submit`] with the signed
+    /// cancellation, which the caller knows is one because the adapter
+    /// decoded its bytes as `DecodedOperation::Cancellation` when it was
+    /// built, approved and signed. It records a cancel request as
+    /// [`Self::request_cancel`] does, so no transfer candidate is broadcast
+    /// again, and then broadcasts the cancellation like a replacement: the
+    /// earlier candidate moves to [`SubmissionRecord::superseded`] and stays
+    /// watched, because it may still win the race. Unlike the transfer, the
+    /// cancellation may be submitted again and rebroadcast after the
+    /// request, and a higher-revision cancellation may replace it. Refusals
+    /// are those of [`Self::submit`] apart from the cancel request. Test:
+    /// `cancellation_invalidates_the_transfer_and_charges_only_its_fee` in
+    /// `tests/evm.rs`.
+    pub fn submit_cancellation(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &VerifiedSignedTransaction, profile_id: &ChainProfileId) -> OicResult<SubmissionRecord> {
+        self.submit_kind(family, candidate, signed, profile_id, true)
+    }
+
+    fn submit_kind(&self, family: &OperationFamilyId, candidate: &Candidate, signed: &VerifiedSignedTransaction, profile_id: &ChainProfileId, cancellation: bool) -> OicResult<SubmissionRecord> {
         let signed = &signed.signed;
         Self::check_binding(candidate, signed, family, profile_id)?;
         let net = self.network(profile_id)?;
@@ -316,14 +350,17 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                     return Ok(existing);
                 }
                 // A retry of the same bytes is still a new broadcast: after
-                // request_cancel it is refused like rebroadcast.
-                if existing.cancel_requested_at.is_some() {
+                // request_cancel it is refused like rebroadcast, unless the
+                // bytes are the cancellation itself. `submit_cancellation`
+                // labels them here, which a cancellation adopted through
+                // `register_possibly_issued` (raw bytes, no label) needs.
+                if existing.cancel_requested_at.is_some() && !cancellation && !existing.current_is_cancellation() {
                     return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not broadcast again"));
                 }
                 existing
             }
             Some(mut existing) => {
-                Self::check_replacement(&existing, candidate)?;
+                Self::check_replacement(&existing, candidate, cancellation)?;
                 let replaced = SupersededCandidate {
                     candidate: std::mem::replace(&mut existing.candidate, candidate.clone()),
                     signed: std::mem::replace(&mut existing.signed, signed.clone()),
@@ -347,16 +384,23 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                 updated_at: now,
                 superseded: vec![],
                 cancel_requested_at: None,
+                cancellation_candidate_ids: vec![],
             },
         };
+        if cancellation {
+            rec.cancel_requested_at.get_or_insert(now);
+            if !rec.cancellation_candidate_ids.contains(&candidate.candidate_id) {
+                rec.cancellation_candidate_ids.push(candidate.candidate_id.clone());
+            }
+        }
         self.attempt(&mut rec, &net)?;
         Ok(rec)
     }
 
     /// Refuse to broadcast `candidate` in place of the current one of
     /// `existing` unless it is a proper replacement (see [`Self::submit`]).
-    fn check_replacement(existing: &SubmissionRecord, candidate: &Candidate) -> OicResult<()> {
-        if existing.cancel_requested_at.is_some() {
+    fn check_replacement(existing: &SubmissionRecord, candidate: &Candidate, cancellation: bool) -> OicResult<()> {
+        if existing.cancel_requested_at.is_some() && !cancellation {
             return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; no replacement is broadcast"));
         }
         if existing.lifecycle.terminal_released() || existing.last_inclusion.is_some() {
@@ -377,7 +421,8 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// (the first request's time; repeating returns the record unchanged)
     /// and from then on [`Self::rebroadcast`] and replacement submits are
     /// refused with `Conflict`, so the platform stops helping the transfer
-    /// land. Nothing on chain changes: the exposure stays reserved and
+    /// land; only a cancellation from [`Self::submit_cancellation`] is still
+    /// broadcast. Nothing on chain changes: the exposure stays reserved and
     /// `poll` / `resolve_unknown` still report what the chain does, which
     /// may be inclusion. `NotFound` when the family has no record. Test:
     /// `cancel_request_stops_rebroadcast_and_replacement_but_not_observation`
@@ -396,14 +441,16 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     /// Hand the recorded signed bytes to the chain again (the same bytes; no
     /// new signature can be created here). Used after a reorg dropped the
     /// transaction or after an unacknowledged attempt. Refused with
-    /// `Conflict` after [`Self::request_cancel`], `IssuanceUncertain` for a
+    /// `Conflict` after [`Self::request_cancel`] (unless the current
+    /// candidate is the cancellation from [`Self::submit_cancellation`]),
+    /// `IssuanceUncertain` for a
     /// quarantined family and `NotFound` without a record. Test:
     /// `tests/solana.rs::solana_fork_drops_then_rebroadcast_finalizes`.
     pub fn rebroadcast(&self, family: &OperationFamilyId) -> OicResult<SubmissionRecord> {
         let claim = self.family_claim(family);
         let _claimed = claim.lock();
         let mut rec = self.load(family)?;
-        if rec.cancel_requested_at.is_some() {
+        if rec.cancel_requested_at.is_some() && !rec.current_is_cancellation() {
             return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this family; the signed bytes are not rebroadcast"));
         }
         if rec.quarantined || self.authority.family(family)?.quarantined {

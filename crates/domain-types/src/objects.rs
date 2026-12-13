@@ -993,44 +993,74 @@ pub enum DecodedOperation {
         /// Adapter-specific verified detail, canonically encoded (e.g. decoded instruction list).
         native_detail: Bytes,
     },
+    /// A fee-only transaction that consumes the native resource of an
+    /// intent's earlier candidates and moves nothing (RFC 0001 §9.4, §12.2):
+    /// on EVM a zero-value, empty-calldata transaction from `sender` to
+    /// itself at the stuck nonce. Once it executes, no earlier candidate of
+    /// the operation family can. It is authorized only through the
+    /// cancellation target (`oic_adapter_api::AuthorizationTarget::Cancellation`),
+    /// never as a transfer.
+    Cancellation {
+        /// Network of the transaction.
+        network_id: NetworkId,
+        /// Sender address bytes; also the only account the transaction touches.
+        sender: Bytes,
+        /// Largest native fee the transaction can pay.
+        max_native_fee_base_units: Amount,
+        /// Adapter-specific verified detail, canonically encoded (EVM: the
+        /// nonce it consumes, fee fields, gas limit, signing digest).
+        native_detail: Bytes,
+    },
 }
 
+/// The asset a cancellation pays its fee in, for [`DecodedOperation::asset`].
+static NATIVE_ASSET: AssetKind = AssetKind::Native;
+
 impl DecodedOperation {
-    /// Recipient address bytes.
+    /// Recipient address bytes. A cancellation sends to its own sender.
     pub fn recipient(&self) -> &Bytes {
         match self {
             DecodedOperation::DirectTransfer { recipient, .. } => recipient,
+            DecodedOperation::Cancellation { sender, .. } => sender,
         }
     }
     /// Sender address bytes.
     pub fn sender(&self) -> &Bytes {
         match self {
-            DecodedOperation::DirectTransfer { sender, .. } => sender,
+            DecodedOperation::DirectTransfer { sender, .. } | DecodedOperation::Cancellation { sender, .. } => sender,
         }
     }
-    /// Amount moved, in the asset's base units.
+    /// Amount moved, in the asset's base units. Zero for a cancellation.
     pub fn amount(&self) -> Amount {
         match self {
             DecodedOperation::DirectTransfer { amount_base_units, .. } => *amount_base_units,
+            DecodedOperation::Cancellation { .. } => Amount::ZERO,
         }
     }
-    /// Chain-native asset identity.
+    /// Chain-native asset identity. A cancellation moves no asset and pays
+    /// its fee in the native coin, so it reports [`AssetKind::Native`].
     pub fn asset(&self) -> &AssetKind {
         match self {
             DecodedOperation::DirectTransfer { asset, .. } => asset,
+            DecodedOperation::Cancellation { .. } => &NATIVE_ASSET,
         }
     }
     /// Network of the operation.
     pub fn network_id(&self) -> &NetworkId {
         match self {
-            DecodedOperation::DirectTransfer { network_id, .. } => network_id,
+            DecodedOperation::DirectTransfer { network_id, .. } | DecodedOperation::Cancellation { network_id, .. } => network_id,
         }
     }
     /// Largest native fee the transaction can pay.
     pub fn max_native_fee(&self) -> Amount {
         match self {
-            DecodedOperation::DirectTransfer { max_native_fee_base_units, .. } => *max_native_fee_base_units,
+            DecodedOperation::DirectTransfer { max_native_fee_base_units, .. }
+            | DecodedOperation::Cancellation { max_native_fee_base_units, .. } => *max_native_fee_base_units,
         }
+    }
+    /// Whether this is a fee-only cancellation rather than a transfer.
+    pub fn is_cancellation(&self) -> bool {
+        matches!(self, DecodedOperation::Cancellation { .. })
     }
 }
 

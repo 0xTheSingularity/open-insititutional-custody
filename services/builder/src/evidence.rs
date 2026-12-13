@@ -78,6 +78,13 @@ pub struct EvidenceRequest {
     /// Other sources ignore it. Empty for a first candidate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<NativeResource>,
+    /// The evidence is for a same-resource cancellation (RFC 0001 §12.2),
+    /// not for the transfer: EVM sources estimate gas for the 0-value
+    /// self-transfer, so a transfer that would now revert (a paused token,
+    /// a blocked recipient) does not stop the cancellation being built.
+    /// Other sources ignore it. Absent in older requests.
+    #[serde(default)]
+    pub cancellation: bool,
 }
 
 /// A chain-state provider. Implementations package state in the item
@@ -155,8 +162,13 @@ impl EvidenceSource for EvmSimulatorEvidence {
             }
             other => return Err(OicError::unsupported(format!("asset kind {other:?} is not an EVM asset"))),
         }
-        let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
-        self.0.evidence(&q.gas_call(EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data }))
+        let gas = if req.cancellation {
+            EvmGasCall { from: sender, to: sender, value: 0, data: vec![] }
+        } else {
+            let call = oic_adapter_evm::transfer_call(&req.asset.asset, &recipient, req.amount_base_units.0)?;
+            EvmGasCall { from: sender, to: call.to, value: call.value, data: call.data }
+        };
+        self.0.evidence(&q.gas_call(gas))
     }
 }
 

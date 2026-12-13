@@ -182,16 +182,21 @@ pub(crate) fn record_check(
 /// Refuse an intent with a final failed check, or in a screened vault without
 /// a passing screening verdict for the current configuration. Called before
 /// an approval is recorded and before a reservation.
-pub(crate) fn require_checks(state: &AuthorityState, policy: &PolicyBundle, intent_id: &IntentId, vault_id: &VaultId) -> OicResult<()> {
+///
+/// With `screened` false the screening verdicts are not consulted, only a
+/// failed co-signer check refuses: for a cancellation, which pays no one
+/// and only keeps an earlier signed payment from moving (RFC 0001 §12.2).
+pub(crate) fn require_checks(state: &AuthorityState, policy: &PolicyBundle, intent_id: &IntentId, vault_id: &VaultId, screened: bool) -> OicResult<()> {
     let recorded = state.checks.get(intent_id);
-    if let Some(failed) = recorded.into_iter().flat_map(|c| c.values()).find(|c| c.verdict.outcome == CheckOutcome::Fail) {
+    let counts = |kind: &CheckKind| screened || *kind != CheckKind::Screening;
+    if let Some(failed) = recorded.into_iter().flat_map(|c| c.values()).find(|c| c.verdict.outcome == CheckOutcome::Fail && counts(&c.verdict.kind)) {
         let what = match failed.verdict.kind {
             CheckKind::Screening => "screening refused the destination",
             CheckKind::Cosigner => "the co-signer rejected the operation",
         };
         return Err(OicError::policy_denied(format!("{what}: {}", failed.verdict.detail)));
     }
-    if let Some(entry) = policy.screening_for(vault_id) {
+    if let Some(entry) = policy.screening_for(vault_id).filter(|_| screened) {
         let hash = screening_config_hash(entry)?;
         match recorded.and_then(|c| c.get(&CheckKind::Screening)) {
             Some(c) if c.verdict.outcome == CheckOutcome::Pass && c.verdict.config_hash == hash => {}
