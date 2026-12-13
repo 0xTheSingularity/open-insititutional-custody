@@ -235,6 +235,44 @@ fn bitcoin_fee_bump_released_but_unrecorded_before_a_crash_is_adopted_once() {
     assert_eq!(b.register_possibly_issued(&fam, &bump, &bump_signed.signed, &profile).unwrap().attempts.len(), 1);
 }
 
+/// A BIP-125 cancellation over the transfer's inputs, paid back to the
+/// wallet: once final, the family settles DefinitivelyInvalidated, the
+/// payee was not paid and only the fee was charged.
+#[test]
+fn bitcoin_cancellation_invalidates_the_transfer_and_charges_only_its_fee() {
+    let f = btc_fixture(5);
+    let b = f.broadcaster(Arc::new(BitcoinAdapter), btc_two_sources(&f.sim));
+    let fam = f.t.family();
+    let profile = f.t.profile.chain_profile_id.clone();
+    b.submit(&fam, &f.candidate, &f.verified, &profile).unwrap();
+
+    let script = btc::script_of(&btc_key());
+    let ev = f.sim.evidence(&BitcoinEvidenceQuery::latest().script(&script)).unwrap();
+    let mut ctx = f.t.build_ctx(ev.clone(), "cand-2", f.clock.now());
+    ctx.candidate_revision = 2;
+    let cancel = BitcoinAdapter.build_cancellation(&ctx, &f.candidate).unwrap();
+    let op = BitcoinAdapter.verify_candidate(&cancel, &AuthorizationTarget::Cancellation(&f.t.intent), &f.t.vctx(&ev)).unwrap();
+    assert!(op.claims.asset_outflows.is_empty());
+    let cancel_signed = btc_signed(&f.t, &cancel);
+    let cancel_reservation = release(&f.auth, &f.clock, &f.t.intent.intent_id, &cancel, &op.claims);
+
+    b.request_cancel(&fam).unwrap();
+    let rec = b.submit_cancellation(&fam, &cancel, &cancel_signed, &profile).unwrap();
+    assert!(rec.current_is_cancellation());
+    assert_eq!(rec.possibly_issued().len(), 2, "the transfer stays watched");
+    // BIP-125 took the transfer out of the mempool.
+    assert_eq!(f.sim.mempool(), vec![cancel_signed.signed.chain_tx_id.clone()]);
+    assert_eq!(f.outstanding(), Amount(SATS), "reserved until a family spend is final");
+
+    f.sim.mine_blocks(btc::DEFAULT_FINALITY_DEPTH).unwrap();
+    assert_eq!(b.poll(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert!(matches!(f.auth.reservation(&f.reservation).unwrap().state, ReservationState::Invalidated { .. }));
+    assert!(matches!(f.auth.reservation(&cancel_reservation).unwrap().state, ReservationState::Settled { .. }));
+    assert_eq!(f.outstanding(), Amount::ZERO);
+    assert_eq!(settled(&f.auth, &f.clock, &f.t.asset.asset_id), Amount::ZERO, "no asset moved");
+    assert_eq!(f.sim.balance_at(&f.sim.head(), &btc_dest(), &AssetKind::Native).unwrap(), Amount(0), "the payee was not paid");
+}
+
 // ---------------------------------------------------------------------------
 // XRPL
 // ---------------------------------------------------------------------------

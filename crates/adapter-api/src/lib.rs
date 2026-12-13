@@ -361,7 +361,10 @@ pub trait ChainAdapter: Send + Sync {
     /// implements it as a zero-value, empty-calldata transaction from the
     /// wallet to itself at the replaced nonce (gas limit 21,000, both fee
     /// fields at least 110% of the replaced ones; L1 and OP Stack fee
-    /// models only). See `cancellation_*` in `crates/adapter-evm/tests`.
+    /// models only). See `cancellation_*` in `crates/adapter-evm/tests`. The
+    /// Bitcoin adapter implements it as a BIP-125 replacement over exactly
+    /// the replaced inputs with one output paying the wallet's own script
+    /// (see `cancellation_*` in `crates/adapter-bitcoin/tests`).
     fn build_cancellation(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
         let _ = (ctx, replaced);
         Err(OicError::unsupported(format!(

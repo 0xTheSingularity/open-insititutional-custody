@@ -33,8 +33,11 @@ shows `operation_kind: cancellation` with a warning. Submit sends it with
 `Broadcaster::submit_cancellation`. When the chain finalizes it the family
 settles as `DEFINITIVELY_INVALIDATED`, the transfer's asset reservation is
 released and only the fee is charged; if the transfer lands first it settles
-as usual. Other chains and the Arbitrum fee model answer
-`UNSUPPORTED_CAPABILITY`. The EVM verifier build id changed
+as usual. On Bitcoin the cancellation is a BIP-125 replacement over the
+transfer's exact inputs with one output paying the wallet's own script, at a
+higher fee and fee rate (`BitcoinAdapter::build_cancellation`); the Bitcoin
+verifier build id changed (`...-cancel-v2`). Other chains and the Arbitrum
+fee model answer `UNSUPPORTED_CAPABILITY`. The EVM verifier build id changed
 (`...-allowances-cancel-v4`), so golden vector hashes changed.
 
 **Cosmos exit transactions (`oic-adapter-cosmos`, module `exit`; not

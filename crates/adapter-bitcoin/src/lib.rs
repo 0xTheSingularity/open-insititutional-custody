@@ -109,7 +109,7 @@ pub const ADAPTER_ID: &str = "bitcoin";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-bitcoin/", env!("CARGO_PKG_VERSION"), "/verifier/psbt-v0-wpkh-bip143-sighash-all-tr-bip341-key-path-sighash-default-v1");
+    concat!("oic-adapter-bitcoin/", env!("CARGO_PKG_VERSION"), "/verifier/psbt-v0-wpkh-bip143-sighash-all-tr-bip341-key-path-sighash-default-cancel-v2");
 /// `ChainProfile.accepted_versions` entry for P2WPKH (`wpkh()`) wallets.
 pub const VERSION_PSBT_P2WPKH: &str = "psbt-v0-p2wpkh";
 /// `ChainProfile.accepted_versions` entry for P2TR key-path (`rawtr()`) wallets.
@@ -235,8 +235,15 @@ impl BitcoinAdapter {
     /// The PSBT candidate spending `inputs` (outpoint and evidence value, in
     /// order) into `outputs` (destination first, then optional change),
     /// self-verified against `ctx` like every built candidate.
-    fn candidate_from(&self, ctx: &BuildContext, desc: &Descriptor, inputs: &[(OutPoint, u64)], outputs: Vec<TxOut>) -> OicResult<Candidate> {
-        let with_change = outputs.len() == 2;
+    fn candidate_from(
+        &self,
+        ctx: &BuildContext,
+        desc: &Descriptor,
+        inputs: &[(OutPoint, u64)],
+        outputs: Vec<TxOut>,
+        target: &AuthorizationTarget<'_>,
+    ) -> OicResult<Candidate> {
+        let wallet_script = desc.script_pubkey();
         let tx = Transaction {
             version: TX_VERSION,
             inputs: inputs.iter().map(|(o, _)| TxIn { prevout: *o, script_sig: vec![], sequence: SEQUENCE_RBF, witness: vec![] }).collect(),
@@ -251,8 +258,14 @@ impl BitcoinAdapter {
                 pin.bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
             }
         }
-        if let (true, Descriptor::Wpkh(d)) = (with_change, desc) {
-            psbt.outputs[1].bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+        // Change, or a cancellation's single output: the wallet's own script.
+        if let Descriptor::Wpkh(d) = desc {
+            let to_wallet: Vec<bool> = psbt.tx.outputs.iter().map(|o| o.script_pubkey == wallet_script).collect();
+            for (po, own) in psbt.outputs.iter_mut().zip(to_wallet) {
+                if own {
+                    po.bip32_derivation = vec![(d.public_key, wallet_key_origin(d))];
+                }
+            }
         }
         let values: Vec<u64> = inputs.iter().map(|(_, v)| *v).collect();
         let candidate = Candidate {
@@ -269,7 +282,7 @@ impl BitcoinAdapter {
             built_at: ctx.built_at,
         };
         let vctx = VerifyContext { profile: &ctx.profile, wallet: &ctx.wallet, key: &ctx.key, asset: &ctx.asset, destination: &ctx.destination, evidence: &ctx.evidence };
-        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(&ctx.intent), &vctx)?;
+        self.verify_candidate(&candidate, target, &vctx)?;
         Ok(candidate)
     }
 }
@@ -474,7 +487,9 @@ struct Analysis {
     tx: Transaction,
     /// Evidence values of the inputs, in input order.
     input_values: Vec<u64>,
-    destination_value: u64,
+    /// What the destination output receives; `None` for a cancellation,
+    /// whose only output pays the wallet's own script.
+    destination_value: Option<u64>,
     fee: u64,
     detail: BitcoinNativeDetail,
 }
@@ -565,9 +580,13 @@ fn analyze(psbt: &Psbt, desc: &Descriptor, dest_script: &[u8], evidence: &Eviden
         };
         outputs.push(BitcoinOutputDetail { index: i as u32, role: role.into(), script_pubkey: Bytes(o.script_pubkey.clone()), value_sats: o.value });
     }
-    let destination_value = destination_value.ok_or_else(|| OicError::unverifiable("no output pays the registered destination"))?;
     if change_count > 1 {
         return Err(OicError::unverifiable("more than one change output"));
+    }
+    // Without a destination output the only shape accepted is a
+    // cancellation: one output, paying the wallet's own script.
+    if destination_value.is_none() && !(change_count == 1 && tx.outputs.len() == 1) {
+        return Err(OicError::unverifiable("no output pays the registered destination"));
     }
     let total_in = input_values.iter().try_fold(0u64, |a, v| a.checked_add(*v)).ok_or_else(|| OicError::unverifiable("input total overflows"))?;
     let total_out = tx.outputs.iter().try_fold(0u64, |a, o| a.checked_add(o.value)).ok_or_else(|| OicError::unverifiable("output total overflows"))?;
@@ -630,16 +649,72 @@ fn input_digests(tx: &Transaction, desc: &Descriptor, values: &[u64]) -> OicResu
 }
 
 fn decoded_from(a: &Analysis, profile: &ChainProfile, desc: &Descriptor, dest_script: &[u8]) -> OicResult<DecodedOperation> {
+    let Some(destination_value) = a.destination_value else {
+        return Ok(DecodedOperation::Cancellation {
+            network_id: profile.network_id.clone(),
+            sender: Bytes(desc.script_pubkey()),
+            max_native_fee_base_units: Amount(a.fee as u128),
+            native_detail: Bytes(oic_canonical_encoding::canonical_bytes(&a.detail)?),
+        });
+    };
     Ok(DecodedOperation::DirectTransfer {
         network_id: profile.network_id.clone(),
         asset: AssetKind::Native,
         sender: Bytes(desc.script_pubkey()),
         recipient: Bytes(dest_script.to_vec()),
-        amount_base_units: Amount(a.destination_value as u128),
-        native_value_base_units: Amount(a.destination_value as u128),
+        amount_base_units: Amount(destination_value as u128),
+        native_value_base_units: Amount(destination_value as u128),
         max_native_fee_base_units: Amount(a.fee as u128),
         native_detail: Bytes(oic_canonical_encoding::canonical_bytes(&a.detail)?),
     })
+}
+
+/// Verify a decoded cancellation against the intent it cancels (the
+/// `AuthorizationTarget::Cancellation` arm of `verify_candidate`): bound to
+/// the intent, profile and wallet; one output paying the wallet's own
+/// script (checked by `analyze`); a fee within the intent's maximum. Its
+/// claims are the spent inputs, no asset outflow, and the fee.
+fn verify_cancellation(
+    intent: &Intent,
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+    a: &Analysis,
+    decoded: DecodedOperation,
+    payloads: Vec<NativeSigningPayload>,
+) -> OicResult<VerifiedOperation> {
+    let profile = ctx.profile;
+    if intent.chain_profile_id != profile.chain_profile_id || candidate.intent_id != intent.intent_id {
+        return Err(OicError::scope("cancellation is not bound to this intent and chain profile"));
+    }
+    if intent.chain_wallet_id != ctx.wallet.chain_wallet_id {
+        return Err(OicError::scope("authorization target is for a different chain wallet"));
+    }
+    let max_fee = intent.constraints.max_network_fee_base_units;
+    if decoded.max_native_fee() > max_fee {
+        return Err(OicError::budget(format!("fee {} exceeds authorized maximum {max_fee}", decoded.max_native_fee())));
+    }
+    let claims = ResourceClaims {
+        resources: input_resources(&a.tx, profile),
+        asset_outflows: vec![],
+        native_fees: vec![NativeFee { network_id: profile.network_id.clone(), amount_base_units: decoded.max_native_fee() }],
+    };
+    Ok(VerifiedOperation {
+        decoded_operation_hash: decoded_operation_hash(&decoded)?,
+        decoded,
+        signing_payloads: payloads,
+        claims,
+        adapter_id: AdapterId::unchecked(ADAPTER_ID),
+        adapter_version: ADAPTER_VERSION.to_string(),
+        verifier_build_hash: verifier_build_hash(),
+    })
+}
+
+/// Every spent outpoint as a reserved native resource.
+fn input_resources(tx: &Transaction, profile: &ChainProfile) -> Vec<NativeResource> {
+    tx.inputs
+        .iter()
+        .map(|i| NativeResource::BitcoinUtxo { network_id: profile.network_id.clone(), txid: Bytes(i.prevout.txid.to_vec()), vout: i.prevout.vout })
+        .collect()
 }
 
 fn check_native_asset(asset: &Asset, profile: &ChainProfile) -> OicResult<()> {
@@ -731,6 +806,7 @@ impl ChainAdapter for BitcoinAdapter {
             accepted_transaction_versions: vec![VERSION_PSBT_P2WPKH.to_string(), VERSION_PSBT_P2TR.to_string()],
             supported_operations: vec![
                 "native_transfer (wpkh or rawtr key-path descriptor wallet, one destination output, optional descriptor change)".to_string(),
+                "cancellation (BIP-125 spend of a pending transfer's exact inputs to one output paying the wallet's descriptor script)".to_string(),
             ],
             supported_asset_standards: vec!["native".to_string()],
             replay_protection: "each signature commits (BIP-143 SIGHASH_ALL, or BIP-341 SIGHASH_DEFAULT) to every input outpoint, the spent \
@@ -806,7 +882,7 @@ impl ChainAdapter for BitcoinAdapter {
             return Err(OicError::budget(format!("fee {fee} exceeds intent max network fee {}", intent.constraints.max_network_fee_base_units)));
         }
         let inputs: Vec<(OutPoint, u64)> = selected.iter().map(|(o, u)| (*o, u.value)).collect();
-        self.candidate_from(ctx, &desc, &inputs, outputs)
+        self.candidate_from(ctx, &desc, &inputs, outputs, &AuthorizationTarget::Intent(&ctx.intent))
     }
 
     /// BIP-125 replacement over exactly the inputs of `replaced` (RFC 0001
@@ -902,7 +978,73 @@ impl ChainAdapter for BitcoinAdapter {
                 ctx.intent.constraints.max_network_fee_base_units
             )));
         }
-        self.candidate_from(ctx, &desc, &inputs, outputs)
+        self.candidate_from(ctx, &desc, &inputs, outputs, &AuthorizationTarget::Intent(&ctx.intent))
+    }
+
+    /// BIP-125 cancellation over exactly the inputs of `replaced` (RFC 0001
+    /// §9.4, §12.2), for P2WPKH and P2TR wallets; see the trait docs for how
+    /// to use it.
+    ///
+    /// The cancellation spends the same inputs, in the same order, to a
+    /// single output paying the wallet's own script, so once the chain
+    /// confirms it no candidate of the family can confirm and no asset
+    /// moves. Its fee follows the same BIP-125 rules as
+    /// [`ChainAdapter::build_fee_replacement`] (the largest of the fresh
+    /// fee rate times the maximum signed size, the replaced fee plus
+    /// [`INCREMENTAL_RELAY_FEE_RATE`] per virtual byte, and one satoshi above
+    /// the replaced fee rate over its smallest signed size), and the rest of
+    /// the inputs returns to the wallet. `replaced` may be the transfer or an
+    /// earlier cancellation, which is then outbid.
+    ///
+    /// Refuses with `ScopeMismatch` / `InvalidRequest` as the fee bump does,
+    /// any `verify_candidate` error of `replaced` against the fresh evidence
+    /// (fetch it with the replaced inputs listed), and `BudgetExceeded` when
+    /// the returned output would fall below dust or the fee exceeds the
+    /// intent's `max_network_fee_base_units`. Tests: `cancellation_*` in
+    /// `tests/adapter.rs`.
+    fn build_cancellation(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        let (desc, _) = check_build(ctx)?;
+        check_candidate_scope(replaced, &ctx.profile)?;
+        if replaced.operation_family_id != ctx.operation_family_id || replaced.intent_id != ctx.intent.intent_id {
+            return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+        }
+        if ctx.candidate_revision <= replaced.candidate_revision || ctx.candidate_id == replaced.candidate_id {
+            return Err(OicError::invalid_request("a cancellation needs a new candidate id and a higher revision than the candidate it replaces"));
+        }
+        let vctx = VerifyContext { profile: &ctx.profile, wallet: &ctx.wallet, key: &ctx.key, asset: &ctx.asset, destination: &ctx.destination, evidence: &ctx.evidence };
+        let target = if self.decode_candidate(replaced, &vctx)?.is_cancellation() {
+            AuthorizationTarget::Cancellation(&ctx.intent)
+        } else {
+            AuthorizationTarget::Intent(&ctx.intent)
+        };
+        self.verify_candidate(replaced, &target, &vctx)?;
+        let old = candidate_psbt(replaced)?;
+        let a = analyze(&old, &desc, ctx.destination.address.as_slice(), &ctx.evidence)?;
+
+        let wallet_script = desc.script_pubkey();
+        let inputs: Vec<(OutPoint, u64)> = old.tx.inputs.iter().map(|i| i.prevout).zip(a.input_values.iter().copied()).collect();
+        let total: u64 = a.input_values.iter().sum();
+        let fee_rate = get_u64(&ctx.evidence, KEY_FEE_RATE)?;
+        let overflow = || OicError::budget("fee overflows");
+        let old_scripts: Vec<&[u8]> = old.tx.outputs.iter().map(|o| o.script_pubkey.as_slice()).collect();
+        let old_min = u128::from(min_vsize_for(&desc, inputs.len(), &old_scripts));
+        let vsize = vsize_for(&desc, inputs.len(), &[&wallet_script]);
+        let fresh = vsize.checked_mul(fee_rate).ok_or_else(overflow)?;
+        let bumped = vsize.checked_mul(INCREMENTAL_RELAY_FEE_RATE).and_then(|f| f.checked_add(a.fee)).ok_or_else(overflow)?;
+        let higher_rate = u64::try_from(u128::from(a.fee) * u128::from(vsize) / old_min + 1).map_err(|_| overflow())?;
+        let fee = fresh.max(bumped).max(higher_rate);
+        if fee as u128 > ctx.intent.constraints.max_network_fee_base_units.0 {
+            return Err(OicError::budget(format!(
+                "cancellation fee {fee} exceeds intent max network fee {}",
+                ctx.intent.constraints.max_network_fee_base_units
+            )));
+        }
+        let back = total
+            .checked_sub(fee)
+            .filter(|v| *v >= script::dust_threshold(&wallet_script))
+            .ok_or_else(|| OicError::budget(format!("the replaced inputs ({total} sats) cannot pay a BIP-125 cancellation fee of {fee} and a non-dust output")))?;
+        let outputs = vec![TxOut { value: back, script_pubkey: wallet_script }];
+        self.candidate_from(ctx, &desc, &inputs, outputs, &AuthorizationTarget::Cancellation(&ctx.intent))
     }
 
     fn decode_candidate(&self, candidate: &Candidate, ctx: &VerifyContext<'_>) -> OicResult<DecodedOperation> {
@@ -938,13 +1080,17 @@ impl ChainAdapter for BitcoinAdapter {
             return Err(OicError::unverifiable("candidate signing payloads differ from payloads derived from the PSBT and evidence"));
         }
 
-        let intent = match target {
-            AuthorizationTarget::Intent(intent) => intent,
-            AuthorizationTarget::Template(_) => {
-                return Err(OicError::unsupported("bounded templates are not defined for Bitcoin; approve the exact candidate"))
+        let intent = match (target, decoded.is_cancellation()) {
+            (AuthorizationTarget::Cancellation(intent), true) => return verify_cancellation(intent, candidate, ctx, &a, decoded, payloads),
+            (AuthorizationTarget::Cancellation(_), false) => {
+                return Err(OicError::unverifiable("the cancellation target needs a transaction whose only output pays the wallet's own script"))
             }
-            AuthorizationTarget::Cancellation(_) => {
-                return Err(OicError::unsupported("Bitcoin has no on-chain cancellation candidate"))
+            (_, true) => {
+                return Err(OicError::unverifiable("candidate is a cancellation; verify it against the cancellation target, not a transfer"))
+            }
+            (AuthorizationTarget::Intent(intent), false) => intent,
+            (AuthorizationTarget::Template(_), false) => {
+                return Err(OicError::unsupported("bounded templates are not defined for Bitcoin; approve the exact candidate"))
             }
         };
         if intent.chain_profile_id != profile.chain_profile_id || candidate.intent_id != intent.intent_id {
@@ -972,12 +1118,7 @@ impl ChainAdapter for BitcoinAdapter {
         }
 
         let claims = ResourceClaims {
-            resources: a
-                .tx
-                .inputs
-                .iter()
-                .map(|i| NativeResource::BitcoinUtxo { network_id: profile.network_id.clone(), txid: Bytes(i.prevout.txid.to_vec()), vout: i.prevout.vout })
-                .collect(),
+            resources: input_resources(&a.tx, profile),
             asset_outflows: vec![AssetOutflow { asset_id: ctx.asset.asset_id.clone(), amount_base_units: decoded.amount() }],
             native_fees: vec![NativeFee { network_id: profile.network_id.clone(), amount_base_units: decoded.max_native_fee() }],
         };
