@@ -75,6 +75,7 @@ impl<S: AuthorityStore> Api<S> {
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
         let authority = self.coordinator.authority().config();
         verify_signer_trust_config(config, &authority.institution_id, &authority.environment_id)?;
+        let _serial = crate::governance::GOVERNANCE_WRITES.lock();
         loop {
             match self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)? {
                 None => {

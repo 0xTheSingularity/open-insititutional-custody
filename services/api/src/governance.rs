@@ -240,6 +240,12 @@ fn proposal_id_for(hash: &Hash32) -> String {
     format!("cfg-{}", &hash.to_hex()[..32])
 }
 
+/// Serializes every configuration proposal step, and the signer trust
+/// installed at start, within this process: a check against the signer
+/// governance in force and the write that relies on it run with no signer
+/// trust change between them.
+pub(crate) static GOVERNANCE_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 impl<S: AuthorityStore> Api<S> {
     /// Every vault this deployment knows: the trusted catalog plus vaults
     /// created through `POST /v1/vaults`.
@@ -694,7 +700,13 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Move a proposal forward as far as it can go now and persist each step.
+    ///
+    /// Holds [`GOVERNANCE_WRITES`] throughout: a policy or destination is
+    /// checked against the signer governance in force and then installed,
+    /// and a signer trust change scheduled or put in force between the two
+    /// would leave in force a change the signers refuse.
     fn advance(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
+        let _serial = GOVERNANCE_WRITES.lock();
         let authority = self.coordinator.authority();
         let config = authority.config();
         let now = self.clock.now();
