@@ -137,24 +137,25 @@ impl AtRestKey {
         Self::create_file(path.as_ref())
     }
 
-    /// The key is written and fsynced as `<path>.creating`, then hard-linked
-    /// to `path` (which fails if `path` exists, so a key is never
-    /// overwritten), then the directory is fsynced. `path` therefore never
-    /// names a partly written key: a crash leaves no key or a whole one, and
-    /// data sealed under it never outlives its directory entry. A staging
-    /// file a crash left was never published and is replaced.
+    /// The key is written and fsynced as `<path>.creating-<random>`, then
+    /// hard-linked to `path` (which fails if `path` exists, so a key is never
+    /// overwritten and of concurrent creates exactly one wins), then the
+    /// directory is fsynced. `path` therefore never names a partly written
+    /// key: a crash leaves no key or a whole one, and data sealed under it
+    /// never outlives its directory entry. A staging file a crash left holds
+    /// a key that was never published, so nothing was sealed under it.
     #[cfg(unix)]
     fn create_file(path: &Path) -> OicResult<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
         let failed = |e: std::io::Error| OicError::internal(format!("at-rest key write failed: {}", e.kind()));
+        // One staging name per call, so concurrent creates of one path never
+        // write or publish each other's bytes.
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
         let mut staging = path.as_os_str().to_owned();
-        staging.push(".creating");
+        staging.push(format!(".creating-{}", nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         let staging = std::path::PathBuf::from(staging);
-        match std::fs::remove_file(&staging) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-            _ => {}
-        }
         let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&staging).map_err(failed)?;
         file.write_all(bytes.as_ref()).and_then(|_| file.sync_all()).map_err(failed)?;
         drop(file);
@@ -484,13 +485,33 @@ mod tests {
         // staging file, never a short key at the path, and a retry creates
         // the key; no staging file remains after a create or a refusal.
         let retried = dir.path().join("retried.key");
-        std::fs::write(dir.path().join("retried.key.creating"), [7; 5]).unwrap();
+        std::fs::write(dir.path().join("retried.key.creating-00"), [7; 5]).unwrap();
         assert!(!retried.exists());
         let key = AtRestKey::create(&retried).unwrap();
         assert_eq!(std::fs::metadata(&retried).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(open(&AtRestKey::load(&retried).unwrap(), "p", &seal(&key, "p", b"y").unwrap()).unwrap(), b"y");
-        assert!(!dir.path().join("retried.key.creating").exists());
-        assert!(!dir.path().join("storage.key.creating").exists());
+        let staged: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".creating"))
+            .collect();
+        assert_eq!(staged, ["retried.key.creating-00"], "a create or a refusal leaves no staging file of its own");
+
+        // CodeRabbit review on PR #112: concurrent creates of one path never
+        // publish each other's bytes; exactly one wins, and its key is the
+        // one on disk.
+        for round in 0..20 {
+            let path = dir.path().join(format!("race-{round}.key"));
+            let results: Vec<OicResult<AtRestKey>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8).map(|_| s.spawn(|| AtRestKey::create(&path))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut winners = results.iter().filter_map(|r| r.as_ref().ok());
+            let winner = winners.next().expect("one create wins");
+            assert!(winners.next().is_none(), "round {round}: two creates won");
+            assert!(results.iter().filter_map(|r| r.as_ref().err()).all(|e| e.code == ErrorCode::Conflict));
+            assert_eq!(open(&AtRestKey::load(&path).unwrap(), "p", &seal(winner, "p", b"z").unwrap()).unwrap(), b"z", "round {round}");
+        }
     }
 
     #[test]
