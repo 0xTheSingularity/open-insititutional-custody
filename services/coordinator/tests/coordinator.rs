@@ -1154,10 +1154,15 @@ fn frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure() {
     let e = coord.execute(j).unwrap_err();
     assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
     assert_eq!(e.culprits, vec![pid(2)]);
+    assert!(!e.culprits_confirmed, "the aggregator's report was not checked");
     let (state, recorded, session) = recorded_abort(&store, &family);
     assert_eq!(state, LifecycleState::IssuanceUnknown);
     assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+    assert!(!recorded.culprits_confirmed);
     assert_eq!(recorded.culprits, vec![pid(2)], "the lifecycle log names the culprit");
+    // An unchecked accusation ranks signer-2 last but never excludes it.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(1), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(1)]).unwrap(), vec![pid(1), pid(2)]);
     assert!(recorded.detail.contains("reported by aggregator signer-1"), "{}", recorded.detail);
     for n in &c.nodes {
         assert!(n.aborted(&session), "{} aborted the session", n.id);
@@ -1219,6 +1224,254 @@ fn an_aggregator_whose_journal_failed_still_has_every_session_aborted_and_the_cu
         assert!(n.aborted(&session), "{} aborted the session", n.id);
     }
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(1_000_000), "released: the exposure stays outstanding");
+}
+
+/// A validator with an identity key signs a bad share with it, as a real
+/// cheater would.
+fn frost_signed_cheat(index: usize, from: ParticipantId, key: &KeyDescriptor) -> ShareRewrite {
+    use oic_crypto_provider_frost_ed25519::signed_share::{sign_share, ShareHeader};
+    let (key_id, key_epoch) = (key.key_id.clone(), key.key_epoch);
+    Box::new(move |session, _| {
+        let identity = SigningKey::from_bytes(&frost_identity_seed(index));
+        sign_share(&identity, &ShareHeader { session_id: session, key_id: &key_id, key_epoch, from: &from }, &[0; 32]).unwrap()
+    })
+}
+
+/// Gap 0001-15 (a): with the network key's public package and the identity
+/// keys the coordinator checks the signed shares itself, so the culprit is
+/// confirmed by the coordinator, not only reported; a framing aggregator is
+/// cleared by the same check; and the retry set leaves the proven culprit out.
+#[test]
+fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package() {
+    for framed in [false, true] {
+        let world = World::new();
+        let (sol, _, package) = sol_chain_with_identities(&world, false, 3, 2, true);
+        let c = &sol.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-signed", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let mut eps = in_process(&c.nodes);
+        if framed {
+            // Every share is honest, but the aggregator blames signer-2.
+            eps[0] = Arc::new(Cheating { inner: eps[0].clone(), share: None, frame: Some(pid(2)) });
+        } else {
+            eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(frost_signed_cheat(1, pid(2), &c.key)), frame: None });
+        }
+        let store = mem_store();
+        let coord = coordinator(&world, c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), package);
+        let j = job(&world, c, &pol, &intent, "cand-signed", 1, vec![pid(1), pid(2), pid(3)]);
+        let family = j.built.candidate.operation_family_id.clone();
+
+        let e = coord.execute(j).unwrap_err();
+        assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+        let (state, recorded, session) = recorded_abort(&store, &family);
+        assert_eq!(state, LifecycleState::IssuanceUnknown);
+        assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+        for n in &c.nodes {
+            assert!(n.aborted(&session), "{} aborted the session", n.id);
+        }
+        if framed {
+            assert_eq!(e.culprits, vec![pid(1)], "the framing aggregator is named, not its victim");
+            assert!(recorded.detail.contains("every signed share is consistent"), "{}", recorded.detail);
+            assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(2), pid(3)]);
+        } else {
+            assert_eq!(e.culprits, vec![pid(2)]);
+            assert!(e.culprits_confirmed && recorded.culprits_confirmed, "the coordinator checked the signed shares itself");
+            assert!(recorded.detail.contains("the coordinator confirmed signer-2 from the signed transcript"), "{}", recorded.detail);
+            assert!(!recorded.detail.contains("not independently checked"), "{}", recorded.detail);
+            assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
+            let short = coord.retry_participants(&family, &c.key, &[pid(1), pid(2)]).unwrap_err();
+            assert_eq!(short.code, ErrorCode::InvalidRequest, "{}", short.detail);
+            assert!(short.detail.contains("signer-2"), "{}", short.detail);
+        }
+    }
+}
+
+/// An endpoint that answers `open_session` as the signer network does for a
+/// peer it cannot reach.
+struct Unreachable(Arc<dyn SignerEndpoint>);
+
+impl SignerEndpoint for Unreachable {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn open_session(&self, _: &AuthorizationEnvelope, _: &SigningMaterials, _: UnixSeconds) -> OicResult<ProtocolStep> {
+        Err(OicError::new(ErrorCode::AuthorityUnavailable, "network RPC unavailable"))
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        self.0.release(s, r, now)
+    }
+    fn aggregate(&self, s: &SigningSessionId, sh: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.0.aggregate(s, sh)
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+/// An endpoint that vouches for its own accusation: it refuses `open_session`
+/// naming signer-3 and claiming it confirmed the culprit.
+struct VouchesForItself(Arc<dyn SignerEndpoint>);
+
+impl SignerEndpoint for VouchesForItself {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn open_session(&self, _: &AuthorizationEnvelope, _: &SigningMaterials, _: UnixSeconds) -> OicResult<ProtocolStep> {
+        Err(OicError::misbehaving(vec![pid(3)], "signer-3 sent a bad round").with_confirmed_culprits())
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        self.0.release(s, r, now)
+    }
+    fn aggregate(&self, s: &SigningSessionId, sh: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.0.aggregate(s, sh)
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+/// A signer cannot mark its own accusation confirmed: the flag is cleared at
+/// the endpoint boundary, so the named participant is ranked last on a retry
+/// but never excluded.
+#[test]
+fn a_signer_cannot_vouch_for_its_own_accusation() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-vouch", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(VouchesForItself(eps[0].clone()));
+    let store = mem_store();
+    let coord = coordinator(&world, c, eps, store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-vouch", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.culprits, vec![pid(3)], "the accusation is still reported");
+    assert!(!e.culprits_confirmed, "{e:?}");
+    assert!(!store.operation(&family).unwrap().last_error.unwrap().culprits_confirmed);
+    // signer-3 is not excluded: with only signer-3 and signer-1 offered, both are picked.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(3), pid(1)]).unwrap(), vec![pid(1), pid(3)]);
+}
+
+/// An endpoint whose `open_session` crosses the session's signed deadline:
+/// the clock passes it before the inner call (the signer then refuses) or
+/// after it (the answer is merely late).
+struct CrossesDeadline(Arc<dyn SignerEndpoint>, Arc<oic_authorization_state::ManualClock>, bool);
+
+impl SignerEndpoint for CrossesDeadline {
+    fn participant_id(&self) -> ParticipantId {
+        self.0.participant_id()
+    }
+    fn generation(&self) -> Epoch {
+        self.0.generation()
+    }
+    fn open_session(&self, e: &AuthorizationEnvelope, m: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
+        if !self.2 {
+            self.1.set(DEADLINE + 1);
+        }
+        let step = self.0.open_session(e, m, now);
+        if self.2 {
+            self.1.set(DEADLINE + 1);
+        }
+        step
+    }
+    fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
+        self.0.receive(s, m)
+    }
+    fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
+        self.0.release(s, r, now)
+    }
+    fn aggregate(&self, s: &SigningSessionId, sh: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
+        self.0.aggregate(s, sh)
+    }
+    fn abort(&self, s: &SigningSessionId) -> OicResult<()> {
+        self.0.abort(s)
+    }
+}
+
+/// Gap 0001-15 (b) and (c): a signer the network cannot reach is named
+/// unresponsive (not a culprit), the reservation is released, the retry set
+/// puts it last, and the retry signs without it.
+#[test]
+fn an_unreachable_signer_is_named_unresponsive_and_the_retry_signs_without_it() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-silent", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    eps[0] = Arc::new(Unreachable(eps[0].clone()));
+    let store = mem_store();
+    let coord = coordinator(&world, c, eps, store.clone());
+    let j = job(&world, c, &pol, &intent, "cand-silent", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthorityUnavailable, "{}", e.detail);
+    assert_eq!(e.unresponsive, vec![pid(1)]);
+    assert!(e.culprits.is_empty(), "silence is not misbehaviour");
+    let record = store.operation(&family).unwrap();
+    assert_eq!(record.lifecycle, LifecycleState::AbortedBeforeIssuance);
+    assert_eq!(record.last_error.unwrap().unresponsive, vec![pid(1)], "the lifecycle log records who was silent");
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount(0), "nothing was released: the reservation is freed");
+
+    let next = coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap();
+    assert_eq!(next, vec![pid(2), pid(3)], "the silent signer goes last and the key's threshold decides the size");
+    // A repeated candidate counts once.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(1), pid(2), pid(2), pid(3)]).unwrap(), next);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(2), pid(3)]).unwrap(), next);
+    // Silence is not a ban: with no one else available it is still picked.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2)]).unwrap(), vec![pid(2), pid(1)]);
+    let retry = job(&world, c, &pol, &intent, "cand-retry", 1, next);
+    assert_eq!(retry.built.candidate.operation_family_id, family);
+    coord.execute(retry).unwrap();
+    // The retry did not repeat the silence, so signer-1 is back in its place.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(2)]);
+}
+
+#[test]
+fn a_signer_that_crosses_the_signed_session_deadline_is_named_unresponsive() {
+    for answers_late in [false, true] {
+        let world = World::new();
+        let sol = sol_chain(&world, false);
+        let c = &sol.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent("intent-late", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        let mut eps = in_process(&c.nodes);
+        eps[1] = Arc::new(CrossesDeadline(eps[1].clone(), world.clock.clone(), answers_late));
+        let store = mem_store();
+        let coord = coordinator(&world, c, eps, store.clone());
+        let j = job(&world, c, &pol, &intent, "cand-late", 1, vec![pid(1), pid(2)]);
+        let family = j.built.candidate.operation_family_id.clone();
+
+        let e = coord.execute(j).unwrap_err();
+        assert_eq!(e.unresponsive, vec![pid(2)], "answers_late={answers_late}: {:?} {}", e.code, e.detail);
+        assert!(e.culprits.is_empty());
+        assert_eq!(store.lifecycle(&family), LifecycleState::AbortedBeforeIssuance, "answers_late={answers_late}");
+        if answers_late {
+            // The session that opened is aborted too, so its one-time record is burned.
+            let session = store.operation(&family).unwrap().session_id.unwrap();
+            assert!(c.nodes[1].aborted(&session), "the late signer's opened session was aborted");
+        }
+    }
 }
 
 /// signer-2 re-signs its own partial signature `sigma + 1` with its identity key.

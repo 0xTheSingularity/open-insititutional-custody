@@ -80,9 +80,20 @@
 //!   (a bad signature share at aggregation) every participant's session is
 //!   aborted, the culprits are rechecked from the relayed transcript when
 //!   [`SigningCoordinator::with_participant_identities`] is set and the
-//!   backend supports it (cggmp24), and the candidate is recorded
-//!   `ISSUANCE_UNKNOWN` with the exposure retained. Sign again in a new job
-//!   with a participant set that excludes the culprits.
+//!   backend supports it (cggmp24; FROST with identity-signed shares, once
+//!   [`SigningCoordinator::with_frost_public_package`] is set), and the
+//!   candidate is recorded `ISSUANCE_UNKNOWN` with the exposure retained.
+//!   Sign again in a new job whose participant set
+//!   [`SigningCoordinator::retry_participants`] picked: it leaves proven
+//!   culprits out.
+//! * Non-responsive participants (`OicError::unresponsive`): a participant
+//!   whose call fails unreachable (`AuthorityUnavailable`), or whose call
+//!   began before the envelope's signed `issuance_deadline` and ended at or
+//!   after it, is named as unresponsive in the returned and recorded error.
+//!   This is weaker than a culprit: silence can come from the network, so
+//!   it only orders the next attempt's signers
+//!   ([`SigningCoordinator::retry_participants`] puts them last) and never
+//!   excludes anyone.
 //! * The coordinator process stops mid-job: on restart, construct the
 //!   coordinator over the same durable [`OperationStore`] and call
 //!   [`SigningCoordinator::recover`] before new jobs. It applies the two
@@ -210,6 +221,7 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     store: Arc<dyn OperationStore>,
     attestation: Option<Arc<dyn AttestationGate>>,
     identities: BTreeMap<ParticipantId, [u8; 32]>,
+    frost_public_packages: BTreeMap<KeyId, Bytes>,
     users: Option<Arc<dyn UserEndpoints>>,
 }
 
@@ -255,11 +267,16 @@ pub struct RecoveredCandidate {
 }
 
 fn uncertain(reservation_id: &ReservationId, session_id: &SigningSessionId, cause: &OicError) -> OicError {
-    OicError::new(
+    let mut e = OicError::new(
         ErrorCode::IssuanceUncertain,
         format!("issuance uncertain for reservation {reservation_id}, signer session {session_id}: {:?}: {}", cause.code, cause.detail),
     )
     .with_culprits(cause.culprits.iter().cloned())
+    .with_unresponsive(cause.unresponsive.iter().cloned());
+    if cause.culprits_confirmed {
+        e = e.with_confirmed_culprits();
+    }
+    e
 }
 
 fn with_note(mut e: OicError, note: Option<String>) -> OicError {
@@ -323,7 +340,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::invalid_request(format!("two adapters with id {id}")));
             }
         }
-        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new(), users: None })
+        Ok(SigningCoordinator { authority, signers: by_participant, adapters: by_adapter, clock, store, attestation: None, identities: BTreeMap::new(), frost_public_packages: BTreeMap::new(), users: None })
     }
 
     /// Look up user parties that have no endpoint from [`Self::new`] in
@@ -347,6 +364,22 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// aggregator's report, marked as such.
     pub fn with_participant_identities(mut self, identities: BTreeMap<ParticipantId, [u8; 32]>) -> Self {
         self.identities = identities;
+        self
+    }
+
+    /// Give the coordinator the FROST public key package of a network key
+    /// (`FrostProvider::network_public_package`; public data, no secret).
+    ///
+    /// With it and [`Self::with_participant_identities`], when aggregation
+    /// fails with `MisbehavingParticipant`, the coordinator checks every
+    /// identity-signed signature share itself against the signing package it
+    /// relayed and each sender's verifying share, so the culprits it records
+    /// are confirmed by the coordinator, not only reported by the aggregating
+    /// signer. Not for user keys (their ad-hoc package is not public) and not
+    /// for networked signers, which build the signing package among
+    /// themselves: there the aggregator's report stays marked as unchecked.
+    pub fn with_frost_public_package(mut self, key_id: KeyId, package: Bytes) -> Self {
+        self.frost_public_packages.insert(key_id, package);
         self
     }
 
@@ -461,6 +494,89 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             signed_tx_id,
             error,
         })
+    }
+
+    /// Run one call to participant `p` and, when the call shows `p` did not
+    /// deliver, name it in [`OicError::unresponsive`]: a weaker finding than
+    /// a culprit, because silence can come from the network and proves
+    /// nothing about the participant.
+    ///
+    /// `p` is named when its call fails `AuthorityUnavailable` (the
+    /// signer network could not reach it, or it timed out); and, with
+    /// `deadline` set, when the call began before the session's signed
+    /// deadline (`envelope.body.issuance_deadline`, the one every signer
+    /// enforces) and returned at or after it, whether it failed or, with
+    /// `strict`, succeeded: a pre-release answer that late is refused as
+    /// `SessionRejected`, since the session is dead. A misbehaviour finding is
+    /// never turned into silence.
+    fn timed<T>(&self, deadline: Option<UnixSeconds>, p: &ParticipantId, strict: bool, call: impl FnOnce() -> OicResult<T>) -> OicResult<T> {
+        let started = self.clock.now();
+        let out = call();
+        let ended = self.clock.now();
+        let late = deadline.is_some_and(|d| started < d && ended >= d);
+        match out {
+            Ok(_) if late && strict => {
+                Err(OicError::new(ErrorCode::SessionRejected, format!("{p} answered after the signed session deadline")).with_unresponsive([p.clone()]))
+            }
+            Ok(v) => Ok(v),
+            // Whatever an endpoint says about its own evidence stays an
+            // accusation: only this coordinator marks culprits confirmed.
+            Err(mut e) => {
+                e.culprits_confirmed = false;
+                if e.code != ErrorCode::MisbehavingParticipant && e.culprits.is_empty() && (e.code == ErrorCode::AuthorityUnavailable || late) {
+                    e = e.with_unresponsive([p.clone()]);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The signers for a retry of `family`'s operation: `candidates` minus
+    /// every participant a recorded attempt of the family proved
+    /// misbehaving (`culprits` of an error with `culprits_confirmed`, that
+    /// is, ones the coordinator checked from signed evidence), with the
+    /// rest moved behind the others: participants that were unresponsive in
+    /// the latest attempt, and participants only accused by an unchecked
+    /// report (an aggregating signer's word). Cut to the number the key needs.
+    ///
+    /// Use it before building the retry job's `participant_set`. It keeps a
+    /// super wallet user key's user party (it is not a validator), puts it
+    /// after the validators (the first participant aggregates), and picks
+    /// `key.threshold` validators of the key from `candidates`, in
+    /// candidate order. [`Self::execute`] does not enforce the choice: it
+    /// signs with the set the job names, so a caller that ignores this
+    /// function can reuse a culprit. A confirmed culprit stays excluded for
+    /// the family until an operator takes a different set by hand; silence
+    /// is forgiven by the next attempt that does not repeat it, and an
+    /// unchecked accusation never excludes anyone, so a wrong report cannot
+    /// make the retry refuse while enough other validators remain.
+    ///
+    /// Refuses (`InvalidRequest`) when fewer than `key.threshold` validators
+    /// remain, naming who was excluded. Not audited; never use with real
+    /// funds.
+    pub fn retry_participants(&self, family: &OperationFamilyId, key: &KeyDescriptor, candidates: &[ParticipantId]) -> OicResult<Vec<ParticipantId>> {
+        let transitions = self.store.transitions(family);
+        let errors = || transitions.iter().filter_map(|t| t.error.as_ref());
+        let culprits: BTreeSet<&ParticipantId> = errors().filter(|e| e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
+        // Accusations nobody checked (an aggregator's report) are not proof:
+        // they only rank the accused behind the others.
+        let accused: BTreeSet<&ParticipantId> = errors().filter(|e| !e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
+        let latest_silent: BTreeSet<&ParticipantId> = transitions.last().and_then(|t| t.error.as_ref()).map(|e| e.unresponsive.iter().collect()).unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let (users, validators): (Vec<&ParticipantId>, Vec<&ParticipantId>) = candidates.iter().filter(|p| seen.insert(*p)).partition(|p| oic_crypto_provider::is_user_participant(p));
+        let usable = |p: &&ParticipantId| key.participants.contains(p) && !culprits.contains(*p);
+        let mut ranked: Vec<&ParticipantId> = validators.iter().copied().filter(usable).collect();
+        ranked.sort_by_key(|p| latest_silent.contains(*p) || accused.contains(*p)); // stable: candidate order inside each group
+        let needed = usize::from(key.threshold);
+        if ranked.len() < needed {
+            let excluded: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
+            return Err(OicError::invalid_request(format!("{} validators of key {} remain after excluding proven culprits [{}]; {needed} are needed", ranked.len(), key.key_id, excluded.join(", "))));
+        }
+        // Validators first: the first endpoint aggregates, and a user party
+        // (a device-backed endpoint) cannot.
+        let mut out: Vec<ParticipantId> = ranked.into_iter().take(needed).cloned().collect();
+        out.extend(users.into_iter().cloned());
+        Ok(out)
     }
 
     /// Record a refusal that happened before anything was reserved.
@@ -667,6 +783,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let generations: BTreeMap<ParticipantId, Epoch> = endpoints.iter().map(|(p, e)| (p.clone(), e.generation())).collect();
         let ctx = SessionContext { session_id, key: &materials.key, payload, participants: &envelope.body.participant_set, generations: &generations };
         let now = self.clock.now();
+        // The deadline every signer enforces and the authority's receipt binds.
+        let deadline = envelope.body.issuance_deadline;
         let user = oic_signer::user_party(&envelope.body, &materials.key, &built.verified)?;
         let networked = endpoints.iter().any(|(_, e)| e.exchanges_peer_messages());
         if let (Some((_, party)), true, oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID) = (&user, networked, materials.key.backend_id.as_str()) {
@@ -677,8 +795,17 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         }
         let mut round1 = Round1::new();
         for (p, ep) in endpoints {
-            let step = ep.open_session(envelope, materials, now)?;
-            opened.push(ep.clone());
+            // A session that opened is aborted even when its answer was late.
+            let mut did_open = false;
+            let step = self.timed(Some(deadline), p, true, || {
+                let step = ep.open_session(envelope, materials, now);
+                did_open = step.is_ok();
+                step
+            });
+            if did_open {
+                opened.push(ep.clone());
+            }
+            let step = step?;
             let msgs = match step {
                 ProtocolStep::Send(msgs) => msgs,
                 ProtocolStep::Waiting => Vec::new(),
@@ -690,8 +817,10 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             if round1.values().any(|messages| !messages.is_empty()) {
                 return Err(OicError::internal("network endpoint exposed an MPC round"));
             }
-            for (_, ep) in endpoints {
-                ep.await_prepared(session_id)?;
+            // A core that waits for a silent peer fails its own preparation
+            // too, so only an unreachable core is named here.
+            for (p, ep) in endpoints {
+                self.timed(None, p, false, || ep.await_prepared(session_id))?;
             }
             return Ok((Vec::new(), None));
         }
@@ -713,7 +842,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 return Err(OicError::internal(format!("more than {MAX_PRE_RELEASE_DELIVERIES} pre-release deliveries in one session")));
             }
             let ep = endpoints.iter().find(|(p, _)| *p == d.to).map(|(_, e)| e).ok_or_else(|| OicError::internal(format!("driver addressed non-participant {}", d.to)))?;
-            match ep.receive(session_id, &d.message)? {
+            match self.timed(Some(deadline), &d.to, true, || ep.receive(session_id, &d.message))? {
                 ProtocolStep::Waiting => {}
                 ProtocolStep::Send(messages) => queue.extend(driver.relay_reply(&ctx, &d.to, messages)?),
                 other => return Err(OicError::internal(format!("{} answered a pre-release message with {other:?}", d.to))),
@@ -741,6 +870,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     ) -> OicResult<UserCoSign> {
         let session_id = ctx.session_id;
         let now = self.clock.now();
+        let deadline = envelope.body.issuance_deadline;
         let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
         let user_round1 = match user.open_session(envelope, materials, now)? {
             ProtocolStep::Send(messages) => match <[_; 1]>::try_from(messages) {
@@ -752,7 +882,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         opened.push(user.clone());
         let mut round1 = Round1::from([(party.participant.clone(), vec![user_round1.clone()])]);
         for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
-            let message = ep.open_user_session(envelope, materials, now, &user_round1)?;
+            let message = self.timed(Some(deadline), p, false, || ep.open_user_session(envelope, materials, now, &user_round1))?;
             opened.push(ep.clone());
             if message.from != *p || message.key_id != *network || message.protocol_version != USER_PROTOCOL_VERSION {
                 return Err(OicError::internal(format!("{p} returned a round-1 message that is not its own user-session commitment")));
@@ -767,8 +897,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 }
             }
         }
-        for (_, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
-            ep.await_prepared(session_id)?;
+        for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
+            self.timed(None, p, false, || ep.await_prepared(session_id))?;
         }
         for d in round2.iter().filter(|d| d.to == party.participant) {
             if user.receive(session_id, &d.message)? != ProtocolStep::Waiting {
@@ -798,6 +928,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let key = &materials.key;
         let network = user_key_network(key).ok_or_else(|| OicError::internal("not a user key"))?;
         let now = self.clock.now();
+        let deadline = envelope.body.issuance_deadline;
         let (_, user) = endpoints.iter().find(|(p, _)| *p == party.participant).ok_or_else(|| OicError::internal("no endpoint for the user party"))?;
         let cores: Vec<&(ParticipantId, Arc<dyn SignerEndpoint>)> = endpoints.iter().filter(|(p, _)| *p != party.participant).collect();
         // The user's messages for each core, in emission order.
@@ -823,7 +954,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let mut from_cores = Vec::new();
         for (p, ep) in &cores {
             let first = std::mem::take(to_core.get_mut(p).expect("queue per core"));
-            let (messages, ready) = ep.open_user_relay(envelope, materials, now, &first)?;
+            let (messages, ready) = self.timed(Some(deadline), p, false, || ep.open_user_relay(envelope, materials, now, &first))?;
             opened.push(ep.clone());
             prepared.insert(p.clone(), ready);
             from_cores.push((p.clone(), messages));
@@ -854,7 +985,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             for (p, ep) in &cores {
                 let batch = std::mem::take(to_core.get_mut(p).expect("queue per core"));
-                let (messages, ready) = ep.user_relay(session_id, key, &batch)?;
+                let (messages, ready) = self.timed(Some(deadline), p, false, || ep.user_relay(session_id, key, &batch))?;
                 prepared.insert(p.clone(), ready);
                 from_cores.push((p.clone(), messages));
             }
@@ -874,9 +1005,12 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     ) -> OicResult<VerifiedSignedTransaction> {
         let session_id = &envelope.body.signer_session_id;
         let now = self.clock.now();
+        let deadline = envelope.body.issuance_deadline;
         let mut shares = Vec::with_capacity(endpoints.len());
         for (p, ep) in endpoints {
-            let steps = ep.release(session_id, release_receipt, now)?;
+            // After release a late share is still a share: only a call that
+            // failed unreachable, or failed across the signed deadline, is named.
+            let steps = self.timed(Some(deadline), p, false, || ep.release(session_id, release_receipt, now))?;
             let outputs: Vec<ProtocolStep> = steps.into_iter().filter(|s| *s != ProtocolStep::Waiting).collect();
             let share = match outputs.as_slice() {
                 [ProtocolStep::Share(b)] => b.clone(),
@@ -886,7 +1020,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             shares.push((p.clone(), share));
         }
         let (aggregator_id, aggregator) = endpoints.first().ok_or_else(|| OicError::internal("empty participant set"))?;
-        let signature = match aggregator.aggregate(session_id, &shares) {
+        let signature = match self.timed(Some(deadline), aggregator_id, false, || aggregator.aggregate(session_id, &shares)) {
             Ok(sig) => sig,
             // A signer whose own journal failed answers RecoveryRequired but keeps
             // the culprits it found; the cleanup below must still run.
@@ -937,18 +1071,23 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let checked = if self.identities.is_empty() {
             Err(OicError::unsupported("no participant identities configured"))
         } else {
-            a.driver.attribute(&ctx, a.transcript, shares, &self.identities)
+            a.driver.attribute(&ctx, a.transcript, shares, &self.identities, self.frost_public_packages.get(&a.materials.key.key_id))
         };
         let names = |c: &[ParticipantId]| c.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+        let mut confirmed = false;
         let (culprits, how) = match checked {
             Ok(found) if !found.is_empty() => {
+                confirmed = true;
                 let how = format!("the coordinator confirmed {} from the signed transcript", names(&found));
                 (found, how)
             }
-            Ok(_) => (
-                vec![aggregator.clone()],
-                format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
-            ),
+            Ok(_) => {
+                confirmed = true;
+                (
+                    vec![aggregator.clone()],
+                    format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
+                )
+            }
             // Only when attribution is unavailable is the aggregator's
             // report kept, labelled unchecked. Any other failure means the
             // evidence the aggregator relayed did not verify, so its
@@ -969,7 +1108,12 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         if reported.code != ErrorCode::MisbehavingParticipant {
             notes.push(format!("the aggregator answered {:?} with its findings", reported.code));
         }
-        OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")))
+        let e = OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")));
+        if confirmed {
+            e.with_confirmed_culprits()
+        } else {
+            e
+        }
     }
 
     /// Pre-issuance failure: abort opened sessions and the reservation.

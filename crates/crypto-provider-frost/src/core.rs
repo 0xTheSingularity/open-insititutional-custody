@@ -803,6 +803,54 @@ pub(crate) fn aggregate_attributed(
     ))
 }
 
+/// Coordinator helper (public data only): name, from the key's public
+/// package and the session's signing package, every participant whose
+/// identity-signed signature share is bad, without holding any share or key.
+///
+/// `public_package` is [`FrostProvider::network_public_package`] of the
+/// network key, `signing_package` the round-2 package the coordinator relayed
+/// (see [`build_signing_package`]), `identities` the participants' Ed25519
+/// identity public keys, and `shares` the `(participant, share)` pairs the
+/// coordinator collected from each participant's own endpoint, as released
+/// (identity-signed, see [`signed_share`]). Returns the sorted culprits; an
+/// empty list means every share is consistent with its sender's verifying
+/// share and round-1 commitment.
+///
+/// Refuses (`ScopeMismatch`) a label without an identity key, (`InvalidSignature`
+/// or `InvalidRequest`) a share that is not validly signed by its label, and
+/// (`InvalidRequest`) a missing or duplicate share. Those refusals prove
+/// nothing against any participant. Not for user sessions, whose ad-hoc
+/// package is not public. Not audited; never use with real funds.
+pub fn attribute_signed_shares(
+    public_package: &[u8],
+    signing_package: &[u8],
+    session_id: &SigningSessionId,
+    key_id: &KeyId,
+    key_epoch: Epoch,
+    identities: &BTreeMap<ParticipantId, [u8; 32]>,
+    shares: &[(ParticipantId, Bytes)],
+) -> OicResult<Vec<ParticipantId>> {
+    let public = PublicKeyPackage::deserialize(public_package).map_err(|e| frost_err("public key package", e))?;
+    let pkg = SigningPackage::deserialize(signing_package).map_err(|e| frost_err("signing package", e))?;
+    let mut ids = BTreeMap::new();
+    for (p, _) in shares {
+        ids.insert(p.clone(), participant_identifier(p)?);
+    }
+    let opened = signed_share::open_all(
+        session_id,
+        key_id,
+        key_epoch,
+        shares,
+        |_| false,
+        |p| identities.get(p).and_then(|k| ed25519_dalek::VerifyingKey::from_bytes(k).ok()),
+    )?;
+    match aggregate_attributed(&pkg, &ids, &public, &opened) {
+        Ok(_) => Ok(Vec::new()),
+        Err(e) if e.code == ErrorCode::MisbehavingParticipant => Ok(e.culprits),
+        Err(e) => Err(e),
+    }
+}
+
 /// Check a final signature the way the chain does: the scheme must be
 /// this backend's, then [`suite::verify_native`] (Ed25519 `verify_strict`,
 /// or BIP340 against the 32-byte x-only key).

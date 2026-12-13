@@ -1221,7 +1221,8 @@ impl Harness {
                 assert!(
                     report.audit.iter().all(|event| event.body.detail.is_empty()
                         || (event.body.action == "signer.session_aborted"
-                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))
+                            && (matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation")
+                                || event.body.detail.starts_with("reason=deadline silent=[\"signer-")))
                         || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))
                         || (event.body.action == "signer.misbehaving_participant" && event.body.detail.starts_with("culprits=[\"signer-"))),
                     "{:?}",

@@ -524,11 +524,44 @@ pub fn sol_chain_with_sealed_shares(world: &World, spl: bool) -> (SolChain, Vec<
 /// [`sol_chain_with_sealed_shares`] with a FROST `threshold`-of-`signers`
 /// key (participants `pid(1)` to `pid(signers)`).
 pub fn sol_chain_with_committee(world: &World, spl: bool, signers: u8, threshold: u16) -> (SolChain, Vec<(ParticipantId, Bytes)>) {
+    let (chain, sealed, _) = sol_chain_with_identities(world, spl, signers, threshold, false);
+    (chain, sealed)
+}
+
+/// Seed of validator `i`'s Ed25519 identity key in [`sol_chain_with_identities`].
+pub fn frost_identity_seed(i: usize) -> [u8; 32] {
+    [0xA0 + i as u8; 32]
+}
+
+/// Identity public keys of validators `pid(1)..pid(n)` as
+/// [`sol_chain_with_identities`] sets them.
+pub fn frost_identities(n: u8) -> BTreeMap<ParticipantId, [u8; 32]> {
+    (1..=n).map(|i| (pid(i), SigningKey::from_bytes(&frost_identity_seed(i as usize - 1)).verifying_key().to_bytes())).collect()
+}
+
+/// [`sol_chain_with_committee`], and with `identity_keys` every validator
+/// also gets an identity key ([`frost_identity_seed`]) and every peer's
+/// public key, so each releases an identity-signed signature share. Also
+/// returns the network key's FROST public key package (public data) for
+/// `SigningCoordinator::with_frost_public_package`.
+pub fn sol_chain_with_identities(world: &World, spl: bool, signers: u8, threshold: u16, identity_keys: bool) -> (SolChain, Vec<(ParticipantId, Bytes)>, Bytes) {
     let sim = Arc::new(SolanaSimulator::new(SolanaSimConfig::with_seed([3; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
     let profile = sim.profile();
     let ids: Vec<ParticipantId> = (1..=signers).map(pid).collect();
     let providers: Vec<Arc<FrostEd25519Provider>> =
         ids.iter().enumerate().map(|(i, p)| Arc::new(FrostEd25519Provider::with_os_rng(p.clone(), [0x50 + i as u8; 32]).unwrap())).collect();
+    if identity_keys {
+        for (i, p) in providers.iter().enumerate() {
+            p.set_identity_key(frost_identity_seed(i));
+        }
+        for a in &providers {
+            for b in &providers {
+                if a.participant() != b.participant() {
+                    a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+                }
+            }
+        }
+    }
     let refs: Vec<&FrostEd25519Provider> = providers.iter().map(|p| p.as_ref()).collect();
     let dkg = run_dkg(
         &refs,
@@ -592,8 +625,9 @@ pub fn sol_chain_with_committee(world: &World, spl: bool, signers: u8, threshold
             }
         }
     }
+    let public_package = providers[0].network_public_package(&key.key_id).unwrap();
     let chain = Chain { profile, adapter, source: Arc::new(SolanaSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
-    (SolChain { chain, sim, mint }, dkg.sealed_shares)
+    (SolChain { chain, sim, mint }, dkg.sealed_shares, public_package)
 }
 
 // ---------------------------------------------------------------------------
