@@ -723,6 +723,8 @@ impl<S: AuthorityStore> Api<S> {
                         }
                     }
                 }
+                // Persists the proposal itself, with the configuration.
+                ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
                 _ => self.apply(&proposal, now)?,
             },
             _ => return Ok(proposal),
@@ -770,7 +772,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
-            ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
+            ConfigurationChange::SignerTrust { .. } => return Err(OicError::internal("signer trust proposals are put in force by apply_signer_trust")),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already

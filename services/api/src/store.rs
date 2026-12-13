@@ -209,6 +209,22 @@ impl ApiStore {
         Ok(())
     }
 
+    /// In one SQLite transaction: compare-and-swap both `a = (kind, id, old,
+    /// new)` and `b`. Returns `Conflict` and writes nothing when either
+    /// stored body is no longer its `old`.
+    pub(crate) fn replace_two<A: serde::Serialize, B: serde::Serialize>(&self, a: (&str, &str, &A, &A), b: (&str, &str, &B, &B)) -> OicResult<()> {
+        let (a_old, a_new) = (serde_json::to_string(a.2).map_err(storage)?, serde_json::to_string(a.3).map_err(storage)?);
+        let (b_old, b_new) = (serde_json::to_string(b.2).map_err(storage)?, serde_json::to_string(b.3).map_err(storage)?);
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        for (kind, id, old, new) in [(a.0, a.1, &a_old, &a_new), (b.0, b.1, &b_old, &b_new)] {
+            if tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3 AND body=?4", params![new, kind, id, old]).map_err(storage)? != 1 {
+                return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
+            }
+        }
+        tx.commit().map_err(storage)
+    }
+
     /// In one SQLite transaction: compare-and-swap `(kind, id)` from `old` to
     /// `new`, and replace every other record of `kind` for which `update`
     /// returns a new value. The transaction holds the write lock from its

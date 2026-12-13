@@ -205,8 +205,7 @@ impl<S: AuthorityStore> Api<S> {
         }
         let delay = current.privilege_expansion_delay_seconds;
         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
-            let state = self.apply_signer_trust(&proposal, now)?;
-            return self.settle(proposal, state);
+            return self.apply_signer_trust(proposal, now);
         }
         let activates_at = UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?);
         let mut scheduled = proposal.clone();
@@ -219,31 +218,47 @@ impl<S: AuthorityStore> Api<S> {
         Ok(scheduled)
     }
 
-    /// Put a quorum-signed signer trust proposal in force: replace the stored
-    /// configuration if it is still the proposal's predecessor and the
-    /// material enrollment in force still carries a quorum of its
-    /// administrators (it may have changed during a delay; signers refuse
-    /// the configuration then, so it is rejected). A repeat after a lost
+    /// Put a quorum-signed signer trust proposal in force and persist it as
+    /// `Active`, in one transaction that also checks the stored proposal is
+    /// still `proposal` and the stored configuration is still its
+    /// predecessor. So a proposal another request rejected meanwhile (say a
+    /// competing one was scheduled) never goes in force, and an installed
+    /// configuration always has an `Active` proposal that local stacks hand
+    /// to signers. Rejected instead when the configuration in force moved
+    /// past its predecessor, or when the material enrollment in force no
+    /// longer carries a quorum of its administrators (it may have changed
+    /// during a delay; signers would refuse it). A repeat after a lost
     /// acknowledgement finds it in force and completes.
-    pub(crate) fn apply_signer_trust(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
+    pub(crate) fn apply_signer_trust(&self, proposal: ConfigurationProposal, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
         let ConfigurationChange::SignerTrust { config } = &proposal.change else {
             return Err(OicError::internal("not a signer trust proposal"));
         };
         let mut signed = SignerTrustConfig::clone(config);
         signed.administrative_signatures = proposal.signatures.clone();
         let current = self.current_signer_trust()?;
+        let active = ProposalState::Active { at: now, commit_sequence: None };
         if current == signed {
-            return Ok(ProposalState::Active { at: now, commit_sequence: None });
+            return self.settle(proposal, active);
         }
         if signed.previous_config_hash != Some(signer_trust_hash(&current)?) {
-            return Ok(ProposalState::Rejected { reason: format!("signer trust configuration epoch {} went in force first", current.config_epoch.0) });
+            let reason = format!("signer trust configuration epoch {} went in force first", current.config_epoch.0);
+            return self.settle(proposal, ProposalState::Rejected { reason });
         }
         if let Err(e) = self.check_enrollment_under(&signed) {
-            return Ok(ProposalState::Rejected { reason: e.detail });
+            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
         }
-        match self.store.replace_record(SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed) {
-            Ok(()) => Ok(ProposalState::Active { at: now, commit_sequence: None }),
-            Err(e) if e.code == ErrorCode::Conflict => Ok(ProposalState::Rejected { reason: "another signer trust configuration went in force first".into() }),
+        let settled = ConfigurationProposal { state: active, ..proposal.clone() };
+        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed)) {
+            Ok(()) => Ok(settled),
+            // The proposal or the configuration moved: decide again from
+            // what is stored now.
+            Err(e) if e.code == ErrorCode::Conflict => {
+                let stored: ConfigurationProposal = self.store.record("proposal", &proposal.proposal_id)?.ok_or_else(|| OicError::internal("signer trust proposal vanished"))?;
+                if stored != proposal {
+                    return Ok(stored);
+                }
+                self.apply_signer_trust(stored, now)
+            }
             Err(e) => Err(e),
         }
     }
