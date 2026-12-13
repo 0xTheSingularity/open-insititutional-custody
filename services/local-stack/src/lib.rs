@@ -696,6 +696,10 @@ impl Stack {
         // older epoch over a newer one.
         let mut trust_saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
         let mut enrollment_saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
+        // Due proposals go in force in the API first, the moment the
+        // signers would put them in force, so the API never accepts a
+        // replacement at an epoch the signers already filled.
+        self.api.activate_due_signer_trust()?;
         let now = self.api.clock.now();
         let mut signed: Vec<oic_signer::SignerTrustConfig> =
             self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();

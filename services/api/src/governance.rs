@@ -665,6 +665,22 @@ impl<S: AuthorityStore> Api<S> {
         }
     }
 
+    /// Put in force every scheduled signer trust proposal whose delay has
+    /// passed, without an access check: for a deployment that hands signed
+    /// configurations to its signers, so the API's configuration in force
+    /// moves when theirs does and a competing proposal at the same epoch is
+    /// refused instead of replacing what the signers already hold. Call it
+    /// before handing configurations to signers.
+    pub fn activate_due_signer_trust(&self) -> OicResult<()> {
+        let now = self.clock.now();
+        for p in self.signer_trust_proposal_records()? {
+            if matches!(p.state, ProposalState::Scheduled { activates_at } if activates_at <= now) {
+                self.advance(p)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move a proposal forward as far as it can go now and persist each step.
     fn advance(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
         let authority = self.coordinator.authority();

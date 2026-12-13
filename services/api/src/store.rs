@@ -227,21 +227,26 @@ impl ApiStore {
 
     /// In one SQLite transaction: compare-and-swap `(kind, id)` from `old` to
     /// `new`, and replace every other record of `kind` for which `update`
-    /// returns a new value. The transaction holds the write lock from its
+    /// returns a new value, provided the record `guard = (kind, id, value)`
+    /// still holds `value`. The transaction holds the write lock from its
     /// start, so `update` sees what concurrent writers committed. Returns
-    /// `Conflict` and writes nothing when the swap fails.
-    pub(crate) fn replace_record_and_update_others<T: serde::Serialize + serde::de::DeserializeOwned>(
+    /// `Conflict` and writes nothing when the swap or the guard fails.
+    pub(crate) fn replace_record_and_update_others<T: serde::Serialize + serde::de::DeserializeOwned, G: serde::Serialize>(
         &self,
-        kind: &str,
-        id: &str,
-        old: &T,
-        new: &T,
+        (kind, id, old, new): (&str, &str, &T, &T),
+        (guard_kind, guard_id, guard): (&str, &str, &G),
         update: impl Fn(T) -> Option<T>,
     ) -> OicResult<()> {
         let old_body = serde_json::to_string(old).map_err(storage)?;
         let new_body = serde_json::to_string(new).map_err(storage)?;
+        let guard_body = serde_json::to_string(guard).map_err(storage)?;
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+        let held: Option<String> =
+            tx.query_row("SELECT body FROM api_records WHERE kind=?1 AND id=?2", params![guard_kind, guard_id], |row| row.get(0)).optional().map_err(storage)?;
+        if held.as_deref() != Some(guard_body.as_str()) {
+            return Err(OicError::new(ErrorCode::Conflict, format!("{guard_kind} {guard_id} changed concurrently; read its current state")));
+        }
         let others: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT id, body FROM api_records WHERE kind=?1 AND id<>?2").map_err(storage)?;
             let rows = stmt.query_map(params![kind, id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage)?;

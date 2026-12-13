@@ -211,11 +211,27 @@ impl<S: AuthorityStore> Api<S> {
         let mut scheduled = proposal.clone();
         scheduled.state = ProposalState::Scheduled { activates_at };
         let reason = format!("superseded by signer trust proposal {}", proposal.proposal_id);
-        self.store.replace_record_and_update_others("proposal", &proposal.proposal_id, &proposal, &scheduled, |other: ConfigurationProposal| {
+        // The predecessor is part of the transaction: a proposal validated
+        // against a configuration since replaced must not supersede schedules
+        // built on the newer one.
+        let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &scheduled);
+        let result = self.store.replace_record_and_update_others(swap, (SIGNER_TRUST.0, SIGNER_TRUST.1, &current), |other: ConfigurationProposal| {
             (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
                 .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
-        })?;
-        Ok(scheduled)
+        });
+        match result {
+            Ok(()) => Ok(scheduled),
+            // The proposal or the configuration moved: decide again from
+            // what is stored now (a moved predecessor rejects it).
+            Err(e) if e.code == ErrorCode::Conflict => {
+                let stored: ConfigurationProposal = self.store.record("proposal", &proposal.proposal_id)?.ok_or_else(|| OicError::internal("signer trust proposal vanished"))?;
+                if stored != proposal {
+                    return Ok(stored);
+                }
+                self.advance_signer_trust(stored, config, now)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Put a quorum-signed signer trust proposal in force and persist it as

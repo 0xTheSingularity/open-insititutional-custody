@@ -920,3 +920,37 @@ async fn signer_trust_installed_before_its_state_write_completes() {
     let (status, done) = admin_approves(&app, &world, &proposal, 1).await;
     assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
 }
+
+/// Once a scheduled signer trust configuration is due, the deployment puts
+/// it in force in the API before handing configurations to signers, so a
+/// competing configuration at the same epoch is refused rather than
+/// replacing what the signers already hold.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_due`
+#[tokio::test]
+async fn signer_trust_due_activation_refuses_a_same_epoch_replacement() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let mut genesis = world.trust_roots(vec![evm.chain.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let wider = |seed: u8| {
+        let mut c = genesis.successor().unwrap();
+        c.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked(format!("approver-{seed}")),
+            person_id: CredentialId::unchecked(format!("approver-{seed}")),
+            verifying_key: SigningKey::from_bytes(&[seed; 32]).verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        });
+        serde_json::to_value(c).unwrap()
+    };
+    let (_, a) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(wider(61))).await;
+    admin_approves(&app, &world, &a, 0).await;
+    let (_, a) = admin_approves(&app, &world, &a, 1).await;
+    assert_eq!(state(&a), "scheduled", "{a}");
+    world.clock.advance(DELAY);
+    api.activate_due_signer_trust().unwrap();
+    assert_eq!(api.current_signer_trust().unwrap().config_epoch, Epoch(2));
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(wider(62))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "epoch 2 is taken: {refused}");
+}
