@@ -1821,6 +1821,11 @@ fn admin_roster_widening_waits_narrowing_is_immediate_and_both_survive_reopen() 
     next.rules[0].max_amount_per_operation = Amount(500);
     assert_eq!(code(a.propose_policy(&resign(next.clone(), &[1, 3]))), ErrorCode::InvalidSignature);
     assert!(matches!(a.propose_policy(&resign(next, &[1, 4])).unwrap(), PolicyChangeOutcome::Activated { .. }), "admin-4 now counts");
+    // Signers verify the active policy against the roster: a quorum of
+    // three needs a policy three administrators signed.
+    let mut three = narrower.successor().unwrap();
+    three.admin_quorum = 3;
+    assert_eq!(code(a.propose_admin_roster(&sign_admin_roster(three, &[admin(1), admin(2), admin(4)]).unwrap())), ErrorCode::InvalidSignature);
     let r = responder();
     let p = FreezeProposal::new(inst(), env(), FreezeScope::Global, r.0.clone(), "incident");
     a.freeze(FreezeScope::Global, r.0.clone(), "incident", &sign_cred(&r, &p.hash().unwrap()).signature).unwrap();

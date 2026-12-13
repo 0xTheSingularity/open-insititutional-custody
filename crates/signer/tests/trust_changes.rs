@@ -632,7 +632,7 @@ fn rescheduling_in_the_same_second_as_a_discard_survives_a_restart() {
     let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
     let mut wider = s.trust_config().successor().unwrap();
     wider.chain_profiles.push(sol_profile());
-    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let wider = TrustChange::SignerTrust(Box::new(sign(&d.c.world, wider)));
     let out = s.propose_trust_change(wider.clone(), t0).unwrap();
     assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
     let again = s.propose_trust_change(wider.clone(), t0).unwrap();

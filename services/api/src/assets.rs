@@ -62,8 +62,8 @@ pub struct AssetEntry {
     pub proposal_id: Option<String>,
 }
 
-/// Body of `POST /v1/material-enrollment/proposals` and
-/// `POST /v1/signer-trust/resign`.
+/// Body of `POST /v1/material-enrollment/proposals`,
+/// `POST /v1/signer-trust/resign` and `POST /v1/policies/resign`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentResign {

@@ -90,7 +90,13 @@ pub enum ConfigurationChange {
     /// A new destination version; `administrative_signatures` are filled from approvals.
     Destination { destination: CounterpartyDestination },
     /// A policy bundle; `administrative_signatures` are filled from approvals.
-    Policy { bundle: PolicyBundle },
+    /// `min_signatures` is set by a re-signing (`POST /v1/policies/resign`):
+    /// the proposal waits for that many administrator signatures.
+    Policy {
+        bundle: PolicyBundle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_signatures: Option<u8>,
+    },
     /// A chain wallet and the key descriptor its ceremony produced.
     Wallet { wallet: ChainWallet, key: Box<KeyDescriptor> },
     /// Authorization to run a key ceremony.
@@ -505,7 +511,39 @@ impl<S: AuthorityStore> Api<S> {
         self.check_mainnet_floor(&bundle, None)?;
         let diff = policy_diff(active.as_ref(), &bundle);
         let hash = policy_hash(&bundle)?;
-        self.new_proposal(principal, ConfigurationChange::Policy { bundle }, hash, diff)
+        self.new_proposal(principal, ConfigurationChange::Policy { bundle, min_signatures: None }, hash, diff)
+    }
+
+    /// Propose signing the active policy again, one epoch up and otherwise
+    /// unchanged (`POST /v1/policies/resign`, body `{"min_signatures": n}`),
+    /// requiring `administer` on every vault. It collects administrator
+    /// signatures through approvals and stays `pending_approvals` until at
+    /// least `min_signatures` of the roster in force count, then goes in
+    /// force at once: nothing widens. Use it before raising the roster's
+    /// quorum, which signers accept only when the policy they verify carries
+    /// it. `InvalidRequest` for `min_signatures` 0 or above the roster's
+    /// size; `StalePolicy` before a policy is active.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
+    pub fn propose_policy_resign(&self, principal: &ApiCredential, request: crate::assets::EnrollmentResign) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let authority = self.coordinator.authority();
+        let admins = authority.admin_roster()?.admin_keys.len();
+        if request.min_signatures == 0 || usize::from(request.min_signatures) > admins {
+            return Err(OicError::invalid_request(format!("min_signatures must be between 1 and the {admins} administrators in force")));
+        }
+        let active = authority.active_policy()?.ok_or_else(|| OicError::new(ErrorCode::StalePolicy, "no active policy to re-sign"))?;
+        let mut next = active.clone();
+        next.policy_epoch = Epoch(active.policy_epoch.0.checked_add(1).ok_or_else(|| OicError::invalid_request("policy epoch exhausted"))?);
+        next.administrative_signatures.clear();
+        let diff = ConfigDiff::from_entries(vec![DiffEntry {
+            path: "administrative_signatures".into(),
+            before: Some(format!("{} signatures", active.administrative_signatures.len())),
+            after: Some(format!("at least {} signatures", request.min_signatures)),
+            widens: false,
+        }]);
+        let hash = policy_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::Policy { bundle: next, min_signatures: Some(request.min_signatures) }, hash, diff)
     }
 
     /// Propose a key ceremony (`POST /v1/recovery-ceremonies/proposals`),
@@ -792,7 +830,13 @@ impl<S: AuthorityStore> Api<S> {
                     return Ok(proposal);
                 }
                 match &proposal.change {
-                    ConfigurationChange::Policy { bundle } => {
+                    // A re-signing waits for every signature it asked for.
+                    ConfigurationChange::Policy { min_signatures: Some(n), .. }
+                        if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(*n) =>
+                    {
+                        return Ok(proposal);
+                    }
+                    ConfigurationChange::Policy { bundle, .. } => {
                         // Mainnet tokens enrolled since the proposal count too.
                         if let Err(e) = self.check_mainnet_floor(bundle, None) {
                             return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
@@ -847,7 +891,7 @@ impl<S: AuthorityStore> Api<S> {
                 }
             }
             ProposalState::Scheduled { activates_at } if now >= *activates_at => match &proposal.change {
-                ConfigurationChange::Policy { bundle } => {
+                ConfigurationChange::Policy { bundle, .. } => {
                     let scheduled = authority.scheduled_policy()?;
                     if scheduled.as_ref().map(|s| s.policy_hash) != Some(proposal.signed_hash) {
                         ProposalState::Rejected { reason: "a newer policy superseded this scheduled change".into() }

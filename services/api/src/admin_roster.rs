@@ -143,12 +143,13 @@ impl<S: AuthorityStore> Api<S> {
 
     /// Refuse (`InvalidSignature`) a roster under which the installed
     /// material enrollment, the signer trust configuration in force or a
-    /// scheduled one lacks an administrative quorum: signers check each
-    /// against the roster they hold and would refuse it, leaving them on
-    /// another roster than the authority. Else guards that what was checked
-    /// is still stored, for the write that relies on the check. Prepare a
+    /// scheduled one, or the active or a scheduled policy lacks an
+    /// administrative quorum: signers check each against the roster they
+    /// hold and would refuse it, leaving them on another roster than the
+    /// authority or unable to sign. Else guards that what was checked is
+    /// still stored, for the write that relies on the check. Prepare a
     /// higher quorum by re-signing first (`POST /v1/material-enrollment/proposals`,
-    /// `POST /v1/signer-trust/resign`).
+    /// `POST /v1/signer-trust/resign`, `POST /v1/policies/resign`).
     fn check_trust_under(&self, roster: &AdminRoster) -> OicResult<Vec<Guard>> {
         let enrollment = self.store.material_enrollment()?;
         if let Some(e) = &enrollment {
@@ -165,6 +166,14 @@ impl<S: AuthorityStore> Api<S> {
                     c.config_epoch.0, roster.admin_quorum
                 )));
             }
+        }
+        // The authority checks the policies again in the transaction that
+        // schedules or activates the roster.
+        let authority = self.coordinator.authority();
+        for bundle in authority.active_policy()?.iter().chain(authority.scheduled_policy()?.map(|s| s.bundle).as_ref()) {
+            oic_policy_kernel::verify_policy_admin_signatures(bundle, &roster.admin_keys, roster.admin_quorum).map_err(|e| {
+                OicError::invalid_signature(format!("policy epoch {} lacks the proposed roster's quorum; re-sign it first: {}", bundle.policy_epoch.0, e.detail))
+            })?;
         }
         fn signer_trust_proposal(body: &str) -> bool {
             serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))

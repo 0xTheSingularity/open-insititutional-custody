@@ -660,8 +660,10 @@ impl Transition<'_> {
     }
 
     /// Checks shared by every roster change: this scope, a quorum of the
-    /// roster's own administrators, and succession from the roster in force
-    /// (one epoch up, naming its hash, signed by a quorum of its administrators).
+    /// roster's own administrators, succession from the roster in force
+    /// (one epoch up, naming its hash, signed by a quorum of its
+    /// administrators), and a quorum of its administrators on the active and
+    /// any scheduled policy.
     fn check_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<Hash32> {
         oic_policy_kernel::verify_admin_roster(roster, &self.config.institution_id, &self.config.environment_id)?;
         oic_policy_kernel::verify_admin_roster_succession(&self.roster(), roster)?;
@@ -677,6 +679,14 @@ impl Transition<'_> {
             if approver || self.config.freeze_responders.iter().any(|(rid, rk)| rid == id || rk == key) {
                 return Err(OicError::invalid_request(format!("administrator {id} must be separate from approval credentials and freeze responders")));
             }
+        }
+        // Signers verify the active policy, and a scheduled one, against the
+        // roster they hold: a roster under which either lacks a quorum would
+        // leave them unable to sign. Re-sign the policy first.
+        for bundle in st.policy.iter().chain(st.scheduled_policy.as_ref().map(|s| &s.bundle)) {
+            oic_policy_kernel::verify_policy_admin_signatures(bundle, &roster.admin_keys, roster.admin_quorum).map_err(|e| {
+                OicError::invalid_signature(format!("policy epoch {} lacks the proposed roster's quorum; re-sign it first: {}", bundle.policy_epoch.0, e.detail))
+            })?;
         }
         drop(st);
         oic_policy_kernel::admin_roster_hash(roster)

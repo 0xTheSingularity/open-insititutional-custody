@@ -329,11 +329,22 @@ export class OicClient {
   /**
    * `POST /v1/signer-trust/resign` (administer on every vault): re-sign the
    * signer trust configuration in force one epoch up, pending until
-   * `minSignatures` administrators signed. Do this and
-   * {@link proposeEnrollmentResign} before raising the roster's quorum.
+   * `minSignatures` administrators signed. Do this,
+   * {@link proposeEnrollmentResign} and {@link proposePolicyResign} before
+   * raising the roster's quorum.
    */
   async proposeSignerTrustResign(minSignatures: number): Promise<ConfigurationProposal> {
     return this.request("POST", "/v1/signer-trust/resign", { min_signatures: minSignatures });
+  }
+
+  /**
+   * `POST /v1/policies/resign` (administer on every vault): re-sign the
+   * active policy one epoch up, pending until `minSignatures` administrators
+   * signed. Do this before raising the roster's quorum or removing an
+   * administrator who signed the active policy.
+   */
+  async proposePolicyResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/policies/resign", { min_signatures: minSignatures });
   }
 }
 

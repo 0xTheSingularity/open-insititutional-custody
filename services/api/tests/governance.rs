@@ -139,13 +139,14 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
     })
 }
 
-/// A world whose active policy (epoch 1) imposes `delay` on widening changes.
+/// A world whose active policy (epoch 1) imposes `delay` on widening
+/// changes; all three provisioned administrators signed it, so a roster
+/// that raises the quorum or drops one of them keeps it valid.
 fn setup(delay: u64) -> (World, EvmChain, tempfile::TempDir, Arc<Api<InMemoryAuthorityStore>>, Router) {
     let world = World::new();
     let evm = evm_chain(&world);
     let mut p = policy(1, vec![rule(&evm.chain.asset.asset_id, 1, 10_000_000)]);
     p.privilege_expansion_delay_seconds = delay;
-    // Every administrator signs, so a signer quorum of three accepts it.
     let h = oic_policy_kernel::policy_hash(&p).unwrap();
     p.administrative_signatures = world.admins.iter().map(|(id, key)| sign(key, id, &h)).collect();
     world.authority.set_policy(&p).unwrap();
@@ -1442,7 +1443,7 @@ async fn scheduled_destination_is_rechecked_against_the_roster_in_force() {
 ///
 /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
 #[tokio::test]
-async fn roster_quorum_rise_needs_a_resigned_signer_trust_config() {
+async fn roster_quorum_rise_needs_a_resigned_signer_trust_config_and_policy() {
     let (world, evm, _dir, api, app) = setup(0);
     let c = &evm.chain;
     let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
@@ -1453,6 +1454,13 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config() {
     )
     .unwrap();
     api.install_material_enrollment(&enrollment).unwrap();
+    // A policy two administrators signed goes in force.
+    let mut policy = world.authority.active_policy().unwrap().unwrap();
+    policy.policy_epoch = Epoch(2);
+    policy.administrative_signatures.clear();
+    let (_, p) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&policy).unwrap())).await;
+    admin_approves(&app, &world, &p, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &p, 1).await.1), "active");
     let mut higher = world.authority.admin_roster().unwrap().successor().unwrap();
     higher.admin_quorum = 3;
     let (status, refused) = propose_roster(&app, &higher).await;
@@ -1471,6 +1479,19 @@ async fn roster_quorum_rise_needs_a_resigned_signer_trust_config() {
     let installed = api.current_signer_trust().unwrap();
     assert_eq!((installed.config_epoch, installed.administrative_signatures.len()), (Epoch(2), 3));
     assert_eq!(installed.chain_profiles, genesis.chain_profiles, "nothing else changed");
+
+    // Signers verify the policy against the roster too.
+    let (status, refused) = propose_roster(&app, &higher).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the policy carries only two: {refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("policy epoch 2"), "{refused}");
+    assert_eq!(call(&app, "POST", "/v1/policies/resign", "admin", Some(json!({ "min_signatures": 0 }))).await.0, StatusCode::BAD_REQUEST);
+    let (status, resign) = call(&app, "POST", "/v1/policies/resign", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{resign}");
+    admin_approves(&app, &world, &resign, 0).await;
+    assert_eq!(state(&admin_approves(&app, &world, &resign, 1).await.1), "pending_approvals", "asked for three");
+    assert_eq!(state(&admin_approves(&app, &world, &resign, 2).await.1), "active");
+    let active = world.authority.active_policy().unwrap().unwrap();
+    assert_eq!((active.policy_epoch, active.administrative_signatures.len(), &active.rules), (Epoch(3), 3, &policy.rules));
 
     let (status, proposal) = propose_roster(&app, &higher).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");

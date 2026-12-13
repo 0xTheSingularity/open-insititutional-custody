@@ -270,7 +270,7 @@ export type ProposalState =
 /** A privileged configuration change (`GET /v1/configuration-proposals/{id}`). */
 export interface ConfigurationProposal {
   proposal_id: string;
-  /** `{ signer_trust: { config, min_signatures? } }`, `{ admin_roster: { roster } }`, `{ enrollment: { enrollment, min_signatures } }`, `{ destination }`, `{ policy }`, `{ wallet }`, `{ recovery_ceremony }`, `{ approval_credential }` or `{ asset }`. */
+  /** `{ signer_trust: { config, min_signatures? } }`, `{ admin_roster: { roster } }`, `{ enrollment: { enrollment, min_signatures } }`, `{ destination }`, `{ policy: { bundle, min_signatures? } }`, `{ wallet }`, `{ recovery_ceremony }`, `{ approval_credential }` or `{ asset }`. */
   change: { signer_trust: { config: SignerTrustConfig } } | { admin_roster: { roster: AdminRoster } } | Record<string, unknown>;
   /** The 32 bytes administrators sign with Ed25519. */
   signed_hash: Hash32;
