@@ -41,6 +41,8 @@ mod settlement;
 mod follower;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+#[cfg(feature = "runtime")]
+pub mod sealed_storage;
 
 #[cfg(feature = "runtime")]
 pub use application::*;

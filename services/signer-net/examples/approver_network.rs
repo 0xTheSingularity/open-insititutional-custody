@@ -53,7 +53,7 @@ fn follower(fixture: &Fixture, committee: &Committee, index: usize) -> FollowerC
         genesis,
         genesis_state: ReplicatedState::default(),
         local_now: now(),
-        storage_key: None,
+        storage_key: oic_at_rest::AtRestKey::from_bytes([0x5a; 32]),
     }
 }
 async fn ready(hosts: &mut [ConsensusHost], committee: &Committee) {

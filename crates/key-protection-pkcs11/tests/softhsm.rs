@@ -165,11 +165,20 @@ fn seal_and_open_run_in_the_token_bind_the_aad_and_refuse_other_keys() {
     assert!(!sealed.windows(secret.len()).any(|w| w == secret));
     assert_ne!(sealed, protection.seal(b"context-a", secret).unwrap(), "IV must be fresh per record");
     assert_eq!(&protection.open(b"context-a", &sealed).unwrap()[..], secret);
-    assert_eq!(protection.open(b"context-b", &sealed).unwrap_err().code, ErrorCode::RecoveryRequired);
-    for position in [0, MAGIC.len(), MAGIC.len() + 12, sealed.len() - 1] {
+    // A record the token decrypts and rejects is never opened. SoftHSM2
+    // answers a failed tag with CKR_GENERAL_ERROR, which a device fault also
+    // returns, so it is reported as unavailable rather than as a record that
+    // does not authenticate; a token that says CKR_ENCRYPTED_DATA_INVALID
+    // gives RecoveryRequired.
+    let not_opened = |code: ErrorCode| matches!(code, ErrorCode::RecoveryRequired | ErrorCode::AuthorityUnavailable);
+    assert!(not_opened(protection.open(b"context-b", &sealed).unwrap_err().code));
+    let mut foreign = sealed.clone();
+    foreign[0] ^= 1;
+    assert_eq!(protection.open(b"context-a", &foreign).unwrap_err().code, ErrorCode::RecoveryRequired, "not this format");
+    for position in [MAGIC.len(), MAGIC.len() + 12, sealed.len() - 1] {
         let mut tampered = sealed.clone();
         tampered[position] ^= 1;
-        assert_eq!(protection.open(b"context-a", &tampered).unwrap_err().code, ErrorCode::RecoveryRequired, "byte {position}");
+        assert!(not_opened(protection.open(b"context-a", &tampered).unwrap_err().code), "byte {position}");
     }
     assert!(protection.open(b"context-a", &sealed[..MAGIC.len() + 12 + 15]).is_err());
 
@@ -178,7 +187,7 @@ fn seal_and_open_run_in_the_token_bind_the_aad_and_refuse_other_keys() {
     assert_eq!(&reopened.open(b"context-a", &sealed).unwrap()[..], secret);
     // Another token key, even in the same token, does not.
     let other = Pkcs11KeyProtection::generate(&cfg(&config.token_label, "other-key")).unwrap();
-    assert_eq!(other.open(b"context-a", &sealed).unwrap_err().code, ErrorCode::RecoveryRequired);
+    assert!(not_opened(other.open(b"context-a", &sealed).unwrap_err().code));
 
     // Decryption really happens in the token: the same AES-GCM decrypt through
     // a raw session with the key handle yields the plaintext.
