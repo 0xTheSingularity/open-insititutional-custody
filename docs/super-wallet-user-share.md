@@ -39,6 +39,11 @@ The full flow runs in
 1. **Network key.** The validators run the existing DKG (`run_dkg`, or
    `dkg_part1..3`). Each validator then calls `set_identity_key(seed)`, and
    calls `set_peer_identity(peer, key)` for every peer.
+   With these keys every validator signs its signature share
+   ([`signed_share`](../crates/crypto-provider-frost/src/signed_share.rs)),
+   `aggregate` accepts only signed shares from validators, and
+   `FrostEd25519UserSigner::with_validator_identities` gives the user side
+   the same check, so `OicError::culprits` names a proven sender.
 2. **Share secret.** The user picks one source:
    - **Wallet signature.** Call `enrollment_message(...)` to get `M(W)` in
      EIP-4361 form. The wallet signs it twice. Pass both signatures to

@@ -207,6 +207,42 @@ pub struct SuperWalletVector {
     pub address_key_hex: String,
 }
 
+/// One identity-signed FROST signature share (`vectors/frost-signed-share.json`;
+/// not audited; never use with real funds). Gap 0001-15, item 4b.
+///
+/// Use: an independent implementation computes `statement_hex` as
+/// `SHA-256(domain || CanonicalEncode({backend_id, session_id, key_id,
+/// key_epoch, from, to: null, round: 2, message_hash: SHA-256(share)}))`
+/// with `domain = "OIC/FROST_SIGNED_SHARE/v1"` (the canonical encoding and
+/// `domain_hash` of `spec/`), checks `signature_hex` over it with Ed25519
+/// `verify_strict` under `identity_public_key_hex`, and rebuilds
+/// `envelope_hex = CanonicalEncode({message: share, signature})`. The
+/// conformance test `frost_signed_share_vectors_match_an_independent_derivation`
+/// does so, and the generator builds the file with the provider's own
+/// `signed_share::sign_share`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedShareVector {
+    /// Unique name of the case within the file.
+    pub name: String,
+    /// Backend id bound into the statement.
+    pub backend_id: String,
+    /// The sender's Ed25519 identity public key, hex.
+    pub identity_public_key_hex: String,
+    pub session_id: String,
+    pub key_id: String,
+    pub key_epoch: u64,
+    /// The sending participant.
+    pub from: String,
+    /// The 32-byte FROST signature share being signed, hex.
+    pub share_hex: String,
+    /// The hash the identity key signs, hex.
+    pub statement_hex: String,
+    /// Ed25519 signature over the statement, hex.
+    pub signature_hex: String,
+    /// The signed share as released: canonical CBOR, hex.
+    pub envelope_hex: String,
+}
+
 /// Re-derived content of a domain vector, returned by [`compute`]. Compare
 /// each field with the matching [`DomainVector`] field.
 #[derive(Clone, Debug, PartialEq, Eq)]
