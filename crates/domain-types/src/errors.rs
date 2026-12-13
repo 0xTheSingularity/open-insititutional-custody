@@ -106,12 +106,22 @@ pub struct OicError {
     /// empty, so errors without culprits encode exactly as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub culprits: Vec<crate::ParticipantId>,
+    /// Participants that did not answer, or answered after the signed
+    /// session deadline: a weaker finding than [`OicError::culprits`].
+    /// Silence can come from the network as well as from the participant, so
+    /// it never proves misbehaviour; use it to order the next session's
+    /// signers, not to exclude anyone for good. Empty for every other error.
+    ///
+    /// Set it with [`OicError::with_unresponsive`]. Omitted from the
+    /// serialized form when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresponsive: Vec<crate::ParticipantId>,
 }
 
 impl OicError {
     /// Build an error with any `code`; prefer the named constructors below.
     pub fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
-        OicError { code, detail: detail.into(), culprits: Vec::new() }
+        OicError { code, detail: detail.into(), culprits: Vec::new(), unresponsive: Vec::new() }
     }
     /// A [`ErrorCode::MisbehavingParticipant`] error naming `culprits`.
     ///
@@ -130,6 +140,15 @@ impl OicError {
         self.culprits.extend(culprits);
         self.culprits.sort();
         self.culprits.dedup();
+        self
+    }
+    /// Return this error with `participants` added to
+    /// [`OicError::unresponsive`] (sorted, deduplicated). It names who stayed
+    /// silent past a deadline; it is not an accusation of misbehaviour.
+    pub fn with_unresponsive(mut self, participants: impl IntoIterator<Item = crate::ParticipantId>) -> Self {
+        self.unresponsive.extend(participants);
+        self.unresponsive.sort();
+        self.unresponsive.dedup();
         self
     }
     /// Build an [`ErrorCode::UnsupportedCapability`] error with `detail`.

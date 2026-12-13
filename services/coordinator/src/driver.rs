@@ -127,6 +127,7 @@ pub trait BackendDriver: Send + Sync {
         _transcript: &[PeerMessage],
         _shares: &[(ParticipantId, Bytes)],
         _identities: &BTreeMap<ParticipantId, [u8; 32]>,
+        _public_package: Option<&Bytes>,
     ) -> OicResult<Vec<ParticipantId>> {
         Err(OicError::unsupported(format!("backend {} has no coordinator-side attribution", self.backend_id())))
     }
@@ -230,6 +231,35 @@ impl BackendDriver for FrostEd25519Driver {
             });
         }
         Ok(out)
+    }
+
+    /// Checks every identity-signed share against the network key's public
+    /// package and the signing package the coordinator relayed, so the
+    /// culprits are proven senders the coordinator confirmed itself. It
+    /// needs the transcript (in-process endpoints; networked cores exchange
+    /// their own commitments, so the transcript is empty) and the public
+    /// package from `with_frost_public_package`; without either it refuses
+    /// with `UnsupportedCapability` and the coordinator records the
+    /// aggregator's report as unchecked. Not audited; never use with real
+    /// funds.
+    fn attribute(
+        &self,
+        ctx: &SessionContext<'_>,
+        transcript: &[PeerMessage],
+        shares: &[(ParticipantId, Bytes)],
+        identities: &BTreeMap<ParticipantId, [u8; 32]>,
+        public_package: Option<&Bytes>,
+    ) -> OicResult<Vec<ParticipantId>> {
+        let public = public_package.ok_or_else(|| OicError::unsupported(format!("no FROST public key package configured for key {}", ctx.key.key_id)))?;
+        if !shares.iter().any(|(_, b)| oic_crypto_provider_frost_ed25519::signed_share::is_signed_share(b.as_slice())) {
+            return Err(OicError::unsupported("the signers released plain shares (no identity keys), so a share's sender cannot be proven"));
+        }
+        let mut packages = transcript.iter().filter(|m| m.round == 2 && m.session_id == *ctx.session_id).map(|m| &m.payload);
+        let package = packages.next().ok_or_else(|| OicError::unsupported("the coordinator relayed no signing package (networked signers exchange their own)"))?;
+        if packages.any(|other| other != package) {
+            return Err(OicError::invalid_request("the relayed signing packages differ"));
+        }
+        oic_crypto_provider_frost_ed25519::attribute_signed_shares(public.as_slice(), package.as_slice(), ctx.session_id, &ctx.key.key_id, ctx.key.key_epoch, identities, shares)
     }
 }
 
@@ -513,6 +543,7 @@ impl BackendDriver for Cggmp24Secp256k1Driver {
         transcript: &[PeerMessage],
         shares: &[(ParticipantId, Bytes)],
         identities: &BTreeMap<ParticipantId, [u8; 32]>,
+        _public_package: Option<&Bytes>,
     ) -> OicResult<Vec<ParticipantId>> {
         let session = cggmp24_backend::attribution::SigningSession {
             session_id: ctx.session_id,

@@ -308,6 +308,33 @@ fn frost_private_ipc_to_native_solana_with_reordered_rounds() {
     }
 }
 
+/// Gap 0001-15 (c): when the envelope's signed deadline passes before a core
+/// is prepared, its signed journal names the peers it never heard from, as a
+/// finding about silence. Before the deadline nothing is swept, and a core
+/// that never opened the session journals nothing.
+#[test]
+fn a_core_names_the_peers_it_never_heard_from_when_the_signed_deadline_passes() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let chain = &sol.chain;
+    let network = Harness::new(&world, chain); // no pump: no peer message arrives
+    let (envelope, materials) = authorization(&world, chain, "silent-peer");
+    let endpoints = network.endpoints();
+    endpoints[0].open_session(&envelope, &materials, now()).unwrap();
+    let aborted = |i: usize| network.audits[i].events_since(0, 16).unwrap().into_iter().filter(|e| e.body.action == "signer.session_aborted").collect::<Vec<_>>();
+
+    network.clients[0].outbound_at(0).unwrap();
+    assert!(aborted(0).is_empty(), "nothing is swept before the deadline");
+    world.clock.set(envelope.body.issuance_deadline.0 + 1);
+    network.clients[0].outbound_at(0).unwrap();
+    network.clients[1].outbound_at(0).unwrap();
+    let events = aborted(0);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].body.detail, format!("reason=deadline silent=[\"{}\"]", pid(2)));
+    assert!(aborted(1).is_empty(), "a core that never opened the session names nobody");
+    oic_audit::verify_checkpoint(&network.audits[0].checkpoint().unwrap(), &network.audits[0].verifying_key()).unwrap();
+}
+
 #[test]
 fn tampered_open_and_gateway_mpc_forgery_produce_no_output() {
     let world = World::new();
