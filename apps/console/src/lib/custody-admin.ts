@@ -85,7 +85,9 @@ function route(path: string, method: string): Route | null {
   const revoke = /^api-credentials\/([^/]+)\/revocations$/.exec(path);
   if (revoke && method === "POST") {
     const id = decodeURIComponent(revoke[1]);
-    if (!CREDENTIAL.test(id)) return null;
+    // Any id the API enrolls (1 to 128 printable ASCII characters without
+    // spaces) can be revoked, including ones enrolled outside the console.
+    if (!/^[\x21-\x7e]{1,128}$/.test(id)) return null;
     return { method, capability: "config.request", upstream: `/v1/api-credentials/${encodeURIComponent(id)}/revocations`, kind: "revoke", id };
   }
   if (path === "recovery-drills" && method === "POST") return { method, capability: "recovery.record", upstream: "/v1/recovery-drills", kind: "drill" };
@@ -273,7 +275,8 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     principal = withDb(env, (db) => {
       const p = authenticate(db, request);
       requireCapability(p, r.capability);
-      if (r.kind !== "read" && r.kind !== "webhooks" && r.kind !== "credentials" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
+      // The credential inventory spans every vault, so it needs all-vault access too.
+      if (r.kind !== "read" && r.kind !== "webhooks" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
       if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request" || r.kind === "credential" || r.kind === "revoke") && custodyVoters(db) < ADMIN_QUORUM)
         throw new AuthError(409, `This change needs ${ADMIN_QUORUM} active admins to approve it. Invite a second admin first.`);
       if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))

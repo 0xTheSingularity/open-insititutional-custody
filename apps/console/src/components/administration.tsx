@@ -2991,7 +2991,9 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {(roster.error || drills.error) && <Problem title="Recovery status unavailable">{roster.error || drills.error}</Problem>}
-        {roster.data && drills.data && (
+        {/* After a failed read the hook keeps the last records; they no
+            longer show readiness, so nothing is labelled current. */}
+        {roster.data && drills.data && !roster.error && !drills.error && (
           <Table>
             <TableHeader>
               <TableRow>
@@ -3035,7 +3037,7 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
             </TableBody>
           </Table>
         )}
-        {drills.data && drills.data.length > 0 && (
+        {drills.data && drills.data.length > 0 && !roster.error && !drills.error && (
           <div className="space-y-2">
             <h3 className="text-sm font-medium">Recorded drills</h3>
             {drills.data.map((d) => (
@@ -3188,7 +3190,9 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
       } catch (e) {
         // No reply or a server failure leaves the outcome unknown; a 4xx
         // refusal means no proposal holds this token's hash.
-        const refused = e instanceof CustodyRequestError && e.status !== null && e.status < 500;
+        // Only a reply that says no is a refusal; an unreadable success
+        // (outcome unknown) may have created the proposal, so the token stays.
+        const refused = e instanceof CustodyRequestError && !e.outcomeUnknown && e.status !== null && e.status >= 400 && e.status < 500;
         setIssued({ ...pending, status: refused ? "refused" : "uncertain" });
         if (refused) throw e;
         throw new Error(`The proposal for ${pending.id} was not confirmed. Retry proposal sends the same request and cannot create a second credential.`);
@@ -3385,7 +3389,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
               <Label htmlFor="cred-reason">Why it is needed</Label>
               <Input id="cred-reason" required maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} />
             </div>
-            <Button type="submit" disabled={action.busy || (!!issued && issued.status !== "proposed") || !id.trim() || !reason.trim() || !scopes.length || !vaults.length}>
+            <Button type="submit" disabled={action.busy || !!issued || !id.trim() || !reason.trim() || !scopes.length || !vaults.length}>
               Generate token and propose
             </Button>
           </form>
