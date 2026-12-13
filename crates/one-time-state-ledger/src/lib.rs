@@ -664,8 +664,14 @@ pub struct FileKeyEpochFloor {
 }
 
 impl FileKeyEpochFloor {
-    /// Use (or later create, mode 0700) the floor directory `dir`, whose
-    /// parent must exist: `oic-node` keeps it beside the ledger witness.
+    /// Use (or later create, mode 0700) the floor directory `dir`.
+    ///
+    /// Contract: `dir`'s parent is a durable directory that provisioning
+    /// created and synced before any instance runs (`oic-node` keeps the
+    /// floor beside the ledger witness, in the witness file's directory).
+    /// Advances sync up to that parent and never open ancestors above it.
+    /// A missing parent (`AuthorityUnavailable`) and a parent that is
+    /// itself a floor directory (`InvalidRequest`) are refused.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         FileKeyEpochFloor { dir: dir.into(), lock: Mutex::new(()) }
     }
@@ -683,6 +689,12 @@ impl FileKeyEpochFloor {
         let parent = as_dir(&anchor).to_path_buf();
         if !parent.is_dir() {
             return Err(unavailable(format!("floor directory parent {} does not exist; create it (it holds the ledger witness)", parent.display())));
+        }
+        // Another floor directory is not a durable anchor: its creator may
+        // not yet have synced its own entry. Every floor directory appears
+        // with its `.anchor` already inside, so a nested one is refused.
+        if parent.join(".anchor").exists() {
+            return Err(OicError::invalid_request(format!("floor directory parent {} is itself a floor directory", parent.display())));
         }
         let name = self.dir.file_name().ok_or_else(|| OicError::invalid_request("floor directory has no name"))?;
         let mut temp = name.to_os_string();
@@ -1109,6 +1121,13 @@ mod tests {
         let floor = FileKeyEpochFloor::new(root.path().join("missing").join("floors"));
         assert_eq!(floor.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable);
         assert!(!root.path().join("missing").exists(), "no parent was created");
+        // A floor directory is no anchor: its creator may not have synced
+        // its entry yet, so a floor nested in it is refused.
+        let outer = FileKeyEpochFloor::new(root.path().join("new"));
+        outer.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap();
+        let nested = FileKeyEpochFloor::new(root.path().join("new").join("floors"));
+        assert_eq!(nested.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert!(!root.path().join("new").join("floors").exists());
     }
 
     /// The floor directory's creation is synced up to the nearest ancestor
