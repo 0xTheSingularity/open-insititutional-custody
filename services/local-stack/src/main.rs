@@ -49,6 +49,12 @@ enum Command {
         #[arg(long)]
         state: PathBuf,
     },
+    /// Seal, once, an installation provisioned before its Class C stores
+    /// were encrypted at rest. Stop the server first; safe to rerun.
+    SealState {
+        #[arg(long)]
+        state: PathBuf,
+    },
     /// Write an unsigned native transfer intent from the enrolled public catalog.
     Intent {
         #[arg(long)]
@@ -137,6 +143,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await??;
             println!("{}", serde_json::to_string_pretty(&addresses)?);
+        }
+        Command::SealState { state } => {
+            let report = tokio::task::spawn_blocking(move || oic_service_local_stack::seal_state(&state)).await??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Intent {
             catalog,

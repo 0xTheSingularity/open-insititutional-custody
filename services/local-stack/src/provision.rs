@@ -524,7 +524,13 @@ pub(crate) fn finish(
         network,
         anchors,
     };
-    write_new(&state.join("provisioned.json"), &p)?;
+    // The at-rest key comes first: every Class C store, starting with
+    // provisioned.json (destinations), is sealed under it. A key left by a
+    // bootstrap that crashed before provisioned.json sealed nothing yet, so
+    // it is reused rather than refused.
+    let key_path = state.join(STORAGE_KEY);
+    let storage_key = if key_path.exists() { oic_at_rest::AtRestKey::load(&key_path)? } else { oic_at_rest::AtRestKey::create(&key_path)? };
+    write_new_sealed(&state.join("provisioned.json"), &p, &storage_key, PROVISIONED_PURPOSE)?;
     write_new(&state.join("secrets.json"), secrets)?;
     // DEVELOPMENT ONLY: keep the admin keys and a freeze responder key so the
     // local stack can finish governance flows (see dev_admin.rs).

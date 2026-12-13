@@ -979,6 +979,165 @@ fn unprovisioned_state_advice_matches_what_the_directory_holds() {
     assert!(advice(&[]).contains("was never provisioned"));
 }
 
+/// Every state file that is not a simulated chain, byte for byte, with the
+/// SQLite WAL folded in by the caller's checkpoint.
+fn state_files(state: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(state)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+        // The simulators are the (public) chains themselves, not custody
+        // stores: a destination on chain is public by construction.
+        .filter(|(name, _)| !name.contains("simulator"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// `file: needle` for every needle a state file holds in plaintext.
+fn leaks(state: &std::path::Path, needles: &[String]) -> Vec<String> {
+    state_files(state)
+        .into_iter()
+        .flat_map(|(name, bytes)| {
+            needles
+                .iter()
+                .filter(|n| bytes.windows(n.len()).any(|w| w == n.as_bytes()))
+                .map(|n| format!("{name}: {n}"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Turn a sealed installation back into the layout every installation had
+/// before audit 0001-19: the same files, plaintext, and no storage.key.
+fn unseal_to_legacy(state: &std::path::Path) {
+    let key = oic_at_rest::AtRestKey::load(state.join("storage.key")).unwrap();
+    for (name, purpose) in [
+        ("provisioned.json", "OIC/AT_REST/local-provisioned/v1"),
+        ("authority.json", oic_authorization_state::SEALED_SNAPSHOT_PURPOSE),
+        ("operations.json", oic_service_reconciler::SEALED_OPERATIONS_SNAPSHOT_PURPOSE),
+    ] {
+        let path = state.join(name);
+        fs::write(&path, oic_at_rest::open(&key, purpose, &fs::read(&path).unwrap()).unwrap()).unwrap();
+    }
+    for (name, purpose) in [
+        ("coordinator.jsonl", oic_service_coordinator::SEALED_OPERATIONS_PURPOSE),
+        ("submissions.jsonl", oic_service_broadcaster::SEALED_SUBMISSIONS_PURPOSE),
+    ] {
+        let path = state.join(name);
+        let mut plain = Vec::new();
+        for line in fs::read(&path).unwrap().split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            plain.extend(oic_at_rest::open_line(&key, purpose, line).unwrap());
+            plain.push(b'\n');
+        }
+        fs::write(&path, plain).unwrap();
+    }
+    let db = rusqlite::Connection::open(state.join("api.sqlite")).unwrap();
+    for table in ["api_intents", "api_records"] {
+        let rows: Vec<(i64, String)> = db
+            .prepare(&format!("SELECT rowid, body FROM {table}"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (rowid, body) in rows {
+            // A sealed row holds [id, body]; its key is a tag of the id.
+            let (id, plain): (String, String) =
+                serde_json::from_slice(&oic_at_rest::open_line(&key, oic_service_api::SEALED_BODY_PURPOSE, body.as_bytes()).unwrap()).unwrap();
+            db.execute(&format!("UPDATE {table} SET id=?1, body=?2 WHERE rowid=?3"), rusqlite::params![id, plain, rowid]).unwrap();
+        }
+    }
+    db.execute_batch("DELETE FROM api_index; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(db);
+    fs::remove_file(state.join("storage.key")).unwrap();
+}
+
+fn seal_state(install: &Installation) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
+        .args(["seal-state", "--state"])
+        .arg(&install.state)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "seal-state: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Audit 0001-19: no local-stack store holds Class C data (intents,
+/// candidates, destinations) in plaintext; an installation from before
+/// sealing is refused at startup, sealed once by `seal-state`, and keeps
+/// its payments. Control: the same sweep finds every needle in the legacy
+/// plaintext layout, so a sweep that finds nothing is meaningful.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_plaintext_install_is_migrated_once_and_holds_no_class_c_plaintext() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let id = "class-c-sweep-evm";
+    prepare(&install, &s, "evm", id).await;
+    let issued_json = s.ok("POST", &format!("/v1/intents/{id}/submit"), &install.token("console"), None).await;
+    let issued: IntentRecord = serde_json::from_value(issued_json.clone()).unwrap();
+    let catalog = s.ok("GET", "/local/v1/catalog", &install.token("reader"), None).await;
+    drop(s);
+    // The destination prepare() paid, as the catalog serializes it.
+    let destination = catalog["destinations"][chain_index("evm")]["address"].as_str().unwrap().to_string();
+    let tx = issued_json["issuance"]["signed"]["signed"]["chain_tx_id"].as_str().unwrap().to_string();
+    let needles = vec![id.to_string(), destination, tx];
+
+    assert_eq!(leaks(&install.state, &needles), Vec::<String>::new(), "a sealed install leaks Class C");
+
+    unseal_to_legacy(&install.state);
+    // A legacy process stopped between writing a snapshot temporary and
+    // renaming it (Codex finding on PR #112): the authority store's
+    // `<path>.tmp` and the reconciler's tempfile `.tmpXXXXXX` each hold a
+    // whole plaintext snapshot.
+    let interrupted = [("authority.json", "authority.json.tmp"), ("authority.json.hwm", "authority.json.hwm.tmp"), ("operations.json", ".tmpQx7Zk2")];
+    for (store, temporary) in interrupted {
+        fs::copy(install.state.join(store), install.state.join(temporary)).unwrap();
+    }
+    let legacy = leaks(&install.state, &needles);
+    for store in ["provisioned.json", "api.sqlite", "coordinator.jsonl", "submissions.jsonl", "authority.json.tmp"] {
+        assert!(legacy.iter().any(|l| l.starts_with(&format!("{store}: "))), "control: {store} missing from {legacy:?}");
+    }
+    let refused = oic_service_local_stack::Stack::open(&install.state, false, false).err().expect("a plaintext install must not open");
+    assert_eq!(refused.code, ErrorCode::RecoveryRequired);
+    assert!(refused.detail.contains("seal-state"), "{}", refused.detail);
+
+    // A testnet bootstrap retried before sealing set its first attempt aside
+    // with plaintext stores (Codex review on PR #112): seal-state refuses,
+    // names it and changes nothing until the operator moves it away.
+    let archive = install.state.join("incomplete-bootstrap-1700000000");
+    fs::create_dir_all(archive.join("handoff")).unwrap();
+    fs::copy(install.state.join("provisioned.json"), archive.join("provisioned.json")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_oic-local-stack")).args(["seal-state", "--state"]).arg(&install.state).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains("incomplete-bootstrap-1700000000") && stderr.contains("move it out of the state directory"), "{stderr}");
+    assert!(!install.state.join("storage.key").exists(), "a refused migration created the key");
+    assert!(install.state.join("authority.json.tmp").exists(), "a refused migration removed a temporary");
+    fs::remove_dir_all(&archive).unwrap();
+
+    let report = seal_state(&install);
+    assert_eq!(report["created_key"], true, "{report}");
+    assert!(report["sealed_api_records"].as_u64().unwrap() > 0, "{report}");
+    let sealed: Vec<&str> = report["sealed_files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(sealed, ["provisioned.json", "authority.json", "operations.json", "coordinator.jsonl", "submissions.jsonl"], "{report}");
+    assert_eq!(report["removed_temporaries"], json!([".tmpQx7Zk2", "authority.json.hwm.tmp", "authority.json.tmp"]), "{report}");
+    for (_, temporary) in interrupted {
+        assert!(!install.state.join(temporary).exists(), "{temporary} survived the migration");
+    }
+    assert_eq!(leaks(&install.state, &needles), Vec::<String>::new(), "the migration left Class C plaintext");
+
+    let again = seal_state(&install);
+    assert_eq!(again, json!({"created_key": false, "sealed_files": [], "sealed_api_records": 0, "removed_temporaries": []}));
+
+    let s = Server::start(&install, false).await;
+    let reread: IntentRecord = serde_json::from_value(
+        s.ok("POST", &format!("/v1/intents/{id}/submit"), &install.token("console"), None).await,
+    )
+    .unwrap();
+    assert_eq!(reread.issuance, issued.issuance, "the sealed install rebroadcasts the identical stored bytes");
+}
+
 // ---------------------------------------------------------------------------
 // Super wallet users on the local stack (FROST Ed25519). Not audited; never
 // use with real funds.

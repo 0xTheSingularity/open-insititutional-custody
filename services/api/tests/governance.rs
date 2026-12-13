@@ -91,6 +91,10 @@ impl TokenDirectory for FixedTokens {
     }
 }
 
+fn store_key() -> oic_at_rest::AtRestKey {
+    oic_at_rest::AtRestKey::from_bytes([0x5a; 32])
+}
+
 fn api(world: &World, c: &Chain, path: &std::path::Path) -> Arc<Api<InMemoryAuthorityStore>> {
     api_with(world, c, path, false)
 }
@@ -114,7 +118,8 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool) -> 
         .insert(c.key.key_id.clone(), c.nodes.iter().take(c.key.threshold as usize).map(|n| n.id.clone()).collect());
     let broadcaster = Broadcaster::new(world.authority.clone(), Arc::new(MemorySubmissionStore::new()), world.clock.clone());
     Arc::new(Api {
-        store: Arc::new(ApiStore::open(path, inst(), env_id()).unwrap()),
+        // Sealed, as every deployment opens it (audit 0001-19).
+        store: Arc::new(ApiStore::open_sealed(path, inst(), env_id(), store_key()).unwrap()),
         coordinator: Arc::new(coordinator(world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new()))),
         broadcaster: Arc::new(broadcaster),
         reconciler: Arc::new(
@@ -521,7 +526,7 @@ impl WebhookTransport for Recorder {
 
 #[tokio::test]
 async fn webhooks_deliver_signed_events_in_order_and_retry() {
-    let (world, evm, _dir, api, app) = setup(0);
+    let (world, evm, dir, api, app) = setup(0);
     let subscribe = |id: &str, kinds: Value| json!({ "subscription_id": id, "url": format!("https://hooks.example/{id}"), "kinds": kinds });
     assert_eq!(call(&app, "POST", "/v1/webhooks", "only-read", Some(subscribe("all", json!([])))).await.0, StatusCode::FORBIDDEN);
     let insecure = json!({ "subscription_id": "x", "url": "http://hooks.example/x", "kinds": [] });
@@ -573,6 +578,9 @@ async fn webhooks_deliver_signed_events_in_order_and_retry() {
     let (status, read) = call(&app, "GET", "/v1/webhooks/all", "only-audit", None).await;
     assert_eq!((status, read["acknowledged_sequence"].clone()), (StatusCode::OK, json!(sequences[2])));
     assert!(api.deliver_webhooks(&recorder, 100).unwrap().iter().all(|d| d.delivered == 0), "nothing redelivered after acknowledgment");
+    // Codex review on PR #112: delivery health is written sealed under its
+    // row tag, so the sealed store still opens (a plaintext row is refused).
+    ApiStore::open_sealed(dir.path().join("api.sqlite"), inst(), env_id(), store_key()).unwrap();
 }
 
 /// Offboarding a member: their custody approval passkey stays enrolled until

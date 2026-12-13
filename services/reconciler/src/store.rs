@@ -189,9 +189,16 @@ fn io_error(e: impl std::fmt::Display) -> OicError {
 /// One writer per file, atomic snapshots, fsynced file and directory. A failed
 /// durability operation poisons the live store: reopen and recover, do not
 /// continue dispatching intents with an ambiguous commit outcome.
+/// Purpose label authenticated into a sealed operations snapshot.
+pub const SEALED_OPERATIONS_SNAPSHOT_PURPOSE: &str = "OIC/AT_REST/reconciler-operations/v1";
+
+/// The reconciler's snapshot store. Movements, journal entries, workflow
+/// intents and approvals carry counterparties and amounts (Class C), so an
+/// installation opens it with [`OperationsStore::open_sealed`].
 pub struct OperationsStore {
     inner: Mutex<Option<OperationsExport>>,
     path: Option<PathBuf>,
+    key: Option<oic_at_rest::AtRestKey>,
     _lock: Option<File>,
 }
 
@@ -201,6 +208,7 @@ impl OperationsStore {
         Self {
             inner: Mutex::new(Some(OperationsExport::default())),
             path: None,
+            key: None,
             _lock: None,
         }
     }
@@ -212,7 +220,21 @@ impl OperationsStore {
     /// `AuthorityUnavailable` for I/O failures. Cryptographic integrity is checked
     /// separately when opening the reconciler.
     pub fn open(path: impl AsRef<Path>) -> OicResult<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_keyed(path.as_ref(), None)
+    }
+
+    /// As [`OperationsStore::open`], with every snapshot sealed under `key`
+    /// (purpose [`SEALED_OPERATIONS_SNAPSHOT_PURPOSE`]). A plaintext
+    /// snapshot, one sealed under another key, or a modified one is
+    /// `RecoveryRequired`; [`OperationsStore::open`] refuses a sealed one.
+    /// Writes keep the same fence-first atomic replacement. Test:
+    /// `tests/money_loop.rs::sealed_operations_snapshot_hides_class_c_and_needs_its_key`.
+    pub fn open_sealed(path: impl AsRef<Path>, key: oic_at_rest::AtRestKey) -> OicResult<Self> {
+        Self::open_keyed(path.as_ref(), Some(key))
+    }
+
+    fn open_keyed(path: &Path, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
+        let path = path.to_path_buf();
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -223,12 +245,20 @@ impl OperationsStore {
         lock.try_lock_exclusive()
             .map_err(|_| OicError::resource_conflict("operations store already has a writer"))?;
         let data: OperationsExport = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            Ok(bytes) => {
+                let bytes = match (&key, oic_at_rest::is_sealed(&bytes)) {
+                    (Some(key), true) => oic_at_rest::open(key, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, &bytes)?,
+                    (None, false) => bytes,
+                    (Some(_), false) => return Err(OicError::new(ErrorCode::RecoveryRequired, "operations snapshot is plaintext but this store is sealed; run the at-rest migration")),
+                    (None, true) => return Err(OicError::new(ErrorCode::RecoveryRequired, "operations snapshot is sealed; open it with its at-rest key")),
+                };
+                serde_json::from_slice(&bytes).map_err(|e| {
                 OicError::new(
                     ErrorCode::RecoveryRequired,
                     format!("operations snapshot unreadable: {e}"),
                 )
-            })?,
+            })?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperationsExport::default(),
             Err(e) => return Err(io_error(e)),
         };
@@ -252,6 +282,7 @@ impl OperationsStore {
         Ok(Self {
             inner: Mutex::new(Some(data)),
             path: Some(path),
+            key,
             _lock: Some(lock),
         })
     }
@@ -292,7 +323,10 @@ impl OperationsStore {
             .checked_add(1)
             .ok_or_else(|| OicError::internal("revision overflow"))?;
         if let Some(path) = &self.path {
-            let bytes = serde_json::to_vec(&work).map_err(io_error)?;
+            let mut bytes = serde_json::to_vec(&work).map_err(io_error)?;
+            if let Some(key) = &self.key {
+                bytes = oic_at_rest::seal(key, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, &bytes)?;
+            }
             // Persist the fence first. An interrupted snapshot replacement can
             // only make a later open fail closed, never revive an old trigger.
             if let Err(e) = atomic_write(

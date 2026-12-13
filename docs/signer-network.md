@@ -228,11 +228,29 @@ floor is not available yet; such a node stays refused. Never lower or delete
 the retained floor to get past this: the floor is what detects a rolled-back
 journal. The certificate archive,
 the consensus vote journal and the equivocation journal hold only digests,
-votes and signatures (Class P), and the coordinator's `FileOperationStore`
-holds only identifiers and hashes. The single-host development stack
-(`oic-local-stack`, `oic demo`) is not a signer-network node and still writes
-Class C in plaintext: its authority snapshot, API database, operations
-snapshot, submission journal and provisioned destinations.
+votes and signatures (Class P). The RFC 0001/0002 services seal their own
+Class C stores with the same crate when given a key (audit 0001-19):
+`ApiStore::open_sealed` (every intent and record body in `api.sqlite`,
+with rows keyed by an HMAC tag of their id rather than the id itself),
+`FileOperationStore::open_sealed` (coordinator journal),
+`OperationsStore::open_sealed` (reconciler snapshot) and
+`FileSubmissionStore::open_sealed` (broadcaster journal, which holds signed
+candidates). Journal lines are sealed one by one, so a torn tail is still
+detected and dropped. The single-host development stack (`oic-local-stack`,
+`oic demo`) creates `storage.key` when it provisions, loads it at every
+start, and opens all five stores sealed, along with `provisioned.json`
+(destinations). An installation provisioned before this is refused at
+startup with `RecoveryRequired` and the fix: stop the server and run
+`oic-local-stack seal-state --state <dir>` once. That command takes the
+process lock, creates the key, and replaces each file atomically
+(temporary file, fsync, rename, directory fsync) and `api.sqlite` in one
+transaction followed by `VACUUM`. It can be rerun after an interruption
+and leaves already-sealed stores unchanged. It changes nothing while the
+state directory holds an `incomplete-bootstrap-*` directory without its
+own `storage.key`: that is a testnet bootstrap retried before sealing,
+set aside with plaintext stores, which never served. Move it out of the
+state directory first. The local stack's chain
+simulators are the simulated public chains, so they stay plaintext.
 
 ## Super wallet user keys in D2
 

@@ -43,7 +43,7 @@ pub use checks::*;
 pub use governance::*;
 pub use users::*;
 pub use http::router;
-pub use store::ApiStore;
+pub use store::{ApiStore, SEALED_BODY_PURPOSE};
 pub use webhooks::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile};
