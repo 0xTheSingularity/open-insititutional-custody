@@ -22,6 +22,49 @@ enum Seen {
     Finalized(ChainObservation),
 }
 
+/// What one evidence source reports about a family's current transaction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum SourceObservation {
+    /// Not on this source's canonical chain.
+    NotVisible,
+    /// Included at `state`, not yet final under the profile's commitment,
+    /// with the fee this source reports.
+    Included { state: StateReference, execution_success: bool, fee_paid: Amount },
+    /// Final at `state` under the profile's finality commitment, with the fee
+    /// and the hash of the decoded effects this source reports.
+    Finalized { state: StateReference, execution_success: bool, fee_paid: Amount, effects_hash: Hash32 },
+    /// The source gave no usable answer; `code` and `detail` say why.
+    Unavailable { code: ErrorCode, detail: String },
+}
+
+/// One configured evidence source and what it reports.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceView {
+    /// The evidence source.
+    pub source: EvidenceSourceId,
+    /// What it reports for the transaction.
+    pub observed: SourceObservation,
+}
+
+/// Every configured source's view of one family's current transaction, read
+/// by [`ChainBroadcaster::source_views`] without feeding the authority.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceReport {
+    /// The family.
+    pub operation_family_id: OperationFamilyId,
+    /// The chain profile its candidate was built for.
+    pub chain_profile_id: ChainProfileId,
+    /// The current candidate's transaction id.
+    pub chain_tx_id: ChainTxId,
+    /// When the sources were read.
+    pub read_at: UnixSeconds,
+    /// One entry per configured source, in configuration order.
+    pub sources: Vec<SourceView>,
+    /// True only when every source answered and all answers are equal.
+    pub agree: bool,
+}
+
 /// Network registration: profile, pinned adapter, client.
 struct Network {
     profile: ChainProfile,
@@ -494,6 +537,47 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         }
         let detail = seen.iter().map(|(s, v)| format!("{s}: {v:?}")).collect::<Vec<_>>().join("; ");
         Ok(Err(ChainObservation::Conflict { sources, detail: format!("sources disagree about {tx_id}: {detail}") }))
+    }
+
+    /// Read what every configured evidence source reports about the family's
+    /// current transaction, for an investigator comparing RPC sources (RFC
+    /// 004 F6). Read-only: nothing is fed to the authority and the record is
+    /// not written, so a disagreement seen here quarantines nothing; `poll`
+    /// remains the only path that acts on evidence. A source that errors is
+    /// reported `Unavailable` instead of failing the whole read. `NotFound`
+    /// without a record. Test: `source_views_report_each_source_without_feeding`
+    /// in `tests/evm.rs`.
+    pub fn source_views(&self, family: &OperationFamilyId) -> OicResult<SourceReport> {
+        let rec = self.load(family)?;
+        let net = self.network(&rec.chain_profile_id)?;
+        let tx_id = rec.signed.chain_tx_id.clone();
+        let (sources, seen_all): (Vec<SourceView>, Vec<Option<Seen>>) = net
+            .client
+            .sources()
+            .into_iter()
+            .map(|source| {
+                let seen = self.observe_source(&net, &source, &tx_id);
+                let observed = match &seen {
+                    Ok(Seen::NotVisible) => SourceObservation::NotVisible,
+                    Ok(Seen::Included { state, execution_success, fee_paid }) => {
+                        SourceObservation::Included { state: state.clone(), execution_success: *execution_success, fee_paid: *fee_paid }
+                    }
+                    Ok(Seen::Finalized(ChainObservation::Finalized { state, execution_success, fee_paid, effects_hash, .. })) => SourceObservation::Finalized {
+                        state: state.clone(),
+                        execution_success: *execution_success,
+                        fee_paid: *fee_paid,
+                        effects_hash: *effects_hash,
+                    },
+                    Ok(Seen::Finalized(other)) => SourceObservation::Unavailable { code: ErrorCode::UnverifiableTransaction, detail: format!("unexpected observation {other:?}") },
+                    Err(e) => SourceObservation::Unavailable { code: e.code, detail: e.detail.clone() },
+                };
+                (SourceView { source, observed }, seen.ok())
+            })
+            .unzip();
+        // Agreement compares the complete observations, exactly as `poll`
+        // does before it quarantines, not the projection shown above.
+        let agree = seen_all.iter().all(|s| s.is_some() && *s == seen_all[0]);
+        Ok(SourceReport { operation_family_id: family.clone(), chain_profile_id: rec.chain_profile_id, chain_tx_id: tx_id, read_at: self.clock.now(), sources, agree })
     }
 
     fn feed(&self, rec: &mut SubmissionRecord, obs: ChainObservation) -> OicResult<()> {

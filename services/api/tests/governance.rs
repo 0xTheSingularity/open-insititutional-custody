@@ -204,6 +204,7 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
         ("/v1/webhooks", Scope::Audit),
+        ("/v1/operations/x/rebroadcast", Scope::Broadcast),
         ("/v1/users", Scope::ManageUsers),
         ("/v1/users/x/passkeys", Scope::ManageUsers),
         ("/v1/users/x/sessions/s", Scope::Submit),
@@ -440,6 +441,14 @@ async fn freeze_halt_and_unfreeze_over_http() {
     assert_eq!(status, StatusCode::OK, "{receipt}");
     let receipt: FreezeReceipt = serde_json::from_value(receipt).unwrap();
     assert_eq!(world.authority.freeze_record(&vault_scope).unwrap().unwrap().at_commit_sequence, receipt.commit_sequence);
+    // The listing names the freeze, its commit point and the hash to lift it.
+    let (status, listed) = call(&app, "GET", "/v1/freezes", "only-read", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed: Vec<FreezeView> = serde_json::from_value(listed).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((&listed[0].scope, listed[0].at_commit_sequence, &listed[0].by, listed[0].reason.as_str()), (&vault_scope, receipt.commit_sequence, &responder.0, "incident 42"));
+    assert_eq!(listed[0].unfreeze_hash, receipt.unfreeze_hash);
+    assert_eq!(call(&app, "GET", "/v1/freezes", "nobody", None).await.0, StatusCode::UNAUTHORIZED);
 
     let unfreeze = format!("/v1/vaults/{}/unfreeze", vault_id());
     let sigs = |n: usize, h: &Hash32| world.admins[..n].iter().map(|(id, k)| sign(k, id, h)).collect::<Vec<_>>();
@@ -448,11 +457,14 @@ async fn freeze_halt_and_unfreeze_over_http() {
     let (status, _) = call(&app, "POST", &unfreeze, "admin", Some(json!({ "signatures": sigs(2, &receipt.unfreeze_hash) }))).await;
     assert_eq!(status, StatusCode::OK);
     assert!(world.authority.freeze_record(&vault_scope).unwrap().is_none());
+    assert_eq!(call(&app, "GET", "/v1/freezes", "only-read", None).await.1, json!([]));
 
     let (status, halted) = call(&app, "POST", "/v1/halt", "only-recover", Some(request(FreezeScope::Global, &responder.1))).await;
     assert_eq!(status, StatusCode::OK, "{halted}");
     let halted: FreezeReceipt = serde_json::from_value(halted).unwrap();
     assert!(world.authority.freeze_record(&FreezeScope::Global).unwrap().is_some());
+    let listed: Vec<FreezeView> = serde_json::from_value(call(&app, "GET", "/v1/freezes", "only-read", None).await.1).unwrap();
+    assert_eq!((listed.len(), &listed[0].scope, &listed[0].unfreeze_hash), (1, &FreezeScope::Global, &halted.unfreeze_hash));
     // Signatures over the earlier vault freeze cannot lift a later halt.
     let (status, _) = call(&app, "POST", "/v1/halt/lift", "admin", Some(json!({ "signatures": sigs(2, &receipt.unfreeze_hash) }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -534,11 +546,19 @@ async fn webhooks_deliver_signed_events_in_order_and_retry() {
     let sequences: Vec<u64> = api.reconciler.events_since(0, 100).unwrap().iter().map(|e| e.body.sequence).collect();
     assert_eq!(sequences.len(), 3);
 
+    let views = |v: Value| serde_json::from_value::<Vec<WebhookView>>(v).unwrap();
+    assert_eq!(call(&app, "GET", "/v1/webhooks", "only-read", None).await.0, StatusCode::FORBIDDEN);
+    let listed = views(call(&app, "GET", "/v1/webhooks", "only-audit", None).await.1);
+    assert_eq!(listed.iter().map(|w| (w.subscription.subscription_id.as_str(), w.delivery.is_none())).collect::<Vec<_>>(), vec![("all", true), ("policies", true)]);
+
     let recorder = Recorder { posts: Mutex::new(vec![]), fail_sequence: Mutex::new(Some(sequences[1])) };
     let first = api.deliver_webhooks(&recorder, 100).unwrap();
     let all = first.iter().find(|d| d.subscription_id.as_str() == "all").unwrap();
     assert_eq!((all.delivered, all.acknowledged_sequence), (1, sequences[0]));
     assert!(all.stopped.as_deref().unwrap().contains("HTTP 500"), "{all:?}");
+    let health = views(call(&app, "GET", "/v1/webhooks", "only-audit", None).await.1)[0].delivery.clone().unwrap();
+    assert_eq!((health.delivered_total, health.consecutive_failures), (1, 1));
+    assert!(health.last_failure.as_deref().unwrap().contains(&format!("HTTP 500 at sequence {}", sequences[1])), "{health:?}");
     let second = api.deliver_webhooks(&recorder, 100).unwrap();
     let all = second.iter().find(|d| d.subscription_id.as_str() == "all").unwrap();
     assert_eq!((all.delivered, all.acknowledged_sequence, all.stopped.clone()), (2, sequences[2], None));
@@ -546,6 +566,10 @@ async fn webhooks_deliver_signed_events_in_order_and_retry() {
     let to = |id: &str| posts.iter().filter(|(u, _)| u.ends_with(id)).map(|(_, s)| *s).collect::<Vec<_>>();
     assert_eq!(to("/all"), vec![sequences[0], sequences[1], sequences[1], sequences[2]], "in order, the refused event retried");
     assert_eq!(to("/policies"), vec![sequences[2]], "kind filter delivers only policy_activated");
+    let listed = views(call(&app, "GET", "/v1/webhooks", "only-audit", None).await.1);
+    let health = listed[0].delivery.clone().unwrap();
+    assert_eq!((listed[0].subscription.acknowledged_sequence, health.delivered_total, health.consecutive_failures, health.last_failure), (sequences[2], 3, 0, None));
+    assert!(health.last_success_at.is_some());
     let (status, read) = call(&app, "GET", "/v1/webhooks/all", "only-audit", None).await;
     assert_eq!((status, read["acknowledged_sequence"].clone()), (StatusCode::OK, json!(sequences[2])));
     assert!(api.deliver_webhooks(&recorder, 100).unwrap().iter().all(|d| d.delivered == 0), "nothing redelivered after acknowledgment");

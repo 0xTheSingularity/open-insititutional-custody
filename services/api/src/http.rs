@@ -134,6 +134,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/operations/{id}", get(operation::<S>))
         .route("/v1/operations/{id}/refresh", post(refresh::<S>))
         .route("/v1/operations/{id}/evidence", get(evidence::<S>))
+        .route("/v1/operations/{id}/rebroadcast", post(rebroadcast::<S>))
+        .route("/v1/operations/{id}/sources", get(sources::<S>))
         .route("/v1/wallets/{id}", get(wallet::<S>))
         .route("/v1/wallets/{id}/balances", get(balances::<S>))
         .route("/v1/wallets/{id}/chain-balances", get(chain_balances::<S>))
@@ -149,6 +151,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/vaults/{id}/unfreeze", post(unfreeze_vault::<S>))
         .route("/v1/halt", post(halt::<S>))
         .route("/v1/halt/lift", post(lift_halt::<S>))
+        .route("/v1/freezes", get(freezes::<S>))
         .route("/v1/destinations/proposals", post(propose_destination::<S>))
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
@@ -158,6 +161,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
         .route("/v1/reconciliation/corrections", post(correct_journal::<S>))
         .route("/v1/webhooks", post(subscribe_webhook::<S>))
+        .route("/v1/webhooks", get(webhooks::<S>))
         .route("/v1/webhooks/{id}", get(webhook::<S>))
         .route("/v1/users", post(enroll_user::<S>))
         .route("/v1/users/{id}", get(enrolled_user::<S>))
@@ -358,6 +362,17 @@ async fn subscribe_webhook<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<WebhookSubscription>, HttpError> {
     post_body(api, headers, body, Scope::Audit, "webhook", |a, p, r| a.subscribe_webhook(p, r)).await
+}
+/// `GET /v1/webhooks` (audit on every vault): every subscription with its
+/// cursor and delivery health.
+async fn webhooks<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<WebhookView>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.webhooks(&p)).await
+}
+/// `GET /v1/freezes` (read on a vault): freezes in force the caller may see.
+async fn freezes<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<FreezeView>>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || api.freezes(&p)).await
 }
 /// `GET /v1/webhooks/{id}` (audit on every vault): a subscription and its cursor.
 async fn webhook<S: AuthorityStore + 'static>(
@@ -649,6 +664,46 @@ async fn refresh<S: AuthorityStore + 'static>(
             Err(e) => return Err(e),
         }
         Ok(state)
+    })
+    .await
+}
+/// Hand the family's recorded signed bytes to the chain again with broadcast
+/// access (`Broadcaster::rebroadcast`): the identical transaction, never a
+/// new signature. Refused with `Conflict` after a cancel request or once the
+/// outcome is final, and `IssuanceUncertain` while sources disagree. Returns
+/// the submission record with the new attempt and publishes the operation.
+async fn rebroadcast<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<oic_service_broadcaster::SubmissionRecord>, HttpError> {
+    let p = principal(&api, &headers)?;
+    require_scope(&api, &p, Scope::Broadcast)?;
+    blocking(move || {
+        let id = operation_scope(&api, &p, &id, Scope::Broadcast)?;
+        let record = api.broadcaster.rebroadcast(&id)?;
+        let intent = api.coordinator.authority().store().read(|s| s.families[&id].intent_id.clone())?;
+        match api.store.get(&intent) {
+            Ok(r) => api.publish_operation(&r)?,
+            Err(e) if e.code == ErrorCode::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        Ok(record)
+    })
+    .await
+}
+/// What each configured evidence source reports about the operation's
+/// transaction, with read access (`Broadcaster::source_views`). Read-only:
+/// it never feeds the authority.
+async fn sources<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<oic_service_broadcaster::SourceReport>, HttpError> {
+    let p = principal(&api, &headers)?;
+    blocking(move || {
+        let id = operation_scope(&api, &p, &id, Scope::Read)?;
+        api.broadcaster.source_views(&id)
     })
     .await
 }

@@ -1,7 +1,8 @@
 /**
  * Admin-quorum changes: granting or removing the Admin (security_admin)
- * role, turning on `mainnet_enabled`, and signing a custody token or policy
- * proposal wait for approval by other admins before they apply.
+ * role, turning on `mainnet_enabled`, signing a custody token or policy
+ * proposal, and lifting a vault freeze or the global halt wait for approval
+ * by other admins before they apply.
  *
  * How to use: {@link proposeAdminChange} records the change with the
  * proposer's approval. Every other active admin can then call
@@ -40,7 +41,9 @@ const now = () => Math.floor(Date.now() / 1000);
 export type AdminChangeAction =
   | { kind: "role"; user_id: string; roles: Role[]; vaults: string[] }
   | { kind: "setting"; key: "mainnet_enabled"; value: boolean }
-  | { kind: "custody"; proposal_id: string };
+  | { kind: "custody"; proposal_id: string }
+  /** Lift exactly the freeze committed at `at_commit_sequence` (a vault, or `global` for the halt). */
+  | { kind: "unfreeze"; scope: string; at_commit_sequence: number };
 
 /** One admin change and its votes, as the pending-changes screen shows it. */
 export type AdminChange = {
@@ -117,6 +120,10 @@ function apply(db: DatabaseSync, actor: Principal, change: AdminChange): AdminCh
     // The console quorum is met; `POST custody-api/v1/configuration-proposals/{id}/sign`
     // now adds the custody admin signatures (custody-admin.ts).
     audit(db, actor.username, "custody.quorum", action.proposal_id, `quorum=${change.change_id}`);
+  } else if (action.kind === "unfreeze") {
+    // The console quorum is met; `POST custody-api/v1/freezes/.../lift` now
+    // has the custody admin quorum sign this freeze's UnfreezeProposal.
+    audit(db, actor.username, "freeze.lift_quorum", action.scope, `commit ${action.at_commit_sequence} quorum=${change.change_id}`);
   } else {
     const saved = getRecord<boolean>(db, "setting", action.key);
     putRecord(db, "setting", action.key, action.value, saved?.revision ?? 0);
@@ -212,6 +219,55 @@ export function proposeCustodyChange(db: DatabaseSync, actor: Principal, proposa
   save(db, change);
   audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; custody ${proposalId}; needs ${change.required} of ${eligible.length} admins`);
   return liveApprovals(db, change) >= change.required ? apply(db, actor, change) : change;
+}
+
+/**
+ * Open the console admin quorum to lift one freeze: `scope` is `global` or
+ * a vault id and `atCommitSequence` the freeze's commit point, so approvals
+ * for an earlier freeze never lift a later one. Requires `people.manage`.
+ * Like {@link proposeCustodyChange} it always needs {@link ADMIN_QUORUM}
+ * distinct admins. Repeating it for the same freeze returns the open change.
+ */
+export function proposeUnfreezeChange(db: DatabaseSync, actor: Principal, scope: string, atCommitSequence: number, summary: string): AdminChange {
+  requireCapability(actor, "people.manage");
+  const open = listRecords<AdminChange>(db, "admin-change")
+    .map((r) => expire(db, r.value))
+    .find(
+      (c) =>
+        c.action.kind === "unfreeze" &&
+        c.action.scope === scope &&
+        c.action.at_commit_sequence === atCommitSequence &&
+        (c.status === "pending" || c.status === "applied"),
+    );
+  if (open) return open;
+  const action: AdminChangeAction = { kind: "unfreeze", scope, at_commit_sequence: atCommitSequence };
+  const change: AdminChange = {
+    change_id: `chg-${randomBytes(6).toString("hex")}`,
+    action,
+    summary: summary.slice(0, 160),
+    status: "pending",
+    required: ADMIN_QUORUM,
+    approvals: [{ user_id: actor.user_id, at: now() }],
+    proposed_by: actor.user_id,
+    created_at: now(),
+    expires_at: now() + EXPIRY_SECONDS,
+    decided_at: null,
+    reason: null,
+  };
+  save(db, change);
+  audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; needs ${change.required} admins`);
+  return liveApprovals(db, change) >= change.required ? apply(db, actor, change) : change;
+}
+
+/** Whether the console admin quorum approved lifting the freeze of `scope` committed at `atCommitSequence`. */
+export function unfreezeQuorumMet(db: DatabaseSync, scope: string, atCommitSequence: number): boolean {
+  return listRecords<AdminChange>(db, "admin-change").some(
+    (r) =>
+      r.value.action.kind === "unfreeze" &&
+      r.value.action.scope === scope &&
+      r.value.action.at_commit_sequence === atCommitSequence &&
+      r.value.status === "applied",
+  );
 }
 
 /** How many active admins may vote on a custody change. */

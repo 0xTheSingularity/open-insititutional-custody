@@ -874,18 +874,23 @@ async fn development_governance_flows_finish_end_to_end() {
     // Freeze → restart → unfreeze, then halt → lift.
     let freeze = "/local/v1/vaults/operating/freeze";
     let unfreeze = "/local/v1/vaults/operating/unfreeze";
-    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "nothing to unfreeze yet");
+    let lift_of = |n: &Value| Some(json!({"at_commit_sequence": n}));
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&json!(1))).await.0, StatusCode::NOT_FOUND, "nothing to unfreeze yet");
     assert_eq!(s.call("POST", freeze, &console, Some(json!({"reason": "drill"}))).await.0, StatusCode::FORBIDDEN);
     let receipt = s.ok("POST", freeze, &admin, Some(json!({"reason": "drill"}))).await;
     assert!(receipt["commit_sequence"].is_u64() && receipt["unfreeze_hash"].is_string(), "{receipt}");
     drop(s);
     let s = Server::start(&install, false).await;
-    s.ok("POST", unfreeze, &admin, None).await;
-    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::NOT_FOUND, "lifted");
+    // A lift names the freeze it was approved for; any other commit point is refused unsigned.
+    let older = json!(receipt["commit_sequence"].as_u64().unwrap() - 1);
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&older)).await.0, StatusCode::CONFLICT, "approved for another freeze");
+    assert_eq!(s.call("POST", unfreeze, &admin, None).await.0, StatusCode::BAD_REQUEST, "the approved commit point is required");
+    s.ok("POST", unfreeze, &admin, lift_of(&receipt["commit_sequence"])).await;
+    assert_eq!(s.call("POST", unfreeze, &admin, lift_of(&receipt["commit_sequence"])).await.0, StatusCode::NOT_FOUND, "lifted");
     let halted = s.ok("POST", "/local/v1/halt", &admin, Some(json!({"reason": "drill"}))).await;
     assert_eq!(halted["scope"], json!("global"), "{halted}");
-    s.ok("POST", "/local/v1/halt/lift", &admin, None).await;
-    assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, None).await.0, StatusCode::NOT_FOUND);
+    s.ok("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await;
+    assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await.0, StatusCode::NOT_FOUND);
 }
 
 async fn assert_open_rejected(install: &Installation) {

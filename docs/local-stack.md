@@ -120,8 +120,11 @@ It contains exactly two variables: `OIC_CONSOLE_CUSTODY_ORIGIN`
 Read/Propose/Submit bearer).
 
 The console's governance screens (policy and destination proposals, freeze,
-halt) use the separate `administrator.json` bearer, held server-side like the
-console token:
+halt) use the separate `administrator.json` bearer as
+`OIC_CONSOLE_CUSTODY_ADMIN_TOKEN`, and its webhook screen uses the
+`auditor.json` bearer as `OIC_CONSOLE_CUSTODY_AUDIT_TOKEN`. Both are held
+server-side like the console token; `scripts/oic-up.sh console` sets them from
+the install's handoff files. Calling the custody API directly:
 
 ```bash
 ADMIN_TOKEN=$(jq -r .token "$INSTALL/handoff/administrator.json")
@@ -152,7 +155,7 @@ object they submit with those keys, then apply the same checks as the public
 | `POST /local/v1/vaults` (body: vault) | Provisions the caller's credential for the new vault id, then `POST /v1/vaults` |
 | `POST /local/v1/configuration-proposals/{id}/approve` (body: `{"credential_id":"local-admin-1"}`) | That admin signs `signed_hash`; same as `POST /v1/configuration-proposals/{id}/approvals` |
 | `POST /local/v1/vaults/{id}/freeze`, `POST /local/v1/halt` (body: `{"reason":"..."}`) | The responder signs the `FreezeProposal`; same as the `/v1` freeze and halt |
-| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` | `local-admin-1` and `local-admin-2` sign the current freeze's `UnfreezeProposal` |
+| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` (body: `{"at_commit_sequence":n}`) | `local-admin-1` and `local-admin-2` sign the `UnfreezeProposal` of the freeze committed at `n`; a freeze with another commit point is refused with 409 |
 
 A proposal needs two approvals (`local-admin-1`, `-2`, or `-3`). The local
 policy has no privilege-expansion delay, so the second approval activates it;

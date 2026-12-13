@@ -531,6 +531,95 @@ impl ChainClient for LostAck {
     }
 }
 
+/// Drops the first submission before it reaches the chain (lost in transit),
+/// then forwards every later one.
+struct DropFirst(EvmSimulatorClient, std::sync::atomic::AtomicBool);
+impl ChainClient for DropFirst {
+    fn network_id(&self) -> NetworkId {
+        self.0.network_id()
+    }
+    fn sources(&self) -> Vec<EvidenceSourceId> {
+        self.0.sources()
+    }
+    fn submit(&self, signed: &SignedTransaction) -> OicResult<ChainTxId> {
+        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(OicError::new(ErrorCode::AuthorityUnavailable, "RPC timed out"));
+        }
+        self.0.submit(signed)
+    }
+    fn evidence_for_tx(&self, source: &EvidenceSourceId, id: &ChainTxId, commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_tx(source, id, commitment)
+    }
+    fn evidence_for_candidates(&self, source: &EvidenceSourceId, candidates: &[PossiblyIssued], commitment: Commitment) -> OicResult<EvidenceBundle> {
+        self.0.evidence_for_candidates(source, candidates, commitment)
+    }
+    fn head(&self) -> StateReference {
+        self.0.head()
+    }
+    fn finalized(&self) -> StateReference {
+        self.0.finalized()
+    }
+}
+
+/// RFC 004 F6: an uncertain submission is resolved by handing the same
+/// signed bytes to the chain again, and an investigator compares what each
+/// evidence source reports without that read quarantining anything.
+#[tokio::test]
+async fn uncertain_submission_rebroadcasts_identical_bytes_and_sources_are_compared() {
+    use oic_adapter_evm::evidence::TxObservation;
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 0, 10_000_000)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let honest = EvidenceSourceId::unchecked(oic_chain_simulator::evm::SOURCE_ID);
+    let witness = EvidenceSourceId::unchecked("devsim-evm-witness");
+    let client = EvmSimulatorClient::with_sources(evm.sim.clone(), vec![honest.clone(), witness.clone()]).unwrap();
+    let api = api(&world, c, Arc::new(DropFirst(client, false.into())), &dir.path().join("api.sqlite"));
+    let app = router(api.clone());
+    let intent = c.intent("in-transit", 123_457, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    assert_eq!(call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(&intent).unwrap())).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "POST", "/v1/intents/in-transit/submit", "proposer", None).await.0, StatusCode::OK);
+    let family = api.store.get(&intent.intent_id).unwrap().built.candidate.operation_family_id;
+    let (_, before) = call(&app, "GET", &format!("/v1/operations/{family}"), "reader", None).await;
+    assert_eq!(before["lifecycle"], serde_json::to_value(LifecycleState::SubmissionUnknown).unwrap());
+
+    // Nothing reached the chain: both sources agree it is not visible.
+    let sources = format!("/v1/operations/{family}/sources");
+    let (status, report) = call(&app, "GET", &sources, "reader", None).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!((report["agree"].clone(), report["sources"][1]["observed"]["status"].clone()), (serde_json::json!(true), serde_json::json!("not_visible")));
+
+    // Only a broadcast (or submit) credential rebroadcasts, and only the same bytes.
+    let rebroadcast = format!("/v1/operations/{family}/rebroadcast");
+    assert_eq!(call(&app, "POST", &rebroadcast, "reader", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", "/v1/operations/unknown/rebroadcast", "reader", None).await.0, StatusCode::FORBIDDEN, "no existence oracle");
+    let (status, record) = call(&app, "POST", &rebroadcast, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["signed"], before["submission"]["signed"], "identical signed transaction");
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 2);
+    assert!(record["attempts"][1]["outcome"]["acknowledged"].is_object(), "{record}");
+    assert_eq!(record["lifecycle"], serde_json::to_value(LifecycleState::Submitted).unwrap());
+    assert_eq!(world.authority.store().snapshot().issuance.len(), 1, "no new signature");
+
+    // Included on chain; a witness source claims it is not: the read shows
+    // the disagreement and quarantines nothing.
+    evm.sim.mine_blocks(1).unwrap();
+    let hash = oic_chain_simulator::evm::parse_tx_id(&ChainTxId::unchecked(record["signed"]["chain_tx_id"].as_str().unwrap())).unwrap();
+    let missing = TxObservation { included: false, block_height: 0, block_hash: Bytes(vec![]), success: false, gas_used: 0, effective_gas_price: Amount::ZERO, l1_fee: Amount::ZERO, operator_fee: Amount::ZERO, confirmations: 0, nonce_consumed_by: None };
+    evm.sim.set_lie(&witness, hash, missing).unwrap();
+    let (_, report) = call(&app, "GET", &sources, "reader", None).await;
+    assert_eq!(report["agree"], serde_json::json!(false), "{report}");
+    assert_eq!((report["sources"][0]["observed"]["status"].as_str(), report["sources"][1]["observed"]["status"].as_str()), (Some("included"), Some("not_visible")));
+    assert!(!world.authority.family(&family).unwrap().quarantined);
+
+    // Polling acts on the disagreement: quarantine, then no rebroadcast.
+    call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert!(world.authority.family(&family).unwrap().quarantined);
+    let (status, refused) = call(&app, "POST", &rebroadcast, "proposer", None).await;
+    assert_eq!((status, refused["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")));
+}
+
 #[tokio::test]
 async fn lost_rpc_ack_then_api_restart_reuses_signed_bytes_and_release_evidence() {
     let world = World::new();
