@@ -202,6 +202,7 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/signer-trust/proposals", Scope::Administer),
         ("/v1/assets/lookup", Scope::Administer),
         ("/v1/assets/proposals", Scope::Administer),
+        ("/v1/material-enrollment/proposals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/approvals", Scope::Administer),
         ("/v1/configuration-proposals/cfg-x/activate", Scope::Administer),
         ("/v1/reconciliation/corrections", Scope::Reconcile),
@@ -1025,6 +1026,45 @@ async fn policy_waits_for_the_signer_quorum() {
     let active = world.authority.active_policy().unwrap().unwrap();
     oic_policy_kernel::verify_policy_admin_signatures(&active, &genesis.governance.admin_keys, genesis.governance.admin_quorum)
         .expect("the signers accept the policy the API activated");
+}
+
+/// Codex finding on PR #113: administrators can raise the signer quorum
+/// from two to three through the API. They first re-sign the enrollment in
+/// force with all three (`POST /v1/material-enrollment/proposals`), which
+/// stays pending until the third signature, then propose the higher quorum.
+///
+/// Verify: `cargo test -p oic-service-api --test governance enrollment_resign`
+#[tokio::test]
+async fn enrollment_resign_prepares_a_higher_quorum() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let two_signed = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    api.install_material_enrollment(&two_signed).unwrap();
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (status, refused) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the enrollment carries only two: {refused}");
+
+    assert_eq!(call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 0 }))).await.0, StatusCode::BAD_REQUEST);
+    let (status, resign) = call(&app, "POST", "/v1/material-enrollment/proposals", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{resign}");
+    admin_approves(&app, &world, &resign, 0).await;
+    let (_, two) = admin_approves(&app, &world, &resign, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "asked for three: {two}");
+    let (_, three) = admin_approves(&app, &world, &resign, 2).await;
+    assert_eq!(state(&three), "active", "{three}");
+    let enrolled = api.store.material_enrollment().unwrap().unwrap();
+    assert_eq!((enrolled.enrollment_epoch, enrolled.administrative_signatures.len()), (Epoch(2), 3));
+    assert_eq!(enrolled.assets, two_signed.assets, "nothing else changed");
+
+    let (status, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
 }
 
 /// A proposal whose configuration went in force but whose state write was

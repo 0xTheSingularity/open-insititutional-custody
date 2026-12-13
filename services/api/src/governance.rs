@@ -101,6 +101,11 @@ pub enum ConfigurationChange {
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
     Asset { asset: Asset, enrollment: MaterialEnrollment },
+    /// The material enrollment in force, one epoch up and otherwise
+    /// unchanged, to collect at least `min_signatures` administrator
+    /// signatures (see `assets.rs`): how administrators prepare an
+    /// enrollment for a higher quorum before raising it.
+    Enrollment { enrollment: MaterialEnrollment, min_signatures: u8 },
     /// The next signer trust configuration, signer governance included;
     /// administrators sign `signer_trust_hash` (see `signer_trust.rs`).
     SignerTrust { config: Box<oic_signer::SignerTrustConfig> },
@@ -572,6 +577,7 @@ impl<S: AuthorityStore> Api<S> {
             | ConfigurationChange::Policy { .. }
             | ConfigurationChange::ApprovalCredential { .. }
             | ConfigurationChange::Asset { .. }
+            | ConfigurationChange::Enrollment { .. }
             | ConfigurationChange::SignerTrust { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
@@ -631,14 +637,8 @@ impl<S: AuthorityStore> Api<S> {
             // Signers check enrollments, policies and destinations against
             // their own administrators, so theirs count too; the authority's
             // quorum is still counted over its own keys alone.
-            ConfigurationChange::Asset { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
-                let mut keys = self.coordinator.authority().config().admin_keys.clone();
-                for k in self.signer_admin_keys()? {
-                    if !keys.contains(&k) {
-                        keys.push(k);
-                    }
-                }
-                keys
+            ConfigurationChange::Asset { .. } | ConfigurationChange::Enrollment { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
+                self.enrollment_signers()?
             }
             _ => self.coordinator.authority().config().admin_keys.clone(),
         };
@@ -732,7 +732,13 @@ impl<S: AuthorityStore> Api<S> {
                             Err(e) => return Err(e),
                         }
                     }
-                    ConfigurationChange::Asset { enrollment, .. } if {
+                    // A re-signing waits for every signature it asked for.
+                    ConfigurationChange::Enrollment { min_signatures, .. }
+                        if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &self.enrollment_signers()?) < usize::from(*min_signatures) =>
+                    {
+                        return Ok(proposal);
+                    }
+                    ConfigurationChange::Asset { enrollment, .. } | ConfigurationChange::Enrollment { enrollment, .. } if {
                         // Signers check the enrollment against their own
                         // governance, and any scheduled for them: it waits
                         // for those quorums too.
@@ -818,6 +824,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::RecoveryCeremony { .. } => {}
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
+            ConfigurationChange::Enrollment { enrollment, .. } => return self.activate_enrollment(proposal, enrollment, now),
             ConfigurationChange::SignerTrust { .. } => return Err(OicError::internal("signer trust proposals are put in force by apply_signer_trust")),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();

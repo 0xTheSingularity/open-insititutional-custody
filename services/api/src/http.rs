@@ -144,6 +144,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/assets/lookup", post(lookup_token::<S>))
         .route("/v1/assets/proposals", post(propose_asset::<S>))
         .route("/v1/material-enrollment", get(material_enrollment::<S>))
+        .route("/v1/material-enrollment/proposals", post(propose_enrollment_resign::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
         .route("/v1/vaults", post(create_vault::<S>))
@@ -282,6 +283,11 @@ async fn lookup_token<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>
 /// `POST /v1/assets/proposals` (administer on every vault): propose enrolling a token.
 async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "token address", |a, p, r| a.propose_asset(p, r)).await
+}
+/// `POST /v1/material-enrollment/proposals` (administer on every vault):
+/// collect more signatures on the enrollment in force.
+async fn propose_enrollment_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "enrollment re-signing", |a, p, r| a.propose_enrollment_resign(p, r)).await
 }
 /// `GET /v1/material-enrollment` (administer on every vault): the newest signed enrollment.
 async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<MaterialEnrollment>, HttpError> {

@@ -61,6 +61,15 @@ pub struct AssetEntry {
     pub proposal_id: Option<String>,
 }
 
+/// Body of `POST /v1/material-enrollment/proposals`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentResign {
+    /// Administrator signatures the re-signed enrollment must carry before
+    /// it goes in force.
+    pub min_signatures: u8,
+}
+
 /// An asset enrolled through the API and the material enrollment that
 /// enrolled it. Stored under kind `asset` when its proposal activates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +203,71 @@ impl<S: AuthorityStore> Api<S> {
         };
         let hash = material_enrollment_hash(&next)?;
         self.new_proposal(principal, ConfigurationChange::Asset { asset, enrollment: next }, hash, diff)
+    }
+
+    /// Propose signing the material enrollment in force again, one epoch up
+    /// and otherwise unchanged (`POST /v1/material-enrollment/proposals`,
+    /// body `{"min_signatures": n}`), requiring `administer` on every vault.
+    /// The proposal collects administrator signatures through
+    /// `POST /v1/configuration-proposals/{id}/approvals` and stays
+    /// `pending_approvals` until at least `min_signatures` count (and every
+    /// quorum an asset enrollment needs is met), then goes in force at once:
+    /// nothing widens. Use it to prepare an enrollment that a higher
+    /// administrator quorum accepts before proposing that quorum.
+    /// `InvalidRequest` for `min_signatures` 0 or above the number of
+    /// administrators who could sign.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance enrollment_resign`
+    pub fn propose_enrollment_resign(&self, principal: &ApiCredential, request: EnrollmentResign) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let signers = self.enrollment_signers()?.len();
+        if request.min_signatures == 0 || usize::from(request.min_signatures) > signers {
+            return Err(OicError::invalid_request(format!("min_signatures must be between 1 and the {signers} administrators who can sign")));
+        }
+        let mut next = self.material_enrollment()?;
+        let before = next.administrative_signatures.len();
+        next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
+        next.administrative_signatures.clear();
+        let diff = ConfigDiff::from_entries(vec![DiffEntry {
+            path: "administrative_signatures".into(),
+            before: Some(format!("{before} signatures")),
+            after: Some(format!("at least {} signatures", request.min_signatures)),
+            widens: false,
+        }]);
+        let hash = material_enrollment_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::Enrollment { enrollment: next, min_signatures: request.min_signatures }, hash, diff)
+    }
+
+    /// Put a re-signed enrollment in force: in one store transaction, guarded
+    /// as an asset activation is, it replaces the enrollment it was built on.
+    /// A repeat after a lost acknowledgement finds it in force and completes;
+    /// one built on an enrollment that has since moved is rejected.
+    pub(crate) fn activate_enrollment(&self, proposal: &ConfigurationProposal, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+        let mut signed = enrollment.clone();
+        signed.administrative_signatures = proposal.signatures.clone();
+        loop {
+            let current = self.material_enrollment()?;
+            if current == signed {
+                break;
+            }
+            let mut base = current.clone();
+            base.enrollment_epoch = enrollment.enrollment_epoch;
+            base.administrative_signatures.clear();
+            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || base != *enrollment {
+                return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0) });
+            }
+            let guards = match self.check_signer_quorums_for(&signed) {
+                Ok(guards) => guards,
+                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
+                Err(e) => return Err(e),
+            };
+            match self.store.replace_record_and_update_others((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), &guards, |_: MaterialEnrollment| None) {
+                Ok(()) => break,
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ProposalState::Active { at: now, commit_sequence: None })
     }
 
     /// Install the deployment's admin-signed material enrollment, the one its

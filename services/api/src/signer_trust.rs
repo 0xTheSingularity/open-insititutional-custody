@@ -197,6 +197,19 @@ impl<S: AuthorityStore> Api<S> {
         Ok(keys)
     }
 
+    /// Every administrator whose signature counts toward an enrollment,
+    /// policy or destination: the authority's and the signers' (in force
+    /// and scheduled).
+    pub(crate) fn enrollment_signers(&self) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+        let mut keys = self.coordinator.authority().config().admin_keys.clone();
+        for k in self.signer_admin_keys()? {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        Ok(keys)
+    }
+
     /// Whether `signatures` over `hash` carry a quorum of the signer
     /// administrators in force and of every scheduled signer trust
     /// configuration: signers verify policies and destinations against their
