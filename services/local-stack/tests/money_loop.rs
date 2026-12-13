@@ -642,6 +642,64 @@ async fn every_native_chain_survives_approval_and_pending_submission_process_dea
     }
 }
 
+/// A Bitcoin payment larger than any one UTXO spends two inputs, one
+/// signing session per input, through the stack's signer endpoints.
+#[tokio::test]
+async fn bitcoin_payment_spends_two_utxos_through_the_stack() {
+    let install = Installation::new();
+    let s = Server::start(&install, false).await;
+    let token = install.token("console");
+    let c = s.ok("GET", "/local/v1/catalog", &token, None).await;
+    // Two 1 000 000 sat outputs: 1 500 000 needs both.
+    for id in ["utxo-1", "utxo-2"] {
+        s.control(&install, "bitcoin", id, "receive", Some(1_000_000)).await;
+    }
+    s.control(&install, "bitcoin", "funding-finality", "advance", None).await;
+    let i = chain_index("bitcoin");
+    let wallet: ChainWallet = serde_json::from_value(c["wallets"][i].clone()).unwrap();
+    let asset: Asset = serde_json::from_value(c["assets"][i].clone()).unwrap();
+    let dest: CounterpartyDestination = serde_json::from_value(c["destinations"][i].clone()).unwrap();
+    let id = "two-inputs";
+    let intent = Intent {
+        schema_version: 1,
+        intent_id: IntentId::unchecked(id),
+        institution_id: serde_json::from_value(c["institution_id"].clone()).unwrap(),
+        environment_id: serde_json::from_value(c["environment_id"].clone()).unwrap(),
+        vault_id: wallet.vault_id.clone(),
+        chain_wallet_id: wallet.chain_wallet_id,
+        chain_profile_id: wallet.chain_profile_id,
+        operation: IntentOperation::AssetTransfer {
+            asset_id: asset.asset_id,
+            amount_base_units: Amount(1_500_000),
+            destination_id: dest.destination_id,
+            destination_version: dest.version,
+        },
+        constraints: IntentConstraints { max_network_fee_base_units: Amount(20_000), approval_mode: ApprovalMode::ExactCandidate, maximum_successful_payments: 1 },
+        purpose: OperationPurpose::Settlement,
+        external_reference: "two-inputs".into(),
+        proposer_credential_id: serde_json::from_value(c["proposer_credential_id"].clone()).unwrap(),
+        created_at: SystemClock.now(),
+    };
+    s.ok("POST", "/v1/intents", &token, Some(serde_json::to_value(&intent).unwrap())).await;
+    let package: ApprovalPackage =
+        serde_json::from_value(s.ok("GET", &format!("/v1/intents/{id}/preview"), &install.token("approval"), None).await).unwrap();
+    let verifier = install.verifier();
+    let now = SystemClock.now();
+    let display = verifier.render(&inputs(&package), now).unwrap();
+    let grant = verifier
+        .approve(&display, &inputs(&package), (CredentialId::unchecked("independent-approver"), ApprovalRole::TreasuryApprover, &install.key), GrantId::unchecked("grant-two-inputs"), now, 120)
+        .unwrap();
+    s.ok("POST", &format!("/v1/intents/{id}/approvals"), &install.token("approval"), Some(serde_json::to_value(&grant).unwrap())).await;
+    let issued: IntentRecord = serde_json::from_value(s.ok("POST", &format!("/v1/intents/{id}/submit"), &token, None).await).unwrap();
+    verify_native(&issued, "bitcoin");
+    let tx = oic_adapter_bitcoin::tx::Transaction::decode(issued.issuance.as_ref().unwrap().signed.signed.signed_bytes.as_slice()).unwrap();
+    assert_eq!(tx.inputs.len(), 2, "both UTXOs are spent");
+    let finalized = s.control(&install, "bitcoin", "payment-finality", "advance", None).await;
+    let balance = &finalized["status"]["balances"][i];
+    assert_eq!(amount(&balance["beneficiary_balance"]), 1_500_000);
+    assert_eq!(amount(&balance["holdings"]["reserved"]), 0);
+}
+
 #[tokio::test]
 async fn both_native_chains_keep_lost_submission_ack_and_never_pay_twice() {
     for chain in ["evm", "solana"] {
@@ -1439,7 +1497,8 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     assert_eq!(live.validator_identities, user_network.validator_identities);
     let issued = pay_from_user_wallet(&install, &s, &wallet, device(live.view.clone()), "user-pay-1").await;
     verify_native(&issued, "solana");
-    assert_eq!(issued.issuance.as_ref().unwrap().co_sign.as_ref().expect("co-sign record").record.entries.len(), 2);
+    let co_sign = &issued.issuance.as_ref().unwrap().co_sign;
+    assert!(matches!(co_sign, Some(oic_service_coordinator::UserCoSign::Ed25519 { record, .. }) if record.entries.len() == 2), "{co_sign:?}");
     s.control(&install, "solana", "user-pay-1-final", "advance", None).await;
     let settled = s.control(&install, "solana", "user-pay-1-final-next", "advance", None).await;
     assert_eq!(amount(&settled["status"]["balances"][1]["beneficiary_balance"]), 1_234_567);

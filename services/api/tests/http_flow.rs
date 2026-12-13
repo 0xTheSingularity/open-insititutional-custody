@@ -1501,7 +1501,7 @@ async fn user_key_enrollment_passkey_and_device_signing_over_http() {
     x_u.verify_strict(message.as_slice(), &signature).unwrap();
     let x_net = ed25519_dalek::VerifyingKey::from_bytes(u.network.public_key.bytes.as_slice().try_into().unwrap()).unwrap();
     assert!(x_net.verify_strict(message.as_slice(), &signature).is_err());
-    assert_eq!(issuance.co_sign.expect("co-sign record").record.entries.len(), 2);
+    assert!(matches!(&issuance.co_sign, Some(oic_service_coordinator::UserCoSign::Ed25519 { record, .. }) if record.entries.len() == 2), "{:?}", issuance.co_sign);
     u.sol.sim.advance_slot().unwrap();
     assert_eq!(u.sol.sim.lamports(&sol_dest_owner()), SOL / 10);
 }

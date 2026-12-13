@@ -19,6 +19,7 @@ const NETWORKS = {
   "evm-84532": "Base Sepolia testnet",
   "solana-EtWTRABZ": "Solana devnet",
   "bitcoin-signet": "Bitcoin signet",
+  "xrpl-testnet": "XRPL testnet",
   "evm-1": "Ethereum mainnet",
   "solana-5eykt4Us": "Solana mainnet",
   "bitcoin-mainnet": "Bitcoin mainnet",

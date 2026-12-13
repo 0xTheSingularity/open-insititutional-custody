@@ -38,7 +38,7 @@ enum Command {
         #[arg(long)]
         approver_public_key: String,
         /// `simulator` (local chains, CI) or `testnet` (Sepolia, Solana
-        /// devnet, Bitcoin signet; run `keys` first). `mainnet` is refused
+        /// devnet, Bitcoin signet, XRPL testnet; run `keys` first). `mainnet` is refused
         /// unless the compiled, reviewed gate enables it.
         #[arg(long, default_value = "simulator", value_parser = ["simulator", "testnet", "mainnet"])]
         network: String,
@@ -137,8 +137,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let addresses = tokio::task::spawn_blocking(move || {
                 let record = testnet::key_ceremony(&state)?;
                 let evidence_keys = testnet::evidence_keys(&state)?;
-                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false), &evidence_keys)?;
-                testnet::scan_anchors(&state, &chains)?;
+                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false), &evidence_keys, record.chain_count()? == 4)?;
+                testnet::scan_anchors(&state, &record, &chains)?;
                 testnet::addresses(&record)
             })
             .await??;

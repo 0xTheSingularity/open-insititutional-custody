@@ -24,6 +24,17 @@ pub trait SignerEndpoint: Send + Sync {
     /// Verify the envelope and start the backend protocol.
     fn open_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep>;
 
+    /// Verify an envelope that carries several payloads for the key (RFC 0001
+    /// §3.3, a multi-input Bitcoin spend) and start one backend session per
+    /// payload; returns each payload session id
+    /// (`oic_signer::payload_session_id`) with its first step, in payload
+    /// order. The default refuses (`UnsupportedCapability`):
+    /// [`InProcessSigner`] implements it with
+    /// `oic_signer::Signer::open_payload_sessions`.
+    fn open_payload_sessions(&self, _envelope: &AuthorizationEnvelope, _materials: &SigningMaterials, _now: UnixSeconds) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        Err(OicError::unsupported("endpoint signs one payload per envelope"))
+    }
+
     /// Networked cores exchange authenticated MPC rounds directly. Such an
     /// endpoint returns no MPC messages to the coordinator and waits here for
     /// every core to have buffered the share-producing round before release.
@@ -125,6 +136,10 @@ impl SignerEndpoint for InProcessSigner {
 
     fn open_session(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<ProtocolStep> {
         self.0.open_session(envelope, materials, now)
+    }
+
+    fn open_payload_sessions(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        self.0.open_payload_sessions(envelope, materials, now)
     }
 
     fn receive(&self, session_id: &SigningSessionId, message: &PeerMessage) -> OicResult<ProtocolStep> {
