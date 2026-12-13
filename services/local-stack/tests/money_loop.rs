@@ -1632,9 +1632,9 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     let (reader, operator, admin, console) = (install.token("reader"), install.token("operator"), install.token("administrator"), install.token("console"));
     let roster = s.ok("GET", "/v1/signers", &reader, None).await;
     let signers = roster["signers"].as_array().unwrap();
-    // One each for the 1-of-1 EVM and Bitcoin keys, three each for the
-    // 2-of-3 Solana and XRPL FROST keys.
-    assert_eq!(signers.len(), 8, "{roster}");
+    // Three for the 2-of-3 cggmp24 EVM key, one for the 1-of-1 Bitcoin key,
+    // three each for the 2-of-3 Solana and XRPL FROST keys.
+    assert_eq!(signers.len(), 10, "{roster}");
     assert!(signers.iter().all(|s| s["halt"]["state"] == "running" && s["domain_id"].is_null() && s["ledger_mark"].is_u64()), "{roster}");
     let catalog = s.ok("GET", "/local/v1/catalog", &reader, None).await;
     let solana_key = catalog["wallets"][1]["key_id"].clone();
