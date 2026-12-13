@@ -17,12 +17,12 @@
 //! `u32 LE length || oic_at_rest::seal(key, purpose, index || version || len || data) || zeros`,
 //! where `purpose` names the partition and blob, so a chunk cannot be moved
 //! to another blob or position without failing authentication. Writes carry
-//! the version plus one. The first rewrite of a chunk after a sync goes to
-//! the slot not holding the current version; later rewrites before the next
-//! sync reuse that same unsynced slot, so the slot holding the last synced
-//! version is never overwritten until a sync has made its replacement
-//! durable. A torn write therefore damages only an unsynced slot, and the
-//! synced bytes of that chunk survive (Commonware's `Blob` durability
+//! the version plus one and always go to the slot not holding the current
+//! version. A chunk written since the last sync is synced before it is
+//! written again, because its other slot may hold its only durable version.
+//! A failed or torn write therefore damages only the slot it targeted: the
+//! current version stays readable through the handle, and after a crash
+//! the synced bytes of that chunk survive (Commonware's `Blob` durability
 //! contract). Reads use the authenticated slot with the higher version; a
 //! chunk with no authenticated slot reads as zeros, which is what an
 //! unsynced extension leaves behind, and the logical length ends at the last
@@ -39,11 +39,14 @@
 //! marker in `<partition>-at-rest` and refuses (`RecoveryRequired`) storage
 //! written before sealing or under another key, instead of letting marshal
 //! fail on an unreadable blob. The admission is also what lets a blob's
-//! torn first header be repaired: every partition under an admitted prefix
-//! was empty or sealed when admitted, so a short blob that holds only a
-//! prefix of [`BLOB_HEADER`] (or zeros where its bytes did not land) is an
-//! interrupted creation, not plaintext from before sealing. Outside the
-//! admitted prefix such a blob is refused.
+//! torn first header be repaired: a short blob that holds only a prefix of
+//! [`BLOB_HEADER`] (or zeros where its bytes did not land) is an interrupted
+//! creation, not plaintext from before sealing, only in a partition known to
+//! have held nothing but sealed blobs. Those are the partitions `admit`
+//! scanned, and any other `<partition>-*` partition that held a durable
+//! sealed partition marker (in `<partition>-at-rest`) before its first blob
+//! was created; the context writes that marker only into a partition it
+//! finds empty. Anywhere else such a blob is refused and left unchanged.
 //!
 //! Opening a blob syncs it once, so a version that a previous process wrote
 //! but did not sync, and that this process can read, is durable before any
@@ -60,7 +63,7 @@ use oic_at_rest::AtRestKey;
 use oic_domain_types::{ErrorCode, OicError, OicResult};
 use rand_core_commonware::{TryCryptoRng, TryRng};
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     future::Future,
     ops::RangeInclusive,
     sync::Arc,
@@ -86,6 +89,10 @@ const HEADER: u64 = BLOB_HEADER.len() as u64;
 pub const MAX_LOGICAL: u64 = (u64::MAX - HEADER) / PAIR * CHUNK as u64;
 const MARKER_PURPOSE: &str = "OIC/AT_REST/d2-storage-marker/v1";
 const MARKER: &[u8] = b"marker";
+const PARTITION_MARKER_PURPOSE: &str = "OIC/AT_REST/d2-partition-marker/v1";
+/// A partition marker for partition `x` is the blob named this prefix
+/// followed by `x`, in `<partition>-at-rest`.
+const PARTITION_MARKER_PREFIX: &[u8] = b"partition:";
 
 /// A runtime context whose [`Storage`] seals every blob under an at-rest key;
 /// see the module docs. Children and spawned tasks keep the sealing.
@@ -93,8 +100,18 @@ const MARKER: &[u8] = b"marker";
 pub struct SealedContext<E> {
     inner: E,
     key: AtRestKey,
-    /// The admitted partition: blobs under it may have a torn header repaired.
-    admitted: Arc<str>,
+    /// What admission established, shared by every clone and child.
+    admitted: Arc<Admitted>,
+}
+
+/// The evidence that lets a torn first header be repaired (module docs).
+struct Admitted {
+    partition: String,
+    /// The partitions `admit` found empty or sealed.
+    scanned: BTreeSet<String>,
+    /// Partitions known to hold a partition marker. The lock also orders
+    /// the marker check before the partition's first blob is created.
+    marked: tokio::sync::Mutex<BTreeSet<String>>,
 }
 
 /// What [`admit`] returns: proof that one partition's D2 storage was
@@ -103,6 +120,7 @@ pub struct SealedContext<E> {
 pub struct Admission {
     key: AtRestKey,
     partition: Arc<str>,
+    scanned: Arc<BTreeSet<String>>,
 }
 
 /// Shows the partition only, never the key.
@@ -115,16 +133,66 @@ impl std::fmt::Debug for Admission {
 impl<E> SealedContext<E> {
     /// Seal every blob that `inner`'s storage would hold under the admitted key.
     pub fn new(inner: E, admission: &Admission) -> Self {
-        Self { inner, key: admission.key.clone(), admitted: admission.partition.clone() }
+        let admitted = Admitted {
+            partition: admission.partition.to_string(),
+            scanned: (*admission.scanned).clone(),
+            marked: tokio::sync::Mutex::new(BTreeSet::new()),
+        };
+        Self { inner, key: admission.key.clone(), admitted: Arc::new(admitted) }
     }
 
     fn wrap(&self, inner: E) -> Self {
         Self { inner, key: self.key.clone(), admitted: self.admitted.clone() }
     }
+}
 
-    /// Whether `partition` is the admitted partition or one of its children.
-    fn is_admitted(&self, partition: &str) -> bool {
-        partition.strip_prefix(&*self.admitted).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+impl<E: Storage> SealedContext<E> {
+    /// Whether a torn first header in `partition` may be repaired: true only
+    /// for a child of the admitted partition (or the partition itself) that
+    /// `admit` scanned, or that holds a partition marker. A partition outside
+    /// both gets its marker here, before its first blob is created, if and
+    /// only if it is still empty, so a partition that held anything before
+    /// this context first touched it (such as plaintext from before sealing)
+    /// never gets one.
+    async fn repairable(&self, partition: &str) -> Result<bool, Error> {
+        let admitted = &*self.admitted;
+        let marker_partition = format!("{}-at-rest", admitted.partition);
+        let child = partition.strip_prefix(&*admitted.partition).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        if !child || partition == marker_partition {
+            return Ok(false);
+        }
+        if admitted.scanned.contains(partition) {
+            return Ok(true);
+        }
+        let mut marked = admitted.marked.lock().await;
+        if marked.contains(partition) {
+            return Ok(true);
+        }
+        let name = [PARTITION_MARKER_PREFIX, partition.as_bytes()].concat();
+        let mut has_marker = false;
+        if scan_names(&self.inner, &marker_partition).await?.contains(&name) {
+            let (blob, len) = self.inner.open(&marker_partition, &name).await?;
+            let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await?.coalesce().as_ref().to_vec() };
+            match oic_at_rest::open(&self.key, PARTITION_MARKER_PURPOSE, &bytes) {
+                Ok(content) => has_marker = content.as_slice() == partition.as_bytes(),
+                // Torn: it was synced before any blob of the partition was
+                // created, so the scan below decides.
+                Err(error) if error.code == ErrorCode::RecoveryRequired => {}
+                Err(_) => return Err(Error::ReadFailed),
+            }
+        }
+        if !has_marker {
+            if !scan_names(&self.inner, partition).await?.is_empty() {
+                return Ok(false);
+            }
+            let sealed = oic_at_rest::seal(&self.key, PARTITION_MARKER_PURPOSE, partition.as_bytes()).map_err(|_| Error::WriteFailed)?;
+            let (blob, _) = self.inner.open(&marker_partition, &name).await?;
+            blob.resize(0).await?;
+            blob.write_at(0, IoBufs::from(sealed), WriteOptions::SYNC).await?;
+            blob.sync().await?;
+        }
+        marked.insert(partition.to_string());
+        Ok(true)
     }
 }
 
@@ -245,8 +313,9 @@ impl<E: Storage> Storage for SealedContext<E> {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        let repairable = self.repairable(partition).await?;
         let (inner, physical, version) = self.inner.open_versioned(partition, name, versions).await?;
-        let blob = SealedBlob::open(inner, physical, self.key.clone(), partition, name, self.is_admitted(partition)).await?;
+        let blob = SealedBlob::open(inner, physical, self.key.clone(), partition, name, repairable).await?;
         let len = blob.state.lock().await.logical;
         Ok((blob, len, version))
     }
@@ -263,10 +332,10 @@ impl<E: Storage> Storage for SealedContext<E> {
 struct State {
     logical: u64,
     physical: u64,
-    /// Chunk index to the slot written since the last completed sync. The
-    /// other slot of such a chunk may hold the only durable version, so it
-    /// is not overwritten until a sync clears this map.
-    unsynced: BTreeMap<u64, u8>,
+    /// Chunks written since the last completed sync. Such a chunk's other
+    /// slot may hold its only durable version, so it is rewritten only
+    /// after a sync clears this set.
+    unsynced: BTreeSet<u64>,
 }
 
 struct Chunk {
@@ -296,7 +365,7 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
             purpose: format!("OIC/AT_REST/d2-storage/v1/{partition}/{name}").into(),
             partition: partition.into(),
             name: name.into(),
-            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeMap::new() })),
+            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeSet::new() })),
         };
         let present = blob.read_physical(0, physical.min(HEADER) as usize).await?;
         if present != BLOB_HEADER[..] {
@@ -385,20 +454,23 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         Ok(Some(Chunk { slot, version, data: plain[RECORD_HEADER..].to_vec() }))
     }
 
-    /// Seal `data` as the next version of chunk `index`. A chunk already
-    /// rewritten since the last sync reuses its unsynced slot; otherwise the
-    /// write goes to the slot not holding `current`. A pair that does not
-    /// exist yet is written whole.
+    /// Seal `data` as the next version of chunk `index` into the slot not
+    /// holding `current`, syncing first when this chunk was written since
+    /// the last sync. A pair that does not exist yet is written whole.
     async fn write_chunk(&self, state: &mut State, index: u64, current: Option<&Chunk>, data: &[u8]) -> Result<(), Error> {
         let version = current.map_or(1, |chunk| chunk.version + 1);
-        let slot = match (state.unsynced.get(&index), current) {
-            (Some(&slot), _) => slot,
-            (None, Some(chunk)) => 1 - chunk.slot,
-            (None, None) => 0,
-        };
+        // The write never targets the slot holding `current`, so a failed or
+        // torn write leaves `current` readable. If this chunk was written
+        // since the last sync, the target slot may hold its only durable
+        // version: sync first, which makes `current` durable instead.
+        if state.unsynced.contains(&index) {
+            self.inner.sync().await?;
+            state.unsynced.clear();
+        }
+        let slot = current.map_or(0, |chunk| 1 - chunk.slot);
         // Recorded before writing: even a failed write leaves this slot
-        // unreliable, and the durable one must stay untouched.
-        state.unsynced.insert(index, slot);
+        // unreliable, and the other one must stay untouched.
+        state.unsynced.insert(index);
         let mut plain = Vec::with_capacity(RECORD_HEADER + data.len());
         plain.extend_from_slice(&index.to_le_bytes());
         plain.extend_from_slice(&version.to_le_bytes());
@@ -520,17 +592,18 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
     /// key failure leaves the blob as it was. Shrinking then drops whole
     /// pairs and rewrites the new last chunk; growing extends with zero pairs
     /// and writes the new last chunk. Once the physical blob changed, the
-    /// handle's length is the new one even if the rewrite fails, so it never
-    /// reports bytes it no longer has. A crash between the steps leaves a
-    /// prefix of the old content, never bytes that were not written.
+    /// handle's length is at most the new one even if the rewrite fails, so
+    /// it never reports bytes it no longer has, and the failed rewrite left
+    /// the chunk's current version readable (see `write_chunk`). A resize to
+    /// the length the handle already reports still rewrites a last chunk
+    /// whose stored length differs, so retrying a failed resize completes
+    /// it. A crash between the steps leaves a prefix of the old content,
+    /// never bytes that were not written.
     async fn resize(&self, len: u64) -> Result<(), Error> {
         if len > MAX_LOGICAL {
             return Err(Error::OffsetOverflow);
         }
         let mut state = self.state.lock().await;
-        if len == state.logical {
-            return Ok(());
-        }
         let chunks = len.div_ceil(CHUNK as u64);
         let tail = match chunks {
             0 => None,
@@ -541,7 +614,7 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         if (shrink && state.physical > physical) || (!shrink && state.physical < physical) {
             self.inner.resize(physical).await?;
             state.physical = physical;
-            state.unsynced.retain(|&index, _| index < chunks);
+            state.unsynced.retain(|&index| index < chunks);
             state.logical = state.logical.min(len);
         }
         if let Some((index, current)) = tail {
@@ -588,11 +661,12 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
 pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, epoch: commonware_consensus::types::Epoch) -> OicResult<Admission> {
     let marker_partition = format!("{partition}-at-rest");
     let has_marker = names(context, &marker_partition).await?.iter().any(|name| name == MARKER);
+    let scanned = data_partitions(partition, epoch);
     let mut data = false;
-    for data_partition in data_partitions(partition, epoch) {
-        data |= !names(context, &data_partition).await?.is_empty();
+    for data_partition in &scanned {
+        data |= !names(context, data_partition).await?.is_empty();
     }
-    let admission = Admission { key: key.clone(), partition: partition.into() };
+    let admission = Admission { key: key.clone(), partition: partition.into(), scanned: Arc::new(scanned) };
     if has_marker {
         let (blob, len) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
         let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await.map_err(unavailable)?.coalesce().as_ref().to_vec() };
@@ -630,28 +704,31 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, ep
 /// The partitions under `partition` that hold D2 block data when the
 /// runtime starts: the finalized-block archive, marshal's metadata, and the
 /// marshal block caches of epoch 0 and `epoch`.
-fn data_partitions(partition: &str, epoch: commonware_consensus::types::Epoch) -> Vec<String> {
-    let mut out: Vec<String> = ["", "-blocks-metadata", "-blocks-table", "-blocks-keys", "-blocks-values", "-blocks-ordinal", "-marshal-application-metadata", "-marshal-cache-metadata"]
+fn data_partitions(partition: &str, epoch: commonware_consensus::types::Epoch) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = ["", "-blocks-metadata", "-blocks-table", "-blocks-keys", "-blocks-values", "-blocks-ordinal", "-marshal-application-metadata", "-marshal-cache-metadata"]
         .iter()
         .map(|suffix| format!("{partition}{suffix}"))
         .collect();
     for epoch in [commonware_consensus::types::Epoch::zero(), epoch] {
         for cache in ["verified", "notarized", "certified", "notarizations", "finalizations"] {
             for part in ["metadata", "key", "value"] {
-                out.push(format!("{partition}-marshal-cache-cache-{epoch}-{cache}-{part}"));
+                out.insert(format!("{partition}-marshal-cache-cache-{epoch}-{cache}-{part}"));
             }
         }
     }
-    out.sort();
-    out.dedup();
     out
 }
 
 async fn names<E: Storage>(context: &E, partition: &str) -> OicResult<Vec<Vec<u8>>> {
+    scan_names(context, partition).await.map_err(unavailable)
+}
+
+/// The blob names in `partition`; a partition that does not exist is empty.
+async fn scan_names<E: Storage>(context: &E, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
     match context.scan(partition).await {
         Ok(names) => Ok(names),
         Err(Error::PartitionMissing(_)) => Ok(Vec::new()),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -806,32 +883,30 @@ mod tests {
         });
     }
 
-    /// Codex review on PR #105: two rewrites of one chunk between syncs must
-    /// not recycle the slot holding the synced version. After them that slot
-    /// is byte-for-byte unchanged, and a crash that tears the unsynced slot
-    /// still reads the synced bytes.
+    /// Codex and CodeRabbit review on PR #105: a rewrite never targets the
+    /// slot holding the chunk's newest version. Two rewrites between syncs
+    /// sync before the second, so the slot it overwrites held only an older
+    /// version, and a crash that tears it still reads the newest one synced.
     #[test]
-    fn rewrites_before_a_sync_never_overwrite_the_synced_slot() {
+    fn rewrites_never_overwrite_the_slot_holding_the_newest_version() {
         deterministic::Runner::default().start(|context| async move {
             let sealed = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
             let (blob, _) = sealed.open("p", b"s").await.unwrap();
             blob.write_at(0, b"synced version".to_vec(), WriteOptions::SYNC).await.unwrap();
-            let synced = raw(&context, "p", b"s").await;
             blob.write_at(0, b"second version".to_vec(), WriteOptions::default()).await.unwrap();
             blob.write_at(0, b"third  version".to_vec(), WriteOptions::default()).await.unwrap();
             assert_eq!(read(&blob, 0, 14).await, b"third  version");
-            let now = raw(&context, "p", b"s").await;
-            let slot = |bytes: &[u8], n: usize| bytes[HEADER as usize + n * SLOT..HEADER as usize + (n + 1) * SLOT].to_vec();
-            assert_eq!(slot(&now, 0), slot(&synced, 0), "the synced slot was overwritten before a sync");
             drop(blob);
 
-            // Crash: the unsynced slot is torn.
+            // Crash: the slot the third version went to (the first version's)
+            // is torn. Reusing the second version's unsynced slot instead
+            // would leave neither slot readable here.
             let (inner, _) = context.open("p", b"s").await.unwrap();
-            inner.write_at(HEADER + SLOT as u64 + 30, vec![0x5A; 40], WriteOptions::SYNC).await.unwrap();
+            inner.write_at(HEADER + 30, vec![0x5A; 40], WriteOptions::SYNC).await.unwrap();
             drop(inner);
             let (blob, len) = sealed.open("p", b"s").await.unwrap();
             assert_eq!(len, 14);
-            assert_eq!(read(&blob, 0, 14).await, b"synced version");
+            assert_eq!(read(&blob, 0, 14).await, b"second version");
 
             // Once a sync made a newer version durable, the older slot is reused.
             blob.write_at(0, b"fourth version".to_vec(), WriteOptions::SYNC).await.unwrap();
@@ -913,6 +988,104 @@ mod tests {
                 assert!(matches!(sealed.open(partition, name).await.err().unwrap(), Error::BlobCorrupt(..)), "{partition}");
                 assert_eq!(raw(&context, partition, name).await, bytes, "{partition} was modified");
             }
+
+            // A `p-` child that admission did not scan (CodeRabbit follow-up)
+            // is repairable only through a partition marker, which is written
+            // only into a partition still empty when the context first opens
+            // a blob there. One that already held a blob (here a legacy
+            // header prefix) never gets a marker, so the blob is refused and
+            // kept, also after a restart.
+            raw_write(&context, "p-legacy", b"prefix", b"OIC".to_vec()).await;
+            assert!(matches!(sealed.open("p-legacy", b"prefix").await.err().unwrap(), Error::BlobCorrupt(..)));
+            sealed.open("p-legacy", b"new").await.unwrap();
+            let (blob, _) = sealed.open("p-fresh", b"first").await.unwrap();
+            blob.write_at(0, b"sealed".to_vec(), WriteOptions::SYNC).await.unwrap();
+            drop(blob);
+            raw_write(&context, "p-fresh", b"torn", BLOB_HEADER[..6].to_vec()).await;
+            let restarted = sealed_context(&context, AtRestKey::from_bytes([9; 32])).await;
+            assert!(matches!(restarted.open("p-legacy", b"prefix").await.err().unwrap(), Error::BlobCorrupt(..)));
+            assert_eq!(raw(&context, "p-legacy", b"prefix").await, b"OIC");
+            assert_eq!(restarted.open("p-fresh", b"torn").await.unwrap().1, 0, "a marked partition repairs a torn header");
+            assert_eq!(read(&restarted.open("p-fresh", b"first").await.unwrap().0, 0, 6).await, b"sealed");
+        });
+    }
+
+    /// A blob whose next write lands only its first half and then fails, as a
+    /// device error or crash mid-write can leave it.
+    #[derive(Clone)]
+    struct Tearing<B> {
+        inner: B,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl<B: commonware_runtime::Blob> commonware_runtime::Blob for Tearing<B> {
+        async fn read_at_buf(&self, offset: u64, len: usize, bufs: impl Into<IoBufsMut> + Send, options: ReadOptions) -> Result<IoBufsMut, Error> {
+            self.inner.read_at_buf(offset, len, bufs, options).await
+        }
+
+        async fn read_at(&self, offset: u64, len: usize, options: ReadOptions) -> Result<IoBufsMut, Error> {
+            self.inner.read_at(offset, len, options).await
+        }
+
+        async fn write_at(&self, offset: u64, bufs: impl Into<IoBufs> + Send, options: WriteOptions) -> Result<(), Error> {
+            let bytes = bufs.into().coalesce().as_ref().to_vec();
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.inner.write_at(offset, bytes[..bytes.len() / 2].to_vec(), options).await?;
+                return Err(Error::WriteFailed);
+            }
+            self.inner.write_at(offset, bytes, options).await
+        }
+
+        async fn resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.resize(len).await
+        }
+
+        async fn sync(&self) -> Result<(), Error> {
+            self.inner.sync().await
+        }
+
+        async fn start_sync(&self) -> Handle<()> {
+            self.inner.start_sync().await
+        }
+    }
+
+    /// CodeRabbit follow-up on PR #105: a rewrite of a chunk written since
+    /// the last sync that fails partway, from `write_at` or from the tail
+    /// rewrite of a shrink after the blob was truncated, leaves the handle
+    /// reading every byte it reports, and a reopen reads a prefix of what
+    /// was written. (Rewriting the unsynced slot in place lost the chunk.)
+    #[test]
+    fn a_failed_rewrite_of_an_unsynced_chunk_keeps_its_bytes() {
+        deterministic::Runner::default().start(|context| async move {
+            let key = AtRestKey::from_bytes([9; 32]);
+            let sealed = sealed_context(&context, key.clone()).await;
+            drop(sealed.open("p", b"t").await.unwrap());
+            let armed = Arc::new(AtomicBool::new(false));
+            async fn open(context: &deterministic::Context, key: &AtRestKey, armed: Arc<AtomicBool>) -> SealedBlob<Tearing<<deterministic::Context as Storage>::Blob>> {
+                let (inner, physical) = context.open("p", b"t").await.unwrap();
+                SealedBlob::open(Tearing { inner, armed }, physical, key.clone(), "p", b"t", true).await.unwrap()
+            }
+            let blob = open(&context, &key, armed.clone()).await;
+            let pattern: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 251) as u8 + 1).collect();
+
+            // write_at: the first version of chunk 0 is unsynced; its rewrite tears.
+            blob.write_at(0, pattern.clone(), WriteOptions::default()).await.unwrap();
+            armed.store(true, Ordering::SeqCst);
+            assert!(blob.write_at(10, vec![0xEE; 20], WriteOptions::default()).await.is_err());
+            assert_eq!(read(&blob, 0, pattern.len()).await, pattern);
+
+            // Shrink: the blob is truncated to one pair, then the tail rewrite tears.
+            blob.write_at(0, pattern.clone(), WriteOptions::default()).await.unwrap();
+            armed.store(true, Ordering::SeqCst);
+            assert!(blob.resize(50).await.is_err());
+            assert_eq!(read(&blob, 0, 50).await, pattern[..50]);
+            blob.resize(50).await.unwrap();
+            blob.sync().await.unwrap();
+            assert_eq!(read(&blob, 0, 50).await, pattern[..50]);
+            drop(blob);
+            let blob = open(&context, &key, armed).await;
+            assert_eq!(blob.state.lock().await.logical, 50);
+            assert_eq!(read(&blob, 0, 50).await, pattern[..50]);
         });
     }
 
