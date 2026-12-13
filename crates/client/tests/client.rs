@@ -102,6 +102,8 @@ fn serve(world: &World, c: &Chain, client: Arc<dyn ChainClient>, dir: &std::path
         tokens: Default::default(),
         checks,
         ceremonies: None,
+        signer_domains: None,
+        wallet_locks: Default::default(),
     });
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());

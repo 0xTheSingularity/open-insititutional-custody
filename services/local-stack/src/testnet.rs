@@ -3,7 +3,7 @@
 //! **Not audited; never use with real funds.** Testnet coins only.
 //!
 //! How to use it: call [`key_ceremony`] with the state directory. The first
-//! call runs three in-process distributed key generations and writes
+//! call runs four in-process distributed key generations and writes
 //! `key-ceremony.json` (mode 0600) before anything else is provisioned:
 //!
 //! * EVM: cggmp24 2-of-3 threshold ECDSA (Keccak-256 digests), one key for
@@ -11,6 +11,10 @@
 //! * Solana devnet: FROST Ed25519 2-of-3.
 //! * Bitcoin signet: cggmp24 2-of-3 threshold ECDSA (SHA-256d digests), a
 //!   P2WPKH (segwit v0) wallet.
+//! * XRPL testnet: FROST Ed25519 2-of-3, an `r…` classic account.
+//!
+//! A ceremony written before XRPL was added holds three keys; it stays
+//! valid and provisions an install without XRPL.
 //!
 //! Later calls load the same file and never generate a key again, so the
 //! funding addresses printed by `oic-local-stack keys` stay the addresses
@@ -18,7 +22,8 @@
 //! this is a threshold protocol run co-resident, not independent custody.
 //! [`TestnetAddresses`] lists the addresses to fund.
 //!
-//! Verify: `cargo test -p oic-service-local-stack --test testnet_keys`.
+//! Verify: `cargo test -p oic-service-local-stack --lib testnet`, and with
+//! network access `cargo test -p oic-service-local-stack --test testnet_xrpl -- --ignored`.
 use crate::storage::*;
 use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::KeygenCeremony;
@@ -43,6 +48,11 @@ pub const SOLANA_DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxP
 pub const SOLANA_DEVNET: &str = "solana-EtWTRABZ";
 /// Network id of Bitcoin signet.
 pub const BITCOIN_SIGNET: &str = "bitcoin-signet";
+/// Network id of the XRPL testnet (NetworkID 1).
+pub const XRPL_TESTNET: &str = "xrpl-testnet";
+/// Chains of a ceremony, in wallet order. A record written before XRPL was
+/// added holds the first three.
+pub const CHAINS: [&str; 4] = ["evm", "solana", "bitcoin", "xrpl"];
 
 /// One participant's share of one key, sealed under its own sealing key.
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,7 +65,7 @@ pub struct CeremonyShare {
     pub sealed_share: Bytes,
 }
 
-/// One generated key: `chain` is `evm`, `solana` or `bitcoin`.
+/// One generated key: `chain` is `evm`, `solana`, `bitcoin` or `xrpl`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CeremonyKey {
     pub chain: String,
@@ -79,6 +89,16 @@ impl KeyCeremonyRecord {
             .find(|k| k.chain == chain)
             .ok_or_else(|| io(format!("key ceremony has no {chain} key")))
     }
+
+    /// How many chains this ceremony provisions: 4, or 3 for a record
+    /// written before XRPL was added. Refuses keys out of [`CHAINS`] order.
+    pub fn chain_count(&self) -> OicResult<usize> {
+        let n = self.keys.len();
+        if !(3..=CHAINS.len()).contains(&n) || self.keys.iter().zip(CHAINS).any(|(k, c)| k.chain != c) {
+            return Err(io("key-ceremony.json must hold the EVM, Solana and Bitcoin keys, then optionally the XRPL key, in that order"));
+        }
+        Ok(n)
+    }
 }
 
 /// Public funding addresses derived from the ceremony's keys.
@@ -90,6 +110,10 @@ pub struct TestnetAddresses {
     pub solana: String,
     /// `tb1q…` P2WPKH address on Bitcoin signet.
     pub bitcoin: String,
+    /// `r…` classic address on the XRPL testnet; absent for a ceremony
+    /// written before XRPL was added.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub xrpl: Option<String>,
 }
 
 fn participants(prefix: &str) -> Vec<ParticipantId> {
@@ -189,7 +213,7 @@ fn frost(key: &str, prefix: &str, networks: &[&str]) -> OicResult<CeremonyKey> {
     })
 }
 
-/// Load `state/key-ceremony.json`, or run the three ceremonies and write it.
+/// Load `state/key-ceremony.json`, or run the four ceremonies and write it.
 /// Refuses (`RecoveryRequired`) when the state directory is not a private
 /// 0700 directory or the existing file does not parse.
 pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
@@ -215,6 +239,7 @@ pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
                 "bitcoin",
                 cggmp(SchemeId::EcdsaSecp256k1Sha256dPrehashed, "testnet-bitcoin", "btc", &[BITCOIN_SIGNET])?,
             ),
+            with_chain("xrpl", frost("testnet-xrpl", "xrp", &[XRPL_TESTNET])?),
         ],
     };
     write_new(&path, &record)?;
@@ -224,8 +249,8 @@ pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
 /// File in the state directory that holds the live clients' evidence keys.
 pub const EVIDENCE_KEYS_FILE: &str = "evidence-keys.json";
 
-/// Ed25519 secrets the live EVM, Solana and Bitcoin clients attest their
-/// evidence with (RFC 0001 §12.3). Their public keys are enrolled in the
+/// Ed25519 secrets the live EVM, Solana, Bitcoin and XRPL clients attest
+/// their evidence with (RFC 0001 §12.3). Their public keys are enrolled in the
 /// chain profiles this install commits to, so they must stay fixed for the
 /// install's life: a new key is a new profile.
 #[derive(Clone, Serialize, Deserialize)]
@@ -233,9 +258,13 @@ pub struct EvidenceKeys {
     pub evm: [u8; 32],
     pub solana: [u8; 32],
     pub bitcoin: [u8; 32],
+    /// Absent in a file written before XRPL was added; such an install has
+    /// no XRPL wallet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xrpl: Option<[u8; 32]>,
 }
 
-/// Load `state/evidence-keys.json`, or draw three keys and write it (0600).
+/// Load `state/evidence-keys.json`, or draw four keys and write it (0600).
 /// Call it with [`key_ceremony`], before the profiles are enrolled.
 /// Refuses (`RecoveryRequired`) when the state directory is not a private
 /// 0700 directory.
@@ -246,7 +275,7 @@ pub fn evidence_keys(state: &Path) -> OicResult<EvidenceKeys> {
         return read(&path);
     }
     let random = oic_service_chain_rpc::evidence_key::random_seed;
-    let keys = EvidenceKeys { evm: random(), solana: random(), bitcoin: random() };
+    let keys = EvidenceKeys { evm: random(), solana: random(), bitcoin: random(), xrpl: Some(random()) };
     write_new(&path, &keys)?;
     Ok(keys)
 }
@@ -261,7 +290,11 @@ pub fn addresses(record: &KeyCeremonyRecord) -> OicResult<TestnetAddresses> {
         .derive_address(&record.key("bitcoin")?.descriptor.public_key)?
         .0;
     let bitcoin = crate::provision::bitcoin_address(script.as_slice(), crate::provision::NetworkKind::Testnet)?;
-    Ok(TestnetAddresses { evm, solana, bitcoin })
+    let xrpl = match record.chain_count()? {
+        4 => Some(oic_adapter_xrpl::XrplAdapter.derive_address(&record.key("xrpl")?.descriptor.public_key)?.1),
+        _ => None,
+    };
+    Ok(TestnetAddresses { evm, solana, bitcoin, xrpl })
 }
 
 /// File in the state directory that holds the scan anchors.
@@ -279,14 +312,16 @@ pub struct ScanAnchor {
 /// now and write it. Call it right after [`key_ceremony`], before anyone
 /// funds the addresses: deposits at or below an anchor are never observed.
 /// Refuses (`StaleEvidence`) when an endpoint does not answer.
-pub fn scan_anchors(state: &Path, chains: &crate::live::LiveChains) -> OicResult<Vec<ScanAnchor>> {
-    use oic_service_reconciler::BlockSource;
+pub fn scan_anchors(state: &Path, record: &KeyCeremonyRecord, chains: &crate::live::LiveChains) -> OicResult<Vec<ScanAnchor>> {
     let path = state.join(ANCHORS_FILE);
     if path.exists() {
         return read(&path);
     }
-    let sources: [&dyn BlockSource; 3] = [chains.evm.as_ref(), chains.solana.as_ref(), chains.bitcoin.as_ref()];
     let mut anchors = Vec::new();
+    let sources = chains.block_sources();
+    if sources.len() != record.chain_count()? {
+        return Err(OicError::invalid_request("connect the XRPL client exactly when the key ceremony has an XRPL key"));
+    }
     for source in sources {
         let f = source.finalized();
         if f.hash.0.is_empty() {

@@ -430,13 +430,24 @@ fn bitcoin_cggmp_key(network: &NetworkId) -> &'static DistributedKeyResult {
 /// Bitcoin simulator with a cggmp24 2-of-3 P2WPKH wallet holding one
 /// 400 000-sat UTXO, and three signer nodes.
 fn bitcoin_cggmp_chain(world: &World) -> (Chain, Arc<BitcoinSimulator>) {
+    bitcoin_cggmp_chain_funded(world, &[400_000])
+}
+
+/// The cggmp24 Bitcoin chain with one wallet UTXO per entry of `utxos`.
+fn bitcoin_cggmp_chain_funded(world: &World, utxos: &[u64]) -> (Chain, Arc<BitcoinSimulator>) {
     let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([6; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
     let profile = sim.profile();
     let dkg = bitcoin_cggmp_key(&profile.network_id);
     let key = dkg.descriptor.clone();
     let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
     let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-cggmp");
-    sim.fund(wallet.address.as_slice(), 400_000).unwrap();
+    for (i, value) in utxos.iter().enumerate() {
+        // Each fund spends one confirmed faucet output; mine before they run out.
+        if i > 0 && i % oic_chain_simulator::bitcoin::FAUCET_OUTPUTS as usize == 0 {
+            sim.mine().unwrap();
+        }
+        sim.fund(wallet.address.as_slice(), *value).unwrap();
+    }
     sim.mine().unwrap();
     let asset = Asset {
         asset_id: AssetId::unchecked("devsim-btc"),
@@ -492,6 +503,102 @@ fn bitcoin_p2wpkh_cggmp24_2_of_3_end_to_end_for_every_signing_pair() {
             assert_eq!(node.shares_produced(), usize::from(participants.contains(&node.id)), "{set:?} {}", node.id);
         }
         assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    }
+}
+
+/// RFC 0001 §3.3 multi-input Bitcoin: a spend that needs two wallet UTXOs
+/// carries two BIP-143 payloads under one envelope. Every signer verifies
+/// the envelope once and runs one cggmp24 session per input
+/// (`<session>#p0`, `<session>#p1`), each with its own one-time record and
+/// released by the authority's one receipt; the adapter assembles both
+/// witnesses and libbitcoinconsensus accepts each input. The envelope can
+/// be opened neither again nor through the single-payload path.
+#[test]
+fn bitcoin_p2wpkh_two_inputs_sign_one_cggmp24_session_per_input_under_one_envelope() {
+    let world = World::new();
+    let (c, sim) = bitcoin_cggmp_chain_funded(&world, &[100_000, 100_000]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-2in", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let participants = vec![pid(1), pid(2)];
+    let j = job(&world, &c, &pol, &intent, "cand-2in", 1, participants.clone());
+    let materials = oic_service_builder::signing_materials(&j.built.package);
+    let family = j.built.candidate.operation_family_id.clone();
+    let iss = coord.execute(j).unwrap();
+    let payloads = &iss.envelope.body.native_signing_payloads;
+    assert_eq!(payloads.iter().map(|p| p.payload_index).collect::<Vec<_>>(), vec![0, 1]);
+    assert_ne!(payloads[0].message_or_digest, payloads[1].message_or_digest, "each input has its own sighash");
+
+    // Both inputs spend 100,000-sat outputs of the wallet script.
+    let signed = iss.signed.signed.signed_bytes.as_slice();
+    for input in 0..2 {
+        bitcoinconsensus::verify(c.wallet.address.as_slice(), 100_000, signed, None, input).unwrap_or_else(|e| panic!("input {input}: libbitcoinconsensus {e:?}"));
+    }
+    sim.submit(signed).unwrap();
+    sim.mine().unwrap();
+    assert_eq!(sim.balance_at(&sim.head(), &btc_dest_script(), &AssetKind::Native).unwrap(), Amount(150_000));
+    assert!(sim.utxos(c.wallet.address.as_slice()).iter().all(|(_, out)| out.value < 100_000), "both funding outputs are spent");
+    for node in &c.nodes {
+        assert_eq!(node.shares_produced(), if participants.contains(&node.id) { 2 } else { 0 }, "{}", node.id);
+    }
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+
+    let signer = &c.nodes[0].signer;
+    assert_eq!(code(signer.open_session(&iss.envelope, &materials, now())), ErrorCode::UnsupportedCapability, "the single-payload path refuses two payloads");
+    assert_eq!(code(signer.open_payload_sessions(&iss.envelope, &materials, now())), ErrorCode::Conflict, "an envelope's payload sessions open once");
+}
+
+/// A spend needing more inputs than a cggmp24 signer runs live sessions at
+/// once (`MAX_LIVE_SESSIONS`) is refused before reservation: opening every
+/// payload session would evict the first ones, so it could never sign.
+#[test]
+fn bitcoin_spend_beyond_the_cggmp24_live_session_limit_is_refused_before_reservation() {
+    let world = World::new();
+    let inputs = oic_crypto_provider_cggmp24_secp256k1::MAX_LIVE_SESSIONS + 1;
+    let (c, _sim) = bitcoin_cggmp_chain_funded(&world, &vec![10_000; inputs]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-many-in", 10_000 * (inputs as u128 - 1), 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let store = mem_store();
+    let coord = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let j = job(&world, &c, &pol, &intent, "cand-many-in", 1, vec![pid(1), pid(2)]);
+    assert_eq!(j.built.candidate.signing_payloads.len(), inputs, "the spend needs every UTXO");
+    let family = j.built.candidate.operation_family_id.clone();
+    let err = coord.execute(j).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedCapability, "{}", err.detail);
+    assert!(err.detail.contains("live cggmp24 sessions"), "{}", err.detail);
+    assert_eq!(store.lifecycle(&family), LifecycleState::Rejected);
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO, "nothing was reserved");
+    for node in &c.nodes {
+        assert_eq!(node.shares_produced(), 0, "{}", node.id);
+    }
+}
+
+/// A coordinator that stops before release with a two-input Bitcoin job:
+/// recovery aborts the envelope's session, which aborts both payload
+/// sessions at every signer that opened them, and frees the exposure.
+#[test]
+fn coordinator_restart_aborts_every_payload_session_of_a_stranded_two_input_spend() {
+    let world = World::new();
+    let (c, _sim) = bitcoin_cggmp_chain_funded(&world, &[100_000, 100_000]);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-2in-crash", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let j = job(&world, &c, &pol, &intent, "cand-2in-crash", 1, vec![pid(1), pid(2)]);
+    let (store, family) = crash_at_release(&world, &c, j, false);
+    let restarted = coordinator(&world, &c, in_process(&c.nodes), store.clone());
+    let recovered = restarted.recover();
+    assert_eq!((recovered[0].from, recovered[0].to), (LifecycleState::Authorized, LifecycleState::AbortedBeforeIssuance));
+    assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
+    let session = store.operation(&family).unwrap().session_id.unwrap();
+    for node in &c.nodes[..2] {
+        for index in 0..2 {
+            let payload_session = oic_signer::payload_session_id(&session, index, 2).unwrap();
+            assert!(node.aborted(&payload_session), "{} {payload_session}", node.id);
+        }
+        assert_eq!(node.shares_produced(), 0);
     }
 }
 
@@ -1083,6 +1190,47 @@ fn coordinator_restart_over_a_file_store_recovers_after_reopen() {
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
 }
 
+/// The same crash over a sealed store (audit 0001-19): no line holds the
+/// family id in clear (the plaintext store of the test above does), recovery
+/// reads the sealed log, and the log needs its key and refuses plaintext.
+#[test]
+fn sealed_operation_store_needs_its_key_and_refuses_plaintext() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-sealed", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coordinator.jsonl");
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x43; 32]);
+    let j = job(&world, c, &pol, &intent, "cand-crash-sealed", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    {
+        let crashing = SigningCoordinator::new(
+            Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first: false }),
+            in_process(&c.nodes),
+            vec![c.adapter.clone()],
+            world.clock.clone(),
+            Arc::new(FileOperationStore::open_sealed(&path, key()).unwrap()),
+        )
+        .unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    }
+    let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+    assert!(!text.is_empty() && !text.contains(family.as_str()), "the sealed log holds a transition in clear");
+    let store = Arc::new(FileOperationStore::open_sealed(&path, key()).unwrap());
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store).recover();
+    assert_eq!(recovered.iter().map(|r| r.to).collect::<Vec<_>>(), vec![LifecycleState::AbortedBeforeIssuance]);
+    assert_eq!(FileOperationStore::open_sealed(&path, key()).unwrap().lifecycle(&family), LifecycleState::AbortedBeforeIssuance);
+    assert_eq!(FileOperationStore::open_sealed(&path, oic_at_rest::AtRestKey::from_bytes([0x44; 32])).err().unwrap().code, ErrorCode::RecoveryRequired);
+    assert_eq!(FileOperationStore::open(&path).err().unwrap().code, ErrorCode::RecoveryRequired);
+    let plain = dir.path().join("plain.jsonl");
+    std::fs::write(&plain, text.lines().map(|l| String::from_utf8(oic_at_rest::open_line(&key(), SEALED_OPERATIONS_PURPOSE, l.as_bytes()).unwrap()).unwrap() + "\n").collect::<String>()).unwrap();
+    assert!(std::fs::read_to_string(&plain).unwrap().contains(family.as_str()), "control: the decrypted log names the family");
+    assert_eq!(FileOperationStore::open_sealed(&plain, key()).err().unwrap().code, ErrorCode::RecoveryRequired);
+}
+
 /// Rewrites a released share: `(session, honest share) -> share to send`.
 type ShareRewrite = Box<dyn Fn(&SigningSessionId, &Bytes) -> Bytes + Send + Sync>;
 
@@ -1285,6 +1433,116 @@ fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package
             assert!(short.detail.contains("signer-2"), "{}", short.detail);
         }
     }
+}
+
+/// A Bitcoin chain whose P2TR wallet is a FROST BIP-340 2-of-3 network key
+/// (`frost-secp256k1-tr`), with identity-signed shares
+/// ([`frost_identity_seed`]); also returns the key's public package.
+fn bitcoin_taproot_chain_with_identities(world: &World) -> (Chain, Bytes) {
+    use oic_crypto_provider_frost_secp256k1_tr::{run_dkg, FrostTaprootProvider};
+    use rand::{rngs::StdRng, SeedableRng};
+    let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig { accept_taproot: true, ..BitcoinSimConfig::with_seed([7; 32]) }, SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let ids: Vec<ParticipantId> = (1..=3).map(pid).collect();
+    let providers: Vec<Arc<FrostTaprootProvider>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let provider = FrostTaprootProvider::new(p.clone(), [0x90 + i as u8; 32], Box::new(StdRng::seed_from_u64(70 + i as u64))).unwrap();
+            provider.set_identity_key(frost_identity_seed(i));
+            Arc::new(provider)
+        })
+        .collect();
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
+    let refs: Vec<&FrostTaprootProvider> = providers.iter().map(|p| p.as_ref()).collect();
+    let ceremony = KeygenCeremony {
+        key_id: KeyId::unchecked("key-btc-tr"),
+        key_epoch: Epoch(1),
+        institution_id: inst(),
+        environment_id: env_id(),
+        participants: ids.clone(),
+        threshold: 2,
+        networks: vec![profile.network_id.clone()],
+        recovery_profile: "dkg".into(),
+    };
+    let dkg = run_dkg(&refs, &ceremony).unwrap();
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-tr");
+    sim.fund(wallet.address.as_slice(), 400_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-btc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 8,
+        symbol: "BTC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = btc_dest_script();
+    let display = oic_adapter_bitcoin::address::script_to_address(&dest, oic_adapter_bitcoin::address::AddressNetwork::Regtest).unwrap();
+    let destination = world.sign_destination(destination(&profile, "dest-btc", dest, display));
+    let mut roots = world.trust_roots(vec![profile.clone()]);
+    world.resign_trust(&mut roots, |t| {
+        t.accepted_verifier_builds.insert(profile.adapter_id.clone(), [adapter.manifest().verifier_build_hash].into());
+    });
+    roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+    let mut nodes = Vec::new();
+    for p in &providers {
+        let node = open_node(p.participant(), roots.clone(), adapter.clone(), p.clone());
+        node.signer.load_key(&key, &dkg.sealed_shares.iter().find(|(q, _)| q == p.participant()).unwrap().1).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let package = providers[0].network_public_package(&key.key_id).unwrap();
+    (Chain { profile, adapter, source: Arc::new(BitcoinSimulatorEvidence(sim)), key, wallet, asset, destination, nodes }, package)
+}
+
+/// Gap 0001-15 (a) on a Taproot network key: the coordinator checks the
+/// identity-signed BIP-340 shares with the Taproot backend's own packages,
+/// so a bad share is confirmed against its sender, not blamed on the
+/// aggregator.
+#[test]
+fn taproot_signed_shares_are_checked_by_the_coordinator_against_the_public_package() {
+    let world = World::new();
+    let (c, package) = bitcoin_taproot_chain_with_identities(&world);
+    assert_eq!(c.key.scheme, SchemeId::SchnorrBip340);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-tr-signed", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    let (key_id, key_epoch) = (c.key.key_id.clone(), c.key.key_epoch);
+    let cheat: ShareRewrite = Box::new(move |session, _| {
+        use oic_crypto_provider_frost_secp256k1_tr::signed_share::{sign_share, ShareHeader};
+        let identity = SigningKey::from_bytes(&frost_identity_seed(1));
+        sign_share(&identity, &ShareHeader { session_id: session, key_id: &key_id, key_epoch, from: &pid(2) }, &[1; 32]).unwrap()
+    });
+    eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(cheat), frame: None });
+    let store = mem_store();
+    let coord = coordinator(&world, &c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), package);
+    let j = job(&world, &c, &pol, &intent, "cand-tr-signed", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+    let (state, recorded, _) = recorded_abort(&store, &family);
+    assert_eq!(state, LifecycleState::IssuanceUnknown);
+    assert_eq!(e.culprits, vec![pid(2)], "{}", recorded.detail);
+    assert!(e.culprits_confirmed && recorded.culprits_confirmed, "{}", recorded.detail);
+    assert!(recorded.detail.contains("the coordinator confirmed signer-2 from the signed transcript"), "{}", recorded.detail);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
 }
 
 /// An endpoint that answers `open_session` as the signer network does for a

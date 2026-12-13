@@ -127,6 +127,8 @@ fn api(world: &World, c: &Chain, client: Arc<dyn ChainClient>, path: &std::path:
         tokens: Default::default(),
         checks,
         ceremonies: None,
+        signer_domains: None,
+        wallet_locks: Default::default(),
     })
 }
 

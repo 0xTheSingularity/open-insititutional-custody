@@ -179,6 +179,9 @@ impl SubmissionStore for MemorySubmissionStore {
     }
 }
 
+/// Purpose label authenticated into every sealed submission journal line.
+pub const SEALED_SUBMISSIONS_PURPOSE: &str = "OIC/AT_REST/submissions/v1";
+
 /// Append-only JSON-lines file of record snapshots; the last snapshot of a
 /// family wins on reload. Every `put` is fsynced before it returns.
 pub struct FileSubmissionStore {
@@ -192,7 +195,22 @@ impl FileSubmissionStore {
     /// failure `AuthorityUnavailable`. Test:
     /// `tests/evm.rs::crash_before_ack_reopens_as_submission_unknown_then_resolves`.
     pub fn open(path: impl AsRef<Path>) -> OicResult<Self> {
-        let (file, rows) = JsonLines::open::<SubmissionRecord>(path)?;
+        Self::open_keyed(path.as_ref(), None)
+    }
+
+    /// Open (or create) a journal sealed at rest under `key` (RFC 0003 §8.1:
+    /// records carry candidates and signed transactions, which are Class C).
+    /// Every line is sealed with purpose [`SEALED_SUBMISSIONS_PURPOSE`]; a
+    /// plaintext line, a line sealed under another key, or a modified one is
+    /// `RecoveryRequired`, and [`FileSubmissionStore::open`] refuses a sealed
+    /// journal. Torn-tail recovery is as for `open`. Test:
+    /// `tests/evm.rs::sealed_submission_journal_hides_class_c_and_needs_its_key`.
+    pub fn open_sealed(path: impl AsRef<Path>, key: oic_at_rest::AtRestKey) -> OicResult<Self> {
+        Self::open_keyed(path.as_ref(), Some(key))
+    }
+
+    fn open_keyed(path: &Path, key: Option<oic_at_rest::AtRestKey>) -> OicResult<Self> {
+        let (file, rows) = JsonLines::open::<SubmissionRecord>(path, key.map(|key| (key, SEALED_SUBMISSIONS_PURPOSE)))?;
         let mut map = BTreeMap::new();
         for r in rows {
             map.insert(r.operation_family_id.clone(), r);

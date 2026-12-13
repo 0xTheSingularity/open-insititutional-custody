@@ -53,6 +53,8 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "intents") return "/local/v1/intents";
   if (method === "GET" && path === "assets") return "/v1/assets";
   if (method === "GET" && path === "freezes") return "/v1/freezes";
+  if (method === "GET" && path === "signers") return "/v1/signers";
+  if (method === "GET" && path === "recovery-drills") return "/v1/recovery-drills";
   if (method === "POST" && path === "intents") return "/v1/intents";
   if (method === "POST" && path === "approval-credentials/retirements")
     return "/v1/approval-credentials/retirements";
@@ -210,6 +212,11 @@ async function scopeResponse(
         (f) => f.scope === "global" || vaultAllowed(principal, String((f.scope as { vault?: { vault_id?: unknown } }).vault?.vault_id ?? "")),
       ),
     );
+  // The signer roster is institution-wide status: keys, generations and
+  // halts, no balances or transfers.
+  if (path === "signers") return text;
+  if (path === "recovery-drills")
+    throw new AuthError(403, "Recovery drills name transfers from every vault, and your access is limited to specific vaults.");
   if (path === "events" || path === "export")
     throw new AuthError(
       403,
@@ -334,7 +341,7 @@ export async function handleCustody(
   const prefix = "/custody-api/v1/";
   if (!url.pathname.startsWith(prefix)) return failure(404, "Route not found.");
   const path = url.pathname.slice(prefix.length);
-  if (isCustodyAdminPath(path)) {
+  if (isCustodyAdminPath(path, request.method)) {
     if (url.search) return failure(400, "Invalid custody query parameters.");
     return handleCustodyAdmin(request, path, env);
   }

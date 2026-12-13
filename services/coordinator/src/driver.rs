@@ -7,16 +7,18 @@
 //! message is withheld by the signers until the authority's release receipt
 //! is presented.
 //!
-//! * [`FrostEd25519Driver`]: round 1 commitments are broadcast to the other
+//! * [`FrostDriver`] (FROST Ed25519, and BIP-340 Taproot on
+//!   `frost-secp256k1-tr`, which is not audited; never use with real
+//!   funds): round 1 commitments are broadcast to the other
 //!   session participants; the coordinator then builds the FROST
 //!   `SigningPackage` from the collected commitments
-//!   ([`build_signing_package`]) and relays it to each participant
+//!   (`build_signing_package` of its [`FrostSuite`]) and relays it to each participant
 //!   attributed to another session participant (the backend refuses
 //!   `from == self`), with a sequence number above that participant's
 //!   round-1 sequence.
-//! * [`FrostEd25519UserDriver`] (super wallet user keys; not audited, never
+//! * [`FrostUserDriver`] (super wallet user keys; not audited, never
 //!   use with real funds): the same two rounds over protocol
-//!   `frost-ed25519-user/1`, with the user party `sw-user:<root>` as one more
+//!   `frost-ed25519-user/1` (or `frost-secp256k1-tr-user/1`), with the user party `sw-user:<root>` as one more
 //!   participant. Messages name the network key; the commitments inside
 //!   each round-1 message are read with `user_round1_commitments`.
 //! * [`DevSingleKeyDriver`]: no round-1 traffic; one release message per
@@ -38,8 +40,8 @@
 use oic_canonical_encoding::sha256;
 use oic_crypto_provider::{is_user_participant, user_key_network, user_participant_id, PeerMessage, UserKeyId};
 use oic_crypto_provider_cggmp24_secp256k1 as cggmp24_backend;
-use oic_crypto_provider_frost_ed25519::build_signing_package;
-use oic_crypto_provider_frost_ed25519::user_share::{user_round1_commitments, USER_PROTOCOL_VERSION};
+use oic_crypto_provider_frost_ed25519 as frost_ed25519;
+use oic_crypto_provider_frost_secp256k1_tr as frost_taproot;
 use oic_domain_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -144,15 +146,122 @@ fn distinct_members(key: &KeyDescriptor, participants: &[ParticipantId]) -> OicR
     Ok(())
 }
 
-/// Driver for `oic-crypto-provider-frost-ed25519`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrostEd25519Driver;
+/// The FROST instance a [`FrostDriver`] or [`FrostUserDriver`] speaks. Both
+/// backends run the same provider source (`crates/crypto-provider-frost`)
+/// over different ciphersuites, so their wire contracts differ only in the
+/// names below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrostSuite {
+    /// FROST(Ed25519, SHA-512), `oic-crypto-provider-frost-ed25519`:
+    /// `Ed25519Pure` (Solana, XRPL and other Ed25519 chains).
+    Ed25519,
+    /// FROST(secp256k1, SHA-256) with BIP-340 signatures and the BIP-341
+    /// key-path tweak, `oic-crypto-provider-frost-secp256k1-tr`:
+    /// `SchnorrBip340` (Bitcoin Taproot). Not audited; never use with real
+    /// funds.
+    Taproot,
+}
 
-impl FrostEd25519Driver {
+impl FrostSuite {
+    /// The backend id of its keys.
+    pub fn backend_id(self) -> &'static str {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::BACKEND_ID,
+            FrostSuite::Taproot => frost_taproot::suite::BACKEND_ID,
+        }
+    }
+
+    /// The signature scheme of its keys.
+    pub fn scheme(self) -> SchemeId {
+        match self {
+            FrostSuite::Ed25519 => SchemeId::Ed25519Pure,
+            FrostSuite::Taproot => frost_taproot::suite::SCHEME,
+        }
+    }
+
+    fn protocol_version(self) -> &'static str {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::PROTOCOL_VERSION,
+            FrostSuite::Taproot => frost_taproot::suite::PROTOCOL_VERSION,
+        }
+    }
+
+    fn user_protocol_version(self) -> &'static str {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::user_share::USER_PROTOCOL_VERSION,
+            FrostSuite::Taproot => frost_taproot::suite::USER_PROTOCOL_VERSION,
+        }
+    }
+
+    fn min_threshold(self) -> u16 {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::MIN_THRESHOLD,
+            FrostSuite::Taproot => frost_taproot::MIN_THRESHOLD,
+        }
+    }
+
+    fn build_signing_package(self, commitments: &[(ParticipantId, Bytes)], message: &[u8]) -> OicResult<Bytes> {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::build_signing_package(commitments, message),
+            FrostSuite::Taproot => frost_taproot::build_signing_package(commitments, message),
+        }
+    }
+
+    fn user_round1_commitments(self, message: &PeerMessage) -> OicResult<Bytes> {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::user_share::user_round1_commitments(message),
+            FrostSuite::Taproot => frost_taproot::user_share::user_round1_commitments(message),
+        }
+    }
+
+    fn is_signed_share(self, share: &[u8]) -> bool {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::signed_share::is_signed_share(share),
+            FrostSuite::Taproot => frost_taproot::signed_share::is_signed_share(share),
+        }
+    }
+
+    /// The suite's own check of identity-signed shares against its public
+    /// and signing packages (each suite serializes its own group elements).
+    #[allow(clippy::too_many_arguments)]
+    fn attribute_signed_shares(
+        self,
+        public_package: &[u8],
+        signing_package: &[u8],
+        session_id: &SigningSessionId,
+        key_id: &KeyId,
+        key_epoch: Epoch,
+        identities: &BTreeMap<ParticipantId, [u8; 32]>,
+        shares: &[(ParticipantId, Bytes)],
+    ) -> OicResult<Vec<ParticipantId>> {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::attribute_signed_shares(public_package, signing_package, session_id, key_id, key_epoch, identities, shares),
+            FrostSuite::Taproot => frost_taproot::attribute_signed_shares(public_package, signing_package, session_id, key_id, key_epoch, identities, shares),
+        }
+    }
+
+    fn check_key(self, key: &KeyDescriptor) -> OicResult<()> {
+        if key.backend_id != self.backend_id() || key.scheme != self.scheme() {
+            return Err(OicError::unsupported(format!("this FROST driver requires a {:?} key of the {} backend", self.scheme(), self.backend_id())));
+        }
+        Ok(())
+    }
+}
+
+/// Driver for the FROST backends' network keys
+/// (`oic-crypto-provider-frost-ed25519`, `oic-crypto-provider-frost-secp256k1-tr`).
+#[derive(Clone, Copy, Debug)]
+pub struct FrostDriver {
+    /// The backend it speaks.
+    pub suite: FrostSuite,
+}
+
+impl FrostDriver {
     /// Validate that `round1` holds exactly one round-1 commitment from each
     /// participant, bound to this session and key; returns them in
     /// participant order with each sender's sequence number.
-    fn commitments<'r>(ctx: &SessionContext<'_>, round1: &'r Round1) -> OicResult<Vec<&'r PeerMessage>> {
+    fn commitments<'r>(&self, ctx: &SessionContext<'_>, round1: &'r Round1) -> OicResult<Vec<&'r PeerMessage>> {
+        let ctx_suite = self.suite;
         if round1.len() != ctx.participants.len() || ctx.participants.iter().any(|p| !round1.contains_key(p)) {
             return Err(OicError::invalid_request("round-1 output must come from exactly the session participants"));
         }
@@ -168,7 +277,7 @@ impl FrostEd25519Driver {
             if &m.session_id != ctx.session_id || m.key_id != ctx.key.key_id || m.key_epoch != ctx.key.key_epoch {
                 return Err(OicError::scope(format!("{p}'s round-1 message is for another session or key")));
             }
-            if m.protocol_version != oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION {
+            if m.protocol_version != ctx_suite.protocol_version() {
                 return Err(OicError::invalid_request(format!("{p}'s round-1 message has protocol version {}", m.protocol_version)));
             }
             out.push(m);
@@ -177,17 +286,15 @@ impl FrostEd25519Driver {
     }
 }
 
-impl BackendDriver for FrostEd25519Driver {
+impl BackendDriver for FrostDriver {
     fn backend_id(&self) -> &'static str {
-        oic_crypto_provider_frost_ed25519::BACKEND_ID
+        self.suite.backend_id()
     }
 
     fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
-        if key.backend_id != self.backend_id() || key.scheme != SchemeId::Ed25519Pure {
-            return Err(OicError::unsupported("FROST(Ed25519) driver requires an Ed25519Pure key of the frost-ed25519 backend"));
-        }
+        self.suite.check_key(key)?;
         distinct_members(key, participants)?;
-        let needed = usize::from(key.threshold.max(oic_crypto_provider_frost_ed25519::MIN_THRESHOLD));
+        let needed = usize::from(key.threshold.max(self.suite.min_threshold()));
         if participants.len() < needed {
             return Err(OicError::invalid_request(format!("FROST signing needs at least {needed} participants, got {}", participants.len())));
         }
@@ -195,7 +302,7 @@ impl BackendDriver for FrostEd25519Driver {
     }
 
     fn relay_round1(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
-        let commitments = Self::commitments(ctx, round1)?;
+        let commitments = self.commitments(ctx, round1)?;
         let mut out = Vec::new();
         for m in commitments {
             for q in ctx.participants.iter().filter(|q| **q != m.from) {
@@ -206,9 +313,9 @@ impl BackendDriver for FrostEd25519Driver {
     }
 
     fn round2(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
-        let commitments = Self::commitments(ctx, round1)?;
+        let commitments = self.commitments(ctx, round1)?;
         let pairs: Vec<(ParticipantId, Bytes)> = commitments.iter().map(|m| (m.from.clone(), m.payload.clone())).collect();
-        let package = build_signing_package(&pairs, ctx.payload.message_or_digest.as_slice())?;
+        let package = self.suite.build_signing_package(&pairs, ctx.payload.message_or_digest.as_slice())?;
         let n = ctx.participants.len();
         let mut out = Vec::with_capacity(n);
         for (i, to) in ctx.participants.iter().enumerate() {
@@ -225,7 +332,7 @@ impl BackendDriver for FrostEd25519Driver {
                     to: Some(to.clone()),
                     round: 2,
                     sequence,
-                    protocol_version: oic_crypto_provider_frost_ed25519::PROTOCOL_VERSION.into(),
+                    protocol_version: self.suite.protocol_version().into(),
                     payload: package.clone(),
                 },
             });
@@ -251,7 +358,7 @@ impl BackendDriver for FrostEd25519Driver {
         public_package: Option<&Bytes>,
     ) -> OicResult<Vec<ParticipantId>> {
         let public = public_package.ok_or_else(|| OicError::unsupported(format!("no FROST public key package configured for key {}", ctx.key.key_id)))?;
-        if !shares.iter().any(|(_, b)| oic_crypto_provider_frost_ed25519::signed_share::is_signed_share(b.as_slice())) {
+        if !shares.iter().any(|(_, b)| self.suite.is_signed_share(b.as_slice())) {
             return Err(OicError::unsupported("the signers released plain shares (no identity keys), so a share's sender cannot be proven"));
         }
         let mut packages = transcript.iter().filter(|m| m.round == 2 && m.session_id == *ctx.session_id).map(|m| &m.payload);
@@ -259,7 +366,7 @@ impl BackendDriver for FrostEd25519Driver {
         if packages.any(|other| other != package) {
             return Err(OicError::invalid_request("the relayed signing packages differ"));
         }
-        oic_crypto_provider_frost_ed25519::attribute_signed_shares(public.as_slice(), package.as_slice(), ctx.session_id, &ctx.key.key_id, ctx.key.key_epoch, identities, shares)
+        self.suite.attribute_signed_shares(public.as_slice(), package.as_slice(), ctx.session_id, &ctx.key.key_id, ctx.key.key_epoch, identities, shares)
     }
 }
 
@@ -272,22 +379,25 @@ impl BackendDriver for FrostEd25519Driver {
 /// the key's own `sw-user:<root>`, and at least `threshold` distinct
 /// validators of the network key, so a job without the user side is refused
 /// before anything is reserved. Round 1 is relayed like
-/// [`FrostEd25519Driver`]'s, checked to name the network key and protocol
+/// [`FrostDriver`]'s, checked to name the network key and protocol
 /// `frost-ed25519-user/1`; round 2 builds the signing package from the
 /// commitments inside each round-1 message and delivers it to every party,
 /// the user included. The coordinator test
 /// `ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process`
 /// runs it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrostEd25519UserDriver;
+#[derive(Clone, Copy, Debug)]
+pub struct FrostUserDriver {
+    /// The backend it speaks.
+    pub suite: FrostSuite,
+}
 
-impl FrostEd25519UserDriver {
+impl FrostUserDriver {
     /// The network key a user key's protocol messages name.
     fn network_key(key: &KeyDescriptor) -> OicResult<KeyId> {
         user_key_network(key).ok_or_else(|| OicError::unsupported("the FROST user driver needs a super wallet user key"))
     }
 
-    fn commitments<'r>(ctx: &SessionContext<'_>, round1: &'r Round1) -> OicResult<Vec<&'r PeerMessage>> {
+    fn commitments<'r>(&self, ctx: &SessionContext<'_>, round1: &'r Round1) -> OicResult<Vec<&'r PeerMessage>> {
         let network = Self::network_key(ctx.key)?;
         if round1.len() != ctx.participants.len() || ctx.participants.iter().any(|p| !round1.contains_key(p)) {
             return Err(OicError::invalid_request("round-1 output must come from exactly the session participants"));
@@ -303,7 +413,7 @@ impl FrostEd25519UserDriver {
             if &m.session_id != ctx.session_id || m.key_id != network || m.key_epoch != ctx.key.key_epoch {
                 return Err(OicError::scope(format!("{p}'s round-1 message is for another session or key")));
             }
-            if m.protocol_version != USER_PROTOCOL_VERSION {
+            if m.protocol_version != self.suite.user_protocol_version() {
                 return Err(OicError::invalid_request(format!("{p}'s round-1 message has protocol version {}", m.protocol_version)));
             }
             out.push(m);
@@ -312,15 +422,13 @@ impl FrostEd25519UserDriver {
     }
 }
 
-impl BackendDriver for FrostEd25519UserDriver {
+impl BackendDriver for FrostUserDriver {
     fn backend_id(&self) -> &'static str {
-        oic_crypto_provider_frost_ed25519::BACKEND_ID
+        self.suite.backend_id()
     }
 
     fn check_participants(&self, key: &KeyDescriptor, participants: &[ParticipantId]) -> OicResult<()> {
-        if key.backend_id != self.backend_id() || key.scheme != SchemeId::Ed25519Pure {
-            return Err(OicError::unsupported("FROST(Ed25519) user driver requires an Ed25519Pure key of the frost-ed25519 backend"));
-        }
+        self.suite.check_key(key)?;
         Self::network_key(key)?;
         let user = user_participant_id(&UserKeyId::parse(&key.key_id)?.root_id);
         if !participants.contains(&user) {
@@ -334,7 +442,7 @@ impl BackendDriver for FrostEd25519UserDriver {
         if validators.len() + 1 != participants.len() {
             return Err(OicError::invalid_request("participant set contains duplicates"));
         }
-        let needed = usize::from(key.threshold.max(oic_crypto_provider_frost_ed25519::MIN_THRESHOLD));
+        let needed = usize::from(key.threshold.max(self.suite.min_threshold()));
         if validators.len() < needed {
             return Err(OicError::invalid_request(format!("a user session needs at least {needed} validators, got {}", validators.len())));
         }
@@ -342,7 +450,7 @@ impl BackendDriver for FrostEd25519UserDriver {
     }
 
     fn relay_round1(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
-        let commitments = Self::commitments(ctx, round1)?;
+        let commitments = self.commitments(ctx, round1)?;
         let mut out = Vec::new();
         for m in commitments {
             for q in ctx.participants.iter().filter(|q| **q != m.from) {
@@ -354,9 +462,9 @@ impl BackendDriver for FrostEd25519UserDriver {
 
     fn round2(&self, ctx: &SessionContext<'_>, round1: &Round1) -> OicResult<Vec<Delivery>> {
         let network = Self::network_key(ctx.key)?;
-        let commitments = Self::commitments(ctx, round1)?;
-        let pairs = commitments.iter().map(|m| Ok((m.from.clone(), user_round1_commitments(m)?))).collect::<OicResult<Vec<_>>>()?;
-        let package = build_signing_package(&pairs, ctx.payload.message_or_digest.as_slice())?;
+        let commitments = self.commitments(ctx, round1)?;
+        let pairs = commitments.iter().map(|m| Ok((m.from.clone(), self.suite.user_round1_commitments(m)?))).collect::<OicResult<Vec<_>>>()?;
+        let package = self.suite.build_signing_package(&pairs, ctx.payload.message_or_digest.as_slice())?;
         let n = ctx.participants.len();
         let mut out = Vec::with_capacity(n);
         for (i, to) in ctx.participants.iter().enumerate() {
@@ -373,7 +481,7 @@ impl BackendDriver for FrostEd25519UserDriver {
                     to: Some(to.clone()),
                     round: 2,
                     sequence,
-                    protocol_version: USER_PROTOCOL_VERSION.into(),
+                    protocol_version: self.suite.user_protocol_version().into(),
                     payload: package.clone(),
                 },
             });
@@ -637,10 +745,11 @@ impl BackendDriver for Cggmp24Secp256k1UserDriver {
 }
 
 /// The driver for a key, chosen by its signature scheme and backend:
-/// a super wallet user key (`Ed25519Pure` on `frost-ed25519`) →
-/// [`FrostEd25519UserDriver`]; a super wallet user key of a secp256k1
-/// scheme on `cggmp24-secp256k1` → [`Cggmp24Secp256k1UserDriver`];
-/// `Ed25519Pure` on `frost-ed25519` → [`FrostEd25519Driver`];
+/// a super wallet user key (`Ed25519Pure` on `frost-ed25519` or
+/// `SchnorrBip340` on `frost-secp256k1-tr`) → [`FrostUserDriver`]; a super
+/// wallet user key of an ECDSA secp256k1 scheme on `cggmp24-secp256k1` →
+/// [`Cggmp24Secp256k1UserDriver`]; `Ed25519Pure` on `frost-ed25519` or
+/// `SchnorrBip340` on `frost-secp256k1-tr` → [`FrostDriver`];
 /// any scheme in `oic_crypto_provider_cggmp24_secp256k1::SCHEMES` (EVM,
 /// Bitcoin P2WPKH, Cosmos) on `cggmp24-secp256k1` → [`Cggmp24Secp256k1Driver`];
 /// `Ed25519Pure` or a scheme in `oic_crypto_provider_dev::SECP256K1_SCHEMES`
@@ -648,13 +757,15 @@ impl BackendDriver for Cggmp24Secp256k1UserDriver {
 pub fn driver_for(key: &KeyDescriptor) -> OicResult<Arc<dyn BackendDriver>> {
     if user_key_network(key).is_some() {
         return match (key.scheme, key.backend_id.as_str()) {
-            (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519UserDriver)),
+            (SchemeId::Ed25519Pure, frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostUserDriver { suite: FrostSuite::Ed25519 })),
+            (SchemeId::SchnorrBip340, frost_taproot::suite::BACKEND_ID) => Ok(Arc::new(FrostUserDriver { suite: FrostSuite::Taproot })),
             (scheme, cggmp24_backend::BACKEND_ID) if cggmp24_backend::SCHEMES.contains(&scheme) => Ok(Arc::new(Cggmp24Secp256k1UserDriver)),
             (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for user keys of scheme {scheme:?} on backend `{backend}`"))),
         };
     }
     match (key.scheme, key.backend_id.as_str()) {
-        (SchemeId::Ed25519Pure, oic_crypto_provider_frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostEd25519Driver)),
+        (SchemeId::Ed25519Pure, frost_ed25519::BACKEND_ID) => Ok(Arc::new(FrostDriver { suite: FrostSuite::Ed25519 })),
+        (SchemeId::SchnorrBip340, frost_taproot::suite::BACKEND_ID) => Ok(Arc::new(FrostDriver { suite: FrostSuite::Taproot })),
         (scheme, cggmp24_backend::BACKEND_ID) if cggmp24_backend::SCHEMES.contains(&scheme) => Ok(Arc::new(Cggmp24Secp256k1Driver)),
         (scheme, oic_crypto_provider_dev::BACKEND_ID) if scheme == SchemeId::Ed25519Pure || oic_crypto_provider_dev::SECP256K1_SCHEMES.contains(&scheme) => Ok(Arc::new(DevSingleKeyDriver)),
         (scheme, backend) => Err(OicError::unsupported(format!("no coordinator driver for scheme {scheme:?} on backend `{backend}`"))),

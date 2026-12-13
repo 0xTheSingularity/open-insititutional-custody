@@ -683,3 +683,39 @@ fn promoted_earlier_cancellation_stays_a_cancellation() {
     assert_eq!(b.poll(&fam).unwrap(), LifecycleState::DefinitivelyInvalidated);
     assert_eq!(f.sim.balance(&DEST), 0);
 }
+
+/// Class C at rest (audit 0001-19): a sealed submission journal never holds
+/// the candidate's native bytes in clear (a plaintext journal of the same
+/// crash does, as the control), still recovers a torn tail and the pending
+/// attempt, needs its key, and refuses plaintext lines.
+#[test]
+fn sealed_submission_journal_hides_class_c_and_needs_its_key() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let fam = f.t.family();
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x41; 32]);
+    let marker: String = f.candidate.native_unsigned_bytes.0.iter().map(|b| format!("{b:02x}")).collect();
+    let crash = |store: Arc<FileSubmissionStore>| {
+        let b = broadcaster(&f, Arc::new(CrashingClient(EvmSimulatorClient::new(f.sim.clone()))), store);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.submit(&fam, &f.candidate, &f.verified, &f.t.profile.chain_profile_id))).is_err());
+    };
+    let plain = dir.path().join("plain.jsonl");
+    crash(Arc::new(FileSubmissionStore::open(&plain).unwrap()));
+    assert!(String::from_utf8_lossy(&std::fs::read(&plain).unwrap()).contains(&marker), "control: plaintext journal holds the candidate");
+
+    let sealed = dir.path().join("sealed.jsonl");
+    crash(Arc::new(FileSubmissionStore::open_sealed(&sealed, key()).unwrap()));
+    let mut bytes = std::fs::read(&sealed).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(&marker), "the sealed journal leaks the candidate");
+    bytes.extend_from_slice(b"4f4943"); // torn tail of a sealed line
+    std::fs::write(&sealed, &bytes).unwrap();
+    let store = FileSubmissionStore::open_sealed(&sealed, key()).unwrap();
+    assert_eq!(store.get(&fam).unwrap().unwrap().attempts[0].outcome, AttemptOutcome::Pending);
+    drop(store);
+    let refused = |r: OicResult<FileSubmissionStore>| r.err().unwrap().code;
+    assert_eq!(refused(FileSubmissionStore::open_sealed(&sealed, oic_at_rest::AtRestKey::from_bytes([0x42; 32]))), ErrorCode::RecoveryRequired);
+    assert_eq!(refused(FileSubmissionStore::open(&sealed)), ErrorCode::RecoveryRequired);
+    let before = std::fs::read(&plain).unwrap();
+    assert_eq!(refused(FileSubmissionStore::open_sealed(&plain, key())), ErrorCode::RecoveryRequired);
+    assert_eq!(std::fs::read(&plain).unwrap(), before, "a refused journal is left untouched");
+}

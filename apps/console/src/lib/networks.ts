@@ -12,7 +12,7 @@ import { ripemd160 } from "@noble/hashes/legacy.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { LocalAsset, LocalWallet } from "./custody-model";
 
-type Chain = "evm" | "solana" | "bitcoin";
+type Chain = "evm" | "solana" | "bitcoin" | "xrpl";
 
 /** A public test network the stack registers in its catalog. */
 export type PublicNetwork = {
@@ -22,6 +22,9 @@ export type PublicNetwork = {
   explorer: string;
   /** Query string every explorer URL needs, such as `?cluster=devnet`. */
   explorerQuery: string;
+  /** Explorer path segments for an address and a transaction, when not
+   * `address` and `tx`. */
+  paths?: { address: string; tx: string };
   faucets: { label: string; url: string }[];
 };
 
@@ -58,6 +61,14 @@ export const publicNetworks: Record<string, PublicNetwork> = {
     explorerQuery: "",
     faucets: [{ label: "Signet BTC faucet", url: "https://signetfaucet.com" }],
   },
+  "xrpl-testnet": {
+    chain: "xrpl",
+    name: "XRPL testnet",
+    explorer: "https://testnet.xrpl.org",
+    explorerQuery: "",
+    paths: { address: "accounts", tx: "transactions" },
+    faucets: [{ label: "Testnet XRP faucet", url: "https://xrpl.org/resources/dev-tools/xrp-faucets" }],
+  },
 };
 
 function link(networkId: string, path: string) {
@@ -74,7 +85,7 @@ function link(networkId: string, path: string) {
 export function explorerTxUrl(networkId: string, txId: string) {
   const n = publicNetworks[networkId];
   if (!n) return null;
-  return link(networkId, `tx/${displayTxId(n.chain, txId)}`);
+  return link(networkId, `${n.paths?.tx ?? "tx"}/${displayTxId(n.chain, txId)}`);
 }
 
 /** The transaction id in the form the network's explorer shows. */
@@ -88,7 +99,8 @@ export function displayTxId(chain: Chain, txId: string) {
 
 /** Explorer URL for an address on a public network. */
 export function explorerAddressUrl(networkId: string, address: string) {
-  return link(networkId, `address/${address}`);
+  const n = publicNetworks[networkId];
+  return n ? link(networkId, `${n.paths?.address ?? "address"}/${address}`) : null;
 }
 
 /**

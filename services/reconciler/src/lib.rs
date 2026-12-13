@@ -22,7 +22,7 @@ mod source;
 mod store;
 mod workflow;
 pub use source::*;
-pub use store::{Enrollment, OperationsExport, OperationsStore, verify_signature};
+pub use store::{Enrollment, OperationsExport, OperationsStore, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, verify_signature};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_adapter_api::ChainProfile;
@@ -1191,6 +1191,47 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Open an insufficient-gas case for work that was not signed because
+    /// native funds after reservations do not cover it, or leave the open
+    /// case with that id unchanged. Callers derive `case_id` from the work
+    /// (`insufficient-gas-<intent>-r<candidate revision>` or
+    /// `insufficient-gas-<workflow>-<step>`), so repeated checks
+    /// open one case. `InvalidRequest` for any other kind.
+    ///
+    /// A resolved case with that id is opened again with the new shortfall
+    /// (and a `CaseOpened` event): the same work fell short once more.
+    pub fn open_insufficient_gas(&self, case: DepositCase) -> OicResult<()> {
+        if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {
+            return Err(OicError::invalid_request("not an open insufficient-gas case"));
+        }
+        self.store.transact(|s| {
+            if s.cases.get(&case.case_id).is_some_and(|c| c.kind == CaseKind::InsufficientGas && c.state != CaseState::Open) {
+                s.cases.remove(&case.case_id);
+            }
+            self.case(s, case)
+        })
+    }
+
+    /// Resolve the open insufficient-gas case `case_id` once the same work
+    /// found enough native funds; nobody signs this resolution, so
+    /// `resolved_by` stays empty and `resolution` says what was observed.
+    /// A missing or already resolved case is left as it is.
+    pub fn resolve_insufficient_gas(&self, case_id: &CaseId, resolution: &str, now: UnixSeconds) -> OicResult<()> {
+        self.store.transact(|s| self.resolve_gas_case(s, case_id, resolution, now))
+    }
+
+    pub(crate) fn resolve_gas_case(&self, s: &mut OperationsExport, case_id: &CaseId, resolution: &str, now: UnixSeconds) -> OicResult<()> {
+        let Some(case) = s.cases.get(case_id) else { return Ok(()) };
+        if case.kind != CaseKind::InsufficientGas || case.state != CaseState::Open {
+            return Ok(());
+        }
+        let mut case = case.clone();
+        case.state = CaseState::Resolved { resolution: resolution.to_string(), resolved_by: vec![], resolved_at: now, journal_entry_id: None };
+        self.event(s, LifecycleEventKind::CaseResolved { case_id: case_id.clone() }, now)?;
+        s.cases.insert(case_id.clone(), case);
+        Ok(())
+    }
+
     /// Sign the supplied hash bytes with the reconciler's Ed25519 service key.
     pub(crate) fn sign(&self, hash: Hash32) -> SignatureBytes {
         SignatureBytes {
@@ -1686,63 +1727,130 @@ pub fn outstanding_reservations<S: AuthorityStore>(
     store.read(|s| {
         let mut totals = BTreeMap::<(ChainWalletId, AssetId), Amount>::new();
         for r in s.reservations.values().filter(|r| r.state.is_active()) {
-            let claims = &r.reservation.claims;
-            let matches: Vec<&ChainWallet> = wallets.iter().filter(|w| {
-                    claims.resources.iter().any(|resource| match resource {
-                        NativeResource::EvmNonce {
-                            network_id, sender, ..
-                        } => network_id == &w.network_id && sender == &w.address,
-                        NativeResource::SolanaBlockhash {
-                            network_id,
-                            fee_payer,
-                            ..
-                        } => network_id == &w.network_id && fee_payer == &w.address,
-                        NativeResource::XrplSequence {
-                            network_id, account, ..
-                        } => network_id == &w.network_id && account == &w.address,
-                        // A UTXO names no owner: attribute it to the
-                        // reservation's vault wallet on that network, and
-                        // refuse below if more than one wallet matches.
-                        NativeResource::BitcoinUtxo { network_id, .. } => {
-                            network_id == &w.network_id && r.reservation.vault_id == w.vault_id
-                        }
-                        _ => false,
-                    })
-                }).collect();
-            // An active wallet is the source when one matches, so a pending
-            // enrollment proposal (inactive until activated) never shadows
-            // it; a retired wallet still carries its own in-flight
-            // reservations when no active wallet matches.
-            let active: Vec<&ChainWallet> = matches.iter().copied().filter(|w| w.active).collect();
-            let candidates = if active.is_empty() { matches } else { active };
-            let wallet = match candidates.as_slice() {
-                [] => return Err(OicError::scope("active reservation has no enrolled source wallet")),
-                [w] => *w,
-                _ => {
-                    return Err(OicError::scope(
-                        "active reservation matches more than one enrolled source wallet",
-                    ))
-                }
-            };
-            for outflow in &claims.asset_outflows {
-                let total = totals
-                    .entry((wallet.chain_wallet_id.clone(), outflow.asset_id.clone()))
-                    .or_default();
-                *total = total
-                    .checked_add(outflow.amount_base_units)
-                    .ok_or_else(|| OicError::unverifiable("reservation overflow"))?;
-            }
-            for fee in &claims.native_fees {
-                if let Some(asset) = native_assets.get(&fee.network_id) {
-                    let total = totals
-                        .entry((wallet.chain_wallet_id.clone(), asset.clone()))
-                        .or_default();
-                    *total = total
-                        .checked_add(fee.amount_base_units)
-                        .ok_or_else(|| OicError::unverifiable("fee reservation overflow"))?;
-                }
-            }
+            let wallet = source_wallet(&r.reservation, wallets.iter())?;
+            add_reserved(&mut totals, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
         }
         Ok(totals)
     })?
+}
+
+/// Like [`outstanding_reservations`], but only for `wallet`: reservations
+/// that do not name it are skipped instead of refused, so a pending
+/// transaction on another chain cannot block this wallet's check.
+/// `source` names the wallet a reservation's intent spends from when the
+/// caller knows it; that settles a UTXO, which names no owner, even with
+/// several wallets in one vault. Otherwise a reservation whose resources
+/// match `wallet` and another enrolled wallet is refused. Reservations of
+/// `exclude_family` are left out, so a replacement is not charged on top of
+/// the candidates it replaces.
+pub fn wallet_reservations<S: AuthorityStore>(
+    store: &S,
+    wallets: &[ChainWallet],
+    wallet: &ChainWallet,
+    native_assets: &BTreeMap<NetworkId, AssetId>,
+    exclude_family: Option<&OperationFamilyId>,
+    source: impl Fn(&IntentId) -> Option<ChainWalletId>,
+) -> OicResult<BTreeMap<AssetId, Amount>> {
+    store.read(|s| {
+        // Same-family candidates on one exclusive claim (a fee bump over the
+        // same nonce or inputs) can never both execute: like the authority,
+        // charge each such group at its largest candidate, per asset.
+        let mut groups = BTreeMap::<(ReservationId, Option<(OperationFamilyId, oic_authorization_state::ExposureClaimMode)>), BTreeMap<(ChainWalletId, AssetId), Amount>>::new();
+        for (id, r) in s.reservations.iter().filter(|(_, r)| r.state.is_active()) {
+            if exclude_family == Some(&r.reservation.operation_family_id) {
+                continue;
+            }
+            let counted = match source(&r.intent_id) {
+                Some(owner) => owner == wallet.chain_wallet_id,
+                None => {
+                    let others = wallets.iter().filter(|w| w.chain_wallet_id != wallet.chain_wallet_id);
+                    reserves_wallet(&r.reservation, wallet)
+                        && source_wallet(&r.reservation, std::iter::once(wallet).chain(others))?.chain_wallet_id == wallet.chain_wallet_id
+                }
+            };
+            if !counted {
+                continue;
+            }
+            let mode = r.effective_claim_mode();
+            let key = if mode == oic_authorization_state::ExposureClaimMode::Additive {
+                (id.clone(), None)
+            } else {
+                (ReservationId::unchecked(String::new()), Some((r.reservation.operation_family_id.clone(), mode)))
+            };
+            let mut own = BTreeMap::new();
+            add_reserved(&mut own, &wallet.chain_wallet_id, &r.reservation.claims, native_assets)?;
+            let group = groups.entry(key).or_default();
+            for (asset, amount) in own {
+                let max = group.entry(asset).or_default();
+                *max = (*max).max(amount);
+            }
+        }
+        let mut totals = BTreeMap::<AssetId, Amount>::new();
+        for ((_, asset), amount) in groups.into_values().flatten() {
+            let total = totals.entry(asset).or_default();
+            *total = total.checked_add(amount).ok_or_else(|| OicError::unverifiable("reservation overflow"))?;
+        }
+        Ok(totals)
+    })?
+}
+
+/// The one wallet `reservation` spends from. An active wallet is the
+/// source when one matches, so a pending enrollment proposal (inactive
+/// until activated) never shadows it; a retired wallet still carries its
+/// own in-flight reservations when no active wallet matches. `ScopeMismatch`
+/// when none or more than one candidate remains.
+fn source_wallet<'a>(reservation: &Reservation, wallets: impl Iterator<Item = &'a ChainWallet>) -> OicResult<&'a ChainWallet> {
+    let matches: Vec<&ChainWallet> = wallets.filter(|w| reserves_wallet(reservation, w)).collect();
+    let active: Vec<&ChainWallet> = matches.iter().copied().filter(|w| w.active).collect();
+    let candidates = if active.is_empty() { matches } else { active };
+    match candidates.as_slice() {
+        [] => Err(OicError::scope("active reservation has no enrolled source wallet")),
+        [w] => Ok(*w),
+        _ => Err(OicError::scope("active reservation matches more than one enrolled source wallet")),
+    }
+}
+
+/// Whether `reservation` spends from `wallet`'s native resources.
+fn reserves_wallet(reservation: &Reservation, wallet: &ChainWallet) -> bool {
+    reservation.claims.resources.iter().any(|resource| match resource {
+        NativeResource::EvmNonce { network_id, sender, .. } => {
+            network_id == &wallet.network_id && sender == &wallet.address
+        }
+        NativeResource::SolanaBlockhash { network_id, fee_payer, .. } => {
+            network_id == &wallet.network_id && fee_payer == &wallet.address
+        }
+        NativeResource::XrplSequence { network_id, account, .. } => {
+            network_id == &wallet.network_id && account == &wallet.address
+        }
+        // A UTXO names no owner: attribute it to the reservation's vault
+        // wallet on that network; callers refuse when more than one matches.
+        NativeResource::BitcoinUtxo { network_id, .. } => {
+            network_id == &wallet.network_id && reservation.vault_id == wallet.vault_id
+        }
+        _ => false,
+    })
+}
+
+/// Add `claims`' outflows and native fees to `wallet`'s totals.
+fn add_reserved(
+    totals: &mut BTreeMap<(ChainWalletId, AssetId), Amount>,
+    wallet: &ChainWalletId,
+    claims: &ResourceClaims,
+    native_assets: &BTreeMap<NetworkId, AssetId>,
+) -> OicResult<()> {
+    for outflow in &claims.asset_outflows {
+        let total = totals.entry((wallet.clone(), outflow.asset_id.clone())).or_default();
+        *total = total
+            .checked_add(outflow.amount_base_units)
+            .ok_or_else(|| OicError::unverifiable("reservation overflow"))?;
+    }
+    for fee in &claims.native_fees {
+        if let Some(asset) = native_assets.get(&fee.network_id) {
+            let total = totals.entry((wallet.clone(), asset.clone())).or_default();
+            *total = total
+                .checked_add(fee.amount_base_units)
+                .ok_or_else(|| OicError::unverifiable("fee reservation overflow"))?;
+        }
+    }
+    Ok(())
 }

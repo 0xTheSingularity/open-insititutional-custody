@@ -213,13 +213,15 @@ impl Signer {
         // ---- 9. Payload selection -------------------------------------------------
         let mine: Vec<&NativeSigningPayload> =
             verified.signing_payloads.iter().filter(|p| p.required_key_id == b.key_id && p.scheme_id == self.backend.scheme).collect();
-        let payload = match mine.as_slice() {
-            [one] => (*one).clone(),
-            [] => return Err(OicError::unsupported("no signing payload for this key under the backend's scheme")),
-            _ => return Err(OicError::unsupported("more than one signing payload for this key; multi-payload sessions are not supported")),
-        };
+        if mine.is_empty() {
+            return Err(OicError::unsupported("no signing payload for this key under the backend's scheme"));
+        }
+        let payloads: Vec<NativeSigningPayload> = mine.into_iter().cloned().collect();
+        if payloads.iter().enumerate().any(|(i, p)| payloads[..i].iter().any(|q| q.payload_index == p.payload_index)) {
+            return Err(OicError::unverifiable("two signing payloads for this key share a payload index"));
+        }
 
-        Ok(VerifiedEnvelope { envelope_body_hash: ebh, verified, decision, approvers, payload })
+        Ok(VerifiedEnvelope { envelope_body_hash: ebh, verified, decision, approvers, payloads })
     }
 }
 
