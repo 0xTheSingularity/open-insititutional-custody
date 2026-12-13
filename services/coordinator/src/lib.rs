@@ -43,9 +43,10 @@
 //!
 //! For a user key (`oic_crypto_provider::user_key_descriptor`) the job's
 //! participant set must hold the user party `sw-user:<root>` and at least
-//! `t` validators (exactly `t` on cggmp24); [`FrostEd25519UserDriver`] and
+//! `t` validators (exactly `t` on cggmp24); [`FrostUserDriver`] and
 //! [`Cggmp24Secp256k1UserDriver`] refuse anything else before reservation.
-//! For FROST the user party is a [`UserSignerEndpoint`], which needs the
+//! For FROST (Ed25519, and BIP-340 Taproot with local validators) the user
+//! party is a [`UserSignerEndpoint`], which needs the
 //! user's passkey approval of that exact session; for threshold ECDSA it is
 //! a [`Cggmp24UserSignerEndpoint`], and every cggmp24 round of the user goes
 //! through the driver like a validator's. With in-process
@@ -544,6 +545,9 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             }
             if endpoints.iter().any(|(p, e)| Some(p) == user.as_ref() && e.exchanges_peer_messages()) {
                 return Err(OicError::unsupported("the user party must be a local endpoint"));
+            }
+            if key.backend_id == oic_crypto_provider_frost_secp256k1_tr::suite::BACKEND_ID && endpoints.iter().any(|(_, e)| e.exchanges_peer_messages()) {
+                return Err(OicError::unsupported("Taproot (frost-secp256k1-tr) keys sign with local validator endpoints only; networked cores do not run that backend yet"));
             }
             let session_id = SigningSessionId::new(format!("sess-{}", uuid::Uuid::new_v4())).ok_or_else(|| OicError::internal("session id"))?;
             let body = envelope_body(built, adapter.as_ref(), &job.profile, job.grants.clone(), session_id, job.participant_set.clone(), job.issuance_deadline)?;
