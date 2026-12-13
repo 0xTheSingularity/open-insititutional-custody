@@ -1406,7 +1406,7 @@ fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package
             eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(frost_signed_cheat(1, pid(2), &c.key)), frame: None });
         }
         let store = mem_store();
-        let coord = coordinator(&world, c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), package);
+        let coord = coordinator(&world, c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), c.key.key_epoch, package);
         let j = job(&world, c, &pol, &intent, "cand-signed", 1, vec![pid(1), pid(2), pid(3)]);
         let family = j.built.candidate.operation_family_id.clone();
 
@@ -1431,6 +1431,98 @@ fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package
             let short = coord.retry_participants(&family, &c.key, &[pid(1), pid(2)]).unwrap_err();
             assert_eq!(short.code, ErrorCode::InvalidRequest, "{}", short.detail);
             assert!(short.detail.contains("signer-2"), "{}", short.detail);
+        }
+    }
+}
+
+/// A FROST 2-of-3 Solana chain refreshed from epoch 1 to 2 (every signer
+/// loads its new share and the admins enroll the new epoch), with the
+/// network public packages of epoch 1 and epoch 2.
+fn refreshed_sol_chain_with_identities(world: &World) -> (SolChain, Bytes, Bytes) {
+    use oic_crypto_provider::CryptoProvider as _;
+    use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
+    let (mut sol, sealed, before) = sol_chain_with_identities(world, false, 3, 2, true);
+    // Refresh epoch 1 -> 2 with the participants' sealing keys; every
+    // signer loads its new share, and the admins enroll the new epoch.
+    let old = sol.chain.key.clone();
+    let dealers: Vec<FrostEd25519Provider> = (0..3).map(|i| FrostEd25519Provider::with_os_rng(pid(i as u8 + 1), [0x50 + i as u8; 32]).unwrap()).collect();
+    for (d, (p, share)) in dealers.iter().zip(&sealed) {
+        d.load_share(&old, p, share).unwrap();
+    }
+    let ceremony = KeygenCeremony {
+        key_id: old.key_id.clone(),
+        key_epoch: Epoch(2),
+        institution_id: inst(),
+        environment_id: env_id(),
+        participants: old.participants.clone(),
+        threshold: old.threshold,
+        networks: old.networks.clone(),
+        recovery_profile: old.recovery_profile.clone(),
+    };
+    let refreshed = oic_crypto_provider_frost_ed25519::run_refresh(&dealers.iter().collect::<Vec<_>>(), &ceremony).unwrap();
+    let key = refreshed.descriptor.clone();
+    assert_eq!((key.key_epoch, &key.public_key), (Epoch(2), &old.public_key));
+    let share = |p: &ParticipantId| refreshed.sealed_shares.iter().find(|(q, _)| q == p).unwrap().1.clone();
+    let after = {
+        let reader = FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap();
+        reader.load_share(&key, &pid(1), &share(&pid(1))).unwrap();
+        reader.network_public_package(&key.key_id).unwrap()
+    };
+    assert_ne!(after, before, "the refresh changed the verifying shares");
+    let c = &mut sol.chain;
+    c.key = key.clone();
+    c.wallet.key_epoch = Epoch(2);
+    let enrollment = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(2), [&c.asset], [&c.wallet], [&vault()], [&key], [&c.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    for n in &c.nodes {
+        n.signer.load_key(&key, &share(&n.id)).unwrap();
+        n.signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(enrollment.clone()), now()).unwrap();
+    }
+    (sol, before, after)
+}
+
+/// After a refresh of the FROST network key, the package of the retired
+/// epoch cannot blame an honest signer: the coordinator binds each package
+/// to its key epoch, so a session at the new epoch with only the old
+/// package keeps the aggregator's report unchecked, and the retry set still
+/// includes the honest signer. With the new epoch's package the framing
+/// aggregator is confirmed instead. Not audited; never use with real funds.
+#[test]
+fn a_frost_package_from_before_a_refresh_cannot_blame_an_honest_signer() {
+    for name in ["stale", "current"] {
+        let world = World::new();
+        let (sol, before, after) = refreshed_sol_chain_with_identities(&world);
+        let packages = if name == "stale" { vec![(Epoch(1), before)] } else { vec![(Epoch(1), before), (Epoch(2), after)] };
+        let c = &sol.chain;
+        let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+        let intent = c.intent(&format!("intent-{name}"), 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+        world.register(&pol, &intent);
+        // Every share is honest, but the aggregator blames signer-2.
+        let mut eps = in_process(&c.nodes);
+        eps[0] = Arc::new(Cheating { inner: eps[0].clone(), share: None, frame: Some(pid(2)) });
+        let store = mem_store();
+        let mut coord = coordinator(&world, c, eps, store.clone()).with_participant_identities(frost_identities(3));
+        for (epoch, package) in packages {
+            coord = coord.with_frost_public_package(c.key.key_id.clone(), epoch, package);
+        }
+        let j = job(&world, c, &pol, &intent, &format!("cand-{name}"), 1, vec![pid(1), pid(2), pid(3)]);
+        let family = j.built.candidate.operation_family_id.clone();
+        let e = coord.execute(j).unwrap_err();
+        assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{name}: {}", e.detail);
+        let (_, recorded, _) = recorded_abort(&store, &family);
+        if name == "stale" {
+            assert!(!e.culprits_confirmed && !recorded.culprits_confirmed, "{name}: the retired package confirmed {:?}: {}", e.culprits, recorded.detail);
+            assert!(recorded.detail.contains("not independently checked") && recorded.detail.contains("at epoch 2"), "{}", recorded.detail);
+            // An unchecked accusation only ranks signer-2 last; it is never
+            // excluded, so a retry with it and signer-1 alone still forms.
+            assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2)]).unwrap(), vec![pid(1), pid(2)], "the honest signer-2 stays eligible");
+        } else {
+            assert_eq!(e.culprits, vec![pid(1)], "the framing aggregator is named, not its victim");
+            assert!(e.culprits_confirmed && recorded.detail.contains("every signed share is consistent"), "{}", recorded.detail);
+            assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(2), pid(3)]);
         }
     }
 }
@@ -1531,7 +1623,7 @@ fn taproot_signed_shares_are_checked_by_the_coordinator_against_the_public_packa
     });
     eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(cheat), frame: None });
     let store = mem_store();
-    let coord = coordinator(&world, &c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), package);
+    let coord = coordinator(&world, &c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), c.key.key_epoch, package);
     let j = job(&world, &c, &pol, &intent, "cand-tr-signed", 1, vec![pid(1), pid(2), pid(3)]);
     let family = j.built.candidate.operation_family_id.clone();
 

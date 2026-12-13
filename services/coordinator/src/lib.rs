@@ -278,7 +278,9 @@ pub struct SigningCoordinator<A: AuthorityEndpoint + ?Sized> {
     store: Arc<dyn OperationStore>,
     attestation: Option<Arc<dyn AttestationGate>>,
     identities: BTreeMap<ParticipantId, [u8; 32]>,
-    frost_public_packages: BTreeMap<KeyId, Bytes>,
+    /// FROST network public key packages by key id and key epoch: a refresh
+    /// changes every verifying share, so each epoch has its own package.
+    frost_public_packages: BTreeMap<(KeyId, Epoch), Bytes>,
     users: Option<Arc<dyn UserEndpoints>>,
 }
 
@@ -442,8 +444,14 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// signer. Not for user keys (their ad-hoc package is not public) and not
     /// for networked signers, which build the signing package among
     /// themselves: there the aggregator's report stays marked as unchecked.
-    pub fn with_frost_public_package(mut self, key_id: KeyId, package: Bytes) -> Self {
-        self.frost_public_packages.insert(key_id, package);
+    ///
+    /// The package is bound to `key_epoch`: a session at another epoch of
+    /// the key (after a refresh or repair) finds no package and keeps the
+    /// aggregator's report marked unchecked, instead of checking honest
+    /// shares against the retired epoch's verifying shares, which would blame
+    /// their senders. Add the new epoch's package once it is enrolled.
+    pub fn with_frost_public_package(mut self, key_id: KeyId, key_epoch: Epoch, package: Bytes) -> Self {
+        self.frost_public_packages.insert((key_id, key_epoch), package);
         self
     }
 
@@ -1238,7 +1246,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         let checked = if self.identities.is_empty() {
             Err(OicError::unsupported("no participant identities configured"))
         } else {
-            a.driver.attribute(&ctx, &run.transcript, shares, &self.identities, self.frost_public_packages.get(&a.materials.key.key_id))
+            a.driver.attribute(&ctx, &run.transcript, shares, &self.identities, self.frost_public_packages.get(&(a.materials.key.key_id.clone(), a.materials.key.key_epoch)))
         };
         let names = |c: &[ParticipantId]| c.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
         let mut confirmed = false;

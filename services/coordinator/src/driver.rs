@@ -357,7 +357,7 @@ impl BackendDriver for FrostDriver {
         identities: &BTreeMap<ParticipantId, [u8; 32]>,
         public_package: Option<&Bytes>,
     ) -> OicResult<Vec<ParticipantId>> {
-        let public = public_package.ok_or_else(|| OicError::unsupported(format!("no FROST public key package configured for key {}", ctx.key.key_id)))?;
+        let public = public_package.ok_or_else(|| OicError::unsupported(format!("no FROST public key package configured for key {} at epoch {}", ctx.key.key_id, ctx.key.key_epoch.0)))?;
         if !shares.iter().any(|(_, b)| self.suite.is_signed_share(b.as_slice())) {
             return Err(OicError::unsupported("the signers released plain shares (no identity keys), so a share's sender cannot be proven"));
         }
