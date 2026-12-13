@@ -540,7 +540,8 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// report (an aggregating signer's word). Cut to the number the key needs.
     ///
     /// Use it before building the retry job's `participant_set`. It keeps a
-    /// super wallet user key's user party (it is not a validator) and picks
+    /// super wallet user key's user party (it is not a validator), puts it
+    /// after the validators (the first participant aggregates), and picks
     /// `key.threshold` validators of the key from `candidates`, in
     /// candidate order. [`Self::execute`] does not enforce the choice: it
     /// signs with the set the job names, so a caller that ignores this
@@ -571,8 +572,10 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             let excluded: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
             return Err(OicError::invalid_request(format!("{} validators of key {} remain after excluding proven culprits [{}]; {needed} are needed", ranked.len(), key.key_id, excluded.join(", "))));
         }
-        let mut out: Vec<ParticipantId> = users.into_iter().cloned().collect();
-        out.extend(ranked.into_iter().take(needed).cloned());
+        // Validators first: the first endpoint aggregates, and a user party
+        // (a device-backed endpoint) cannot.
+        let mut out: Vec<ParticipantId> = ranked.into_iter().take(needed).cloned().collect();
+        out.extend(users.into_iter().cloned());
         Ok(out)
     }
 
