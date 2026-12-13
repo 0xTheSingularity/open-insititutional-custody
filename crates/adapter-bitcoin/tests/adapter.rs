@@ -638,6 +638,101 @@ fn fee_bump_refuses_another_family_a_reused_revision_a_spent_input_and_a_fee_abo
     assert_eq!(code(BitcoinAdapter.build_fee_replacement(&bump_ctx(&fx, FEE_RATE), &foreign)), ErrorCode::UnverifiableTransaction);
 }
 
+fn cancellation_fee(fx: &Fx, c: &Candidate) -> (u64, u64) {
+    let v = BitcoinAdapter.verify_candidate(c, &AuthorizationTarget::Cancellation(&fx.intent), &fx.vctx()).unwrap();
+    let DecodedOperation::Cancellation { native_detail, .. } = &v.decoded else { panic!("a cancellation") };
+    let d: BitcoinNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
+    (d.fee_sats, d.max_vsize)
+}
+
+/// A cancellation spends the transfer's exact inputs back to the wallet at
+/// a BIP-125 higher fee and rate, claims no asset outflow, and verifies only
+/// against the cancellation target.
+#[test]
+fn cancellation_spends_the_same_inputs_back_to_the_wallet_at_a_higher_fee_and_rate() {
+    let fx = fixture();
+    let original = fx.build();
+    let (old_fee, _) = fee_and_vsize(&fx, &original);
+    let cancel = BitcoinAdapter.build_cancellation(&bump_ctx(&fx, FEE_RATE), &original).unwrap();
+    let (fee, vsize) = cancellation_fee(&fx, &cancel);
+    assert!(fee >= old_fee + INCREMENTAL_RELAY_FEE_RATE * vsize, "fee {fee} vs {old_fee} + {vsize}");
+    assert!(rate_rises_for_any_signatures(old_fee, &original, fee, vsize));
+
+    let (a, b) = (psbt_of(&original), psbt_of(&cancel));
+    assert_eq!(a.tx.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), b.tx.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), "same inputs, same order");
+    assert!(b.tx.inputs.iter().all(|i| i.sequence == oic_adapter_bitcoin::tx::SEQUENCE_RBF), "it can itself be replaced");
+    assert_eq!(b.tx.outputs.len(), 1);
+    assert_eq!(b.tx.outputs[0].script_pubkey, fx.desc.script_pubkey(), "the only output pays the wallet");
+    let total: u64 = b.inputs.iter().map(|i| i.witness_utxo.as_ref().unwrap().value).sum();
+    assert_eq!(b.tx.outputs[0].value, total - fee);
+    assert!(!b.outputs[0].bip32_derivation.is_empty(), "the wallet output carries the wallet's change label");
+
+    let op = BitcoinAdapter.verify_candidate(&cancel, &AuthorizationTarget::Cancellation(&fx.intent), &fx.vctx()).unwrap();
+    assert!(op.decoded.is_cancellation());
+    assert!(op.claims.asset_outflows.is_empty(), "a cancellation moves no asset");
+    assert_eq!(op.claims.resources, fx.verify(&original).unwrap().claims.resources, "same claimed input set");
+    assert_eq!(op.claims.native_fees[0].amount_base_units, Amount(fee as u128));
+    // Targets do not cross: a cancellation is not a transfer, a transfer is not a cancellation.
+    assert_eq!(code(fx.verify(&cancel)), ErrorCode::UnverifiableTransaction);
+    assert_eq!(
+        code(BitcoinAdapter.verify_candidate(&original, &AuthorizationTarget::Cancellation(&fx.intent), &fx.vctx())),
+        ErrorCode::UnverifiableTransaction
+    );
+    assert!(BitcoinAdapter.decode_candidate(&cancel, &fx.vctx()).unwrap().is_cancellation());
+    // It signs and assembles like any candidate.
+    let signed = BitcoinAdapter.assemble_signed_transaction(&cancel, &fx.key, &fx.sign(&cancel)).unwrap();
+    BitcoinAdapter.verify_signed_transaction(&signed, &cancel, &fx.key).unwrap();
+
+    // A cancellation of the cancellation (revision 3) outbids it.
+    let mut third = bump_ctx(&fx, FEE_RATE);
+    third.candidate_id = CandidateId::unchecked("btc-cand-1-r3");
+    third.candidate_revision = 3;
+    let third = BitcoinAdapter.build_cancellation(&third, &cancel).unwrap();
+    let (third_fee, third_vsize) = cancellation_fee(&fx, &third);
+    assert!(rate_rises_for_any_signatures(fee, &cancel, third_fee, third_vsize));
+}
+
+/// A wallet output alongside a destination output is a transfer with change,
+/// never a cancellation; a lone output to another script is neither.
+#[test]
+fn cancellation_shape_is_exactly_one_output_to_the_wallet() {
+    let fx = fixture();
+    let original = fx.build();
+    let cancel = BitcoinAdapter.build_cancellation(&bump_ctx(&fx, FEE_RATE), &original).unwrap();
+    let mut psbt = psbt_of(&cancel);
+    psbt.tx.outputs[0].script_pubkey = attacker_script();
+    psbt.outputs[0].bip32_derivation.clear();
+    let mut forged = cancel.clone();
+    forged.native_unsigned_bytes = Bytes(psbt.encode());
+    assert!(BitcoinAdapter.verify_candidate(&forged, &AuthorizationTarget::Cancellation(&fx.intent), &fx.vctx()).is_err());
+    assert!(fx.verify(&forged).is_err());
+}
+
+#[test]
+fn cancellation_refuses_another_family_a_reused_revision_a_spent_input_and_a_fee_above_the_intent() {
+    let fx = fixture();
+    let original = fx.build();
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.operation_family_id = OperationFamilyId::unchecked("other-family");
+    assert_eq!(code(BitcoinAdapter.build_cancellation(&ctx, &original)), ErrorCode::ScopeMismatch);
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.candidate_revision = 1;
+    assert_eq!(code(BitcoinAdapter.build_cancellation(&ctx, &original)), ErrorCode::InvalidRequest);
+    let mut ctx = bump_ctx(&fx, FEE_RATE);
+    ctx.evidence.items.remove(&utxo_key(&outpoint_a()));
+    assert!(BitcoinAdapter.build_cancellation(&ctx, &original).is_err());
+    assert_eq!(code(BitcoinAdapter.build_cancellation(&bump_ctx(&fx, 1_000), &original)), ErrorCode::BudgetExceeded);
+    // A cancellation whose fee would leave less than dust is refused.
+    let mut ctx = bump_ctx(&fx, 1_000_000);
+    ctx.intent.constraints.max_network_fee_base_units = Amount(u128::MAX);
+    assert_eq!(code(BitcoinAdapter.build_cancellation(&ctx, &original)), ErrorCode::BudgetExceeded);
+    // Approving it against a smaller fee limit than it pays is refused.
+    let cancel = BitcoinAdapter.build_cancellation(&bump_ctx(&fx, FEE_RATE), &original).unwrap();
+    let mut tight = fx.intent.clone();
+    tight.constraints.max_network_fee_base_units = Amount(1);
+    assert_eq!(code(BitcoinAdapter.verify_candidate(&cancel, &AuthorizationTarget::Cancellation(&tight), &fx.vctx())), ErrorCode::BudgetExceeded);
+}
+
 // ---------------------------------------------------------------------------
 // A37: bounded rejection of garbage
 // ---------------------------------------------------------------------------

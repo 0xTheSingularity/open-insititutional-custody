@@ -958,7 +958,9 @@ impl<S: AuthorityStore> Api<S> {
     /// builds revision n+1 with `oic_service_builder::build_cancellation`
     /// from fresh evidence: a transaction on the same chain resource that
     /// moves no asset (EVM: a 0-value self-transfer at the replaced nonce
-    /// with both fees raised at least 10%). Approve the returned record's
+    /// with both fees raised at least 10%; Bitcoin: a BIP-125 spend of the
+    /// same inputs to the wallet's own script at a higher fee and rate).
+    /// Approve the returned record's
     /// new candidate (exact grants only; its package shows it as a
     /// cancellation) and `submit` it: the policy is evaluated again, the
     /// family is charged once at its largest claim, and the broadcaster
@@ -977,10 +979,13 @@ impl<S: AuthorityStore> Api<S> {
     /// `IssuanceUncertain` while dispatch is in flight without stored
     /// issuance or for a quarantined family; `Conflict` once a candidate is
     /// included or the operation is resolved; `UnsupportedCapability` for
-    /// chains without a same-resource cancellation (every adapter but EVM,
-    /// and the Arbitrum fee model); `BudgetExceeded` when the fee would pass
+    /// chains without a same-resource cancellation (every adapter but EVM
+    /// and Bitcoin, and the EVM Arbitrum fee model); `BudgetExceeded` when the fee would pass
     /// the intent's `max_network_fee_base_units`.
-    /// Test: `evm_http_cancellation_invalidates_the_signed_transfer`.
+    /// Tests: `evm_http_cancellation_invalidates_the_signed_transfer`;
+    /// Bitcoin: `cancellation_*` (adapter-bitcoin) and
+    /// `bitcoin_cancellation_invalidates_the_transfer_and_charges_only_its_fee`
+    /// (broadcaster).
     pub fn cancellation(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
         let family = old.built.candidate.operation_family_id.clone();
