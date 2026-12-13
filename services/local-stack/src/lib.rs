@@ -347,6 +347,17 @@ impl Stack {
             enrolled_materials: Some(signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone())),
             max_clock_skew_seconds: 30,
         };
+        // Every configuration the API handed the signers after the saved
+        // one, oldest first. A stop after a signer put one in force but
+        // before `sync_signer_trust` saved it leaves the file behind that
+        // signer's ledger floor; the signer opens with the one it holds.
+        let mut later_trust: Vec<oic_signer::SignerTrustConfig> = api_store
+            .signer_trust_proposal_records()?
+            .iter()
+            .filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust)
+            .filter(|c| c.config_epoch > roots.trust_config.config_epoch)
+            .collect();
+        later_trust.sort_by_key(|c| c.config_epoch);
         let adapter_list = adapters_for_profiles(&p.profiles)?;
         let mut signers = Vec::new();
         let mut endpoints: Vec<Arc<dyn SignerEndpoint>> = Vec::new();
@@ -412,29 +423,41 @@ impl Stack {
             }
             for ((participant, sealed), provider) in p.sealed[key_index].iter().zip(providers) {
                 let i = signers.len();
-                let signer = Arc::new(Signer::open(
-                    SignerIdentity {
-                        participant_id: participant.clone(),
-                        institution_id: inst(),
-                        environment_id: environment_id.clone(),
-                    },
-                    roots.clone(),
-                    BTreeMap::from([(
-                        p.profiles[key_index].adapter_id.clone(),
-                        adapter_list[key_index].clone(),
-                    )]),
-                    provider,
-                    Arc::new(FileLedger::open_fenced(
-                        state.join(format!("ledger-{i}")),
-                        Arc::new(AuthorityLedgerMark {
-                            authority: authority.clone(),
-                            ledger_id: format!("local-signer-ledger-{i}"),
-                        }),
-                    )?),
-                    Arc::new(FileGenerationStore::new(
-                        state.join(format!("generation-{i}.json")),
-                    )),
-                )?
+                let ledger = Arc::new(FileLedger::open_fenced(
+                    state.join(format!("ledger-{i}")),
+                    Arc::new(AuthorityLedgerMark {
+                        authority: authority.clone(),
+                        ledger_id: format!("local-signer-ledger-{i}"),
+                    }),
+                )?);
+                let generations = Arc::new(FileGenerationStore::new(state.join(format!("generation-{i}.json"))));
+                let open = |trust_config: &oic_signer::SignerTrustConfig| {
+                    Signer::open(
+                        SignerIdentity {
+                            participant_id: participant.clone(),
+                            institution_id: inst(),
+                            environment_id: environment_id.clone(),
+                        },
+                        TrustRoots { trust_config: trust_config.clone(), ..roots.clone() },
+                        BTreeMap::from([(p.profiles[key_index].adapter_id.clone(), adapter_list[key_index].clone())]),
+                        provider.clone(),
+                        ledger.clone(),
+                        generations.clone(),
+                    )
+                };
+                // A refused open changes no floor, so the next candidate
+                // is tried from the same ledger state; the first error
+                // stands when none is the one this signer holds.
+                let mut opened = open(&roots.trust_config);
+                for c in &later_trust {
+                    if !matches!(&opened, Err(e) if e.code == ErrorCode::RecoveryRequired) {
+                        break;
+                    }
+                    if let Ok(s) = open(c) {
+                        opened = Ok(s);
+                    }
+                }
+                let signer = Arc::new(opened?
                 .with_trust_change_store(Arc::new(oic_signer::FileTrustChangeStore::new(state.join(format!("trust-changes-{i}.cbor")))))?);
                 signer.load_key(key, sealed)?;
                 endpoints.push(Arc::new(ReleaseFault {
@@ -646,7 +669,7 @@ impl Stack {
             checks: oic_service_api::PreSignChecks::from_env()?,
         });
         api.install_material_enrollment(&enrolled)?;
-        api.install_signer_trust(&roots.trust_config)?;
+        api.install_signer_trust(&signers[0].trust_config())?;
         protect_files(state)?;
         let stack = Arc::new(Self {
             api,

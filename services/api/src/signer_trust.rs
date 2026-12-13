@@ -344,7 +344,7 @@ impl<S: AuthorityStore> Api<S> {
 
 impl ApiStore {
     /// Every signer trust proposal, oldest first.
-    pub(crate) fn signer_trust_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
+    pub fn signer_trust_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
         let mut out: Vec<ConfigurationProposal> =
             self.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. })).collect();
         out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));

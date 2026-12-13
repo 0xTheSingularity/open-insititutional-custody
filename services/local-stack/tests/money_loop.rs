@@ -956,6 +956,11 @@ async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
     assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).config_epoch, Epoch(3), "waits for the delay");
 
     drop(s);
+    // Codex finding on PR #113: a stop after the signers put epochs 2 and
+    // 3 in force but before the stack saved them leaves the genesis
+    // configuration in signer-trust.json; the signers still reopen with
+    // what they hold.
+    std::fs::write(install.state.join("signer-trust.json"), serde_json::to_vec(&genesis).unwrap()).unwrap();
     let s = Server::start(&install, false).await;
     assert_eq!(in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await), held, "the signers reopen with what they put in force");
     let view = s.ok("GET", "/v1/signer-trust", &reader, None).await;
