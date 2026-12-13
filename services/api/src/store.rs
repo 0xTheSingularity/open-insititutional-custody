@@ -113,11 +113,14 @@ impl ApiStore {
         }
         let sealed_rows = count(&db, "LIKE")?;
         let plain_rows = count(&db, "NOT LIKE")?;
+        // A sealed store has its row-tag key from its first sealed open,
+        // before any record exists.
+        let has_index: bool = db.query_row("SELECT count(*) FROM api_index", [], |r| r.get::<_, i64>(0)).map_err(storage)? > 0;
         match (&key, sealed_rows, plain_rows) {
             (Some(_), _, plain) if plain > 0 => {
                 return Err(OicError::new(ErrorCode::RecoveryRequired, "API database holds plaintext records but is opened sealed; run the at-rest migration"))
             }
-            (None, sealed, _) if sealed > 0 => {
+            (None, sealed, _) if sealed > 0 || has_index => {
                 return Err(OicError::new(ErrorCode::RecoveryRequired, "API database is sealed; open it with its at-rest key"))
             }
             _ => {}
@@ -147,6 +150,7 @@ impl ApiStore {
     /// must open under `key` (`RecoveryRequired` otherwise). Returns how
     /// many rows it sealed.
     pub fn seal_in_place(path: impl AsRef<Path>, key: &oic_at_rest::AtRestKey) -> OicResult<usize> {
+        let path = path.as_ref();
         let mut db = Connection::open(path).map_err(storage)?;
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;").map_err(storage)?;
@@ -176,7 +180,9 @@ impl ApiStore {
             }
         }
         tx.commit().map_err(storage)?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(storage)?;
+        truncate_wal(&db, path)?;
+        db.execute_batch("VACUUM;").map_err(storage)?;
+        truncate_wal(&db, path)?;
         Ok(sealed)
     }
 
@@ -484,4 +490,22 @@ fn index_key(db: &Connection, key: &oic_at_rest::AtRestKey, create: bool) -> Oic
     let plain = zeroize::Zeroizing::new(oic_at_rest::open_line(key, INDEX_PURPOSE, stored.as_bytes())?);
     let bytes: [u8; 32] = plain.as_slice().try_into().map_err(|_| OicError::new(ErrorCode::RecoveryRequired, "API row-tag key is not 32 bytes"))?;
     Ok(zeroize::Zeroizing::new(bytes))
+}
+
+/// Checkpoint and truncate the WAL of the database at `path`, and confirm
+/// it is empty: a checkpoint blocked by another reader returns busy rather
+/// than an error and leaves earlier frames (old plaintext) in the WAL.
+fn truncate_wal(db: &Connection, path: &Path) -> OicResult<()> {
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).map_err(storage)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let left = match std::fs::metadata(&wal) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(storage(e)),
+    };
+    if busy != 0 || left != 0 {
+        return Err(storage("another connection holds api.sqlite open, so its WAL could not be truncated; stop it and run the migration again"));
+    }
+    Ok(())
 }

@@ -2457,4 +2457,21 @@ async fn sealed_store_hides_class_c_bodies_and_migrates_in_place() {
     let foreign = ApiStore::open_sealed(&path, inst(), env_id(), oic_at_rest::AtRestKey::from_bytes([0x48; 32]));
     assert_eq!(foreign.err().unwrap().code, ErrorCode::RecoveryRequired);
     assert_eq!(ApiStore::seal_in_place(&path, &oic_at_rest::AtRestKey::from_bytes([0x48; 32])).unwrap_err().code, ErrorCode::RecoveryRequired);
+
+    // An empty sealed store is still sealed: a plaintext open is refused
+    // before it can write a plaintext record.
+    let empty = dir.path().join("empty.sqlite");
+    drop(ApiStore::open_sealed(&empty, inst(), env_id(), key()).unwrap());
+    assert_eq!(ApiStore::open(&empty, inst(), env_id()).err().unwrap().code, ErrorCode::RecoveryRequired);
+
+    // A reader holding a snapshot blocks WAL truncation; the migration must
+    // not report success while old frames remain.
+    let legacy = dir.path().join("legacy.sqlite");
+    drop(ApiStore::open(&legacy, inst(), env_id()).unwrap());
+    let reader = rusqlite::Connection::open(&legacy).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM api_scope;").unwrap();
+    assert_eq!(ApiStore::seal_in_place(&legacy, &key()).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+    assert_eq!(ApiStore::seal_in_place(&legacy, &key()).unwrap(), 0, "after the reader leaves it completes");
 }
