@@ -740,18 +740,26 @@ impl SignerCore {
             return Err(rejected(ErrorCode::Conflict));
         }
         let loaded = self.signer.loaded_key(key_id).map(|d| d.key_epoch);
-        let older_stored = || {
-            self.config.roster.body.committees.iter().filter_map(|c| match &c.kind {
-                // By its directory: an erase that stopped part way leaves it.
-                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch && ceremony_key_paths(&keys.key_store, key_id, *e).0.parent().is_some_and(Path::exists) => Some(*e),
-                _ => None,
-            })
+        // Every older epoch of the key still in the store, found by its
+        // published directory (`<hex key id>-<epoch>`), whether or not the
+        // current roster still lists it: an erase that stopped part way
+        // leaves the directory.
+        let prefix = format!("{}-", sha256(key_id.as_str().as_bytes()));
+        let older_stored = || -> OicResult<Vec<Epoch>> {
+            let mut epochs = Vec::new();
+            for entry in std::fs::read_dir(&keys.key_store).map_err(|_| rejected(ErrorCode::RecoveryRequired))? {
+                let name = entry.map_err(|_| rejected(ErrorCode::RecoveryRequired))?.file_name();
+                if let Some(epoch) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|e| e.parse::<u64>().ok()).filter(|e| *e < key_epoch.0) {
+                    epochs.push(Epoch(epoch));
+                }
+            }
+            Ok(epochs)
         };
         if loaded == Some(key_epoch) {
             // Installed and loaded, but an earlier attempt failed to erase the
             // retired copies: finish that, and nothing else.
             let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
-            let retired: Vec<Epoch> = older_stored().collect();
+            let retired = older_stored()?;
             if retired.is_empty() && !staged.exists() {
                 return Err(rejected(ErrorCode::NotFound));
             }
@@ -812,7 +820,10 @@ impl SignerCore {
         // A core resuming at start (`oic-node` after a stop between
         // installing and publishing) has nothing loaded: it retires the
         // newest older epoch still stored.
-        let retired = loaded.or_else(|| older_stored().max());
+        let retired = match loaded {
+            Some(epoch) => Some(epoch),
+            None => older_stored()?.into_iter().max(),
+        };
         self.store_installed(keys, &descriptor, &sealed, retired)?;
         let public = keys.provider.network_public(key_id)?;
         self.journal(

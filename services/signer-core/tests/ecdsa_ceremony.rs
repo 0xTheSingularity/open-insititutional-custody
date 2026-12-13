@@ -594,7 +594,20 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     std::fs::set_permissions(&epoch5_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(6), "the failed resume loaded epoch 6");
     assert!(epoch5_dir.exists(), "epoch 5 is still stored");
-    let resumed6 = reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap();
+    // The retry runs on a core whose roster no longer lists epoch 5: the
+    // retired copy is found in the key store, not through the roster.
+    let mut pruned = roster.clone();
+    pruned.body.committees.retain(|c| !matches!(&c.kind, CommitteeKind::Key { key_epoch, .. } if *key_epoch == Epoch(5)));
+    let hash = roster_hash(&pruned.body).unwrap();
+    pruned.signatures = f.world.admins[..2]
+        .iter()
+        .map(|(id, key)| CredentialSignature {
+            credential_id: id.clone(),
+            signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: key.sign(hash.as_ref()).to_bytes().to_vec().into() },
+        })
+        .collect();
+    let pruned_core = core(dir.path(), &f, &pruned, &admins, 0, &members[0], "f");
+    let resumed6 = pruned_core.core.resume_refresh(&old.key_id, Epoch(6)).unwrap();
     assert_eq!(resumed6, epoch6);
     assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap(), epoch6);
     assert_eq!(members[0].signer.loaded_key(&user.key_id()).unwrap(), user_at(&epoch6), "the resumed core serves the user at epoch 6");
