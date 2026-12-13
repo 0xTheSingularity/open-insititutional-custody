@@ -2036,3 +2036,38 @@ fn support_asset_journals_a_token_added_after_enrollment_and_restart_keeps_it() 
     changed.decimals = 6;
     assert_eq!(r.support_asset(&changed).unwrap_err().code, ErrorCode::ResourceConflict);
 }
+
+/// Class C at rest (audit 0001-19): after the same observation, a sealed
+/// operations snapshot never holds the observed amount in clear (the
+/// plaintext snapshot does, as the control), reopens under its key with the
+/// same state, and refuses another key, a plaintext snapshot and plain open.
+#[test]
+fn sealed_operations_snapshot_hides_class_c_and_needs_its_key() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let native = native(c);
+    let dir = tempfile::tempdir().unwrap();
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x45; 32]);
+    let source = EvmBlocks(evm.sim.clone());
+    let observe = |store: OperationsStore| {
+        let r = reconciler(Arc::new(store));
+        enroll(&r, c, &native);
+        r.sync(&source).unwrap();
+        r.export().unwrap()
+    };
+    let marker = "1000000000000";
+    let plain = dir.path().join("plain.json");
+    observe(OperationsStore::open(&plain).unwrap());
+    assert!(std::fs::read_to_string(&plain).unwrap().contains(marker), "control: the plaintext snapshot holds the amount");
+    let sealed = dir.path().join("sealed.json");
+    let exported = observe(OperationsStore::open_sealed(&sealed, key()).unwrap());
+    let bytes = std::fs::read(&sealed).unwrap();
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()), "the sealed snapshot leaks the amount");
+    let reopened = OperationsStore::open_sealed(&sealed, key()).unwrap().export().unwrap();
+    assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&exported).unwrap());
+    let refused = |r: OicResult<OperationsStore>| r.err().unwrap().code;
+    assert_eq!(refused(OperationsStore::open_sealed(&sealed, oic_at_rest::AtRestKey::from_bytes([0x46; 32]))), ErrorCode::RecoveryRequired);
+    assert_eq!(refused(OperationsStore::open(&sealed)), ErrorCode::RecoveryRequired);
+    assert_eq!(refused(OperationsStore::open_sealed(&plain, key())), ErrorCode::RecoveryRequired);
+}

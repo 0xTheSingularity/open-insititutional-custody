@@ -1083,6 +1083,47 @@ fn coordinator_restart_over_a_file_store_recovers_after_reopen() {
     assert_eq!(outstanding(&world, &c.asset.asset_id), Amount::ZERO);
 }
 
+/// The same crash over a sealed store (audit 0001-19): no line holds the
+/// family id in clear (the plaintext store of the test above does), recovery
+/// reads the sealed log, and the log needs its key and refuses plaintext.
+#[test]
+fn sealed_operation_store_needs_its_key_and_refuses_plaintext() {
+    let world = World::new();
+    let sol = sol_chain(&world, false);
+    let c = &sol.chain;
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-crash-sealed", 1_000_000, 10_000_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coordinator.jsonl");
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x43; 32]);
+    let j = job(&world, c, &pol, &intent, "cand-crash-sealed", 1, vec![pid(1), pid(2)]);
+    let family = j.built.candidate.operation_family_id.clone();
+    {
+        let crashing = SigningCoordinator::new(
+            Arc::new(CrashAtRelease { inner: world.authority.clone(), commit_first: false }),
+            in_process(&c.nodes),
+            vec![c.adapter.clone()],
+            world.clock.clone(),
+            Arc::new(FileOperationStore::open_sealed(&path, key()).unwrap()),
+        )
+        .unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.execute(j))).is_err());
+    }
+    let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+    assert!(!text.is_empty() && !text.contains(family.as_str()), "the sealed log holds a transition in clear");
+    let store = Arc::new(FileOperationStore::open_sealed(&path, key()).unwrap());
+    let recovered = coordinator(&world, c, in_process(&c.nodes), store).recover();
+    assert_eq!(recovered.iter().map(|r| r.to).collect::<Vec<_>>(), vec![LifecycleState::AbortedBeforeIssuance]);
+    assert_eq!(FileOperationStore::open_sealed(&path, key()).unwrap().lifecycle(&family), LifecycleState::AbortedBeforeIssuance);
+    assert_eq!(FileOperationStore::open_sealed(&path, oic_at_rest::AtRestKey::from_bytes([0x44; 32])).err().unwrap().code, ErrorCode::RecoveryRequired);
+    assert_eq!(FileOperationStore::open(&path).err().unwrap().code, ErrorCode::RecoveryRequired);
+    let plain = dir.path().join("plain.jsonl");
+    std::fs::write(&plain, text.lines().map(|l| String::from_utf8(oic_at_rest::open_line(&key(), SEALED_OPERATIONS_PURPOSE, l.as_bytes()).unwrap()).unwrap() + "\n").collect::<String>()).unwrap();
+    assert!(std::fs::read_to_string(&plain).unwrap().contains(family.as_str()), "control: the decrypted log names the family");
+    assert_eq!(FileOperationStore::open_sealed(&plain, key()).err().unwrap().code, ErrorCode::RecoveryRequired);
+}
+
 /// Rewrites a released share: `(session, honest share) -> share to send`.
 type ShareRewrite = Box<dyn Fn(&SigningSessionId, &Bytes) -> Bytes + Send + Sync>;
 

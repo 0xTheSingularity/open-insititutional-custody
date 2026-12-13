@@ -6,6 +6,7 @@ license.workspace = true
 description = "Scoped HTTP intent intake over the existing custody authorization path"
 
 [dependencies]
+oic-at-rest.workspace = true
 oic-domain-types.workspace = true
 oic-canonical-encoding.workspace = true
 oic-adapter-api.workspace = true
@@ -26,6 +27,11 @@ serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+hex.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]

@@ -2414,3 +2414,47 @@ async fn cancel_request_then_cancellation_transaction() {
     assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
     assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0, "the payee was not paid");
 }
+
+/// Class C at rest (audit 0001-19): a store written in plaintext holds the
+/// candidate's native bytes (the control); `seal_in_place` seals every body,
+/// leaves no plaintext in the database or WAL, is idempotent, and the
+/// sealed store reads the same records while plain open and a foreign key
+/// are refused.
+#[tokio::test]
+async fn sealed_store_hides_class_c_bodies_and_migrates_in_place() {
+    let world = World::new();
+    enroll_approvers(&world);
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    world.authority.set_policy(&world.sign_policy(policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sqlite");
+    let signed = {
+        let api = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &path);
+        transfer(&world, c, &api).await
+    };
+    let marker: String = signed.built.candidate.native_unsigned_bytes.0.iter().map(|b| format!("{b:02x}")).collect();
+    let files = || {
+        ["api.sqlite", "api.sqlite-wal"].iter().filter_map(|f| std::fs::read(dir.path().join(f)).ok()).collect::<Vec<_>>()
+    };
+    // The candidate bytes, and the intent id, which keys its row.
+    let intent_id = signed.intent.intent_id.as_str().to_string();
+    let leaks = |files: Vec<Vec<u8>>| {
+        files.iter().any(|b| [marker.as_str(), intent_id.as_str()].iter().any(|n| b.windows(n.len()).any(|w| w == n.as_bytes())))
+    };
+    assert!(files().iter().any(|b| b.windows(intent_id.len()).any(|w| w == intent_id.as_bytes())), "control: the plaintext store holds the intent id");
+    assert!(leaks(files()), "control: the plaintext store holds the candidate");
+    let key = || oic_at_rest::AtRestKey::from_bytes([0x47; 32]);
+    assert_eq!(ApiStore::open_sealed(&path, inst(), env_id(), key()).err().unwrap().code, ErrorCode::RecoveryRequired);
+    assert!(ApiStore::seal_in_place(&path, &key()).unwrap() > 0);
+    assert!(!leaks(files()), "plaintext survived the migration");
+    assert_eq!(ApiStore::seal_in_place(&path, &key()).unwrap(), 0, "a second run seals nothing");
+    let store = ApiStore::open_sealed(&path, inst(), env_id(), key()).unwrap();
+    assert_eq!(store.get(&signed.intent.intent_id).unwrap().intent, signed.intent);
+    drop(store);
+    assert_eq!(ApiStore::open(&path, inst(), env_id()).err().unwrap().code, ErrorCode::RecoveryRequired);
+    // Another key cannot open the row-tag key, so the store refuses at open.
+    let foreign = ApiStore::open_sealed(&path, inst(), env_id(), oic_at_rest::AtRestKey::from_bytes([0x48; 32]));
+    assert_eq!(foreign.err().unwrap().code, ErrorCode::RecoveryRequired);
+    assert_eq!(ApiStore::seal_in_place(&path, &oic_at_rest::AtRestKey::from_bytes([0x48; 32])).unwrap_err().code, ErrorCode::RecoveryRequired);
+}

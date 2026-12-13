@@ -22,7 +22,7 @@ mod source;
 mod store;
 mod workflow;
 pub use source::*;
-pub use store::{Enrollment, OperationsExport, OperationsStore, verify_signature};
+pub use store::{Enrollment, OperationsExport, OperationsStore, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, verify_signature};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use oic_adapter_api::ChainProfile;

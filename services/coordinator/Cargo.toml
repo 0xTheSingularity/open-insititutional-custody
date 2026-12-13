@@ -6,6 +6,7 @@ license.workspace = true
 description = "Untrusted signing coordinator: reserve, signer sessions, backend message relay, release, aggregation, and a durable operation lifecycle log (RFC 0001 §1.1, §5.4, §6.4, §12)"
 
 [dependencies]
+oic-at-rest.workspace = true
 oic-domain-types = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 oic-adapter-api = { workspace = true }
@@ -36,7 +37,6 @@ oic-one-time-state-ledger = { workspace = true }
 ed25519-dalek = { workspace = true }
 tempfile = { workspace = true }
 oic-webauthn = { workspace = true }
-oic-at-rest = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 k256 = { workspace = true }

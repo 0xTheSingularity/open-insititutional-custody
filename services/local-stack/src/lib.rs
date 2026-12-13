@@ -149,7 +149,7 @@ impl Stack {
             for entry in state.read_dir().map_err(io)? {
                 let name = entry.map_err(io)?.file_name();
                 let name = name.to_string_lossy();
-                if !["key-ceremony.json", "scan-anchors.json", "process.lock", provision::BOOTSTRAP_LOCK, provision::PENDING_FILE].contains(&name.as_ref())
+                if !["key-ceremony.json", "scan-anchors.json", "process.lock", storage::STORAGE_KEY, provision::BOOTSTRAP_LOCK, provision::PENDING_FILE].contains(&name.as_ref())
                     && !name.starts_with("incomplete-bootstrap-")
                 {
                     residue = true;
@@ -203,14 +203,15 @@ impl Stack {
         struct SchemaProbe {
             schema_version: u16,
         }
-        let probe: SchemaProbe = read(&state.join("provisioned.json"))?;
+        let storage_key = storage_key(state)?;
+        let probe: SchemaProbe = read_sealed(&state.join("provisioned.json"), &storage_key, PROVISIONED_PURPOSE)?;
         if probe.schema_version == 1 {
             return Err(OicError::new(
                 ErrorCode::RecoveryRequired,
                 "local stack storage: this install was provisioned before signers required an admin-signed material enrollment (schema 1), and it cannot be upgraded in place. It holds only development simulator funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
             ));
         }
-        let p: Provisioned = read(&state.join("provisioned.json"))?;
+        let p: Provisioned = read_sealed(&state.join("provisioned.json"), &storage_key, PROVISIONED_PURPOSE)?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
@@ -282,10 +283,7 @@ impl Stack {
             None
         };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let store = Arc::new(FileAuthorityStore::open(
-            state.join("authority.json"),
-            None,
-        )?);
+        let store = Arc::new(FileAuthorityStore::open_sealed(state.join("authority.json"), None, storage_key.clone()).map_err(migration)?);
         let fence = store.read(|s| s.fence_token)?;
         let authority = Arc::new(Authority::open(
             store,
@@ -304,7 +302,7 @@ impl Stack {
             clock.clone(),
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
-        let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment_id.clone())?);
+        let api_store = Arc::new(ApiStore::open_sealed(state.join("api.sqlite"), inst(), environment_id.clone(), storage_key.clone()).map_err(migration)?);
         // A token enrolled through `POST /v1/assets/proposals` or a super
         // wallet user produced a newer admin-signed enrollment; the signers
         // check its quorum again.
@@ -443,7 +441,7 @@ impl Stack {
                 endpoints,
                 adapter_list.clone(),
                 clock.clone(),
-                Arc::new(FileOperationStore::open(state.join("coordinator.jsonl"))?),
+                Arc::new(FileOperationStore::open_sealed(state.join("coordinator.jsonl"), storage_key.clone()).map_err(migration)?),
             )?
             .with_participant_identities(identities)
             .with_user_endpoints(desk.clone()),
@@ -454,7 +452,7 @@ impl Stack {
             return Err(e);
         }
         let reconciler = Arc::new(Reconciler::open(
-            Arc::new(OperationsStore::open(state.join("operations.json"))?),
+            Arc::new(OperationsStore::open_sealed(state.join("operations.json"), storage_key.clone()).map_err(migration)?),
             inst(),
             environment_id.clone(),
             KeyId::unchecked("local-reconciler-events"),
@@ -462,7 +460,7 @@ impl Stack {
         )?);
         let mut broadcaster = Broadcaster::new(
             authority.clone(),
-            Arc::new(FileSubmissionStore::open(state.join("submissions.jsonl"))?),
+            Arc::new(FileSubmissionStore::open_sealed(state.join("submissions.jsonl"), storage_key.clone()).map_err(migration)?),
             clock.clone(),
         );
         let mut catalog = Catalog::default();
@@ -1126,4 +1124,72 @@ mod tests {
         let rows: Vec<(&str, &str)> = status_rows(&ops, &enrolled, &assets).into_iter().map(|(w, a)| (w.chain_wallet_id.as_str(), a.asset_id.as_str())).collect();
         assert_eq!(rows, [("ops-sol", "sol"), ("ops-sol", "usdc-late"), ("user-sol", "sol")]);
     }
+}
+
+/// A store refusal with the at-rest migration advice appended, so an
+/// installation from before sealing says how to recover.
+fn migration(error: OicError) -> OicError {
+    if error.code == ErrorCode::RecoveryRequired && error.detail.contains("plaintext") {
+        OicError::new(error.code, format!("{}. {}", error.detail, storage::MIGRATE))
+    } else {
+        error
+    }
+}
+
+/// What [`seal_state`] sealed: the files it rewrote, and how many API
+/// records it sealed.
+#[derive(Debug, serde::Serialize)]
+pub struct SealReport {
+    /// Whether it created `storage.key`.
+    pub created_key: bool,
+    /// State files rewritten sealed (unchanged ones are omitted).
+    pub sealed_files: Vec<String>,
+    /// API records sealed in `api.sqlite`.
+    pub sealed_api_records: usize,
+}
+
+/// One-shot migration of an installation provisioned before its Class C
+/// stores were sealed at rest (audit 0001-19). Holds the process lock, so
+/// it refuses while a server runs. Creates `storage.key` when absent, then
+/// seals `provisioned.json`, `authority.json`, `operations.json`,
+/// `coordinator.jsonl`, `submissions.jsonl` and every `api.sqlite` body in
+/// place.
+///
+/// Crash safety: each file is replaced atomically (temporary file, fsync,
+/// rename, directory fsync) and `api.sqlite` in one transaction, so a crash
+/// leaves each store either plaintext or sealed. Startup refuses a mix, and
+/// running this again finishes it; stores already sealed are checked
+/// against the key and kept. Test:
+/// `tests/money_loop.rs::existing_plaintext_install_is_migrated_once_and_holds_no_class_c_plaintext`.
+pub fn seal_state(state: &Path) -> OicResult<SealReport> {
+    private_directory(state)?;
+    if !state.join("ready.json").is_file() || !state.join("provisioned.json").is_file() {
+        return Err(io(format!("{} is not a finished installation (no ready.json or provisioned.json); nothing to seal", state.display())));
+    }
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(state.join("process.lock")).map_err(io)?;
+    lock.try_lock_exclusive()
+        .map_err(|_| OicError::new(ErrorCode::AuthorityUnavailable, "a local-stack process holds the state lock; stop it before sealing"))?;
+    let key_path = state.join(storage::STORAGE_KEY);
+    let created_key = !key_path.exists();
+    let key = if created_key { oic_at_rest::AtRestKey::create(&key_path)? } else { oic_at_rest::AtRestKey::load(&key_path)? };
+    let mut sealed_files = Vec::new();
+    for (name, purpose) in [
+        ("provisioned.json", storage::PROVISIONED_PURPOSE),
+        ("authority.json", oic_authorization_state::SEALED_SNAPSHOT_PURPOSE),
+        ("operations.json", oic_service_reconciler::SEALED_OPERATIONS_SNAPSHOT_PURPOSE),
+    ] {
+        if oic_at_rest::seal_file_in_place(state.join(name), &key, purpose)? {
+            sealed_files.push(name.to_string());
+        }
+    }
+    for (name, purpose) in [
+        ("coordinator.jsonl", oic_service_coordinator::SEALED_OPERATIONS_PURPOSE),
+        ("submissions.jsonl", oic_service_broadcaster::SEALED_SUBMISSIONS_PURPOSE),
+    ] {
+        if oic_at_rest::seal_lines_in_place(state.join(name), &key, purpose)? {
+            sealed_files.push(name.to_string());
+        }
+    }
+    let sealed_api_records = ApiStore::seal_in_place(state.join("api.sqlite"), &key)?;
+    Ok(SealReport { created_key, sealed_files, sealed_api_records })
 }
