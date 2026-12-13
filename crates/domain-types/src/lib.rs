@@ -84,6 +84,9 @@ pub mod domains {
     pub const DECODED_OPERATION: &str = "OIC/DECODED_OPERATION/v1";
     /// Evidence bundle (`oic_adapter_api::evidence_hash`).
     pub const EVIDENCE: &str = "OIC/EVIDENCE/v1";
+    /// An enrolled evidence source's attestation over a bundle's content
+    /// (`oic_adapter_api::evidence_attestation_hash`).
+    pub const EVIDENCE_ATTESTATION: &str = "OIC/EVIDENCE_ATTESTATION/v1";
     /// Policy bundle without signatures (`oic_policy_kernel::policy_hash`).
     pub const POLICY: &str = "OIC/POLICY/v1";
     /// Approval grant body (`oic_policy_kernel::grant_signing_hash`).

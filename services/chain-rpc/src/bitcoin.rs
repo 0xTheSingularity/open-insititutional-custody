@@ -157,6 +157,14 @@ pub struct BitcoinRpcConfig {
     pub timeout: Duration,
     /// Trust level declared for this endpoint's evidence.
     pub trust_level: EvidenceTrustLevel,
+    /// Ed25519 secret this endpoint attests its evidence with; `profile()`
+    /// enrolls the matching key under `source_id` (`crate::evidence_key`).
+    /// The constructors draw a fresh random seed: set a persisted one for a
+    /// profile that must outlive the process.
+    pub evidence_seed: [u8; 32],
+    /// Failure domain enrolled with the source (the operator or provider
+    /// behind the endpoint); `None` uses `source_id`.
+    pub failure_domain: Option<String>,
     /// Confirmations that make a transaction final; the finality view sits
     /// `finality_depth - 1` blocks behind the head.
     pub finality_depth: u64,
@@ -176,6 +184,8 @@ impl BitcoinRpcConfig {
             display_name: format!("Bitcoin {} via Esplora", network.network_id()),
             timeout: Duration::from_secs(20),
             trust_level: EvidenceTrustLevel::SingleProvider,
+            evidence_seed: crate::evidence_key::random_seed(),
+            failure_domain: None,
             finality_depth: 6,
             fee_target_blocks: 6,
         }
@@ -304,6 +314,7 @@ impl BitcoinRpcClient {
     /// read at [`Self::connect`] as network binding.
     pub fn profile(&self) -> ChainProfile {
         ChainProfile {
+            evidence_sources: vec![crate::evidence_key::enrollment(&self.cfg.source_id, self.cfg.evidence_seed, self.cfg.trust_level, &self.cfg.failure_domain)],
             chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
@@ -340,6 +351,14 @@ impl BitcoinRpcClient {
             return Err(OicError::stale_evidence(format!("/fee-estimates rate {rate} sat/vB is implausible")));
         }
         Ok((rate.ceil() as u64).max(1))
+    }
+
+    /// Attest `bundle` again as this client's source after the caller
+    /// changed items this source vouches for (for example a fee rate it
+    /// chose). It signs whatever the bundle holds, so only the service
+    /// that owns this client should call it.
+    pub fn attest(&self, bundle: EvidenceBundle) -> OicResult<EvidenceBundle> {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, bundle)
     }
 
     /// Evidence for building or verifying a transfer from `scripts` (the
@@ -467,7 +486,8 @@ impl BitcoinRpcClient {
         if self.hash_at(view.height)? != view.hash {
             return Err(OicError::stale_evidence("the view block was reorged out while evidence was read; read again"));
         }
-        Ok(EvidenceBundle {
+        crate::evidence_key::attest(&self.cfg.source_id, self.cfg.evidence_seed, EvidenceBundle {
+            attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(self.cfg.network.chain_profile_id()),
             network_id: NetworkId::unchecked(self.cfg.network.network_id()),
             state: StateReference { height: view.height, hash: Bytes(view.hash.to_vec()), commitment: commitment_str(commitment).to_string() },

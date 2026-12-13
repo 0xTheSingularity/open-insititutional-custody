@@ -130,7 +130,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // The live RPC clients block; keep them off the async runtime.
             let addresses = tokio::task::spawn_blocking(move || {
                 let record = testnet::key_ceremony(&state)?;
-                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false))?;
+                let evidence_keys = testnet::evidence_keys(&state)?;
+                let chains = live::LiveChains::connect(live::LiveConfig::from_env(NetworkKind::Testnet, false), &evidence_keys)?;
                 testnet::scan_anchors(&state, &chains)?;
                 testnet::addresses(&record)
             })

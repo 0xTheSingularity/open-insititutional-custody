@@ -386,7 +386,7 @@ impl Inner {
             SignedTransaction::decode(bytes)?;
             items.insert(signed_tx_key(c, *rev), Bytes(bytes.clone()));
         }
-        Ok(EvidenceBundle {
+        Ok(EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),
             state: StateReference { height: block.last_version, hash: Bytes(block.hash.to_vec()), commitment: label.to_string() },
@@ -478,7 +478,7 @@ impl AptosSimulator {
     pub fn profile(&self) -> ChainProfile {
         let cfg = self.config();
         let binding = AptosNetworkBinding { chain_id: cfg.chain_id, max_expiration_secs: cfg.max_expiration_secs };
-        ChainProfile {
+        ChainProfile { evidence_sources: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),

@@ -707,7 +707,7 @@ pub const EVM_NONCE: u64 = 5;
 pub const EVM_GENESIS_HASH: [u8; 32] = [0x25; 32];
 
 pub fn evm_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -795,7 +795,7 @@ pub fn evm_evidence_for(sender: &[u8; 20], nonce: u64, recipient: [u8; 20], amou
     let call = oic_adapter_evm::transfer_call(&erc20_asset(token_contract()).asset, &recipient, amount).unwrap();
     let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
     items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
-    EvidenceBundle {
+    EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         network_id: NetworkId::unchecked("evm-11155111"),
         state: StateReference {
@@ -980,7 +980,7 @@ pub const SOL_GENESIS: [u8; 32] = [0x6e; 32];
 pub const SOL_BLOCKHASH: [u8; 32] = [0xbb; 32];
 
 pub fn sol_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         adapter_id: AdapterId::unchecked("solana"),
         network_id: NetworkId::unchecked("solana-devnet"),
@@ -1041,7 +1041,7 @@ pub fn sol_evidence() -> EvidenceBundle {
     items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), le(1_150));
     items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(5_000));
     items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), le(2_039_280));
-    EvidenceBundle {
+    EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         network_id: NetworkId::unchecked("solana-devnet"),
         state: StateReference {

@@ -47,7 +47,7 @@ pub fn signing_key(seed: u8) -> SigningKey {
 }
 
 pub fn profile(versions: &[&str]) -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -143,7 +143,7 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
         items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
     }
     items.insert(KEY_GAS_ESTIMATE.to_string(), gas_estimate(&sender, &asset.asset, AMOUNT, GAS_ESTIMATE));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: 1000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },

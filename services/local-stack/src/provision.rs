@@ -661,7 +661,7 @@ fn set_aside_incomplete(state: &Path, handoff: &Path) -> OicResult<()> {
 /// [`set_aside_incomplete`] with the rename it uses passed in, so tests can
 /// fail a chosen move or report a cross-filesystem rename.
 fn set_aside_with(state: &Path, handoff: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> OicResult<()> {
-    use crate::testnet::{ANCHORS_FILE, CEREMONY_FILE};
+    use crate::testnet::{ANCHORS_FILE, CEREMONY_FILE, EVIDENCE_KEYS_FILE};
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io)?.as_secs();
     let aside = state.join(format!("incomplete-bootstrap-{now}"));
     private_directory(&aside)?;
@@ -672,14 +672,14 @@ fn set_aside_with(state: &Path, handoff: &Path, rename: &dyn Fn(&Path, &Path) ->
     }
     for entry in state.read_dir().map_err(io)? {
         let name = entry.map_err(io)?.file_name();
-        let keep = [CEREMONY_FILE, ANCHORS_FILE, "process.lock", BOOTSTRAP_LOCK, PENDING_FILE, "provisioned.json"].iter().any(|k| name == *k)
+        let keep = [CEREMONY_FILE, ANCHORS_FILE, EVIDENCE_KEYS_FILE, "process.lock", BOOTSTRAP_LOCK, PENDING_FILE, "provisioned.json"].iter().any(|k| name == *k)
             || name.to_string_lossy().starts_with("incomplete-bootstrap-");
         if !keep {
             rename(&state.join(&name), &aside.join(&name)).map_err(io)?;
         }
     }
     rename(&state.join("provisioned.json"), &aside.join("provisioned.json")).map_err(io)?;
-    eprintln!("Moved an unfinished bootstrap aside to {}; the key ceremony and scan anchors stay in place.", aside.display());
+    eprintln!("Moved an unfinished bootstrap aside to {}; the key ceremony, evidence keys and scan anchors stay in place.", aside.display());
     Ok(())
 }
 
@@ -775,7 +775,8 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
     let ceremony: testnet::KeyCeremonyRecord = read(&state.join(testnet::CEREMONY_FILE))
         .map_err(|_| OicError::invalid_request("run `oic-local-stack keys --state <dir>` first: it generates the keys and records the scan anchors"))?;
     let mut anchors: Vec<testnet::ScanAnchor> = read(&state.join(testnet::ANCHORS_FILE))?;
-    let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled))?;
+    let evidence_keys = testnet::evidence_keys(state)?;
+    let chains = crate::live::LiveChains::connect(crate::live::LiveConfig::from_env(kind, mainnet_enabled), &evidence_keys)?;
     let profiles = vec![chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()];
     // An anchor is valid when the live chain has its block, whatever profile
     // label it was recorded under (profile ids were renamed per network);

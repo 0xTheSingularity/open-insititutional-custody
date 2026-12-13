@@ -95,7 +95,7 @@ pub fn sign(sk: &SigningKey, digest: &[u8]) -> SignatureBytes {
 pub fn fixture() -> Fx {
     let sk = signing_key(1);
     let pk = compressed(&sk);
-    let profile = ChainProfile {
+    let profile = ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("cosmos-theta-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("cosmos-theta"),
@@ -159,7 +159,7 @@ pub fn fixture() -> Fx {
     items.insert(account_key(&address::encode(PREFIX, &addr)), canon(&AccountEvidence { account_number: ACCOUNT_NUMBER, sequence: SEQUENCE, balance: Amount(10_000_000) }));
     items.insert(KEY_GAS_LIMIT.to_string(), Bytes(GAS_LIMIT.to_be_bytes().to_vec()));
     items.insert(KEY_FEE_AMOUNT.to_string(), Bytes(FEE.to_be_bytes().to_vec()));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: HEIGHT, hash: Bytes(vec![9; 32]), commitment: COMMITMENT_FINALIZED.into() },

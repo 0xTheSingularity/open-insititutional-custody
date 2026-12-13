@@ -246,7 +246,17 @@ impl Stack {
             None
         };
         let live_chains = if live {
-            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?))?;
+            // The enrolled profiles commit to these keys; a missing file
+            // cannot be regenerated without changing them.
+            let keys_file = state.join(testnet::EVIDENCE_KEYS_FILE);
+            if !keys_file.is_file() {
+                return Err(io(format!(
+                    "missing persisted {}; the enrolled chain profiles commit to its evidence keys. fix: restore it from your copy of the state directory",
+                    testnet::EVIDENCE_KEYS_FILE
+                )));
+            }
+            let evidence_keys: testnet::EvidenceKeys = read(&keys_file)?;
+            let chains = live::LiveChains::connect(live::LiveConfig::from_env(p.network, network::mainnet_enabled(state, p.network)?), &evidence_keys)?;
             for (served, enrolled) in [chains.evm.profile(), chains.solana.profile(), chains.bitcoin.profile()].iter().zip(&p.profiles) {
                 if served.hash()? != enrolled.hash()? {
                     return Err(OicError::scope(format!(

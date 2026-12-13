@@ -323,7 +323,7 @@ pub const EVM_NONCE: u64 = 5;
 
 /// The `evm-sepolia-v1` chain profile.
 pub fn evm_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -396,7 +396,7 @@ pub fn evm_evidence(sender: &[u8; 20], nonce: u64) -> EvidenceBundle {
     let call = oic_adapter_evm::transfer_call(&erc20_asset().asset, &[0xde; 20], 1_000_000).unwrap();
     let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
     items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
-    EvidenceBundle {
+    EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         network_id: NetworkId::unchecked("evm-11155111"),
         state: StateReference { height: 1000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },
@@ -459,7 +459,7 @@ pub const SOL_BLOCKHASH: [u8; 32] = [0xbb; 32];
 
 /// The `solana-devnet-v1` chain profile.
 pub fn sol_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         adapter_id: AdapterId::unchecked("solana"),
         network_id: NetworkId::unchecked("solana-devnet"),
@@ -516,7 +516,7 @@ pub fn sol_evidence() -> EvidenceBundle {
     items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), le(1_150));
     items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(5_000));
     items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), le(2_039_280));
-    EvidenceBundle {
+    EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         network_id: NetworkId::unchecked("solana-devnet"),
         state: StateReference { height: 1_000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },
@@ -1571,7 +1571,7 @@ fn external_key(profile: &ChainProfile, scheme: SchemeId, public_key: Vec<u8>, i
 pub fn btc_profile() -> ChainProfile {
     let mut genesis: [u8; 32] = hex::decode("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206").unwrap().try_into().unwrap();
     genesis.reverse();
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
         adapter_id: AdapterId::unchecked(oic_adapter_bitcoin::ADAPTER_ID),
         network_id: NetworkId::unchecked("bitcoin-regtest"),
@@ -1652,7 +1652,7 @@ pub fn xrpljs_vectors() -> Value {
 
 /// The `xrpl-mainnet-v1` chain profile of the xrpl.js reference vectors.
 pub fn xrpl_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("xrpl-mainnet-v1"),
         adapter_id: AdapterId::unchecked(oic_adapter_xrpl::ADAPTER_ID),
         network_id: NetworkId::unchecked("xrpl-mainnet"),

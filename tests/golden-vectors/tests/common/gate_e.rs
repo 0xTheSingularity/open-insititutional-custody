@@ -36,7 +36,7 @@ fn key(id: &str, scheme: SchemeId, pk: Vec<u8>, network: &str) -> KeyDescriptor 
 }
 
 fn profile(id: &str, adapter: &str, network: &str, binding: Bytes, version: &str, name: &str) -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked(id),
         adapter_id: AdapterId::unchecked(adapter),
         network_id: NetworkId::unchecked(network),

@@ -623,7 +623,7 @@ impl ChainAdapter for SuiAdapter {
         let state = StateReference { height: obs.checkpoint, hash: obs.checkpoint_digest.clone(), commitment: evidence.state.commitment.clone() };
         let fee = Amount(obs.gas_charged as u128);
         if evidence.state.commitment == profile.finality_commitment && evidence.state.height >= obs.checkpoint.saturating_add(profile.finality_depth) {
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state,
                 execution_success: obs.success,
@@ -631,7 +631,7 @@ impl ChainAdapter for SuiAdapter {
                 effects_hash: oic_canonical_encoding::sha256(get_item(evidence, &key)?),
             })
         } else {
-            Ok(ChainObservation::Included { tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: fee })
+            Ok(ChainObservation::Included { l2_settlement: None, tx_id: tx_id.clone(), state, execution_success: obs.success, fee_paid: fee })
         }
     }
 
