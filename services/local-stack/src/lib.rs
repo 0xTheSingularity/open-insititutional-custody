@@ -263,7 +263,14 @@ impl Stack {
                 "local stack storage: this install was provisioned before signers required an admin-signed material enrollment (schema 1), and it cannot be upgraded in place. It holds only development simulator funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
             ));
         }
-        let p: Provisioned = read(&state.join("provisioned.json"))?;
+        let raw: Value = read(&state.join("provisioned.json"))?;
+        if raw.get("trust_config").is_some_and(provision::earlier_trust_config) {
+            return Err(OicError::new(
+                ErrorCode::RecoveryRequired,
+                "local stack storage: this install's signers hold a signer trust configuration from before signer governance, and it cannot be upgraded in place: they bound its hash to its epoch, so they refuse the current shape. It holds only development funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+            ));
+        }
+        let p: Provisioned = serde_json::from_value(raw).map_err(io)?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;

@@ -1105,6 +1105,31 @@ fn signer_ledger_restored_from_an_older_copy_refuses_to_start() {
     assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
 }
 
+/// CodeRabbit findings on PR #113: an install provisioned before signer
+/// governance (its signers bound that configuration's hash) refuses to open
+/// with a recovery instruction, and a malformed configuration is refused
+/// rather than replaced by a new genesis.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop earlier_trust_config`
+#[test]
+fn earlier_trust_config_refuses_to_open_and_malformed_is_invalid() {
+    let install = Installation::new();
+    let open = || oic_service_local_stack::Stack::open(&install.state, false, false);
+    drop(open().unwrap());
+    let path = install.state.join("provisioned.json");
+    let provisioned: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut earlier = provisioned.clone();
+    earlier["trust_config"].as_object_mut().unwrap().remove("governance");
+    fs::write(&path, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    let err = open().err().expect("an install from before signer governance must not open");
+    assert_eq!(err.code, ErrorCode::RecoveryRequired, "{}", err.detail);
+    assert!(err.detail.contains("bootstrap.sh"), "{}", err.detail);
+    let mut malformed = provisioned;
+    malformed["trust_config"] = json!(false);
+    fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    let err = open().err().expect("a malformed configuration must not open");
+    assert!(err.detail.contains("trust_config"), "{}", err.detail);
+}
+
 /// Opening a state directory without provisioned.json gives advice that
 /// matches what is in it: any store means restore, the key ceremony alone
 /// means keep it and rerun bootstrap, nothing at all means bootstrap.

@@ -88,10 +88,9 @@ pub(crate) struct Provisioned {
     pub material_enrollment: MaterialEnrollment,
     /// Admin-quorum-signed verifier builds and chain profiles every signer
     /// accepts (`oic_signer::SignerTrustConfig`). Absent in installs
-    /// provisioned before it existed, or holding the earlier configuration
-    /// shape without signer governance (whose signatures the current domain
-    /// tag no longer verifies): [`trust_config`] signs one with the install's
-    /// development admin keys.
+    /// provisioned before it existed: `Stack::open` signs one with the
+    /// install's development admin keys. One in the earlier shape without
+    /// signer governance is refused at open (its signers bound its hash).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "trust_config_or_earlier_shape")]
     pub trust_config: Option<oic_signer::SignerTrustConfig>,
     /// `dev` for the simulator profile, `testnet` for live testnets.
@@ -139,12 +138,24 @@ pub(crate) struct ChainSetup {
     pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
 }
 
-/// `None` for an absent configuration or one in the earlier shape without a
-/// `governance` field; any other configuration must parse.
+/// Whether `v` is a signer trust configuration in the shape before signer
+/// governance (signed under `OIC/SIGNER_TRUST/v1`). Signers bound its hash
+/// to its epoch, so such an install cannot open with a newer shape at that
+/// epoch: `Stack::open` refuses it.
+pub(crate) fn earlier_trust_config(v: &serde_json::Value) -> bool {
+    v.get("governance").is_none()
+        && ["config_epoch", "accepted_verifier_builds", "chain_profiles", "administrative_signatures"].iter().all(|k| v.get(k).is_some())
+}
+
+/// `None` for an absent configuration, or one in the earlier shape (which
+/// `Stack::open` refuses); a configuration with signer governance must
+/// parse, and anything else is refused.
 fn trust_config_or_earlier_shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<oic_signer::SignerTrustConfig>, D::Error> {
     match Option::<serde_json::Value>::deserialize(d)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
         Some(v) if v.get("governance").is_some() => serde_json::from_value(v).map(Some).map_err(serde::de::Error::custom),
-        _ => Ok(None),
+        Some(v) if earlier_trust_config(&v) => Ok(None),
+        Some(_) => Err(serde::de::Error::custom("trust_config is not a signer trust configuration")),
     }
 }
 
