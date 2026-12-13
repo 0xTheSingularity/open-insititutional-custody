@@ -772,3 +772,47 @@ fn aborted_dkg_after_erase_key_leaves_the_confirmed_epoch_loadable() {
         assert_eq!(m.provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
     }
 }
+
+/// How to: check that a re-enrollment after a refresh honors the signer
+/// trust configuration's expansion delay. The enrollment adds the new key
+/// epoch's hash, so it widens: with a delay the core reports it scheduled
+/// (`signer.enrollment_scheduled`), the signer keeps the old enrollment, and
+/// the outbound sweep puts it in force only once the delay has passed
+/// (`signer.enrollment_advanced`). Not audited; never use with real funds.
+#[test]
+fn a_widening_reenrollment_waits_the_expansion_delay_on_a_running_core() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(&sealed[i].1))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    // Participant 1 again, on a signer whose trust waits 600 seconds.
+    let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
+    world.resign_trust(&mut roots, |c| c.privilege_expansion_delay_seconds = 600);
+    let first = world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination);
+    roots.enrolled_materials = Some(first.clone());
+    let provider = Arc::new(FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap());
+    let node = open_node(&pid(1), roots, sol.chain.adapter.clone(), provider.clone());
+    let delayed = Member { provider, signer: node.signer, keys: members[0].keys.clone() };
+    let core = core(dir.path(), &world, &roster, &admins, 0, &delayed, "delayed");
+
+    let refreshed = KeyDescriptor { key_epoch: Epoch(2), ..sol.chain.key.clone() };
+    let next = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(2), [&sol.chain.asset], [&sol.chain.wallet], [&vault()], [&refreshed], [&sol.chain.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    let state = core.core.advance_material_enrollment(next.clone()).unwrap();
+    assert_eq!(state, oic_signer::TrustChangeState::Scheduled { activates_at: UnixSeconds(NOW + 600) });
+    assert_eq!(delayed.signer.material_enrollment(), Some(first.clone()), "not in force before the delay");
+    let _ = core.core.outbound_at(0);
+    assert_eq!(delayed.signer.material_enrollment(), Some(first), "a sweep before the delay changes nothing");
+    world.clock.advance(600);
+    let _ = core.core.outbound_at(0);
+    assert_eq!(delayed.signer.material_enrollment(), Some(next), "the sweep puts it in force once the delay passed");
+    let journal = actions(&core.audit);
+    let at = |a: &str| journal.iter().position(|x| x == a).unwrap_or_else(|| panic!("no {a} in {journal:?}"));
+    assert!(at("signer.enrollment_scheduled") < at("signer.enrollment_advanced"));
+    assert!(!core.core.status().halted, "the core keeps running");
+}

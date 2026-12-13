@@ -474,14 +474,16 @@ impl<S: AuthorityStore> Api<S> {
     /// authority reads, evidence collection, and builder errors propagate.
     fn build(&self, intent: &Intent) -> OicResult<BuiltCandidate> {
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
-        let (adapter, inputs) = self.build_inputs(intent, CandidateId::unchecked(format!("api-{family}")), 1, &[])?;
+        let (adapter, inputs) = self.build_inputs(intent, CandidateId::unchecked(format!("api-{family}")), 1, &[], false)?;
         builder::build(adapter.as_ref(), &inputs)
     }
 
     /// The builder inputs for one candidate of `intent`: trusted catalog
-    /// objects, the active policy and fresh latest evidence, with the pinned
-    /// adapter of the intent's chain profile. `replaced` names the native
-    /// resources of the signed candidate a replacement spends again, so the
+    /// objects, the active policy and fresh latest evidence (for the
+    /// cancellation transaction instead of the transfer when
+    /// `cancellation`), with the pinned adapter of the intent's chain
+    /// profile. `replaced` names the native resources of the signed
+    /// candidate a replacement or cancellation spends again, so the
     /// evidence still shows inputs a mempool transaction spends.
     fn build_inputs(
         &self,
@@ -489,8 +491,11 @@ impl<S: AuthorityStore> Api<S> {
         candidate_id: CandidateId,
         candidate_revision: u32,
         replaced: &[NativeResource],
+        cancellation: bool,
     ) -> OicResult<(Arc<dyn ChainAdapter>, BuildInputs)> {
         let c = &self.catalog;
+        // A cancellation pays no one: it keeps the intent's historical
+        // destination binding even after a newer version was enrolled.
         let IntentOperation::AssetTransfer {
             asset_id,
             destination_id,
@@ -518,7 +523,7 @@ impl<S: AuthorityStore> Api<S> {
         // version (for example a replaced address) must not stay proposable
         // once a newer version is enrolled.
         let newest = versions.last().map_or(*destination_version, |d| d.version);
-        if *destination_version < newest {
+        if *destination_version < newest && !cancellation {
             return Err(OicError::policy_denied(format!(
                 "destination {destination_id:?} version {destination_version} is superseded by enrolled version {newest}; propose against the current version"
             )));
@@ -542,6 +547,7 @@ impl<S: AuthorityStore> Api<S> {
                 amount_base_units: *amount_base_units,
                 lookup_tables: vec![],
                 replaced: replaced.to_vec(),
+                cancellation,
             })?;
         let family = oic_authorization_state::family_id_for(&intent.intent_id)?;
         let adapter = c
@@ -682,12 +688,7 @@ impl<S: AuthorityStore> Api<S> {
             // Lost HTTP ACK: only the same signed bytes can be submitted again.
             self.reconciler
                 .link_operation(signed.signed.chain_tx_id.clone(), family.clone())?;
-            self.broadcaster.submit(
-                &family,
-                &old.built.candidate,
-                signed,
-                &old.intent.chain_profile_id,
-            )?;
+            self.broadcast(&old, signed)?;
             self.publish_operation(&old)?;
             return Ok(old);
         }
@@ -706,13 +707,23 @@ impl<S: AuthorityStore> Api<S> {
             ));
         }
         if !old.superseded.is_empty() {
-            self.check_replaceable(&family)?;
+            self.check_replaceable(&family, old.built.decoded.is_cancellation())?;
         }
         let authority = self.coordinator.authority();
         let evaluate = |record: &IntentRecord| -> OicResult<builder::Evaluation> {
             let policy = &record.built.package.policy;
             let claims = &record.built.verified.claims;
-            let assets: Vec<_> = claims.asset_outflows.iter().map(|o| o.asset_id.clone()).collect();
+            // The intent's asset is always previewed: a cancellation moves
+            // none, yet the kernel still checks the rule's rolling limits
+            // for it.
+            let mut assets: Vec<_> = claims
+                .asset_outflows
+                .iter()
+                .map(|o| o.asset_id.clone())
+                .chain([record.built.package.asset.asset_id.clone()])
+                .collect();
+            assets.sort();
+            assets.dedup();
             let mut fee_networks: Vec<_> = claims
                 .native_fees
                 .iter()
@@ -823,12 +834,7 @@ impl<S: AuthorityStore> Api<S> {
         self.store.replace(&pending, &signed)?;
         self.reconciler
             .link_operation(issuance.signed.signed.chain_tx_id.clone(), family.clone())?;
-        self.broadcaster.submit(
-            &family,
-            &signed.built.candidate,
-            &issuance.signed,
-            &signed.intent.chain_profile_id,
-        )?;
+        self.broadcast(&signed, &issuance.signed)?;
         self.publish_operation(&signed)?;
         Ok(signed)
     }
@@ -872,6 +878,12 @@ impl<S: AuthorityStore> Api<S> {
     pub fn replace(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
         let family = old.built.candidate.operation_family_id.clone();
+        if old.built.decoded.is_cancellation() {
+            return Err(OicError::new(
+                ErrorCode::Conflict,
+                "the current candidate is a cancellation; call POST /v1/intents/{id}/cancellation to raise its fee",
+            ));
+        }
         if old.dispatch == DispatchState::Ready && !old.superseded.is_empty() {
             // A waiting replacement is returned while its evidence can still
             // pass policy; once stale it can never be submitted, so it is
@@ -910,17 +922,8 @@ impl<S: AuthorityStore> Api<S> {
                 ))
             }
         };
-        // Only a candidate the broadcaster adopted is watched and recovered
-        // from there; a signed one it never received stays current here so
-        // a submit retry hands it over first.
-        let current = self.broadcaster.record(&family)?.map(|r| r.candidate);
-        if current.as_ref() != Some(&signed.built.candidate) {
-            return Err(OicError::new(
-                ErrorCode::IssuanceUncertain,
-                "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace it",
-            ));
-        }
-        self.check_replaceable(&family)?;
+        self.check_adopted(&family, &signed.built.candidate)?;
+        self.check_replaceable(&family, false)?;
         // Above every revision built so far, including a dropped unsigned
         // replacement whose grants the authority may already hold.
         let revision = old
@@ -934,6 +937,7 @@ impl<S: AuthorityStore> Api<S> {
             CandidateId::unchecked(format!("api-{family}-r{revision}")),
             revision,
             &signed.built.verified.claims.resources,
+            false,
         )?;
         let built = builder::build_replacement(adapter.as_ref(), &inputs, &signed.built.candidate)?;
         superseded.push(signed);
@@ -949,10 +953,141 @@ impl<S: AuthorityStore> Api<S> {
         Ok(new)
     }
 
+    /// Build a cancellation of a signed intent's candidate (RFC 0001 §12.2),
+    /// requiring propose access.
+    ///
+    /// How to use: call it when a signed transfer must not land. It first
+    /// records a cancel request at the broadcaster (as [`Self::cancel`]
+    /// does), so the transfer is never broadcast or replaced again, then
+    /// builds revision n+1 with `oic_service_builder::build_cancellation`
+    /// from fresh evidence: a transaction on the same chain resource that
+    /// moves no asset (EVM: a 0-value self-transfer at the replaced nonce
+    /// with both fees raised at least 10%). Approve the returned record's
+    /// new candidate (exact grants only; its package shows it as a
+    /// cancellation) and `submit` it: the policy is evaluated again, the
+    /// family is charged once at its largest claim, and the broadcaster
+    /// sends it with `Broadcaster::submit_cancellation`. Once the chain
+    /// finalizes it, the replaced candidates are definitively invalidated,
+    /// the asset reservation is released, and only the fee is charged; if
+    /// the transfer wins the race it settles as usual.
+    ///
+    /// Repeating the call while the cancellation awaits submit returns the
+    /// same record until its evidence is too old for policy, then rebuilds
+    /// it at a higher revision (fresh approval needed); calling it after the cancellation was signed builds a
+    /// higher-fee cancellation. A fee replacement awaiting approval is
+    /// dropped (it was never signed) and the cancellation replaces the last
+    /// signed candidate. Refusals: `ResourceConflict` before the first
+    /// signature (use [`Self::cancel`], which needs no transaction);
+    /// `IssuanceUncertain` while dispatch is in flight without stored
+    /// issuance or for a quarantined family; `Conflict` once a candidate is
+    /// included or the operation is resolved; `UnsupportedCapability` for
+    /// chains without a same-resource cancellation (every adapter but EVM,
+    /// and the Arbitrum fee model); `BudgetExceeded` when the fee would pass
+    /// the intent's `max_network_fee_base_units`.
+    /// Test: `evm_http_cancellation_invalidates_the_signed_transfer`.
+    pub fn cancellation(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
+        let old = self.get(principal, id, Scope::Propose)?;
+        let family = old.built.candidate.operation_family_id.clone();
+        if old.dispatch == DispatchState::Ready && old.built.decoded.is_cancellation() {
+            // A waiting cancellation is returned while its evidence can still
+            // pass policy; once stale it can never be submitted, so it is
+            // rebuilt below from fresh evidence.
+            let evidence = &old.built.package.evidence;
+            let max_age = old.built.package.policy.max_evidence_age_seconds.min(evidence.max_staleness_seconds);
+            if self.clock.now().0.saturating_sub(evidence.observed_at.0) <= max_age {
+                return Ok(old);
+            }
+        }
+        // The signed candidate to cancel. An unsigned replacement or stale
+        // cancellation awaiting approval was never signed, so it is dropped
+        // and the cancellation replaces the last signed candidate instead.
+        // A record cancelled after a signature (`Self::cancel`) still gets
+        // its cancellation transaction: that is how the chain invalidates it.
+        let (mut superseded, signed) = match (&old.dispatch, &old.issuance) {
+            (DispatchState::Signed | DispatchState::Cancelled, Some(issuance)) => (
+                old.superseded.clone(),
+                ReplacedCandidate { built: old.built.clone(), approvals: old.approvals.clone(), issuance: issuance.clone() },
+            ),
+            (DispatchState::Ready | DispatchState::Cancelled, None) if !old.superseded.is_empty() => {
+                let mut superseded = old.superseded.clone();
+                let signed = superseded.pop().ok_or_else(|| OicError::internal("superseded list emptied"))?;
+                (superseded, signed)
+            }
+            (DispatchState::Ready | DispatchState::Cancelled, _) => {
+                return Err(OicError::resource_conflict(
+                    "nothing was signed for this intent; cancel it with POST /v1/intents/{id}/cancel",
+                ))
+            }
+            _ => {
+                return Err(OicError::new(
+                    ErrorCode::IssuanceUncertain,
+                    "dispatch may have reached signers without stored issuance; inspect the operation",
+                ))
+            }
+        };
+        self.check_adopted(&family, &signed.built.candidate)?;
+        self.check_replaceable(&family, true)?;
+        self.broadcaster.request_cancel(&family)?;
+        // Above every revision built so far, including a dropped unsigned
+        // replacement whose grants the authority may already hold.
+        let revision = old
+            .built
+            .candidate
+            .candidate_revision
+            .checked_add(1)
+            .ok_or_else(|| OicError::invalid_request("candidate revision overflow"))?;
+        let (adapter, inputs) = self.build_inputs(
+            &old.intent,
+            CandidateId::unchecked(format!("api-{family}-r{revision}")),
+            revision,
+            &signed.built.verified.claims.resources,
+            true,
+        )?;
+        let built = builder::build_cancellation(adapter.as_ref(), &inputs, &signed.built.candidate)?;
+        superseded.push(signed);
+        let mut new = old.clone();
+        new.superseded = superseded;
+        new.built = built;
+        new.approvals = vec![];
+        new.issuance = None;
+        new.dispatch = DispatchState::Ready;
+        new.last_error = None;
+        self.store.replace(&old, &new)?;
+        self.publish_operation(&new)?;
+        Ok(new)
+    }
+
+    /// Hand `record`'s signed candidate to the broadcaster: a cancellation
+    /// through `submit_cancellation`, anything else through `submit`.
+    fn broadcast(&self, record: &IntentRecord, signed: &oic_adapter_api::VerifiedSignedTransaction) -> OicResult<()> {
+        let family = &record.built.candidate.operation_family_id;
+        let profile = &record.intent.chain_profile_id;
+        if record.built.decoded.is_cancellation() {
+            self.broadcaster.submit_cancellation(family, &record.built.candidate, signed, profile)?;
+        } else {
+            self.broadcaster.submit(family, &record.built.candidate, signed, profile)?;
+        }
+        Ok(())
+    }
+
+    /// Supersede only a candidate the broadcaster adopted: it is watched and
+    /// recovered from there, while a signed one it never received stays
+    /// current here so a submit retry hands it over first.
+    fn check_adopted(&self, family: &OperationFamilyId, signed: &Candidate) -> OicResult<()> {
+        if self.broadcaster.record(family)?.map(|r| r.candidate).as_ref() != Some(signed) {
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "the signed candidate was not handed to the broadcaster yet; submit again to hand it over, then replace or cancel it",
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse to sign a replacement the broadcaster would not send: after a
-    /// cancel request, or once a candidate of `family` is included or the
-    /// family is resolved or quarantined.
-    fn check_replaceable(&self, family: &OperationFamilyId) -> OicResult<()> {
+    /// cancel request (unless `cancellation`, which the request permits), or
+    /// once a candidate of `family` is included or the family is resolved
+    /// or quarantined.
+    fn check_replaceable(&self, family: &OperationFamilyId, cancellation: bool) -> OicResult<()> {
         let rec = self
             .broadcaster
             .record(family)?
@@ -960,7 +1095,7 @@ impl<S: AuthorityStore> Api<S> {
         if rec.quarantined {
             return Err(OicError::new(ErrorCode::IssuanceUncertain, "operation family is quarantined by conflicting chain evidence"));
         }
-        if rec.cancel_requested_at.is_some() {
+        if rec.cancel_requested_at.is_some() && !cancellation {
             return Err(OicError::new(ErrorCode::Conflict, "cancellation was requested for this operation; no replacement is signed"));
         }
         if rec.lifecycle.terminal_released() || rec.last_inclusion.is_some() {
@@ -987,15 +1122,31 @@ impl<S: AuthorityStore> Api<S> {
     /// from then on refuses rebroadcasts and replacement candidates. The
     /// signed bytes may still execute and the exposure stays reserved until
     /// chain evidence resolves the operation, so the call returns
-    /// `IssuanceUncertain`, never a promise that money cannot move;
+    /// `IssuanceUncertain`, never a promise that money cannot move (to
+    /// make the chain itself invalidate the signed transaction, build a
+    /// cancellation transaction with [`Self::cancellation`]);
     /// repeating it records the request again and answers the same. While
     /// dispatch is in flight without a stored issuance (a first candidate
     /// or a replacement being signed) it returns `IssuanceUncertain` and
     /// records nothing; call it again once `submit` returns. Concurrent
-    /// updates and store or access errors propagate.
-    /// Test: `cancel_during_replacement_submit_signs_nothing`.
+    /// updates and store or access errors propagate. When the current
+    /// candidate is a cancellation transaction ([`Self::cancellation`]) the
+    /// record is left as is (the request is already recorded) so that
+    /// transaction can still be approved and sent; a record cancelled here
+    /// can still get one.
+    /// Tests: `cancel_during_replacement_submit_signs_nothing`,
+    /// `cancel_request_then_cancellation_transaction`.
     pub fn cancel(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
+        // A cancellation transaction already recorded the request; its
+        // record stays open so it can still be approved, signed and sent.
+        if old.built.decoded.is_cancellation() {
+            self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "cancellation requested: the cancellation transaction may still be approved and sent; follow the operation for the outcome",
+            ));
+        }
         // A replacement awaiting approval has no issuance of its own, but the
         // candidates it replaces were signed: cancel is a request here too.
         let signed = old.issuance.is_some() || !old.superseded.is_empty();

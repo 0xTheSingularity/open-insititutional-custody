@@ -282,7 +282,10 @@ impl Fx {
 
     fn set_decoded(&mut self, f: impl FnOnce(&mut Amount, &mut Amount, &mut Amount, &mut Bytes, &mut AssetKind)) {
         let DecodedOperation::DirectTransfer { amount_base_units, native_value_base_units, max_native_fee_base_units, recipient, asset, .. } =
-            &mut self.verified.decoded;
+            &mut self.verified.decoded
+        else {
+            unreachable!("fixtures decode a transfer")
+        };
         f(amount_base_units, native_value_base_units, max_native_fee_base_units, recipient, asset);
     }
 
@@ -1103,7 +1106,9 @@ fn on_chain(fx: &mut Fx, network: &str, recipient: Vec<u8>) {
     fx.destination.network_id = n.clone();
     fx.destination.address = Bytes(recipient.clone());
     fx.evidence.network_id = n.clone();
-    let DecodedOperation::DirectTransfer { network_id, recipient: r, .. } = &mut fx.verified.decoded;
+    let DecodedOperation::DirectTransfer { network_id, recipient: r, .. } = &mut fx.verified.decoded else {
+        unreachable!("fixtures decode a transfer")
+    };
     *network_id = n;
     *r = Bytes(recipient);
 }
@@ -1169,4 +1174,69 @@ fn cosigner_grant_is_required_and_never_counts_toward_quorum() {
     // No co-signer is not encoded, so policies written before it hash the same.
     let encoded = oic_canonical_encoding::canonical_bytes(&Fx::new().policy.rules[0]).unwrap();
     assert!(!encoded.windows(8).any(|w| w == b"cosigner"));
+}
+
+/// Turn the fixture into a same-nonce cancellation of its transfer.
+fn cancellation_fx() -> Fx {
+    let mut fx = Fx::new();
+    fx.verified.decoded = DecodedOperation::Cancellation {
+        network_id: net(),
+        sender: Bytes(vec![0xcc; 20]),
+        max_native_fee_base_units: Amount(45),
+        native_detail: Bytes(vec![]),
+    };
+    fx.verified.claims.asset_outflows = vec![];
+    fx.verified.claims.native_fees = vec![NativeFee { network_id: net(), amount_base_units: Amount(45) }];
+    fx
+}
+
+/// RFC 0001 §12.2: a cancellation moves no asset, so destination denials
+/// and the per-operation amount limit do not stop it, while the fee,
+/// rolling-window and exact-approval terms still apply.
+#[test]
+fn cancellation_is_allowed_with_exact_grants_and_held_to_the_fee_terms() {
+    let mut fx = cancellation_fx();
+    assert!(allowed(&fx.eval()), "{:?}", fx.eval());
+    fx.policy.denied_destinations = vec![DestinationId::unchecked("dest-1")];
+    fx.policy.rules[0].max_amount_per_operation = Amount(1);
+    assert!(allowed(&fx.eval()), "{:?}", fx.eval());
+    // Its fee is still bounded by the intent.
+    let mut fx = cancellation_fx();
+    fx.intent.constraints.max_network_fee_base_units = Amount(44);
+    fx.grants = vec![fx.grant("g-1", "cred-alice", ApprovalRole::TreasuryApprover), fx.grant("g-2", "cred-bob", ApprovalRole::SecurityApprover)];
+    assert!(denied_with(&fx.eval(), &ReasonCode::FeeExceedsIntentConstraint), "{:?}", fx.eval());
+    // A "cancellation" that claims an outflow is refused.
+    let mut fx = cancellation_fx();
+    fx.verified.claims.asset_outflows = vec![AssetOutflow { asset_id: usdc(), amount_base_units: Amount(1) }];
+    assert!(denied_with(&fx.eval(), &ReasonCode::AmountMismatch), "{:?}", fx.eval());
+}
+
+/// A bounded transfer template never approves a cancellation, even in
+/// bounded mode: only exact grants over its own preview count.
+#[test]
+fn cancellation_is_not_covered_by_bounded_grants() {
+    let mut fx = cancellation_fx();
+    fx.intent.constraints.approval_mode = ApprovalMode::BoundedDirectTransfer;
+    let ih = intent_hash(&fx.intent).unwrap();
+    let bounded = |fx: &Fx, id: &str, cred: &str, role| {
+        let mut g = fx.grant(id, cred, role);
+        g.body.intent_hash = ih;
+        g.body.scope = GrantScope::BoundedDirectTransfer { template: fx.template() };
+        g
+    };
+    fx.grants = vec![
+        bounded(&fx, "g-1", "cred-alice", ApprovalRole::TreasuryApprover),
+        bounded(&fx, "g-2", "cred-bob", ApprovalRole::SecurityApprover),
+    ];
+    assert!(!allowed(&fx.eval()), "{:?}", fx.eval());
+    let exact = |fx: &Fx, id: &str, cred: &str, role| {
+        let mut g = fx.grant(id, cred, role);
+        g.body.intent_hash = ih;
+        g
+    };
+    fx.grants = vec![
+        exact(&fx, "g-1", "cred-alice", ApprovalRole::TreasuryApprover),
+        exact(&fx, "g-2", "cred-bob", ApprovalRole::SecurityApprover),
+    ];
+    assert!(allowed(&fx.eval()), "{:?}", fx.eval());
 }

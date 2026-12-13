@@ -40,7 +40,7 @@ fn read_domain_files() -> BTreeMap<String, Vec<DomainVector>> {
     for e in fs::read_dir(vectors_dir()).expect("vectors/ exists; run the generator") {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_str().unwrap().to_string();
-        if !name.ends_with(".json") || name.starts_with("native-") || name == "super-wallet.json" {
+        if !name.ends_with(".json") || name.starts_with("native-") || name == "super-wallet.json" || name == "frost-signed-share.json" {
             continue;
         }
         let vs: Vec<DomainVector> = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -64,9 +64,11 @@ fn vector_files_are_exactly_what_the_generator_produces() {
     let domain = common::build_domain_vectors();
     let native = common::build_native_vectors();
     let super_wallet = common::build_super_wallet_vectors();
+    let signed_shares = common::build_signed_share_vectors();
     let mut expected_files: BTreeSet<String> = domain.keys().cloned().collect();
     expected_files.extend(native.keys().cloned());
     expected_files.extend(super_wallet.keys().cloned());
+    expected_files.extend(signed_shares.keys().cloned());
     let on_disk: BTreeSet<String> =
         fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".json")).collect();
     assert_eq!(on_disk, expected_files, "{regen}");
@@ -78,6 +80,67 @@ fn vector_files_are_exactly_what_the_generator_produces() {
     }
     for (file, vs) in &super_wallet {
         assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), to_file_json(vs).unwrap(), "{file}: {regen}");
+    }
+    for (file, vs) in &signed_shares {
+        assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), to_file_json(vs).unwrap(), "{file}: {regen}");
+    }
+}
+
+/// `frost-signed-share.json` re-derived without the provider's signing code:
+/// the statement hash from the canonical encoding and `domain_hash`, the
+/// signature checked with Ed25519 `verify_strict`, and the released
+/// envelope rebuilt byte for byte (not audited; never use with real funds).
+#[test]
+fn frost_signed_share_vectors_match_an_independent_derivation() {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    #[derive(serde::Serialize)]
+    struct Statement<'a> {
+        backend_id: &'a str,
+        session_id: &'a str,
+        key_id: &'a str,
+        key_epoch: u64,
+        from: &'a str,
+        to: Option<&'a str>,
+        round: u16,
+        message_hash: Hash32,
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope {
+        message: Bytes,
+        signature: Bytes,
+    }
+    let vs: Vec<SignedShareVector> = serde_json::from_str(&fs::read_to_string(vectors_dir().join("frost-signed-share.json")).unwrap()).unwrap();
+    assert_eq!(vs.len(), 2);
+    for v in &vs {
+        let share = unhex(&v.share_hex);
+        assert_eq!(share.len(), 32, "{}", v.name);
+        let statement = oic_canonical_encoding::domain_hash(
+            "OIC/FROST_SIGNED_SHARE/v1",
+            &Statement {
+                backend_id: &v.backend_id,
+                session_id: &v.session_id,
+                key_id: &v.key_id,
+                key_epoch: v.key_epoch,
+                from: &v.from,
+                to: None,
+                round: 2,
+                message_hash: oic_canonical_encoding::sha256(&share),
+            },
+        )
+        .unwrap();
+        assert_eq!(hex::encode(statement.as_ref()), v.statement_hex, "{}", v.name);
+        let key = VerifyingKey::from_bytes(&unhex(&v.identity_public_key_hex).try_into().unwrap()).unwrap();
+        let signature = Signature::from_slice(&unhex(&v.signature_hex)).unwrap();
+        key.verify_strict(statement.as_ref(), &signature).unwrap_or_else(|_| panic!("{}: signature does not verify", v.name));
+        let envelope = oic_canonical_encoding::canonical_bytes(&Envelope { message: Bytes(share), signature: Bytes(signature.to_bytes().to_vec()) }).unwrap();
+        assert_eq!(hex::encode(envelope), v.envelope_hex, "{}", v.name);
+        // The statement binds every header field: another session, epoch or sender signs differently.
+        let other = oic_canonical_encoding::domain_hash(
+            "OIC/FROST_SIGNED_SHARE/v1",
+            &Statement { backend_id: &v.backend_id, session_id: "other", key_id: &v.key_id, key_epoch: v.key_epoch, from: &v.from, to: None, round: 2, message_hash: oic_canonical_encoding::sha256(&unhex(&v.share_hex)) },
+        )
+        .unwrap();
+        assert!(key.verify_strict(other.as_ref(), &signature).is_err(), "{}", v.name);
     }
 }
 
@@ -135,6 +198,7 @@ fn every_domain_tag_has_vectors_in_its_own_file() {
         d::PUBLIC_KEY,
         d::CONFIG_PROPOSAL,
         d::DESTINATION,
+        d::SIGNER_TRUST,
         d::JOURNAL,
         d::OBSERVED_MOVEMENT,
         d::RECONCILIATION,
@@ -205,7 +269,7 @@ fn domain_vectors_decode_back_to_the_input() {
                 let mut expected = v.input.clone();
                 let obj = expected.as_object_mut().unwrap();
                 let omitted = match v.encoded_type.as_str() {
-                    "PolicyBundleUnsigned" | "DestinationUnsigned" => "administrative_signatures",
+                    "PolicyBundleUnsigned" | "DestinationUnsigned" | "SignerTrustConfigUnsigned" => "administrative_signatures",
                     "AuditEventIdPreimage" => "event_id",
                     other => panic!("unexpected view {other}"),
                 };

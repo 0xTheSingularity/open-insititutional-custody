@@ -37,6 +37,7 @@ oic-chain-simulator.workspace = true
 oic-policy-kernel.workspace = true
 oic-approval-verifier.workspace = true
 oic-one-time-state-ledger.workspace = true
+oic-at-rest.workspace = true
 oic-adapter-api.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true

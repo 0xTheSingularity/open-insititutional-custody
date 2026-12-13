@@ -70,6 +70,7 @@ fn ceremony(names: &[&str], t: u16, epoch: u64) -> KeygenCeremony {
 fn provider(name: &str, seed: u64) -> FrostTaprootProvider {
     let p = FrostTaprootProvider::new(pid(name), [9; 32], Box::new(rng(seed))).unwrap();
     p.set_identity_key([seed as u8; 32]);
+    IDENTITIES.with(|m| m.borrow_mut().insert(p.participant().clone(), p.identity_public_key().unwrap()));
     p
 }
 
@@ -111,8 +112,17 @@ fn enroll(vs: &[&FrostTaprootProvider], key: &UserShareKey) -> UserKeyView {
     agreed(vs.iter().map(|v| v.register_user(&net(), &reg).unwrap()).collect())
 }
 
+thread_local! {
+    /// Identity public keys of every validator this test (thread) built, for the user signer.
+    static IDENTITIES: std::cell::RefCell<BTreeMap<ParticipantId, [u8; 32]>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn validator_identities() -> BTreeMap<ParticipantId, [u8; 32]> {
+    IDENTITIES.with(|m| m.borrow().clone())
+}
+
 fn signer(key: UserShareKey, view: &UserKeyView, seed: u64) -> FrostTaprootUserSigner {
-    FrostTaprootUserSigner::new(key, view.clone(), Box::new(rng(seed))).unwrap()
+    FrostTaprootUserSigner::new(key, view.clone(), Box::new(rng(seed))).unwrap().with_validator_identities(&validator_identities()).unwrap()
 }
 
 fn user_key_id() -> UserKeyId {
@@ -474,7 +484,7 @@ fn even_y_handling_signs_for_x_u_with_odd_and_even_y() {
         }
         seen[odd as usize] = true;
         assert_eq!(view.address_public_key().bytes.0, bitcoin_output_key(view.address_key.as_slice()));
-        let user = FrostTaprootUserSigner::new(key, view.clone(), Box::new(rng(1))).unwrap();
+        let user = FrostTaprootUserSigner::new(key, view.clone(), Box::new(rng(1))).unwrap().with_validator_identities(&validator_identities()).unwrap();
         let ukey = user_key_descriptor(&dkg.descriptor, &UserKeyId::new(root_n, SchemeId::SchnorrBip340), view.address_public_key()).unwrap();
         let s = spend(&ukey, byte, 500);
         let mut payload = s.payload();

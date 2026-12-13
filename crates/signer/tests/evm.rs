@@ -241,6 +241,7 @@ fn a03_envelope_replayed_for_another_vault_network_key_or_environment() {
         c.world.admin_quorum_signatures(oic_policy_kernel::material_enrollment_hash(&enrollment).unwrap());
     let mut roots = c.world.trust_roots(vec![evm_profile()]);
     roots.enrolled_materials = Some(enrollment);
+    c.world.resign_trust(&mut roots, |t| t.environment_id = testnet_id.environment_id.clone());
     let testnet = Signer::open(
         testnet_id,
         roots,
@@ -481,7 +482,9 @@ fn unknown_verifier_build_hash_is_unsupported() {
     let c = evm_case(1);
     let env = c.setup.authorize(&c.world, "sess-1", vec![pid(1)]);
     let mut roots = c.world.trust_roots_for(vec![evm_profile()], &c.setup.m);
-    roots.accepted_verifier_builds.insert(AdapterId::unchecked("evm"), vec![Hash32([1; 32])]);
+    c.world.resign_trust(&mut roots, |t| {
+        t.accepted_verifier_builds.insert(AdapterId::unchecked("evm"), [Hash32([1; 32])].into());
+    });
     let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), Arc::new(InMemoryLedger::new()), Arc::new(InMemoryGenerationStore::new()));
     node.signer.load_key(&c.key, &c.sealed).unwrap();
     rejected(&node, &env, &c.setup.m, now(), ErrorCode::UnsupportedCapability);
@@ -821,15 +824,41 @@ fn superseded_destination_version_is_refused() {
     assert!(c.node.signer.verify_envelope(&env, &c.setup.m, now()).is_ok());
 }
 
-/// A running signer takes a newer admin-signed material enrollment with
-/// `Signer::advance_material_enrollment`: an envelope for a key the opened
-/// enrollment omits is refused before and verifies after, without a
-/// reopen. An unsigned enrollment, a different one at an epoch already in
-/// force, and a reopen with the older enrollment are refused.
-///
-/// Verify: `cargo test -p oic-signer advance_material_enrollment`
+/// RFC 0001 §12.2: a cancellation pays no one, so a signed payment to a
+/// destination version that was superseded since can still be cancelled.
+/// The destination stays bound by its admin signatures and the envelope hash.
 #[test]
-fn advance_material_enrollment_enrolls_a_key_without_reopening() {
+fn cancellation_of_a_superseded_destination_version_verifies() {
+    let c = evm_case(0);
+    let mut newer = c.setup.m.clone();
+    newer.destination.version += 1;
+    newer.destination.address.0[0] ^= 0xff;
+    newer.destination = c.world.sign_destination(newer.destination);
+    let mut roots = c.world.trust_roots(vec![evm_profile()]);
+    roots.enrolled_materials = Some(c.world.enroll(&newer));
+    let node = open_node(&pid(1), roots, c.setup.adapter.clone(), c.dev.clone(), Arc::new(InMemoryLedger::new()), Arc::new(InMemoryGenerationStore::new()));
+    node.signer.load_key(&c.key, &c.sealed).unwrap();
+    let mut ctx = build_ctx(&c.setup, &c.setup.m);
+    ctx.candidate_id = CandidateId::unchecked("cand-cancel");
+    ctx.candidate_revision = c.setup.m.candidate.candidate_revision + 1;
+    let mut m = c.setup.m.clone();
+    m.candidate = c.setup.adapter.build_cancellation(&ctx, &c.setup.m.candidate).unwrap();
+    let verified = c.setup.adapter.verify_candidate(&m.candidate, &oic_adapter_api::AuthorizationTarget::Cancellation(&m.intent), &c.setup.vctx(&m)).unwrap();
+    let body = c.setup.body_for(&m, &verified, vec![], "sess-cancel-superseded", vec![pid(1)], DEADLINE);
+    let env = c.setup.reserve(&c.world, body, &verified);
+    node.signer.verify_envelope(&env, &m, now()).unwrap();
+}
+
+/// A running signer takes a newer admin-signed material enrollment with
+/// `Signer::propose_trust_change` (no expansion delay here, so at once): an
+/// envelope for a key the opened enrollment omits is refused before and
+/// verifies after, without a reopen. An unsigned enrollment, a different
+/// one at an epoch already in force, and a reopen with the older enrollment
+/// are refused.
+///
+/// Verify: `cargo test -p oic-signer material_enrollment_change`
+#[test]
+fn material_enrollment_change_enrolls_a_key_without_reopening() {
     let c = evm_case(0);
     let ledger = Arc::new(InMemoryLedger::new());
     let store = Arc::new(InMemoryGenerationStore::new());
@@ -852,12 +881,13 @@ fn advance_material_enrollment_enrolls_a_key_without_reopening() {
 
     let mut unsigned = signed(full.clone(), 2);
     unsigned.administrative_signatures.clear();
-    assert!(node.signer.advance_material_enrollment(unsigned).is_err());
-    assert_eq!(code(node.signer.advance_material_enrollment(signed(full.clone(), 1))), ErrorCode::Conflict);
+    let propose = |e: MaterialEnrollment| node.signer.propose_trust_change(TrustChange::MaterialEnrollment(e), now());
+    assert!(propose(unsigned).is_err());
+    assert_eq!(code(propose(signed(full.clone(), 1))), ErrorCode::Conflict);
     assert_eq!(code(node.signer.verify_envelope(&env, &c.setup.m, now())), ErrorCode::ScopeMismatch, "refusals change nothing");
 
-    node.signer.advance_material_enrollment(signed(full.clone(), 2)).unwrap();
-    node.signer.advance_material_enrollment(signed(full.clone(), 2)).unwrap();
+    assert!(matches!(propose(signed(full.clone(), 2)).unwrap().state, TrustChangeState::Active { .. }));
+    assert!(matches!(propose(signed(full.clone(), 2)).unwrap().state, TrustChangeState::Active { .. }), "repeat is a no-op");
     assert!(node.signer.verify_envelope(&env, &c.setup.m, now()).is_ok());
 
     drop(node);

@@ -207,6 +207,7 @@ fn money_loop(c: Case) {
         commitment: EvidenceCommitment::Latest,
         lookup_tables: vec![],
         replaced: vec![],
+        cancellation: false,
         amount_base_units: match &t.intent.operation {
             oic_domain_types::IntentOperation::AssetTransfer { amount_base_units, .. } => *amount_base_units,
         },

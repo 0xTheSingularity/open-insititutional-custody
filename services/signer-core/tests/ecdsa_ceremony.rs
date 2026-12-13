@@ -110,8 +110,7 @@ fn member(dir: &Path, f: &Fixture, i: usize, loaded: bool) -> Member {
         provider.set_peer_identity(&pid(peer as u8 + 1), SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes()).unwrap();
     }
     let provider = Arc::new(provider);
-    let mut roots = f.world.trust_roots(vec![f.profile.clone()]);
-    roots.accepted_verifier_builds.insert(f.profile.adapter_id.clone(), vec![f.adapter.manifest().verifier_build_hash]);
+    let roots = f.world.trust_roots(vec![f.profile.clone()]);
     let node = open_node(&p, roots, f.adapter.clone(), provider.clone());
     let keys = dir.join(format!("keys-{i}-{}", rand::random::<u32>()));
     std::fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();

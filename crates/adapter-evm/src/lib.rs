@@ -54,7 +54,7 @@ pub const ADAPTER_ID: &str = "evm";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-v3");
+    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-cancel-v4");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 ///
@@ -617,9 +617,35 @@ fn decode_semantics(tx: &EvmTx, ctx: &VerifyContext<'_>) -> OicResult<(AssetKind
     Ok((AssetKind::Erc20 { contract: Bytes(tx.to().to_vec()) }, t.recipient, t.amount))
 }
 
+/// Whether `tx` is a cancellation: zero value and empty calldata sent from
+/// `sender` to itself, so executing it only consumes the nonce and pays gas.
+fn is_cancellation(tx: &EvmTx, sender: &Address) -> bool {
+    tx.to() == sender && tx.value() == 0 && tx.data().is_empty()
+}
+
 fn decode_tx(tx: &EvmTx, ctx: &VerifyContext<'_>, sender: &Address) -> OicResult<DecodedOperation> {
-    let (asset, recipient, amount) = decode_semantics(tx, ctx)?;
     let max_fee = max_native_fee(&network_binding_from_profile(ctx.profile)?, tx, ctx.evidence)?;
+    let detail = |tx: &EvmTx| EvmNativeDetail {
+        tx_type: tx.type_name().to_string(),
+        chain_id: tx.chain_id(),
+        nonce: tx.nonce(),
+        max_priority_fee_per_gas: Amount(tx.priority_fee_per_gas()),
+        max_fee_per_gas: Amount(tx.fee_cap_per_gas()),
+        gas_limit: tx.gas_limit(),
+        to: Bytes(tx.to().to_vec()),
+        value: Amount(tx.value()),
+        selector: calldata::selector(tx.data()).map(|s| Bytes(s.to_vec())),
+        signing_digest: Hash32(tx.signing_digest()),
+    };
+    if is_cancellation(tx, sender) {
+        return Ok(DecodedOperation::Cancellation {
+            network_id: ctx.profile.network_id.clone(),
+            sender: Bytes(sender.to_vec()),
+            max_native_fee_base_units: Amount(max_fee),
+            native_detail: Bytes(oic_canonical_encoding::canonical_bytes(&detail(tx))?),
+        });
+    }
+    let (asset, recipient, amount) = decode_semantics(tx, ctx)?;
     let detail = EvmNativeDetail {
         tx_type: tx.type_name().to_string(),
         chain_id: tx.chain_id(),
@@ -726,6 +752,62 @@ fn check_template_fill(tx: &EvmTx, template: &BoundedTransferTemplate, evidence:
     Ok(())
 }
 
+/// Verify a decoded cancellation against the intent it cancels (the
+/// `AuthorizationTarget::Cancellation` arm of `verify_candidate`).
+#[allow(clippy::too_many_arguments)]
+fn verify_cancellation(
+    candidate: &Candidate,
+    intent: &Intent,
+    ctx: &VerifyContext<'_>,
+    binding: &EvmNetworkBinding,
+    tx: &EvmTx,
+    sender: &Address,
+    decoded: DecodedOperation,
+    payloads: Vec<NativeSigningPayload>,
+) -> OicResult<VerifiedOperation> {
+    let profile = ctx.profile;
+    if intent.chain_profile_id != profile.chain_profile_id || candidate.intent_id != intent.intent_id {
+        return Err(OicError::scope("cancellation is not bound to this intent and chain profile"));
+    }
+    if intent.chain_wallet_id != ctx.wallet.chain_wallet_id {
+        return Err(OicError::scope("authorization target is for a different chain wallet"));
+    }
+    if binding.fee_model == EvmFeeModel::Arbitrum {
+        return Err(OicError::unsupported("cancellation is not supported on the Arbitrum fee model"));
+    }
+    if !matches!(tx, EvmTx::Type2(_)) {
+        return Err(OicError::unsupported("a cancellation must be an EIP-1559 type-2 transaction"));
+    }
+    if tx.gas_limit() != INTRINSIC_GAS {
+        return Err(OicError::unverifiable(format!("a cancellation's gas limit must be exactly {INTRINSIC_GAS}, not {}", tx.gas_limit())));
+    }
+    let max_fee = intent.constraints.max_network_fee_base_units;
+    if decoded.max_native_fee() > max_fee {
+        return Err(OicError::budget(format!("worst-case native fee {} exceeds authorized maximum {max_fee}", decoded.max_native_fee())));
+    }
+    let ev_nonce = get_u64(ctx.evidence, &nonce_key(sender))?;
+    if tx.nonce() < ev_nonce {
+        return Err(OicError::resource_conflict(format!("nonce {} already consumed (account nonce {ev_nonce})", tx.nonce())));
+    }
+    // With code at the sender (an EIP-7702 delegation), the self-call would
+    // run that code instead of doing nothing.
+    check_sender_has_no_code(ctx.evidence, sender)?;
+    let claims = ResourceClaims {
+        resources: vec![NativeResource::EvmNonce { network_id: profile.network_id.clone(), sender: Bytes(sender.to_vec()), nonce: tx.nonce() }],
+        asset_outflows: vec![],
+        native_fees: vec![NativeFee { network_id: profile.network_id.clone(), amount_base_units: decoded.max_native_fee() }],
+    };
+    Ok(VerifiedOperation {
+        decoded_operation_hash: decoded_operation_hash(&decoded)?,
+        decoded,
+        signing_payloads: payloads,
+        claims,
+        adapter_id: AdapterId::unchecked(ADAPTER_ID),
+        adapter_version: ADAPTER_VERSION.to_string(),
+        verifier_build_hash: verifier_build_hash(),
+    })
+}
+
 fn check_low_s(s: &[u8; 32]) -> OicResult<()> {
     if s.as_slice() > SECP256K1_HALF_ORDER.as_slice() {
         return Err(OicError::invalid_signature("signature s is above n/2 (high-s, non-canonical)"));
@@ -770,6 +852,11 @@ impl EvmAdapter {
     /// Wrap `tx` as a candidate for `ctx` and self-check it with the same
     /// verifier the signer runs.
     fn candidate_for(&self, ctx: &BuildContext, tx: &EvmTx) -> OicResult<Candidate> {
+        self.candidate_checked(ctx, tx, &AuthorizationTarget::Intent(&ctx.intent))
+    }
+
+    /// [`Self::candidate_for`] checked against `target`.
+    fn candidate_checked(&self, ctx: &BuildContext, tx: &EvmTx, target: &AuthorizationTarget<'_>) -> OicResult<Candidate> {
         let profile = &ctx.profile;
         let intent = &ctx.intent;
         // Worst-case fee under the profile's fee model (including an OP Stack
@@ -803,7 +890,7 @@ impl EvmAdapter {
             destination: &ctx.destination,
             evidence: &ctx.evidence,
         };
-        self.verify_candidate(&candidate, &AuthorizationTarget::Intent(intent), &vctx)?;
+        self.verify_candidate(&candidate, target, &vctx)?;
         Ok(candidate)
     }
 }
@@ -823,6 +910,7 @@ impl ChainAdapter for EvmAdapter {
             supported_operations: vec![
                 "native_transfer".to_string(),
                 "erc20_transfer(address,uint256)".to_string(),
+                "cancellation (zero-value self-transfer at a reserved nonce, gas 21000)".to_string(),
             ],
             supported_asset_standards: vec![
                 "native".to_string(),
@@ -961,6 +1049,65 @@ impl ChainAdapter for EvmAdapter {
         self.candidate_for(ctx, &tx)
     }
 
+    /// Same-nonce cancellation (RFC 0001 §9.4, §12.2): see the trait docs.
+    /// The cancellation is a type-2 transaction from the wallet to itself
+    /// with zero value, no calldata and no access list, at the replaced
+    /// nonce, with a gas limit of exactly 21,000 (a plain transfer's
+    /// intrinsic gas, which a call to an account without code always uses).
+    /// Both fee fields are at least 110% of the replaced transaction's, or
+    /// the fresh evidence fees when those are higher, and the worst-case fee
+    /// must stay within the intent's `max_network_fee_base_units`
+    /// (`BudgetExceeded` otherwise). Refused with `UnsupportedCapability` on
+    /// the Arbitrum fee model, whose L1 component is charged as extra gas a
+    /// fixed 21,000 limit cannot cover, and for a legacy replaced
+    /// transaction; with `UnverifiableTransaction` when the sender has code
+    /// (an EIP-7702 delegate would run on the self-call).
+    fn build_cancellation(&self, ctx: &BuildContext, replaced: &Candidate) -> OicResult<Candidate> {
+        check_candidate_scope(replaced, &ctx.profile)?;
+        if replaced.operation_family_id != ctx.operation_family_id || replaced.intent_id != ctx.intent.intent_id {
+            return Err(OicError::scope("replaced candidate belongs to another intent or operation family"));
+        }
+        if ctx.candidate_revision <= replaced.candidate_revision || ctx.candidate_id == replaced.candidate_id {
+            return Err(OicError::invalid_request("a cancellation needs a new candidate id and a higher revision than the candidate it replaces"));
+        }
+        let profile = &ctx.profile;
+        let binding = check_profile(profile)?;
+        if binding.fee_model == EvmFeeModel::Arbitrum {
+            return Err(OicError::unsupported("cancellation is not built on the Arbitrum fee model: its L1 component is charged as gas above 21,000"));
+        }
+        if !version_enabled(profile, VERSION_TYPE2) {
+            return Err(OicError::unsupported("building requires `eip1559-type2` to be enabled"));
+        }
+        check_evidence_scope(profile, &ctx.evidence, Some(ctx.built_at))?;
+        check_network_evidence(&binding, &ctx.evidence)?;
+        let sender = check_wallet_scope(profile, &ctx.wallet, &ctx.key)?;
+        check_sender_has_no_code(&ctx.evidence, &sender)?;
+        let intent = &ctx.intent;
+        if intent.chain_profile_id != profile.chain_profile_id || intent.chain_wallet_id != ctx.wallet.chain_wallet_id {
+            return Err(OicError::scope("intent wallet/profile does not match build context"));
+        }
+        let old = match parse_candidate_tx(replaced.native_unsigned_bytes.as_slice(), profile)? {
+            EvmTx::Type2(t) => t,
+            EvmTx::Legacy(_) => return Err(OicError::unsupported("cancellation of a legacy transaction is not supported")),
+        };
+        let (fresh_max, fresh_priority) = fee_cap_from_evidence(&ctx.evidence)?;
+        let bump = |fee: u128| fee.checked_add(fee.div_ceil(10)).ok_or_else(|| OicError::budget("bumped fee overflows u128"));
+        let priority = bump(old.max_priority_fee_per_gas)?.max(fresh_priority);
+        let max_fee_per_gas = bump(old.max_fee_per_gas)?.max(fresh_max).max(priority);
+        let tx = EvmTx::Type2(Eip1559Tx {
+            chain_id: binding.chain_id,
+            nonce: old.nonce,
+            max_priority_fee_per_gas: priority,
+            max_fee_per_gas,
+            gas_limit: INTRINSIC_GAS,
+            to: sender,
+            value: 0,
+            data: vec![],
+            access_list: vec![],
+        });
+        self.candidate_checked(ctx, &tx, &AuthorizationTarget::Cancellation(intent))
+    }
+
     fn decode_candidate(&self, candidate: &Candidate, ctx: &VerifyContext<'_>) -> OicResult<DecodedOperation> {
         check_candidate_scope(candidate, ctx.profile)?;
         let sender = check_key_scheme(ctx.key)?;
@@ -982,6 +1129,18 @@ impl ChainAdapter for EvmAdapter {
         let payloads = payloads_for(&tx, ctx.key);
         if candidate.signing_payloads != payloads {
             return Err(OicError::unverifiable("candidate signing payloads differ from payloads derived from native bytes"));
+        }
+        match (target, decoded.is_cancellation()) {
+            (AuthorizationTarget::Cancellation(intent), true) => {
+                return verify_cancellation(candidate, intent, ctx, &binding, &tx, &sender, decoded, payloads)
+            }
+            (AuthorizationTarget::Cancellation(_), false) => {
+                return Err(OicError::unverifiable("the cancellation target needs a zero-value, empty-calldata transaction to the sender itself"))
+            }
+            (_, true) => {
+                return Err(OicError::unverifiable("candidate is a cancellation; verify it against the cancellation target, not a transfer"))
+            }
+            _ => {}
         }
 
         // Asset identity is network + contract, never symbol/decimals.
@@ -1033,6 +1192,7 @@ impl ChainAdapter for EvmAdapter {
                 check_template_fill(&tx, t, ctx.evidence, &sender)?;
                 (&t.asset_id, t.amount_base_units, &t.destination_id, t.destination_version, t.max_native_fee_base_units, &t.chain_wallet_id)
             }
+            AuthorizationTarget::Cancellation(_) => return Err(OicError::internal("cancellation target handled above")),
         };
         if *wallet_id != ctx.wallet.chain_wallet_id {
             return Err(OicError::scope("authorization target is for a different chain wallet"));

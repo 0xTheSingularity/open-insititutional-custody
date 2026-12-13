@@ -57,6 +57,7 @@ enum Reply {
     Status(CoreStatus),
     Session(Option<SessionSummary>),
     Keys(Vec<KeyDescriptor>),
+    Trust(oic_signer::TrustChangeState),
 }
 
 fn failure() -> OicError {
@@ -150,7 +151,7 @@ impl Server {
             Request::OpenCeremony(open) => self.core.open_ceremony(*open).map(|_| Reply::Done),
             Request::DeliverCeremony { from, frame } => self.core.deliver_ceremony(&from, frame.as_slice()).map(|_| Reply::Done),
             Request::CeremonyStatus { ceremony_id } => self.core.ceremony_status(&ceremony_id).map(Reply::Ceremony),
-            Request::AdvanceEnrollment(enrollment) => self.core.advance_material_enrollment(*enrollment).map(|_| Reply::Done),
+            Request::AdvanceEnrollment(enrollment) => self.core.advance_material_enrollment(*enrollment).map(Reply::Trust),
             Request::LoadedUserKeys(key_id) => Ok(Reply::Keys(self.core.loaded_user_keys(&key_id))),
         };
         write(stream, &response)
@@ -275,11 +276,12 @@ impl Client {
         }
     }
 
-    /// Put a newer admin-signed material enrollment in force on the core's
-    /// running signer; see `SignerCore::advance_material_enrollment`.
-    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+    /// Propose a newer admin-signed material enrollment to the core's
+    /// running signer and return where it stands (in force, or scheduled
+    /// after the expansion delay); see `SignerCore::advance_material_enrollment`.
+    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<oic_signer::TrustChangeState> {
         match self.call(Request::AdvanceEnrollment(Box::new(enrollment)))? {
-            Reply::Done => Ok(()),
+            Reply::Trust(state) => Ok(state),
             _ => Err(failure()),
         }
     }

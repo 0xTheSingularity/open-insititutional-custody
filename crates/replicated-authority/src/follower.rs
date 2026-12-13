@@ -41,15 +41,13 @@ pub const FOLLOWER_JOURNAL_PURPOSE: &str = "OIC/AT_REST/d2-follower-journal/v1";
 /// Provisioned independently, never accepted from the peer serving the log.
 ///
 /// `storage_key` seals the finalized journal at rest (RFC 0003 §8.1: blocks
-/// carry Class C intents, candidates and grants). With `Some(key)` every
-/// journal record is written as `oic_at_rest::seal(key,
-/// FOLLOWER_JOURNAL_PURPOSE, record)` and replay refuses (`RecoveryRequired`)
-/// a plaintext record, one sealed under another key, or any modified byte.
-/// With `None` records are plaintext and a sealed record is refused, so a
-/// journal cannot silently switch between the two. Load the node's key with
-/// `oic_at_rest::AtRestKey::load`. Only this journal is sealed: the marshal
-/// archives, the consensus vote journal and the equivocation journal of a
-/// replica runtime still need an encrypted volume.
+/// carry Class C intents, candidates and grants). Every journal record is
+/// written as `oic_at_rest::seal(key, FOLLOWER_JOURNAL_PURPOSE, record)`, and
+/// replay refuses (`RecoveryRequired`) a plaintext record, one sealed under
+/// another key, or any modified byte. There is no plaintext mode. Load the
+/// node's key at startup with `oic_at_rest::AtRestKey::load` (or wrap a
+/// hardware backend with `AtRestKey::protected`). `runtime::start` seals the
+/// marshal block archive and caches under the same key.
 pub struct FollowerConfig {
     /// Storage partition for the follower journal.
     pub partition: String,
@@ -65,7 +63,8 @@ pub struct FollowerConfig {
     pub minimum_floor: FinalizedFloor,
     /// Local clock time used for timestamp checks while replaying.
     pub local_now: UnixSeconds,
-    pub storage_key: Option<oic_at_rest::AtRestKey>,
+    /// The node's at-rest key (see the type docs).
+    pub storage_key: oic_at_rest::AtRestKey,
 }
 
 /// Confidential, portable evidence, not a serialized VerifiedLog capability.
@@ -102,7 +101,7 @@ pub struct FinalizedPage {
 /// the independently retained floor, never retry an ambiguous write in place.
 pub struct Follower<E: Storage + Metrics> {
     journal: Option<Journal<E, Vec<u8>>>,
-    storage_key: Option<oic_at_rest::AtRestKey>,
+    storage_key: oic_at_rest::AtRestKey,
     executor: Executor,
     trust: FinalityTrust,
     tip: AuthorityBlock,
@@ -178,7 +177,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             if section != 0 {
                 return Err(recovery("unexpected finalized journal section"));
             }
-            let entry = open_record(storage_key.as_ref(), &bytes)?;
+            let entry = open_record(&storage_key, &bytes)?;
             let block = AuthorityBlock::decode(entry.block.as_slice())
                 .map_err(|_| recovery("invalid persisted block"))?;
             let finalization = AuthorityFinalization::decode_cfg(
@@ -271,7 +270,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             return Ok(false);
         }
         let bytes = seal_record(
-            self.storage_key.as_ref(),
+            &self.storage_key,
             &FinalizedEntry {
                 ancestors: blocks
                     .iter()
@@ -345,7 +344,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
             .next()
             .ok_or_else(|| recovery("finalized cursor record missing"))?;
         let mut entry = open_record(
-            self.storage_key.as_ref(),
+            &self.storage_key,
             &journal.get(0, offset).await.map_err(storage)?,
         )?;
         if after.height > 0 {
@@ -374,7 +373,7 @@ impl<E: Storage + Metrics + BufferPooler> Follower<E> {
                 .next()
                 .ok_or_else(|| recovery("finalized suffix record missing"))?;
             entry = open_record(
-                self.storage_key.as_ref(),
+                &self.storage_key,
                 &journal.get(0, offset).await.map_err(storage)?,
             )?;
             height
@@ -537,23 +536,17 @@ impl VerifiedLog {
 }
 
 /// Encode one journal record, sealed when the follower has a storage key.
-fn seal_record(key: Option<&oic_at_rest::AtRestKey>, entry: &FinalizedEntry) -> OicResult<Vec<u8>> {
-    let bytes = canonical_bytes(entry)?;
-    match key {
-        Some(key) => oic_at_rest::seal(key, FOLLOWER_JOURNAL_PURPOSE, &bytes),
-        None => Ok(bytes),
-    }
+fn seal_record(key: &oic_at_rest::AtRestKey, entry: &FinalizedEntry) -> OicResult<Vec<u8>> {
+    oic_at_rest::seal(key, FOLLOWER_JOURNAL_PURPOSE, &canonical_bytes(entry)?)
 }
 
-/// Decode one journal record written by [`seal_record`] under the same key
-/// setting; a sealed/plaintext mismatch is `RecoveryRequired`.
-fn open_record(key: Option<&oic_at_rest::AtRestKey>, bytes: &[u8]) -> OicResult<FinalizedEntry> {
-    match (key, oic_at_rest::is_sealed(bytes)) {
-        (Some(key), true) => from_canonical_bytes(&oic_at_rest::open(key, FOLLOWER_JOURNAL_PURPOSE, bytes)?),
-        (None, false) => from_canonical_bytes(bytes),
-        (Some(_), false) => Err(recovery("finalized journal record is plaintext but this follower is sealed")),
-        (None, true) => Err(recovery("finalized journal record is sealed; open the follower with its at-rest key")),
+/// Decode one journal record written by [`seal_record`]; a plaintext record
+/// (written before the journal was sealed) is `RecoveryRequired`.
+fn open_record(key: &oic_at_rest::AtRestKey, bytes: &[u8]) -> OicResult<FinalizedEntry> {
+    if !oic_at_rest::is_sealed(bytes) {
+        return Err(recovery("finalized journal record is plaintext; the journal predates at-rest sealing"));
     }
+    from_canonical_bytes(&oic_at_rest::open(key, FOLLOWER_JOURNAL_PURPOSE, bytes)?)
 }
 
 fn check_floor(expected: FinalizedFloor, actual: FinalizedFloor) -> OicResult<()> {

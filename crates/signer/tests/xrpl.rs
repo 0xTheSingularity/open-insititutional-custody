@@ -101,7 +101,9 @@ fn xrpl_case(sim: &XrplSimulator) -> SolCase {
     // The shared fixture trusts only the evm and solana builds; this signer
     // also pins the xrpl adapter's verifier build.
     let mut roots = world.trust_roots_for(vec![profile.clone()], &setup.m);
-    roots.accepted_verifier_builds.insert(AdapterId::unchecked("xrpl"), vec![oic_adapter_xrpl::verifier_build_hash()]);
+    world.resign_trust(&mut roots, |t| {
+        t.accepted_verifier_builds.insert(AdapterId::unchecked("xrpl"), [oic_adapter_xrpl::verifier_build_hash()].into());
+    });
     for (i, p) in ids.iter().enumerate() {
         let node = open_node(
             p,

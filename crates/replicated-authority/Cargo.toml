@@ -8,7 +8,7 @@ description = "Keyless replicated authority execution and Commonware Simplex blo
 
 [features]
 default = ["runtime"]
-runtime = ["dep:commonware-runtime", "dep:commonware-storage", "dep:commonware-actor", "dep:commonware-macros", "dep:commonware-p2p", "dep:commonware-broadcast", "dep:tokio"]
+runtime = ["dep:commonware-runtime", "dep:commonware-storage", "dep:commonware-actor", "dep:commonware-macros", "dep:commonware-p2p", "dep:commonware-broadcast", "dep:tokio", "dep:governor"]
 
 [dependencies]
 oic-domain-types.workspace = true
@@ -35,11 +35,13 @@ rand-core-commonware = { package = "rand_core", version = "0.10.1" }
 bytes = "1"
 serde.workspace = true
 tokio = { workspace = true, optional = true }
+governor = { version = "0.10.4", optional = true }
 
 [dev-dependencies]
 oic-adapter-bitcoin.workspace = true
 oic-adapter-xrpl.workspace = true
 oic-chain-simulator.workspace = true
+zeroize.workspace = true
 oic-service-builder.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true

@@ -19,7 +19,7 @@ fn code<T: std::fmt::Debug>(r: OicResult<T>) -> ErrorCode {
 
 fn detail(fx: &Fx, c: &Candidate) -> SolanaNativeDetail {
     let v = fx.verify(c).unwrap();
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap()
 }
 
@@ -86,7 +86,7 @@ fn sol_build_verify_sign_round_trip() {
     assert_eq!(v.decoded.amount(), Amount(AMOUNT));
     assert_eq!(v.decoded.asset(), &AssetKind::Native);
     assert_eq!(v.decoded.max_native_fee(), Amount(LAMPORTS_PER_SIGNATURE as u128));
-    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = &v.decoded else { panic!("a transfer") };
     assert_eq!(*native_value_base_units, Amount(AMOUNT));
     assert_eq!(v.decoded_operation_hash, decoded_operation_hash(&v.decoded).unwrap());
     assert_eq!(v.verifier_build_hash, oic_canonical_encoding::sha256(VERIFIER_BUILD_ID.as_bytes()));
@@ -135,7 +135,7 @@ fn spl_build_with_ata_creation() {
     assert_eq!(v.decoded.recipient().as_slice(), dest_owner());
     assert_eq!(v.decoded.amount(), Amount(AMOUNT));
     assert_eq!(v.decoded.max_native_fee(), Amount((LAMPORTS_PER_SIGNATURE + RENT) as u128));
-    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = &v.decoded else { panic!("a transfer") };
     assert_eq!(*native_value_base_units, Amount(RENT as u128), "rent funding is native value, distinct from token amount");
     let d = detail(&fx, &c);
     assert_eq!(d.instructions, vec!["ata.create_idempotent".to_string(), format!("spl_token.transfer_checked({AMOUNT},6)")]);

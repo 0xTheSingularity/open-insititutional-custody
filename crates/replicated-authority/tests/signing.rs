@@ -55,13 +55,7 @@ fn signer(
         admin_quorum: 2,
         // Enrollment must come from the finalized log, not these local roots.
         approvers: vec![],
-        accepted_verifier_builds: fixture
-            .executor
-            .adapters
-            .iter()
-            .map(|(id, adapter)| (id.clone(), vec![adapter.manifest().verifier_build_hash]))
-            .collect(),
-        chain_profiles: vec![fixture.profile.clone()],
+        trust_config: common::registry_trust_config(&fixture.executor.registry, &fixture.executor.adapters, &fixture.profile),
         // The signer pins the same records the replica's registry pins.
         enrolled_materials: Some(common::registry_enrollment(&fixture.executor.registry)),
         max_clock_skew_seconds: 30,
@@ -136,7 +130,7 @@ fn only_exact_fresh_finalized_release_enables_once_only_native_signing() {
                     genesis_state: ReplicatedState::default(),
                     minimum_floor: floor,
                     local_now: now(),
-                    storage_key: None,
+                    storage_key: oic_at_rest::AtRestKey::from_bytes([0x5a; 32]),
                 },
                 &mut TestRng::new(14),
             )
@@ -304,7 +298,7 @@ fn removal_from_latest_ordered_enrollment_blocks_buffered_output() {
                 genesis_state: ReplicatedState::default(),
                 minimum_floor: floor,
                 local_now: now(),
-                storage_key: None,
+                storage_key: oic_at_rest::AtRestKey::from_bytes([0x5a; 32]),
             },
             &mut TestRng::new(19),
         )

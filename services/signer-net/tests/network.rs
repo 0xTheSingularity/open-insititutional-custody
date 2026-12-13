@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
-use oic_adapter_api::{ChainAdapter, ChainProfile};
+use oic_adapter_api::ChainAdapter;
 use oic_audit::{AuditLog, AuditLogConfig, FileAuditLog, verify_chain};
 use oic_authorization_state::{IdempotencyKey, ManualClock, ReservationState};
 use oic_policy_kernel::intent_hash;
@@ -117,8 +117,7 @@ struct PublicRoots {
     admins: Vec<(CredentialId, [u8; 32])>,
     quorum: u8,
     approvers: Vec<(CredentialId, [u8; 32], ApprovalRole)>,
-    builds: BTreeMap<AdapterId, Vec<Hash32>>,
-    profiles: Vec<ChainProfile>,
+    trust: oic_signer::SignerTrustConfig,
     /// Enrolled asset, wallet, and vault hashes, in that order.
     materials: Option<MaterialEnrollment>,
     skew: u64,
@@ -147,8 +146,7 @@ impl From<TrustRoots> for PublicRoots {
                     (c.credential_id, key, c.role)
                 })
                 .collect(),
-            builds: roots.accepted_verifier_builds,
-            profiles: roots.chain_profiles,
+            trust: roots.trust_config,
             materials: roots.enrolled_materials,
             skew: roots.max_clock_skew_seconds,
         }
@@ -177,8 +175,7 @@ impl PublicRoots {
                     },
                 )
                 .collect(),
-            accepted_verifier_builds: self.builds,
-            chain_profiles: self.profiles,
+            trust_config: self.trust,
             enrolled_materials: self.materials,
             max_clock_skew_seconds: self.skew,
         }
@@ -287,16 +284,18 @@ fn signer_core_process() {
         .with_event_sink(Arc::new(move |event| sink.lock().unwrap().push(event))),
     );
     signer.load_key(&fixture.key, &fixture.sealed).unwrap();
+    // Every core signs its signature share with its identity key and checks
+    // its peers' (gap 0001-15, item 4b), as the user-share cores always did.
+    provider.set_identity_key(identity_seed(fixture.index));
+    for peer in 0..fixture.key.participants.len() {
+        if peer != fixture.index {
+            let public = SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes();
+            provider.set_peer_identity(&pid(peer as u8 + 1), public).unwrap();
+        }
+    }
     if let Some(registration) = &fixture.user {
         // Per-user state sealed at rest and fenced by a mark kept apart
         // from it; the registration is applied once and reloaded after.
-        provider.set_identity_key(identity_seed(fixture.index));
-        for peer in 0..fixture.key.participants.len() {
-            if peer != fixture.index {
-                let public = SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes();
-                provider.set_peer_identity(&pid(peer as u8 + 1), public).unwrap();
-            }
-        }
         if provider.user_view(&fixture.key.key_id, &registration.root_id).is_err() {
             provider.register_user(&fixture.key.key_id, registration).unwrap();
         }
@@ -1222,7 +1221,8 @@ impl Harness {
                 assert!(
                     report.audit.iter().all(|event| event.body.detail.is_empty()
                         || (event.body.action == "signer.session_aborted"
-                            && matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation"))
+                            && (matches!(event.body.detail.as_str(), "reason=halt" | "reason=deadline" | "reason=requested" | "reason=equivocation")
+                                || event.body.detail.starts_with("reason=deadline silent=[\"signer-")))
                         || (event.body.action == "signer.session_rejected" && event.body.detail.starts_with("from=node-"))
                         || (event.body.action == "signer.misbehaving_participant" && event.body.detail.starts_with("culprits=[\"signer-"))),
                     "{:?}",
@@ -1339,7 +1339,10 @@ fn real_process_frost_2_of_3_native_solana_transfer() {
 }
 
 /// Forwards to a real `RemoteSigner` but replaces the share it released.
-struct BadShare(Arc<dyn SignerEndpoint>);
+/// `signed_by: Some((identity seed, key id, key epoch))` makes it the
+/// validator itself cheating (its own identity key signs the bad share);
+/// `None` makes it a relayer that swaps in bytes carrying no signature.
+struct BadShare(Arc<dyn SignerEndpoint>, Option<([u8; 32], KeyId, Epoch)>);
 impl SignerEndpoint for BadShare {
     fn participant_id(&self) -> ParticipantId {
         self.0.participant_id()
@@ -1361,7 +1364,17 @@ impl SignerEndpoint for BadShare {
     }
     fn release(&self, s: &SigningSessionId, r: &AuthorityReceipt, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {
         let steps = self.0.release(s, r, now)?;
-        Ok(steps.into_iter().map(|step| if matches!(step, ProtocolStep::Share(_)) { ProtocolStep::Share(Bytes(vec![0; 32])) } else { step }).collect())
+        let from = self.0.participant_id();
+        let bad = |s: &SigningSessionId| match &self.1 {
+            Some((seed, key_id, key_epoch)) => oic_crypto_provider_frost_ed25519::signed_share::sign_share(
+                &SigningKey::from_bytes(seed),
+                &oic_crypto_provider_frost_ed25519::signed_share::ShareHeader { session_id: s, key_id, key_epoch: *key_epoch, from: &from },
+                &[0; 32],
+            )
+            .unwrap(),
+            None => Bytes(vec![0; 32]),
+        };
+        Ok(steps.into_iter().map(|step| if matches!(step, ProtocolStep::Share(_)) { ProtocolStep::Share(bad(s)) } else { step }).collect())
     }
     fn aggregate(&self, s: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes> {
         self.0.aggregate(s, shares)
@@ -1379,9 +1392,10 @@ fn a05_a_bad_share_over_real_processes_names_its_sender_and_is_journaled() {
     let store = Arc::new(InMemoryOperationStore::new());
     let job = signing_job(&world, &sol.chain, "real-network-bad-share");
     let family = job.built.candidate.operation_family_id.clone();
-    // Core 2 (signer-2, not the aggregator) releases a share it did not compute.
+    let (key_id, key_epoch) = (sol.chain.key.key_id.clone(), sol.chain.key.key_epoch);
+    // Core 2 (signer-2, not the aggregator) signs, with its own identity key, a share it did not compute.
     let coordinator = harness.coordinator_wrapping(&world, &sol.chain, store.clone(), |index, endpoint| {
-        if index == 1 { Arc::new(BadShare(endpoint)) } else { endpoint }
+        if index == 1 { Arc::new(BadShare(endpoint, Some((identity_seed(1), key_id.clone(), key_epoch)))) } else { endpoint }
     });
     let error = coordinator.execute(job).unwrap_err();
     assert_eq!(error.code, ErrorCode::IssuanceUncertain, "{}", error.detail);
@@ -1402,6 +1416,30 @@ fn a05_a_bad_share_over_real_processes_names_its_sender_and_is_journaled() {
     assert_eq!(events[0].detail, format!("culprits=[\"{}\"] relayed_by={}", pid(2), node_id(GATEWAY)));
     assert_eq!(events[0].object_commitments["session"], sha256(session.as_str().as_bytes()));
     assert!(blamed(&reports[1]).is_empty() && blamed(&reports[2]).is_empty());
+}
+
+/// Gap 0001-15 item 4b over real processes: a relayer that replaces
+/// signer-2's share with bytes carrying no identity signature gets nobody
+/// named and nothing journaled as a blame.
+#[test]
+fn a05_a_relayer_swapping_in_an_unsigned_share_names_nobody() {
+    let world = World::new();
+    let (mut sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let harness = Harness::start(&world, &mut sol, sealed, Fault::None);
+    let store = Arc::new(InMemoryOperationStore::new());
+    let job = signing_job(&world, &sol.chain, "real-network-forged-share");
+    let family = job.built.candidate.operation_family_id.clone();
+    let coordinator = harness.coordinator_wrapping(&world, &sol.chain, store.clone(), |index, endpoint| {
+        if index == 1 { Arc::new(BadShare(endpoint, None)) } else { endpoint }
+    });
+    let error = coordinator.execute(job).unwrap_err();
+    assert_eq!(error.code, ErrorCode::IssuanceUncertain, "{}", error.detail);
+    assert!(error.culprits.is_empty(), "{error:?}");
+    let record = store.operation(&family).unwrap();
+    assert_eq!(record.lifecycle, LifecycleState::IssuanceUnknown);
+    assert!(record.last_error.unwrap().culprits.is_empty());
+    let reports = harness.finish();
+    assert!(reports.iter().all(|r| r.audit.iter().all(|e| e.body.action != "signer.misbehaving_participant")));
 }
 
 #[test]

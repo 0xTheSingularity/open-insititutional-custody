@@ -559,6 +559,17 @@ impl SignerCore {
         if matches!(session.outcome, Some(SessionResult::Aborted)) {
             return Ok(());
         }
+        // At the signed deadline, name the peers this core never heard from:
+        // a finding about silence (weaker than misbehaviour), read from the
+        // session the issuance deadline of the signed envelope bounds. Only
+        // for a session that never prepared; the user party is local to the
+        // coordinator and is not a peer of this core.
+        let silent = if reason == "deadline" && session.outcome.is_none() && session.package.is_none() && !session.buffered_package {
+            self.silent_peers(session)
+        } else {
+            Vec::new()
+        };
+        let detail = if silent.is_empty() { format!("reason={reason}") } else { format!("reason={reason} silent={silent:?}") };
         session.outcome = Some(SessionResult::Aborted);
         *aborted += 1;
         self.config
@@ -568,10 +579,21 @@ impl SignerCore {
                 "signer.session_aborted",
                 BTreeMap::from([("envelope".into(), session.envelope_hash), ("session".into(), sha256(id.as_str().as_bytes()))]),
                 session.policy_epoch,
-                &format!("reason={reason}"),
+                &detail,
             )
             .map(|_| ())
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
+    }
+
+    /// The session's other validators this core received no message from.
+    fn silent_peers(&self, session: &NetworkSession) -> Vec<String> {
+        let me = &self.signer.identity().participant_id;
+        session
+            .participants
+            .iter()
+            .filter(|p| *p != me && !is_user_participant(p) && !session.received.keys().any(|(from, _)| from == *p))
+            .map(|p| p.as_str().to_string())
+            .collect()
     }
 
     fn journal(&self, action: &str, commitments: BTreeMap<String, Hash32>, epoch: Epoch) -> OicResult<()> {
@@ -596,21 +618,41 @@ impl SignerCore {
         roots.into_iter().filter_map(|root| self.signer.loaded_key(&oic_crypto_provider::UserKeyId::new(root, network.scheme).key_id())).collect()
     }
 
-    /// Put a newer admin-signed material enrollment in force on this core's
-    /// signer without a restart, for example one that enrolls the key
-    /// epoch a refresh or repair produced. The signer's checks apply (quorum
-    /// signatures, institution and environment, a newer epoch raised as a
-    /// rollback-protected floor; see `Signer::advance_material_enrollment`);
-    /// the change is journaled as `signer.enrollment_advanced`. Keep the
-    /// enrollment where the next start reads its trust roots too.
-    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+    /// Propose a newer admin-signed material enrollment to this core's
+    /// running signer, for example one that enrolls the key epoch a refresh
+    /// or repair produced (`Signer::propose_trust_change` at this core's
+    /// clock). The signer's checks apply (quorum signatures, institution and
+    /// environment, a newer epoch). A narrowing enrollment, or any with no
+    /// expansion delay in the signer trust configuration, is in force at once
+    /// and journaled as `signer.enrollment_advanced`. A widening one (a new
+    /// key epoch adds a key hash) waits the configured delay: it is journaled
+    /// as `signer.enrollment_scheduled`, and the outbound sweep puts it in
+    /// force at `activates_at` (`signer.enrollment_advanced`). Scheduled
+    /// changes live in memory, so keep the enrollment where the next start
+    /// reads its trust roots too. Returns where the enrollment stands.
+    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<oic_signer::TrustChangeState> {
         if self.state.lock().halt.halted {
             return Err(rejected(ErrorCode::NodeHalted));
         }
-        let hash = sha256(&canonical_bytes(&enrollment)?);
-        let epoch = enrollment.enrollment_epoch;
-        self.signer.advance_material_enrollment(enrollment)?;
-        self.journal("signer.enrollment_advanced", BTreeMap::from([("enrollment".into(), hash)]), epoch)
+        let outcome = self.signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(enrollment), self.clock.now())?;
+        let action = match outcome.state {
+            oic_signer::TrustChangeState::Active { .. } => "signer.enrollment_advanced",
+            oic_signer::TrustChangeState::Scheduled { .. } => "signer.enrollment_scheduled",
+        };
+        self.journal(action, BTreeMap::from([("enrollment".into(), outcome.hash)]), outcome.epoch)?;
+        Ok(outcome.state)
+    }
+
+    /// Put every scheduled trust change whose delay has passed in force and
+    /// journal each activated material enrollment. Called by the outbound
+    /// sweep; `false` when the signer or the journal failed. The journal
+    /// commits the admin-signed `material_enrollment_hash`, as when proposed (the caller
+    /// halts the node rather than lose the record).
+    fn activate_due_trust_changes(&self, now: UnixSeconds) -> bool {
+        let Ok(activated) = self.signer.activate_due_trust_changes(now) else { return false };
+        activated.iter().filter(|o| o.kind == oic_signer::TrustChangeKind::MaterialEnrollment).all(|o| {
+            self.journal("signer.enrollment_advanced", BTreeMap::from([("enrollment".into(), o.hash)]), o.epoch).is_ok()
+        })
     }
 
     /// Apply a local emergency halt or unhalt (RFC 0003 §10.1); needs no consensus.
@@ -1364,7 +1406,9 @@ impl SignerCore {
             journal_failed |= self.abort_session(id, session, sessions_aborted, "deadline").is_err();
             false
         });
-        if journal_failed {
+        // A widening trust change (such as a re-enrollment after a refresh)
+        // goes in force once its expansion delay has passed.
+        if journal_failed || (offset == 0 && !self.activate_due_trust_changes(now)) {
             state.halt.halted = true;
             return None;
         }

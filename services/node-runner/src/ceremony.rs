@@ -173,8 +173,10 @@ fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: Ceremon
         return Err(OicError::internal("signers completed the ceremony with different descriptors"));
     }
     // The super wallet users' shares moved with the key, so their key
-    // descriptors at the new epoch are enrolled with it; the running cores
-    // take the new enrollment at once and `roots.bin` keeps it for restarts.
+    // descriptors at the new epoch are enrolled with it; `roots.bin` keeps
+    // the new enrollment for restarts. It adds a key hash, so it widens: the
+    // running cores take it at once under this topology's zero expansion
+    // delay, and under a configured delay put it in force when it passes.
     // Every core reloaded them at the new epoch; they must all agree.
     let users = clients[opener].loaded_user_keys(&descriptor.key_id)?;
     for (index, client) in clients.iter().enumerate() {
@@ -186,9 +188,12 @@ fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: Ceremon
     enrolled.extend(users);
     let enrollment = enroll_all(base, &enrolled)?;
     for (index, client) in clients.iter().enumerate() {
-        client
+        let state = client
             .advance_material_enrollment(enrollment.clone())
             .map_err(|e| OicError::new(e.code, format!("node-{index} did not take the new material enrollment ({}); restart it to load roots.bin", e.detail)))?;
+        if let oic_signer::TrustChangeState::Scheduled { activates_at } = state {
+            eprintln!("node-{index} schedules the new material enrollment for {}: the key signs at the new epoch from then on", activates_at.0);
+        }
     }
     Ok(descriptor)
 }

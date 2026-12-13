@@ -244,7 +244,18 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         authority_key: authority_key.verifying_key().to_bytes(),
         admins: admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key().to_bytes())).collect(),
         quorum: 2,
-        builds: BTreeMap::from([(adapter.manifest().adapter_id, vec![build_hash])]),
+        // No chain profile yet and no expansion delay: the development
+        // topology enrolls records by restarting its signers.
+        trust_config: oic_signer::sign_signer_trust_config(
+            oic_signer::SignerTrustConfig::genesis(
+                files::institution(),
+                files::environment(),
+                BTreeMap::from([(adapter.manifest().adapter_id, [build_hash].into())]),
+                vec![],
+                0,
+            ),
+            &admin_keys[..2],
+        )?,
         // Nothing is enrolled yet: `oic-node ceremony` enrolls the chain key
         // at epoch 2 once the signers generated it. No payment records exist.
         material_enrollment: oic_policy_kernel::sign_material_enrollment(

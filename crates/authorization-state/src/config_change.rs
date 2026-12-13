@@ -72,7 +72,10 @@ pub struct ConfigDiff {
 }
 
 impl ConfigDiff {
-    fn from_entries(entries: Vec<DiffEntry>) -> Self {
+    /// A diff of `entries`; `Widening` when any entry widens. Other crates
+    /// that diff their own configuration objects (such as the signer's trust
+    /// configuration) build their diffs with it.
+    pub fn from_entries(entries: Vec<DiffEntry>) -> Self {
         let direction = if entries.iter().any(|e| e.widens) { ChangeDirection::Widening } else { ChangeDirection::Narrowing };
         ConfigDiff { entries, direction }
     }
@@ -237,5 +240,31 @@ pub fn destination_diff(before: Option<&CounterpartyDestination>, after: &Counte
     push(&mut out, "allowed_assets".into(), &b.allowed_assets, &after.allowed_assets, scope_widens(&b.allowed_assets, &after.allowed_assets));
     push(&mut out, "display_name".into(), &b.display_name, &after.display_name, false);
     push(&mut out, "verification_evidence".into(), &b.verification_evidence, &after.verification_evidence, false);
+    ConfigDiff::from_entries(out)
+}
+
+/// Diff a proposed material enrollment against the one in force.
+///
+/// Each hash set (assets, wallets, vaults, keys, destinations) is compared
+/// separately: every added hash is one widening entry (the signer will sign
+/// for a record it refused before), every removed hash one narrowing entry
+/// (a revocation). Epochs and signatures are not compared.
+pub fn material_enrollment_diff(before: &MaterialEnrollment, after: &MaterialEnrollment) -> ConfigDiff {
+    let mut out = Vec::new();
+    let sets = [
+        ("assets", &before.assets, &after.assets),
+        ("wallets", &before.wallets, &after.wallets),
+        ("vaults", &before.vaults, &after.vaults),
+        ("keys", &before.keys, &after.keys),
+        ("destinations", &before.destinations, &after.destinations),
+    ];
+    for (name, b, a) in sets {
+        for h in a.difference(b) {
+            out.push(DiffEntry { path: format!("{name}[{}]", h.to_hex()), before: None, after: Some("enrolled".into()), widens: true });
+        }
+        for h in b.difference(a) {
+            out.push(DiffEntry { path: format!("{name}[{}]", h.to_hex()), before: Some("enrolled".into()), after: None, widens: false });
+        }
+    }
     ConfigDiff::from_entries(out)
 }

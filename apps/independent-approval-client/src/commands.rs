@@ -534,12 +534,14 @@ fn check_grant_binding(trust: &TrustRoots, p: &ApprovalPackage, display: &Approv
     bind(body.intent_id == it.intent_id, "intent id")?;
     bind(body.intent_hash == display.intent_hash, "intent hash")?;
     bind(body.policy_id == p.policy.policy_id && body.policy_epoch == p.policy.policy_epoch, "policy id/epoch")?;
+    // A cancellation is approved only as an exact candidate, in either mode.
+    let exact = it.constraints.approval_mode == ApprovalMode::ExactCandidate || display.operation_kind == "cancellation";
     match (&body.scope, it.constraints.approval_mode) {
-        (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, ApprovalMode::ExactCandidate) => {
+        (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, _) if exact => {
             bind(*candidate_id == p.candidate.candidate_id && *candidate_revision == p.candidate.candidate_revision, "candidate id/revision")?;
             bind(*preview_hash == display.preview_hash, "exact-candidate preview hash")
         }
-        (GrantScope::BoundedDirectTransfer { template }, ApprovalMode::BoundedDirectTransfer) => {
+        (GrantScope::BoundedDirectTransfer { template }, ApprovalMode::BoundedDirectTransfer) if !exact => {
             bind(*template == expected_template(trust, p, display)?, "bounded template")?;
             let (profile, adapter) = profile_and_adapter(trust, p)?;
             adapter.verify_candidate(&p.candidate, &AuthorizationTarget::Template(template), &registry_ctx(profile, p))?;
@@ -729,7 +731,8 @@ pub fn inspect_envelope(args: &InspectEnvelopeArgs, out: &mut dyn Write) -> Clie
     );
     k.eq("budget_reservation_id", s(&b.budget_reservation_id), s(reservation_id_for(&c.operation_family_id, &c.candidate_id, c.candidate_revision)?));
     if display.destination_matches_registry {
-        let verified = adapter.verify_candidate(c, &AuthorizationTarget::Intent(&p.intent), &ctx)?;
+        let target = if decoded.is_cancellation() { AuthorizationTarget::Cancellation(&p.intent) } else { AuthorizationTarget::Intent(&p.intent) };
+        let verified = adapter.verify_candidate(c, &target, &ctx)?;
         k.eq("resource_reservations", json_digest(&b.resource_reservations)?, json_digest(&verified.claims.resources)?);
         for o in &verified.claims.asset_outflows {
             let max = b.maximum_asset_outflows.iter().find(|x| x.asset_id == o.asset_id);
@@ -765,13 +768,15 @@ pub fn inspect_envelope(args: &InspectEnvelopeArgs, out: &mut dyn Write) -> Clie
             ..gb.clone()
         };
         k.eq(format!("approval_grants[{i}].binding"), s(grant_binding_summary(gb)), s(grant_binding_summary(&want_binding)));
-        let want_scope = match p.intent.constraints.approval_mode {
-            ApprovalMode::ExactCandidate => GrantScope::ExactCandidate {
+        // A cancellation is approved only exactly, in either mode.
+        let exact = p.intent.constraints.approval_mode == ApprovalMode::ExactCandidate || display.operation_kind == "cancellation";
+        let want_scope = match (exact, p.intent.constraints.approval_mode) {
+            (true, _) | (_, ApprovalMode::ExactCandidate) => GrantScope::ExactCandidate {
                 candidate_id: c.candidate_id.clone(),
                 candidate_revision: c.candidate_revision,
                 preview_hash: display.preview_hash,
             },
-            ApprovalMode::BoundedDirectTransfer => GrantScope::BoundedDirectTransfer { template: template.clone() },
+            (false, ApprovalMode::BoundedDirectTransfer) => GrantScope::BoundedDirectTransfer { template: template.clone() },
         };
         k.eq(format!("approval_grants[{i}].scope"), s(scope_summary(&gb.scope)?), s(scope_summary(&want_scope)?));
     }

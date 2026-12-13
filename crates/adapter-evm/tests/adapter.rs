@@ -54,7 +54,7 @@ fn native_build_verify_sign_round_trip() {
     assert_eq!(v.claims.native_fees, vec![NativeFee { network_id: fx.profile.network_id.clone(), amount_base_units: Amount(max_fee) }]);
     assert_eq!(EvmAdapter.resource_requirements(&v).unwrap(), v.claims);
 
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     let detail: EvmNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     assert_eq!(detail.nonce, NONCE);
     assert_eq!(detail.chain_id, CHAIN_ID);
@@ -1081,4 +1081,81 @@ fn outstanding_allowance_is_refused() {
     let mut other = with(None);
     other.evidence.items.insert(allowances_key(&other.sender), Bytes(oic_canonical_encoding::canonical_bytes(&AllowanceInventory { owner: Bytes(vec![1; 20]), ..empty }).unwrap()));
     assert_eq!(code(verify(&other).unwrap_err()), ErrorCode::StaleEvidence);
+}
+
+// --- audit 0001-06: same-nonce cancellation ---------------------------------
+
+/// RFC 0001 §12.2: a cancellation is a 0-value self-transfer at the
+/// replaced nonce with both fees raised; it moves no asset and claims the
+/// same nonce, so once mined it invalidates the transfer.
+#[test]
+fn cancellation_is_a_self_transfer_at_the_nonce_with_bumped_fees() {
+    let fx = erc20_fixture();
+    let original = fx.build();
+    let old = decode2(&original);
+    let cancel = EvmAdapter.build_cancellation(&replacement_ctx(&fx, 2), &original).unwrap();
+    let new = decode2(&cancel);
+    assert_eq!((new.nonce, new.to, new.value, new.data.is_empty(), new.gas_limit), (old.nonce, fx.sender, 0, true, 21_000));
+    assert_eq!(new.max_priority_fee_per_gas, old.max_priority_fee_per_gas + old.max_priority_fee_per_gas.div_ceil(10));
+    assert_eq!(new.max_fee_per_gas, old.max_fee_per_gas + old.max_fee_per_gas.div_ceil(10));
+    let target = AuthorizationTarget::Cancellation(&fx.intent);
+    let v = EvmAdapter.verify_candidate(&cancel, &target, &fx.vctx()).unwrap();
+    assert!(v.decoded.is_cancellation());
+    assert_eq!(v.decoded.amount(), Amount::ZERO);
+    let v_old = EvmAdapter.verify_candidate(&original, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap();
+    assert_eq!(v.claims.resources, v_old.claims.resources, "the same (sender, nonce)");
+    assert!(v.claims.asset_outflows.is_empty());
+    assert_eq!(v.claims.native_fees[0].amount_base_units, Amount(21_000 * new.max_fee_per_gas));
+    assert_eq!(EvmAdapter.decode_candidate(&cancel, &fx.vctx()).unwrap(), v.decoded);
+    // A second cancellation outbids the first.
+    let again = EvmAdapter.build_cancellation(&replacement_ctx(&fx, 3), &cancel).unwrap();
+    assert!(decode2(&again).max_fee_per_gas > new.max_fee_per_gas);
+}
+
+/// Each target accepts only its own kind: a transfer approval never signs a
+/// cancellation and a cancellation approval never signs a transfer.
+#[test]
+fn cancellation_and_transfer_targets_do_not_cross() {
+    let fx = native_fixture();
+    let original = fx.build();
+    let cancel = EvmAdapter.build_cancellation(&replacement_ctx(&fx, 2), &original).unwrap();
+    assert_eq!(code(EvmAdapter.verify_candidate(&cancel, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    assert_eq!(code(EvmAdapter.verify_candidate(&original, &AuthorizationTarget::Cancellation(&fx.intent), &fx.vctx()).unwrap_err()), ErrorCode::UnverifiableTransaction);
+}
+
+/// Anything other than an exact 0-value, data-free self-transfer with
+/// 21,000 gas is not a cancellation, and the bytes are refused.
+#[test]
+fn cancellation_refuses_value_another_recipient_extra_gas_and_spent_nonce() {
+    let fx = native_fixture();
+    let cancel = EvmAdapter.build_cancellation(&replacement_ctx(&fx, 2), &fx.build()).unwrap();
+    let target = AuthorizationTarget::Cancellation(&fx.intent);
+    let refused = |mutate: &dyn Fn(&mut Eip1559Tx)| {
+        let mut t = decode2(&cancel);
+        mutate(&mut t);
+        EvmAdapter.verify_candidate(&fx.candidate_for(EvmTx::Type2(t).encode_unsigned(), 2), &target, &fx.vctx()).unwrap_err()
+    };
+    // A value, another recipient or calldata make the bytes a transfer or
+    // a call, which the cancellation target refuses.
+    assert_eq!(refused(&|t| t.value = 1).code, ErrorCode::UnverifiableTransaction);
+    assert_eq!(refused(&|t| t.to = [0x66; 20]).code, ErrorCode::UnverifiableTransaction);
+    refused(&|t| t.data = vec![0]);
+    assert_eq!(refused(&|t| t.gas_limit = 50_000).code, ErrorCode::UnverifiableTransaction);
+    let mut mined = native_fixture();
+    mined.evidence.items.insert(nonce_key(&fx.sender), Bytes((NONCE + 1).to_be_bytes().to_vec()));
+    assert_eq!(code(EvmAdapter.verify_candidate(&cancel, &target, &mined.vctx()).unwrap_err()), ErrorCode::ResourceConflict);
+    // The fee must fit the intent's ceiling.
+    let mut tight = replacement_ctx(&fx, 2);
+    tight.intent.constraints.max_network_fee_base_units = Amount(1);
+    assert_eq!(code(EvmAdapter.build_cancellation(&tight, &fx.build()).unwrap_err()), ErrorCode::BudgetExceeded);
+}
+
+/// Arbitrum charges its L1 component as gas above 21,000, so no 21,000-gas
+/// cancellation can be built or verified there.
+#[test]
+fn cancellation_is_unsupported_on_arbitrum() {
+    let mut fx = native_fixture();
+    fx.profile.network_binding = network_binding(CHAIN_ID, GENESIS_HASH, EvmFeeModel::Arbitrum).unwrap();
+    let original = fx.build();
+    assert_eq!(code(EvmAdapter.build_cancellation(&replacement_ctx(&fx, 2), &original).unwrap_err()), ErrorCode::UnsupportedCapability);
 }

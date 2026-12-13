@@ -279,9 +279,11 @@ under test):
   epochs 1 to 8; `oic-node refresh` and `oic-node repair --target N` run the
   ceremonies for either chain and enroll the new descriptor, together with
   every registered super wallet user's key descriptor at the new epoch.
-  The running cores take that enrollment at once
-  (`SignerCore::advance_material_enrollment`, over the core socket) and
-  `roots.bin` keeps it for restarts. A core that stopped after installing
+  The running cores take that enrollment
+  (`SignerCore::advance_material_enrollment`, over the core socket). It
+  adds a key hash, so it widens: it applies at once under the development
+  topology's zero expansion delay, or when the signer trust
+  configuration's delay passes. `roots.bin` keeps it for restarts. A core that stopped after installing
   a cggmp24 share (raising the durable floor) but before publishing it
   resumes the staged share when it starts, instead of failing on the
   retired one. After a FROST refresh or repair the core reloads each

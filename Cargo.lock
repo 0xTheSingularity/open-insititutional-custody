@@ -5044,6 +5044,7 @@ dependencies = [
  "commonware-storage",
  "commonware-utils",
  "ed25519-dalek",
+ "governor",
  "oic-adapter-api",
  "oic-adapter-bitcoin",
  "oic-adapter-evm",
@@ -5067,6 +5068,7 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -5394,6 +5396,7 @@ dependencies = [
  "oic-adapter-solana",
  "oic-adapter-xrpl",
  "oic-approval-verifier",
+ "oic-at-rest",
  "oic-audit",
  "oic-authorization-state",
  "oic-canonical-encoding",

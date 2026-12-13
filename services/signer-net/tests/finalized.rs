@@ -159,7 +159,7 @@ fn follower(contract: &Contract, index: usize, floor: FinalizedFloor) -> Followe
         minimum_floor: floor,
         local_now: now(),
         // Every replica and keyless follower seals its finalized journal.
-        storage_key: Some(oic_at_rest::AtRestKey::from_bytes([200 + index as u8; 32])),
+        storage_key: oic_at_rest::AtRestKey::from_bytes([200 + index as u8; 32]),
     }
 }
 

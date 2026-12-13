@@ -438,6 +438,116 @@ fn malicious_share_is_attributed_to_exactly_its_sender() {
     dalek_verify(&res.descriptor.public_key, b"authorized", &sig);
 }
 
+fn identity_seed(i: usize) -> [u8; 32] {
+    [40 + i as u8; 32]
+}
+
+/// Give every provider an identity key and every other provider's public key.
+fn with_identities(ps: &[FrostEd25519Provider]) {
+    for (i, p) in ps.iter().enumerate() {
+        p.set_identity_key(identity_seed(i));
+    }
+    for a in ps {
+        for b in ps {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
+}
+
+/// Gap 0001-15 item 4b: with identity keys every released share carries its
+/// sender's signature, so a bad share is pinned on its proven sender, and a
+/// relayer who moves, alters or invents shares cannot name anyone.
+#[test]
+fn signed_shares_prove_who_sent_a_bad_share_and_a_relayer_cannot_frame_anyone() {
+    let (ps, res) = dkg3();
+    with_identities(&ps);
+    let run = Run::start(vec![&ps[0], &ps[1], &ps[2]], "signed", b"authorized");
+    let pkg = run.package(b"authorized");
+    let honest = run.shares(&pkg);
+    assert!(honest.iter().all(|(_, b)| signed_share::is_signed_share(b.as_slice())), "every validator signs its share");
+
+    let open = |i: usize, signed: &Bytes| {
+        let vk = ed25519_dalek::SigningKey::from_bytes(&identity_seed(i)).verifying_key();
+        signed_share::open_signed_share(&vk, &signed_share::ShareHeader { session_id: &run.session, key_id: &key(), key_epoch: Epoch(1), from: &honest[i].0 }, signed.as_slice()).unwrap()
+    };
+    let resign = |i: usize, inner: &[u8]| {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&identity_seed(i));
+        signed_share::sign_share(&sk, &signed_share::ShareHeader { session_id: &run.session, key_id: &key(), key_epoch: Epoch(1), from: &honest[i].0 }, inner).unwrap()
+    };
+
+    // bob and carol each send a validly signed but wrong share: both are named, and the proof is theirs.
+    let mut shares = honest.clone();
+    shares[1].1 = resign(1, tweak(&open(1, &honest[1].1)).as_slice());
+    for aggregator in [&ps[0], &ps[2]] {
+        let err = aggregator.aggregate(&run.session, &shares).unwrap_err();
+        assert_eq!((err.code, err.culprits), (ErrorCode::MisbehavingParticipant, vec![pid("bob")]));
+    }
+    shares[2].1 = resign(2, &[0xff; 32]);
+    let err = ps[0].aggregate(&run.session, &shares).unwrap_err();
+    assert_eq!((err.code, err.culprits), (ErrorCode::MisbehavingParticipant, vec![pid("bob"), pid("carol")]));
+
+    // A relayer's tampering names nobody: relabelled, bit-flipped, unsigned, re-signed by another key.
+    let nobody = |shares: &[(ParticipantId, Bytes)], code: ErrorCode, what: &str| {
+        let err = ps[0].aggregate(&run.session, shares).unwrap_err();
+        assert_eq!(err.code, code, "{what}: {}", err.detail);
+        assert!(err.culprits.is_empty(), "{what}");
+    };
+    let mut relabelled = honest.clone();
+    relabelled[1].1 = honest[2].1.clone();
+    nobody(&relabelled, ErrorCode::InvalidSignature, "relabelled");
+    let mut flipped = honest.clone();
+    let mut bytes = flipped[2].1.as_slice().to_vec();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    flipped[2].1 = Bytes(bytes);
+    nobody(&flipped, ErrorCode::InvalidSignature, "bit flipped");
+    let mut unsigned = honest.clone();
+    unsigned[1].1 = open(1, &honest[1].1);
+    nobody(&unsigned, ErrorCode::InvalidRequest, "unsigned");
+    let mut impostor = honest.clone();
+    let thief = ed25519_dalek::SigningKey::from_bytes(&identity_seed(0));
+    impostor[1].1 = signed_share::sign_share(&thief, &signed_share::ShareHeader { session_id: &run.session, key_id: &key(), key_epoch: Epoch(1), from: &honest[1].0 }, &[0; 32]).unwrap();
+    nobody(&impostor, ErrorCode::InvalidSignature, "signed by another validator's key");
+    // The same signed share does not verify in another session.
+    let other = sid("signed-other");
+    let bob = ed25519_dalek::SigningKey::from_bytes(&identity_seed(1));
+    let mut replayed = honest.clone();
+    replayed[1].1 = signed_share::sign_share(&bob, &signed_share::ShareHeader { session_id: &other, key_id: &key(), key_epoch: Epoch(1), from: &honest[1].0 }, open(1, &honest[1].1).as_slice()).unwrap();
+    nobody(&replayed, ErrorCode::InvalidSignature, "replayed from another session");
+
+    // The honest shares still make a valid signature.
+    let sig = ps[0].aggregate(&run.session, &honest).unwrap();
+    dalek_verify(&res.descriptor.public_key, b"authorized", &sig);
+}
+
+/// An instance with no identity key cannot read a signed share and says so
+/// instead of blaming its honest sender; an instance with one refuses the
+/// share of a peer whose key it does not hold.
+#[test]
+fn signed_shares_are_refused_unblamed_where_their_origin_cannot_be_checked() {
+    // No identity key here: bob's share arrives signed.
+    let (ps, _) = dkg3();
+    let run = Run::start(vec![&ps[0], &ps[1]], "keyless", b"m");
+    let mut shares = run.shares(&run.package(b"m"));
+    let bob = ed25519_dalek::SigningKey::from_bytes(&identity_seed(1));
+    shares[1].1 = signed_share::sign_share(&bob, &signed_share::ShareHeader { session_id: &run.session, key_id: &key(), key_epoch: Epoch(1), from: &shares[1].0 }, shares[1].1.as_slice()).unwrap();
+    let err = ps[0].aggregate(&run.session, &shares).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest, "{}", err.detail);
+    assert!(err.culprits.is_empty(), "{}", err.detail);
+
+    // alice has an identity key but none for bob, whose instance has no key and sends a plain share.
+    let (qs, _) = dkg3();
+    qs[0].set_identity_key(identity_seed(0));
+    let run = Run::start(vec![&qs[0], &qs[1]], "no-peer-key", b"m");
+    let shares = run.shares(&run.package(b"m"));
+    assert!(signed_share::is_signed_share(shares[0].1.as_slice()) && !signed_share::is_signed_share(shares[1].1.as_slice()));
+    let err = qs[0].aggregate(&run.session, &shares).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+    assert!(err.culprits.is_empty());
+}
+
 #[test]
 fn honest_aggregate_after_rejections_and_aggregate_preconditions() {
     let (ps, res) = dkg3();

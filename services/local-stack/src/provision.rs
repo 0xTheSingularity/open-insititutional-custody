@@ -90,6 +90,12 @@ pub(crate) struct Provisioned {
     /// Admin-quorum-signed enrollment of the assets, wallets, vault, and keys
     /// above; every signer pins exactly this set.
     pub material_enrollment: MaterialEnrollment,
+    /// Admin-quorum-signed verifier builds and chain profiles every signer
+    /// accepts (`oic_signer::SignerTrustConfig`). Absent in installs
+    /// provisioned before it existed: [`trust_config`] signs one with the
+    /// install's development admin keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_config: Option<oic_signer::SignerTrustConfig>,
     /// `dev` for the simulator profile, `testnet` for live testnets.
     /// Absent (and `dev`) in installs provisioned before live profiles.
     #[serde(default = "environment")]
@@ -175,6 +181,19 @@ pub(crate) fn signatures(
         })
         .collect()
 }
+/// The unsigned first signer trust configuration of an install: the linked
+/// adapters' builds, `profiles`, and no expansion delay (the stack enrolls
+/// tokens and users by advancing its signers at once).
+pub(crate) fn genesis_trust(environment_id: &EnvironmentId, profiles: &[oic_adapter_api::ChainProfile]) -> oic_signer::SignerTrustConfig {
+    oic_signer::SignerTrustConfig::genesis(
+        inst(),
+        environment_id.clone(),
+        builds().into_iter().map(|(id, v)| (id, v.into_iter().collect())).collect(),
+        profiles.to_vec(),
+        0,
+    )
+}
+
 pub(crate) fn builds() -> BTreeMap<AdapterId, Vec<Hash32>> {
     BTreeMap::from([
         (
@@ -542,6 +561,8 @@ pub(crate) fn finish(
     policy.administrative_signatures = signatures(admin_keys, policy_hash(&policy)?);
     let mut material_enrollment = material_enrollment(inst(), environment_id.clone(), Epoch(1), &assets, &wallets, [&vault_in(&environment_id)], &keys, &destinations)?;
     material_enrollment.administrative_signatures = signatures(admin_keys, material_enrollment_hash(&material_enrollment)?);
+    let mut trust_config = genesis_trust(&environment_id, &profiles);
+    trust_config.administrative_signatures = signatures(admin_keys, oic_signer::signer_trust_hash(&trust_config)?);
     let p = Provisioned {
         schema_version: 2,
         genesis,
@@ -560,6 +581,7 @@ pub(crate) fn finish(
         profiles,
         policy,
         material_enrollment,
+        trust_config: Some(trust_config),
         environment_id: environment_id.clone(),
         network,
         anchors,

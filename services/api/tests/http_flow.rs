@@ -2345,3 +2345,175 @@ async fn user_without_a_wallet_follows_a_network_key_refresh() {
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(serde_json::from_value::<EnrolledUser>(again).unwrap().key, moved);
 }
+
+/// A signed transfer the broadcaster never received is not superseded by a
+/// cancellation either; a submit retry hands it over, then it cancels.
+#[tokio::test]
+async fn cancellation_waits_until_the_broadcaster_adopted_the_signed_candidate() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sqlite");
+    let first = evm_api(&world, &evm, &path);
+    let _ = signed_evm_intent(&world, c, &first, "http-cancel-adopt").await;
+    let restarted = api(&world, c, Arc::new(EvmSimulatorClient::new(evm.sim.clone())), &path);
+    let app = router(restarted.clone());
+    let cancellation = "/v1/intents/http-cancel-adopt/cancellation";
+    let (status, error) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert!(restarted.store.get(&IntentId::unchecked("http-cancel-adopt")).unwrap().superseded.is_empty());
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-adopt/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+}
+
+#[tokio::test]
+async fn evm_http_cancellation_invalidates_the_signed_transfer() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-tx").await;
+    let cancellation = "/v1/intents/http-cancel-tx/cancellation";
+    assert_eq!(call(&app, "POST", cancellation, "reader", None).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body.clone()).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+    assert_eq!(cancel.built.candidate.candidate_revision, 2);
+    assert_eq!(cancel.built.verified.claims.resources, signed.built.verified.claims.resources, "same sender and nonce");
+    assert!(cancel.built.verified.claims.asset_outflows.is_empty(), "a cancellation moves no asset");
+    assert_eq!(call(&app, "POST", cancellation, "proposer", None).await.1, body, "a repeat returns the waiting cancellation");
+    // The cancel request is recorded at once: the transfer is never broadcast
+    // or replaced again.
+    let family = signed.built.candidate.operation_family_id.clone();
+    assert!(api.broadcaster.record(&family).unwrap().unwrap().cancel_requested_at.is_some());
+    let (status, error) = call(&app, "POST", "/v1/intents/http-cancel-tx/replacement", "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("CONFLICT")), "{error}");
+
+    // The cancellation is a new candidate: fresh exact approval first.
+    let submit = "/v1/intents/http-cancel-tx/submit";
+    let (status, error) = call(&app, "POST", submit, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("APPROVAL_REQUIRED")), "{error}");
+    let grant = serde_json::to_value(world.exact_grant(&cancel.built, 0)).unwrap();
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-tx/approvals", "approver", Some(grant)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", submit, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(sent.issuance.as_ref().unwrap().signed.signed.candidate_revision, 2);
+    let rec = api.broadcaster.record(&family).unwrap().unwrap();
+    assert!(rec.current_is_cancellation());
+    assert_eq!(rec.possibly_issued().len(), 2, "the transfer stays watched until the nonce is used");
+    let outstanding = || world.authority.exposure(&vault_id(), &BudgetKey::Asset { asset_id: c.asset.asset_id.clone() }, 86_400).unwrap();
+    assert_eq!(outstanding(), Amount(123_456), "the transfer stays reserved while it may still land");
+
+    evm.sim.mine_blocks(4).unwrap();
+    let (status, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    let paid = evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(paid, 0, "the payee was not paid");
+    assert_eq!(outstanding(), Amount::ZERO, "the asset reservation is released; only the fee was charged");
+    // Resolved: nothing more is built for the family.
+    let (status, error) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+}
+
+/// A fee replacement awaiting approval was never signed: a cancellation
+/// drops it and replaces the signed transfer, above every revision used.
+#[tokio::test]
+async fn evm_http_cancellation_drops_an_unsigned_replacement() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-bump").await;
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/replacement", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/cancellation", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+    assert_eq!(cancel.built.candidate.candidate_revision, 3);
+    assert_eq!(cancel.superseded.len(), 1, "only the signed transfer is kept");
+    assert_eq!(cancel.superseded[0].built.candidate, signed.built.candidate);
+    let grant = serde_json::to_value(world.exact_grant(&cancel.built, 0)).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/intents/http-cancel-bump/approvals", "approver", Some(grant)).await.0, StatusCode::OK);
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-bump/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    evm.sim.mine_blocks(4).unwrap();
+    let family = signed.built.candidate.operation_family_id.clone();
+    let (_, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0);
+}
+
+/// A waiting cancellation whose evidence became too old for policy can never
+/// be submitted, so a repeat rebuilds it from fresh evidence at a higher
+/// revision, still replacing the signed transfer.
+#[tokio::test]
+async fn evm_http_stale_cancellation_is_rebuilt() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-stale").await;
+    let cancellation = "/v1/intents/http-cancel-stale/cancellation";
+    let (status, first) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    world.clock.advance(3_600);
+    evm.sim.clock().advance(3_600).unwrap();
+    let (status, body) = call(&app, "POST", cancellation, "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cancel: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(cancel.built.decoded.is_cancellation());
+    assert_eq!((cancel.built.candidate.candidate_revision, cancel.superseded.len()), (3, 1));
+    assert_eq!(cancel.superseded[0].built.candidate, signed.built.candidate, "the signed transfer, not the stale cancellation");
+}
+
+/// Cancel after signing moves the record to cancelled, which must not stop
+/// the stronger remedy: a cancellation transaction can still be built for
+/// it, and a cancel while that transaction awaits approval leaves it open.
+#[tokio::test]
+async fn cancel_request_then_cancellation_transaction() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-then-tx").await;
+    let id = IntentId::unchecked("http-cancel-then-tx");
+    let cancel = "/v1/intents/http-cancel-then-tx/cancel";
+    let (status, error) = call(&app, "POST", cancel, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert_eq!(api.store.get(&id).unwrap().dispatch, DispatchState::Cancelled);
+
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-then-tx/cancellation", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tx: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(tx.built.decoded.is_cancellation());
+    assert_eq!((tx.dispatch.clone(), tx.superseded.len()), (DispatchState::Ready, 1));
+    assert_eq!(tx.superseded[0].built.candidate, signed.built.candidate);
+    // A second cancel keeps the waiting cancellation transaction open.
+    let (status, error) = call(&app, "POST", cancel, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert_eq!(api.store.get(&id).unwrap(), tx);
+
+    let grant = serde_json::to_value(world.exact_grant(&tx.built, 0)).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/intents/http-cancel-then-tx/approvals", "approver", Some(grant)).await.0, StatusCode::OK);
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-then-tx/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    evm.sim.mine_blocks(4).unwrap();
+    let family = signed.built.candidate.operation_family_id.clone();
+    let (_, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0, "the payee was not paid");
+}
