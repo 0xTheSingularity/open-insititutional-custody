@@ -186,6 +186,60 @@ impl<S: AuthorityStore> Authority<S> {
         self.view(|state| Ok(state.scheduled_policy.clone()))
     }
 
+    /// Propose the next administrative roster (RFC 0001 §4.2). It must be
+    /// one epoch above the roster in force, name its hash, and carry a quorum
+    /// of the administrators in force and of its own. A narrowing roster, or
+    /// any roster while the active policy sets no delay, goes in force at
+    /// once; a widening one is scheduled for the policy's
+    /// `privilege_expansion_delay_seconds`.
+    pub fn propose_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<PolicyChangeOutcome> {
+        self.check_roster_receipt_key(roster)?;
+        let AuthorityOutput::PolicyChange(outcome) = self.execute(AuthorityCommand::ProposeAdminRoster { roster: roster.clone() })? else { unreachable!() };
+        Ok(outcome)
+    }
+
+    /// Put the scheduled roster in force once its delay has passed. Returns
+    /// the commit sequence, `NotFound` when nothing is scheduled, and
+    /// `PolicyDenied` before `activates_at`. `InvalidRequest` when the
+    /// receipt key this authority reopened with is one of its
+    /// administrators.
+    pub fn activate_scheduled_admin_roster(&self) -> OicResult<u64> {
+        if let Some(scheduled) = self.scheduled_admin_roster()? {
+            self.check_roster_receipt_key(&scheduled.roster)?;
+        }
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::ActivateScheduledAdminRoster)? else { unreachable!() };
+        Ok(sequence)
+    }
+
+    // The authority RPC server refuses to serve under a roster holding the
+    // receipt key, so no such roster goes in force.
+    fn check_roster_receipt_key(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<()> {
+        if roster.admin_keys.iter().any(|(_, k)| *k == self.verifying_key()) {
+            return Err(OicError::invalid_request("administrative and authority signing keys must be separate"));
+        }
+        Ok(())
+    }
+
+    /// Drop the scheduled roster whose hash is `roster_hash` without putting
+    /// it in force. Returns the commit sequence; `NotFound` when no roster
+    /// or another roster is scheduled, which then stays.
+    pub fn discard_scheduled_admin_roster(&self, roster_hash: Hash32) -> OicResult<u64> {
+        let AuthorityOutput::Committed(sequence) = self.execute(AuthorityCommand::DiscardScheduledAdminRoster { roster_hash })? else { unreachable!() };
+        Ok(sequence)
+    }
+
+    /// The administrative roster in force: every administrative signature
+    /// this authority checks counts against it.
+    pub fn admin_roster(&self) -> OicResult<oic_policy_kernel::AdminRoster> {
+        let config = self.config().clone();
+        self.view(move |state| Ok(crate::admin_roster_in_force(&config, state)))
+    }
+
+    /// The widening roster currently waiting out its delay, if any.
+    pub fn scheduled_admin_roster(&self) -> OicResult<Option<crate::ScheduledAdminRoster>> {
+        self.view(|state| Ok(state.scheduled_admin_roster.clone()))
+    }
+
     /// The active policy bundle, if one has been activated.
     pub fn active_policy(&self) -> OicResult<Option<PolicyBundle>> {
         self.view(|state| Ok(state.policy.clone()))

@@ -210,11 +210,8 @@ export interface CredentialSignature {
 /** Ed25519 public key as its 32 bytes (how the API serializes signer keys). */
 export type Ed25519PublicKey = number[];
 
-/** Who signers take administrative acts, D1 receipts and approvals from. */
+/** Who signers take D1 receipts and approvals from; administrators come from the {@link AdminRoster}. */
 export interface SignerGovernance {
-  /** `[credential_id, public key]` pairs; credential ids are unique. */
-  admin_keys: Array<[string, Ed25519PublicKey]>;
-  admin_quorum: number;
   authority_key_id: string;
   authority_pubkey: Ed25519PublicKey;
   approvers: Array<{ credential_id: string; person_id: string; verifying_key: { ed25519: Ed25519PublicKey } | Record<string, unknown>; role: ApprovalRole }>;
@@ -240,6 +237,24 @@ export interface SignerTrustConfig {
   administrative_signatures: CredentialSignature[];
 }
 
+/**
+ * The administrative keys and quorum the D1 authority and every signer hold
+ * (`oic_policy_kernel::AdminRoster`), signed by a quorum of the roster in
+ * force and of its own administrators.
+ */
+export interface AdminRoster {
+  institution_id: string;
+  environment_id: string;
+  roster_epoch: number;
+  /** `admin_roster_hash` of the roster one epoch below; `null` at epoch 1. */
+  previous_roster_hash: Hash32 | null;
+  /** `[credential_id, public key]` pairs; credential ids are unique. */
+  admin_keys: Array<[string, Ed25519PublicKey]>;
+  admin_quorum: number;
+  /** Empty in a proposal body: administrators sign through approvals. */
+  administrative_signatures: CredentialSignature[];
+}
+
 /** Before/after diff of a configuration change. */
 export interface ConfigDiff {
   entries: Array<{ path: string; before: string | null; after: string | null; widens: boolean }>;
@@ -255,8 +270,8 @@ export type ProposalState =
 /** A privileged configuration change (`GET /v1/configuration-proposals/{id}`). */
 export interface ConfigurationProposal {
   proposal_id: string;
-  /** `{ signer_trust: { config } }`, `{ destination }`, `{ policy }`, `{ wallet }`, `{ recovery_ceremony }`, `{ approval_credential }` or `{ asset }`. */
-  change: { signer_trust: { config: SignerTrustConfig } } | Record<string, unknown>;
+  /** `{ signer_trust: { config, min_signatures? } }`, `{ admin_roster: { roster } }`, `{ enrollment: { enrollment, min_signatures } }`, `{ destination: { destination, min_signatures? } }`, `{ policy: { bundle, min_signatures? } }`, `{ wallet }`, `{ recovery_ceremony }`, `{ approval_credential }` or `{ asset }`. */
+  change: { signer_trust: { config: SignerTrustConfig } } | { admin_roster: { roster: AdminRoster } } | Record<string, unknown>;
   /** The 32 bytes administrators sign with Ed25519. */
   signed_hash: Hash32;
   diff: ConfigDiff;
@@ -269,5 +284,12 @@ export interface ConfigurationProposal {
 /** `GET /v1/signer-trust`: the configuration in force and the proposals not yet in force. */
 export interface SignerTrustStatus {
   current: SignerTrustConfig;
+  pending: ConfigurationProposal[];
+}
+
+/** `GET /v1/admin-roster`: the roster in force, the one the authority holds scheduled, and the proposals not yet in force. */
+export interface AdminRosterStatus {
+  current: AdminRoster;
+  scheduled: { roster: AdminRoster; roster_hash: Hash32; scheduled_at: number; activates_at: number; commit_sequence: number } | null;
   pending: ConfigurationProposal[];
 }

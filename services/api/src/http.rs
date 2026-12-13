@@ -155,6 +155,9 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/assets/proposals", post(propose_asset::<S>))
         .route("/v1/material-enrollment", get(material_enrollment::<S>))
         .route("/v1/material-enrollment/proposals", post(propose_enrollment_resign::<S>))
+        .route("/v1/signer-trust/resign", post(propose_signer_trust_resign::<S>))
+        .route("/v1/policies/resign", post(propose_policy_resign::<S>))
+        .route("/v1/destinations/resign", post(propose_destination_resign::<S>))
         .route("/v1/events", get(events::<S>))
         .route("/v1/export", get(export::<S>))
         .route("/v1/vaults", post(create_vault::<S>))
@@ -168,6 +171,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
         .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
+        .route("/v1/admin-roster", get(admin_roster::<S>))
+        .route("/v1/admin-roster/proposals", get(admin_roster_proposals::<S>).post(propose_admin_roster::<S>))
         .route("/v1/signer-trust", get(signer_trust::<S>))
         .route("/v1/signer-trust/proposals", get(signer_trust_proposals::<S>).post(propose_signer_trust::<S>))
         .route("/v1/api-credentials", get(api_credentials::<S>))
@@ -305,6 +310,11 @@ async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>
 async fn propose_enrollment_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "enrollment re-signing", |a, p, r| a.propose_enrollment_resign(p, r)).await
 }
+/// `POST /v1/signer-trust/resign` (administer on every vault): collect more
+/// signatures on the signer trust configuration in force.
+async fn propose_signer_trust_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "signer trust re-signing", |a, p, r| a.propose_signer_trust_resign(p, r)).await
+}
 /// `GET /v1/material-enrollment` (administer on every vault): the newest signed enrollment.
 async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<MaterialEnrollment>, HttpError> {
     let p = principal(&api, &headers).await?;
@@ -328,6 +338,16 @@ async fn propose_approver_retirement<S: AuthorityStore + 'static>(
 ) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "retirement", |a, p, r| a.propose_approver_retirement(p, r)).await
 }
+/// `POST /v1/destinations/resign` (administer on every vault): collect more
+/// administrator signatures on an enrolled destination version.
+async fn propose_destination_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "destination re-signing", |a, p, r| a.propose_destination_resign(p, r)).await
+}
+/// `POST /v1/policies/resign` (administer on every vault): collect more
+/// administrator signatures on the active policy.
+async fn propose_policy_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "policy re-signing", |a, p, r| a.propose_policy_resign(p, r)).await
+}
 /// `POST /v1/policies/proposals` (administer on every vault).
 async fn propose_policy<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
@@ -343,6 +363,26 @@ async fn propose_recovery<S: AuthorityStore + 'static>(
     body: JsonBody,
 ) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Recover, "recovery ceremony", |a, p, c| a.propose_recovery_ceremony(p, c)).await
+}
+/// `GET /v1/admin-roster` (read on every vault): the admin roster in force,
+/// the authority's scheduled one and the pending proposals.
+async fn admin_roster<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<AdminRosterStatus>, HttpError> {
+    let p = principal(&api, &headers).await?;
+    blocking(move || api.admin_roster(&p)).await
+}
+/// `GET /v1/admin-roster/proposals` (read on every vault): every roster proposal.
+async fn admin_roster_proposals<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
+    let p = principal(&api, &headers).await?;
+    blocking(move || api.admin_roster_proposals(&p)).await
+}
+/// `POST /v1/admin-roster/proposals` (administer on every vault): propose the
+/// next admin roster, unsigned.
+async fn propose_admin_roster<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "admin roster", |a, p, r| a.propose_admin_roster(p, r)).await
 }
 /// `GET /v1/signer-trust` (read on every vault): the signer trust
 /// configuration in force and its pending proposals.

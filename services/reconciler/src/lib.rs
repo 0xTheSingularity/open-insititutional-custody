@@ -1387,9 +1387,11 @@ impl Reconciler {
             return Err(OicError::scope("journal correction scope or explanation"));
         }
         let hash = correction.hash()?;
+        // The admin roster in force, not the provisioned genesis roster.
+        let roster = authority.admin_roster()?;
         let mut approved = std::collections::BTreeSet::new();
         for signature in signatures {
-            let key = config
+            let key = roster
                 .admin_keys
                 .iter()
                 .find(|(id, _)| id == &signature.credential_id)
@@ -1397,7 +1399,7 @@ impl Reconciler {
             verify_signature(&key.1, hash, &signature.signature)?;
             approved.insert(signature.credential_id.clone());
         }
-        if approved.len() < config.admin_quorum as usize || approved.is_empty() {
+        if approved.len() < roster.admin_quorum as usize || approved.is_empty() {
             return Err(OicError::invalid_signature(
                 "journal correction needs the administrative quorum",
             ));

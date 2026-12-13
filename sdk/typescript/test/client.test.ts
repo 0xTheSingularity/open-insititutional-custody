@@ -80,7 +80,7 @@ test("plain-http remote origins, dot-only ids and stalled polls are refused", as
   assert.ok(Date.now() - started < 2_000, "the deadline aborts the pending refresh");
 });
 
-test("signer trust and configuration proposal methods hit their documented routes", async () => {
+test("signer trust, admin roster and configuration proposal methods hit their documented routes", async () => {
   const { calls, client } = recorder();
   const config = { config_epoch: 2, administrative_signatures: [] } as never;
   await client.getSignerTrust();
@@ -89,6 +89,14 @@ test("signer trust and configuration proposal methods hit their documented route
   await client.getConfigurationProposal("cfg-1");
   await client.approveConfigurationProposal("cfg-1", { credential_id: "admin-1", signature: { scheme: "ed25519_pure", bytes: "0x00" } });
   await client.activateConfigurationProposal("cfg/1");
+  await client.getAdminRoster();
+  await client.listAdminRosterProposals();
+  await client.proposeAdminRoster({ roster_epoch: 2, administrative_signatures: [] } as never);
+  await client.proposeEnrollmentResign(3);
+  await client.proposeSignerTrustResign(3);
+  await client.proposePolicyResign(3);
+  await client.proposeDestinationResign("dest-1", 3);
+  await client.proposeDestinationResign("dest-1", 3, 1);
   assert.deepEqual(calls.map((c) => `${c.init.method} ${c.url}`), [
     "GET https://api.test/v1/signer-trust",
     "GET https://api.test/v1/signer-trust/proposals",
@@ -96,7 +104,21 @@ test("signer trust and configuration proposal methods hit their documented route
     "GET https://api.test/v1/configuration-proposals/cfg-1",
     "POST https://api.test/v1/configuration-proposals/cfg-1/approvals",
     "POST https://api.test/v1/configuration-proposals/cfg%2F1/activate",
+    "GET https://api.test/v1/admin-roster",
+    "GET https://api.test/v1/admin-roster/proposals",
+    "POST https://api.test/v1/admin-roster/proposals",
+    "POST https://api.test/v1/material-enrollment/proposals",
+    "POST https://api.test/v1/signer-trust/resign",
+    "POST https://api.test/v1/policies/resign",
+    "POST https://api.test/v1/destinations/resign",
+    "POST https://api.test/v1/destinations/resign",
   ]);
+  assert.deepEqual(JSON.parse(calls[8].init.body as string), { roster_epoch: 2, administrative_signatures: [] });
+  assert.deepEqual(JSON.parse(calls[9].init.body as string), { min_signatures: 3 });
+  assert.deepEqual(JSON.parse(calls[10].init.body as string), { min_signatures: 3 });
+  assert.deepEqual(JSON.parse(calls[11].init.body as string), { min_signatures: 3 });
+  assert.deepEqual(JSON.parse(calls[12].init.body as string), { destination_id: "dest-1", min_signatures: 3 });
+  assert.deepEqual(JSON.parse(calls[13].init.body as string), { destination_id: "dest-1", min_signatures: 3, version: 1 });
   assert.deepEqual(JSON.parse(calls[2].init.body as string), { config_epoch: 2, administrative_signatures: [] });
   assert.equal(JSON.parse(calls[4].init.body as string).credential_id, "admin-1");
 });

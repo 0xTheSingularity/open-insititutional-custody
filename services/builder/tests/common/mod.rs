@@ -131,13 +131,12 @@ impl World {
         builds.insert(AdapterId::unchecked("evm"), std::collections::BTreeSet::from([oic_adapter_evm::verifier_build_hash()]));
         builds.insert(AdapterId::unchecked("solana"), std::collections::BTreeSet::from([oic_adapter_solana::verifier_build_hash()]));
         let governance = SignerGovernance {
-            admin_keys: self.admin_keys(),
-            admin_quorum: 2,
             authority_key_id: authority_key_id(),
             authority_pubkey: self.authority_sk.verifying_key(),
             approvers: self.approver_credentials(),
         };
         TrustRoots {
+            admin_roster: oic_signer::sign_admin_roster(oic_signer::admin_roster(inst(), env_id(), self.admin_keys(), 2), &self.admins).unwrap(),
             trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), governance, builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,

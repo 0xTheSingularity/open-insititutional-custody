@@ -268,3 +268,34 @@ pub fn material_enrollment_diff(before: &MaterialEnrollment, after: &MaterialEnr
     }
     ConfigDiff::from_entries(out)
 }
+
+/// Diff a proposed administrative roster against the one in force.
+///
+/// Keys are matched by credential id: a new credential or a changed key
+/// widens (someone gains administrative authority), a removed credential
+/// narrows. A lower `admin_quorum` widens, a higher one narrows. Epochs, the
+/// predecessor hash and signatures are not compared.
+pub fn admin_roster_diff(before: &oic_policy_kernel::AdminRoster, after: &oic_policy_kernel::AdminRoster) -> ConfigDiff {
+    let hex = |k: &ed25519_dalek::VerifyingKey| k.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut out = Vec::new();
+    for (id, a) in &after.admin_keys {
+        let path = format!("admin_keys[{id}]");
+        match before.admin_keys.iter().find(|(b, _)| b == id) {
+            None => out.push(DiffEntry { path, before: None, after: Some(hex(a)), widens: true }),
+            Some((_, b)) if b != a => out.push(DiffEntry { path, before: Some(hex(b)), after: Some(hex(a)), widens: true }),
+            Some(_) => {}
+        }
+    }
+    for (id, b) in before.admin_keys.iter().filter(|(id, _)| !after.admin_keys.iter().any(|(a, _)| a == id)) {
+        out.push(DiffEntry { path: format!("admin_keys[{id}]"), before: Some(hex(b)), after: None, widens: false });
+    }
+    if before.admin_quorum != after.admin_quorum {
+        out.push(DiffEntry {
+            path: "admin_quorum".into(),
+            before: Some(before.admin_quorum.to_string()),
+            after: Some(after.admin_quorum.to_string()),
+            widens: after.admin_quorum < before.admin_quorum,
+        });
+    }
+    ConfigDiff::from_entries(out)
+}

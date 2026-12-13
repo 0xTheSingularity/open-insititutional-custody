@@ -128,6 +128,15 @@ pub fn registry_enrollment(r: &oic_replicated_authority::Registry) -> MaterialEn
     e
 }
 
+/// The first administrative roster over `admin_keys`, quorum 2, signed by
+/// the same admins as [`admin_signatures`].
+#[allow(dead_code)]
+pub fn registry_admin_roster(r: &oic_replicated_authority::Registry, admin_keys: Vec<(CredentialId, ed25519_dalek::VerifyingKey)>) -> oic_signer::AdminRoster {
+    let mut roster = oic_signer::admin_roster(r.vaults[0].institution_id.clone(), r.vaults[0].environment_id.clone(), admin_keys, 2);
+    roster.administrative_signatures = admin_signatures(oic_signer::admin_roster_hash(&roster).unwrap());
+    roster
+}
+
 /// Admin-quorum signer trust configuration under `governance`, accepting
 /// each adapter's own verifier build and `profile`, with no expansion delay.
 #[allow(dead_code)]

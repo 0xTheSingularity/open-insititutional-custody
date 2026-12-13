@@ -44,10 +44,12 @@
 mod approvals;
 mod hashing;
 mod mainnet;
+mod roster;
 
 pub use approvals::*;
 pub use hashing::*;
 pub use mainnet::*;
+pub use roster::*;
 
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};

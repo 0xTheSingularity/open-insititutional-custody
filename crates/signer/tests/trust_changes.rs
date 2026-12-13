@@ -15,6 +15,7 @@ use oic_adapter_api::ChainAdapter;
 use oic_authorization_state::ChangeDirection;
 use oic_domain_types::*;
 use oic_one_time_state_ledger::InMemoryLedger;
+use oic_policy_kernel::AdminRoster;
 use oic_signer::*;
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ fn widening_trust_change_waits_for_the_delay_and_narrowing_applies_at_once() {
     let mut narrower = s.trust_config().successor().unwrap();
     narrower.accepted_verifier_builds.remove(&AdapterId::unchecked("evm"));
     let narrower = sign(&d.c.world, narrower);
-    let out = s.propose_trust_change(TrustChange::SignerTrust(narrower.clone()), t0).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(narrower.clone())), t0).unwrap();
     assert_eq!(out.diff.direction, ChangeDirection::Narrowing);
     assert_eq!(out.state, TrustChangeState::Active { at: t0 });
     assert_eq!(s.trust_config(), narrower);
@@ -78,14 +79,14 @@ fn widening_trust_change_waits_for_the_delay_and_narrowing_applies_at_once() {
     let mut wider = narrower.successor().unwrap();
     wider.accepted_verifier_builds.insert(AdapterId::unchecked("evm"), [oic_adapter_evm::verifier_build_hash()].into());
     let wider = sign(&d.c.world, wider);
-    let out = s.propose_trust_change(TrustChange::SignerTrust(wider.clone()), t0).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(wider.clone())), t0).unwrap();
     assert_eq!(out.diff.direction, ChangeDirection::Widening);
     assert_eq!(out.diff.entries.len(), 1);
     assert!(out.diff.entries[0].path.starts_with("accepted_verifier_builds[evm]"), "{}", out.diff.entries[0].path);
     let due = UnixSeconds(t0.0 + DELAY);
     assert_eq!(out.state, TrustChangeState::Scheduled { activates_at: due });
     let later = UnixSeconds(t0.0 + 10);
-    assert_eq!(s.propose_trust_change(TrustChange::SignerTrust(wider.clone()), later).unwrap().state, out.state, "a repeat keeps the first activation time");
+    assert_eq!(s.propose_trust_change(TrustChange::SignerTrust(Box::new(wider.clone())), later).unwrap().state, out.state, "a repeat keeps the first activation time");
     assert_eq!(s.scheduled_trust_changes().len(), 1);
     assert_eq!(s.trust_config(), narrower, "still the narrow configuration");
     assert_eq!(code(s.verify_envelope(&d.env, &d.c.setup.m, now())), ErrorCode::UnsupportedCapability);
@@ -132,21 +133,21 @@ fn trust_changes_are_ordered_admin_quorum_transactions_and_a_restart_cannot_skip
     next.chain_profiles.push(sol_profile());
 
     let one_admin = sign_signer_trust_config(next.clone(), &d.c.world.admins[..1]).unwrap();
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(one_admin), now())), ErrorCode::InvalidSignature);
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(Box::new(one_admin)), now())), ErrorCode::InvalidSignature);
     let mut foreign = next.clone();
     foreign.institution_id = InstitutionId::unchecked("other");
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(sign(&d.c.world, foreign)), now())), ErrorCode::InvalidRequest);
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(&d.c.world, foreign))), now())), ErrorCode::InvalidRequest);
     let mut skipped = next.clone();
     skipped.config_epoch = Epoch(3);
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(sign(&d.c.world, skipped)), now())), ErrorCode::Conflict);
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(&d.c.world, skipped))), now())), ErrorCode::Conflict);
     let mut forked = next.clone();
     forked.previous_config_hash = Some(Hash32([7; 32]));
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(sign(&d.c.world, forked)), now())), ErrorCode::Conflict);
+    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(&d.c.world, forked))), now())), ErrorCode::Conflict);
     assert!(s.scheduled_trust_changes().is_empty());
     assert_eq!(s.trust_config(), genesis);
 
     let next = sign(&d.c.world, next);
-    let out = s.propose_trust_change(TrustChange::SignerTrust(next.clone()), now()).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(next.clone())), now()).unwrap();
     assert!(matches!(out.state, TrustChangeState::Scheduled { .. }), "a new chain profile widens");
     assert_eq!(out.diff.entries[0].path, "chain_profiles[solana-devnet-v1]");
 
@@ -295,7 +296,7 @@ fn restart_keeps_a_scheduled_change_and_its_activation_time() {
     wider.chain_profiles.push(sol_profile());
     let wider = sign(&d.c.world, wider);
     let due = UnixSeconds(t0.0 + DELAY);
-    let out = first.propose_trust_change(TrustChange::SignerTrust(wider.clone()), t0).unwrap();
+    let out = first.propose_trust_change(TrustChange::SignerTrust(Box::new(wider.clone())), t0).unwrap();
     assert_eq!(out.state, TrustChangeState::Scheduled { activates_at: due });
     drop(first);
 
@@ -303,7 +304,7 @@ fn restart_keeps_a_scheduled_change_and_its_activation_time() {
     let second = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
     assert_eq!(second.scheduled_trust_changes(), vec![out.clone()], "same change, diff and activation time");
     assert_eq!(
-        second.propose_trust_change(TrustChange::SignerTrust(wider.clone()), later).unwrap().state,
+        second.propose_trust_change(TrustChange::SignerTrust(Box::new(wider.clone())), later).unwrap().state,
         out.state,
         "proposing it again after the restart does not restart the delay"
     );
@@ -338,7 +339,7 @@ fn restart_keeps_a_scheduled_change_and_its_activation_time() {
     injected.outcome.epoch = wider2.config_epoch;
     injected.outcome.hash = signer_trust_hash(&wider2).unwrap();
     injected.outcome.state = TrustChangeState::Scheduled { activates_at: t0 };
-    injected.change = TrustChange::SignerTrust(wider2);
+    injected.change = TrustChange::SignerTrust(Box::new(wider2));
     store.store(&[injected]).unwrap();
     let fourth = reopen_with_store(&d, TrustRoots { trust_config: wider.clone(), ..d.roots.clone() }, Arc::new(FileTrustChangeStore::new(&path))).unwrap();
     assert!(fourth.scheduled_trust_changes().is_empty(), "an unscheduled stored change is dropped");
@@ -365,46 +366,53 @@ fn governance_changes_are_quorum_signed_by_the_admins_in_force_and_delay_widenin
         verifying_key: ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().into(),
         role: ApprovalRole::TreasuryApprover,
     });
-    let out = s.propose_trust_change(TrustChange::SignerTrust(sign(w, approver)), t0).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(w, approver))), t0).unwrap();
     assert_eq!(out.diff.direction, ChangeDirection::Widening);
     assert_eq!(out.diff.entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["governance.approvers[new-approver]"]);
     assert_eq!(out.state, TrustChangeState::Scheduled { activates_at: UnixSeconds(t0.0 + DELAY) });
 
-    // Removing admin-1, who signed the enrollment in force, would leave it
-    // one signature short: refused until admins 2 and 3 sign a newer one.
-    let without_first = |c: &SignerTrustConfig| {
-        let mut next = c.successor().unwrap();
-        next.governance.admin_keys.remove(0);
-        sign_signer_trust_config(next, &w.admins[1..3]).unwrap()
+    // Removing admin-1 from the roster, who signed the enrollment in force,
+    // would leave it one signature short: refused until admins 2 and 3
+    // sign a newer one.
+    let roster = |r: &AdminRoster, f: &dyn Fn(&mut AdminRoster), by: &[(CredentialId, ed25519_dalek::SigningKey)]| {
+        let mut next = r.successor().unwrap();
+        f(&mut next);
+        TrustChange::AdminRoster(Box::new(oic_policy_kernel::sign_admin_roster(next, by).unwrap()))
     };
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(without_first(&s.trust_config())), t0)), ErrorCode::InvalidSignature);
+    let drop_first = |r: &mut AdminRoster| {
+        r.admin_keys.remove(0);
+    };
+    assert_eq!(code(s.propose_trust_change(roster(&s.admin_roster(), &drop_first, &w.admins[1..3]), t0)), ErrorCode::InvalidSignature);
     let mut enrollment = s.material_enrollment().unwrap();
     enrollment.enrollment_epoch = Epoch(2);
     enrollment = oic_policy_kernel::sign_material_enrollment(enrollment, &w.admins[1..3]).unwrap();
     assert!(matches!(s.propose_trust_change(TrustChange::MaterialEnrollment(enrollment), t0).unwrap().state, TrustChangeState::Active { .. }));
 
-    let removed = without_first(&s.trust_config());
-    let out = s.propose_trust_change(TrustChange::SignerTrust(removed.clone()), t0).unwrap();
-    assert_eq!(out.diff.direction, ChangeDirection::Narrowing);
-    assert_eq!(out.state, TrustChangeState::Active { at: t0 }, "narrowing applies at once and replaces the scheduled approver");
-    assert!(s.scheduled_trust_changes().is_empty());
-    assert_eq!(s.trust_config().governance.admin_keys.len(), 2);
+    let out = s.propose_trust_change(roster(&s.admin_roster(), &drop_first, &w.admins[1..3]), t0).unwrap();
+    assert_eq!((out.kind, out.diff.direction), (TrustChangeKind::AdminRoster, ChangeDirection::Narrowing));
+    assert_eq!(out.diff.entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["admin_keys[admin-1]"]);
+    assert_eq!(out.state, TrustChangeState::Active { at: t0 }, "narrowing applies at once");
+    assert_eq!(s.admin_roster().admin_keys.len(), 2);
+    assert_eq!(s.scheduled_trust_changes().len(), 1, "the scheduled approver is another kind and stays");
 
-    // admin-1 left: with admin-2 it is no longer a quorum of the admins in force.
-    let mut next = removed.successor().unwrap();
-    next.governance.admin_quorum = 1;
-    let mut by_removed = sign_signer_trust_config(next.clone(), &w.admins[..2]).unwrap();
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(by_removed.clone()), t0)), ErrorCode::InvalidSignature);
-    by_removed = sign_signer_trust_config(next, &w.admins[1..3]).unwrap();
-    let out = s.propose_trust_change(TrustChange::SignerTrust(by_removed), t0).unwrap();
+    // admin-1 left: with admin-2 it is no longer a quorum of the admins in
+    // force, for the next roster and for every other administrative object.
+    let lower = |r: &mut AdminRoster| r.admin_quorum = 1;
+    assert_eq!(code(s.propose_trust_change(roster(&s.admin_roster(), &lower, &w.admins[..2]), t0)), ErrorCode::InvalidSignature);
+    let mut by_removed = s.trust_config().successor().unwrap();
+    by_removed.chain_profiles.clear();
+    assert_eq!(
+        code(s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign_signer_trust_config(by_removed, &w.admins[..2]).unwrap())), t0)),
+        ErrorCode::InvalidSignature
+    );
+    let out = s.propose_trust_change(roster(&s.admin_roster(), &lower, &w.admins[1..3]), t0).unwrap();
     assert_eq!(out.diff.direction, ChangeDirection::Widening, "a lower quorum widens");
     assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
 
     // A new key under a kept credential id could never collect both the
     // predecessor's and its own quorum: refused, rotate under a new id.
-    let mut rotated = s.trust_config().successor().unwrap();
-    rotated.governance.admin_keys[0].1 = ed25519_dalek::SigningKey::from_bytes(&[78; 32]).verifying_key();
-    assert_eq!(code(s.propose_trust_change(TrustChange::SignerTrust(sign_signer_trust_config(rotated, &w.admins[1..3]).unwrap()), t0)), ErrorCode::InvalidRequest);
+    let rotate = |r: &mut AdminRoster| r.admin_keys[0].1 = ed25519_dalek::SigningKey::from_bytes(&[78; 32]).verifying_key();
+    assert_eq!(code(s.propose_trust_change(roster(&s.admin_roster(), &rotate, &w.admins[1..3]), t0)), ErrorCode::InvalidRequest);
 }
 
 /// The governance diff: new or changed admin keys, approvers and authority
@@ -421,18 +429,28 @@ fn governance_diff_classifies_widening_and_narrowing() {
         d.direction == ChangeDirection::Widening
     };
     let other = ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key();
-    assert!(widens(&|g| g.admin_keys.push((CredentialId::unchecked("admin-new"), other))));
-    assert!(widens(&|g| g.admin_keys[0].1 = other));
-    assert!(!widens(&|g| {
-        g.admin_keys.pop();
-    }));
-    assert!(widens(&|g| g.admin_quorum = 1));
-    assert!(!widens(&|g| g.admin_quorum = 3));
     assert!(widens(&|g| g.authority_pubkey = other));
     assert!(widens(&|g| g.authority_key_id = KeyId::unchecked("authority-key-2")));
     assert!(!before.governance.approvers.is_empty());
     assert!(!widens(&|g| g.approvers.clear()));
     assert!(widens(&|g| g.approvers[0].role = ApprovalRole::SecurityApprover));
+
+    // The roster diff: a new or changed admin key and a lower quorum widen.
+    let r = world.admin_roster();
+    let roster_widens = |f: &dyn Fn(&mut AdminRoster)| {
+        let mut after = r.successor().unwrap();
+        f(&mut after);
+        let d = oic_authorization_state::admin_roster_diff(&r, &after);
+        assert!(!d.entries.is_empty());
+        d.direction == ChangeDirection::Widening
+    };
+    assert!(roster_widens(&|r| r.admin_keys.push((CredentialId::unchecked("admin-new"), other))));
+    assert!(roster_widens(&|r| r.admin_keys[0].1 = other));
+    assert!(!roster_widens(&|r| {
+        r.admin_keys.pop();
+    }));
+    assert!(roster_widens(&|r| r.admin_quorum = 1));
+    assert!(!roster_widens(&|r| r.admin_quorum = 3));
 }
 
 /// Every diff entry administrators approve is readable: ids, hex keys and
@@ -444,9 +462,6 @@ fn every_signer_trust_diff_entry_is_readable() {
     let mut after = before.successor().unwrap();
     let other = ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key();
     let g = &mut after.governance;
-    g.admin_keys.push((CredentialId::unchecked("admin-new"), other));
-    g.admin_keys.remove(0);
-    g.admin_quorum = 1;
     g.authority_pubkey = other;
     g.authority_key_id = KeyId::unchecked("authority-key-2");
     g.approvers[0].role = ApprovalRole::SecurityApprover;
@@ -480,7 +495,6 @@ fn every_signer_trust_diff_entry_is_readable() {
     }
     let hex = |k: &ed25519_dalek::VerifyingKey| k.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
     let entry = |path: &str| diff.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no {path} in {diff:?}"));
-    assert_eq!(entry("governance.admin_keys[admin-new]").after, Some(hex(&other)));
     assert_eq!(entry("governance.authority_pubkey").after, Some(hex(&other)));
     assert_eq!(entry("governance.authority_key_id").after.as_deref(), Some("authority-key-2"));
     assert_eq!(
@@ -520,7 +534,7 @@ fn repeating_a_scheduled_change_retries_a_failed_store_write() {
     let s = reopen_with_store(&d, d.roots.clone(), store.clone()).unwrap();
     let mut wider = s.trust_config().successor().unwrap();
     wider.chain_profiles.push(sol_profile());
-    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let wider = TrustChange::SignerTrust(Box::new(sign(&d.c.world, wider)));
     store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(code(s.propose_trust_change(wider.clone(), now()).map(|_| ())), ErrorCode::Internal);
     assert!(store.load().unwrap().is_empty());
@@ -542,7 +556,7 @@ fn discard_drops_only_the_named_scheduled_change() {
     let mut wider = held.successor().unwrap();
     wider.privilege_expansion_delay_seconds = DELAY - 1;
     let wider = sign(&d.c.world, wider);
-    let out = s.propose_trust_change(TrustChange::SignerTrust(wider), t0).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(wider)), t0).unwrap();
     assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
     assert!(!s.discard_scheduled_trust_change(out.kind, Hash32([0; 32]), "another hash").unwrap());
     assert_eq!(s.scheduled_trust_changes().len(), 1);
@@ -564,7 +578,7 @@ fn discard_retries_a_failed_store_write() {
     let s = reopen_with_store(&d, d.roots.clone(), store.clone()).unwrap();
     let mut wider = s.trust_config().successor().unwrap();
     wider.chain_profiles.push(sol_profile());
-    let out = s.propose_trust_change(TrustChange::SignerTrust(sign(&d.c.world, wider)), now()).unwrap();
+    let out = s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(&d.c.world, wider))), now()).unwrap();
     assert_eq!(store.load().unwrap().len(), 1);
     store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(code(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected")), ErrorCode::Internal);
@@ -588,7 +602,7 @@ fn discard_survives_a_restored_store_file() {
     let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
     let mut wider = s.trust_config().successor().unwrap();
     wider.chain_profiles.push(sol_profile());
-    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let wider = TrustChange::SignerTrust(Box::new(sign(&d.c.world, wider)));
     let out = s.propose_trust_change(wider.clone(), t0).unwrap();
     let copy = std::fs::read(&path).unwrap();
     assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
@@ -618,7 +632,7 @@ fn rescheduling_in_the_same_second_as_a_discard_survives_a_restart() {
     let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
     let mut wider = s.trust_config().successor().unwrap();
     wider.chain_profiles.push(sol_profile());
-    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let wider = TrustChange::SignerTrust(Box::new(sign(&d.c.world, wider)));
     let out = s.propose_trust_change(wider.clone(), t0).unwrap();
     assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
     let again = s.propose_trust_change(wider.clone(), t0).unwrap();
@@ -653,7 +667,7 @@ fn activation_failure_keeps_the_change_scheduled() {
     let mut wider = held.successor().unwrap();
     wider.chain_profiles.push(sol_profile());
     let t0 = now();
-    s.propose_trust_change(TrustChange::SignerTrust(sign(&c.world, wider.clone())), t0).unwrap();
+    s.propose_trust_change(TrustChange::SignerTrust(Box::new(sign(&c.world, wider.clone()))), t0).unwrap();
     let due = UnixSeconds(t0.0 + DELAY);
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(code(s.activate_due_trust_changes(due)), ErrorCode::Internal);

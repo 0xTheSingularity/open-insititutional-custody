@@ -288,7 +288,8 @@ fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdmi
         ));
     }
     let hash = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence).hash()?;
-    s.api.unfreeze(p, scope, keys.quorum_sign(&hash)?)
+    let roster = s.api.coordinator.authority().admin_roster()?;
+    s.api.unfreeze(p, scope, keys.roster_sign(&roster, &hash)?)
 }
 
 /// `POST /local/v1/vaults/{id}/freeze` with `{"reason":...}` (recover on the vault).

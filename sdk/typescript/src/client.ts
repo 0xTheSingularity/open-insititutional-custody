@@ -32,6 +32,8 @@ import {
   type Balances,
   type ChainWallet,
   type ConfigurationProposal,
+  type AdminRoster,
+  type AdminRosterStatus,
   type CredentialSignature,
   type Intent,
   type IntentRecord,
@@ -292,6 +294,68 @@ export class OicClient {
    */
   async proposeSignerTrust(config: SignerTrustConfig): Promise<ConfigurationProposal> {
     return this.request("POST", "/v1/signer-trust/proposals", config);
+  }
+
+  /** `GET /v1/admin-roster` (read on every vault): the admin roster in force, any scheduled roster, and pending proposals. */
+  async getAdminRoster(): Promise<AdminRosterStatus> {
+    return this.request("GET", "/v1/admin-roster");
+  }
+
+  /** `GET /v1/admin-roster/proposals` (read on every vault): every admin roster proposal, oldest first. */
+  async listAdminRosterProposals(): Promise<ConfigurationProposal[]> {
+    return this.request("GET", "/v1/admin-roster/proposals");
+  }
+
+  /**
+   * `POST /v1/admin-roster/proposals` (administer on every vault): propose the
+   * next admin roster, unsigned, one epoch above the one in force and naming
+   * its hash. Adding an administrator or lowering the quorum widens and waits
+   * for the policy's delay; removing one or raising the quorum narrows and
+   * applies at quorum.
+   */
+  async proposeAdminRoster(roster: AdminRoster): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/admin-roster/proposals", roster);
+  }
+
+  /**
+   * `POST /v1/material-enrollment/proposals` (administer on every vault):
+   * re-sign the material enrollment in force one epoch up, pending until
+   * `minSignatures` administrators signed, so a higher roster quorum can follow.
+   */
+  async proposeEnrollmentResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/material-enrollment/proposals", { min_signatures: minSignatures });
+  }
+
+  /**
+   * `POST /v1/signer-trust/resign` (administer on every vault): re-sign the
+   * signer trust configuration in force one epoch up, pending until
+   * `minSignatures` administrators signed. Do this,
+   * {@link proposeEnrollmentResign} and {@link proposePolicyResign} before
+   * raising the roster's quorum.
+   */
+  async proposeSignerTrustResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/signer-trust/resign", { min_signatures: minSignatures });
+  }
+
+  /**
+   * `POST /v1/policies/resign` (administer on every vault): re-sign the
+   * active policy one epoch up, pending until `minSignatures` administrators
+   * signed. Do this before raising the roster's quorum or removing an
+   * administrator who signed the active policy.
+   */
+  async proposePolicyResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/policies/resign", { min_signatures: minSignatures });
+  }
+
+  /**
+   * `POST /v1/destinations/resign` (administer on every vault): re-sign
+   * enrolled `version` of `destinationId` (the newest enrolled one when
+   * omitted) unchanged, pending until `minSignatures` administrators signed.
+   * Do this for every enrolled version before raising the roster's quorum
+   * or removing an administrator who signed the destination.
+   */
+  async proposeDestinationResign(destinationId: string, minSignatures: number, version?: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/destinations/resign", { destination_id: destinationId, min_signatures: minSignatures, ...(version === undefined ? {} : { version }) });
   }
 }
 

@@ -497,6 +497,11 @@ fn authority_event_mapping_covers_every_variant() {
             "authority.check_recorded",
             vec!["intent"],
         ),
+        (
+            AuthorityEvent::AdminRosterScheduled { roster_epoch: Epoch(2), roster_hash: Hash32([7; 32]), activates_at: UnixSeconds(9), commit_sequence: 8 },
+            "authority.admin_roster_scheduled",
+            vec!["admin_roster"],
+        ),
     ];
     for (ev, action, keys) in cases {
         let unknown = authority_event_entry(&ev, None).unwrap();
