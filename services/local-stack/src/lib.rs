@@ -1053,6 +1053,15 @@ impl SignerEndpoint for ReleaseFault {
     ) -> OicResult<ProtocolStep> {
         self.inner.open_session(e, m, n)
     }
+    // Multi-input Bitcoin spends open one session per input.
+    fn open_payload_sessions(
+        &self,
+        e: &AuthorizationEnvelope,
+        m: &SigningMaterials,
+        n: UnixSeconds,
+    ) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        self.inner.open_payload_sessions(e, m, n)
+    }
     fn receive(&self, s: &SigningSessionId, m: &PeerMessage) -> OicResult<ProtocolStep> {
         self.inner.receive(s, m)
     }
