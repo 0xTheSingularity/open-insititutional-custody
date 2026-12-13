@@ -2350,3 +2350,42 @@ async fn evm_http_stale_cancellation_is_rebuilt() {
     assert_eq!((cancel.built.candidate.candidate_revision, cancel.superseded.len()), (3, 1));
     assert_eq!(cancel.superseded[0].built.candidate, signed.built.candidate, "the signed transfer, not the stale cancellation");
 }
+
+/// Cancel after signing moves the record to cancelled, which must not stop
+/// the stronger remedy: a cancellation transaction can still be built for
+/// it, and a cancel while that transaction awaits approval leaves it open.
+#[tokio::test]
+async fn cancel_request_then_cancellation_transaction() {
+    let world = World::new();
+    let evm = evm_chain(&world);
+    let c = &evm.chain;
+    let dir = tempfile::tempdir().unwrap();
+    let api = evm_api(&world, &evm, &dir.path().join("api.sqlite"));
+    let (app, signed) = signed_evm_intent(&world, c, &api, "http-cancel-then-tx").await;
+    let id = IntentId::unchecked("http-cancel-then-tx");
+    let cancel = "/v1/intents/http-cancel-then-tx/cancel";
+    let (status, error) = call(&app, "POST", cancel, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert_eq!(api.store.get(&id).unwrap().dispatch, DispatchState::Cancelled);
+
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-then-tx/cancellation", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tx: IntentRecord = serde_json::from_value(body).unwrap();
+    assert!(tx.built.decoded.is_cancellation());
+    assert_eq!((tx.dispatch.clone(), tx.superseded.len()), (DispatchState::Ready, 1));
+    assert_eq!(tx.superseded[0].built.candidate, signed.built.candidate);
+    // A second cancel keeps the waiting cancellation transaction open.
+    let (status, error) = call(&app, "POST", cancel, "proposer", None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("ISSUANCE_UNCERTAIN")), "{error}");
+    assert_eq!(api.store.get(&id).unwrap(), tx);
+
+    let grant = serde_json::to_value(world.exact_grant(&tx.built, 0)).unwrap();
+    assert_eq!(call(&app, "POST", "/v1/intents/http-cancel-then-tx/approvals", "approver", Some(grant)).await.0, StatusCode::OK);
+    let (status, body) = call(&app, "POST", "/v1/intents/http-cancel-then-tx/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    evm.sim.mine_blocks(4).unwrap();
+    let family = signed.built.candidate.operation_family_id.clone();
+    let (_, state) = call(&app, "POST", &format!("/v1/operations/{family}/refresh"), "proposer", None).await;
+    assert_eq!(serde_json::from_value::<LifecycleState>(state).unwrap(), LifecycleState::DefinitivelyInvalidated);
+    assert_eq!(evm.sim.erc20_balance(&evm.token, &c.destination.address.as_slice().try_into().unwrap()).unwrap(), 0, "the payee was not paid");
+}

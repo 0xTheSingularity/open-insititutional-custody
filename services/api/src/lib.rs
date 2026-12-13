@@ -1006,12 +1006,14 @@ impl<S: AuthorityStore> Api<S> {
         // The signed candidate to cancel. An unsigned replacement or stale
         // cancellation awaiting approval was never signed, so it is dropped
         // and the cancellation replaces the last signed candidate instead.
+        // A record cancelled after a signature (`Self::cancel`) still gets
+        // its cancellation transaction: that is how the chain invalidates it.
         let (mut superseded, signed) = match (&old.dispatch, &old.issuance) {
-            (DispatchState::Signed, Some(issuance)) => (
+            (DispatchState::Signed | DispatchState::Cancelled, Some(issuance)) => (
                 old.superseded.clone(),
                 ReplacedCandidate { built: old.built.clone(), approvals: old.approvals.clone(), issuance: issuance.clone() },
             ),
-            (DispatchState::Ready, None) if !old.superseded.is_empty() => {
+            (DispatchState::Ready | DispatchState::Cancelled, None) if !old.superseded.is_empty() => {
                 let mut superseded = old.superseded.clone();
                 let signed = superseded.pop().ok_or_else(|| OicError::internal("superseded list emptied"))?;
                 (superseded, signed)
@@ -1042,7 +1044,7 @@ impl<S: AuthorityStore> Api<S> {
             &old.intent,
             CandidateId::unchecked(format!("api-{family}-r{revision}")),
             revision,
-            &old.built.verified.claims.resources,
+            &signed.built.verified.claims.resources,
             true,
         )?;
         let built = builder::build_cancellation(adapter.as_ref(), &inputs, &signed.built.candidate)?;
@@ -1118,10 +1120,24 @@ impl<S: AuthorityStore> Api<S> {
     /// dispatch is in flight without a stored issuance (a first candidate
     /// or a replacement being signed) it returns `IssuanceUncertain` and
     /// records nothing; call it again once `submit` returns. Concurrent
-    /// updates and store or access errors propagate.
-    /// Test: `cancel_during_replacement_submit_signs_nothing`.
+    /// updates and store or access errors propagate. When the current
+    /// candidate is a cancellation transaction ([`Self::cancellation`]) the
+    /// record is left as is (the request is already recorded) so that
+    /// transaction can still be approved and sent; a record cancelled here
+    /// can still get one.
+    /// Tests: `cancel_during_replacement_submit_signs_nothing`,
+    /// `cancel_request_then_cancellation_transaction`.
     pub fn cancel(&self, principal: &ApiCredential, id: &IntentId) -> OicResult<IntentRecord> {
         let old = self.get(principal, id, Scope::Propose)?;
+        // A cancellation transaction already recorded the request; its
+        // record stays open so it can still be approved, signed and sent.
+        if old.built.decoded.is_cancellation() {
+            self.broadcaster.request_cancel(&old.built.candidate.operation_family_id)?;
+            return Err(OicError::new(
+                ErrorCode::IssuanceUncertain,
+                "cancellation requested: the cancellation transaction may still be approved and sent; follow the operation for the outcome",
+            ));
+        }
         // A replacement awaiting approval has no issuance of its own, but the
         // candidates it replaces were signed: cancel is a request here too.
         let signed = old.issuance.is_some() || !old.superseded.is_empty();
