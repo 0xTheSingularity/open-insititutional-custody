@@ -19,7 +19,7 @@
 use crate::*;
 use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
 use oic_canonical_encoding::domain_hash;
-use oic_policy_kernel::{asset_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
+use oic_policy_kernel::{asset_hash, chain_wallet_hash, key_descriptor_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
 pub use oic_service_chain_rpc::tokens::{TokenDirectory, TokenFacts};
 
 /// Body of `POST /v1/assets/lookup` and `POST /v1/assets/proposals`.
@@ -426,6 +426,195 @@ impl<S: AuthorityStore> Api<S> {
         Ok(ProposalState::Active { at: now, commit_sequence: None })
     }
 
+    /// Propose enrolling the key epoch an active recovery-ceremony proposal
+    /// produced (`POST /v1/recovery-ceremonies/{id}/enrollment`), requiring
+    /// `recover` on every vault with a wallet on the key. Not audited; never
+    /// use with real funds.
+    ///
+    /// Reads the completed ceremony `recovery-{id}` from the signer cores
+    /// and proposes the next material enrollment with the new descriptor's
+    /// hash in place of the retired one, and likewise for each enrolled
+    /// super wallet user key on it (`user_key_descriptor` at the new epoch)
+    /// and every wallet on those keys. Signer cores retire the old shares
+    /// as the ceremony completes, so the key cannot sign again until this
+    /// activates; it narrows (applies at quorum) unless the ceremony added
+    /// participants or lowered the threshold. Activation records the epoch
+    /// in the API only: the signer cores sign at it once each takes the
+    /// signed enrollment (`advance_material_enrollment`). Refusals: no signer cores
+    /// (`UnsupportedCapability`); `id` is not an active recovery-ceremony
+    /// proposal (`InvalidRequest`); the ceremony still runs (`Conflict`) or
+    /// aborted (`SessionRejected`); its descriptor is not a newer epoch of
+    /// the same group key (`InvalidRequest`, which covers a FROST repair,
+    /// whose descriptor stays enrolled).
+    pub fn propose_key_enrollment(&self, principal: &ApiCredential, id: &str) -> OicResult<ConfigurationProposal> {
+        let runner = self.ceremonies.as_ref().ok_or_else(|| OicError::unsupported("this API runs no signer cores"))?;
+        let proposal: ConfigurationProposal = self.store.record("proposal", id)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "configuration proposal"))?;
+        let (ConfigurationChange::RecoveryCeremony { ceremony }, ProposalState::Active { .. }) = (&proposal.change, &proposal.state) else {
+            return Err(OicError::invalid_request("only an active recovery-ceremony proposal produces a key to enroll"));
+        };
+        for vault in &self.key_vaults(&ceremony.key_id)? {
+            self.authorize(principal, vault, Scope::Recover)?;
+        }
+        let old = self.key(&ceremony.key_id)?;
+        let ceremony_id = oic_domain_types::SigningSessionId::unchecked(format!("recovery-{id}"));
+        // The core answers by ceremony id, from its durable record once the
+        // status is swept, so another ceremony's output (even at the same
+        // epoch) is never enrolled under this proposal.
+        let key = runner.completed(&ceremony_id)?.ok_or_else(|| OicError::new(ErrorCode::Conflict, "the ceremony is still running"))?;
+        if key.key_id != old.key_id || key.public_key != old.public_key || key.key_epoch <= old.key_epoch {
+            return Err(OicError::invalid_request("the ceremony produced no newer epoch of the enrolled key"));
+        }
+        let mut next = self.material_enrollment()?;
+        next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
+        // The super wallet user keys on the network key move with it: the
+        // signer cores reload them at the new epoch as the ceremony installs.
+        let mut moves = vec![(old.clone(), key.clone())];
+        for user in self.user_keys_on(&key.key_id)? {
+            if user.key_epoch == old.key_epoch && next.keys.contains(&key_descriptor_hash(&user)?) {
+                let moved = moved_user_key(&user, &key)?;
+                moves.push((user, moved));
+            }
+        }
+        // Each wallet with the key it was enrolled on: only a wallet on the
+        // same key ID and group public key moves with the refresh.
+        let wallets = self.wallets()?.into_iter().map(|w| Ok((self.wallet(&w.chain_wallet_id)?.1.public_key, w))).collect::<OicResult<Vec<_>>>()?;
+        for (from, to) in &moves {
+            next.keys.remove(&key_descriptor_hash(from)?);
+            next.keys.insert(key_descriptor_hash(to)?);
+            // Wallets on the key sign at its new epoch from activation on, so
+            // their enrolled hashes (which bind the key epoch) move with it.
+            for (_, wallet) in wallets.iter().filter(|(public_key, w)| w.key_id == to.key_id && *public_key == to.public_key) {
+                if next.wallets.remove(&chain_wallet_hash(&ChainWallet { key_epoch: from.key_epoch, ..wallet.clone() })?) {
+                    next.wallets.insert(chain_wallet_hash(&ChainWallet { key_epoch: to.key_epoch, ..wallet.clone() })?);
+                }
+            }
+        }
+        next.administrative_signatures.clear();
+        let widens = !key.participants.iter().all(|p| old.participants.contains(p)) || key.threshold < old.threshold;
+        let diff = ConfigDiff {
+            entries: moves
+                .iter()
+                .map(|(from, to)| DiffEntry {
+                    path: format!("keys[{}].epoch", to.key_id),
+                    before: Some(format!("{} ({}-of-{})", from.key_epoch.0, from.threshold, from.participants.len())),
+                    after: Some(format!("{} ({}-of-{})", to.key_epoch.0, to.threshold, to.participants.len())),
+                    widens,
+                })
+                .collect(),
+            direction: if widens { ChangeDirection::Widening } else { ChangeDirection::Narrowing },
+        };
+        let hash = material_enrollment_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::KeyEnrollment { key: Box::new(key), enrollment: next, ceremony_id }, hash, diff)
+    }
+
+    /// Put an activated key-enrollment proposal in force: in one store
+    /// transaction, extend the stored enrollment to its signed one and
+    /// record the new key epoch, which wallets on the key then sign with.
+    /// A repeat after a lost acknowledgement completes; a proposal built on
+    /// an enrollment that has since moved, or superseded by a newer epoch,
+    /// is rejected. The caller persists the returned state.
+    pub(crate) fn activate_key(
+        &self,
+        proposal: &ConfigurationProposal,
+        key: &KeyDescriptor,
+        enrollment: &MaterialEnrollment,
+        ceremony_id: &oic_domain_types::SigningSessionId,
+        now: UnixSeconds,
+    ) -> OicResult<ProposalState> {
+        let mut signed = enrollment.clone();
+        signed.administrative_signatures = proposal.signatures.clone();
+        let record_id = format!("{}@{}", key.key_id, key.key_epoch.0);
+        // A repeat after the record was committed (a lost acknowledgement):
+        // the stored record decides, before the current user set, which a
+        // later enrollment may have moved on.
+        if let Some(done) = self.store.record::<EnrolledKey>("key", &record_id)? {
+            return Ok(if done.proposal_id == proposal.proposal_id && done.key == *key {
+                ProposalState::Active { at: now, commit_sequence: None }
+            } else {
+                ProposalState::Rejected { reason: "another proposal enrolled this key epoch".into() }
+            });
+        }
+        // The signer cores must still hold the share set the ceremony
+        // produced: they answer by ceremony id only while they do, so an
+        // epoch a later refresh or repair replaced is not enrolled. An
+        // unreachable core is an error to retry, not a rejection.
+        let runner = self.ceremonies.as_ref().ok_or_else(|| OicError::unsupported("this API runs no signer cores"))?;
+        match runner.completed(ceremony_id) {
+            Ok(Some(held)) if held == *key => {}
+            Ok(_) => return Ok(ProposalState::Rejected { reason: "the signer cores no longer hold this key epoch".into() }),
+            Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::SessionRejected) => {
+                return Ok(ProposalState::Rejected { reason: "the signer cores no longer hold this key epoch".into() });
+            }
+            Err(e) => return Err(e),
+        }
+        // The enrolled user keys on the network key, at its new epoch (a
+        // repeat finds them there already). One still enrolled at the
+        // retired epoch was enrolled after this proposal and would stop
+        // signing, so the proposal is rejected.
+        let mut users = Vec::new();
+        for user in self.user_keys_on(&key.key_id)?.into_iter().filter(|u| u.key_epoch <= key.key_epoch) {
+            let moved = moved_user_key(&user, key)?;
+            if enrollment.keys.contains(&key_descriptor_hash(&moved)?) {
+                users.push(moved);
+            } else if enrollment.keys.contains(&key_descriptor_hash(&user)?) {
+                return Ok(ProposalState::Rejected { reason: format!("user key {} is still at epoch {} in this enrollment; propose the key again", user.key_id, user.key_epoch.0) });
+            }
+        }
+        let record = EnrolledKey { key: key.clone(), users, proposal_id: proposal.proposal_id.clone() };
+        // Whether this proposal's record is committed: a concurrent
+        // activation of the same proposal may commit it between this
+        // request's reads, which then see the epochs it moved.
+        let committed = || -> OicResult<bool> {
+            Ok(self.store.record::<EnrolledKey>("key", &record_id)?.is_some_and(|done| done.proposal_id == proposal.proposal_id && done.key == *key))
+        };
+        loop {
+            match self.store.record::<EnrolledKey>("key", &record_id)? {
+                Some(done) if done == record => break,
+                Some(_) => return Ok(ProposalState::Rejected { reason: "another proposal enrolled this key epoch".into() }),
+                None => {}
+            }
+            if self.key(&key.key_id)?.key_epoch >= key.key_epoch {
+                if committed()? {
+                    break;
+                }
+                return Ok(ProposalState::Rejected { reason: "a newer epoch of this key is enrolled".into() });
+            }
+            let current = self.material_enrollment()?;
+            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
+                if committed()? {
+                    break;
+                }
+                return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose the key again", current.enrollment_epoch.0) });
+            }
+            // The signers' governance, and any configuration scheduled for
+            // them, must accept it too; they are part of the transaction.
+            let guards = match self.check_signer_quorums_for(&signed) {
+                Ok(guards) => guards,
+                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
+                Err(e) => return Err(e),
+            };
+            match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("key", &record_id, &record), &guards) {
+                Ok(()) => break,
+                Err(e) if e.code == ErrorCode::Conflict => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ProposalState::Active { at: now, commit_sequence: None })
+    }
+
+    /// The super wallet user keys on network key `network`, each at its
+    /// newest enrolled epoch: from the catalog and from enrolled wallets.
+    pub(crate) fn user_keys_on(&self, network: &KeyId) -> OicResult<Vec<KeyDescriptor>> {
+        let mut out: BTreeMap<KeyId, KeyDescriptor> = BTreeMap::new();
+        let enrolled = self.store.records::<EnrolledWallet>("wallet")?.into_iter().map(|e| e.key);
+        for user in self.catalog.keys.values().cloned().chain(enrolled) {
+            if oic_crypto_provider::user_key_network(&user).as_ref() == Some(network) && !out.contains_key(&user.key_id) {
+                out.insert(user.key_id.clone(), self.newest_epoch(user)?);
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
     /// Refuse (`PolicyDenied`) `bundle` when it is weaker than the mainnet
     /// floor for this deployment's mainnet assets, plus `adding` when it is
     /// on a mainnet network. While any mainnet network is configured, an
@@ -485,4 +674,10 @@ impl<S: AuthorityStore> Api<S> {
             Err(OicError::scope("no vault access"))
         }
     }
+}
+
+/// `user` (a super wallet user key) at `network`'s epoch, as the signer
+/// reloads it after a refresh or repair of `network`.
+pub(crate) fn moved_user_key(user: &KeyDescriptor, network: &KeyDescriptor) -> OicResult<KeyDescriptor> {
+    oic_crypto_provider::user_key_descriptor(network, &oic_crypto_provider::UserKeyId::parse(&user.key_id)?, user.public_key.clone())
 }

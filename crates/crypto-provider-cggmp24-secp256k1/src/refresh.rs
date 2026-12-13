@@ -196,6 +196,31 @@ impl Cggmp24Secp256k1Provider {
         self.staged.lock().get(key_id).map(|s| s.descriptor.clone())
     }
 
+    /// The share loaded for `key_id`, sealed in the ordinary format, when it
+    /// is at `epoch`: what [`Self::install_refresh`] returned, for a member
+    /// that installed a refresh but failed to store the result. `NotFound`
+    /// when nothing or another epoch is loaded.
+    pub fn sealed_share(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<Bytes> {
+        let (descriptor, share) = self
+            .keys
+            .lock()
+            .get(key_id)
+            .filter(|k| k.descriptor.key_epoch == epoch)
+            .map(|k| (k.descriptor.clone(), k.share.clone()))
+            .ok_or_else(|| not_found(format!("{key_id} is not loaded at epoch {}", epoch.0)))?;
+        self.seal_share(&descriptor, &share)
+    }
+
+    /// The public state (descriptor, every member's public share and
+    /// evaluation point) of the refresh staged for `key_id`, so members can
+    /// check they staged the same share set before any installs it.
+    /// `NotFound` when nothing is staged.
+    pub fn staged_network_public(&self, key_id: &KeyId) -> OicResult<NetworkPublic> {
+        let staged = self.staged.lock();
+        let s = staged.get(key_id).ok_or_else(|| not_found(format!("no refresh of {key_id} is staged")))?;
+        crate::user_share::network_public_of(&crate::LoadedKey { descriptor: s.descriptor.clone(), share: std::sync::Arc::new(s.share.clone()) })
+    }
+
     /// Install the refresh of `key_id` to `epoch` staged here: the new share
     /// and per-user records replace the old ones, open sessions of older
     /// epochs abort, the older epochs are retired, and the user freeze

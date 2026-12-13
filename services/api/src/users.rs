@@ -804,6 +804,19 @@ impl<S: AuthorityStore> Api<S> {
         self.users.as_deref().ok_or_else(|| OicError::unsupported("this API has no user desk configured"))
     }
 
+    /// `user` with its key at the network key's newest enrolled epoch. The
+    /// stored record keeps the epoch it was registered at; a refresh moves
+    /// the validators' records of every user with the network key, so the
+    /// descriptor the API hands out (to enroll the user's wallet) follows
+    /// the network key's enrollment, wallet or not.
+    fn at_current_epoch(&self, user: EnrolledUser) -> OicResult<EnrolledUser> {
+        let network = self.key(&user.network_key_id)?;
+        if network.key_epoch <= user.key.key_epoch {
+            return Ok(user);
+        }
+        Ok(EnrolledUser { key: crate::assets::moved_user_key(&user.key, &network)?, ..user })
+    }
+
     /// `POST /v1/users`: enroll a user share. See the module docs.
     /// Refuses: a proof that does not verify (`InvalidSignature`), a
     /// network key the catalog lacks (`NotFound`), a root id enrolled with
@@ -819,11 +832,11 @@ impl<S: AuthorityStore> Api<S> {
         if backup.as_ref().is_some_and(|b| b.public.root_id != registration.root_id) || escrow.as_ref().is_some_and(|e| e.public.root_id != registration.root_id) {
             return Err(OicError::invalid_request("the backup and escrow deals must be for the registration's root id"));
         }
-        let network = self.catalog.keys.get(&network_key_id).ok_or_else(|| missing("network key"))?;
+        let network = self.catalog.keys.get(&network_key_id).cloned().ok_or_else(|| missing("network key"))?;
         let root = registration.root_id;
         if let Some(existing) = desk.user(&root)? {
             return if existing.network_key_id == network_key_id && existing.view.user_point == registration.user_point {
-                Ok(existing)
+                self.at_current_epoch(existing)
             } else {
                 Err(OicError::new(ErrorCode::Conflict, "this root id is enrolled with another point or network key"))
             };
@@ -841,6 +854,17 @@ impl<S: AuthorityStore> Api<S> {
         if view.user_point != registration.user_point {
             return Err(OicError::internal("validators registered another user point"));
         }
+        // The network key at its newest enrolled epoch, read after the
+        // validators registered the user at `view.key_epoch`, so an
+        // enrollment that activated meanwhile is seen. When the validators
+        // are ahead of it (a refresh whose enrollment is not active yet), the
+        // user is stored at the enrolled epoch, and every read of the user
+        // returns its key at the network's newest enrolled epoch
+        // (`at_current_epoch`). The validators never lag the enrollment.
+        let network = &self.newest_epoch(network)?;
+        if network.key_epoch > view.key_epoch {
+            return Err(OicError::internal(format!("validators registered the user at epoch {}, below the enrolled epoch {}", view.key_epoch.0, network.key_epoch.0)));
+        }
         let user = EnrolledUser {
             root_id: root,
             participant_id: user_participant_id(&root),
@@ -855,7 +879,7 @@ impl<S: AuthorityStore> Api<S> {
         if stored != user {
             return Err(OicError::new(ErrorCode::Conflict, "this root id was enrolled concurrently"));
         }
-        Ok(stored)
+        self.at_current_epoch(stored)
     }
 
     /// `POST /v1/users/{root}/passkeys`: register the passkey that approves
@@ -886,7 +910,7 @@ impl<S: AuthorityStore> Api<S> {
         let passkey = PasskeyRegistration { signature: None, ..passkey };
         passkey.approver()?;
         if old.passkey.as_ref() == Some(&passkey) {
-            return Ok(old);
+            return self.at_current_epoch(old);
         }
         let view = desk.common(&old.network_key_id, &UserCall::View { root_id: root })?;
         if old.passkey.is_some() {
@@ -900,7 +924,7 @@ impl<S: AuthorityStore> Api<S> {
         }
         let new = EnrolledUser { passkey: Some(passkey), passkey_user_point: Some(view.user_point), ..old.clone() };
         self.store.replace_record(USER_KIND, &root.to_hex(), &old, &new)?;
-        Ok(new)
+        self.at_current_epoch(new)
     }
 
     /// `GET /v1/users/{root}` (read on every vault): the enrolled user with
@@ -917,7 +941,7 @@ impl<S: AuthorityStore> Api<S> {
         let user = desk.user(&root)?.ok_or_else(|| missing("user"))?;
         let view = desk.common(&user.network_key_id, &UserCall::View { root_id: root })?;
         let validator_identities = desk.identities(&user.network_key_id)?;
-        Ok(EnrolledUser { view, validator_identities, ..user })
+        self.at_current_epoch(EnrolledUser { view, validator_identities, ..user })
     }
 
     /// `GET /v1/user-networks/{network_key_id}` (read, manage_users or
@@ -930,7 +954,7 @@ impl<S: AuthorityStore> Api<S> {
     pub fn user_network(&self, principal: &ApiCredential, network_key_id: &str) -> OicResult<UserNetwork> {
         self.authorize_institution(principal, Scope::Read).or_else(|_| self.authorize_institution(principal, Scope::ManageUsers))?;
         let desk = self.desk()?;
-        let key = self.catalog.keys.get(&KeyId::unchecked(network_key_id)).ok_or_else(|| missing("network key"))?;
+        let key = self.newest_epoch(self.catalog.keys.get(&KeyId::unchecked(network_key_id)).cloned().ok_or_else(|| missing("network key"))?)?;
         Ok(UserNetwork {
             network_key_id: key.key_id.clone(),
             committee: key.participants.clone(),

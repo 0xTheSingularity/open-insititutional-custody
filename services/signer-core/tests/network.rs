@@ -308,6 +308,99 @@ fn frost_private_ipc_to_native_solana_with_reordered_rounds() {
     }
 }
 
+/// EVM simulator with a cggmp24 2-of-3 wallet holding an ERC-20; three
+/// signer nodes, each with its own provider instance (identities pinned)
+/// that loaded its sealed share. Fixture primes keep the key ceremony short.
+fn evm_cggmp_chain(world: &World) -> EvmChain {
+    use oic_chain_simulator::{evm::{EvmSimConfig, EvmSimulator}, SimClock};
+    use oic_crypto_provider::KeygenCeremony;
+    use oic_crypto_provider_cggmp24_secp256k1::{run_dkg, Cggmp24Secp256k1Provider, Primes};
+    let sim = Arc::new(EvmSimulator::new(EvmSimConfig::with_seed([7; 32]), SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let primes: Vec<Primes> = serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+    let providers: Vec<Arc<Cggmp24Secp256k1Provider>> = (0..3u8)
+        .map(|i| {
+            let provider = Cggmp24Secp256k1Provider::with_os_rng(pid(i + 1), [0x61 + i; 32]);
+            provider.set_identity_key([0x90 + i; 32]);
+            Arc::new(provider)
+        })
+        .collect();
+    for a in &providers {
+        for b in providers.iter().filter(|b| b.participant() != a.participant()) {
+            a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+        }
+    }
+    let dkg = run_dkg(
+        &providers.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+        &KeygenCeremony {
+            key_id: KeyId::unchecked("key-evm-cggmp"),
+            key_epoch: Epoch(1),
+            institution_id: inst(),
+            environment_id: env_id(),
+            participants: (1..=3).map(pid).collect(),
+            threshold: 2,
+            networks: vec![profile.network_id.clone()],
+            recovery_profile: "dkg".into(),
+        },
+        primes,
+    )
+    .unwrap();
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn oic_adapter_api::ChainAdapter> = Arc::new(oic_adapter_evm::EvmAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-evm-cggmp");
+    let sender: [u8; 20] = wallet.address.as_slice().try_into().unwrap();
+    sim.fund(sender, 10u128.pow(18)).unwrap();
+    let token = sim.deploy_erc20("USDC", 6, sender, 1_000_000_000_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-usdc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Erc20 { contract: Bytes(token.to_vec()) },
+        decimals: 6,
+        symbol: "USDC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = [0xde; 20];
+    let destination = world.sign_destination(destination(&profile, "dest-evm", dest.to_vec(), oic_adapter_evm::address::eip55(&dest)));
+    let mut nodes = Vec::new();
+    for ((p, sealed), provider) in dkg.sealed_shares.iter().zip(providers) {
+        let mut roots = world.trust_roots(vec![profile.clone()]);
+        roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+        let node = open_node(p, roots, adapter.clone(), provider);
+        node.signer.load_key(&key, sealed).unwrap();
+        nodes.push(node);
+    }
+    let chain = Chain { profile, adapter, source: Arc::new(oic_service_builder::EvmSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes };
+    EvmChain { chain, sim, token }
+}
+
+/// RFC 0001 §6.1 on the signer network: a validator-only cggmp24 2-of-3
+/// session runs between signer cores over private IPC, its rounds carried
+/// core-to-core on `mpc.sign` (reordered, first sweep dropped), and signs a
+/// native EVM transfer the simulator accepts. Not audited; never use with
+/// real funds.
+#[test]
+fn cggmp24_validator_session_over_private_ipc_signs_native_evm() {
+    let world = World::new();
+    let evm = evm_cggmp_chain(&world);
+    let chain = &evm.chain;
+    let mut network = Harness::new(&world, chain);
+    network.pump();
+    let intent = chain.intent("ipc-evm", 1_000_000, 10u128.pow(16), ApprovalMode::ExactCandidate);
+    let pol = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 10_000_000)]));
+    world.register(&pol, &intent);
+    let coord = coordinator(&world, chain, network.endpoints(), Arc::new(InMemoryOperationStore::new()));
+    let issued = coord.execute(job(&world, chain, &pol, &intent, "ipc-evm-candidate", 1, vec![pid(1), pid(3)])).unwrap();
+    let txid = evm.sim.submit(issued.signed.signed.signed_bytes.as_slice()).unwrap();
+    evm.sim.mine().unwrap();
+    assert!(evm.sim.receipt(&txid).unwrap().expect("mined").success);
+    assert_eq!(evm.sim.erc20_balance(&evm.token, &[0xde; 20]).unwrap(), 1_000_000);
+    assert_eq!([chain.nodes[0].shares_produced(), chain.nodes[1].shares_produced(), chain.nodes[2].shares_produced()], [1, 0, 1]);
+    for i in [0, 2] {
+        assert!(network.audits[i].events_since(0, 16).unwrap().iter().any(|e| e.body.action == "signer.share_released"));
+    }
+}
+
 /// Gap 0001-15 (c): when the envelope's signed deadline passes before a core
 /// is prepared, its signed journal names the peers it never heard from, as a
 /// finding about silence. Before the deadline nothing is swept, and a core

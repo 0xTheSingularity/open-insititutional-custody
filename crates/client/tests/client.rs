@@ -101,6 +101,7 @@ fn serve(world: &World, c: &Chain, client: Arc<dyn ChainClient>, dir: &std::path
         users: None,
         tokens: Default::default(),
         checks,
+        ceremonies: None,
         signer_domains: None,
         wallet_locks: Default::default(),
     });

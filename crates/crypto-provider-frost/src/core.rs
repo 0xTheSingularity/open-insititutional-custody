@@ -240,6 +240,8 @@ pub struct FrostProvider {
     next_run: std::sync::atomic::AtomicU64,
     /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
     user_store: Mutex<Option<user_state::UserStateFile>>,
+    /// Durable copy of `key_floor` (see [`Self::with_epoch_floor`]).
+    epoch_floor: Option<std::sync::Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>>,
 }
 
 impl FrostProvider {
@@ -277,7 +279,22 @@ impl FrostProvider {
             refresh_pending: Mutex::new(BTreeMap::new()),
             next_run: std::sync::atomic::AtomicU64::new(1),
             user_store: Mutex::new(None),
+            epoch_floor: None,
         })
+    }
+
+    /// Keep the retired-epoch floor durably in `floor` as well as in
+    /// memory (A33): every `load_share` (or committee change) that binds an
+    /// epoch raises it before the share is installed, and an epoch below it
+    /// is refused (`ResourceConflict`), also in a fresh process restored
+    /// from a backup taken before a refresh. Put `floor` on storage that is
+    /// not restored with the share store (see
+    /// `oic_one_time_state_ledger::FileKeyEpochFloor`). A read or write
+    /// failure refuses the load (`AuthorityUnavailable`). Test:
+    /// `a33_durable_floor_refuses_a_restored_old_share`.
+    pub fn with_epoch_floor(mut self, floor: std::sync::Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>) -> Self {
+        self.epoch_floor = Some(floor);
+        self
     }
 
     /// [`Self::new`] with the operating-system CSPRNG.
@@ -433,6 +450,18 @@ impl FrostProvider {
         {
             let mut floor = self.key_floor.lock();
             let current = floor.get(&descriptor.key_id).copied().unwrap_or_default();
+            // The durable floor outlives this process: a share a refresh
+            // retired before a restart stays retired.
+            let durable = match &self.epoch_floor {
+                Some(store) => store.load(&descriptor.key_id)?,
+                None => Epoch(0),
+            };
+            if descriptor.key_epoch < durable {
+                return Err(OicError::resource_conflict(format!(
+                    "epoch {} of key {} was retired by epoch {durable} (durable floor); an older share is never loaded again",
+                    descriptor.key_epoch, descriptor.key_id
+                )));
+            }
             if descriptor.key_epoch < current {
                 return Err(OicError::resource_conflict(format!(
                     "epoch {} of key {} was retired by epoch {current}; an older share is never loaded again",
@@ -494,6 +523,11 @@ impl FrostProvider {
                 }
             }
             if bind {
+                // Durable first: an install the store could not record
+                // does not happen.
+                if let Some(store) = &self.epoch_floor {
+                    store.raise_to(&descriptor.key_id, descriptor.key_epoch)?;
+                }
                 floor.insert(descriptor.key_id.clone(), descriptor.key_epoch);
                 material.insert(descriptor.key_id.clone(), (descriptor.clone(), pkp_bytes.clone()));
             }

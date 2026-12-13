@@ -277,6 +277,10 @@ pub struct Api<S: AuthorityStore> {
     /// `PreSignChecks::default()` configures none, so a screened vault or a
     /// rule with a co-signer fails closed.
     pub checks: PreSignChecks,
+    /// Opens the signer-core ceremony an active recovery-ceremony proposal
+    /// authorizes (see [`RecoveryCeremony`]); `None` leaves the ceremony to
+    /// separately provisioned tooling.
+    pub ceremonies: Option<Arc<dyn CeremonyRunner>>,
     /// The signers this deployment runs, as their domains report them, for
     /// `GET /v1/signers`, halt-aware participant selection and recovery
     /// drills; `None` answers those routes `UnsupportedCapability` and

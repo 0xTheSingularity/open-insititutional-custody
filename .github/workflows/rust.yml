@@ -58,6 +58,10 @@ jobs:
       run: cargo test --release --locked -p oic-crypto-provider-cggmp24-secp256k1 --test user_share_ac -- --ignored --test-threads 2
     - name: User plus two signer-core processes sign for the user's EVM address (release build)
       run: cargo test --release --locked -p oic-service-signer-net --test network -- --ignored ac04_ecdsa
+    # A33 for cggmp24: three signer cores refresh and repair an EVM key over
+    # mpc.ceremony (not audited; never use with real funds).
+    - name: cggmp24 refresh and repair as signer-core ceremonies (release build)
+      run: cargo test --release --locked -p oic-service-signer-core --test ecdsa_ceremony -- --ignored
 
   topology:
     name: Topology qualification

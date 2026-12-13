@@ -6,10 +6,13 @@ Bitcoin and XRPL simulators. It cannot move real funds. It is not a production i
 RFC003 D2 deployment, institutional SSO, or the whole RFC004 product.
 The separate D2 development check below exercises live replicated approvals.
 
-EVM and Bitcoin (P2WPKH, regtest `bcrt1` addresses) use development **1-of-1
-secp256k1**. Solana and XRPL use actual **2-of-3 FROST Ed25519**, but all
-shares and the D1 authority run under one local OS account. Installs made
-before Bitcoin and XRPL were added keep their two chains.
+EVM uses **cggmp24 2-of-3 threshold ECDSA** (not audited; never use with real
+funds; bootstrap generates each participant's Paillier primes, about a minute).
+Bitcoin (P2WPKH, regtest `bcrt1` addresses) uses a development **1-of-1
+secp256k1** key. Solana and XRPL use actual **2-of-3 FROST Ed25519**. All
+shares and the D1 authority run under one local OS account. An install
+bootstrapped with the earlier 1-of-1 EVM key refuses to open; bootstrap a new
+one.
 The profile's institution is `local-institution`, environment is `dev`, vault
 is `operating`, proposer is `local-proposer`, and independent approver is
 `independent-approver`. No production roots should be reused here.

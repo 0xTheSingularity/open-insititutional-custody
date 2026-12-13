@@ -1418,7 +1418,7 @@ impl ReshareUser {
     }
 }
 
-fn network_public_of(k: &LoadedKey) -> OicResult<NetworkPublic> {
+pub(crate) fn network_public_of(k: &LoadedKey) -> OicResult<NetworkPublic> {
     let vss = k.share.core.vss_setup.as_ref().ok_or_else(|| OicError::internal("network key share without VSS setup"))?;
     Ok(NetworkPublic {
         descriptor: k.descriptor.clone(),
@@ -1484,6 +1484,14 @@ impl Cggmp24Secp256k1Provider {
         drop(written);
         users.insert(slot, record);
         Ok(view)
+    }
+
+    /// The root ids of every user registered under network key `key_id`,
+    /// in order. A signer core calls it after a refresh or repair installed
+    /// a new epoch, to call `oic_signer::Signer::load_user_key` for each at
+    /// that epoch.
+    pub fn registered_users(&self, key_id: &KeyId) -> Vec<RootId> {
+        self.users.lock().keys().filter(|(k, _)| k == key_id).map(|(_, root)| *root).collect()
     }
 
     /// The current public view of a registered user (`NotFound` otherwise).
@@ -1800,8 +1808,18 @@ impl Cggmp24Secp256k1Provider {
     /// From here until the ceremony finishes, fails or is aborted
     /// ([`Self::ceremony_abort`]), rotations and
     /// registrations under the key are refused (`ResourceConflict`), and the
-    /// finished step installs nothing if the records changed anyway.
+    /// finished step installs nothing if the records changed anyway. An
+    /// instance with a durable epoch floor (`with_epoch_floor`) refuses
+    /// (`UnsupportedCapability`); it re-shares through the staged refresh.
     pub fn reshare_start(&self, ceremony: &KeygenCeremony, old: &NetworkPublic, deals: &[ReshareDeal], primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
+        // This path installs its output as it finishes. With a durable floor
+        // that would raise the floor before the user records are written,
+        // and a failed write would then leave neither epoch loadable; such
+        // an instance re-shares only through the staged refresh
+        // (`install_refresh`), which keeps a recoverable output first.
+        if self.epoch_floor.is_some() {
+            return Err(OicError::unsupported("an instance with a durable epoch floor re-shares only through the staged refresh"));
+        }
         self.reshare_start_staged(ceremony, old, deals, primes, None)
     }
 

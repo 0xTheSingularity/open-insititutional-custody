@@ -715,6 +715,8 @@ pub struct Cggmp24Secp256k1Provider {
     floors: Mutex<BTreeMap<KeyId, (Epoch, Hash32)>>,
     /// Sealed file the per-user state is written to (see [`Self::with_user_state`]).
     user_store: Mutex<Option<user_state::UserStateFile>>,
+    /// Durable copy of the epochs in `floors` (see [`Self::with_epoch_floor`]).
+    epoch_floor: Option<Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>>,
 }
 
 impl Cggmp24Secp256k1Provider {
@@ -769,7 +771,43 @@ impl Cggmp24Secp256k1Provider {
             staged: Mutex::new(BTreeMap::new()),
             floors: Mutex::new(BTreeMap::new()),
             user_store: Mutex::new(None),
+            epoch_floor: None,
         }
+    }
+
+    /// Keep the retired-epoch floor durably in `floor` as well as in
+    /// memory (A33): every install (load, key ceremony, reshare or refresh)
+    /// raises it before the share is installed, and an epoch below it is
+    /// refused (`ResourceConflict`), also in a fresh process restored from
+    /// a backup taken before a refresh. Put `floor` on storage that is not
+    /// restored with the share store (see
+    /// `oic_one_time_state_ledger::FileKeyEpochFloor`). A read or write
+    /// failure refuses the install (`AuthorityUnavailable`). Test:
+    /// `durable_floor_refuses_a_restored_old_share` (`--test refresh`).
+    pub fn with_epoch_floor(mut self, floor: Arc<dyn oic_one_time_state_ledger::KeyEpochFloor>) -> Self {
+        self.epoch_floor = Some(floor);
+        self
+    }
+
+    /// The newest epoch of `key_id` this instance installed: the higher of
+    /// the durable floor and the in-memory one; `Epoch(0)` when none was.
+    /// A read failure of the durable floor is returned.
+    pub fn installed_epoch_floor(&self, key_id: &KeyId) -> OicResult<Epoch> {
+        let memory = self.floors.lock().get(key_id).map_or(Epoch(0), |(e, _)| *e);
+        let durable = match &self.epoch_floor {
+            Some(store) => store.load(key_id)?,
+            None => Epoch(0),
+        };
+        Ok(memory.max(durable))
+    }
+
+    /// Refuse an epoch below the durable floor, then raise the floor to it.
+    /// Called under the floors lock, after [`check_epoch_floor`].
+    fn advance_durable_floor(&self, descriptor: &KeyDescriptor) -> OicResult<()> {
+        let Some(store) = &self.epoch_floor else { return Ok(()) };
+        // One step under the store's lock: another instance raising the
+        // floor in between cannot let this lower epoch through.
+        store.raise_to(&descriptor.key_id, descriptor.key_epoch)
     }
 
     /// [`Self::new`] for another secp256k1 prehashed scheme in [`SCHEMES`]:
@@ -934,6 +972,29 @@ impl Cggmp24Secp256k1Provider {
         let material = share_material(&share)?;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        self.advance_durable_floor(descriptor)?;
+        self.install_locked(&mut floors, descriptor, share, material);
+        Ok(())
+    }
+
+    /// [`Self::install`] for a fresh key ceremony: also refuses
+    /// (`ResourceConflict`) when this instance loaded any share for the key
+    /// ID since the ceremony started, or the durable floor already records
+    /// it (another instance on the same floor loaded or created it), so the
+    /// new key never replaces another.
+    fn install_fresh(&self, descriptor: &KeyDescriptor, share: KeyShare<Suite>) -> OicResult<()> {
+        self.check_share(descriptor, &share)?;
+        let material = share_material(&share)?;
+        let mut floors = self.floors.lock();
+        if floors.contains_key(&descriptor.key_id) {
+            return Err(OicError::resource_conflict(format!("key {} was loaded on this instance while its key ceremony ran; a new key needs a new key ID", descriptor.key_id)));
+        }
+        // Another instance on the same durable floor may have loaded the
+        // key ID meanwhile: claiming it refuses any existing floor in the
+        // same locked step as the write.
+        if let Some(store) = &self.epoch_floor {
+            store.claim(&descriptor.key_id, descriptor.key_epoch)?;
+        }
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())
     }
@@ -950,6 +1011,10 @@ impl Cggmp24Secp256k1Provider {
         let material = share_material(&share)?;
         let mut floors = self.floors.lock();
         check_epoch_floor(&floors, descriptor, &material)?;
+        // Raised before the user records are sealed: if that write fails,
+        // the output stays staged and a retry (or a resume after a
+        // restart) installs it at the floor epoch.
+        self.advance_durable_floor(descriptor)?;
         self.install_users(&descriptor.key_id, users)?;
         self.install_locked(&mut floors, descriptor, share, material);
         Ok(())
@@ -985,6 +1050,29 @@ impl Cggmp24Secp256k1Provider {
     // Key generation (per participant)
     // -----------------------------------------------------------------------
 
+    /// Refuse (`ResourceConflict`) a fresh key generation under a key ID
+    /// this instance already holds: a loaded or staged share, per-user
+    /// records, or a durable epoch floor. A new key needs a new key ID; the
+    /// existing key changes epoch only by refresh or reshare, which carry
+    /// its user records. Reusing the ID would raise the floor (retiring the
+    /// old share) for a different key and drop the old key's user records.
+    fn refuse_key_id_reuse(&self, key_id: &KeyId) -> OicResult<()> {
+        // One lock at a time: `install_refresh` takes `staged` before
+        // `floors`, so holding `floors` while taking `staged` could deadlock.
+        let staged = self.staged.lock().contains_key(key_id);
+        let loaded = self.floors.lock().contains_key(key_id);
+        let users = self.users.lock().keys().any(|(k, _)| k == key_id);
+        let held = staged || loaded || users;
+        let durable = match &self.epoch_floor {
+            Some(store) => store.load(key_id)? > Epoch(0),
+            None => false,
+        };
+        if held || durable {
+            return Err(OicError::resource_conflict(format!("key {key_id} already exists on this instance; a new key needs a new key ID")));
+        }
+        Ok(())
+    }
+
     /// Start this participant's part of a key ceremony and return its first
     /// messages.
     ///
@@ -993,14 +1081,22 @@ impl Cggmp24Secp256k1Provider {
     /// (`UnsupportedCapability`) a topology outside 2 ≤ t ≤ n ≤ 16,
     /// (`ScopeMismatch`) a ceremony without this participant, (`InvalidRequest`)
     /// duplicate participants, and (`ResourceConflict`) a second ceremony
-    /// for the same key id while one runs. The cggmp24 execution ids come
-    /// from [`wire::ceremony_execution_id`], so retry a failed ceremony
-    /// with a new `key_id` or `key_epoch`.
+    /// for the same key id while one runs or for a key id this instance
+    /// already holds ([`Self::refuse_key_id_reuse`]). The cggmp24 execution
+    /// ids come from [`wire::ceremony_execution_id`], so retry a failed
+    /// ceremony with a new `key_id` or `key_epoch`.
     pub fn dkg_start(&self, ceremony: &KeygenCeremony, primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
         let i = self.validate_ceremony(ceremony)?;
         let n = ceremony.participants.len() as u16;
         let t = ceremony.threshold;
+        // Under `ceremonies`, which a finishing ceremony holds while it
+        // installs its key, so another ceremony cannot install this key ID
+        // after the check. `load_share` does not take `ceremonies`: a share
+        // it loads meanwhile is refused when this ceremony finishes
+        // (`install_fresh`). Every path takes `ceremonies` before the locks
+        // this takes.
         let mut ceremonies = self.ceremonies.lock();
+        self.refuse_key_id_reuse(&ceremony.key_id)?;
         if ceremonies.contains_key(&ceremony.key_id) {
             return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
         }
@@ -1161,6 +1257,15 @@ impl Cggmp24Secp256k1Provider {
             return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source, snapshot);
         }
         let sealed = self.seal_share(&descriptor, &share)?;
+        if c.reshare_snapshot.is_none() {
+            // A fresh key has no user records, so nothing fallible follows
+            // the floor advance. `dkg_start` refused a held key ID, but
+            // `load_share` does not take `ceremonies`, so a share for this
+            // key ID loaded while the ceremony ran is refused here, under
+            // the floors lock that `load_share` installs under.
+            self.install_fresh(&descriptor, share)?;
+            return Ok((descriptor, sealed));
+        }
         // The per-user records are sealed first; if that write fails,
         // neither the share nor the records are installed.
         self.install_with_users(&descriptor, share, &mut c.users)?;

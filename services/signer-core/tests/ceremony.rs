@@ -324,6 +324,15 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     let (roster, admins) = roster(&world, &sol, &members);
     let cores: Vec<Core> = members.iter().enumerate().map(|(i, m)| core(dir.path(), &world, &roster, &admins, i, m, "a")).collect();
 
+    // A super wallet user registered under the key, loaded into each signer.
+    let root = RootId::from_canonical_address("refresh-user").unwrap();
+    let registration = UserShareKey::derive(&root, &ShareSecret::from_prf_output([7; 32])).unwrap().register(&root, &mut StdRng::seed_from_u64(9)).unwrap();
+    let user_key = UserKeyId::new(root, old.scheme);
+    for m in &members {
+        m.provider.register_user(&old.key_id, &registration).unwrap();
+        assert_eq!(m.signer.load_user_key(&old.key_id, &user_key).unwrap().key_epoch, Epoch(1));
+    }
+
     // --- Refresh epoch 1 -> 2 over mpc.ceremony. -------------------------
     let refresh = open(&sol, "refresh-1", 2, CeremonyProcedure::Refresh);
     // The new epoch must be a roster committee, exactly as listed.
@@ -354,8 +363,21 @@ fn a33_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
         let journal = actions(&cores[i].audit);
         assert_eq!(journal.iter().filter(|a| *a == "signer.ceremony_opened").count(), 1);
         assert_eq!(journal.iter().filter(|a| *a == "signer.refresh_completed").count(), 1);
+        // The user's key moved to the new epoch with the network key.
+        assert_eq!(m.signer.loaded_key(&user_key.key_id()).unwrap().key_epoch, Epoch(2), "node-{i} kept the user key at the retired epoch");
     }
     signs(&members[0].provider, &members[2].provider, &new, "refreshed", b"after refresh").unwrap();
+    // After a restart the core still reports the refresh by id, from its
+    // durable record of the share set it derived; unknown ids stay unknown.
+    let reopened = core(dir.path(), &world, &roster, &admins, 0, &members[0], "reopened");
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(new.clone())));
+    assert_eq!(reopened.core.ceremony_status(&SigningSessionId::unchecked("never-ran")).unwrap_err().code, ErrorCode::NotFound);
+    // Its id stays taken after the sweep: another ceremony under it would
+    // replace the record that answers for the refresh.
+    let mut reused = open(&sol, "repair-reused", 2, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: pid(2) });
+    reused.ceremony_id = refresh.ceremony_id.clone();
+    assert_eq!(reopened.core.open_ceremony(reused).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(new.clone())));
     // An old share kept elsewhere (a removed signer's copy) does not combine
     // with a refreshed one: the refreshed peer refuses its commitment
     // (crates/crypto-provider-frost-ed25519/tests/refresh.rs shows that the
@@ -547,7 +569,8 @@ fn a33_refresh_core_that_misses_the_last_result_resumes() {
     let (new_descriptor, _) = ceremony_key_paths(&members[1].keys, &key_id, Epoch(2));
     assert!(new_descriptor.exists());
     assert!(!ceremony_key_paths(&members[1].keys, &key_id, Epoch(1)).0.exists(), "the replaced epoch is erased");
-    assert_eq!(std::fs::read_dir(&members[1].keys).unwrap().count(), 1, "the staged directory was published");
+    let entries: Vec<_> = std::fs::read_dir(&members[1].keys).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "ceremonies").collect();
+    assert_eq!(entries.len(), 1, "the staged directory was published: {entries:?}");
     assert!(actions(&cores[1].audit).iter().any(|a| a == "signer.refresh_resumed"));
     signs(&members[0].provider, &members[1].provider, &new, "resumed", b"after resume").unwrap();
 }
@@ -681,6 +704,10 @@ fn a33_refused_resume_leaves_the_share_staged() {
     let (published, _) = ceremony_key_paths(&members[0].keys, &key_id, Epoch(3));
     assert!(!published.parent().unwrap().exists(), "the refused share is not left published");
     cores[0].core.discard_staged_refresh(&key_id, Epoch(3)).unwrap();
+    // The aborted ceremony recorded the result it derived, but its share set
+    // is gone: after a restart it is not reported complete.
+    let reopened = core(dir.path(), &world, &roster, &admins, 0, &members[0], "after-discard");
+    assert_eq!(reopened.core.ceremony_status(&refresh.ceremony_id).unwrap_err().code, ErrorCode::NotFound);
 }
 
 /// How to: check that a DKG abort keeps a staged refresh's deal freeze. A
@@ -750,4 +777,48 @@ fn aborted_dkg_after_erase_key_leaves_the_confirmed_epoch_loadable() {
         m.signer.load_key(&sol.chain.key, share(i)).unwrap();
         assert_eq!(m.provider.key_descriptor(&key_id).unwrap().key_epoch, Epoch(1));
     }
+}
+
+/// How to: check that a re-enrollment after a refresh honors the signer
+/// trust configuration's expansion delay. The enrollment adds the new key
+/// epoch's hash, so it widens: with a delay the core reports it scheduled
+/// (`signer.enrollment_scheduled`), the signer keeps the old enrollment, and
+/// the outbound sweep puts it in force only once the delay has passed
+/// (`signer.enrollment_advanced`). Not audited; never use with real funds.
+#[test]
+fn a_widening_reenrollment_waits_the_expansion_delay_on_a_running_core() {
+    let world = World::new();
+    let (sol, sealed) = sol_chain_with_sealed_shares(&world, false);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let members: Vec<Member> = (0..3).map(|i| member(dir.path(), &sol, &world, i, Some(&sealed[i].1))).collect();
+    let (roster, admins) = roster(&world, &sol, &members);
+    // Participant 1 again, on a signer whose trust waits 600 seconds.
+    let mut roots = world.trust_roots(vec![sol.chain.profile.clone()]);
+    world.resign_trust(&mut roots, |c| c.privilege_expansion_delay_seconds = 600);
+    let first = world.enroll(&sol.chain.asset, &sol.chain.wallet, &sol.chain.key, &sol.chain.destination);
+    roots.enrolled_materials = Some(first.clone());
+    let provider = Arc::new(FrostEd25519Provider::with_os_rng(pid(1), [0x50; 32]).unwrap());
+    let node = open_node(&pid(1), roots, sol.chain.adapter.clone(), provider.clone());
+    let delayed = Member { provider, signer: node.signer, keys: members[0].keys.clone() };
+    let core = core(dir.path(), &world, &roster, &admins, 0, &delayed, "delayed");
+
+    let refreshed = KeyDescriptor { key_epoch: Epoch(2), ..sol.chain.key.clone() };
+    let next = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(2), [&sol.chain.asset], [&sol.chain.wallet], [&vault()], [&refreshed], [&sol.chain.destination]).unwrap(),
+        &world.admins[..2],
+    )
+    .unwrap();
+    let state = core.core.advance_material_enrollment(next.clone()).unwrap();
+    assert_eq!(state, oic_signer::TrustChangeState::Scheduled { activates_at: UnixSeconds(NOW + 600) });
+    assert_eq!(delayed.signer.material_enrollment(), Some(first.clone()), "not in force before the delay");
+    let _ = core.core.outbound_at(0);
+    assert_eq!(delayed.signer.material_enrollment(), Some(first), "a sweep before the delay changes nothing");
+    world.clock.advance(600);
+    let _ = core.core.outbound_at(0);
+    assert_eq!(delayed.signer.material_enrollment(), Some(next), "the sweep puts it in force once the delay passed");
+    let journal = actions(&core.audit);
+    let at = |a: &str| journal.iter().position(|x| x == a).unwrap_or_else(|| panic!("no {a} in {journal:?}"));
+    assert!(at("signer.enrollment_scheduled") < at("signer.enrollment_advanced"));
+    assert!(!core.core.status().halted, "the core keeps running");
 }

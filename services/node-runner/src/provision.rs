@@ -8,8 +8,9 @@
 
 use crate::files::{self, NodeConfig, ProvisionedRoots, Role};
 use ed25519_dalek::SigningKey;
-use oic_adapter_api::ChainAdapter as _;
+use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::CryptoProvider as _;
+use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes};
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
 use oic_domain_types::*;
 use oic_membership::{Activation, AdminTrust, ChannelSpec, Committee, CommitteeKind, Node, PeerClass, RosterBody, SignedRoster, TrustDomain, roster_hash};
@@ -38,6 +39,8 @@ pub struct ProvisionOptions {
     pub pkcs11: Option<Pkcs11Provision>,
     /// Require AWS Nitro attestation of every signer.
     pub tee: Option<TeeProvision>,
+    /// The chain the signers hold a key for (default Solana).
+    pub chain: files::Chain,
 }
 
 /// The token [`provision`] generates keys in: one AES-256 key per signer
@@ -136,9 +139,10 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
     // Each signer's sealing key. The chain key itself is generated later,
     // over the network, by the running signer cores (`oic-node ceremony`).
     let sealing: Vec<[u8; 32]> = (0..SIGNERS).map(|_| random_secret()).collect();
-    let backend = FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities();
-
-    let adapter = oic_adapter_solana::SolanaAdapter;
+    let (backend, adapter): (_, Box<dyn ChainAdapter>) = match options.chain {
+        files::Chain::Solana => (FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities(), Box::new(oic_adapter_solana::SolanaAdapter)),
+        files::Chain::Evm => (Cggmp24Secp256k1Provider::with_os_rng(files::participant(0), random_secret()).capabilities(), Box::new(oic_adapter_evm::EvmAdapter)),
+    };
     let build_hash = adapter.manifest().verifier_build_hash;
     let nodes: Vec<Node> = (0..NODES)
         .map(|i| Node {
@@ -186,25 +190,27 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
             })
             .collect(),
         nodes,
-        committees: vec![
-            Committee {
-                committee_id: CommitteeId::unchecked("dev-chain-key"),
+        // The chain key's committee at epoch 1 and at each later epoch a
+        // refresh or repair moves to (RFC 0001 §6.1), all three signers.
+        committees: (1..=files::KEY_EPOCHS)
+            .map(|epoch| Committee {
+                committee_id: CommitteeId::unchecked(if epoch == 1 { "dev-chain-key".to_string() } else { format!("dev-chain-key-{epoch}") }),
                 kind: CommitteeKind::Key {
                     key_id: files::key_id(),
-                    key_epoch: Epoch(1),
+                    key_epoch: Epoch(epoch),
                     participants: (0..SIGNERS).map(files::participant).collect(),
-                    backend,
+                    backend: backend.clone(),
                 },
                 members: (0..SIGNERS).map(files::node_id).collect(),
                 threshold: 2,
-            },
-            Committee {
+            })
+            .chain([Committee {
                 committee_id: CommitteeId::unchecked("dev-authority"),
                 kind: CommitteeKind::AuthorityD1,
                 members: vec![files::node_id(AUTHORITY)],
                 threshold: 1,
-            },
-        ],
+            }])
+            .collect(),
         channel_acl: vec![
             acl(0, all.clone(), all),
             acl(10, vec![oic_membership::Role::Gateway, oic_membership::Role::Signer], vec![oic_membership::Role::Gateway, oic_membership::Role::Signer]),
@@ -311,7 +317,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         let software_keys = key_protection.is_none();
         files::write_json(
             &dir.join("node.json"),
-            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness, key_protection, tee_attestation },
+            &NodeConfig { role, index, provisioned_at: now, development_only: true, ledger_witness, key_protection, tee_attestation, chain: options.chain },
         )?;
         files::write_canonical(&dir.join("roster.bin"), &roster)?;
         files::write_canonical(&dir.join("admins.bin"), &(admins.threshold, admins.credentials.clone()))?;
@@ -385,8 +391,57 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         files::at_rest_key(&authority_dir, &files::read_config(&authority_dir)?)?,
     )?;
     files::write_canonical(&retained.join("authority-checkpoint"), &authority.checkpoint()?)?;
+    if options.chain == files::Chain::Evm {
+        evm_key(out, &roster)?;
+    }
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
     println!("roster hash {}", hash.to_hex());
+    Ok(())
+}
+
+/// DEVELOPMENT ONLY (not audited; never use with real funds): generate an
+/// EVM topology's cggmp24 2-of-3 chain key on this machine, store each
+/// signer's sealed share in its `keys/` store as a completed ceremony would,
+/// and enroll the key. Each signer's provider comes from its own directory
+/// (sealing key or token, identity `peer.key`, durable epoch floor), so the
+/// cores load exactly these shares. Every signer's Paillier primes are
+/// generated on its own thread (about a minute each).
+fn evm_key(out: &Path, roster: &SignedRoster) -> OicResult<()> {
+    let dirs: Vec<std::path::PathBuf> = (0..SIGNERS).map(|i| out.join(format!("node-{i}"))).collect();
+    let providers = dirs
+        .iter()
+        .map(|dir| crate::corerun::ecdsa_provider(dir, &files::read_config(dir)?, roster))
+        .collect::<OicResult<Vec<_>>>()?;
+    let primes: Vec<Primes> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..SIGNERS).map(|_| s.spawn(|| Primes::generate(&mut OsRng))).collect();
+        handles.into_iter().map(|h| h.join().map_err(|_| OicError::internal("prime generation thread panicked"))).collect::<OicResult<Vec<_>>>()
+    })?;
+    let result = oic_crypto_provider_cggmp24_secp256k1::run_dkg(
+        &providers.iter().collect::<Vec<_>>(),
+        &oic_crypto_provider::KeygenCeremony {
+            key_id: files::key_id(),
+            key_epoch: crate::ceremony::chain_key_epoch(roster)?,
+            institution_id: files::institution(),
+            environment_id: files::environment(),
+            participants: (0..SIGNERS).map(files::participant).collect(),
+            threshold: 2,
+            networks: vec![NetworkId::unchecked("dev-reference")],
+            recovery_profile: "development-only".into(),
+        },
+        primes,
+    )?;
+    for (dir, (participant, sealed)) in dirs.iter().zip(&result.sealed_shares) {
+        if *participant != files::participant(files::read_config(dir)?.index) {
+            return Err(OicError::internal("key ceremony shares are out of order"));
+        }
+        let (descriptor_path, share_path) = oic_service_signer_core::ceremony_key_paths(&dir.join("keys"), &result.descriptor.key_id, result.descriptor.key_epoch);
+        files::private_dir(descriptor_path.parent().ok_or_else(|| OicError::internal("key path has no directory"))?)?;
+        files::write_secret(&share_path, sealed.as_slice())?;
+        // The descriptor last: a key directory without it is an interrupted write.
+        files::write_canonical(&descriptor_path, &result.descriptor)?;
+    }
+    crate::ceremony::enroll(out, &result.descriptor)?;
+    println!("DEVELOPMENT ONLY: generated the cggmp24 EVM chain key; group key {}", oic_signer::public_key_hash(&result.descriptor.public_key)?.to_hex());
     Ok(())
 }
 

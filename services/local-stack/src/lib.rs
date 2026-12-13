@@ -4,11 +4,10 @@
 //! Not audited; never use it with real funds.
 //!
 //! One process runs the API, one D1 authority, the coordinator with
-//! co-resident signers (EVM and Bitcoin 1-of-1 development keys, Solana and
-//! XRPL FROST 2-of-3), the broadcaster, the reconciler and durable EVM,
-//! Solana, Bitcoin and XRPL simulators, all on local files under one state
-//! directory. Installs bootstrapped before Bitcoin and XRPL were provisioned
-//! keep opening with EVM and Solana only.
+//! co-resident signers (EVM cggmp24 2-of-3, Bitcoin 1-of-1 development key,
+//! Solana and XRPL FROST 2-of-3), the broadcaster, the reconciler and durable
+//! EVM, Solana, Bitcoin and XRPL simulators, all on local files under one
+//! state directory.
 //!
 //! How to use it (the `oic-local-stack` binary wraps these calls):
 //!
@@ -283,6 +282,12 @@ impl Stack {
         }
         let p: Provisioned = serde_json::from_value(raw).map_err(io)?;
         let secrets: Secrets = read(&state.join("secrets.json"))?;
+        if p.keys.first().is_some_and(|k| k.backend_id == oic_crypto_provider_dev::BACKEND_ID) {
+            return Err(OicError::new(
+                ErrorCode::RecoveryRequired,
+                "local stack storage: this install's EVM wallet uses the development single-key backend, which the local stack no longer runs (EVM is now cggmp24 2-of-3), and it cannot be converted in place. It holds only development simulator funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+            ));
+        }
         let dev_admin = dev_admin::DevelopmentAdminKeys::load(state, &p)?;
         let live = p.network != NetworkKind::Simulator;
         // Live: EVM, Solana, Bitcoin, plus XRPL in installs whose key
@@ -294,7 +299,7 @@ impl Stack {
             (false, false) => 2,
             (false, true) => 4,
         };
-        let sealing_count = [0, 0, 4, 0, 8][chain_count];
+        let sealing_count = [0, 0, 6, 0, provision::SIMULATOR_SEALING_KEYS][chain_count];
         if p.schema_version != 2
             || p.keys.len() != chain_count
             || p.sealed.len() != chain_count
@@ -302,7 +307,7 @@ impl Stack {
             || p.profiles.len() != chain_count
             || p.destinations.len() < chain_count
             || p.assets.len() < chain_count
-            || (!live && secrets.sealing.len() != sealing_count)
+            || (!live && (secrets.sealing.len() != sealing_count || secrets.identities.len() != p.sealed[0].len()))
         {
             return Err(io("invalid local provisioning format"));
         }
@@ -484,7 +489,14 @@ impl Stack {
             for (share_index, (participant, _)) in p.sealed[key_index].iter().enumerate() {
                 let i = signers.len() + share_index;
                 let provider: Arc<dyn CryptoProvider> = match &ceremony {
-                    // DEVELOPMENT 1-of-1: the EVM and Bitcoin keys.
+                    // cggmp24 2-of-3: the EVM key.
+                    None if key_index == 0 => {
+                        let provider = Arc::new(provision::evm_provider(participant, secrets.sealing[i], secrets.identities[share_index])?);
+                        identities.insert(participant.clone(), provider.identity_public_key()?);
+                        cggmp.push(provider.clone());
+                        provider
+                    }
+                    // DEVELOPMENT 1-of-1: the Bitcoin key.
                     None if key.backend_id == oic_crypto_provider_dev::BACKEND_ID => {
                         Arc::new(DevSingleKeyProvider::with_os_rng(key.scheme, secrets.sealing[i])?)
                     }
@@ -804,6 +816,8 @@ impl Stack {
             users: Some(desk),
             tokens: Default::default(),
             checks: oic_service_api::PreSignChecks::from_env()?,
+            // Co-resident in-process signers run no signer-core ceremonies.
+            ceremonies: None,
             signer_domains: Some(local_signers.clone() as Arc<dyn oic_service_api::SignerDomains>),
             wallet_locks: Default::default(),
         });
@@ -991,8 +1005,8 @@ impl Stack {
     pub fn catalog(&self) -> OicResult<Value> {
         let p = &self.provisioned;
         let backend_limits = match p.network {
-            NetworkKind::Simulator if p.ledger_seeds.is_some() => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","bitcoin":"DEVELOPMENT 1-of-1 secp256k1 (P2WPKH)","xrpl":"FROST Ed25519 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
-            NetworkKind::Simulator => json!({"evm":"DEVELOPMENT 1-of-1 secp256k1","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
+            NetworkKind::Simulator if p.ledger_seeds.is_some() => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one development process","solana":"FROST 2-of-3, co-resident in one development process","bitcoin":"DEVELOPMENT 1-of-1 secp256k1 (P2WPKH)","xrpl":"FROST Ed25519 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
+            NetworkKind::Simulator => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one development process","solana":"FROST 2-of-3, co-resident in one development process","recovery":"local files only; no independent rollback witness"}),
             _ if p.keys.len() == 4 => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","xrpl":"FROST Ed25519 2-of-3, co-resident in one process","recovery":"local files only; no independent rollback witness"}),
             _ => json!({"evm":"cggmp24 2-of-3 threshold ECDSA, co-resident in one process","solana":"FROST Ed25519 2-of-3, co-resident in one process","bitcoin":"cggmp24 2-of-3 threshold ECDSA (P2WPKH), co-resident in one process","recovery":"local files only; no independent rollback witness"}),
         };

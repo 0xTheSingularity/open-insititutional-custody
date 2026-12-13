@@ -566,6 +566,254 @@ impl ExternalHighWater for FileHighWater {
     }
 }
 
+/// The retired-epoch floor of threshold keys: per key, the newest key epoch
+/// a provider instance installed, kept on storage outside its share store
+/// (RFC 0001 §6.1, §7.4; A33).
+///
+/// A refresh retires the old share epoch. Providers refuse a retired epoch
+/// in memory; with a floor (`with_epoch_floor` on the FROST and cggmp24
+/// providers) they also check and raise this durable record, so a fresh
+/// process restored from an old backup refuses the retired share too.
+/// Implementations must make `advance` durable before returning and must
+/// never lower the floor: a lower epoch is a no-op, not an error.
+pub trait KeyEpochFloor: Send + Sync {
+    /// The newest epoch recorded for `key_id`; `Epoch(0)` when none was.
+    fn load(&self, key_id: &KeyId) -> OicResult<Epoch>;
+    /// Durably raise `key_id`'s floor to at least `epoch`.
+    fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()>;
+    /// Raise `key_id`'s floor to `epoch` as [`Self::advance`] does, but
+    /// refuse (`ResourceConflict`) when it is already above `epoch`, as one
+    /// step: an install checked against the floor cannot pass after another
+    /// instance raised it. Implementations shared between instances must
+    /// override this to hold their lock across the check and the write.
+    /// Refuses (`InvalidRequest`) epoch 0, which `load` cannot tell from no
+    /// floor: key epochs start at 1.
+    fn raise_to(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        refuse_epoch_zero(key_id, epoch)?;
+        refuse_below(key_id, epoch, self.load(key_id)?)?;
+        self.advance(key_id, epoch)
+    }
+    /// Record `epoch` as the first floor of a fresh key: refuse
+    /// (`ResourceConflict`) when `key_id` already has a floor, as one step,
+    /// so two instances cannot both create a key under one key ID.
+    /// Implementations shared between instances must override this to hold
+    /// their lock across the check and the write. Refuses (`InvalidRequest`)
+    /// epoch 0, as [`Self::raise_to`] does.
+    fn claim(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        refuse_epoch_zero(key_id, epoch)?;
+        refuse_taken(key_id, self.load(key_id)?)?;
+        self.advance(key_id, epoch)
+    }
+}
+
+/// An epoch-0 floor would read as no floor, so a share at epoch 0 could
+/// be replaced by a fresh key under its ID: a durable floor takes none.
+fn refuse_epoch_zero(key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+    if epoch == Epoch(0) {
+        return Err(OicError::invalid_request(format!("key {key_id} epoch 0 has no durable floor; key epochs start at 1")));
+    }
+    Ok(())
+}
+
+fn refuse_taken(key_id: &KeyId, floor: Epoch) -> OicResult<()> {
+    if floor > Epoch(0) {
+        return Err(OicError::resource_conflict(format!("key {key_id} already has durable floor {}; a new key needs a new key ID", floor.0)));
+    }
+    Ok(())
+}
+
+/// What [`FileKeyEpochFloor`] checks before it writes the floor.
+#[derive(Clone, Copy)]
+enum FloorCheck {
+    None,
+    NotBelow,
+    Unclaimed,
+}
+
+fn refuse_below(key_id: &KeyId, epoch: Epoch, floor: Epoch) -> OicResult<()> {
+    if epoch < floor {
+        return Err(OicError::resource_conflict(format!("key {key_id} epoch {} is retired on this instance (durable floor {})", epoch.0, floor.0)));
+    }
+    Ok(())
+}
+
+/// [`KeyEpochFloor`] kept as one [`FileHighWater`] file per key in a
+/// directory: `<dir>/<hex SHA-256 of key_id>.epoch`, written atomically.
+///
+/// Put the directory beside the ledger's external mark, outside the node
+/// directory and its backups, for the same reason as [`FileHighWater`]:
+/// in the same directory as the shares it is restored with them.
+/// `oic-node provision` places it under `<out>/ledger-witness/`.
+///
+/// ```
+/// use oic_domain_types::{Epoch, KeyId};
+/// use oic_one_time_state_ledger::{FileKeyEpochFloor, KeyEpochFloor};
+/// let dir = tempfile::tempdir().unwrap();
+/// let floor = FileKeyEpochFloor::new(dir.path().join("floors"));
+/// let key = KeyId::unchecked("key-sol");
+/// assert_eq!(floor.load(&key).unwrap(), Epoch(0));
+/// floor.advance(&key, Epoch(2)).unwrap();
+/// floor.advance(&key, Epoch(1)).unwrap(); // never lowers
+/// assert_eq!(FileKeyEpochFloor::new(dir.path().join("floors")).load(&key).unwrap(), Epoch(2));
+/// ```
+pub struct FileKeyEpochFloor {
+    dir: PathBuf,
+    /// Serializes `advance` within this instance; the `.lock` file in the
+    /// directory serializes it across instances and processes.
+    lock: Mutex<()>,
+}
+
+impl FileKeyEpochFloor {
+    /// Use (or later create, mode 0700) the floor directory `dir`.
+    ///
+    /// Contract: `dir`'s parent is a durable directory that provisioning
+    /// created and synced before any instance runs (`oic-node` keeps the
+    /// floor beside the ledger witness, in the witness file's directory).
+    /// Advances sync up to that parent and never open ancestors above it.
+    /// A missing parent (`AuthorityUnavailable`) and a parent that is
+    /// itself a floor directory (`InvalidRequest`) are refused.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        FileKeyEpochFloor { dir: dir.into(), lock: Mutex::new(()) }
+    }
+
+    /// Create `dir` (mode 0700) with its `.anchor` file naming its parent,
+    /// the directory that holds the new entry. The parent must already
+    /// exist (`AuthorityUnavailable` otherwise): this never creates one,
+    /// because another instance could take a parent it had not yet synced
+    /// for durable. The directory is assembled under a temporary name and
+    /// renamed into place, so whenever `dir` exists its `.anchor` does too.
+    fn create(&self) -> OicResult<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let anchor = self.dir.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = as_dir(&anchor).to_path_buf();
+        if !parent.is_dir() {
+            return Err(unavailable(format!("floor directory parent {} does not exist; create it (it holds the ledger witness)", parent.display())));
+        }
+        // Another floor directory is not a durable anchor: its creator may
+        // not yet have synced its own entry. Every floor directory appears
+        // with its `.anchor` already inside, so a nested one is refused.
+        if parent.join(".anchor").exists() {
+            return Err(OicError::invalid_request(format!("floor directory parent {} is itself a floor directory", parent.display())));
+        }
+        let name = self.dir.file_name().ok_or_else(|| OicError::invalid_request("floor directory has no name"))?;
+        // A staging name of its own per attempt (process id and a counter):
+        // `create_new`-style `mkdir` fails rather than reuse a directory, and
+        // this never removes a staging directory another attempt may own.
+        static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut temp = name.to_os_string();
+        temp.push(format!(".creating-{}-{}", std::process::id(), ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let staging = parent.join(temp);
+        fs::DirBuilder::new().mode(0o700).create(&staging).map_err(unavailable)?;
+        let staged = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(staging.join(".anchor"))?;
+            file.write_all(anchor.as_os_str().as_bytes())?;
+            file.sync_all()?;
+            fs::File::open(&staging)?.sync_all()
+        })();
+        if let Err(e) = staged {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(unavailable(e));
+        }
+        match fs::rename(&staging, &self.dir) {
+            Ok(()) => Ok(()),
+            // Another instance created it first (with its `.anchor`, so the
+            // rename onto a non-empty directory failed): use theirs.
+            Err(_) if self.dir.join(".anchor").exists() => fs::remove_dir_all(&staging).map_err(unavailable),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(unavailable(e))
+            }
+        }
+    }
+
+    /// The ancestor up to which an advance syncs: the one `.anchor` names,
+    /// or `dir` itself for a directory made by other means (an operator,
+    /// or an earlier release that synced every ancestor before any floor).
+    fn anchor(&self) -> OicResult<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        match fs::read(self.dir.join(".anchor")) {
+            Ok(bytes) => Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.dir.clone()),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    fn mark(&self, key_id: &KeyId) -> FileHighWater {
+        FileHighWater::new(self.dir.join(format!("{}.epoch", sha256(key_id.as_str().as_bytes()).to_hex())))
+    }
+}
+
+impl KeyEpochFloor for FileKeyEpochFloor {
+    fn load(&self, key_id: &KeyId) -> OicResult<Epoch> {
+        self.mark(key_id).load().map(Epoch)
+    }
+
+    fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        self.locked(key_id, epoch, FloorCheck::None)
+    }
+
+    fn raise_to(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        self.locked(key_id, epoch, FloorCheck::NotBelow)
+    }
+
+    fn claim(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
+        self.locked(key_id, epoch, FloorCheck::Unclaimed)
+    }
+}
+
+impl FileKeyEpochFloor {
+    /// Raise the floor of `key_id` to `epoch` under both locks, after
+    /// `check` against the floor read under them.
+    fn locked(&self, key_id: &KeyId, epoch: Epoch, check: FloorCheck) -> OicResult<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !matches!(check, FloorCheck::None) {
+            refuse_epoch_zero(key_id, epoch)?;
+        }
+        let _held = self.lock.lock();
+        if !self.dir.exists() {
+            self.create()?;
+        }
+        // Other instances, in this or another process, may use the same
+        // directory: an exclusive lock on its lock file covers the whole
+        // read, compare and write, so no advance can lower the floor.
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(self.dir.join(".lock")).map_err(unavailable)?;
+        lock.lock().map_err(unavailable)?;
+        // Persist every directory entry created on the way to the floor
+        // (the directories from `dir` up to the pre-existing anchor, which
+        // holds the first new entry), or a crash could lose one and with it
+        // the refusal of retired shares. The anchor is recorded in `dir`, so
+        // any later instance syncs the same chain: synced on every advance,
+        // not only after creating them, a retry after a failed sync syncs
+        // again; advances are rare. Ancestors above the anchor are never
+        // opened, so they need not be readable.
+        let anchor = self.anchor()?;
+        for dir in self.dir.ancestors() {
+            fs::File::open(as_dir(dir)).and_then(|f| f.sync_all()).map_err(unavailable)?;
+            if dir == anchor {
+                break;
+            }
+        }
+        let mark = self.mark(key_id);
+        match check {
+            FloorCheck::None => {}
+            FloorCheck::NotBelow => refuse_below(key_id, epoch, Epoch(mark.load()?))?,
+            FloorCheck::Unclaimed => refuse_taken(key_id, Epoch(mark.load()?))?,
+        }
+        mark.advance(epoch.0)
+    }
+}
+
+/// `path`, or the current directory for the empty path a relative path's
+/// last ancestor is.
+fn as_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
 impl FileLedger {
     /// Open (or create) the log at `path` and replay it. Fails with
     /// `RecoveryRequired` if the log is corrupt, or if the replayed mutation
@@ -825,6 +1073,126 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> OicResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `raise_to` refuses an epoch below the floor another instance on the
+    /// same directory raised, and raises it otherwise.
+    #[test]
+    fn raise_to_refuses_below_a_floor_another_instance_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (FileKeyEpochFloor::new(dir.path()), FileKeyEpochFloor::new(dir.path()));
+        let key = KeyId::unchecked("k");
+        a.advance(&key, Epoch(5)).unwrap();
+        assert_eq!(b.raise_to(&key, Epoch(4)).unwrap_err().code, ErrorCode::ResourceConflict);
+        assert_eq!(a.load(&key).unwrap(), Epoch(5), "the refusal left the floor alone");
+        b.raise_to(&key, Epoch(5)).expect("the floor epoch itself passes");
+        b.raise_to(&key, Epoch(6)).unwrap();
+        assert_eq!(a.load(&key).unwrap(), Epoch(6));
+        // A fresh key claims an unused key ID once.
+        let fresh = KeyId::unchecked("fresh");
+        a.claim(&fresh, Epoch(1)).unwrap();
+        assert_eq!(b.claim(&fresh, Epoch(1)).unwrap_err().code, ErrorCode::ResourceConflict);
+        assert_eq!(b.claim(&key, Epoch(7)).unwrap_err().code, ErrorCode::ResourceConflict);
+        // Epoch 0 reads as no floor, so neither step takes it.
+        let zero = KeyId::unchecked("zero");
+        assert_eq!(a.raise_to(&zero, Epoch(0)).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(a.claim(&zero, Epoch(0)).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+
+    /// A parent sync that failed after the floor directory was created is
+    /// repeated by a new instance: the anchor it syncs up to is recorded in
+    /// the directory, not taken from what exists when the instance opens.
+    #[test]
+    fn a_new_instance_repeats_a_failed_parent_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let witness = root.path().join("witness");
+        fs::create_dir(&witness).unwrap();
+        let key = KeyId::unchecked("k");
+        // Write and search, not read: the floor directory can be created
+        // under `witness`, but `witness` cannot be opened to sync it.
+        fs::set_permissions(&witness, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::File::open(&witness).is_ok() {
+            // A privileged runner ignores the mode; nothing to fault here.
+            fs::set_permissions(&witness, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let first = FileKeyEpochFloor::new(witness.join("floors"));
+        assert_eq!(first.advance(&key, Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+        assert!(witness.join("floors").exists(), "the directory was created before the sync failed");
+        let second = FileKeyEpochFloor::new(witness.join("floors"));
+        assert_eq!(second.advance(&key, Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable, "the new instance syncs the parent again");
+        fs::set_permissions(&witness, fs::Permissions::from_mode(0o700)).unwrap();
+        second.advance(&key, Epoch(1)).unwrap();
+        assert_eq!(second.load(&key).unwrap(), Epoch(1));
+    }
+
+    /// A floor directory is only made inside a parent that already exists:
+    /// a parent this code created could be taken as another instance's
+    /// anchor before its own entry was synced.
+    #[test]
+    fn a_floor_needs_an_existing_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let floor = FileKeyEpochFloor::new(root.path().join("missing").join("floors"));
+        assert_eq!(floor.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::AuthorityUnavailable);
+        assert!(!root.path().join("missing").exists(), "no parent was created");
+        // A floor directory is no anchor: its creator may not have synced
+        // its entry yet, so a floor nested in it is refused.
+        let outer = FileKeyEpochFloor::new(root.path().join("new"));
+        outer.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap();
+        let nested = FileKeyEpochFloor::new(root.path().join("new").join("floors"));
+        assert_eq!(nested.advance(&KeyId::unchecked("k"), Epoch(1)).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert!(!root.path().join("new").join("floors").exists());
+    }
+
+    /// Instances in one process that create the same floor directory at
+    /// once each stage under a name of their own: whichever rename wins,
+    /// the directory holds its `.anchor`, every instance records its floor
+    /// and no staging directory is left behind.
+    #[test]
+    fn concurrent_instances_create_one_anchored_floor() {
+        for round in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("floors");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8u64)
+                .map(|i| {
+                    let (dir, barrier) = (dir.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let floor = FileKeyEpochFloor::new(dir);
+                        barrier.wait();
+                        floor.advance(&KeyId::unchecked(format!("k{i}")), Epoch(i + 1))
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap().unwrap();
+            }
+            assert_eq!(fs::read(dir.join(".anchor")).unwrap(), root.path().as_os_str().as_encoded_bytes(), "round {round}");
+            let left: Vec<_> = fs::read_dir(root.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, vec![std::ffi::OsString::from("floors")], "round {round}");
+            let floor = FileKeyEpochFloor::new(&dir);
+            assert!((0..8u64).all(|i| floor.load(&KeyId::unchecked(format!("k{i}"))).unwrap() == Epoch(i + 1)), "round {round}");
+        }
+    }
+
+    /// The floor directory's creation is synced up to the nearest ancestor
+    /// that existed, not through ancestors the service cannot read.
+    #[test]
+    fn advance_syncs_only_up_to_the_existing_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        let witness = private.join("witness");
+        fs::create_dir_all(&witness).unwrap();
+        let floor = FileKeyEpochFloor::new(witness.join("floors"));
+        // Search permission only: the service reaches the witness by path
+        // but cannot open `private` for reading.
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o100)).unwrap();
+        let result = floor.advance(&KeyId::unchecked("k"), Epoch(1));
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(floor.load(&KeyId::unchecked("k")).unwrap(), Epoch(1));
+    }
 
     #[test]
     fn record_id_is_length_prefixed() {

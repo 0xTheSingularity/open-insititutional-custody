@@ -22,7 +22,12 @@
 //!    `--witness-checkpoint` for the authority, `--retained` for the
 //!    witness); `oic-node run --check` on the gateway exits 0 once the
 //!    topology converges.
-//! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key.
+//! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key
+//!    (`provision --chain evm` instead generates a cggmp24 EVM key while
+//!    provisioning). `oic-node refresh --base <dir>` refreshes its shares and
+//!    `oic-node repair --base <dir> --target N` rebuilds signer N's lost
+//!    share; both run as signer-core ceremonies for either chain (not
+//!    audited; never use with real funds).
 //!    To add a super wallet user, stop the signers and run
 //!    `oic-node register-user --base <dir> --registration <file>` (see
 //!    `users.rs`; not audited, never use with real funds).
@@ -109,6 +114,13 @@ enum Cmd {
         /// The oldest attestation document a signer core accepts, in seconds.
         #[arg(long, default_value_t = 600, requires = "tee_measurement")]
         tee_max_age: u64,
+        /// The chain the signers hold a key for: `solana` (FROST Ed25519,
+        /// generated later by `oic-node ceremony`) or `evm` (cggmp24
+        /// threshold ECDSA, generated now on this machine; generating each
+        /// signer's Paillier primes takes about a minute). Not audited;
+        /// never use with real funds.
+        #[arg(long, value_enum, default_value_t = files::Chain::Solana)]
+        chain: files::Chain,
     },
     /// Print the approved build hash of an AWS Nitro enclave image from its
     /// PCR0, PCR1 and PCR2 (hex, as `nitro-cli describe-eif` prints them),
@@ -208,6 +220,33 @@ enum Cmd {
         #[arg(long)]
         tee_root_certificate: Option<PathBuf>,
     },
+    /// DEVELOPMENT ONLY (not audited; never use with real funds): refresh
+    /// the chain key's shares among the running signers (RFC 0001 §6.1): a
+    /// new share each at the next key epoch, same key and address, old
+    /// shares erased and refused from then on. Enrolls the new descriptor.
+    Refresh {
+        /// The topology directory `provision --out` created.
+        #[arg(long)]
+        base: PathBuf,
+        /// Seconds to wait for every signer to complete.
+        #[arg(long, default_value_t = 600)]
+        budget: u64,
+    },
+    /// DEVELOPMENT ONLY (not audited; never use with real funds): repair a
+    /// lost share (RFC 0001 §7.4). The target signer runs without its share
+    /// (after `readmit` approved its new instance); the other two signers
+    /// help it rebuild a share of the same key. Enrolls the result.
+    Repair {
+        /// The topology directory `provision --out` created.
+        #[arg(long)]
+        base: PathBuf,
+        /// Index (0 to 2) of the signer whose share was lost.
+        #[arg(long)]
+        target: usize,
+        /// Seconds to wait for every signer to complete.
+        #[arg(long, default_value_t = 600)]
+        budget: u64,
+    },
     /// DEVELOPMENT ONLY (not audited; never use with real funds): register a
     /// super wallet user with every stopped signer after the ceremony, and
     /// enroll its user key. Prints the signers' common user view as JSON.
@@ -240,7 +279,7 @@ fn main() -> std::process::ExitCode {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(tracing_subscriber::EnvFilter::from_default_env()))
         .init();
     let result = match Cli::parse().command {
-        Cmd::Provision { out, address, pkcs11_module, pkcs11_token, pkcs11_pin_file, tee_measurement, tee_root_certificate, tee_max_age } => (|| {
+        Cmd::Provision { out, address, pkcs11_module, pkcs11_token, pkcs11_pin_file, tee_measurement, tee_root_certificate, tee_max_age, chain } => (|| {
             let pkcs11 = match (pkcs11_module, pkcs11_token, pkcs11_pin_file) {
                 (Some(module), Some(token_label), Some(pin_file)) => Some(provision::Pkcs11Provision { module, token_label, pin_file }),
                 _ => None,
@@ -253,7 +292,7 @@ fn main() -> std::process::ExitCode {
                 }),
                 None => None,
             };
-            provision::provision(&out, &address, wall_clock(), &provision::ProvisionOptions { pkcs11, tee })
+            provision::provision(&out, &address, wall_clock(), &provision::ProvisionOptions { pkcs11, tee, chain })
         })(),
         Cmd::TeeMeasurement { pcr0, pcr1, pcr2 } => (|| {
             let pcr = |h: &str| hex::decode(h).map_err(|_| OicError::invalid_request("PCRs are hex"));
@@ -280,6 +319,8 @@ fn main() -> std::process::ExitCode {
         Cmd::Readmit { base } => readmit::readmit(&base, wall_clock()),
         Cmd::Ceremony { base, budget, tee_root_certificate } => files::nitro_verifier(tee_root_certificate.as_deref())
             .and_then(|verifier| ceremony::generate(&base, wall_clock(), Duration::from_secs(budget), &verifier).map(|_| ())),
+        Cmd::Refresh { base, budget } => ceremony::refresh_or_repair(&base, None, wall_clock(), Duration::from_secs(budget)).map(|_| ()),
+        Cmd::Repair { base, target, budget } => ceremony::refresh_or_repair(&base, Some(target), wall_clock(), Duration::from_secs(budget)).map(|_| ()),
         Cmd::RegisterUser { base, registration } => (|| {
             let bytes = std::fs::read(&registration).map_err(|e| OicError::invalid_request(format!("registration file: {e}")))?;
             let registration = serde_json::from_slice(&bytes).map_err(|e| OicError::invalid_request(format!("registration JSON: {e}")))?;

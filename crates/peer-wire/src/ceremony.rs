@@ -31,6 +31,14 @@ use serde::{Deserialize, Serialize};
 /// refresh or repair, with secret packages encrypted to the recipient's
 /// participant key.
 pub const CEREMONY_PROTOCOL_VERSION: &str = "oic-frost-ed25519-dkg/1";
+/// `protocol_version` of every `mpc.ceremony` message of a cggmp24
+/// secp256k1 refresh or repair (signer-core's `ecdsa_ceremony`). Its rounds:
+/// [`CEREMONY_OPEN`] and [`CEREMONY_RESULT`] as above (`sequence` equals
+/// `round`), and [`CEREMONY_ROUND2`] for an ordered stream from each party
+/// to each other party (`sequence` 1, 2, ... per sender and recipient) of
+/// encrypted chunks that carry the dealers' reshare deals and the cggmp24
+/// aux-info protocol messages. Not audited; never use with real funds.
+pub const CGGMP24_CEREMONY_PROTOCOL_VERSION: &str = "oic-cggmp24-secp256k1-refresh/1";
 /// `round` of a signed [`CeremonyOpen`].
 pub const CEREMONY_OPEN: u16 = 0;
 /// `round` of a backend DKG round-1 package.
