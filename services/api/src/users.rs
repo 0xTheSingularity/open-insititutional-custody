@@ -819,7 +819,10 @@ impl<S: AuthorityStore> Api<S> {
         if backup.as_ref().is_some_and(|b| b.public.root_id != registration.root_id) || escrow.as_ref().is_some_and(|e| e.public.root_id != registration.root_id) {
             return Err(OicError::invalid_request("the backup and escrow deals must be for the registration's root id"));
         }
-        let network = self.catalog.keys.get(&network_key_id).ok_or_else(|| missing("network key"))?;
+        // The network key at its newest enrolled epoch: after a refresh the
+        // validators register the user at that epoch, so its descriptor must
+        // be built from the same one.
+        let network = &self.newest_epoch(self.catalog.keys.get(&network_key_id).cloned().ok_or_else(|| missing("network key"))?)?;
         let root = registration.root_id;
         if let Some(existing) = desk.user(&root)? {
             return if existing.network_key_id == network_key_id && existing.view.user_point == registration.user_point {
@@ -930,7 +933,7 @@ impl<S: AuthorityStore> Api<S> {
     pub fn user_network(&self, principal: &ApiCredential, network_key_id: &str) -> OicResult<UserNetwork> {
         self.authorize_institution(principal, Scope::Read).or_else(|_| self.authorize_institution(principal, Scope::ManageUsers))?;
         let desk = self.desk()?;
-        let key = self.catalog.keys.get(&KeyId::unchecked(network_key_id)).ok_or_else(|| missing("network key"))?;
+        let key = self.newest_epoch(self.catalog.keys.get(&KeyId::unchecked(network_key_id)).cloned().ok_or_else(|| missing("network key"))?)?;
         Ok(UserNetwork {
             network_key_id: key.key_id.clone(),
             committee: key.participants.clone(),
