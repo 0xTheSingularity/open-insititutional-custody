@@ -254,7 +254,7 @@ async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> I
         assert!(c.get(forbidden).is_none());
     }
     // The signers loaded the provisioned enrollment, so they sign for every
-    // provisioned asset; a token enrolled later appears after a restart.
+    // provisioned asset; a token enrolled later appears once they put it in force.
     let provisioned: Vec<&Value> = c["assets"].as_array().unwrap().iter().map(|a| &a["asset_id"]).collect();
     let signer: Vec<&Value> = c["signer_assets"].as_array().unwrap().iter().collect();
     assert_eq!(signer.len(), 4, "{c}");
@@ -965,6 +965,10 @@ async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
     let kept = oic_signer::TrustChangeStore::load(&store).unwrap();
     assert_eq!(kept.len(), 1, "the signer keeps the scheduled change across the restart");
     assert_eq!(kept[0].outcome.epoch, Epoch(4));
+    // The signers reopen with the enrollment they put in force, which the
+    // stack keeps beside the configuration.
+    let held: MaterialEnrollment = serde_json::from_slice(&std::fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    assert_eq!(held.enrollment_epoch, Epoch(1));
 }
 
 async fn assert_open_rejected(install: &Installation) {

@@ -73,6 +73,8 @@ use storage::*;
 /// The signer trust configuration the signers put in force, once a signer
 /// trust proposal changed it (`Stack::sync_signer_trust`).
 const SIGNER_TRUST_FILE: &str = "signer-trust.json";
+/// The material enrollment the signers last put in force.
+const SIGNER_ENROLLMENT_FILE: &str = "signer-enrollment.json";
 
 /// Profile label reported by the catalog and the binary; every surface
 /// states it.
@@ -92,11 +94,9 @@ pub struct Stack {
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
     /// Super wallet users on the Solana FROST key (see `users.rs`).
     users: Arc<users::LocalUsers>,
-    /// Asset hashes in the material enrollment the signers loaded at open.
-    /// A token enrolled later reaches the signers only after a restart.
-    signer_assets: std::collections::BTreeSet<Hash32>,
     /// Every signer of the install, in participant order. Quorum-signed
-    /// signer trust proposals reach them through [`Stack::sync_signer_trust`].
+    /// signer trust proposals and newer material enrollments reach them
+    /// through [`Stack::sync_signer_trust`].
     signers: Vec<Arc<Signer>>,
     /// Where the signer trust configuration the signers put in force is
     /// kept, so a restart opens them with it.
@@ -104,6 +104,10 @@ pub struct Stack {
     /// What `signer_trust_file` durably holds (`None` before the first
     /// write), so a failed write is retried on the next sync.
     signer_trust_saved: std::sync::Mutex<Option<oic_signer::SignerTrustConfig>>,
+    /// Where the material enrollment the signers put in force is kept, and
+    /// what that file durably holds, as for the trust configuration.
+    signer_enrollment_file: PathBuf,
+    signer_enrollment_saved: std::sync::Mutex<Option<MaterialEnrollment>>,
     _lock: File,
 }
 
@@ -316,13 +320,13 @@ impl Stack {
         )?);
         oic_authorization_state::spawn_approval_expiry_sweep(&authority, std::time::Duration::from_secs(5));
         let api_store = Arc::new(ApiStore::open(state.join("api.sqlite"), inst(), environment_id.clone())?);
-        // A token enrolled through `POST /v1/assets/proposals` or a super
-        // wallet user produced a newer admin-signed enrollment; the signers
-        // check its quorum again.
+        // The newest admin-signed enrollment, such as one a token enrolled
+        // through `POST /v1/assets/proposals` or a super wallet user produced.
         let enrolled = users::material_enrollment(state, &p.material_enrollment, &api_store)?;
-        let signer_assets = enrolled.assets.clone();
         let signer_trust_file = state.join(SIGNER_TRUST_FILE);
         let signer_trust_saved: Option<oic_signer::SignerTrustConfig> = if signer_trust_file.exists() { Some(read(&signer_trust_file)?) } else { None };
+        let signer_enrollment_file = state.join(SIGNER_ENROLLMENT_FILE);
+        let signer_enrollment_saved: Option<MaterialEnrollment> = if signer_enrollment_file.exists() { Some(read(&signer_enrollment_file)?) } else { None };
         let roots = TrustRoots {
             trust_config: match (&signer_trust_saved, &p.trust_config) {
                 // The configuration the signers last put in force: they
@@ -337,7 +341,10 @@ impl Stack {
                     c
                 }
             },
-            enrolled_materials: Some(enrolled.clone()),
+            // The enrollment the signers last put in force, else (an install
+            // before they kept one) the newest; `sync_signer_trust` hands
+            // them a newer one through their delayed change path.
+            enrolled_materials: Some(signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone())),
             max_clock_skew_seconds: 30,
         };
         let adapter_list = adapters_for_profiles(&p.profiles)?;
@@ -652,14 +659,15 @@ impl Stack {
                 .to_bytes(),
             dev_admin,
             users,
-            signer_assets,
             signers,
             signer_trust_file,
             signer_trust_saved: std::sync::Mutex::new(signer_trust_saved),
+            signer_enrollment_file,
+            signer_enrollment_saved: std::sync::Mutex::new(signer_enrollment_saved),
             _lock: lock,
         });
         if let Err(e) = stack.sync_signer_trust() {
-            eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+            eprintln!("oic-local-stack: handing signer trust changes and enrollments to the signers: {e}");
         }
         if live && !initial {
             spawn_live_scanner(&stack);
@@ -667,14 +675,19 @@ impl Stack {
         Ok(stack)
     }
     /// Hand every quorum-signed signer trust proposal the signers do not
-    /// hold yet to each signer, in epoch order, then put due ones in force.
+    /// hold yet to each signer, in epoch order, and the newest material
+    /// enrollment (an activated asset proposal advances the API's), then put
+    /// due ones in force.
     ///
     /// Each signer checks the quorum and order again and enforces the
     /// expansion delay on its own clock; it keeps a scheduled change in its
     /// trust change store, so a restart keeps the activation time. Whenever
     /// the configuration in force differs from what `signer-trust.json`
     /// holds it is written there (again after a failed write), and the next
-    /// open uses it. Runs at open and after every request.
+    /// open uses it; the enrollment in force goes to
+    /// `signer-enrollment.json` the same way, so a restart never opens the
+    /// signers with an enrollment they have not put in force (they refuse
+    /// it while a delay is set). Runs at open and after every request.
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
     pub fn sync_signer_trust(&self) -> OicResult<()> {
@@ -682,11 +695,17 @@ impl Stack {
         let mut signed: Vec<oic_signer::SignerTrustConfig> =
             self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
         signed.sort_by_key(|c| c.config_epoch);
+        let enrollment = self.api.store.material_enrollment()?;
         for signer in &self.signers {
             for config in &signed {
                 let in_force = signer.trust_config().config_epoch;
                 if config.config_epoch.0 == in_force.0 + 1 {
                     signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now)?;
+                }
+            }
+            if let Some(e) = &enrollment {
+                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
+                    signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now)?;
                 }
             }
             signer.activate_due_trust_changes(now)?;
@@ -696,6 +715,14 @@ impl Stack {
         if saved.as_ref() != Some(&in_force) {
             replace(&self.signer_trust_file, &in_force)?;
             *saved = Some(in_force);
+        }
+        drop(saved);
+        if let Some(in_force) = self.signers[0].material_enrollment() {
+            let mut saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
+            if saved.as_ref() != Some(&in_force) {
+                replace(&self.signer_enrollment_file, &in_force)?;
+                *saved = Some(in_force);
+            }
         }
         Ok(())
     }
@@ -716,10 +743,10 @@ impl Stack {
     /// policy editor builds on the current rules. `wallets` lists the
     /// provisioned wallets and every API-enrolled one, such as a super
     /// wallet user's, so the console can send from it. `signer_assets`
-    /// lists the asset IDs the running signers can sign for: the signers
-    /// load the material enrollment once at open, so a token enrolled since
-    /// then is missing until the stack restarts, and a console shows it as
-    /// needing a restart instead of offering a send. `signer_trust_config`
+    /// lists the asset IDs the running signers can sign for: those in the
+    /// material enrollment the signers hold in force, so a token enrolled
+    /// while a privilege-expansion delay runs is missing until it passes,
+    /// and a console shows it as pending instead of offering a send. `signer_trust_config`
     /// is the admin-signed signer governance, verifier builds and chain
     /// profiles the signers hold in force (`oic_signer::SignerTrustConfig`);
     /// pending changes are at `GET /v1/signer-trust`.
@@ -738,7 +765,8 @@ impl Stack {
         let mut wallets = p.wallets.clone();
         wallets.extend(self.api.wallets()?.into_iter().filter(|w| p.wallets.iter().all(|x| x.chain_wallet_id != w.chain_wallet_id)));
         // Registry assets the running signers can sign for; an enrolled token
-        // missing here needs a stack restart before it can be sent.
+        // missing here waits for the signers to put its enrollment in force.
+        let held = self.signers[0].material_enrollment().map(|e| e.assets).unwrap_or_default();
         let signer_assets: Vec<AssetId> = self
             .api
             .credentials
@@ -749,7 +777,7 @@ impl Stack {
             .into_iter()
             .map(|e| e.asset)
             .chain(p.assets.iter().cloned())
-            .filter(|a| oic_policy_kernel::asset_hash(a).is_ok_and(|h| self.signer_assets.contains(&h)))
+            .filter(|a| oic_policy_kernel::asset_hash(a).is_ok_and(|h| held.contains(&h)))
             .map(|a| a.asset_id)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()

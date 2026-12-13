@@ -900,3 +900,23 @@ async fn signer_trust_activation_rechecks_the_enrollment_in_force() {
     assert_eq!((status, state(&done)), (StatusCode::OK, "rejected".into()), "{done}");
     assert_eq!(api.current_signer_trust().unwrap(), genesis, "the signers could not activate it either");
 }
+
+/// A proposal whose configuration went in force but whose state write was
+/// lost completes as active on the next approval, rather than being
+/// rejected as out of order.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_trust_installed`
+#[tokio::test]
+async fn signer_trust_installed_before_its_state_write_completes() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![evm.chain.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let mut narrower = genesis.successor().unwrap();
+    narrower.governance.approvers.pop();
+    let (_, proposal) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&narrower).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    // The configuration went in force, then the process stopped.
+    api.install_signer_trust(&oic_signer::sign_signer_trust_config(narrower, &world.admins[..2]).unwrap()).unwrap();
+    let (status, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!((status, state(&done)), (StatusCode::OK, "active".into()), "{done}");
+}

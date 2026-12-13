@@ -858,7 +858,11 @@ impl Signer {
         let mut pending = self.pending_trust.lock();
         if let Some(p) = pending.get(&kind) {
             if p.outcome.hash == hash {
-                return Ok(p.outcome.clone());
+                // An earlier store write may have failed: write again, so a
+                // successful repeat means the schedule survives a restart.
+                let outcome = p.outcome.clone();
+                self.persist_scheduled(&pending)?;
+                return Ok(outcome);
             }
         }
         let mut events = Vec::new();

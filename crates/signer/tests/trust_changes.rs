@@ -487,3 +487,39 @@ fn every_signer_trust_diff_entry_is_readable() {
     assert_eq!(entry(&p("display_name")).after.as_deref(), Some("renamed"));
     assert!(entry(&p("accepted_trust_levels")).after.as_deref().unwrap().contains("single_provider"));
 }
+
+/// A store that fails its next write when `fail` is set.
+struct FlakyStore {
+    inner: InMemoryTrustChangeStore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl TrustChangeStore for FlakyStore {
+    fn load(&self) -> OicResult<Vec<ScheduledTrustChange>> {
+        self.inner.load()
+    }
+    fn store(&self, changes: &[ScheduledTrustChange]) -> OicResult<()> {
+        if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(OicError::internal("disk full"));
+        }
+        self.inner.store(changes)
+    }
+}
+
+/// A repeat of a scheduled change whose first store write failed writes
+/// it again, so its success means the schedule survives a restart.
+#[test]
+fn repeating_a_scheduled_change_retries_a_failed_store_write() {
+    let d = delayed();
+    let store = Arc::new(FlakyStore { inner: InMemoryTrustChangeStore::default(), fail: false.into() });
+    let s = reopen_with_store(&d, d.roots.clone(), store.clone()).unwrap();
+    let mut wider = s.trust_config().successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(code(s.propose_trust_change(wider.clone(), now()).map(|_| ())), ErrorCode::Internal);
+    assert!(store.load().unwrap().is_empty());
+    let out = s.propose_trust_change(wider.clone(), now()).unwrap();
+    assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
+    assert_eq!(store.load().unwrap().iter().map(|c| c.change.clone()).collect::<Vec<_>>(), vec![wider], "the repeat stored it");
+}

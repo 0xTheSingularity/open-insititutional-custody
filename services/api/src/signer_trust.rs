@@ -188,6 +188,10 @@ impl<S: AuthorityStore> Api<S> {
         let current = self.current_signer_trust()?;
         let mut signed = config.clone();
         signed.administrative_signatures = proposal.signatures.clone();
+        // Installed by an earlier attempt whose state write was lost.
+        if current == signed {
+            return self.settle(proposal, ProposalState::Active { at: now, commit_sequence: None });
+        }
         let authority = self.coordinator.authority().config();
         for check in [verify_signer_trust_succession(&current, &signed), verify_signer_trust_config(&signed, &authority.institution_id, &authority.environment_id)] {
             match check {
