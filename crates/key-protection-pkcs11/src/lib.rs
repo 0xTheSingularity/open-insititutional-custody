@@ -331,20 +331,6 @@ impl Pkcs11KeyProtection {
     }
 }
 
-impl Pkcs11KeyProtection {
-    /// Whether the token still seals and opens a probe under this key.
-    fn round_trips(&self) -> bool {
-        const PROBE: &[u8] = b"OIC/PKCS11/round-trip-probe";
-        let Ok(sealed) = self.seal(PROBE, PROBE) else { return false };
-        let Some(rest) = sealed.strip_prefix(MAGIC.as_slice()) else { return false };
-        let (iv, ciphertext) = rest.split_at(IV_LEN);
-        let mut iv: [u8; IV_LEN] = iv.try_into().expect("sealed records start with the IV");
-        let Ok(params) = GcmParams::new(&mut iv, PROBE, (TAG_LEN as u64 * 8).into()) else { return false };
-        let opened = self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext);
-        opened.is_ok_and(|plain| plain == PROBE)
-    }
-}
-
 impl KeyProtection for Pkcs11KeyProtection {
     fn describe(&self) -> String {
         self.description.clone()
@@ -369,35 +355,19 @@ impl KeyProtection for Pkcs11KeyProtection {
             return Err(refused());
         }
         let (iv, ciphertext) = rest.split_at(IV_LEN);
-        let iv: [u8; IV_LEN] = iv.try_into().map_err(|_| refused())?;
-        // Only a ciphertext the token rejects means "does not open"; any
-        // other failure (session, device, token removed) is operational and
-        // must not be mistaken for a record that does not authenticate.
-        //
-        // SoftHSM2 reports a failed AES-GCM tag check as CKR_GENERAL_ERROR,
-        // which a failing device also returns. A tampered record fails every
-        // time while the token works; a device fault does not. So after
-        // CKR_GENERAL_ERROR the token must round-trip a probe and the record
-        // is decrypted again, and only a record that fails all
-        // `DECRYPT_ATTEMPTS` decrypts, each after a successful probe, does
-        // not open. A probe that fails, or any other error, is operational.
-        const DECRYPT_ATTEMPTS: usize = 3;
-        let mut attempt = 0;
-        loop {
-            let mut iv_copy = iv;
-            let params = GcmParams::new(&mut iv_copy, aad, (TAG_LEN as u64 * 8).into()).map_err(p11("GCM parameters"))?;
-            let result = self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext);
-            match result {
-                Ok(plain) => return Ok(Zeroizing::new(plain)),
-                Err(P11Error::Pkcs11(RvError::EncryptedDataInvalid | RvError::EncryptedDataLenRange, _)) => return Err(refused()),
-                Err(P11Error::Pkcs11(RvError::GeneralError, _)) if self.round_trips() => {
-                    attempt += 1;
-                    if attempt == DECRYPT_ATTEMPTS {
-                        return Err(refused());
-                    }
-                }
-                Err(other) => return Err(OicError::new(ErrorCode::AuthorityUnavailable, format!("PKCS#11 C_Decrypt failed: {other}"))),
-            }
-        }
+        let mut iv: [u8; IV_LEN] = iv.try_into().map_err(|_| refused())?;
+        // Only a ciphertext the token rejects as invalid means "does not
+        // open" (`RecoveryRequired`). Every other failure is operational
+        // (`AuthorityUnavailable`) and never reads as a record that does not
+        // authenticate. That includes CKR_GENERAL_ERROR, which SoftHSM2 also
+        // returns for a failed AES-GCM tag: a device fault returns it too,
+        // and nothing the token answers tells the two apart, so a tampered
+        // record on such a token is reported as unavailable, never opened.
+        let params = GcmParams::new(&mut iv, aad, (TAG_LEN as u64 * 8).into()).map_err(p11("GCM parameters"))?;
+        let result = self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext);
+        result.map(Zeroizing::new).map_err(|error| match error {
+            P11Error::Pkcs11(RvError::EncryptedDataInvalid | RvError::EncryptedDataLenRange, _) => refused(),
+            other => OicError::new(ErrorCode::AuthorityUnavailable, format!("PKCS#11 C_Decrypt failed: {other}")),
+        })
     }
 }

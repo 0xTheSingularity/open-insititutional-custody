@@ -174,18 +174,19 @@ impl<E: Storage> SealedContext<E> {
         if scan_names(&self.inner, &marker_partition).await?.contains(&name) {
             let (blob, len) = self.inner.open(&marker_partition, &name).await?;
             let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await?.coalesce().as_ref().to_vec() };
-            match oic_at_rest::open(&self.key, PARTITION_MARKER_PURPOSE, &bytes) {
+            // A marker that does not match its hash is a torn creation: it
+            // was synced before any blob of the partition was created, so
+            // the scan below decides. A complete marker that does not open,
+            // for any reason, fails the open and is never rewritten.
+            if let Some(record) = marker_record(&bytes) {
+                let content = oic_at_rest::open(&self.key, PARTITION_MARKER_PURPOSE, record).map_err(|_| Error::ReadFailed)?;
+                if content.as_slice() != partition.as_bytes() {
+                    return Err(Error::BlobCorrupt(marker_partition, hex(&name), "partition marker names another partition".into()));
+                }
                 // A readable marker may not be durable yet (its write's sync
                 // failed): sync it before it grants repair.
-                Ok(content) if content.as_slice() == partition.as_bytes() => {
-                    blob.sync().await?;
-                    has_marker = true;
-                }
-                Ok(_) => {}
-                // Torn: it was synced before any blob of the partition was
-                // created, so the scan below decides.
-                Err(error) if error.code == ErrorCode::RecoveryRequired => {}
-                Err(_) => return Err(Error::ReadFailed),
+                blob.sync().await?;
+                has_marker = true;
             }
         }
         if !has_marker {
@@ -195,7 +196,7 @@ impl<E: Storage> SealedContext<E> {
             let sealed = oic_at_rest::seal(&self.key, PARTITION_MARKER_PURPOSE, partition.as_bytes()).map_err(|_| Error::WriteFailed)?;
             let (blob, _) = self.inner.open(&marker_partition, &name).await?;
             blob.resize(0).await?;
-            blob.write_at(0, IoBufs::from(sealed), WriteOptions::SYNC).await?;
+            blob.write_at(0, IoBufs::from(marker_bytes(&sealed)), WriteOptions::SYNC).await?;
             blob.sync().await?;
         }
         marked.insert(partition.to_string());
@@ -680,19 +681,26 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, ep
     if has_marker {
         let (blob, len) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
         let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await.map_err(unavailable)?.coalesce().as_ref().to_vec() };
-        match oic_at_rest::open(key, MARKER_PURPOSE, &bytes) {
-            Ok(content) if content.as_slice() == partition.as_bytes() => {
-                blob.sync().await.map_err(unavailable)?;
-                return Ok(admission);
+        // A complete marker (its hash matches) is never rewritten: one that
+        // does not open, whatever the key backend reports, refuses admission.
+        if let Some(record) = marker_record(&bytes) {
+            let content = oic_at_rest::open(key, MARKER_PURPOSE, record).map_err(|error| match error.code {
+                ErrorCode::RecoveryRequired => {
+                    OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} is sealed under a different at-rest key"))
+                }
+                _ => error,
+            })?;
+            if content.as_slice() != partition.as_bytes() {
+                return Err(OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} holds the marker of another partition")));
             }
-            Err(error) if error.code != ErrorCode::RecoveryRequired => return Err(error),
-            _ => {}
+            blob.sync().await.map_err(unavailable)?;
+            return Ok(admission);
         }
         if data {
-            return Err(OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} is sealed under a different at-rest key")));
+            return Err(OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} has a torn admission marker beside data")));
         }
-        // The marker is made durable before any data, so an unreadable
-        // marker beside empty partitions is a torn creation: write it again.
+        // The marker is made durable before any data, so a torn marker
+        // beside empty partitions is an interrupted creation: write it again.
     } else if data {
         return Err(OicError::new(
             ErrorCode::RecoveryRequired,
@@ -707,9 +715,21 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str, ep
     let sealed = oic_at_rest::seal(key, MARKER_PURPOSE, partition.as_bytes())?;
     let (blob, _) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
     blob.resize(0).await.map_err(unavailable)?;
-    blob.write_at(0, IoBufs::from(sealed), WriteOptions::SYNC).await.map_err(unavailable)?;
+    blob.write_at(0, IoBufs::from(marker_bytes(&sealed)), WriteOptions::SYNC).await.map_err(unavailable)?;
     blob.sync().await.map_err(unavailable)?;
     Ok(admission)
+}
+
+/// A marker blob: the keyless SHA-256 of the sealed marker, then the marker.
+fn marker_bytes(sealed: &[u8]) -> Vec<u8> {
+    [Sha256::hash(&[sealed]).as_ref(), sealed].concat()
+}
+
+/// The sealed marker in `bytes`, or `None` when they do not match its hash
+/// (a torn or interrupted write).
+fn marker_record(bytes: &[u8]) -> Option<&[u8]> {
+    let (digest, record) = bytes.split_at_checked(DIGEST)?;
+    (!record.is_empty() && Sha256::hash(&[record]).as_ref() == digest).then_some(record)
 }
 
 /// The partitions under `partition` that hold D2 block data when the
@@ -1148,6 +1168,36 @@ mod tests {
             assert!(matches!(sealed.open("p", b"a").await.err().unwrap(), Error::ReadFailed));
             backend.1.store(false, Ordering::SeqCst);
             assert_eq!(read(&sealed.open("p", b"a").await.unwrap().0, 0, 5).await, b"newer");
+        });
+    }
+
+    /// CodeRabbit review on PR #105: a key backend failure while reading a
+    /// complete admission marker, including one reported as
+    /// `RecoveryRequired` (an ambiguous PKCS#11 decrypt failure), refuses
+    /// admission and never rewrites the marker, even with no data beside it.
+    /// Only a marker that does not match its hash (a torn creation) is
+    /// written again.
+    #[test]
+    fn admission_never_rewrites_a_complete_marker_that_does_not_open() {
+        deterministic::Runner::default().start(|context| async move {
+            let flaky = Arc::new(Flaky(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
+            let ambiguous = Arc::new(Ambiguous(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
+            let epoch = commonware_consensus::types::Epoch::zero();
+            admit(&context, &AtRestKey::protected(flaky.clone()), "p", epoch).await.unwrap();
+            let marker = raw(&context, "p-at-rest", MARKER).await;
+            flaky.1.store(true, Ordering::SeqCst);
+            ambiguous.1.store(true, Ordering::SeqCst);
+            for key in [AtRestKey::protected(flaky.clone()), AtRestKey::protected(ambiguous.clone()), AtRestKey::from_bytes([8; 32])] {
+                assert!(admit(&context, &key, "p", epoch).await.is_err());
+                assert_eq!(raw(&context, "p-at-rest", MARKER).await, marker, "the marker was rewritten");
+            }
+            flaky.1.store(false, Ordering::SeqCst);
+            admit(&context, &AtRestKey::protected(flaky.clone()), "p", epoch).await.unwrap();
+
+            // A torn marker beside empty partitions is written again.
+            raw_write(&context, "p-at-rest", MARKER, marker[..10].to_vec()).await;
+            admit(&context, &AtRestKey::protected(flaky), "p", epoch).await.unwrap();
+            assert_eq!(raw(&context, "p-at-rest", MARKER).await.len(), marker.len());
         });
     }
 
