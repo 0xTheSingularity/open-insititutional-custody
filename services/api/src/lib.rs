@@ -46,6 +46,7 @@ pub use signer_trust::*;
 pub use users::*;
 pub use http::router;
 pub use store::ApiStore;
+pub(crate) use store::Guard;
 pub use webhooks::*;
 
 use oic_adapter_api::{ChainAdapter, ChainProfile};

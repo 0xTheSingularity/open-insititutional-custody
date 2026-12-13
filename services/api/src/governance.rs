@@ -713,6 +713,17 @@ impl<S: AuthorityStore> Api<S> {
                             Err(e) => return Err(e),
                         }
                     }
+                    ConfigurationChange::Asset { enrollment, .. } if {
+                        // Signers check the enrollment against their own
+                        // governance, and any scheduled for them: it waits
+                        // for those quorums too.
+                        let mut signed = enrollment.clone();
+                        signed.administrative_signatures = proposal.signatures.clone();
+                        matches!(self.check_signer_quorums_for(&signed), Err(e) if e.code == ErrorCode::InvalidSignature)
+                    } =>
+                    {
+                        return Ok(proposal);
+                    }
                     _ => {
                         let delay = authority.active_policy()?.map_or(0, |p| p.privilege_expansion_delay_seconds);
                         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {

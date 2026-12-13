@@ -168,12 +168,42 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Refuse (`InvalidSignature`) governance under which the installed
-    /// material enrollment lacks an administrative quorum.
-    fn check_enrollment_under(&self, config: &SignerTrustConfig) -> OicResult<()> {
-        match self.store.material_enrollment()? {
-            Some(e) => oic_policy_kernel::verify_material_enrollment_admin_signatures(&e, &config.governance.admin_keys, config.governance.admin_quorum),
-            None => Ok(()),
+    /// material enrollment lacks an administrative quorum; else a guard that
+    /// the enrollment checked is still the one stored, for the write that
+    /// relies on the check.
+    fn check_enrollment_under(&self, config: &SignerTrustConfig) -> OicResult<Guard> {
+        let enrollment = self.store.material_enrollment()?;
+        if let Some(e) = &enrollment {
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &config.governance.admin_keys, config.governance.admin_quorum)?;
         }
+        Guard::new(ENROLLMENT.0, ENROLLMENT.1, enrollment.as_ref())
+    }
+
+    /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
+    /// signer administrators in force, and of every scheduled signer trust
+    /// configuration, signed it: the signers would refuse it, or later put
+    /// a configuration in force that the API rejects against it. Else the
+    /// guards (the configuration in force and every signer trust proposal,
+    /// as read) for the write that puts it in force, so a configuration
+    /// installed or scheduled meanwhile sends that write back to check again.
+    pub(crate) fn check_signer_quorums_for(&self, enrollment: &MaterialEnrollment) -> OicResult<Vec<Guard>> {
+        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
+        let proposals = self.signer_trust_proposal_records()?;
+        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. }));
+        let configs = current.iter().chain(scheduled.filter_map(|p| match &p.change {
+            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
+            _ => None,
+        }));
+        for c in configs {
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(enrollment, &c.governance.admin_keys, c.governance.admin_quorum).map_err(|e| {
+                OicError::invalid_signature(format!("signer trust configuration epoch {} needs its own administrative quorum on the enrollment: {}", c.config_epoch.0, e.detail))
+            })?;
+        }
+        fn signer_trust_proposal(body: &str) -> bool {
+            serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))
+        }
+        let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
+        Ok(vec![Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, current.as_ref())?, Guard::matching("proposal", signer_trust_proposal, &records)?])
     }
 
     /// Move a signer trust proposal collecting signatures forward and
@@ -200,9 +230,6 @@ impl<S: AuthorityStore> Api<S> {
                 Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
             }
         }
-        if let Err(e) = self.check_enrollment_under(&signed) {
-            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
-        }
         let delay = current.privilege_expansion_delay_seconds;
         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
             return self.apply_signer_trust(proposal, now);
@@ -214,8 +241,15 @@ impl<S: AuthorityStore> Api<S> {
         // The predecessor is part of the transaction: a proposal validated
         // against a configuration since replaced must not supersede schedules
         // built on the newer one.
+        // So is the enrollment checked above: one activated meanwhile is
+        // checked against this configuration again.
+        let enrollment = match self.check_enrollment_under(&signed) {
+            Ok(guard) => guard,
+            Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+        };
         let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &scheduled);
-        let result = self.store.replace_record_and_update_others(swap, (SIGNER_TRUST.0, SIGNER_TRUST.1, &current), |other: ConfigurationProposal| {
+        let guards = [Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, Some(&current))?, enrollment];
+        let result = self.store.replace_record_and_update_others(swap, &guards, |other: ConfigurationProposal| {
             (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
                 .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
         });
@@ -260,11 +294,13 @@ impl<S: AuthorityStore> Api<S> {
             let reason = format!("signer trust configuration epoch {} went in force first", current.config_epoch.0);
             return self.settle(proposal, ProposalState::Rejected { reason });
         }
-        if let Err(e) = self.check_enrollment_under(&signed) {
-            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
-        }
+        let enrollment = match self.check_enrollment_under(&signed) {
+            Ok(guard) => guard,
+            Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
+        };
         let settled = ConfigurationProposal { state: active, ..proposal.clone() };
-        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed)) {
+        // The enrollment checked is part of the transaction too.
+        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed), &[enrollment]) {
             Ok(()) => Ok(settled),
             // The proposal or the configuration moved: decide again from
             // what is stored now.

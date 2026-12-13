@@ -69,7 +69,7 @@ pub(crate) struct EnrolledAsset {
     pub proposal_id: String,
 }
 
-const ENROLLMENT: (&str, &str) = ("material_enrollment", "current");
+pub(crate) const ENROLLMENT: (&str, &str) = ("material_enrollment", "current");
 
 impl ApiStore {
     /// The newest material enrollment installed with
@@ -249,9 +249,11 @@ impl<S: AuthorityStore> Api<S> {
     /// lost acknowledgement finds the asset recorded by this proposal and
     /// completes; a proposal built on an enrollment that has since moved is
     /// rejected (propose the asset again), as is one whose token is already
-    /// enrolled under another asset id, and one whose asset the active
-    /// policy would cover below the mainnet floor. The caller persists the
-    /// returned state.
+    /// enrolled under another asset id, one whose asset the active policy
+    /// would cover below the mainnet floor, and one a quorum of the signer
+    /// administrators in force or of a scheduled signer trust configuration
+    /// did not sign ([`Api::check_signer_quorums_for`]). The caller persists
+    /// the returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
@@ -277,7 +279,14 @@ impl<S: AuthorityStore> Api<S> {
                     return Ok(ProposalState::Rejected { reason: e.detail });
                 }
             }
-            match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("asset", asset.asset_id.as_str(), &record)) {
+            // The signers' governance, and any configuration scheduled for
+            // them, must accept it too; they are part of the transaction.
+            let guards = match self.check_signer_quorums_for(&signed) {
+                Ok(guards) => guards,
+                Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
+                Err(e) => return Err(e),
+            };
+            match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("asset", asset.asset_id.as_str(), &record), &guards) {
                 Ok(()) => break,
                 // A concurrent writer moved one of them: look again.
                 Err(e) if e.code == ErrorCode::Conflict => continue,
