@@ -1020,6 +1020,26 @@ impl Cggmp24Secp256k1Provider {
     // Key generation (per participant)
     // -----------------------------------------------------------------------
 
+    /// Refuse (`ResourceConflict`) a fresh key generation under a key ID
+    /// this instance already holds: a loaded or staged share, per-user
+    /// records, or a durable epoch floor. A new key needs a new key ID; the
+    /// existing key changes epoch only by refresh or reshare, which carry
+    /// its user records. Reusing the ID would raise the floor (retiring the
+    /// old share) for a different key and drop the old key's user records.
+    fn refuse_key_id_reuse(&self, key_id: &KeyId) -> OicResult<()> {
+        let held = self.floors.lock().contains_key(key_id)
+            || self.staged.lock().contains_key(key_id)
+            || self.users.lock().keys().any(|(k, _)| k == key_id);
+        let durable = match &self.epoch_floor {
+            Some(store) => store.load(key_id)? > Epoch(0),
+            None => false,
+        };
+        if held || durable {
+            return Err(OicError::resource_conflict(format!("key {key_id} already exists on this instance; a new key needs a new key ID")));
+        }
+        Ok(())
+    }
+
     /// Start this participant's part of a key ceremony and return its first
     /// messages.
     ///
@@ -1028,13 +1048,15 @@ impl Cggmp24Secp256k1Provider {
     /// (`UnsupportedCapability`) a topology outside 2 ≤ t ≤ n ≤ 16,
     /// (`ScopeMismatch`) a ceremony without this participant, (`InvalidRequest`)
     /// duplicate participants, and (`ResourceConflict`) a second ceremony
-    /// for the same key id while one runs. The cggmp24 execution ids come
-    /// from [`wire::ceremony_execution_id`], so retry a failed ceremony
-    /// with a new `key_id` or `key_epoch`.
+    /// for the same key id while one runs or for a key id this instance
+    /// already holds ([`Self::refuse_key_id_reuse`]). The cggmp24 execution
+    /// ids come from [`wire::ceremony_execution_id`], so retry a failed
+    /// ceremony with a new `key_id` or `key_epoch`.
     pub fn dkg_start(&self, ceremony: &KeygenCeremony, primes: Primes) -> OicResult<Vec<CeremonyMessage>> {
         let i = self.validate_ceremony(ceremony)?;
         let n = ceremony.participants.len() as u16;
         let t = ceremony.threshold;
+        self.refuse_key_id_reuse(&ceremony.key_id)?;
         let mut ceremonies = self.ceremonies.lock();
         if ceremonies.contains_key(&ceremony.key_id) {
             return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
@@ -1196,6 +1218,12 @@ impl Cggmp24Secp256k1Provider {
             return self.stage_output(descriptor, share, std::mem::take(&mut c.users), source, snapshot);
         }
         let sealed = self.seal_share(&descriptor, &share)?;
+        if c.reshare_snapshot.is_none() {
+            // A fresh key (`dkg_start` refused a held key ID) has no user
+            // records, so nothing fallible follows the floor advance.
+            self.install(&descriptor, share)?;
+            return Ok((descriptor, sealed));
+        }
         // The per-user records are sealed first; if that write fails,
         // neither the share nor the records are installed.
         self.install_with_users(&descriptor, share, &mut c.users)?;

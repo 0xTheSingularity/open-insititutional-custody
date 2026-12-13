@@ -336,3 +336,33 @@ fn durable_floor_refuses_a_restored_old_share() {
     // The memory-only floor of a fresh instance would have let it in.
     provider(EVM, "v1", 1_200).load_share(&n.dkg.descriptor, &pid("v1"), &n.dkg.sealed_shares[0].1).expect("without a durable floor the old share loads");
 }
+
+/// A fresh key generation cannot reuse a key ID the instance holds, in
+/// memory or behind its durable floor: it would raise the floor (retiring
+/// the old share) for a different key and drop the old key's user records,
+/// and a failed user-record write after that would leave neither share.
+#[test]
+fn key_generation_refuses_a_held_key_id() {
+    use oic_one_time_state_ledger::FileKeyEpochFloor;
+    use std::sync::Arc;
+    let n = Net::new(EVM, "net-reuse", &names("v", 3), 2, validator_primes(), 1_300);
+    let again = ceremony(n.key_id.as_str(), &names("v", 3), 2, 2);
+    let err = n.vs[0].dkg_start(&again, validator_primes().remove(0)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict, "{}", err.detail);
+    assert!(err.detail.contains("new key ID"), "{}", err.detail);
+    n.vs[0].network_public(&n.key_id).expect("the held key is untouched");
+
+    // After a restart the durable floor alone still refuses it.
+    let dir = tempfile::tempdir().unwrap();
+    let floors = dir.path().join("floors");
+    let first = provider(EVM, "v1", 1_300).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    first.load_share(&n.dkg.descriptor, &pid("v1"), &n.dkg.sealed_shares[0].1).unwrap();
+    drop(first);
+    let restarted = provider(EVM, "v1", 1_300).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(&floors)));
+    let err = restarted.dkg_start(&again, validator_primes().remove(0)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceConflict, "{}", err.detail);
+
+    // A new key ID still starts.
+    let fresh = ceremony("net-reuse-2", &names("v", 3), 2, 1);
+    restarted.dkg_start(&fresh, validator_primes().remove(0)).expect("a new key ID starts");
+}
