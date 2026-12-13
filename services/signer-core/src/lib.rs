@@ -582,6 +582,14 @@ impl SignerCore {
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
     }
 
+    /// The descriptor of `key_id` this core's signer has loaded, if any:
+    /// after a refresh or repair, the epoch it installed. Unlike a
+    /// ceremony's status, which is dropped at its deadline and on restart,
+    /// it reflects the stored share.
+    pub fn loaded_key(&self, key_id: &KeyId) -> Option<KeyDescriptor> {
+        self.signer.loaded_key(key_id)
+    }
+
     /// Put a newer admin-signed material enrollment in force on this core's
     /// signer without a restart, for example one that enrolls the key
     /// epoch a refresh or repair produced. The signer's checks apply (quorum

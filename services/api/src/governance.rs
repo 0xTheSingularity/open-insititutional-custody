@@ -89,6 +89,10 @@ pub trait CeremonyRunner: Send + Sync {
     /// `None` while it runs. Errors: `NotFound` for a ceremony the core
     /// does not know, `SessionRejected` for one it aborted.
     fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>>;
+    /// The descriptor of `key_id` the runner's core has loaded, if any: the
+    /// durable answer once a completed ceremony's status was dropped (at
+    /// its deadline, or by a restart).
+    fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>>;
 }
 
 impl CeremonyRunner for oic_service_signer_core::ipc::Client {
@@ -108,6 +112,10 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
             oic_service_signer_core::CeremonyStatus::Running => Ok(None),
             oic_service_signer_core::CeremonyStatus::Aborted => Err(OicError::new(ErrorCode::SessionRejected, "the signer cores aborted this ceremony")),
         }
+    }
+
+    fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>> {
+        oic_service_signer_core::ipc::Client::loaded_key(self, key_id)
     }
 }
 
@@ -341,10 +349,10 @@ impl<S: AuthorityStore> Api<S> {
     pub fn wallet(&self, id: &ChainWalletId) -> OicResult<(ChainWallet, KeyDescriptor)> {
         if let Some(w) = self.catalog.wallets.get(id) {
             let key = self.catalog.keys.get(&w.key_id).ok_or_else(|| missing("key descriptor"))?;
-            return Ok((w.clone(), self.newest_epoch(key.clone())?));
+            return Ok(at_key_epoch(w.clone(), self.newest_epoch(key.clone())?));
         }
         let e: EnrolledWallet = self.store.record("wallet", id.as_str())?.ok_or_else(|| missing("wallet"))?;
-        Ok((e.wallet, self.newest_epoch(e.key)?))
+        Ok(at_key_epoch(e.wallet, self.newest_epoch(e.key)?))
     }
 
     /// `key`, or the newer epoch of it a key-enrollment proposal enrolled.
@@ -383,9 +391,13 @@ impl<S: AuthorityStore> Api<S> {
     /// `sw-user:<root>` follows the validators, so a newly enrolled user
     /// signs without a catalog entry.
     /// Verify: cargo test -p oic-service-api --test http_flow user_key
-    pub(crate) fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
+    pub fn participants(&self, key: &KeyDescriptor) -> OicResult<Vec<ParticipantId>> {
+        // The catalog's choice, unless a refresh enrolled since dropped one
+        // of its members or raised the threshold above it.
         if let Some(p) = self.catalog.participants.get(&key.key_id) {
-            return Ok(p.clone());
+            if p.len() >= usize::from(key.threshold) && p.iter().all(|m| key.participants.contains(m)) {
+                return Ok(p.clone());
+            }
         }
         let mut participants: Vec<ParticipantId> = key.participants.iter().take(usize::from(key.threshold)).cloned().collect();
         if oic_crypto_provider::user_key_network(key).is_some() {
@@ -968,4 +980,11 @@ impl<S: AuthorityStore> Api<S> {
 /// Errors that mean a quorum-signed change can never apply as proposed.
 fn is_final(e: &OicError) -> bool {
     matches!(e.code, ErrorCode::StalePolicy | ErrorCode::InvalidSignature | ErrorCode::ScopeMismatch | ErrorCode::InvalidRequest | ErrorCode::PolicyDenied)
+}
+
+/// `wallet` signing with `key`: a key-enrollment proposal moves every wallet
+/// on the key to the key's new epoch.
+fn at_key_epoch(mut wallet: ChainWallet, key: KeyDescriptor) -> (ChainWallet, KeyDescriptor) {
+    wallet.key_epoch = key.key_epoch;
+    (wallet, key)
 }

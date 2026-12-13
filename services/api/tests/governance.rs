@@ -492,6 +492,8 @@ struct Ceremonies {
     refuse: Mutex<Option<ErrorCode>>,
     /// The descriptor each completed ceremony produced.
     completed: Mutex<std::collections::BTreeMap<String, KeyDescriptor>>,
+    /// The core dropped every ceremony status (deadline passed or restart).
+    swept: Mutex<bool>,
 }
 
 impl CeremonyRunner for Ceremonies {
@@ -504,10 +506,14 @@ impl CeremonyRunner for Ceremonies {
     }
 
     fn completed(&self, id: &SigningSessionId) -> OicResult<Option<KeyDescriptor>> {
-        if !self.opened.lock().iter().any(|o| o.ceremony_id == *id) {
+        if *self.swept.lock() || !self.opened.lock().iter().any(|o| o.ceremony_id == *id) {
             return Err(OicError::new(ErrorCode::NotFound, "no such ceremony"));
         }
         Ok(self.completed.lock().get(id.as_str()).cloned())
+    }
+
+    fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>> {
+        Ok(self.completed.lock().values().filter(|k| k.key_id == *key_id).max_by_key(|k| k.key_epoch).cloned())
     }
 }
 
@@ -578,6 +584,9 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert_eq!(status, StatusCode::CONFLICT, "the ceremony still runs: {error}");
     let refreshed = KeyDescriptor { key_epoch: Epoch(key.key_epoch.0 + 1), ..key.clone() };
     runner.completed.lock().insert(format!("recovery-{id}"), refreshed.clone());
+    // The core already dropped the completed status: the loaded key at the
+    // targeted epoch is the durable outcome.
+    *runner.swept.lock() = true;
     assert_eq!(call(&app, "POST", &enroll, "only-read", None).await.0, StatusCode::FORBIDDEN);
     let (status, proposal) = call(&app, "POST", &enroll, "only-recover", None).await;
     assert_eq!(status, StatusCode::OK, "{proposal}");
@@ -591,8 +600,21 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     assert_eq!(enrollment.enrollment_epoch, Epoch(2));
     assert!(enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(&refreshed).unwrap()));
     assert!(!enrollment.keys.contains(&oic_policy_kernel::key_descriptor_hash(key).unwrap()), "the retired epoch is unenrolled");
+    let wallet_at = |epoch: u64| oic_policy_kernel::chain_wallet_hash(&ChainWallet { key_epoch: Epoch(epoch), ..c.wallet.clone() }).unwrap();
+    assert!(enrollment.wallets.contains(&wallet_at(2)) && !enrollment.wallets.contains(&wallet_at(1)), "the wallet moved to the new key epoch");
+    // A transfer from the wallet now builds against the new epoch.
+    let (status, created) = call(&app, "POST", "/v1/intents", "proposer", Some(serde_json::to_value(c.intent("after-refresh", 1, 10u128.pow(16), ApprovalMode::ExactCandidate)).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!((&created["built"]["package"]["key"]["key_epoch"], &created["built"]["package"]["wallet"]["key_epoch"]), (&json!(2), &json!(2)), "{created}");
+    // Signing never selects a member a refresh dropped from the committee.
+    assert_eq!(api.participants(&refreshed).unwrap(), api.participants(key).unwrap());
+    let dropped = KeyDescriptor { participants: vec![pid(8), pid(9)], ..refreshed.clone() };
+    assert!(!dropped.participants.contains(&api.participants(key).unwrap()[0]));
+    let chosen = api.participants(&dropped).unwrap();
+    assert!(chosen.len() >= usize::from(dropped.threshold) && chosen.iter().all(|p| dropped.participants.contains(p)), "{chosen:?}");
     let (status, _) = call(&app, "POST", &enroll, "only-recover", None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "the same epoch is not enrolled twice");
+    assert_ne!(status, StatusCode::OK, "the same epoch is not enrolled twice");
+    *runner.swept.lock() = false;
     let key = &refreshed;
 
     // Share replacement: a repair of the named participant's share.

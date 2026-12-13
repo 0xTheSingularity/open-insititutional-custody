@@ -604,8 +604,8 @@ pub trait KeyEpochFloor: Send + Sync {
 /// ```
 pub struct FileKeyEpochFloor {
     dir: PathBuf,
-    /// Serializes `advance`: each call opens its own per-key mark, so the
-    /// mark's lock alone would let two advances race to a lower floor.
+    /// Serializes `advance` within this instance; the `.lock` file in the
+    /// directory serializes it across instances and processes.
     lock: Mutex<()>,
 }
 
@@ -626,15 +626,23 @@ impl KeyEpochFloor for FileKeyEpochFloor {
     }
 
     fn advance(&self, key_id: &KeyId, epoch: Epoch) -> OicResult<()> {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let _held = self.lock.lock();
         if !self.dir.exists() {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(unavailable)?;
-            // Persist the new directory's entry, or a crash could lose the
-            // floor (and with it the refusal of retired shares).
-            if let Some(parent) = self.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::File::open(parent).and_then(|f| f.sync_all()).map_err(unavailable)?;
-            }
+        }
+        // Other instances, in this or another process, may use the same
+        // directory: an exclusive lock on its lock file covers the whole
+        // read, compare and write, so no advance can lower the floor.
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(self.dir.join(".lock")).map_err(unavailable)?;
+        lock.lock().map_err(unavailable)?;
+        // Persist every directory entry on the way to the floor, or a crash
+        // could lose a newly created directory (and with it the refusal of
+        // retired shares). Synced on every advance, not only after creating
+        // them, so a retry after a failed sync syncs again; advances are rare.
+        let absolute = if self.dir.is_absolute() { self.dir.clone() } else { std::env::current_dir().map_err(unavailable)?.join(&self.dir) };
+        for dir in absolute.ancestors() {
+            fs::File::open(dir).and_then(|f| f.sync_all()).map_err(unavailable)?;
         }
         self.mark(key_id).advance(epoch.0)
     }

@@ -18,7 +18,7 @@
 
 use crate::*;
 use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
-use oic_policy_kernel::{asset_hash, key_descriptor_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
+use oic_policy_kernel::{asset_hash, chain_wallet_hash, key_descriptor_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
 pub use oic_service_chain_rpc::tokens::{TokenDirectory, TokenFacts};
 
 /// Body of `POST /v1/assets/lookup` and `POST /v1/assets/proposals`.
@@ -313,9 +313,20 @@ impl<S: AuthorityStore> Api<S> {
         for vault in &self.key_vaults(&ceremony.key_id)? {
             self.authorize(principal, vault, Scope::Recover)?;
         }
-        let ceremony_id = oic_domain_types::SigningSessionId::unchecked(format!("recovery-{id}"));
-        let key = runner.completed(&ceremony_id)?.ok_or_else(|| OicError::new(ErrorCode::Conflict, "the ceremony is still running"))?;
         let old = self.key(&ceremony.key_id)?;
+        let ceremony_id = oic_domain_types::SigningSessionId::unchecked(format!("recovery-{id}"));
+        let key = match runner.completed(&ceremony_id) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Err(OicError::new(ErrorCode::Conflict, "the ceremony is still running")),
+            // The core dropped the ceremony's status (its deadline passed, or
+            // it restarted): its loaded key is the stored outcome, accepted
+            // only at the epoch this ceremony targeted.
+            Err(e) if e.code == ErrorCode::NotFound => {
+                let target = recovery_ceremony_open(id, &old, ceremony, self.clock.now())?.ceremony.key_epoch;
+                runner.loaded_key(&ceremony.key_id)?.filter(|k| k.key_epoch == target).ok_or_else(|| OicError::new(ErrorCode::NotFound, "the signer cores hold no completed epoch of this ceremony"))?
+            }
+            Err(e) => return Err(e),
+        };
         if key.key_id != old.key_id || key.public_key != old.public_key || key.key_epoch <= old.key_epoch {
             return Err(OicError::invalid_request("the ceremony produced no newer epoch of the enrolled key"));
         }
@@ -323,6 +334,13 @@ impl<S: AuthorityStore> Api<S> {
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
         next.keys.remove(&key_descriptor_hash(&old)?);
         next.keys.insert(key_descriptor_hash(&key)?);
+        // Wallets on the key sign at its new epoch from activation on, so
+        // their enrolled hashes (which bind the key epoch) move with it.
+        for wallet in self.wallets()?.into_iter().filter(|w| w.key_id == key.key_id) {
+            if next.wallets.remove(&chain_wallet_hash(&ChainWallet { key_epoch: old.key_epoch, ..wallet.clone() })?) {
+                next.wallets.insert(chain_wallet_hash(&ChainWallet { key_epoch: key.key_epoch, ..wallet })?);
+            }
+        }
         next.administrative_signatures.clear();
         let widens = !key.participants.iter().all(|p| old.participants.contains(p)) || key.threshold < old.threshold;
         let diff = ConfigDiff {

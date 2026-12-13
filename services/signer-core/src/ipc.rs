@@ -45,6 +45,7 @@ enum Request {
     DeliverCeremony { from: NodeId, frame: Bytes },
     CeremonyStatus { ceremony_id: SigningSessionId },
     AdvanceEnrollment(Box<MaterialEnrollment>),
+    LoadedKey(KeyId),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +56,7 @@ enum Reply {
     Done,
     Status(CoreStatus),
     Session(Option<SessionSummary>),
+    Key(Option<Box<KeyDescriptor>>),
 }
 
 fn failure() -> OicError {
@@ -149,6 +151,7 @@ impl Server {
             Request::DeliverCeremony { from, frame } => self.core.deliver_ceremony(&from, frame.as_slice()).map(|_| Reply::Done),
             Request::CeremonyStatus { ceremony_id } => self.core.ceremony_status(&ceremony_id).map(Reply::Ceremony),
             Request::AdvanceEnrollment(enrollment) => self.core.advance_material_enrollment(*enrollment).map(|_| Reply::Done),
+            Request::LoadedKey(key_id) => Ok(Reply::Key(self.core.loaded_key(&key_id).map(Box::new))),
         };
         write(stream, &response)
     }
@@ -259,6 +262,15 @@ impl Client {
     pub fn ceremony_status(&self, ceremony_id: &SigningSessionId) -> OicResult<CeremonyStatus> {
         match self.call(Request::CeremonyStatus { ceremony_id: ceremony_id.clone() })? {
             Reply::Ceremony(status) => Ok(status),
+            _ => Err(failure()),
+        }
+    }
+
+    /// The descriptor of `key_id` the core's signer has loaded, if any; see
+    /// `SignerCore::loaded_key`.
+    pub fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>> {
+        match self.call(Request::LoadedKey(key_id.clone()))? {
+            Reply::Key(key) => Ok(key.map(|k| *k)),
             _ => Err(failure()),
         }
     }
