@@ -51,6 +51,7 @@ import { VaultPolicy } from "@/components/vault-policy";
 import { displayTxId, explorerTxUrl, publicNetworks } from "@/lib/networks";
 import { custodyRequest } from "@/lib/custody-client";
 import {
+  cancelledUnsigned,
   catalogNetwork,
   readAssetEntries,
   readCatalog,
@@ -392,7 +393,7 @@ export function CustodyWorkspace({
   const detail = pathname.startsWith("/transfers/") && id !== "new";
   const attention = records.filter(
     (item) =>
-      item.dispatch !== "cancelled" &&
+      !cancelledUnsigned(item) &&
       ![
         "FINALIZED_SUCCESS",
         "FINALIZED_FAILURE",

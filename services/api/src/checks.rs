@@ -410,10 +410,26 @@ impl<S: AuthorityStore> Api<S> {
             return Ok(record);
         }
         let authority = self.coordinator.authority();
-        // D1 may hold the co-signer's grant although the API store lost its
-        // write (a crash after `approve`); recover it rather than ask again,
-        // since a fresh answer would conflict with the recorded one.
-        let ordered = authority.recorded_approvals(&record.intent.intent_id)?.into_iter().find(|r| r.grant.body.approver_credential_id == cosigner);
+        // A grant is usable only when its scope names this candidate (or its
+        // bounded template): after a replacement or cancellation the
+        // co-signer's grant for an earlier candidate does not carry over.
+        let scope_ok = |scope: &GrantScope| match (scope, &record.built.template) {
+            (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, None) => {
+                *candidate_id == record.built.candidate.candidate_id
+                    && *candidate_revision == record.built.candidate.candidate_revision
+                    && *preview_hash == record.built.preview_hash
+            }
+            (GrantScope::BoundedDirectTransfer { template }, Some(expected)) => template == expected,
+            _ => false,
+        };
+        // D1 may hold the co-signer's grant for this candidate although the
+        // API store lost its write (a crash after `approve`); recover it
+        // rather than ask again, since a fresh answer would conflict with the
+        // recorded one.
+        let ordered = authority
+            .recorded_approvals(&record.intent.intent_id)?
+            .into_iter()
+            .find(|r| r.grant.body.approver_credential_id == cosigner && scope_ok(&r.grant.body.scope));
         if let Some(ordered) = ordered {
             if let Ok(recovered) = self.record_grant(record.clone(), ordered.grant) {
                 return Ok(recovered);
@@ -458,16 +474,7 @@ impl<S: AuthorityStore> Api<S> {
                 // A grant for another candidate or template would be recorded
                 // at D1 and then block every corrected answer, so it is
                 // refused before recording.
-                let scope_ok = match (&grant.body.scope, &record.built.template) {
-                    (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, None) => {
-                        *candidate_id == record.built.candidate.candidate_id
-                            && *candidate_revision == record.built.candidate.candidate_revision
-                            && *preview_hash == record.built.preview_hash
-                    }
-                    (GrantScope::BoundedDirectTransfer { template }, Some(expected)) => template == expected,
-                    _ => false,
-                };
-                if !scope_ok {
+                if !scope_ok(&grant.body.scope) {
                     return unavailable("grant is not scoped to this candidate".into());
                 }
                 match self.record_grant(record.clone(), *grant) {

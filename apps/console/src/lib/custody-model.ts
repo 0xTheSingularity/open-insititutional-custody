@@ -320,7 +320,21 @@ export type CustodyIntentRecord = {
   dispatch: "ready" | "dispatching" | "signed" | "cancelled";
   issuance: null | { signed: { signed: { chain_tx_id: string } } };
   last_error: null | { code: string; detail: string };
+  /** Earlier signed candidates a fee replacement took over; absent when
+   * none. Their signed bytes may still execute. */
+  superseded?: unknown[];
 };
+
+/** Whether a cancelled transfer was cancelled before anything was signed.
+ * A cancel after a signature is only a request: the record is `cancelled`
+ * but the signed transaction (or a replaced one) may still execute. */
+export function cancelledUnsigned(record: CustodyIntentRecord): boolean {
+  return (
+    record.dispatch === "cancelled" &&
+    record.issuance === null &&
+    (record.superseded ?? []).length === 0
+  );
+}
 /** Every operation lifecycle state the console recognizes; anything else is
  * refused by {@link readOperation}. */
 export const lifecycles = [

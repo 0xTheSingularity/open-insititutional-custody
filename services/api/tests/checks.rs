@@ -352,7 +352,7 @@ fn cosigner_grant(req: &CosignerRequest, issued_at: u64) -> ApprovalGrant {
     oic_approval_verifier::sign_grant(
         &cosigner_key(),
         ApprovalGrantBody {
-            grant_id: GrantId::unchecked("grant-cosigner"),
+            grant_id: GrantId::unchecked(format!("grant-cosigner-r{}", req.candidate_revision)),
             institution_id: i.institution_id.clone(),
             environment_id: i.environment_id.clone(),
             vault_id: i.vault_id.clone(),
@@ -389,6 +389,36 @@ async fn http_cosigner_approve_lets_submit_sign() {
     assert!(record.issuance.is_some());
     let approvers: Vec<_> = record.approvals.iter().map(|g| g.body.approver_credential_id.as_str()).collect();
     assert_eq!(approvers, vec!["approver-1", COSIGNER]);
+}
+
+/// Codex and CodeRabbit findings on PR #101: after a fee replacement the
+/// co-signer's recorded grant names revision 1, so the submit asks the
+/// callback again for revision 2 instead of restoring the old grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_cosigner_is_asked_again_for_a_replacement() {
+    let revisions = Arc::new(std::sync::Mutex::new(vec![]));
+    let seen = revisions.clone();
+    let url = serve(move |_, body| {
+        let req: CosignerRequest = serde_json::from_slice(body).unwrap();
+        seen.lock().unwrap().push(req.candidate_revision);
+        (200, json(serde_json::json!({"decision": "approve", "grant": cosigner_grant(&req, T0)})), Duration::ZERO)
+    });
+    let mut checks = PreSignChecks::default();
+    checks.cosigners.insert(CredentialId::unchecked(COSIGNER), CheckEndpoint { url, token: None });
+    let t = case("evm", None, true, checks);
+    assert_eq!(t.create().await.0, StatusCode::OK);
+    assert_eq!(t.approve().await.0, StatusCode::OK);
+    assert_eq!(t.submit().await.0, StatusCode::OK);
+    let (status, body) = call(&t.app, "POST", "/v1/intents/checks-1/replacement", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(t.approve().await.0, StatusCode::OK);
+    let (status, signed) = t.submit().await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let record: IntentRecord = serde_json::from_value(signed).unwrap();
+    assert_eq!(record.issuance.unwrap().signed.signed.candidate_revision, 2);
+    assert_eq!(*revisions.lock().unwrap(), vec![1, 2]);
+    let cosigned: Vec<_> = record.approvals.iter().filter(|g| g.body.approver_credential_id.as_str() == COSIGNER).map(|g| g.body.grant_id.as_str().to_owned()).collect();
+    assert_eq!(cosigned, vec!["grant-cosigner-r2"]);
 }
 
 /// D1 holds the co-signer's grant but the API store lost its write (a crash
