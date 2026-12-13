@@ -146,6 +146,8 @@ pub struct CredentialView {
 }
 
 const KIND: &str = "api_credential";
+/// The scopes a governed credential may hold.
+const SERVICE_SCOPES: [Scope; 7] = [Scope::Read, Scope::Propose, Scope::Submit, Scope::Broadcast, Scope::Approve, Scope::Audit, Scope::Reconcile];
 
 impl<S: AuthorityStore> Api<S> {
     /// A governed credential that authenticates now: activated, not revoked,
@@ -184,6 +186,11 @@ impl<S: AuthorityStore> Api<S> {
         }
         if request.vaults.is_empty() || request.scopes.is_empty() {
             return Err(OicError::invalid_request("a credential needs at least one vault and one scope"));
+        }
+        // Governed credentials are service credentials: administer, recover
+        // and the gateway-only member scopes stay with deployment credentials.
+        if let Some(s) = request.scopes.iter().find(|s| !SERVICE_SCOPES.contains(s)) {
+            return Err(OicError::invalid_request(format!("scope {s:?} is not granted to governed credentials; only read, propose, submit, broadcast, approve, audit and reconcile are")));
         }
         if request.expires_at <= now {
             return Err(OicError::invalid_request("the expiry must be in the future"));

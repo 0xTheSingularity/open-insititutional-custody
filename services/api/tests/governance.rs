@@ -749,6 +749,11 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     let mut past = request.clone();
     past["expires_at"] = json!(world.clock.now().0);
     assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(past)).await.0, StatusCode::BAD_REQUEST);
+    for scope in ["administer", "recover", "propose_for_members", "manage_users"] {
+        let mut privileged = request.clone();
+        privileged["scopes"] = json!(["read", scope]);
+        assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(privileged)).await.0, StatusCode::BAD_REQUEST, "{scope} stays with deployment credentials");
+    }
     let mut reused = request.clone();
     reused["token_hash"] = json!(sha256(b"admin"));
     assert_eq!(call(&app, "POST", "/v1/api-credentials/proposals", "admin", Some(reused)).await.0, StatusCode::CONFLICT, "a token in use is refused");
