@@ -3160,8 +3160,28 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
   const [vaults, setVaults] = useState<string[]>([]);
   const [days, setDays] = useState("30");
   const [reason, setReason] = useState("");
-  const [issued, setIssued] = useState<{ id: string; token: string } | null>(null);
+  // The token exists only here, so it is kept and shown before its proposal
+  // is sent, with the exact request: a retry after an unknown outcome sends
+  // the same hash and expiry, which returns the same proposal.
+  const [issued, setIssued] = useState<{ id: string; token: string; body: Record<string, unknown>; status: "sending" | "uncertain" | "refused" | "proposed" } | null>(null);
   const [revokeReason, setRevokeReason] = useState<Record<string, string>>({});
+  const propose = (pending: NonNullable<typeof issued>) =>
+    action.run(async () => {
+      setIssued({ ...pending, status: "sending" });
+      try {
+        await custodyRequest("api-credentials/proposals", { method: "POST", body: pending.body });
+      } catch (e) {
+        // No reply or a server failure leaves the outcome unknown; a 4xx
+        // refusal means no proposal holds this token's hash.
+        const refused = e instanceof CustodyRequestError && e.status !== null && e.status < 500;
+        setIssued({ ...pending, status: refused ? "refused" : "uncertain" });
+        if (refused) throw e;
+        throw new Error(`The proposal for ${pending.id} was not confirmed. Retry proposal sends the same request and cannot create a second credential.`);
+      }
+      setIssued({ ...pending, status: "proposed" });
+      rows.reload();
+      return `Proposed ${pending.id}. Another admin approves it at Team & access → Pending changes.`;
+    });
   return (
     <Card>
       <CardHeader>
@@ -3242,15 +3262,29 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
             <AlertTitle>Token for {issued.id}: shown once</AlertTitle>
             <AlertDescription className="space-y-2">
               <p>
-                Store it in the service&apos;s secret store now. Only its hash was sent; the console and the custody
+                Store it in the service&apos;s secret store now. Only its hash is sent; the console and the custody
                 service cannot show it again. It authenticates only after two admins approve and the delay passes.
               </p>
+              {issued.status === "sending" && <p>Sending the proposal…</p>}
+              {issued.status === "refused" && <p>The custody service refused this proposal, so the token will never authenticate. Discard it.</p>}
+              {issued.status === "uncertain" && (
+                <p>
+                  The custody service did not confirm this proposal, so it may or may not exist. Retry sends this same
+                  token hash and expiry and returns the existing proposal if the first one arrived. A new credential
+                  waits until this one is proposed or discarded.
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <code className="break-all rounded border px-2 py-1 font-mono text-xs">{issued.token}</code>
                 <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(issued.token)}>
                   <Copy aria-hidden="true" /> Copy
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setIssued(null)}>I stored it</Button>
+                {issued.status === "uncertain" && (
+                  <Button size="sm" disabled={action.busy} onClick={() => void propose(issued)}>Retry proposal</Button>
+                )}
+                <Button size="sm" variant="ghost" disabled={issued.status === "sending"} onClick={() => setIssued(null)}>
+                  {issued.status === "proposed" ? "I stored it" : "Discard"}
+                </Button>
               </div>
             </AlertDescription>
           </Alert>
@@ -3260,18 +3294,16 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
             className="space-y-3 rounded-lg border p-4"
             onSubmit={(e) => {
               e.preventDefault();
-              void action.run(async () => {
+              void (async () => {
                 const bytes = crypto.getRandomValues(new Uint8Array(32));
                 const token = `oic_${hex(bytes)}`;
                 const token_hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
                 const expires_at = nowSeconds() + Number(days) * 86400;
-                await custodyRequest("api-credentials/proposals", { method: "POST", body: { credential_id: id, token_hash, scopes, vaults, expires_at, reason } });
-                setIssued({ id, token });
+                const pending = { id, token, body: { credential_id: id, token_hash, scopes, vaults, expires_at, reason }, status: "sending" as const };
                 setId("");
                 setReason("");
-                rows.reload();
-                return `Proposed ${id}. Another admin approves it at Team & access → Pending changes.`;
-              });
+                await propose(pending);
+              })();
             }}
           >
             <h3 className="text-sm font-medium">New API credential</h3>
@@ -3316,7 +3348,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
               <Label htmlFor="cred-reason">Why it is needed</Label>
               <Input id="cred-reason" required maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} />
             </div>
-            <Button type="submit" disabled={action.busy || !id.trim() || !reason.trim() || !scopes.length || !vaults.length}>
+            <Button type="submit" disabled={action.busy || (!!issued && issued.status !== "proposed") || !id.trim() || !reason.trim() || !scopes.length || !vaults.length}>
               Generate token and propose
             </Button>
           </form>

@@ -594,3 +594,67 @@ fn anchored_sync_and_fork_walk_read_only_the_anchor_hash() {
 fn sim_head(sim: &Arc<bitcoin::BitcoinSimulator>) -> StateReference {
     BitcoinBlocks(sim.clone()).head()
 }
+
+/// A pending XRPL transaction names no EVM or Solana wallet, so the per-wallet
+/// reservation sum used by the submit-time gas check skips it instead of
+/// refusing, while the deployment-wide sum still refuses it; the wallet's own
+/// reservation is counted, outflow plus fee.
+#[test]
+fn wallet_reservations_skip_other_chains_and_count_their_own() {
+    use oic_authorization_state::{
+        ExposureClaimMode, InMemoryAuthorityStore, ReservationRecord, ReservationState,
+    };
+    let evm = NetworkId::unchecked("evm-31337");
+    let native = AssetId::unchecked("native-evm");
+    let wallet = ChainWallet {
+        chain_wallet_id: ChainWalletId::unchecked("wallet-evm"),
+        vault_id: VaultId::unchecked("operating"),
+        chain_profile_id: ChainProfileId::unchecked("evm-devsim-v1"),
+        network_id: evm.clone(),
+        key_id: KeyId::unchecked("k"),
+        key_epoch: Epoch(1),
+        address: Bytes(vec![0xaa; 20]),
+        address_display: "0xaa".into(),
+        active: true,
+    };
+    let record = |id: &str, resource: NativeResource, outflow: u128, fee: (NetworkId, u128)| ReservationRecord {
+        reservation: Reservation {
+            reservation_id: ReservationId::unchecked(id),
+            reservation_version: 1,
+            operation_family_id: OperationFamilyId::unchecked(id),
+            candidate_id: CandidateId::unchecked(id),
+            candidate_revision: 1,
+            vault_id: VaultId::unchecked("operating"),
+            claims: ResourceClaims {
+                resources: vec![resource],
+                asset_outflows: vec![AssetOutflow { asset_id: native.clone(), amount_base_units: Amount(outflow) }],
+                native_fees: vec![NativeFee { network_id: fee.0, amount_base_units: Amount(fee.1) }],
+            },
+            policy_epoch: Epoch(1),
+            created_at: UnixSeconds(1),
+            issuance_deadline: UnixSeconds(100),
+        },
+        state: ReservationState::Reserved,
+        claim_mode: ExposureClaimMode::Additive,
+        intent_id: IntentId::unchecked(id),
+        rule_id: "r".into(),
+        envelope_body_hash: Hash32([0; 32]),
+        signer_session_id: SigningSessionId::unchecked(id),
+        candidate_lifecycle: LifecycleState::Draft,
+        recorded_grants: vec![],
+        reserved_freeze_epoch: Epoch::default(),
+        observed_signature: None,
+    };
+    let mut state = oic_authorization_state::AuthorityState::default();
+    for r in [
+        record("evm-1", NativeResource::EvmNonce { network_id: evm.clone(), sender: wallet.address.clone(), nonce: 4 }, 70, (evm.clone(), 5)),
+        record("xrpl-1", NativeResource::XrplSequence { network_id: NetworkId::unchecked("xrpl"), account: Bytes(vec![0xab; 20]), sequence: 7 }, 1_000, (NetworkId::unchecked("xrpl"), 12)),
+    ] {
+        state.reservations.insert(r.reservation.reservation_id.clone(), r);
+    }
+    let store = InMemoryAuthorityStore::from_state(state);
+    let natives = BTreeMap::from([(evm.clone(), native.clone())]);
+    let wallets = [wallet.clone()];
+    assert!(outstanding_reservations(&store, &wallets, &natives).is_err(), "the deployment-wide sum cannot attribute the XRPL reservation");
+    assert_eq!(wallet_reservations(&store, &wallets, &wallet, &natives).unwrap(), BTreeMap::from([(native, Amount(75))]));
+}

@@ -1220,8 +1220,8 @@ impl<S: AuthorityStore> Api<S> {
             .try_fold(Amount::ZERO, |a, b| a.checked_add(b))
             .ok_or_else(|| OicError::budget("native requirement overflows"))?;
         let natives = data.assets.values().filter(|a| a.asset == AssetKind::Native).map(|a| (a.network_id.clone(), a.asset_id.clone())).collect();
-        let reserved = oic_service_reconciler::outstanding_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &natives)?
-            .get(&(wallet.chain_wallet_id.clone(), native.asset_id.clone()))
+        let reserved = oic_service_reconciler::wallet_reservations(self.coordinator.authority().store().as_ref(), &self.wallets()?, &wallet, &natives)?
+            .get(&native.asset_id)
             .copied()
             .unwrap_or_default();
         let available = self.reconciler.holdings(&wallet.chain_wallet_id, &native.asset_id, reserved)?.available;

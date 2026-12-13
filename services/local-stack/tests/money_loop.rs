@@ -1391,6 +1391,10 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     // Halts survive a restart; resuming needs the same credential.
     drop(s);
     let s = Server::start(&install, false).await;
+    // Restarted signers open at a new generation, so the drill no longer
+    // describes the signers as deployed.
+    let drills = s.ok("GET", "/v1/recovery-drills", &reader, None).await;
+    assert!(drills[0]["stale_reason"].as_str().is_some_and(|r| r.contains("restarted as generation")), "{drills}");
     let roster = s.ok("GET", "/v1/signers", &reader, None).await;
     let halted: Vec<&str> = roster["signers"].as_array().unwrap().iter().filter(|s| s["halt"]["state"] == "halted").map(|s| s["participant_id"].as_str().unwrap()).collect();
     assert_eq!(halted, vec![frost[0].as_str(), frost[1].as_str()]);

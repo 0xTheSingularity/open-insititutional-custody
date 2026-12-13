@@ -302,8 +302,8 @@ impl<S: AuthorityStore> Api<S> {
 
     /// List recorded drills (`GET /v1/recovery-drills`), requiring `read` on
     /// every vault, newest first, each with why it is stale: the key's
-    /// epoch, a participant's backend version or verifier build changed
-    /// since, or the roster is unavailable.
+    /// epoch, a participant's generation, backend version or verifier build
+    /// changed since, or the roster is unavailable.
     pub fn recovery_drills(&self, principal: &ApiCredential) -> OicResult<Vec<DrillView>> {
         self.authorize_institution(principal, Scope::Read)?;
         let current = match &self.signer_domains {
@@ -320,6 +320,7 @@ impl<S: AuthorityStore> Api<S> {
                     Some(now) => drill.signers.iter().find_map(|then| match now.iter().find(|s| s.participant_id == then.participant_id) {
                         None => Some(format!("{} is no longer in the roster", then.participant_id)),
                         Some(s) if s.key_epoch != drill.key_epoch => Some(format!("key {} moved to epoch {}", drill.key_id, s.key_epoch.0)),
+                        Some(s) if s.generation != then.generation => Some(format!("{} restarted as generation {} (drilled at {})", s.participant_id, s.generation.0, then.generation.0)),
                         Some(s) if backend_label(&s.backend) != then.backend => Some(format!("{} now runs {}", s.participant_id, backend_label(&s.backend))),
                         Some(s) if s.verifier_builds != then.verifier_builds => Some(format!("{} runs a different verifier build", s.participant_id)),
                         Some(_) => None,
