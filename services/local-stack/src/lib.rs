@@ -691,40 +691,52 @@ impl Stack {
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop signer_trust`
     pub fn sync_signer_trust(&self) -> OicResult<()> {
+        // Held for the whole sync, so the in-force snapshots below and their
+        // writes cannot interleave with another request's sync and save an
+        // older epoch over a newer one.
+        let mut trust_saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
+        let mut enrollment_saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
         let now = self.api.clock.now();
         let mut signed: Vec<oic_signer::SignerTrustConfig> =
             self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
         signed.sort_by_key(|c| c.config_epoch);
         let enrollment = self.api.store.material_enrollment()?;
+        // A refused change (say a configuration the signers' older enrollment
+        // lacks a quorum for) must not stop the others: due changes go in
+        // force first, every proposal is tried, and the first error is
+        // returned after the state in force is saved.
+        let mut first_error = None;
+        let mut note = |r: OicResult<()>| {
+            if let Err(e) = r {
+                first_error.get_or_insert(e);
+            }
+        };
         for signer in &self.signers {
+            note(signer.activate_due_trust_changes(now).map(|_| ()));
+            if let Some(e) = &enrollment {
+                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
+                    note(signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now).map(|_| ()));
+                }
+            }
             for config in &signed {
                 let in_force = signer.trust_config().config_epoch;
                 if config.config_epoch.0 == in_force.0 + 1 {
-                    signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now)?;
+                    note(signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now).map(|_| ()));
                 }
             }
-            if let Some(e) = &enrollment {
-                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
-                    signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now)?;
-                }
-            }
-            signer.activate_due_trust_changes(now)?;
         }
         let in_force = self.signer_trust_config();
-        let mut saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
-        if saved.as_ref() != Some(&in_force) {
+        if trust_saved.as_ref() != Some(&in_force) {
             replace(&self.signer_trust_file, &in_force)?;
-            *saved = Some(in_force);
+            *trust_saved = Some(in_force);
         }
-        drop(saved);
         if let Some(in_force) = self.signers[0].material_enrollment() {
-            let mut saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
-            if saved.as_ref() != Some(&in_force) {
+            if enrollment_saved.as_ref() != Some(&in_force) {
                 replace(&self.signer_enrollment_file, &in_force)?;
-                *saved = Some(in_force);
+                *enrollment_saved = Some(in_force);
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
     /// The signer trust configuration the signers hold in force.
     fn signer_trust_config(&self) -> oic_signer::SignerTrustConfig {
