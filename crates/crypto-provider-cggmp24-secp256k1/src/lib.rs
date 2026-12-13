@@ -1027,9 +1027,12 @@ impl Cggmp24Secp256k1Provider {
     /// its user records. Reusing the ID would raise the floor (retiring the
     /// old share) for a different key and drop the old key's user records.
     fn refuse_key_id_reuse(&self, key_id: &KeyId) -> OicResult<()> {
-        let held = self.floors.lock().contains_key(key_id)
-            || self.staged.lock().contains_key(key_id)
-            || self.users.lock().keys().any(|(k, _)| k == key_id);
+        // One lock at a time: `install_refresh` takes `staged` before
+        // `floors`, so holding `floors` while taking `staged` could deadlock.
+        let staged = self.staged.lock().contains_key(key_id);
+        let loaded = self.floors.lock().contains_key(key_id);
+        let users = self.users.lock().keys().any(|(k, _)| k == key_id);
+        let held = staged || loaded || users;
         let durable = match &self.epoch_floor {
             Some(store) => store.load(key_id)? > Epoch(0),
             None => false,

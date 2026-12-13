@@ -46,6 +46,7 @@ enum Request {
     CeremonyStatus { ceremony_id: SigningSessionId },
     AdvanceEnrollment(Box<MaterialEnrollment>),
     LoadedKey(KeyId),
+    LoadedUserKeys(KeyId),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +58,7 @@ enum Reply {
     Status(CoreStatus),
     Session(Option<SessionSummary>),
     Key(Option<Box<KeyDescriptor>>),
+    Keys(Vec<KeyDescriptor>),
 }
 
 fn failure() -> OicError {
@@ -152,6 +154,7 @@ impl Server {
             Request::CeremonyStatus { ceremony_id } => self.core.ceremony_status(&ceremony_id).map(Reply::Ceremony),
             Request::AdvanceEnrollment(enrollment) => self.core.advance_material_enrollment(*enrollment).map(|_| Reply::Done),
             Request::LoadedKey(key_id) => Ok(Reply::Key(self.core.loaded_key(&key_id).map(Box::new))),
+            Request::LoadedUserKeys(key_id) => Ok(Reply::Keys(self.core.loaded_user_keys(&key_id))),
         };
         write(stream, &response)
     }
@@ -271,6 +274,15 @@ impl Client {
     pub fn loaded_key(&self, key_id: &KeyId) -> OicResult<Option<KeyDescriptor>> {
         match self.call(Request::LoadedKey(key_id.clone()))? {
             Reply::Key(key) => Ok(key.map(|k| *k)),
+            _ => Err(failure()),
+        }
+    }
+
+    /// The super wallet user keys the core's signer has loaded on network
+    /// key `key_id`; see `SignerCore::loaded_user_keys`.
+    pub fn loaded_user_keys(&self, key_id: &KeyId) -> OicResult<Vec<KeyDescriptor>> {
+        match self.call(Request::LoadedUserKeys(key_id.clone()))? {
+            Reply::Keys(keys) => Ok(keys),
             _ => Err(failure()),
         }
     }

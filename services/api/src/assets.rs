@@ -322,9 +322,14 @@ impl<S: AuthorityStore> Api<S> {
             Ok(None) => return Err(OicError::new(ErrorCode::Conflict, "the ceremony is still running")),
             // The core dropped the ceremony's status (its deadline passed, or
             // it restarted): its loaded key is the stored outcome, accepted
-            // only at the epoch this ceremony targeted.
+            // only at the epoch fixed when this ceremony opened. Cores never
+            // install a second share set at an epoch, so the loaded key at
+            // that epoch is this ceremony's.
             Err(e) if e.code == ErrorCode::NotFound => {
-                let target = recovery_ceremony_open(id, &old, ceremony, self.clock.now())?.ceremony.key_epoch;
+                let target: Epoch = self
+                    .store
+                    .record(crate::governance::CEREMONY_TARGET, id)?
+                    .ok_or_else(|| OicError::new(ErrorCode::NotFound, "this proposal opened no ceremony"))?;
                 runner.loaded_key(&ceremony.key_id)?.filter(|k| k.key_epoch == target).ok_or_else(|| OicError::new(ErrorCode::NotFound, "the signer cores hold no completed epoch of this ceremony"))?
             }
             Err(e) => return Err(e),
@@ -382,6 +387,17 @@ impl<S: AuthorityStore> Api<S> {
     pub(crate) fn activate_key(&self, proposal: &ConfigurationProposal, key: &KeyDescriptor, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
+        let record_id = format!("{}@{}", key.key_id, key.key_epoch.0);
+        // A repeat after the record was committed (a lost acknowledgement):
+        // the stored record decides, before the current user set, which a
+        // later enrollment may have moved on.
+        if let Some(done) = self.store.record::<EnrolledKey>("key", &record_id)? {
+            return Ok(if done.proposal_id == proposal.proposal_id && done.key == *key {
+                ProposalState::Active { at: now, commit_sequence: None }
+            } else {
+                ProposalState::Rejected { reason: "another proposal enrolled this key epoch".into() }
+            });
+        }
         // The enrolled user keys on the network key, at its new epoch (a
         // repeat finds them there already). One still enrolled at the
         // retired epoch was enrolled after this proposal and would stop
@@ -396,7 +412,6 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         let record = EnrolledKey { key: key.clone(), users, proposal_id: proposal.proposal_id.clone() };
-        let record_id = format!("{}@{}", key.key_id, key.key_epoch.0);
         loop {
             match self.store.record::<EnrolledKey>("key", &record_id)? {
                 Some(done) if done == record => break,

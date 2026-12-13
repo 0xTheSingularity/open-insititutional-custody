@@ -109,7 +109,7 @@ const MAX_HELD: usize = 4096;
 const MAX_ITEM: usize = oic_canonical_encoding::value::MAX_TOTAL_LEN;
 
 pub(crate) struct EcdsaCeremonyKeys {
-    provider: Arc<Cggmp24Secp256k1Provider>,
+    pub(crate) provider: Arc<Cggmp24Secp256k1Provider>,
     key_store: PathBuf,
     primes: PrimeSource,
 }

@@ -146,12 +146,18 @@ pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>,
     // every super wallet user registered under it (`oic-node register-user`),
     // all before the ceremony store is scanned.
     // A core that installed a refreshed share (raising the durable floor)
-    // but stopped before publishing it holds the retired epoch published and
-    // the new one staged at the floor: it resumes that one once the core is
+    // but stopped before publishing it holds the retired epoch published (or
+    // none, for a repair target) and the new one staged at the floor: it resumes that one once the core is
     // open instead of loading the retired share, which the floor refuses.
     let stored = stored_chain_key(dir, &roster)?;
     let floor = epoch_floor(&config)?.load(&files::key_id())?;
-    let resume = stored.as_ref().map(|(d, _)| d.key_epoch).filter(|e| *e < floor && staged_key_dir(&key_store, &files::key_id(), floor).exists()).map(|_| floor);
+    // A cggmp24 repair target that stopped the same way has no published key
+    // at all (a FROST resume needs a loaded key, so it starts without one).
+    let behind = |f: Epoch| match &stored {
+        Some((d, _)) => d.key_epoch < f,
+        None => ecdsa.is_some(),
+    };
+    let resume = Some(floor).filter(|f| behind(*f) && staged_key_dir(&key_store, &files::key_id(), *f).exists());
     if let Some((descriptor, sealed)) = stored.filter(|_| resume.is_none()) {
         signer.load_key(&descriptor, &sealed)?;
         for root in frost.iter().flat_map(|p| p.registered_users(&descriptor.key_id)) {

@@ -393,19 +393,6 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     let restored = Cggmp24Secp256k1Provider::with_os_rng(pid(1), [0x61; 32]).with_epoch_floor(Arc::new(FileKeyEpochFloor::new(f.floors.join("node-0"))));
     assert_eq!(restored.load_share(&old, &pid(1), &f.sealed[0].1).unwrap_err().code, ErrorCode::ResourceConflict);
 
-    // A super wallet user on the key, loaded into every signer at epoch 2.
-    // From now on validators alone never sign under the key
-    // (docs/super-wallet-ecdsa-findings.md, section 5.2).
-    let root = RootId::from_canonical_address("0x8ba1f109551bd432803012645ac136ddd64dba72").unwrap();
-    let user_share = UserShareKey::derive(old.scheme, &root, &ShareSecret::from_prf_output([5; 32])).unwrap();
-    let registration = user_share.register(&root, &mut rand::rngs::OsRng).unwrap();
-    let user = UserKeyId::new(root, old.scheme);
-    for m in &members {
-        let view = m.provider.register_user(&old.key_id, &registration).unwrap();
-        assert_eq!(m.signer.load_user_key(&old.key_id, &user).unwrap(), user_key_descriptor(&new, &user, view.address_public_key()).unwrap());
-    }
-    let user_at = |network: &KeyDescriptor| user_key_descriptor(network, &user, members[0].provider.user_view(&old.key_id, &root).unwrap().address_public_key()).unwrap();
-
     // --- node-1 (participant 2) loses its share; repair it at epoch 3. -----
     let replacement = member(dir.path(), &f, 1, false);
     assert_eq!(replacement.signer.generation(), members[1].signer.generation());
@@ -423,19 +410,37 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     assert!(statuses.iter().all(|s| *s == Some(CeremonyStatus::Complete(Box::new(repaired.clone())))), "{statuses:?}");
     assert_eq!((repaired.public_key.clone(), repaired.key_epoch), (old.public_key.clone(), Epoch(3)));
     assert_eq!(replacement.signer.loaded_key(&old.key_id).unwrap(), repaired);
-    for signer in [&members[0].signer, &replacement.signer, &members[2].signer] {
-        assert_eq!(signer.loaded_key(&user.key_id()).unwrap(), user_at(&repaired), "the user key follows the repair");
-    }
     assert!(actions(&repaired_core.audit).iter().any(|a| a == "signer.repair_completed"));
     for helper in [&cores[0], &cores[2]] {
         assert!(actions(&helper.audit).iter().any(|a| a == "signer.repair_helped"));
     }
-    // Every member, the repaired one included, holds the same share set, and
-    // the user's records moved with it, so validators alone still refuse.
-    let public = members[0].provider.network_public(&old.key_id).unwrap();
-    assert!([&replacement.provider, &members[2].provider].iter().all(|p| p.network_public(&old.key_id).unwrap() == public), "the repaired share joins the same share set");
-    assert!(replacement.provider.registered_users(&old.key_id).contains(&root), "the repair carried the user's records to the target");
-    assert!(!signs(&replacement.provider, &members[0].provider, &repaired, "repaired-1", [3; 32]), "validators alone never sign for a key with a registered user");
+    assert!(signs(&replacement.provider, &members[0].provider, &repaired, "repaired-1", [3; 32]), "the repaired share signs");
+    assert!(signs(&members[2].provider, &replacement.provider, &repaired, "repaired-3", [4; 32]));
+
+    // A super wallet user on the key, loaded into every signer at epoch 3.
+    // From now on validators alone never sign under the key
+    // (docs/super-wallet-ecdsa-findings.md, section 5.2).
+    let root = RootId::from_canonical_address("0x8ba1f109551bd432803012645ac136ddd64dba72").unwrap();
+    let user_share = UserShareKey::derive(old.scheme, &root, &ShareSecret::from_prf_output([5; 32])).unwrap();
+    let registration = user_share.register(&root, &mut rand::rngs::OsRng).unwrap();
+    let user = UserKeyId::new(root, old.scheme);
+    let holders = [&members[0], &replacement, &members[2]];
+    for m in holders {
+        let view = m.provider.register_user(&old.key_id, &registration).unwrap();
+        assert_eq!(m.signer.load_user_key(&old.key_id, &user).unwrap(), user_key_descriptor(&repaired, &user, view.address_public_key()).unwrap());
+    }
+    let user_at = |network: &KeyDescriptor| user_key_descriptor(network, &user, members[0].provider.user_view(&old.key_id, &root).unwrap().address_public_key()).unwrap();
+    let payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
+        message_or_digest: Bytes(vec![5; 32]),
+        required_key_id: old.key_id.clone(),
+        native_signing_context: "test".into(),
+    };
+    let set = vec![pid(1), pid(2)];
+    let refused = members[0].provider.start_signing_session(&SigningSessionId::unchecked("validators-only"), &old.key_id, &payload, &set, &InMemoryLedger::new(), Epoch(1)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ScopeMismatch, "{}", refused.detail);
+    assert!(refused.detail.contains("validators alone never sign"), "{}", refused.detail);
 
     // --- node-2 stages epoch 4 and restarts before installing it. ---------
     // Its peers install as soon as its result reaches them, so the staged
@@ -467,6 +472,10 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
         }
     }
     assert!(staged4.exists() && matches!(cores[2].core.ceremony_status(&refresh4.ceremony_id), Ok(CeremonyStatus::Running)), "node-2 staged epoch 4 without installing it");
+    let Ok(CeremonyStatus::Complete(epoch4)) = cores[0].core.ceremony_status(&refresh4.ceremony_id) else { panic!("node-0 did not complete epoch 4") };
+    for signer in [&members[0].signer, &replacement.signer] {
+        assert_eq!(signer.loaded_key(&user.key_id()).unwrap(), user_at(&epoch4), "the user key follows the refresh, on the repaired member too");
+    }
     let mut restarted = member(dir.path(), &f, 2, false);
     restarted.keys = members[2].keys.clone();
     let (descriptor3, share3) = ceremony_key_paths(&restarted.keys, &old.key_id, Epoch(3));

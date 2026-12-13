@@ -175,8 +175,15 @@ fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: Ceremon
     // The super wallet users' shares moved with the key, so their key
     // descriptors at the new epoch are enrolled with it; the running cores
     // take the new enrollment at once and `roots.bin` keeps it for restarts.
+    // Every core reloaded them at the new epoch; they must all agree.
+    let users = clients[opener].loaded_user_keys(&descriptor.key_id)?;
+    for (index, client) in clients.iter().enumerate() {
+        if client.loaded_user_keys(&descriptor.key_id)? != users || users.iter().any(|u| u.key_epoch != descriptor.key_epoch) {
+            return Err(OicError::internal(format!("node-{index} holds other super wallet user keys than node-{opener} at the new epoch")));
+        }
+    }
     let mut enrolled = vec![descriptor.clone()];
-    enrolled.extend(user_descriptors(&signers[opener], &descriptor)?);
+    enrolled.extend(users);
     let enrollment = enroll_all(base, &enrolled)?;
     for (index, client) in clients.iter().enumerate() {
         client
@@ -184,26 +191,6 @@ fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: Ceremon
             .map_err(|e| OicError::new(e.code, format!("node-{index} did not take the new material enrollment ({}); restart it to load roots.bin", e.detail)))?;
     }
     Ok(descriptor)
-}
-
-/// The key descriptors, at `network`'s epoch, of every super wallet user
-/// registered under `network`'s key in signer directory `dir` (none for an
-/// EVM topology). Reads the sealed per-user state without loading a share.
-fn user_descriptors(dir: &Path, network: &KeyDescriptor) -> OicResult<Vec<KeyDescriptor>> {
-    let config = files::read_config(dir)?;
-    if config.chain != files::Chain::Solana {
-        return Ok(Vec::new());
-    }
-    let roster: SignedRoster = files::read_canonical(dir, "roster.bin")?;
-    let provider = crate::corerun::provider(dir, &config, &roster)?;
-    provider
-        .registered_users(&network.key_id)
-        .into_iter()
-        .map(|root| {
-            let view = provider.user_view(&network.key_id, &root)?;
-            oic_crypto_provider::user_key_descriptor(network, &oic_crypto_provider::UserKeyId::new(root, network.scheme), view.address_public_key())
-        })
-        .collect()
 }
 
 /// Refresh (`target: None`) or repair (`target: Some(index)`) the chain key

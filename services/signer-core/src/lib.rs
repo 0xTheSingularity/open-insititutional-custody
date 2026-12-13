@@ -590,6 +590,20 @@ impl SignerCore {
         self.signer.loaded_key(key_id)
     }
 
+    /// The descriptors this core's signer has loaded for the super wallet
+    /// users registered under network key `network_key_id`, in root order;
+    /// empty without ceremonies or before the network key is loaded. After
+    /// a refresh or repair they are at the epoch it installed.
+    pub fn loaded_user_keys(&self, network_key_id: &KeyId) -> Vec<KeyDescriptor> {
+        let roots = match (&self.ceremonies, &self.ecdsa_ceremonies) {
+            (Some(keys), _) => keys.provider.registered_users(network_key_id),
+            (_, Some(keys)) => keys.provider.registered_users(network_key_id),
+            _ => Vec::new(),
+        };
+        let Some(network) = self.signer.loaded_key(network_key_id) else { return Vec::new() };
+        roots.into_iter().filter_map(|root| self.signer.loaded_key(&oic_crypto_provider::UserKeyId::new(root, network.scheme).key_id())).collect()
+    }
+
     /// Put a newer admin-signed material enrollment in force on this core's
     /// signer without a restart, for example one that enrolls the key
     /// epoch a refresh or repair produced. The signer's checks apply (quorum

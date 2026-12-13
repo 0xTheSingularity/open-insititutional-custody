@@ -137,7 +137,7 @@ pub enum CeremonyStatus {
 }
 
 pub(crate) struct CeremonyKeys {
-    provider: Arc<FrostEd25519Provider>,
+    pub(crate) provider: Arc<FrostEd25519Provider>,
     key_store: PathBuf,
 }
 

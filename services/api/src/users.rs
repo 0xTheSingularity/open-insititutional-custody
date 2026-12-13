@@ -819,10 +819,7 @@ impl<S: AuthorityStore> Api<S> {
         if backup.as_ref().is_some_and(|b| b.public.root_id != registration.root_id) || escrow.as_ref().is_some_and(|e| e.public.root_id != registration.root_id) {
             return Err(OicError::invalid_request("the backup and escrow deals must be for the registration's root id"));
         }
-        // The network key at its newest enrolled epoch: after a refresh the
-        // validators register the user at that epoch, so its descriptor must
-        // be built from the same one.
-        let network = &self.newest_epoch(self.catalog.keys.get(&network_key_id).cloned().ok_or_else(|| missing("network key"))?)?;
+        let network = self.catalog.keys.get(&network_key_id).cloned().ok_or_else(|| missing("network key"))?;
         let root = registration.root_id;
         if let Some(existing) = desk.user(&root)? {
             return if existing.network_key_id == network_key_id && existing.view.user_point == registration.user_point {
@@ -843,6 +840,16 @@ impl<S: AuthorityStore> Api<S> {
         };
         if view.user_point != registration.user_point {
             return Err(OicError::internal("validators registered another user point"));
+        }
+        // The network key at its newest enrolled epoch, read after the
+        // validators registered the user at `view.key_epoch`, so an
+        // enrollment that activated meanwhile is seen. When the validators
+        // are ahead of it (a refresh whose enrollment is not active yet), the
+        // user is stored at the enrolled epoch and that enrollment moves it
+        // with the network key. The validators never lag the enrollment.
+        let network = &self.newest_epoch(network)?;
+        if network.key_epoch > view.key_epoch {
+            return Err(OicError::internal(format!("validators registered the user at epoch {}, below the enrolled epoch {}", view.key_epoch.0, network.key_epoch.0)));
         }
         let user = EnrolledUser {
             root_id: root,

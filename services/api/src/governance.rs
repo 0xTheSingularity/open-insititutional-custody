@@ -250,6 +250,10 @@ pub struct EnrolledWallet {
     pub proposal_id: String,
 }
 
+/// Store kind of the key epoch an activated recovery-ceremony proposal
+/// opened its ceremony at, keyed by proposal id.
+pub(crate) const CEREMONY_TARGET: &str = "recovery-target";
+
 /// The newest epoch of a key, enrolled by an activated key-enrollment
 /// proposal after a refresh or repair. Stored under kind `key`, id
 /// `<key_id>@<key_epoch>`; the newest supersedes the catalog's or the
@@ -879,6 +883,9 @@ impl<S: AuthorityStore> Api<S> {
                         Ok(open) => open,
                         Err(e) => return Ok(ProposalState::Rejected { reason: e.detail }),
                     };
+                    // The epoch this ceremony targets, fixed now: a later
+                    // enrollment of its key accepts only that epoch.
+                    self.store.insert_record(CEREMONY_TARGET, &proposal.proposal_id, &open.ceremony.key_epoch)?;
                     match runner.open(open) {
                         Ok(()) => {}
                         Err(e) if is_final(&e) || e.code == ErrorCode::Conflict => return Ok(ProposalState::Rejected { reason: e.to_string() }),
