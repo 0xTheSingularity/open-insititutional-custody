@@ -930,6 +930,31 @@ fn evm_nonce_replacements_reserve_max_not_sum() {
 }
 
 #[test]
+fn replacement_exposure_view_charges_the_family_once() {
+    let e = setup();
+    let mut p = policy(2, &[]);
+    p.rules[0].rolling_native_fee_limits = vec![ExposureLimit { window_seconds: DAY, max_outflow_base_units: Amount(100) }];
+    e.auth.set_policy(&resign(p.clone(), &[1, 2])).unwrap();
+    let f = e.register(1);
+    let orig = e.request(&f, "c-orig", 1, evm_claims(5, 600, 10));
+    e.auth.reserve(orig.clone()).unwrap();
+    e.auth.release(e.release_req(&orig)).unwrap();
+    let g = e.register(2);
+    e.auth.reserve(e.request(&g, "c-other", 1, evm_claims(6, 100, 5))).unwrap();
+    let outstanding = |v: oic_policy_kernel::ExposureView| (v.windows[0].outstanding, v.native_fee_windows[0].outstanding);
+    // A new operation sees both families; a replacement in `f` sees only the
+    // other one, because the kernel adds the replacement's own claim and the
+    // authority charges `f`'s candidates once, at their maximum.
+    let plain = e.auth.policy_exposure_view(&vault(), &p, &[usdc()], &[net()], e.clock.now()).unwrap();
+    assert_eq!(outstanding(plain), (Amount(700), Amount(15)));
+    let bump = e.auth.replacement_exposure_view(&vault(), &p, &[usdc()], &[net()], &f.operation_family_id, e.clock.now()).unwrap();
+    assert_eq!(outstanding(bump), (Amount(100), Amount(5)));
+    // That matches what reserving the replacement then charges: 100 + max(600, 600).
+    e.auth.reserve(e.request(&f, "c-bump", 2, evm_claims(5, 600, 20))).unwrap();
+    assert_eq!(e.exposure(), Amount(700));
+}
+
+#[test]
 fn solana_rebuilt_blockhash_candidates_are_summed() {
     let e = setup();
     let f = e.register(1);

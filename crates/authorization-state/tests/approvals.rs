@@ -1152,3 +1152,32 @@ fn token_transfer_over_limit_needs_extra_approvers() {
         assert_eq!(reservation.claims.resources, vec![resource.clone()], "{asset}");
     }
 }
+
+#[test]
+fn an_exact_grant_for_a_replacement_revision_takes_the_place_of_the_earlier_grant() {
+    let scenario = setup(1, "proposer");
+    let alice = Passkey::new(71, "alice-key", "alice");
+    scenario.enroll(&alice);
+    let first = alice.grant(scenario.body(&alice));
+    scenario.authority.approve(&scenario.intent, first.clone()).unwrap();
+    let exact = |id: &str, revision: u32| {
+        let mut body = scenario.body(&alice);
+        body.grant_id = GrantId::unchecked(format!("grant-{id}"));
+        body.scope = GrantScope::ExactCandidate {
+            candidate_id: CandidateId::unchecked(id),
+            candidate_revision: revision,
+            preview_hash: Hash32([0x43; 32]),
+        };
+        body
+    };
+    // Not a replacement: the same revision under another id, a lower
+    // revision, or a bounded grant.
+    scenario.reject(ErrorCode::Conflict, || scenario.authority.approve(&scenario.intent, alice.grant(exact("other-r3", 3))));
+    scenario.reject(ErrorCode::Conflict, || scenario.authority.approve(&scenario.intent, alice.grant(exact("older-r2", 2))));
+    let replacement = alice.grant(exact("candidate-payroll-7-r4", 4));
+    scenario.authority.approve(&scenario.intent, replacement.clone()).unwrap();
+    let recorded = scenario.authority.recorded_approvals(&scenario.intent.intent_id).unwrap();
+    assert_eq!(recorded.iter().map(|r| &r.grant).collect::<Vec<_>>(), vec![&replacement]);
+    // The earlier grant no longer counts toward any reservation.
+    scenario.reject(ErrorCode::ApprovalRequired, || scenario.authority.reserve(scenario.request(vec![first.clone()])));
+}

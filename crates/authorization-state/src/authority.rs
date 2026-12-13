@@ -279,11 +279,15 @@ impl<S: AuthorityStore> Authority<S> {
 
     /// Per-window settled and outstanding exposure for kernel evaluation.
     pub fn exposure_view(&self, vault_id: &VaultId, asset_ids: &[AssetId], windows: &[u64], now: UnixSeconds) -> OicResult<ExposureView> {
+        self.exposure_view_except(vault_id, asset_ids, windows, None, now)
+    }
+
+    fn exposure_view_except(&self, vault_id: &VaultId, asset_ids: &[AssetId], windows: &[u64], replacing: Option<&OperationFamilyId>, now: UnixSeconds) -> OicResult<ExposureView> {
         self.view(|state| {
             let mut out = Vec::with_capacity(asset_ids.len().saturating_mul(windows.len()));
             for asset in asset_ids {
                 let budget = BudgetKey::Asset { asset_id: asset.clone() };
-                let outstanding = state.outstanding(vault_id, &budget).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                let outstanding = state.outstanding_except(vault_id, &budget, replacing).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
                 for window in windows {
                     let settled = state.settled_in_window(vault_id, &budget, *window, now).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
                     out.push(WindowExposure { asset_id: asset.clone(), window_seconds: *window, settled, outstanding });
@@ -313,17 +317,50 @@ impl<S: AuthorityStore> Authority<S> {
         fee_networks: &[NetworkId],
         now: UnixSeconds,
     ) -> OicResult<ExposureView> {
+        self.policy_exposure_view_except(vault_id, policy, asset_ids, fee_networks, None, now)
+    }
+
+    /// [`Self::policy_exposure_view`] for a same-resource replacement of a
+    /// candidate of `family` (RFC 0001 §9.4): outstanding exposure leaves
+    /// out that family's active reservations, because the authority charges
+    /// a replacement and the candidates it replaces once, at their maximum,
+    /// and the kernel adds the replacement's own claim. A replacement claims
+    /// the same asset outflow and a higher fee, so the preview matches what
+    /// `reserve` then charges; `reserve` recomputes it either way. Used by
+    /// `oic_service_api::Api::submit` for a replacement revision. Test:
+    /// `replacement_exposure_view_charges_the_family_once`.
+    pub fn replacement_exposure_view(
+        &self,
+        vault_id: &VaultId,
+        policy: &PolicyBundle,
+        asset_ids: &[AssetId],
+        fee_networks: &[NetworkId],
+        family: &OperationFamilyId,
+        now: UnixSeconds,
+    ) -> OicResult<ExposureView> {
+        self.policy_exposure_view_except(vault_id, policy, asset_ids, fee_networks, Some(family), now)
+    }
+
+    fn policy_exposure_view_except(
+        &self,
+        vault_id: &VaultId,
+        policy: &PolicyBundle,
+        asset_ids: &[AssetId],
+        fee_networks: &[NetworkId],
+        replacing: Option<&OperationFamilyId>,
+        now: UnixSeconds,
+    ) -> OicResult<ExposureView> {
         let windows = |f: fn(&PolicyRule) -> &[ExposureLimit]| -> Vec<u64> {
             let set: std::collections::BTreeSet<u64> = policy.rules.iter().flat_map(|r| f(r).iter().map(|l| l.window_seconds)).collect();
             set.into_iter().collect()
         };
-        let mut view = self.exposure_view(vault_id, asset_ids, &windows(|r| &r.rolling_limits), now)?;
+        let mut view = self.exposure_view_except(vault_id, asset_ids, &windows(|r| &r.rolling_limits), replacing, now)?;
         let fee_windows = windows(|r| &r.rolling_native_fee_limits);
         view.native_fee_windows = self.view(|state| {
             let mut out = Vec::new();
             for network_id in fee_networks {
                 let budget = BudgetKey::NativeFee { network_id: network_id.clone() };
-                let outstanding = state.outstanding(vault_id, &budget).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
+                let outstanding = state.outstanding_except(vault_id, &budget, replacing).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
                 for window in &fee_windows {
                     let settled = state.settled_in_window(vault_id, &budget, *window, now).ok_or_else(|| OicError::budget("exposure arithmetic overflow"))?;
                     out.push(NativeFeeWindowExposure { network_id: network_id.clone(), window_seconds: *window, settled, outstanding });

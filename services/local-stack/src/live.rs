@@ -309,7 +309,16 @@ impl EvidenceSource for BitcoinRpcEvidence {
         if !req.lookup_tables.is_empty() || req.asset.asset != AssetKind::Native {
             return Err(OicError::unsupported("Bitcoin transfers are native BTC without lookup tables"));
         }
-        self.client.build_evidence(std::slice::from_ref(&req.wallet.address.0), commitment(req.commitment))
+        // A replacement spends the stuck transaction's inputs again, which a
+        // plain UTXO listing omits while that transaction is in the mempool.
+        let mut replaced = Vec::new();
+        for r in &req.replaced {
+            if let NativeResource::BitcoinUtxo { txid, vout, .. } = r {
+                let txid: [u8; 32] = txid.as_slice().try_into().map_err(|_| OicError::invalid_request("replaced Bitcoin outpoint txid is not 32 bytes"))?;
+                replaced.push(oic_adapter_bitcoin::tx::OutPoint { txid, vout: *vout });
+            }
+        }
+        self.client.fee_bump_evidence(std::slice::from_ref(&req.wallet.address.0), &replaced, commitment(req.commitment))
     }
 }
 
@@ -864,6 +873,121 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Serve canned Esplora REST answers (status, body) by path on
+    /// 127.0.0.1 until the test ends.
+    fn mock_esplora(answer: fn(&str) -> (u16, String)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let path = request.split_whitespace().nth(1).unwrap().to_string();
+                let (status, body) = answer(&path);
+                write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    /// The stuck transaction spends `REPLACED:0`: confirmed at height 90,
+    /// spent only in the mempool, so `/address/:a/utxo` leaves it out.
+    const REPLACED: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const BTC_WALLET: [u8; 22] = [0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+
+    fn esplora_answer(path: &str) -> (u16, String) {
+        let script = BTC_WALLET.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let body = match path {
+            "/block-height/0" => BitcoinNetwork::Signet.genesis_display().to_string(),
+            "/blocks/tip/height" => "100".into(),
+            "/block-height/100" => "bb".repeat(32),
+            "/fee-estimates" => json!({ "1": 4.2, "144": 1.0 }).to_string(),
+            p if p.starts_with("/address/") && p.ends_with("/utxo") => "[]".into(),
+            p if p == format!("/tx/{REPLACED}") => json!({
+                "status": { "confirmed": true, "block_height": 90 },
+                "vin": [{ "is_coinbase": false }],
+                "vout": [{ "value": 50_000, "scriptpubkey": script }],
+            })
+            .to_string(),
+            p if p == format!("/tx/{REPLACED}/outspend/0") => json!({ "spent": true, "txid": "cc".repeat(32), "status": { "confirmed": false } }).to_string(),
+            _ => return (404, "not found".into()),
+        };
+        (200, body)
+    }
+
+    /// Codex finding on PR #101: a Bitcoin replacement's evidence holds the
+    /// stuck transaction's input, which the plain UTXO listing omits while
+    /// that transaction is in the mempool.
+    #[test]
+    fn bitcoin_replacement_evidence_includes_the_mempool_spent_input() {
+        let mut cfg = BitcoinRpcConfig::public(BitcoinNetwork::Signet);
+        cfg.url = mock_esplora(esplora_answer);
+        let client = Arc::new(BitcoinRpcClient::connect(cfg).unwrap());
+        let profile = client.profile();
+        let network_id = profile.network_id.clone();
+        let asset = Asset {
+            asset_id: AssetId::unchecked("btc"),
+            network_id: network_id.clone(),
+            asset: AssetKind::Native,
+            decimals: 8,
+            symbol: "sBTC".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        };
+        let wallet = ChainWallet {
+            chain_wallet_id: ChainWalletId::unchecked("wallet-btc"),
+            vault_id: VaultId::unchecked("vault"),
+            chain_profile_id: profile.chain_profile_id.clone(),
+            network_id: network_id.clone(),
+            key_id: KeyId::unchecked("key-btc"),
+            key_epoch: Epoch(1),
+            address: Bytes(BTC_WALLET.to_vec()),
+            address_display: "wallet".into(),
+            active: true,
+        };
+        let destination = CounterpartyDestination {
+            destination_id: DestinationId::unchecked("beneficiary-btc"),
+            version: 1,
+            network_id: network_id.clone(),
+            address: Bytes(BTC_WALLET.to_vec()),
+            address_display: "beneficiary".into(),
+            display_name: "beneficiary".into(),
+            allowed_assets: vec![],
+            verification_evidence: "test".into(),
+            activation_epoch: Epoch(1),
+            administrative_signatures: vec![],
+        };
+        let mut txid = [0u8; 32];
+        for (i, b) in txid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&REPLACED[2 * i..2 * i + 2], 16).unwrap();
+        }
+        txid.reverse(); // display order to internal byte order
+        let mut req = EvidenceRequest {
+            profile,
+            wallet,
+            asset,
+            destination,
+            commitment: EvidenceCommitment::Latest,
+            amount_base_units: Amount(10_000),
+            lookup_tables: vec![],
+            replaced: vec![],
+        };
+        let source = BitcoinRpcEvidence { client };
+        let utxos = |bundle: &EvidenceBundle| bundle.items.keys().filter(|k| k.starts_with("utxo:")).cloned().collect::<Vec<_>>();
+        assert_eq!(utxos(&source.evidence(&req).unwrap()), Vec::<String>::new(), "a first build sees no spendable output");
+        req.replaced = vec![NativeResource::BitcoinUtxo { network_id, txid: Bytes(txid.to_vec()), vout: 0 }];
+        let key = oic_adapter_bitcoin::evidence::utxo_key(&oic_adapter_bitcoin::tx::OutPoint { txid, vout: 0 });
+        assert_eq!(utxos(&source.evidence(&req).unwrap()), vec![key]);
     }
 
     /// A finalized view at slot 110 with blockhash [2; 32].

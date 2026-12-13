@@ -71,6 +71,13 @@ pub struct EvidenceRequest {
     /// candidates the builder constructs (legacy messages) and always empty
     /// for EVM. See [`solana_lookup_tables`].
     pub lookup_tables: Vec<Bytes>,
+    /// Native resources of the signed candidate a replacement spends again
+    /// (RFC 0001 §9.4). Bitcoin sources include these inputs even when a
+    /// mempool transaction (the stuck one) spends them, which an ordinary
+    /// UTXO listing leaves out; a confirmed spend still leaves them out.
+    /// Other sources ignore it. Empty for a first candidate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<NativeResource>,
 }
 
 /// A chain-state provider. Implementations package state in the item

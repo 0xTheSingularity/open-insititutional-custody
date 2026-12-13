@@ -93,6 +93,8 @@ export interface IntentRecord {
   dispatch: "ready" | "dispatching" | "signed" | "cancelled";
   issuance: ({ signed: { signed: { chain_tx_id: string; [k: string]: unknown } }; [k: string]: unknown }) | null;
   last_error: OicErrorBody | null;
+  /** Earlier signed candidates a fee replacement followed, oldest first; their bytes may still execute. Absent when none. */
+  superseded?: { built: IntentRecord["built"]; approvals: ApprovalGrant[]; issuance: NonNullable<IntentRecord["issuance"]> }[];
 }
 
 /** Everything a candidate was built from; what an approver reviews (`GET /v1/intents/{id}/preview`). */

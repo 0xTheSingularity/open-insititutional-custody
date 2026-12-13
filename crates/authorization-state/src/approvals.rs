@@ -219,10 +219,25 @@ pub(crate) fn approve(
         }
     }
     let previous = approvals.grants.get(&intent.intent_id);
-    if previous.is_some_and(|grants| grants.contains_key(&body.approver_credential_id)) {
-        return Err(OicError::new(ErrorCode::Conflict, "credential already approved this intent"));
+    // RFC 0001 §3.4, §9.4: a replacement candidate needs fresh exact
+    // approval, so a credential's exact grant for a later revision of the
+    // intent's candidate takes the place of its grant for an earlier one.
+    // The earlier revision was already released or is abandoned; its own
+    // release now fails closed on the missing recorded grant.
+    let earlier = previous.and_then(|grants| grants.get(&body.approver_credential_id));
+    if let Some(earlier) = earlier {
+        let supersedes = match (&earlier.grant.body.scope, &body.scope) {
+            (
+                GrantScope::ExactCandidate { candidate_id: old_id, candidate_revision: old_rev, .. },
+                GrantScope::ExactCandidate { candidate_id, candidate_revision, .. },
+            ) => candidate_revision > old_rev && candidate_id != old_id,
+            _ => false,
+        };
+        if !supersedes {
+            return Err(OicError::new(ErrorCode::Conflict, "credential already approved this intent"));
+        }
     }
-    if previous.is_some_and(|grants| grants.len() >= oic_policy_kernel::MAX_GRANTS) {
+    if earlier.is_none() && previous.is_some_and(|grants| grants.len() >= oic_policy_kernel::MAX_GRANTS) {
         return Err(OicError::invalid_request("approval grant capacity reached"));
     }
     // WebAuthn: when either counter is nonzero, a counter that did not
@@ -232,7 +247,11 @@ pub(crate) fn approve(
             return Err(OicError::invalid_signature("authenticator signature counter did not increase; the authenticator may be cloned"));
         }
     }
-    let mut grants: Vec<_> = previous.into_iter().flat_map(|grants| grants.values().map(|g| g.grant.clone())).collect();
+    let mut grants: Vec<_> = previous
+        .into_iter()
+        .flat_map(|grants| grants.values().map(|g| g.grant.clone()))
+        .filter(|g| g.body.approver_credential_id != body.approver_credential_id)
+        .collect();
     // Removed/expired approvals remain historical records, not quorum members.
     grants.retain(|g| credentials.iter().any(|c| c.credential_id == g.body.approver_credential_id) && g.body.expires_at > now);
     grants.push(grant.clone());
