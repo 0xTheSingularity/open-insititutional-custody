@@ -60,6 +60,8 @@ async function world(t: TestContext) {
     if (url === "/v1/api-credentials" && request.method === "GET") return response.end(fake.inventory);
     if (url === "/v1/configuration-proposals/cfg-beef00123456789a")
       return response.end(JSON.stringify({ proposal_id: "cfg-beef00123456789a", change: { wallet: { wallet: { vault_id: vault }, key: {} } }, state: "pending_approvals", signatures: [] }));
+    if (url === "/v1/configuration-proposals/cfg-e0011e0123456789")
+      return response.end(JSON.stringify({ proposal_id: "cfg-e0011e0123456789", change: { enrollment: { enrollment: { enrollment_epoch: 3 }, min_signatures: 3 } }, diff: { direction: "narrowing", entries: [{ path: "administrative_signatures", before: "2 signatures", after: "at least 3 signatures", widens: false }] }, state: "pending_approvals", signatures: [] }));
     if (url === "/v1/configuration-proposals/cfg-0123456789ab")
       return response.end(JSON.stringify({ proposal_id: "cfg-0123456789ab", change: { policy: { bundle: {} } }, state: "pending_approvals", signatures: [] }));
     if (url === "/v1/recovery-drills" && request.method === "GET") return response.end("[]");
@@ -276,6 +278,11 @@ test("an API credential is proposed from a browser-generated token hash through 
   assert.equal((await custody("configuration-proposals/cfg-beef00123456789a", scoped)).status, 200, "a wallet proposal in the member's vault");
   assert.equal((await custody("configuration-proposals/cfg-0123456789ab", scoped)).status, 403, "a policy governs every vault");
   assert.equal((await custody("configuration-proposals/cfg-0123456789ab", auditor)).status, 200);
+  // #113's enrollment re-sign governs every vault and is signed through the custody API, not the console quorum.
+  const resign = await custody("configuration-proposals/cfg-e0011e0123456789", auditor);
+  assert.equal((resign.body.change as { enrollment: { min_signatures: number } }).enrollment.min_signatures, 3);
+  assert.equal((await custody("configuration-proposals/cfg-e0011e0123456789", scoped)).status, 403);
+  assert.equal((await custody("configuration-proposals/cfg-e0011e0123456789/reopen", naman, "POST")).status, 409);
 });
 
 test("signers are status for everyone; a drill refusal explains the checks", async (t) => {

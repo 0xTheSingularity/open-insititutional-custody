@@ -482,7 +482,7 @@ function AdminChanges({
         ? ` The custody service signed it; activate it here after ${new Date((scheduledAt(state) ?? 0) * 1000).toLocaleString()}, when its widening delay has passed.`
         : state && typeof state === "object" && "rejected" in state
           ? ` The custody service rejected it: ${String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "propose it again")}.`
-          : " The custody service recorded the signatures.";
+          : ` The custody service recorded the signatures and is still waiting for more: the signer administrators in force, and those of any scheduled signer trust change, must also reach their quorum through POST /v1/configuration-proposals/${change.action.proposal_id}/approvals.`;
   };
   const activateCustody = (change: AdminChange) =>
     void action.run(async () => {
@@ -2965,10 +2965,21 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
             <h3 className="text-sm font-medium">Pending changes</h3>
             {trust.data.pending.length === 0 && <p className="text-sm text-muted-foreground">No signer trust change is waiting.</p>}
             {trust.data.pending.map((p) => {
-              const epoch = (p.change as { signer_trust?: { config?: { config_epoch?: number } } }).signer_trust?.config?.config_epoch;
+              const proposed = (p.change as { signer_trust?: { config?: Partial<SignerTrustConfig> } }).signer_trust?.config;
+              const epoch = proposed?.config_epoch;
               const due = scheduledAt(p.state);
-              const signed = p.signatures?.length ?? 0;
-              const quorum = current?.governance.admin_quorum ?? 0;
+              // A change needs a quorum of the administrators in force and a
+              // quorum of the governance it proposes; signatures count toward
+              // each set their administrator belongs to.
+              const quorums = [
+                { label: "in force", governance: current?.governance },
+                { label: "proposed", governance: proposed?.governance },
+              ].flatMap(({ label, governance }) => {
+                if (!governance) return [];
+                const ids = new Set(governance.admin_keys.map(([id]) => id));
+                const signed = (p.signatures ?? []).filter((s) => ids.has(s.credential_id)).length;
+                return [{ label, signed, quorum: governance.admin_quorum }];
+              });
               return (
                 <div key={p.proposal_id} className="space-y-2 rounded-lg border p-4">
                   <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -2977,11 +2988,12 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
                     <Badge variant="outline" className={p.diff.direction === "widening" ? tone.attention : tone.success}>
                       {p.diff.direction === "widening" ? "Widens" : "Narrows"}
                     </Badge>
-                    {p.state === "pending_approvals" && (
-                      <Badge variant="outline" className={tone.attention}>
-                        {signed} of {quorum} admin signatures
-                      </Badge>
-                    )}
+                    {p.state === "pending_approvals" &&
+                      quorums.map((q) => (
+                        <Badge key={q.label} variant="outline" className={q.signed >= q.quorum ? tone.success : tone.attention}>
+                          {q.signed} of {q.quorum} {q.label} admin signatures
+                        </Badge>
+                      ))}
                     {due !== null && (
                       <Badge variant="outline" className={due > now ? tone.attention : tone.success}>
                         {due > now ? `Activates in ${span(due - now)}` : "Due: ready to activate"}
