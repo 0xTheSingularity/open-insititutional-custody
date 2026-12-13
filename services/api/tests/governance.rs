@@ -961,6 +961,43 @@ async fn enrollment_waits_for_a_scheduled_signer_quorum() {
         .expect("the signers accept the enrollment under the configuration they put in force");
 }
 
+/// Codex finding on PR #113: a deployment that signs its own enrollment
+/// (the local stack's super wallet users) goes through the signer quorum
+/// check before anything is stored. Two signatures under a signer quorum
+/// of three are refused and the stored enrollment stays; three go
+/// in force; a stale epoch is a conflict.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
+#[tokio::test]
+async fn signed_enrollment_write_checks_the_signer_quorums_first() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let base = oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(base.clone(), &world.admins).unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    let (_, higher) = call(&app, "GET", &format!("/v1/configuration-proposals/{}", trust["proposal_id"].as_str().unwrap()), "only-read", None).await;
+    assert_eq!(state(&higher), "active", "a higher quorum narrows: {higher}");
+
+    let mut next = base;
+    next.enrollment_epoch = Epoch(2);
+    next.wallets.insert(Hash32([9; 32]));
+    let two = oic_policy_kernel::sign_material_enrollment(next.clone(), &world.admins[..2]).unwrap();
+    assert_eq!(api.store.advance_signed_material_enrollment(&two).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(api.store.material_enrollment().unwrap().unwrap(), provisioned, "nothing stored");
+    let three = oic_policy_kernel::sign_material_enrollment(next, &world.admins).unwrap();
+    api.store.advance_signed_material_enrollment(&three).unwrap();
+    assert_eq!(api.store.material_enrollment().unwrap().unwrap(), three);
+    assert_eq!(api.store.advance_signed_material_enrollment(&three).unwrap_err().code, ErrorCode::Conflict, "epoch 2 is no longer the next");
+}
+
 /// Codex finding on PR #113: a signer administrator outside the
 /// authority's admin keys can co-sign an asset enrollment, since signers
 /// check the enrollment against their own governance; the authority's

@@ -125,10 +125,7 @@ impl<S: AuthorityStore> Api<S> {
     /// for a deployment that hands quorum-signed configurations
     /// ([`ConfigurationProposal::signed_signer_trust`]) to its signers.
     pub fn signer_trust_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
-        let mut out: Vec<ConfigurationProposal> =
-            self.store.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. })).collect();
-        out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
-        Ok(out)
+        self.store.signer_trust_proposal_records()
     }
 
     /// Propose the next signer trust configuration
@@ -224,33 +221,6 @@ impl<S: AuthorityStore> Api<S> {
         Ok(current.iter().chain(scheduled).all(|c| {
             oic_policy_kernel::count_quorum_signatures(&hash.0, signatures, &c.governance.admin_keys) >= usize::from(c.governance.admin_quorum)
         }))
-    }
-
-    /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
-    /// signer administrators in force, and of every scheduled signer trust
-    /// configuration, signed it: the signers would refuse it, or later put
-    /// a configuration in force that the API rejects against it. Else the
-    /// guards (the configuration in force and every signer trust proposal,
-    /// as read) for the write that puts it in force, so a configuration
-    /// installed or scheduled meanwhile sends that write back to check again.
-    pub(crate) fn check_signer_quorums_for(&self, enrollment: &MaterialEnrollment) -> OicResult<Vec<Guard>> {
-        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
-        let proposals = self.signer_trust_proposal_records()?;
-        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. }));
-        let configs = current.iter().chain(scheduled.filter_map(|p| match &p.change {
-            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
-            _ => None,
-        }));
-        for c in configs {
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(enrollment, &c.governance.admin_keys, c.governance.admin_quorum).map_err(|e| {
-                OicError::invalid_signature(format!("signer trust configuration epoch {} needs its own administrative quorum on the enrollment: {}", c.config_epoch.0, e.detail))
-            })?;
-        }
-        fn signer_trust_proposal(body: &str) -> bool {
-            serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))
-        }
-        let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
-        Ok(vec![Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, current.as_ref())?, Guard::matching("proposal", signer_trust_proposal, &records)?])
     }
 
     /// Move a signer trust proposal collecting signatures forward and
@@ -360,5 +330,42 @@ impl<S: AuthorityStore> Api<S> {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+impl ApiStore {
+    /// Every signer trust proposal, oldest first.
+    pub(crate) fn signer_trust_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
+        let mut out: Vec<ConfigurationProposal> =
+            self.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. })).collect();
+        out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
+        Ok(out)
+    }
+
+    /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
+    /// signer administrators in force, and of every scheduled signer trust
+    /// configuration, signed it: the signers would refuse it, or later put
+    /// a configuration in force that the API rejects against it. Else the
+    /// guards (the configuration in force and every signer trust proposal,
+    /// as read) for the write that puts it in force, so a configuration
+    /// installed or scheduled meanwhile sends that write back to check again.
+    pub(crate) fn check_signer_quorums_for(&self, enrollment: &MaterialEnrollment) -> OicResult<Vec<Guard>> {
+        let current: Option<SignerTrustConfig> = self.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
+        let proposals = self.signer_trust_proposal_records()?;
+        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. }));
+        let configs = current.iter().chain(scheduled.filter_map(|p| match &p.change {
+            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
+            _ => None,
+        }));
+        for c in configs {
+            oic_policy_kernel::verify_material_enrollment_admin_signatures(enrollment, &c.governance.admin_keys, c.governance.admin_quorum).map_err(|e| {
+                OicError::invalid_signature(format!("signer trust configuration epoch {} needs its own administrative quorum on the enrollment: {}", c.config_epoch.0, e.detail))
+            })?;
+        }
+        fn signer_trust_proposal(body: &str) -> bool {
+            serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))
+        }
+        let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
+        Ok(vec![Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, current.as_ref())?, Guard::matching("proposal", signer_trust_proposal, &records)?])
     }
 }

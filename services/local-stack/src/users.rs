@@ -171,7 +171,9 @@ impl LocalUsers {
     /// development admins sign it one epoch higher, the API store and
     /// [`ENROLLMENT_FILE`] keep it, and every signer takes it. Returns the
     /// enrollment in force. `Conflict` when an asset proposal moved it at
-    /// the same moment; repeat the call.
+    /// the same moment; repeat the call. `InvalidSignature`, with nothing
+    /// stored, when the development admins do not make up the quorum of the
+    /// signer governance in force or scheduled.
     fn enroll(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<MaterialEnrollment> {
         let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
         if let Some(stored) = self.store.material_enrollment()? {
@@ -193,10 +195,11 @@ impl LocalUsers {
             OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to sign for super wallet users")
         })?;
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
-        next.administrative_signatures = admins.quorum_sign(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
-        if self.store.advance_material_enrollment(&next)? != next {
-            return Err(OicError::new(ErrorCode::Conflict, "the material enrollment moved while this one was signed; repeat the request"));
-        }
+        // Every development admin signs: the signers count those in their
+        // governance. The checked write refuses, before anything is stored,
+        // an enrollment the signer quorums in force or scheduled lack.
+        next.administrative_signatures = admins.sign_all(&oic_policy_kernel::material_enrollment_hash(&next)?)?;
+        self.store.advance_signed_material_enrollment(&next)?;
         replace(&self.state.join(ENROLLMENT_FILE), &next)?;
         // The install's trust sets no expansion delay, so each signer puts
         // the wider enrollment in force at once.

@@ -744,7 +744,7 @@ impl<S: AuthorityStore> Api<S> {
                         // for those quorums too.
                         let mut signed = enrollment.clone();
                         signed.administrative_signatures = proposal.signatures.clone();
-                        matches!(self.check_signer_quorums_for(&signed), Err(e) if e.code == ErrorCode::InvalidSignature)
+                        matches!(self.store.check_signer_quorums_for(&signed), Err(e) if e.code == ErrorCode::InvalidSignature)
                     } =>
                     {
                         return Ok(proposal);

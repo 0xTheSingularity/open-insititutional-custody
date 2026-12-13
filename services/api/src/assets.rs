@@ -89,6 +89,34 @@ impl ApiStore {
         self.record(ENROLLMENT.0, ENROLLMENT.1)
     }
 
+    /// Put `enrollment`, signed one epoch above the stored enrollment, in
+    /// force for a deployment that signs it itself (the local stack's super
+    /// wallet users). Before anything is written it refuses
+    /// (`InvalidSignature`) an enrollment that a quorum of the signer
+    /// administrators in force, or of a scheduled signer trust
+    /// configuration, did not sign, which the signers would refuse; the
+    /// write is guarded by what that check read. `Conflict` when the stored
+    /// enrollment is no longer its predecessor; `UnsupportedCapability`
+    /// before one is installed.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance signed_enrollment`
+    pub fn advance_signed_material_enrollment(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
+        loop {
+            let current = self.material_enrollment()?.ok_or_else(|| OicError::unsupported("no material enrollment is installed"))?;
+            if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
+                return Err(OicError::new(ErrorCode::Conflict, format!("the material enrollment moved to epoch {}; sign the next one again", current.enrollment_epoch.0)));
+            }
+            let guards = self.check_signer_quorums_for(enrollment)?;
+            match self.replace_record_and_update_others((ENROLLMENT.0, ENROLLMENT.1, &current, enrollment), &guards, |_: MaterialEnrollment| None) {
+                Ok(()) => return Ok(()),
+                // A signer trust configuration or the enrollment moved:
+                // check again against what is stored now.
+                Err(e) if e.code == ErrorCode::Conflict => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Store `enrollment` as the newest material enrollment unless one at
     /// or above its epoch is stored; returns the stored one. It does not
     /// check admin signatures: call it only with an enrollment the caller
@@ -256,7 +284,7 @@ impl<S: AuthorityStore> Api<S> {
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || base != *enrollment {
                 return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0) });
             }
-            let guards = match self.check_signer_quorums_for(&signed) {
+            let guards = match self.store.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),
@@ -326,7 +354,7 @@ impl<S: AuthorityStore> Api<S> {
     /// enrolled under another asset id, one whose asset the active policy
     /// would cover below the mainnet floor, and one a quorum of the signer
     /// administrators in force or of a scheduled signer trust configuration
-    /// did not sign ([`Api::check_signer_quorums_for`]). The caller persists
+    /// did not sign ([`ApiStore::check_signer_quorums_for`]). The caller persists
     /// the returned state.
     pub(crate) fn activate_asset(&self, proposal: &ConfigurationProposal, asset: &Asset, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
@@ -355,7 +383,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             // The signers' governance, and any configuration scheduled for
             // them, must accept it too; they are part of the transaction.
-            let guards = match self.check_signer_quorums_for(&signed) {
+            let guards = match self.store.check_signer_quorums_for(&signed) {
                 Ok(guards) => guards,
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(ProposalState::Rejected { reason: e.detail }),
                 Err(e) => return Err(e),
