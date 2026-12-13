@@ -267,12 +267,16 @@ pub struct RecoveredCandidate {
 }
 
 fn uncertain(reservation_id: &ReservationId, session_id: &SigningSessionId, cause: &OicError) -> OicError {
-    OicError::new(
+    let mut e = OicError::new(
         ErrorCode::IssuanceUncertain,
         format!("issuance uncertain for reservation {reservation_id}, signer session {session_id}: {:?}: {}", cause.code, cause.detail),
     )
     .with_culprits(cause.culprits.iter().cloned())
-    .with_unresponsive(cause.unresponsive.iter().cloned())
+    .with_unresponsive(cause.unresponsive.iter().cloned());
+    if cause.culprits_confirmed {
+        e = e.with_confirmed_culprits();
+    }
+    e
 }
 
 fn with_note(mut e: OicError, note: Option<String>) -> OicError {
@@ -524,30 +528,38 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
 
     /// The signers for a retry of `family`'s operation: `candidates` minus
     /// every participant a recorded attempt of the family proved
-    /// misbehaving (`culprits`), with participants that were only
-    /// unresponsive in the latest attempt moved behind the rest, cut to the
-    /// number the key needs.
+    /// misbehaving (`culprits` of an error with `culprits_confirmed`, that
+    /// is, ones the coordinator checked from signed evidence), with the
+    /// rest moved behind the others: participants that were unresponsive in
+    /// the latest attempt, and participants only accused by an unchecked
+    /// report (an aggregating signer's word). Cut to the number the key needs.
     ///
     /// Use it before building the retry job's `participant_set`. It keeps a
     /// super wallet user key's user party (it is not a validator) and picks
     /// `key.threshold` validators of the key from `candidates`, in
     /// candidate order. [`Self::execute`] does not enforce the choice: it
     /// signs with the set the job names, so a caller that ignores this
-    /// function can reuse a culprit. A culprit stays excluded for the
-    /// family until an operator takes a different set by hand; silence is
-    /// forgiven by the next attempt that does not repeat it.
+    /// function can reuse a culprit. A confirmed culprit stays excluded for
+    /// the family until an operator takes a different set by hand; silence
+    /// is forgiven by the next attempt that does not repeat it, and an
+    /// unchecked accusation never excludes anyone, so a wrong report cannot
+    /// make the retry refuse while enough other validators remain.
     ///
     /// Refuses (`InvalidRequest`) when fewer than `key.threshold` validators
     /// remain, naming who was excluded. Not audited; never use with real
     /// funds.
     pub fn retry_participants(&self, family: &OperationFamilyId, key: &KeyDescriptor, candidates: &[ParticipantId]) -> OicResult<Vec<ParticipantId>> {
         let transitions = self.store.transitions(family);
-        let culprits: BTreeSet<&ParticipantId> = transitions.iter().filter_map(|t| t.error.as_ref()).flat_map(|e| e.culprits.iter()).collect();
+        let errors = || transitions.iter().filter_map(|t| t.error.as_ref());
+        let culprits: BTreeSet<&ParticipantId> = errors().filter(|e| e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
+        // Accusations nobody checked (an aggregator's report) are not proof:
+        // they only rank the accused behind the others.
+        let accused: BTreeSet<&ParticipantId> = errors().filter(|e| !e.culprits_confirmed).flat_map(|e| e.culprits.iter()).collect();
         let latest_silent: BTreeSet<&ParticipantId> = transitions.iter().rev().find_map(|t| t.error.as_ref()).map(|e| e.unresponsive.iter().collect()).unwrap_or_default();
         let (users, validators): (Vec<&ParticipantId>, Vec<&ParticipantId>) = candidates.iter().partition(|p| oic_crypto_provider::is_user_participant(p));
         let usable = |p: &&ParticipantId| key.participants.contains(p) && !culprits.contains(*p);
         let mut ranked: Vec<&ParticipantId> = validators.iter().copied().filter(usable).collect();
-        ranked.sort_by_key(|p| latest_silent.contains(*p)); // stable: candidate order inside each group
+        ranked.sort_by_key(|p| latest_silent.contains(*p) || accused.contains(*p)); // stable: candidate order inside each group
         let needed = usize::from(key.threshold);
         if ranked.len() < needed {
             let excluded: Vec<&str> = culprits.iter().map(|p| p.as_str()).collect();
@@ -774,8 +786,17 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         }
         let mut round1 = Round1::new();
         for (p, ep) in endpoints {
-            let step = self.timed(Some(deadline), p, true, || ep.open_session(envelope, materials, now))?;
-            opened.push(ep.clone());
+            // A session that opened is aborted even when its answer was late.
+            let mut did_open = false;
+            let step = self.timed(Some(deadline), p, true, || {
+                let step = ep.open_session(envelope, materials, now);
+                did_open = step.is_ok();
+                step
+            });
+            if did_open {
+                opened.push(ep.clone());
+            }
+            let step = step?;
             let msgs = match step {
                 ProtocolStep::Send(msgs) => msgs,
                 ProtocolStep::Waiting => Vec::new(),
@@ -1042,15 +1063,20 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             a.driver.attribute(&ctx, a.transcript, shares, &self.identities, self.frost_public_packages.get(&a.materials.key.key_id))
         };
         let names = |c: &[ParticipantId]| c.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+        let mut confirmed = false;
         let (culprits, how) = match checked {
             Ok(found) if !found.is_empty() => {
+                confirmed = true;
                 let how = format!("the coordinator confirmed {} from the signed transcript", names(&found));
                 (found, how)
             }
-            Ok(_) => (
-                vec![aggregator.clone()],
-                format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
-            ),
+            Ok(_) => {
+                confirmed = true;
+                (
+                    vec![aggregator.clone()],
+                    format!("aggregator {aggregator} blamed {} but every signed share is consistent; the aggregator is named instead", names(&reported.culprits)),
+                )
+            }
             // Only when attribution is unavailable is the aggregator's
             // report kept, labelled unchecked. Any other failure means the
             // evidence the aggregator relayed did not verify, so its
@@ -1071,7 +1097,12 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         if reported.code != ErrorCode::MisbehavingParticipant {
             notes.push(format!("the aggregator answered {:?} with its findings", reported.code));
         }
-        OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")))
+        let e = OicError::misbehaving(culprits, format!("{}; {}", reported.detail, notes.join("; ")));
+        if confirmed {
+            e.with_confirmed_culprits()
+        } else {
+            e
+        }
     }
 
     /// Pre-issuance failure: abort opened sessions and the reservation.

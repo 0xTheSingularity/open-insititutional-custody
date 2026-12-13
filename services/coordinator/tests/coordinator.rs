@@ -1150,10 +1150,15 @@ fn frost_bad_share_names_its_sender_aborts_every_session_and_keeps_exposure() {
     let e = coord.execute(j).unwrap_err();
     assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
     assert_eq!(e.culprits, vec![pid(2)]);
+    assert!(!e.culprits_confirmed, "the aggregator's report was not checked");
     let (state, recorded, session) = recorded_abort(&store, &family);
     assert_eq!(state, LifecycleState::IssuanceUnknown);
     assert_eq!(recorded.code, ErrorCode::MisbehavingParticipant);
+    assert!(!recorded.culprits_confirmed);
     assert_eq!(recorded.culprits, vec![pid(2)], "the lifecycle log names the culprit");
+    // An unchecked accusation ranks signer-2 last but never excludes it.
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(1), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(2), pid(1)]).unwrap(), vec![pid(1), pid(2)]);
     assert!(recorded.detail.contains("reported by aggregator signer-1"), "{}", recorded.detail);
     for n in &c.nodes {
         assert!(n.aborted(&session), "{} aborted the session", n.id);
@@ -1267,6 +1272,7 @@ fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package
             assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(2), pid(3)]);
         } else {
             assert_eq!(e.culprits, vec![pid(2)]);
+            assert!(e.culprits_confirmed && recorded.culprits_confirmed, "the coordinator checked the signed shares itself");
             assert!(recorded.detail.contains("the coordinator confirmed signer-2 from the signed transcript"), "{}", recorded.detail);
             assert!(!recorded.detail.contains("not independently checked"), "{}", recorded.detail);
             assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
@@ -1397,6 +1403,11 @@ fn a_signer_that_crosses_the_signed_session_deadline_is_named_unresponsive() {
         assert_eq!(e.unresponsive, vec![pid(2)], "answers_late={answers_late}: {:?} {}", e.code, e.detail);
         assert!(e.culprits.is_empty());
         assert_eq!(store.lifecycle(&family), LifecycleState::AbortedBeforeIssuance, "answers_late={answers_late}");
+        if answers_late {
+            // The session that opened is aborted too, so its one-time record is burned.
+            let session = store.operation(&family).unwrap().session_id.unwrap();
+            assert!(c.nodes[1].aborted(&session), "the late signer's opened session was aborted");
+        }
     }
 }
 
