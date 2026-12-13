@@ -41,6 +41,7 @@ governor = { version = "0.10.4", optional = true }
 oic-adapter-bitcoin.workspace = true
 oic-adapter-xrpl.workspace = true
 oic-chain-simulator.workspace = true
+zeroize.workspace = true
 oic-service-builder.workspace = true
 oic-adapter-evm.workspace = true
 oic-adapter-solana.workspace = true

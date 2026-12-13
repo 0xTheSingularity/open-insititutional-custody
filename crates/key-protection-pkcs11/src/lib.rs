@@ -357,6 +357,12 @@ impl KeyProtection for Pkcs11KeyProtection {
         let (iv, ciphertext) = rest.split_at(IV_LEN);
         let mut iv: [u8; IV_LEN] = iv.try_into().map_err(|_| refused())?;
         let params = GcmParams::new(&mut iv, aad, (TAG_LEN as u64 * 8).into()).map_err(p11("GCM parameters"))?;
-        self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext).map(Zeroizing::new).map_err(|_| refused())
+        // Only a ciphertext the token rejects means "does not open"; any
+        // other failure (session, device, token removed) is operational and
+        // must not be mistaken for a record that does not authenticate.
+        self.session.lock().decrypt(&Mechanism::AesGcm(params), self.key, ciphertext).map(Zeroizing::new).map_err(|error| match error {
+            P11Error::Pkcs11(RvError::EncryptedDataInvalid | RvError::EncryptedDataLenRange, _) => refused(),
+            other => OicError::new(ErrorCode::AuthorityUnavailable, format!("PKCS#11 C_Decrypt failed: {other}")),
+        })
     }
 }

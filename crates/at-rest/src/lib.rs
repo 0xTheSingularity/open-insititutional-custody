@@ -78,7 +78,11 @@ pub trait KeyProtection: Send + Sync {
     fn describe(&self) -> String;
     /// Encrypt and authenticate `plaintext`, binding `aad`.
     fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>>;
-    /// Reverse [`KeyProtection::seal`] for the same `aad`; refuse anything else.
+    /// Reverse [`KeyProtection::seal`] for the same `aad`; refuse anything
+    /// else with `RecoveryRequired`. Use `RecoveryRequired` only for a record
+    /// that does not authenticate; report an operational failure (token
+    /// removed, session lost) with another code such as
+    /// `AuthorityUnavailable`.
     fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<Zeroizing<Vec<u8>>>;
 }
 
@@ -259,11 +263,15 @@ pub fn seal(key: &AtRestKey, purpose: &str, plaintext: &[u8]) -> OicResult<Vec<u
 
 /// Decrypt a record written by [`seal`] with the same key and purpose.
 /// Any mismatch or modification, or a record sealed by the other kind of
-/// key, returns `RecoveryRequired`.
+/// key, returns `RecoveryRequired`. A [`KeyProtection`] backend that fails
+/// for another reason (a token or session failure) keeps its own error
+/// code, so a caller never mistakes an unavailable key for a record that
+/// does not authenticate.
 pub fn open(key: &AtRestKey, purpose: &str, sealed: &[u8]) -> OicResult<Vec<u8>> {
     let magic: &[u8] = if key.is_protected() { PROTECTED_MAGIC } else { MAGIC };
     let rest = sealed.strip_prefix(magic).ok_or_else(not_opened)?;
-    let plaintext = KeyProtection::open(key, purpose.as_bytes(), rest).map_err(|_| not_opened())?;
+    let plaintext = KeyProtection::open(key, purpose.as_bytes(), rest)
+        .map_err(|error| if error.code == ErrorCode::RecoveryRequired { not_opened() } else { error })?;
     Ok(plaintext.to_vec())
 }
 
@@ -336,5 +344,24 @@ mod tests {
         std::fs::write(&short, [0; 31]).unwrap();
         std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AtRestKey::load(&short).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn backend_failures_keep_their_code() {
+        struct Unavailable;
+        impl KeyProtection for Unavailable {
+            fn describe(&self) -> String {
+                "test:unavailable".into()
+            }
+            fn seal(&self, _: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, _: &[u8], _: &[u8]) -> OicResult<Zeroizing<Vec<u8>>> {
+                Err(OicError::new(ErrorCode::AuthorityUnavailable, "token removed"))
+            }
+        }
+        let key = AtRestKey::protected(Arc::new(Unavailable));
+        let sealed = seal(&key, "p", b"x").unwrap();
+        assert_eq!(open(&key, "p", &sealed).unwrap_err().code, ErrorCode::AuthorityUnavailable);
     }
 }

@@ -16,15 +16,22 @@
 //! [`SLOT`] bytes at `16 + i * 2 * SLOT`. A slot is
 //! `u32 LE length || oic_at_rest::seal(key, purpose, index || version || len || data) || zeros`,
 //! where `purpose` names the partition and blob, so a chunk cannot be moved
-//! to another blob or position without failing authentication. A rewrite
-//! goes to the slot not holding the current version, with the version plus
-//! one, so a torn write damages only the slot it was writing and the
-//! previously written bytes of that chunk survive (Commonware's `Blob`
-//! durability contract). Reads use the authenticated slot with the higher
-//! version; a chunk with no authenticated slot reads as zeros, which is what
-//! an unsynced extension leaves behind, and the logical length ends at the
-//! last authenticated chunk. Nothing ever returns bytes that did not
-//! authenticate under the key. Storage costs about twice the logical size.
+//! to another blob or position without failing authentication. Writes carry
+//! the version plus one. The first rewrite of a chunk after a sync goes to
+//! the slot not holding the current version; later rewrites before the next
+//! sync reuse that same unsynced slot, so the slot holding the last synced
+//! version is never overwritten until a sync has made its replacement
+//! durable. A torn write therefore damages only an unsynced slot, and the
+//! synced bytes of that chunk survive (Commonware's `Blob` durability
+//! contract). Reads use the authenticated slot with the higher version; a
+//! chunk with no authenticated slot reads as zeros, which is what an
+//! unsynced extension leaves behind, and the logical length ends at the last
+//! authenticated chunk. Only a slot that fails authentication
+//! (`RecoveryRequired` from `oic_at_rest::open`) counts as torn; any other
+//! key failure, such as a PKCS#11 token error, fails the read
+//! (`ReadFailed`) instead of reading as absent data. Nothing ever returns
+//! bytes that did not authenticate under the key. Storage costs about twice
+//! the logical size.
 //!
 //! A [`SealedContext`] cannot tell a wrong key from chunks that were never
 //! written (both fail authentication), so [`admit`] runs before any sealed
@@ -44,6 +51,7 @@ use oic_at_rest::AtRestKey;
 use oic_domain_types::{ErrorCode, OicError, OicResult};
 use rand_core_commonware::{TryCryptoRng, TryRng};
 use std::{
+    collections::BTreeMap,
     future::Future,
     ops::RangeInclusive,
     sync::Arc,
@@ -219,6 +227,10 @@ impl<E: Storage> Storage for SealedContext<E> {
 struct State {
     logical: u64,
     physical: u64,
+    /// Chunk index to the slot written since the last completed sync. The
+    /// other slot of such a chunk may hold the only durable version, so it
+    /// is not overwritten until a sync clears this map.
+    unsynced: BTreeMap<u64, u8>,
 }
 
 struct Chunk {
@@ -248,7 +260,7 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
             purpose: format!("OIC/AT_REST/d2-storage/v1/{partition}/{name}").into(),
             partition: partition.into(),
             name: name.into(),
-            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical })),
+            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeMap::new() })),
         };
         let present = blob.read_physical(0, physical.min(HEADER) as usize).await?;
         if physical < HEADER {
@@ -299,7 +311,7 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         let mut best: Option<Chunk> = None;
         for slot in 0..2u8 {
             let bytes = &pair[slot as usize * SLOT..(slot as usize + 1) * SLOT];
-            let Some(chunk) = self.open_slot(index, slot, bytes) else { continue };
+            let Some(chunk) = self.open_slot(index, slot, bytes)? else { continue };
             if best.as_ref().is_none_or(|best| chunk.version > best.version) {
                 best = Some(chunk);
             }
@@ -307,30 +319,44 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
         Ok(best)
     }
 
-    fn open_slot(&self, index: u64, slot: u8, bytes: &[u8]) -> Option<Chunk> {
-        let len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+    /// The chunk in one slot; `None` when the slot is empty or does not
+    /// authenticate (torn or never written). A key failure other than
+    /// authentication is an error, never absent data.
+    fn open_slot(&self, index: u64, slot: u8, bytes: &[u8]) -> Result<Option<Chunk>, Error> {
+        let len = u32::from_le_bytes(bytes[..4].try_into().expect("slot holds a length")) as usize;
         if len == 0 || len > SLOT - 4 {
-            return None;
+            return Ok(None);
         }
-        let plain = oic_at_rest::open(&self.key, &self.purpose, &bytes[4..4 + len]).ok()?;
-        if plain.len() < RECORD_HEADER || u64::from_le_bytes(plain[..8].try_into().ok()?) != index {
-            return None;
+        let plain = match oic_at_rest::open(&self.key, &self.purpose, &bytes[4..4 + len]) {
+            Ok(plain) => plain,
+            Err(error) if error.code == ErrorCode::RecoveryRequired => return Ok(None),
+            Err(_) => return Err(Error::ReadFailed),
+        };
+        if plain.len() < RECORD_HEADER || u64::from_le_bytes(plain[..8].try_into().expect("8 bytes")) != index {
+            return Ok(None);
         }
-        let version = u64::from_le_bytes(plain[8..16].try_into().ok()?);
-        let data_len = u32::from_le_bytes(plain[16..20].try_into().ok()?) as usize;
+        let version = u64::from_le_bytes(plain[8..16].try_into().expect("8 bytes"));
+        let data_len = u32::from_le_bytes(plain[16..20].try_into().expect("4 bytes")) as usize;
         if data_len > CHUNK || plain.len() != RECORD_HEADER + data_len {
-            return None;
+            return Ok(None);
         }
-        Some(Chunk { slot, version, data: plain[RECORD_HEADER..].to_vec() })
+        Ok(Some(Chunk { slot, version, data: plain[RECORD_HEADER..].to_vec() }))
     }
 
-    /// Seal `data` as the next version of chunk `index`, into the slot not
-    /// holding `current`. A pair that does not exist yet is written whole.
+    /// Seal `data` as the next version of chunk `index`. A chunk already
+    /// rewritten since the last sync reuses its unsynced slot; otherwise the
+    /// write goes to the slot not holding `current`. A pair that does not
+    /// exist yet is written whole.
     async fn write_chunk(&self, state: &mut State, index: u64, current: Option<&Chunk>, data: &[u8]) -> Result<(), Error> {
-        let (slot, version) = match current {
-            Some(chunk) => (1 - chunk.slot, chunk.version + 1),
-            None => (0, 1),
+        let version = current.map_or(1, |chunk| chunk.version + 1);
+        let slot = match (state.unsynced.get(&index), current) {
+            (Some(&slot), _) => slot,
+            (None, Some(chunk)) => 1 - chunk.slot,
+            (None, None) => 0,
         };
+        // Recorded before writing: even a failed write leaves this slot
+        // unreliable, and the durable one must stay untouched.
+        state.unsynced.insert(index, slot);
         let mut plain = Vec::with_capacity(RECORD_HEADER + data.len());
         plain.extend_from_slice(&index.to_le_bytes());
         plain.extend_from_slice(&version.to_le_bytes());
@@ -443,9 +469,9 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
             position = take_end;
         }
         state.logical = state.logical.max(end);
-        drop(state);
         if options.contains(WriteOptions::SYNC) {
             self.inner.sync().await?;
+            state.unsynced.clear();
         }
         Ok(())
     }
@@ -465,6 +491,7 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
             if state.physical > physical {
                 self.inner.resize(physical).await?;
                 state.physical = physical;
+                state.unsynced.retain(|&index, _| index < chunks);
             }
         } else {
             let physical = HEADER + chunks * PAIR;
@@ -487,12 +514,19 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
         Ok(())
     }
 
+    /// Holds the lock across the sync so no write lands between the sync
+    /// and clearing the unsynced slots it made durable.
     async fn sync(&self) -> Result<(), Error> {
-        self.inner.sync().await
+        let mut state = self.state.lock().await;
+        self.inner.sync().await?;
+        state.unsynced.clear();
+        Ok(())
     }
 
+    /// Completes the sync before returning the handle, so the unsynced
+    /// slots it covers are known durable when they are released.
     async fn start_sync(&self) -> Handle<()> {
-        self.inner.start_sync().await
+        Handle::ready(self.sync().await)
     }
 }
 
@@ -514,8 +548,10 @@ pub async fn admit<E: Storage>(context: &E, key: &AtRestKey, partition: &str) ->
     if has_marker {
         let (blob, len) = context.open(&marker_partition, MARKER).await.map_err(unavailable)?;
         let bytes = if len == 0 { Vec::new() } else { blob.read_at(0, len as usize, ReadOptions::default()).await.map_err(unavailable)?.coalesce().as_ref().to_vec() };
-        if oic_at_rest::open(key, MARKER_PURPOSE, &bytes).is_ok_and(|content| content.as_slice() == partition.as_bytes()) {
-            return Ok(());
+        match oic_at_rest::open(key, MARKER_PURPOSE, &bytes) {
+            Ok(content) if content.as_slice() == partition.as_bytes() => return Ok(()),
+            Err(error) if error.code != ErrorCode::RecoveryRequired => return Err(error),
+            _ => {}
         }
         if data {
             return Err(OicError::new(ErrorCode::RecoveryRequired, format!("D2 storage {partition} is sealed under a different at-rest key")));
@@ -650,6 +686,77 @@ mod tests {
             blob.sync().await.unwrap();
             drop(blob);
             assert_eq!(sealed.open("p", b"r").await.unwrap().1, 0);
+        });
+    }
+
+    /// Codex review on PR #105: two rewrites of one chunk between syncs must
+    /// not recycle the slot holding the synced version. After them that slot
+    /// is byte-for-byte unchanged, and a crash that tears the unsynced slot
+    /// still reads the synced bytes.
+    #[test]
+    fn rewrites_before_a_sync_never_overwrite_the_synced_slot() {
+        deterministic::Runner::default().start(|context| async move {
+            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::from_bytes([9; 32]));
+            let (blob, _) = sealed.open("p", b"s").await.unwrap();
+            blob.write_at(0, b"synced version".to_vec(), WriteOptions::SYNC).await.unwrap();
+            let synced = raw(&context, "p", b"s").await;
+            blob.write_at(0, b"second version".to_vec(), WriteOptions::default()).await.unwrap();
+            blob.write_at(0, b"third  version".to_vec(), WriteOptions::default()).await.unwrap();
+            assert_eq!(read(&blob, 0, 14).await, b"third  version");
+            let now = raw(&context, "p", b"s").await;
+            let slot = |bytes: &[u8], n: usize| bytes[HEADER as usize + n * SLOT..HEADER as usize + (n + 1) * SLOT].to_vec();
+            assert_eq!(slot(&now, 0), slot(&synced, 0), "the synced slot was overwritten before a sync");
+            drop(blob);
+
+            // Crash: the unsynced slot is torn.
+            let (inner, _) = context.open("p", b"s").await.unwrap();
+            inner.write_at(HEADER + SLOT as u64 + 30, vec![0x5A; 40], WriteOptions::SYNC).await.unwrap();
+            drop(inner);
+            let (blob, len) = sealed.open("p", b"s").await.unwrap();
+            assert_eq!(len, 14);
+            assert_eq!(read(&blob, 0, 14).await, b"synced version");
+
+            // Once a sync made a newer version durable, the older slot is reused.
+            blob.write_at(0, b"fourth version".to_vec(), WriteOptions::SYNC).await.unwrap();
+            blob.write_at(0, b"fifth  version".to_vec(), WriteOptions::SYNC).await.unwrap();
+            assert_eq!(read(&blob, 0, 14).await, b"fifth  version");
+        });
+    }
+
+    /// Codex review on PR #105: a key backend that fails (a PKCS#11 token
+    /// error) must fail reads and reopen, never read as absent data.
+    #[test]
+    fn key_backend_failures_fail_reads_instead_of_reading_as_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Flaky(AtRestKey, AtomicBool);
+        impl oic_at_rest::KeyProtection for Flaky {
+            fn describe(&self) -> String {
+                "test:flaky".into()
+            }
+            fn seal(&self, aad: &[u8], plaintext: &[u8]) -> OicResult<Vec<u8>> {
+                oic_at_rest::KeyProtection::seal(&self.0, aad, plaintext)
+            }
+            fn open(&self, aad: &[u8], sealed: &[u8]) -> OicResult<zeroize::Zeroizing<Vec<u8>>> {
+                if self.1.load(Ordering::SeqCst) {
+                    return Err(OicError::new(ErrorCode::AuthorityUnavailable, "token removed"));
+                }
+                oic_at_rest::KeyProtection::open(&self.0, aad, sealed)
+            }
+        }
+        deterministic::Runner::default().start(|context| async move {
+            let backend = Arc::new(Flaky(AtRestKey::from_bytes([9; 32]), AtomicBool::new(false)));
+            let sealed = SealedContext::new(context.child("sealed"), AtRestKey::protected(backend.clone()));
+            let (blob, _) = sealed.open("p", b"f").await.unwrap();
+            blob.write_at(0, vec![7u8; CHUNK + 100], WriteOptions::SYNC).await.unwrap();
+            backend.1.store(true, Ordering::SeqCst);
+            assert!(matches!(blob.read_at(0, 10, ReadOptions::default()).await.err().unwrap(), Error::ReadFailed));
+            assert!(matches!(blob.write_at(5, vec![1u8; 3], WriteOptions::default()).await.err().unwrap(), Error::ReadFailed));
+            drop(blob);
+            assert!(matches!(sealed.open("p", b"f").await.err().unwrap(), Error::ReadFailed));
+            backend.1.store(false, Ordering::SeqCst);
+            let (blob, len) = sealed.open("p", b"f").await.unwrap();
+            assert_eq!(len, CHUNK as u64 + 100);
+            assert_eq!(read(&blob, 0, len as usize).await, vec![7u8; CHUNK + 100], "nothing was lost or rewritten");
         });
     }
 }
