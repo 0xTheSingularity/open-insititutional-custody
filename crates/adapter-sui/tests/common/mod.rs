@@ -100,7 +100,7 @@ pub fn gas_coin(owner: &[u8; 32], version: u64, seed: u8, balance: u64) -> Objec
 pub fn fixture() -> Fx {
     let sk = signing_key(7);
     let pk = sk.verifying_key().to_bytes();
-    let profile = ChainProfile {
+    let profile = ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("sui-testnet-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("sui-testnet"),
@@ -172,7 +172,7 @@ pub fn fixture() -> Fx {
         object_key(&[0xd4; 32]),
         canon(&ObjectEvidence { version: 2, digest: Bytes(vec![4; 32]), owner: ObjectOwner::Address(Bytes(addr.to_vec())), object_type: "0x2::kiosk::Kiosk".into(), balance: 0 }),
     );
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: CHECKPOINT, hash: Bytes(vec![9; 32]), commitment: COMMITMENT_FINALIZED.into() },

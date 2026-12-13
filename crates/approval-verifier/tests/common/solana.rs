@@ -36,7 +36,7 @@ pub fn attacker_owner() -> Pubkey {
 }
 
 pub fn profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         adapter_id: AdapterId::unchecked("solana"),
         network_id: NetworkId::unchecked("solana-devnet"),
@@ -157,7 +157,7 @@ pub fn world(asset: Asset, amount: u128, mode: ApprovalMode, paid_to: Option<Pub
             items.insert(token_account_key(&dst), Bytes(oic_canonical_encoding::canonical_bytes(&acct).unwrap()));
         }
     }
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: 1_000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },

@@ -632,7 +632,7 @@ impl ChainAdapter for XrplAdapter {
         }
         let fee_paid = Amount(obs.fee_drops as u128);
         if obs.validated {
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.ledger_index as u64, hash: obs.ledger_hash, commitment: profile.finality_commitment.clone() },
                 execution_success: success,
@@ -640,7 +640,7 @@ impl ChainAdapter for XrplAdapter {
                 effects_hash: oic_canonical_encoding::sha256(get_item(evidence, &tx_key(&hash))?),
             })
         } else {
-            Ok(ChainObservation::Included {
+            Ok(ChainObservation::Included { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.ledger_index as u64, hash: obs.ledger_hash, commitment: "current".to_string() },
                 execution_success: success,

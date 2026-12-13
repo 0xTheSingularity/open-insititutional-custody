@@ -472,6 +472,8 @@ fn bitcoin_live_fee_bump_replacement_accepted_with_txids() {
     let mut ev = client.build_evidence(std::slice::from_ref(&wallet_script), Commitment::Latest).unwrap();
     assert!(ev.items.keys().any(|k| k.starts_with("utxo:")), "fund {address} on {} and wait for a confirmation", network.network_id());
     ev.items.insert(KEY_FEE_RATE.into(), Bytes(1u64.to_be_bytes().to_vec()));
+    // The edited fee rate is no longer covered by the client's attestation.
+    let ev = client.attest(ev).unwrap();
     let original = BitcoinAdapter.build_candidate(&pay.ctx(ev, 1, wall_clock())).unwrap();
     let tx1 = client.submit(&pay.sign(&ps, &original)).unwrap();
     println!("original:    {tx1} (1 sat/vB)");

@@ -24,7 +24,8 @@ fn reconciler() -> Reconciler {
 #[test]
 #[ignore = "reads live public testnets"]
 fn live_testnets_connect_and_anchored_scans_advance() {
-    let chains = LiveChains::connect(LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false)).unwrap();
+    let keys = oic_service_local_stack::testnet::EvidenceKeys { evm: [1; 32], solana: [2; 32], bitcoin: [3; 32] };
+    let chains = LiveChains::connect(LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false), &keys).unwrap();
     for source in [
         Arc::new(Paced::new(chains.evm.clone())) as Arc<dyn BlockSource>,
         Arc::new(Paced::new(chains.bitcoin.clone())),
@@ -53,5 +54,5 @@ fn live_testnets_connect_and_anchored_scans_advance() {
     }
     let mut wrong = LiveConfig::from_env(oic_service_local_stack::NetworkKind::Testnet, false);
     wrong.sepolia_rpc = wrong.solana_devnet_rpc.clone();
-    assert!(LiveChains::connect(wrong).is_err());
+    assert!(LiveChains::connect(wrong, &keys).is_err());
 }

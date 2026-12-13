@@ -49,6 +49,9 @@
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 
+mod attestation;
+pub use attestation::{evidence_attestation_hash, verify_evidence_attestations, AttestedSources, EvidenceSigner};
+
 /// Enrolled network profile. Its canonical hash is bound into the envelope as
 /// `chain_profile_hash`, so a silently changed chain ID or genesis fails closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,13 @@ pub struct ChainProfile {
     /// Evidence trust levels this profile accepts; any other level fails
     /// `check_evidence_scope` with `StaleEvidence`.
     pub accepted_trust_levels: Vec<EvidenceTrustLevel>,
+    /// Evidence sources whose attestations this profile trusts. Every
+    /// accepted level except `DevelopmentSimulator` needs at least one: a
+    /// bundle's declared level must be supported by valid attestations from
+    /// these sources (see [`check_evidence_scope`]). Omitted from the
+    /// encoding when empty, so profiles without sources keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_sources: Vec<EnrolledEvidenceSource>,
 }
 
 impl ChainProfile {
@@ -435,9 +445,10 @@ pub trait ChainAdapter: Send + Sync {
 ///
 /// Checks, in order: the bundle names the profile's `chain_profile_id`
 /// (`ScopeMismatch`) and `network_id` (`ScopeMismatch`); its trust level is
-/// one the profile accepts, its declared staleness window is within
-/// `max_evidence_age_seconds`, and, when `now` is given, it is not older than
-/// that window (all `StaleEvidence`).
+/// one the profile accepts (`StaleEvidence`); its attestations verify and
+/// support that level ([`verify_evidence_attestations`]); its declared
+/// staleness window is within `max_evidence_age_seconds`, and, when `now` is
+/// given, it is not older than that window (both `StaleEvidence`).
 ///
 /// Pass `Some(now)` when building or approving at a known time; signer-local
 /// verification passes `None` because it has no clock.
@@ -450,6 +461,13 @@ pub fn check_evidence_scope(profile: &ChainProfile, evidence: &EvidenceBundle, n
     }
     if !profile.accepted_trust_levels.contains(&evidence.trust_level) {
         return Err(OicError::stale_evidence(format!("evidence trust level {:?} not accepted by profile", evidence.trust_level)));
+    }
+    let attested = verify_evidence_attestations(profile, evidence)?;
+    if !attested.supports(evidence.trust_level) {
+        return Err(OicError::stale_evidence(format!(
+            "evidence declares trust level {:?}, which its attestations from enrolled sources do not support",
+            evidence.trust_level
+        )));
     }
     if evidence.max_staleness_seconds > profile.max_evidence_age_seconds {
         return Err(OicError::stale_evidence("evidence declares a staleness window wider than the profile permits"));

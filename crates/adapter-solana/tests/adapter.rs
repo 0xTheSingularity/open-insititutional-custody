@@ -1048,10 +1048,18 @@ proptest! {
 fn solana_expiry_compares_block_height_not_slot() {
     // Devnet-like view: the slot is far past the horizon, the block height is not.
     let mut fx = native_fixture();
+    // A live single-provider bundle: an enrolled RPC source attests it.
+    let rpc = EvidenceSigner::from_seed(EvidenceSourceId::unchecked("solana-rpc"), [0x51; 32]);
+    let attest = |ev: &mut EvidenceBundle| {
+        ev.sources.clear();
+        rpc.attest(ev).unwrap();
+    };
     fx.evidence.trust_level = EvidenceTrustLevel::SingleProvider;
     fx.profile.accepted_trust_levels = vec![EvidenceTrustLevel::SingleProvider];
+    fx.profile.evidence_sources = vec![rpc.enrollment(EvidenceSourceKind::Provider, "rpc-company")];
     fx.evidence.state.height = LAST_VALID_HEIGHT + 13_000_000;
     fx.evidence.items.insert(KEY_BLOCK_HEIGHT.into(), le64(STATE_HEIGHT));
+    attest(&mut fx.evidence);
     let c = fx.build();
     fx.verify(&c).unwrap();
 
@@ -1060,12 +1068,15 @@ fn solana_expiry_compares_block_height_not_slot() {
     let mut ev = fx.evidence.clone();
     ev.state.commitment = fx.profile.finality_commitment.clone();
     ev.items.insert(signed_tx_key(c.candidate_id.as_str(), c.candidate_revision), signed.signed_bytes.clone());
+    attest(&mut ev);
     let cands = [c.clone()];
     // Slot far past last_valid + depth, block height not: still possibly landing.
     assert_eq!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Unknown);
     ev.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + FINALITY_DEPTH - 1));
+    attest(&mut ev);
     assert_eq!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Unknown);
     ev.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + FINALITY_DEPTH));
+    attest(&mut ev);
     assert!(matches!(SolanaAdapter.prove_invalidation(&fam, &cands, &fx.profile, &ev).unwrap(), InvalidationEvidence::Definitive { .. }));
 
     // Block height past the horizon refuses the build even with a low slot.
@@ -1077,6 +1088,7 @@ fn solana_expiry_compares_block_height_not_slot() {
     // A live bundle without the item is refused rather than read as a slot.
     let mut missing = fx.evidence.clone();
     missing.items.remove(KEY_BLOCK_HEIGHT);
+    attest(&mut missing);
     assert_eq!(view_block_height(&missing).unwrap_err().code, ErrorCode::StaleEvidence);
     let mut no_item = fx;
     no_item.evidence = missing;

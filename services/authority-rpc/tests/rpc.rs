@@ -540,7 +540,7 @@ fn remote_lifecycle_registers_records_signature_and_observes_finality() {
     let state = StateReference { height: 7, hash: Bytes(vec![7; 32]), commitment: "finalized".into() };
     let submitted = ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked("source"), at: UnixSeconds(NOW) };
     assert_eq!(endpoint.record_observation(&family, &request.candidate_id, submitted).unwrap(), LifecycleState::Submitted);
-    let finalized = ChainObservation::Finalized { tx_id, state, execution_success: true, fee_paid: Amount(0), effects_hash: Hash32([3; 32]) };
+    let finalized = ChainObservation::Finalized { l2_settlement: None, tx_id, state, execution_success: true, fee_paid: Amount(0), effects_hash: Hash32([3; 32]) };
     assert_eq!(endpoint.record_observation(&family, &request.candidate_id, finalized).unwrap(), LifecycleState::FinalizedSuccess);
     assert_eq!(endpoint.family(&family).unwrap().lifecycle, LifecycleState::FinalizedSuccess);
     assert!(matches!(env.authority.reservation(&reservation.reservation_id).unwrap().state, ReservationState::Settled { success: true, .. }));

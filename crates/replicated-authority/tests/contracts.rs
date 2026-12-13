@@ -1236,7 +1236,7 @@ fn observe(fixture: &Fixture, sequence: u64, observation: &ChainObservation, att
 }
 
 fn finalized(tx_id: &ChainTxId, success: bool, commitment: &str) -> ChainObservation {
-    ChainObservation::Finalized {
+    ChainObservation::Finalized { l2_settlement: None,
         tx_id: tx_id.clone(),
         state: StateReference { height: 40, hash: Bytes(vec![4; 32]), commitment: commitment.into() },
         execution_success: success,
@@ -1257,7 +1257,7 @@ fn d2_settles_only_on_an_observer_quorum_like_d1() {
     let envelope = fixture.proof().envelope;
     let (family, rid) = (envelope.operation_family_id.clone(), envelope.budget_reservation_id.clone());
     let submitted = ChainObservation::Submitted { tx_id: tx_id.clone(), source: EvidenceSourceId::unchecked("broadcaster"), at: now() };
-    let included = ChainObservation::Included {
+    let included = ChainObservation::Included { l2_settlement: None,
         tx_id: tx_id.clone(),
         state: StateReference { height: 10, hash: Bytes(vec![1; 32]), commitment: "confirmed".into() },
         execution_success: true,
@@ -1371,7 +1371,7 @@ fn finalized_observations_read_at_different_heights_are_one_settlement() {
     let early = finalized(&tx_id, true, "finalized");
     let later = match early.clone() {
         ChainObservation::Finalized { tx_id, state, execution_success, fee_paid, .. } => {
-            ChainObservation::Finalized { tx_id, state, execution_success, fee_paid, effects_hash: Hash32([10; 32]) }
+            ChainObservation::Finalized { l2_settlement: None, tx_id, state, execution_success, fee_paid, effects_hash: Hash32([10; 32]) }
         }
         _ => unreachable!(),
     };

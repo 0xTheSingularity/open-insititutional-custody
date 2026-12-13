@@ -29,7 +29,7 @@
 //!     state: StateReference { height: 1, hash: Bytes(vec![]), commitment: "finalized".into() },
 //!     sources: vec![], trust_level: EvidenceTrustLevel::DevelopmentSimulator,
 //!     observed_at: UnixSeconds(0), max_staleness_seconds: 0, verifier_version: String::new(),
-//!     items: Default::default(),
+//!     items: Default::default(), attestations: vec![],
 //! };
 //! assert_eq!(get_u64(&ev, KEY_GAS_LIMIT).unwrap_err().code, ErrorCode::StaleEvidence);
 //! ```

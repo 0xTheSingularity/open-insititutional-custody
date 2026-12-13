@@ -376,7 +376,7 @@ pub struct BtcFx {
 }
 
 pub fn btc_fixture(view: &UserKeyView, amount: u128) -> BtcFx {
-    let profile = ChainProfile {
+    let profile = ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("bitcoin-regtest-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("bitcoin-regtest"),
@@ -443,7 +443,7 @@ pub fn btc_fixture(view: &UserKeyView, amount: u128) -> BtcFx {
     items.insert(KEY_FEE_RATE.to_string(), Bytes(10u64.to_be_bytes().to_vec()));
     items.insert(utxo_key(&outpoint_a()), utxo(UTXO_A, 10));
     items.insert(utxo_key(&outpoint_b()), utxo(UTXO_B, 3));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: HEAD, hash: Bytes(vec![7; 32]), commitment: "latest".into() },

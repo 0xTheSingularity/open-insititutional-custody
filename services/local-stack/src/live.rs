@@ -146,7 +146,11 @@ impl LiveChains {
     /// that serves any network other than [`Expected::for_kind`] names, so a
     /// mainnet or wrong-cluster URL in a testnet install never reaches a
     /// signer.
-    pub fn connect(config: LiveConfig) -> OicResult<Self> {
+    ///
+    /// `keys` are the install's evidence keys ([`crate::testnet::evidence_keys`]);
+    /// each client enrolls its key in its profile and attests its evidence
+    /// with it.
+    pub fn connect(config: LiveConfig, keys: &crate::testnet::EvidenceKeys) -> OicResult<Self> {
         let want = Expected::for_kind(config.kind)?;
         for url in [&config.sepolia_rpc, &config.solana_devnet_rpc, &config.bitcoin_signet_esplora] {
             require_https(url)?;
@@ -157,6 +161,7 @@ impl LiveChains {
         evm.finality_depth = 2;
         evm.timeout = Duration::from_secs(20);
         evm.mainnet_enabled = config.mainnet_enabled;
+        evm.evidence_seed = keys.evm;
         let evm = EvmRpcClient::connect(evm)?;
         if evm.chain_id() != want.evm_chain_id {
             return Err(OicError::scope(format!("the EVM endpoint serves chain id {}, not {} ({})", evm.chain_id(), want.evm_chain_id, want.evm_name)));
@@ -166,6 +171,7 @@ impl LiveChains {
         solana.source_id = EvidenceSourceId::unchecked("solana-rpc");
         solana.timeout = Duration::from_secs(20);
         solana.mainnet_enabled = config.mainnet_enabled;
+        solana.evidence_seed = keys.solana;
         let solana = SolanaRpcClient::connect(solana)?;
         if to_base58(&solana.genesis_hash()) != want.solana_genesis {
             return Err(OicError::scope(format!("the Solana endpoint does not serve {}", want.solana_name)));
@@ -175,6 +181,7 @@ impl LiveChains {
         bitcoin.display_name = want.bitcoin_name.into();
         bitcoin.mainnet_enabled = config.mainnet_enabled;
         bitcoin.finality_depth = 3;
+        bitcoin.evidence_seed = keys.bitcoin;
         let bitcoin = BitcoinRpcClient::connect(bitcoin)?;
         Ok(LiveChains { evm: Arc::new(evm), solana: Arc::new(solana), bitcoin: Arc::new(bitcoin), config })
     }
@@ -234,7 +241,8 @@ impl EvidenceSource for EvmRpcEvidence {
                     oic_adapter_evm::evidence::allowances_key(&sender),
                     Bytes(oic_canonical_encoding::canonical_bytes(&inventory)?),
                 );
-                return Ok(bundle);
+                // The inventory comes from this node's logs; the source vouches for it.
+                return self.client.attest(bundle);
             }
             std::thread::sleep(Duration::from_millis(500));
         }

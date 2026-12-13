@@ -47,6 +47,7 @@
 
 pub mod aptos;
 pub mod bitcoin;
+pub mod evidence_key;
 pub mod evm;
 pub mod jsonrpc;
 pub mod network;

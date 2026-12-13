@@ -94,7 +94,7 @@ pub fn sign(sk: &SigningKey, payload: &[u8]) -> SignatureBytes {
 pub fn fixture() -> Fx {
     let sk = signing_key(5);
     let pk = sk.verifying_key().to_bytes();
-    let profile = ChainProfile {
+    let profile = ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("aptos-testnet-v1"),
         adapter_id: AdapterId::unchecked(ADAPTER_ID),
         network_id: NetworkId::unchecked("aptos-testnet"),
@@ -159,7 +159,7 @@ pub fn fixture() -> Fx {
     items.insert(KEY_GAS_UNIT_PRICE.to_string(), Bytes(GAS_PRICE.to_be_bytes().to_vec()));
     items.insert(KEY_MAX_GAS_AMOUNT.to_string(), Bytes(MAX_GAS.to_be_bytes().to_vec()));
     items.insert(account_key(&addr), canon(&AccountEvidence { sequence_number: SEQUENCE, authentication_key: Bytes(addr.to_vec()) }));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: LEDGER_VERSION, hash: Bytes(vec![9; 32]), commitment: COMMITMENT_FINALIZED.into() },

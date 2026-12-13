@@ -1101,7 +1101,7 @@ impl ChainAdapter for BitcoinAdapter {
             return Err(OicError::stale_evidence("inclusion height/confirmations are inconsistent with the evidence head"));
         }
         if obs.confirmations >= final_confirmations(profile, evidence) {
-            Ok(ChainObservation::Finalized {
+            Ok(ChainObservation::Finalized { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.block_height, hash: obs.block_hash, commitment: profile.finality_commitment.clone() },
                 execution_success: true,
@@ -1109,7 +1109,7 @@ impl ChainAdapter for BitcoinAdapter {
                 effects_hash: oic_canonical_encoding::sha256(get_item(evidence, &tx_key(&txid))?),
             })
         } else {
-            Ok(ChainObservation::Included {
+            Ok(ChainObservation::Included { l2_settlement: None,
                 tx_id: tx_id.clone(),
                 state: StateReference { height: obs.block_height, hash: obs.block_hash, commitment: "included".to_string() },
                 execution_success: true,

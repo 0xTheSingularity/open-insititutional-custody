@@ -464,7 +464,7 @@ impl AuthorityModel {
                     a.record_observation(
                         &family(c.family()),
                         &c.id(),
-                        ChainObservation::Finalized {
+                        ChainObservation::Finalized { l2_settlement: None,
                             tx_id: ChainTxId::unchecked(format!("tx-{}", c.id())),
                             state: StateReference { height: 1, hash: Bytes(vec![1; 32]), commitment: "finalized".into() },
                             execution_success: success,

@@ -221,6 +221,36 @@ pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
     Ok(record)
 }
 
+/// File in the state directory that holds the live clients' evidence keys.
+pub const EVIDENCE_KEYS_FILE: &str = "evidence-keys.json";
+
+/// Ed25519 secrets the live EVM, Solana and Bitcoin clients attest their
+/// evidence with (RFC 0001 §12.3). Their public keys are enrolled in the
+/// chain profiles this install commits to, so they must stay fixed for the
+/// install's life: a new key is a new profile.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EvidenceKeys {
+    pub evm: [u8; 32],
+    pub solana: [u8; 32],
+    pub bitcoin: [u8; 32],
+}
+
+/// Load `state/evidence-keys.json`, or draw three keys and write it (0600).
+/// Call it with [`key_ceremony`], before the profiles are enrolled.
+/// Refuses (`RecoveryRequired`) when the state directory is not a private
+/// 0700 directory.
+pub fn evidence_keys(state: &Path) -> OicResult<EvidenceKeys> {
+    private_directory(state)?;
+    let path = state.join(EVIDENCE_KEYS_FILE);
+    if path.exists() {
+        return read(&path);
+    }
+    let random = oic_service_chain_rpc::evidence_key::random_seed;
+    let keys = EvidenceKeys { evm: random(), solana: random(), bitcoin: random() };
+    write_new(&path, &keys)?;
+    Ok(keys)
+}
+
 /// Funding addresses of the ceremony's keys, derived by the pinned adapters.
 pub fn addresses(record: &KeyCeremonyRecord) -> OicResult<TestnetAddresses> {
     let evm = oic_adapter_evm::EvmAdapter.derive_address(&record.key("evm")?.descriptor.public_key)?.1;

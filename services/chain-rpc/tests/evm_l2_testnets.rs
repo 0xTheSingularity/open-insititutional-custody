@@ -36,7 +36,7 @@ mod live_retry;
 
 use oic_adapter_api::ChainAdapter;
 use oic_adapter_evm::evidence::{GasEstimate, KEY_BASE_FEE, KEY_GAS_ESTIMATE, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE};
-use oic_adapter_evm::{l2_settlement, network_binding_from_profile, EvmAdapter, EvmFeeModel, L2Settlement};
+use oic_adapter_evm::{l2_settlement, network_binding_from_profile, EvmAdapter, EvmFeeModel};
 use oic_chain_simulator::evm::EvmGasCall;
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment};
@@ -117,13 +117,15 @@ fn confirmation_finality(chain_id: u64, url: &str) {
     let source = client.sources()[0].clone();
     let profile = client.profile();
     let ev = client.evidence_for_tx(&source, &tx, Commitment::Finalized).unwrap();
-    assert!(matches!(EvmAdapter.observe(&tx, &profile, &ev).unwrap(), ChainObservation::Finalized { .. }));
-    let settlement = l2_settlement(&profile, &hash, &ev).unwrap();
     let expected = match evm_chain(chain_id).unwrap().fee_model {
-        EvmFeeModel::L1 => L2Settlement::NotApplicable,
-        EvmFeeModel::OpStack | EvmFeeModel::Arbitrum => L2Settlement::FinalizedOnL1,
+        EvmFeeModel::L1 => None,
+        EvmFeeModel::OpStack | EvmFeeModel::Arbitrum => Some(L2Settlement::FinalizedOnL1),
     };
-    assert_eq!(settlement, expected);
+    match EvmAdapter.observe(&tx, &profile, &ev).unwrap() {
+        ChainObservation::Finalized { l2_settlement: reported, .. } => assert_eq!(reported, expected),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(l2_settlement(&profile, &hash, &ev).unwrap(), expected);
     let unknown = oic_chain_simulator::evm::tx_id(&[0x77; 32]);
     let ev = client.evidence_for_tx(&source, &unknown, Commitment::Latest).unwrap();
     assert!(matches!(EvmAdapter.observe(&unknown, &profile, &ev).unwrap(), ChainObservation::Submitted { .. }));

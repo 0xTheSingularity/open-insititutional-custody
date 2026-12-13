@@ -4338,8 +4338,10 @@ dependencies = [
 name = "oic-adapter-api"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "oic-canonical-encoding",
  "oic-domain-types",
+ "rand_core 0.6.4",
  "serde",
 ]
 
@@ -5190,6 +5192,7 @@ dependencies = [
  "oic-service-broadcaster",
  "oic-service-reconciler",
  "rand 0.8.8",
+ "rand_core 0.6.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

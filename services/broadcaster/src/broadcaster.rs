@@ -16,7 +16,8 @@ use std::sync::Arc;
 enum Seen {
     /// Not on the canonical chain at the evidence state.
     NotVisible,
-    Included { state: StateReference, execution_success: bool, fee_paid: Amount },
+    /// Included at `state`; `l2_settlement` as the adapter reported it.
+    Included { state: StateReference, execution_success: bool, fee_paid: Amount, l2_settlement: Option<L2Settlement> },
     /// Finalized under the profile's finality commitment.
     Finalized(ChainObservation),
 }
@@ -444,8 +445,9 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
     fn classify(result: OicResult<ChainObservation>) -> OicResult<Seen> {
         match result {
             Ok(ChainObservation::Submitted { .. }) => Ok(Seen::NotVisible),
-            Ok(ChainObservation::Included { state, execution_success, fee_paid, .. }) | Ok(ChainObservation::Finalized { state, execution_success, fee_paid, .. }) => {
-                Ok(Seen::Included { state, execution_success, fee_paid })
+            Ok(ChainObservation::Included { state, execution_success, fee_paid, l2_settlement, .. })
+            | Ok(ChainObservation::Finalized { state, execution_success, fee_paid, l2_settlement, .. }) => {
+                Ok(Seen::Included { state, execution_success, fee_paid, l2_settlement })
             }
             Ok(other) => Err(OicError::unverifiable(format!("adapter observe returned an unexpected observation {other:?}"))),
             // The scope was checked before observing; a missing transaction item
@@ -484,9 +486,11 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         for s in &sources {
             seen.push((s.clone(), self.observe_source(net, s, tx_id)?));
         }
-        let first = seen.first().map(|(_, v)| v.clone()).ok_or_else(|| OicError::internal("client has no sources"))?;
-        if seen.iter().all(|(_, v)| *v == first) {
-            return Ok(Ok(first));
+        if seen.is_empty() {
+            return Err(OicError::internal("client has no sources"));
+        }
+        if let Some(agreed) = agree(&seen) {
+            return Ok(Ok(agreed));
         }
         let detail = seen.iter().map(|(s, v)| format!("{s}: {v:?}")).collect::<Vec<_>>().join("; ");
         Ok(Err(ChainObservation::Conflict { sources, detail: format!("sources disagree about {tx_id}: {detail}") }))
@@ -556,13 +560,14 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
                     self.feed(rec, ChainObservation::Reorged { tx_id, previous_state })?;
                 }
             }
-            Ok(Seen::Included { state, execution_success, fee_paid }) => {
-                let same = rec.last_inclusion.as_ref() == Some(&state) && rec.lifecycle == LifecycleState::Included;
+            Ok(Seen::Included { state, execution_success, fee_paid, l2_settlement }) => {
+                let reported = matches!(&rec.last_observation, Some(ChainObservation::Included { l2_settlement: s, .. }) if *s == l2_settlement);
+                let same = rec.last_inclusion.as_ref() == Some(&state) && rec.lifecycle == LifecycleState::Included && reported;
                 if !same {
                     if let Some(previous_state) = rec.last_inclusion.take().filter(|p| p.hash != state.hash) {
                         self.feed(rec, ChainObservation::Reorged { tx_id: tx_id.clone(), previous_state })?;
                     }
-                    self.feed(rec, ChainObservation::Included { tx_id, state: state.clone(), execution_success, fee_paid })?;
+                    self.feed(rec, ChainObservation::Included { tx_id, state: state.clone(), execution_success, fee_paid, l2_settlement })?;
                     rec.last_inclusion = Some(state);
                 }
             }
@@ -634,5 +639,59 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         }
         self.put(&mut rec)?;
         Ok(rec.lifecycle)
+    }
+}
+
+/// The observation every source agrees on, or `None` when they disagree.
+/// Sources read the L1 settlement level at slightly different times, so
+/// they agree when everything else matches, and the least-settled report
+/// stands (`None`, no level, counts as least); RFC 0001 §9.4 keeps
+/// settlement a separate field from inclusion.
+fn agree(seen: &[(EvidenceSourceId, Seen)]) -> Option<Seen> {
+    let without_settlement = |v: &Seen| match v {
+        Seen::Included { state, execution_success, fee_paid, .. } => {
+            Seen::Included { state: state.clone(), execution_success: *execution_success, fee_paid: *fee_paid, l2_settlement: None }
+        }
+        other => other.clone(),
+    };
+    let first = without_settlement(&seen.first()?.1);
+    if !seen.iter().all(|(_, v)| without_settlement(v) == first) {
+        return None;
+    }
+    Some(match first {
+        Seen::Included { state, execution_success, fee_paid, .. } => {
+            let least = seen.iter().map(|(_, v)| if let Seen::Included { l2_settlement, .. } = v { *l2_settlement } else { None }).min().flatten();
+            Seen::Included { state, execution_success, fee_paid, l2_settlement: least }
+        }
+        _ => seen[0].1.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn included(height: u64, l2_settlement: Option<L2Settlement>) -> Seen {
+        let state = StateReference { height, hash: Bytes(vec![height as u8; 32]), commitment: "included".into() };
+        Seen::Included { state, execution_success: true, fee_paid: Amount(7), l2_settlement }
+    }
+
+    fn sources(views: Vec<Seen>) -> Vec<(EvidenceSourceId, Seen)> {
+        views.into_iter().enumerate().map(|(i, v)| (EvidenceSourceId::unchecked(format!("s{i}")), v)).collect()
+    }
+
+    /// Sources that agree on inclusion but read settlement at different
+    /// moments agree on the least-settled level; a different inclusion is a
+    /// conflict whatever the settlement.
+    #[test]
+    fn sources_agree_on_inclusion_and_report_the_least_settled_level() {
+        use L2Settlement::*;
+        let agreed = agree(&sources(vec![included(9, Some(FinalizedOnL1)), included(9, Some(SafeOnL1)), included(9, Some(FinalizedOnL1))]));
+        assert_eq!(agreed, Some(included(9, Some(SafeOnL1))));
+        assert_eq!(agree(&sources(vec![included(9, Some(FinalizedOnL1)), included(9, None)])), Some(included(9, None)));
+        assert_eq!(agree(&sources(vec![included(9, None), included(9, None)])), Some(included(9, None)));
+        assert_eq!(agree(&sources(vec![included(9, Some(SafeOnL1)), included(10, Some(SafeOnL1))])), None);
+        assert_eq!(agree(&sources(vec![included(9, Some(UnsafeL2)), Seen::NotVisible])), None);
+        assert_eq!(agree(&sources(vec![Seen::NotVisible, Seen::NotVisible])), Some(Seen::NotVisible));
     }
 }

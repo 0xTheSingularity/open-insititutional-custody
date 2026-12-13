@@ -632,7 +632,7 @@ fn a36_outstanding_exposure_survives_window_reset() {
             .record_observation(
                 &f1.operation_family_id,
                 &r1.candidate_id,
-                ChainObservation::Finalized {
+                ChainObservation::Finalized { l2_settlement: None,
                     tx_id: ChainTxId::unchecked("0xabc"),
                     state: StateReference { height: 10, hash: Bytes(vec![1; 32]), commitment: "finalized".into() },
                     execution_success: true,
@@ -661,7 +661,7 @@ fn finalized_failure_settles_fee_only() {
     let r1 = e.request(&f1, "c1", 1, evm_claims(1, 500, 30));
     e.auth.reserve(r1.clone()).unwrap();
     e.auth.release(e.release_req(&r1)).unwrap();
-    let obs = ChainObservation::Finalized {
+    let obs = ChainObservation::Finalized { l2_settlement: None,
         tx_id: ChainTxId::unchecked("0x1"),
         state: StateReference { height: 1, hash: Bytes(vec![1; 32]), commitment: "finalized".into() },
         execution_success: false,
@@ -673,7 +673,7 @@ fn finalized_failure_settles_fee_only() {
     assert_eq!(e.auth.exposure(&vault(), &BudgetKey::NativeFee { network_id: net() }, DAY).unwrap(), Amount(21));
     // repeated identical evidence is idempotent; contradicting evidence conflicts
     e.auth.record_observation(&f1.operation_family_id, &r1.candidate_id, obs).unwrap();
-    let contra = ChainObservation::Finalized {
+    let contra = ChainObservation::Finalized { l2_settlement: None,
         tx_id: ChainTxId::unchecked("0x1"),
         state: StateReference { height: 1, hash: Bytes(vec![1; 32]), commitment: "finalized".into() },
         execution_success: true,
@@ -709,7 +709,7 @@ fn reorg_and_invalidation() {
             .record_observation(
                 fam,
                 &r1.candidate_id,
-                ChainObservation::Included { tx_id: ChainTxId::unchecked("t"), state: st.clone(), execution_success: true, fee_paid: Amount(1) }
+                ChainObservation::Included { l2_settlement: None, tx_id: ChainTxId::unchecked("t"), state: st.clone(), execution_success: true, fee_paid: Amount(1) }
             )
             .unwrap(),
         LifecycleState::Included
@@ -755,7 +755,7 @@ fn reorg_and_invalidation() {
         .record_observation(
             &f3.operation_family_id,
             &r3.candidate_id,
-            ChainObservation::Finalized {
+            ChainObservation::Finalized { l2_settlement: None,
                 tx_id: ChainTxId::unchecked("t3"),
                 state: st.clone(),
                 execution_success: true,
@@ -848,7 +848,7 @@ fn rbf_to_a_different_input_set_is_refused_and_the_same_set_is_one_exposure() {
         .record_observation(
             &f.operation_family_id,
             &bump.candidate_id,
-            ChainObservation::Finalized {
+            ChainObservation::Finalized { l2_settlement: None,
                 tx_id: ChainTxId::unchecked("bump"),
                 state: StateReference { height: 2, hash: Bytes(vec![2; 32]), commitment: "finalized".into() },
                 execution_success: true,
@@ -910,7 +910,7 @@ fn evm_nonce_replacements_reserve_max_not_sum() {
         .record_observation(
             &f.operation_family_id,
             &bump.candidate_id,
-            ChainObservation::Finalized {
+            ChainObservation::Finalized { l2_settlement: None,
                 tx_id: ChainTxId::unchecked("0xb"),
                 state: StateReference { height: 2, hash: Bytes(vec![2; 32]), commitment: "finalized".into() },
                 execution_success: true,
@@ -1293,7 +1293,7 @@ fn file_store_keeps_committing_as_state_grows() {
             freshness: FreshnessContext { now: clock.now() },
         })
         .unwrap_or_else(|e| panic!("release for payment {n}: {e:?}"));
-        let finalized = ChainObservation::Finalized {
+        let finalized = ChainObservation::Finalized { l2_settlement: None,
             tx_id: ChainTxId::unchecked(format!("0x{n:064x}")),
             state: StateReference { height: u64::from(n), hash: Bytes(vec![1; 32]), commitment: "finalized".into() },
             execution_success: true,
@@ -1514,7 +1514,7 @@ fn native_fee_budget_counts_outstanding_reservations() {
         .record_observation(
             &f1.operation_family_id,
             &r1.candidate_id,
-            ChainObservation::Finalized {
+            ChainObservation::Finalized { l2_settlement: None,
                 tx_id: ChainTxId::unchecked("0xfee"),
                 state: StateReference { height: 3, hash: Bytes(vec![3; 32]), commitment: "finalized".into() },
                 execution_success: true,

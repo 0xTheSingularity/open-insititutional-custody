@@ -451,7 +451,7 @@ impl Inner {
             TxRaw::decode(bytes)?;
             items.insert(signed_tx_key(c, *rev), Bytes(bytes.clone()));
         }
-        Ok(EvidenceBundle {
+        Ok(EvidenceBundle { attestations: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),
             state: StateReference { height: view, hash: Bytes(block.hash.to_vec()), commitment: label.to_string() },
@@ -523,7 +523,7 @@ impl CosmosSimulator {
     pub fn profile(&self) -> ChainProfile {
         let cfg = self.config();
         let binding = CosmosNetworkBinding { chain_id: cfg.chain_id, bech32_prefix: cfg.bech32_prefix, native_denom: cfg.denom, max_timeout_blocks: cfg.max_timeout_blocks };
-        ChainProfile {
+        ChainProfile { evidence_sources: Vec::new(),
             chain_profile_id: ChainProfileId::unchecked(CHAIN_PROFILE_ID),
             adapter_id: AdapterId::unchecked(ADAPTER_ID),
             network_id: NetworkId::unchecked(NETWORK_ID),

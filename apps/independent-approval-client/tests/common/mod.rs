@@ -267,7 +267,7 @@ fn evm_signing_key() -> K256Key {
 /// The `evm-sepolia-v1` chain profile, accepting development-simulator
 /// evidence up to 120 s old.
 pub fn evm_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
         adapter_id: AdapterId::unchecked("evm"),
         network_id: NetworkId::unchecked("evm-11155111"),
@@ -347,7 +347,7 @@ pub fn evm_package(amount: u128, mode: ApprovalMode, paid_to: Option<[u8; 20]>) 
     let call = oic_adapter_evm::transfer_call(&asset.asset, &paid_to.unwrap_or_else(evm_dest_address), amount).unwrap();
     let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
     items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: 1000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },
@@ -401,7 +401,7 @@ pub fn sol_attacker_owner() -> [u8; 32] {
 /// The `solana-devnet-v1` chain profile, accepting development-simulator
 /// evidence up to 120 s old.
 pub fn sol_profile() -> ChainProfile {
-    ChainProfile {
+    ChainProfile { evidence_sources: Vec::new(),
         chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
         adapter_id: AdapterId::unchecked("solana"),
         network_id: NetworkId::unchecked("solana-devnet"),
@@ -463,7 +463,7 @@ pub fn sol_package(amount: u128, mode: ApprovalMode, paid_to: Option<[u8; 32]>) 
     items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), le(1_150));
     items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(5_000));
     items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), le(2_039_280));
-    let evidence = EvidenceBundle {
+    let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),
         network_id: profile.network_id.clone(),
         state: StateReference { height: 1_000, hash: Bytes(vec![7; 32]), commitment: "finalized".into() },

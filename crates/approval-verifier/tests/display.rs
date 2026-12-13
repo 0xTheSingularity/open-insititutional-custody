@@ -335,8 +335,13 @@ fn warnings_for_stale_evidence_and_nonstandard_assets() {
 #[test]
 fn single_provider_evidence_and_inactive_wallet_warn() {
     let mut w = evm::world(evm::native_asset(), 1_000, ApprovalMode::ExactCandidate, None);
+    // One enrolled RPC source attests the bundle.
+    let rpc = EvidenceSigner::from_seed(EvidenceSourceId::unchecked("evm-rpc"), [0x52; 32]);
     w.profile.accepted_trust_levels = vec![EvidenceTrustLevel::SingleProvider];
+    w.profile.evidence_sources = vec![rpc.enrollment(EvidenceSourceKind::Provider, "rpc-company")];
     w.evidence.trust_level = EvidenceTrustLevel::SingleProvider;
+    w.evidence.sources.clear();
+    rpc.attest(&mut w.evidence).unwrap();
     w.wallet.active = false;
     let ctx = w.build_ctx(&w.destination);
     w.candidate = EvmAdapter.build_candidate(&ctx).unwrap();
