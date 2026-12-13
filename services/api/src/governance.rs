@@ -240,10 +240,11 @@ fn proposal_id_for(hash: &Hash32) -> String {
     format!("cfg-{}", &hash.to_hex()[..32])
 }
 
-/// Serializes every configuration proposal step, and the signer trust
-/// installed at start, within this process: a check against the signer
-/// governance in force and the write that relies on it run with no signer
-/// trust change between them.
+/// Serializes, within this process, every configuration proposal step,
+/// every signature appended to a proposal and the signer trust installed at
+/// start: a check against the signer governance in force and the write that
+/// relies on it run with no signer trust change between them, and a step
+/// that puts a change in force persists it before another signature lands.
 pub(crate) static GOVERNANCE_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl<S: AuthorityStore> Api<S> {
@@ -636,6 +637,10 @@ impl<S: AuthorityStore> Api<S> {
     /// `Conflict`. Once the quorum is met the change activates or is
     /// scheduled, as returned in `state`.
     pub fn approve_configuration(&self, principal: &ApiCredential, id: &str, signature: CredentialSignature) -> OicResult<ConfigurationProposal> {
+        // The signature is appended under the lock that advancing holds: an
+        // append landing while a step puts the change in force would make
+        // that step's proposal write fail after the authority committed.
+        let _serial = GOVERNANCE_WRITES.lock();
         let old = self.configuration_proposal(principal, id)?;
         self.authorize_proposal(principal, &old, Scope::Administer)?;
         let admin_keys = match &old.change {
@@ -663,7 +668,7 @@ impl<S: AuthorityStore> Api<S> {
                 self.store.replace_record("proposal", id, &old, &new)?;
             }
         }
-        self.advance(new)
+        self.advance_locked(new)
     }
 
     /// Apply a scheduled change whose delay has passed
@@ -704,9 +709,18 @@ impl<S: AuthorityStore> Api<S> {
     /// Holds [`GOVERNANCE_WRITES`] throughout: a policy or destination is
     /// checked against the signer governance in force and then installed,
     /// and a signer trust change scheduled or put in force between the two
-    /// would leave in force a change the signers refuse.
+    /// would leave in force a change the signers refuse. Starts from the
+    /// stored proposal, which may have gained signatures since `proposal`
+    /// was read.
     fn advance(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
         let _serial = GOVERNANCE_WRITES.lock();
+        let stored = self.store.record("proposal", &proposal.proposal_id)?.ok_or_else(|| OicError::internal("configuration proposal vanished"))?;
+        self.advance_locked(stored)
+    }
+
+    /// [`Self::advance`] for a caller holding [`GOVERNANCE_WRITES`] that
+    /// read `proposal` under it.
+    fn advance_locked(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
         let authority = self.coordinator.authority();
         let config = authority.config();
         let now = self.clock.now();
