@@ -349,6 +349,12 @@ struct State {
     /// slot of an incomplete pair). They are cut off before the blob grows
     /// or a resize returns, so they never become readable.
     dirty: bool,
+    /// A write failed after it may have stored chunks, so authenticated
+    /// data may lie past `logical` (a failed append's first chunks). The
+    /// blob is cut back to `logical` before the next write or sync, so a
+    /// later write never carries those bytes into its chunk and a reopen
+    /// after a successful sync reports the length this handle reported.
+    ragged: bool,
 }
 
 struct Chunk {
@@ -378,7 +384,7 @@ impl<B: commonware_runtime::Blob> SealedBlob<B> {
             purpose: format!("OIC/AT_REST/d2-storage/v1/{partition}/{name}").into(),
             partition: partition.into(),
             name: name.into(),
-            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeSet::new(), dirty: false })),
+            state: Arc::new(tokio::sync::Mutex::new(State { logical: 0, physical, unsynced: BTreeSet::new(), dirty: false, ragged: false })),
         };
         let present = blob.read_physical(0, physical.min(HEADER) as usize).await?;
         if present != BLOB_HEADER[..] {
@@ -600,20 +606,30 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
             return Err(Error::OffsetOverflow);
         }
         let mut state = self.state.lock().await;
+        self.reconcile(&mut state).await?;
         let mut position = offset;
         while position < end {
             let index = position / CHUNK as u64;
             let chunk_start = index * CHUNK as u64;
             let take_end = end.min(chunk_start + CHUNK as u64);
-            let current = self.read_chunk(&state, index).await?;
-            let mut content = current.as_ref().map(|chunk| chunk.data.clone()).unwrap_or_default();
-            let from = (position - chunk_start) as usize;
-            let to = (take_end - chunk_start) as usize;
-            if content.len() < to {
-                content.resize(to, 0);
+            let written = async {
+                let current = self.read_chunk(&state, index).await?;
+                let mut content = current.as_ref().map(|chunk| chunk.data.clone()).unwrap_or_default();
+                let from = (position - chunk_start) as usize;
+                let to = (take_end - chunk_start) as usize;
+                if content.len() < to {
+                    content.resize(to, 0);
+                }
+                content[from..to].copy_from_slice(&data[(position - offset) as usize..(take_end - offset) as usize]);
+                self.write_chunk(&mut state, index, current.as_ref(), &content).await
             }
-            content[from..to].copy_from_slice(&data[(position - offset) as usize..(take_end - offset) as usize]);
-            self.write_chunk(&mut state, index, current.as_ref(), &content).await?;
+            .await;
+            if let Err(error) = written {
+                // Chunks this write stored before failing may extend past
+                // the reported length.
+                state.ragged = true;
+                return Err(error);
+            }
             position = take_end;
         }
         state.logical = state.logical.max(end);
@@ -640,17 +656,53 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
             return Err(Error::OffsetOverflow);
         }
         let mut state = self.state.lock().await;
+        // Growing past a failed append's chunks would make them readable.
+        self.reconcile(&mut state).await?;
+        self.cut(&mut state, len).await
+    }
+
+    /// Holds the lock across the sync so no write lands between the sync
+    /// and clearing the unsynced slots it made durable. A failed write's
+    /// chunks past the reported length are cut off first (`State::ragged`).
+    async fn sync(&self) -> Result<(), Error> {
+        let mut state = self.state.lock().await;
+        self.reconcile(&mut state).await?;
+        self.inner.sync().await?;
+        state.unsynced.clear();
+        Ok(())
+    }
+
+    /// Completes the sync before returning the handle, so the unsynced
+    /// slots it covers are known durable when they are released.
+    async fn start_sync(&self) -> Handle<()> {
+        Handle::ready(self.sync().await)
+    }
+}
+
+impl<B: commonware_runtime::Blob> SealedBlob<B> {
+    /// Cut the blob back to the length it reports after a failed write
+    /// (`State::ragged`).
+    async fn reconcile(&self, state: &mut State) -> Result<(), Error> {
+        if state.ragged {
+            let len = state.logical;
+            self.cut(state, len).await?;
+        }
+        Ok(())
+    }
+
+    /// [`commonware_runtime::Blob::resize`] under the held lock.
+    async fn cut(&self, state: &mut State, len: u64) -> Result<(), Error> {
         let chunks = len.div_ceil(CHUNK as u64);
         let tail = match chunks {
             0 => None,
-            _ => Some((chunks - 1, self.read_chunk(&state, chunks - 1).await?)),
+            _ => Some((chunks - 1, self.read_chunk(state, chunks - 1).await?)),
         };
         let physical = HEADER + chunks * PAIR;
         // Compared with the physical length itself, not with a shrink of the
         // reported length: a failed append can leave authenticated pairs past
         // it, and a resize must remove them too. Bytes past the recorded end
         // are cut off first, so growing never brings them back.
-        self.settle(&mut state).await?;
+        self.settle(state).await?;
         if state.physical != physical {
             state.dirty = true;
             let resized = self.inner.resize(physical).await;
@@ -670,26 +722,12 @@ impl<B: commonware_runtime::Blob> commonware_runtime::Blob for SealedBlob<B> {
             if current.as_ref().map(|chunk| chunk.data.len()) != Some(needed) {
                 let mut content = current.as_ref().map(|chunk| chunk.data.clone()).unwrap_or_default();
                 content.resize(needed, 0);
-                self.write_chunk(&mut state, index, current.as_ref(), &content).await?;
+                self.write_chunk(state, index, current.as_ref(), &content).await?;
             }
         }
         state.logical = len;
+        state.ragged = false;
         Ok(())
-    }
-
-    /// Holds the lock across the sync so no write lands between the sync
-    /// and clearing the unsynced slots it made durable.
-    async fn sync(&self) -> Result<(), Error> {
-        let mut state = self.state.lock().await;
-        self.inner.sync().await?;
-        state.unsynced.clear();
-        Ok(())
-    }
-
-    /// Completes the sync before returning the handle, so the unsynced
-    /// slots it covers are known durable when they are released.
-    async fn start_sync(&self) -> Handle<()> {
-        Handle::ready(self.sync().await)
     }
 }
 
@@ -1392,6 +1430,61 @@ mod tests {
             assert_eq!(len, 0);
             blob.resize(2 * CHUNK as u64).await.unwrap();
             assert_eq!(read(&blob, 0, 2 * CHUNK).await, vec![0; 2 * CHUNK], "a discarded chunk became readable");
+        });
+    }
+
+    /// Codex review on PR #105: an append to an empty blob whose first chunk
+    /// lands and whose second fails leaves that chunk authenticated past the
+    /// reported length. A later write, sync or growing resize cuts it off
+    /// first, so the failed append's bytes never become readable and a
+    /// reopen reports the length the handle reported (a one-byte write used
+    /// to keep the chunk's 4096 stored bytes, and a reopen reported them).
+    #[test]
+    fn a_failed_append_never_outlives_a_later_write_sync_or_resize() {
+        deterministic::Runner::default().start(|context| async move {
+            let key = AtRestKey::from_bytes([9; 32]);
+            let sealed = sealed_context(&context, key.clone()).await;
+            let pattern: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 251) as u8 + 1).collect();
+            let armed = Arc::new(AtomicUsize::new(0));
+            async fn failed_append(context: &deterministic::Context, sealed: &SealedContext<deterministic::Context>, key: &AtRestKey, name: &[u8], armed: &Arc<AtomicUsize>, pattern: &[u8]) -> SealedBlob<Tearing<<deterministic::Context as Storage>::Blob>> {
+                drop(sealed.open("p", name).await.unwrap());
+                let (inner, physical) = context.open("p", name).await.unwrap();
+                let blob = SealedBlob::open(Tearing { inner, armed: armed.clone() }, physical, key.clone(), "p", name, true).await.unwrap();
+                armed.store(2, Ordering::SeqCst);
+                assert!(blob.write_at(0, pattern.to_vec(), WriteOptions::default()).await.is_err());
+                assert_eq!(blob.state.lock().await.logical, 0);
+                blob
+            }
+
+            // A one-byte write at offset 0.
+            let blob = failed_append(&context, &sealed, &key, b"x", &armed, &pattern).await;
+            blob.write_at(0, vec![7], WriteOptions::SYNC).await.unwrap();
+            assert_eq!(read(&blob, 0, 1).await, [7]);
+            drop(blob);
+            let (blob, len) = sealed.open("p", b"x").await.unwrap();
+            assert_eq!(len, 1);
+            assert_eq!(read(&blob, 0, 1).await, [7]);
+
+            // A write past the failed append's first chunk.
+            let blob = failed_append(&context, &sealed, &key, b"y", &armed, &pattern).await;
+            blob.write_at(CHUNK as u64 + 50, vec![8], WriteOptions::SYNC).await.unwrap();
+            drop(blob);
+            let (blob, len) = sealed.open("p", b"y").await.unwrap();
+            assert_eq!(len, CHUNK as u64 + 51);
+            let mut expected = vec![0; CHUNK + 50];
+            expected.push(8);
+            assert_eq!(read(&blob, 0, CHUNK + 51).await, expected, "the failed append became readable");
+
+            // A sync alone.
+            let blob = failed_append(&context, &sealed, &key, b"z", &armed, &pattern).await;
+            blob.sync().await.unwrap();
+            drop(blob);
+            assert_eq!(sealed.open("p", b"z").await.unwrap().1, 0);
+
+            // A resize that grows.
+            let blob = failed_append(&context, &sealed, &key, b"q", &armed, &pattern).await;
+            blob.resize(2 * CHUNK as u64).await.unwrap();
+            assert_eq!(read(&blob, 0, 2 * CHUNK).await, vec![0; 2 * CHUNK], "the failed append became readable");
         });
     }
 
