@@ -242,6 +242,7 @@ fn a03_envelope_replayed_for_another_vault_network_key_or_environment() {
     let mut roots = c.world.trust_roots(vec![evm_profile()]);
     roots.enrolled_materials = Some(enrollment);
     c.world.resign_trust(&mut roots, |t| t.environment_id = testnet_id.environment_id.clone());
+    c.world.resign_roster(&mut roots, |r| r.environment_id = testnet_id.environment_id.clone());
     let testnet = Signer::open(
         testnet_id,
         roots,
@@ -962,7 +963,7 @@ fn authority_key_change_keeps_open_sessions_releasable() {
     let mut next = c.node.signer.trust_config().successor().unwrap();
     next.governance.authority_pubkey = ed25519_dalek::SigningKey::from_bytes(&[88; 32]).verifying_key();
     let next = sign_signer_trust_config(next, &c.world.admins[..2]).unwrap();
-    let out = c.node.signer.propose_trust_change(TrustChange::SignerTrust(next), now()).unwrap();
+    let out = c.node.signer.propose_trust_change(TrustChange::SignerTrust(Box::new(next)), now()).unwrap();
     assert!(matches!(out.state, TrustChangeState::Active { .. }), "{out:?}");
 
     let steps = c.node.signer.release(s, &c.world.release(&env), now()).unwrap();

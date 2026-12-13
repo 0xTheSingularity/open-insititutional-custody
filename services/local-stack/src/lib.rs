@@ -114,6 +114,9 @@ fn prune_enrollment_handoffs(state: &Path, held: Epoch) -> OicResult<()> {
     }
     Ok(())
 }
+/// The admin roster the signers put in force, once a roster proposal
+/// changed it.
+const ADMIN_ROSTER_FILE: &str = "admin-roster.json";
 
 /// Profile label reported by the catalog and the binary; every surface
 /// states it.
@@ -149,6 +152,10 @@ pub struct Stack {
     signer_enrollment_saved: std::sync::Mutex<Option<MaterialEnrollment>>,
     /// Every signer with its DEVELOPMENT domain-local halt (`signers.rs`).
     local_signers: Arc<signers::LocalSigners>,
+    /// Where the admin roster the signers put in force is kept, and what
+    /// that file durably holds, as for the trust configuration.
+    admin_roster_file: PathBuf,
+    admin_roster_saved: std::sync::Mutex<Option<oic_signer::AdminRoster>>,
     _lock: File,
 }
 
@@ -271,7 +278,7 @@ impl Stack {
         if raw.get("trust_config").is_some_and(provision::earlier_trust_config) {
             return Err(OicError::new(
                 ErrorCode::RecoveryRequired,
-                "local stack storage: this install's signers hold a signer trust configuration from before signer governance, and it cannot be upgraded in place: they bound its hash to its epoch, so they refuse the current shape. It holds only development funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
+                "local stack storage: this install's signers hold a signer trust configuration from before the admin roster, and it cannot be upgraded in place: they bound its hash to its epoch, so they refuse the current shape. It holds only development funds and payments, which do not carry over. fix: delete the install directory and run scripts/local-stack/bootstrap.sh again",
             ));
         }
         let p: Provisioned = serde_json::from_value(raw).map_err(io)?;
@@ -376,7 +383,22 @@ impl Stack {
         let signer_enrollment_file = state.join(SIGNER_ENROLLMENT_FILE);
         let signer_enrollment_saved: Option<MaterialEnrollment> = if signer_enrollment_file.exists() { Some(read(&signer_enrollment_file)?) } else { None };
         let base_enrollment = signer_enrollment_saved.clone().unwrap_or_else(|| enrolled.clone());
+        let admin_roster_file = state.join(ADMIN_ROSTER_FILE);
+        let admin_roster_saved: Option<oic_signer::AdminRoster> = if admin_roster_file.exists() { Some(read(&admin_roster_file)?) } else { None };
         let roots = TrustRoots {
+            admin_roster: match (&admin_roster_saved, &p.admin_roster) {
+                // The roster the signers last put in force; the authority
+                // holds the same one in its own store.
+                (Some(r), _) | (None, Some(r)) => r.clone(),
+                (None, None) => {
+                    let admin = dev_admin.as_ref().ok_or_else(|| {
+                        OicError::invalid_request("this install predates admin rosters and has no development admin keys to sign one; bootstrap a new install")
+                    })?;
+                    let mut r = provision::genesis_roster(&p)?;
+                    r.administrative_signatures = admin.quorum_sign(&oic_signer::admin_roster_hash(&r)?)?;
+                    r
+                }
+            },
             trust_config: match (&signer_trust_saved, &p.trust_config) {
                 // The configuration the signers last put in force: they
                 // refuse to open with an older or a newer one.
@@ -749,6 +771,7 @@ impl Stack {
             signer_domains: Some(local_signers.clone() as Arc<dyn oic_service_api::SignerDomains>),
             wallet_locks: Default::default(),
         });
+        users.bind(&api);
         api.install_material_enrollment(&enrolled)?;
         api.install_signer_trust(&signers[0].trust_config())?;
         protect_files(state)?;
@@ -769,6 +792,8 @@ impl Stack {
             signer_enrollment_file,
             signer_enrollment_saved: std::sync::Mutex::new(signer_enrollment_saved),
             local_signers,
+            admin_roster_file,
+            admin_roster_saved: std::sync::Mutex::new(admin_roster_saved),
             _lock: lock,
         });
         if let Err(e) = stack.sync_signer_trust() {
@@ -801,14 +826,19 @@ impl Stack {
         // older epoch over a newer one.
         let mut trust_saved = self.signer_trust_saved.lock().map_err(|_| OicError::internal("signer trust save lock poisoned"))?;
         let mut enrollment_saved = self.signer_enrollment_saved.lock().map_err(|_| OicError::internal("signer enrollment save lock poisoned"))?;
+        let mut roster_saved = self.admin_roster_saved.lock().map_err(|_| OicError::internal("admin roster save lock poisoned"))?;
         // Due proposals go in force in the API first, the moment the
         // signers would put them in force, so the API never accepts a
         // replacement at an epoch the signers already filled.
+        self.api.activate_due_admin_roster()?;
         self.api.activate_due_signer_trust()?;
         let now = self.api.clock.now();
         let mut signed: Vec<oic_signer::SignerTrustConfig> =
             self.api.signer_trust_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_signer_trust).collect();
         signed.sort_by_key(|c| c.config_epoch);
+        let mut rosters: Vec<oic_signer::AdminRoster> =
+            self.api.admin_roster_proposal_records()?.iter().filter_map(oic_service_api::ConfigurationProposal::signed_admin_roster).collect();
+        rosters.sort_by_key(|r| r.roster_epoch);
         let enrollment = self.api.store.material_enrollment()?;
         // A refused change (say a configuration the signers' older enrollment
         // lacks a quorum for) must not stop the others: due changes go in
@@ -820,12 +850,22 @@ impl Stack {
                 first_error.get_or_insert(e);
             }
         };
-        let selected = signed.iter().map(oic_signer::signer_trust_hash).collect::<OicResult<std::collections::BTreeSet<Hash32>>>()?;
+        let mut selected = signed.iter().map(oic_signer::signer_trust_hash).collect::<OicResult<std::collections::BTreeSet<Hash32>>>()?;
+        for r in &rosters {
+            selected.insert(oic_signer::admin_roster_hash(r)?);
+        }
         let deliver = |signer: &Signer, note: &mut dyn FnMut(OicResult<()>)| {
+            // The roster first: signer trust configurations and enrollments
+            // are checked against the roster in force.
+            for roster in &rosters {
+                if roster.roster_epoch.0 == signer.admin_roster().roster_epoch.0 + 1 {
+                    note(signer.propose_trust_change(oic_signer::TrustChange::AdminRoster(Box::new(roster.clone())), now).map(|_| ()));
+                }
+            }
             for config in &signed {
                 let in_force = signer.trust_config().config_epoch;
                 if config.config_epoch.0 == in_force.0 + 1 {
-                    note(signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now).map(|_| ()));
+                    note(signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(Box::new(config.clone())), now).map(|_| ()));
                 }
             }
         };
@@ -850,8 +890,8 @@ impl Stack {
             // activating due changes.
             let mut discarded = true;
             for o in signer.scheduled_trust_changes() {
-                if o.kind == oic_signer::TrustChangeKind::SignerTrust && !selected.contains(&o.hash) {
-                    let r = signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this signer trust proposal").map(|_| ());
+                if o.kind != oic_signer::TrustChangeKind::MaterialEnrollment && !selected.contains(&o.hash) {
+                    let r = signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this proposal").map(|_| ());
                     discarded &= r.is_ok();
                     note(r);
                 }
@@ -864,6 +904,11 @@ impl Stack {
             note(signer.activate_due_trust_changes(now).map(|_| ()));
             // The next epoch, after one went in force above.
             deliver(signer, &mut note);
+        }
+        let roster = self.signers[0].admin_roster();
+        if roster_saved.as_ref() != Some(&roster) {
+            replace(&self.admin_roster_file, &roster)?;
+            *roster_saved = Some(roster);
         }
         let in_force = self.signer_trust_config();
         if trust_saved.as_ref() != Some(&in_force) {
@@ -938,7 +983,7 @@ impl Stack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust_config(),"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust_config(),"admin_roster":self.signers[0].admin_roster(),"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {

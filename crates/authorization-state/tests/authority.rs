@@ -1768,3 +1768,76 @@ fn late_signature_observation_does_not_move_the_lifecycle_back() {
     assert_eq!(e.auth.record_signature(&rid, observation.clone()).unwrap(), LifecycleState::Submitted);
     assert_eq!(e.store.snapshot().reservations[&rid].observed_signature, Some(observation));
 }
+
+/// Admin roster changes (RFC 0001 §4.2): adding an administrator widens and
+/// waits for the policy's expansion delay, also across a restart; removing
+/// one narrows and is in force at once, after which the removed
+/// administrator's signature counts for nothing on a policy, an unfreeze, a
+/// credential change or the next roster (A14). The roster in force survives a
+/// reopen of the file store.
+///
+/// Verify: `cargo test -p oic-authorization-state --test authority admin_roster`
+#[test]
+fn admin_roster_widening_waits_narrowing_is_immediate_and_both_survive_reopen() {
+    use oic_policy_kernel::sign_admin_roster;
+    let dir = TempDir::new("admin-roster");
+    let path = dir.0.join("authority.state");
+    let clock = Arc::new(ManualClock::new(T0));
+    let a = file_authority(&path, 0, clock.clone()).unwrap();
+    a.set_policy(&policy(1, &[1, 2])).unwrap();
+    let mut delayed = policy(2, &[]);
+    delayed.privilege_expansion_delay_seconds = DAY;
+    a.set_policy(&resign(delayed.clone(), &[1, 2])).unwrap();
+    let genesis = a.admin_roster().unwrap();
+    assert_eq!(genesis, config().genesis_roster());
+
+    let mut wider = genesis.successor().unwrap();
+    wider.admin_keys.push((admin(4).0, admin(4).1.verifying_key()));
+    let wider = sign_admin_roster(wider, &[admin(1), admin(2)]).unwrap();
+    let outcome = a.propose_admin_roster(&wider).unwrap();
+    let PolicyChangeOutcome::Scheduled { activates_at, .. } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(activates_at, UnixSeconds(T0 + DAY));
+    assert_eq!(a.admin_roster().unwrap(), genesis, "not in force during the delay");
+    assert_eq!(code(a.activate_scheduled_admin_roster()), ErrorCode::PolicyDenied);
+
+    let fence = a.fence_token();
+    drop(a);
+    let a = file_authority(&path, fence, clock.clone()).unwrap();
+    assert_eq!(a.scheduled_admin_roster().unwrap().map(|s| s.roster), Some(wider.clone()), "the schedule survives a restart");
+    clock.advance(DAY);
+    a.activate_scheduled_admin_roster().unwrap();
+    assert_eq!(a.admin_roster().unwrap(), wider);
+
+    let mut narrower = wider.successor().unwrap();
+    narrower.admin_keys.retain(|(id, _)| id.as_str() != "admin-3");
+    let narrower = sign_admin_roster(narrower, &[admin(1), admin(4)]).unwrap();
+    assert!(matches!(a.propose_admin_roster(&narrower).unwrap(), PolicyChangeOutcome::Activated { .. }), "narrowing skips the delay");
+    assert_eq!(a.admin_roster().unwrap(), narrower);
+
+    // admin-3 is out: its signature no longer completes any quorum.
+    let mut next = delayed.clone();
+    next.policy_epoch = Epoch(3);
+    next.activation_epoch = Epoch(3);
+    next.rules[0].max_amount_per_operation = Amount(500);
+    assert_eq!(code(a.propose_policy(&resign(next.clone(), &[1, 3]))), ErrorCode::InvalidSignature);
+    assert!(matches!(a.propose_policy(&resign(next, &[1, 4])).unwrap(), PolicyChangeOutcome::Activated { .. }), "admin-4 now counts");
+    let r = responder();
+    let p = FreezeProposal::new(inst(), env(), FreezeScope::Global, r.0.clone(), "incident");
+    a.freeze(FreezeScope::Global, r.0.clone(), "incident", &sign_cred(&r, &p.hash().unwrap()).signature).unwrap();
+    let rec = a.freeze_record(&FreezeScope::Global).unwrap().unwrap();
+    let h = UnfreezeProposal::new(inst(), env(), FreezeScope::Global, rec.at_commit_sequence).hash().unwrap();
+    assert_eq!(code(a.unfreeze(FreezeScope::Global, &[sign_cred(&admin(1), &h), sign_cred(&admin(3), &h)])), ErrorCode::InvalidSignature);
+    a.unfreeze(FreezeScope::Global, &[sign_cred(&admin(2), &h), sign_cred(&admin(4), &h)]).unwrap();
+    let change = CredentialChange { institution_id: inst(), environment_id: env(), credential_id: CredentialId::unchecked("approver-9"), previous_change: 0, credential: None };
+    let ch = change.hash().unwrap();
+    assert_eq!(code(a.change_credential(change, vec![sign_cred(&admin(1), &ch), sign_cred(&admin(3), &ch)])), ErrorCode::InvalidSignature);
+    let mut back = narrower.successor().unwrap();
+    back.admin_keys.push((admin(3).0, admin(3).1.verifying_key()));
+    assert_eq!(code(a.propose_admin_roster(&sign_admin_roster(back, &[admin(1), admin(3)]).unwrap())), ErrorCode::InvalidSignature);
+
+    let fence = a.fence_token();
+    drop(a);
+    let a = file_authority(&path, fence, clock).unwrap();
+    assert_eq!(a.admin_roster().unwrap(), narrower, "the roster in force survives a restart");
+    assert_eq!(a.scheduled_admin_roster().unwrap(), None);
+}

@@ -68,7 +68,7 @@ fn abort_text(r: &AbortReason) -> &'static str {
 ///   `authority.observed`, `authority.check_recorded`).
 /// * `object_commitments` always contains `authority_event` (commitment to
 ///   the full event) plus one entry per named object: `policy` (the policy
-///   hash itself), `reservation`, `issuance`, `freeze_scope`,
+///   hash itself), `admin_roster` (the roster hash itself), `reservation`, `issuance`, `freeze_scope`,
 ///   `operation_family`, `candidate` (see [`object_commitment`]).
 /// * `policy_epoch` is the event's own epoch for `PolicyActivated`, else
 ///   `known_policy_epoch`; when that is unknown it is `Epoch(0)` and the
@@ -101,6 +101,21 @@ pub fn authority_event_entry(event: &AuthorityEvent, known_policy_epoch: Option<
         AuthorityEvent::PolicyScheduleDiscarded { policy_epoch, policy_hash, commit_sequence } => {
             c.insert("policy".to_string(), *policy_hash);
             ("authority.policy_schedule_discarded", format!("commit_sequence={commit_sequence} policy_epoch={policy_epoch} policy_hash={policy_hash}"))
+        }
+        AuthorityEvent::AdminRosterActivated { roster_epoch, roster_hash, commit_sequence } => {
+            c.insert("admin_roster".to_string(), *roster_hash);
+            ("authority.admin_roster_activated", format!("commit_sequence={commit_sequence} roster_epoch={roster_epoch} roster_hash={roster_hash}"))
+        }
+        AuthorityEvent::AdminRosterScheduled { roster_epoch, roster_hash, activates_at, commit_sequence } => {
+            c.insert("admin_roster".to_string(), *roster_hash);
+            (
+                "authority.admin_roster_scheduled",
+                format!("commit_sequence={commit_sequence} roster_epoch={roster_epoch} roster_hash={roster_hash} activates_at={}", activates_at.0),
+            )
+        }
+        AuthorityEvent::AdminRosterScheduleDiscarded { roster_epoch, roster_hash, commit_sequence } => {
+            c.insert("admin_roster".to_string(), *roster_hash);
+            ("authority.admin_roster_schedule_discarded", format!("commit_sequence={commit_sequence} roster_epoch={roster_epoch} roster_hash={roster_hash}"))
         }
         AuthorityEvent::CredentialChanged { credential_id, active, commit_sequence } => {
             c.insert("credential".to_string(), object_commitment("credential", credential_id.as_str())?);

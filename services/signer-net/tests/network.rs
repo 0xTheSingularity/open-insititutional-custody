@@ -110,10 +110,11 @@ fn private_write(path: &Path, bytes: &[u8]) {
 }
 
 // Public, out-of-band trust configuration. It contains no signing key; the
-// admin keys, quorum, D1 authority key and approvers travel inside the
-// admin-signed `trust` configuration.
+// admin keys and quorum travel in the admin-signed `roster`, the D1
+// authority key and approvers in the admin-signed `trust` configuration.
 #[derive(Clone, Serialize, Deserialize)]
 struct PublicRoots {
+    roster: oic_signer::AdminRoster,
     trust: oic_signer::SignerTrustConfig,
     /// Enrolled asset, wallet, and vault hashes, in that order.
     materials: Option<MaterialEnrollment>,
@@ -121,12 +122,12 @@ struct PublicRoots {
 }
 impl From<TrustRoots> for PublicRoots {
     fn from(roots: TrustRoots) -> Self {
-        Self { trust: roots.trust_config, materials: roots.enrolled_materials, skew: roots.max_clock_skew_seconds }
+        Self { roster: roots.admin_roster, trust: roots.trust_config, materials: roots.enrolled_materials, skew: roots.max_clock_skew_seconds }
     }
 }
 impl PublicRoots {
     fn into_roots(self) -> TrustRoots {
-        TrustRoots { trust_config: self.trust, enrolled_materials: self.materials, max_clock_skew_seconds: self.skew }
+        TrustRoots { admin_roster: self.roster, trust_config: self.trust, enrolled_materials: self.materials, max_clock_skew_seconds: self.skew }
     }
 }
 

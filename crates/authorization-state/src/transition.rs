@@ -33,6 +33,23 @@ pub struct AuthorityConfig {
     pub max_clock_skew_seconds: u64,
 }
 
+impl AuthorityConfig {
+    /// The first administrative roster: `admin_keys` and `admin_quorum` at
+    /// `roster_epoch` 1, unsigned (the configuration is trusted). Its hash is
+    /// the one a successor names, so the signers' signed genesis roster must
+    /// hold the same keys, in the same order, and quorum.
+    pub fn genesis_roster(&self) -> oic_policy_kernel::AdminRoster {
+        oic_policy_kernel::admin_roster(self.institution_id.clone(), self.environment_id.clone(), self.admin_keys.clone(), self.admin_quorum)
+    }
+}
+
+/// The administrative roster in force: the last one put in force through
+/// `ProposeAdminRoster`, else the configured genesis roster. Every
+/// administrative signature the authority checks counts against it.
+pub fn admin_roster_in_force(config: &AuthorityConfig, state: &AuthorityState) -> oic_policy_kernel::AdminRoster {
+    state.admin_roster.clone().unwrap_or_else(|| config.genesis_roster())
+}
+
 /// Audit events emitted after each committed configuration or issuance change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +62,12 @@ pub enum AuthorityEvent {
     PolicyScheduled { policy_epoch: Epoch, policy_hash: Hash32, activates_at: UnixSeconds, commit_sequence: u64 },
     /// A scheduled policy was dropped because a newer policy activated first.
     PolicyScheduleDiscarded { policy_epoch: Epoch, policy_hash: Hash32, commit_sequence: u64 },
+    /// The administrative roster `roster_hash` at `roster_epoch` went in force.
+    AdminRosterActivated { roster_epoch: Epoch, roster_hash: Hash32, commit_sequence: u64 },
+    /// A widening roster was signed and is held until `activates_at`.
+    AdminRosterScheduled { roster_epoch: Epoch, roster_hash: Hash32, activates_at: UnixSeconds, commit_sequence: u64 },
+    /// A scheduled roster was dropped because another roster went in force first.
+    AdminRosterScheduleDiscarded { roster_epoch: Epoch, roster_hash: Hash32, commit_sequence: u64 },
     /// An approver credential was enrolled (`active`) or retired.
     CredentialChanged { credential_id: CredentialId, active: bool, commit_sequence: u64 },
     /// A verified grant from `credential_id` was recorded for `intent_id`.
@@ -275,6 +298,10 @@ pub enum AuthorityCommand {
     ProposePolicy { bundle: PolicyBundle },
     /// `Authority::activate_scheduled_policy`.
     ActivateScheduledPolicy,
+    /// `Authority::propose_admin_roster`.
+    ProposeAdminRoster { roster: oic_policy_kernel::AdminRoster },
+    /// `Authority::activate_scheduled_admin_roster`.
+    ActivateScheduledAdminRoster,
     /// `Authority::change_credential`.
     ChangeCredential { proposal: crate::CredentialChange, signatures: Vec<CredentialSignature> },
     /// `Authority::approve`.
@@ -328,11 +355,12 @@ pub enum AuthorityOutput {
     Expired(Vec<ReservationId>),
     /// From `RecordObservation` or `RecordSignature`: the new lifecycle state.
     Observed(LifecycleState),
-    /// From `ProposePolicy`.
+    /// From `ProposePolicy` and `ProposeAdminRoster`.
     PolicyChange(PolicyChangeOutcome),
 }
 
-/// Result of [`crate::Authority::propose_policy`].
+/// Result of [`crate::Authority::propose_policy`] and
+/// [`crate::Authority::propose_admin_roster`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyChangeOutcome {
@@ -363,6 +391,8 @@ pub fn apply(
         AuthorityCommand::SetPolicy { bundle } => AuthorityOutput::Committed(transition.set_policy(&bundle)?),
         AuthorityCommand::ProposePolicy { bundle } => AuthorityOutput::PolicyChange(transition.propose_policy(&bundle)?),
         AuthorityCommand::ActivateScheduledPolicy => AuthorityOutput::Committed(transition.activate_scheduled_policy()?),
+        AuthorityCommand::ProposeAdminRoster { roster } => AuthorityOutput::PolicyChange(transition.propose_admin_roster(&roster)?),
+        AuthorityCommand::ActivateScheduledAdminRoster => AuthorityOutput::Committed(transition.activate_scheduled_admin_roster()?),
         AuthorityCommand::ChangeCredential { proposal, signatures } => {
             let (sequence, event) = transition.tx(|st, _| crate::approvals::change_credential(config, st, proposal, &signatures))?;
             transition.emit(event);
@@ -539,7 +569,8 @@ impl Transition<'_> {
 
     /// Signature, scope, and epoch checks shared by every policy change.
     fn check_policy(&self, bundle: &PolicyBundle) -> OicResult<Hash32> {
-        verify_policy_admin_signatures(bundle, &self.config.admin_keys, self.config.admin_quorum)?;
+        let roster = self.roster();
+        verify_policy_admin_signatures(bundle, &roster.admin_keys, roster.admin_quorum)?;
         if bundle.institution_id != self.config.institution_id || bundle.environment_id != self.config.environment_id {
             return Err(OicError::scope("policy belongs to another institution or environment"));
         }
@@ -622,6 +653,72 @@ impl Transition<'_> {
         }
         let h = self.check_policy(&scheduled.bundle)?;
         self.activate(&scheduled.bundle, h)
+    }
+
+    fn roster(&self) -> oic_policy_kernel::AdminRoster {
+        admin_roster_in_force(self.config, &self.state.borrow())
+    }
+
+    /// Checks shared by every roster change: this scope, a quorum of the
+    /// roster's own administrators, and succession from the roster in force
+    /// (one epoch up, naming its hash, signed by a quorum of its administrators).
+    fn check_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<Hash32> {
+        oic_policy_kernel::verify_admin_roster(roster, &self.config.institution_id, &self.config.environment_id)?;
+        oic_policy_kernel::verify_admin_roster_succession(&self.roster(), roster)?;
+        oic_policy_kernel::admin_roster_hash(roster)
+    }
+
+    fn put_roster_in_force(&self, roster: &oic_policy_kernel::AdminRoster, h: Hash32) -> OicResult<u64> {
+        let (seq, discarded) = self.tx(|st, _| {
+            st.admin_roster = Some(roster.clone());
+            let discarded = st.scheduled_admin_roster.take();
+            Ok((Self::commit(st), discarded))
+        })?;
+        if let Some(d) = discarded.filter(|d| d.roster_hash != h) {
+            self.emit(AuthorityEvent::AdminRosterScheduleDiscarded { roster_epoch: d.roster.roster_epoch, roster_hash: d.roster_hash, commit_sequence: seq });
+        }
+        self.emit(AuthorityEvent::AdminRosterActivated { roster_epoch: roster.roster_epoch, roster_hash: h, commit_sequence: seq });
+        Ok(seq)
+    }
+
+    /// Replace the administrative roster with the RFC 0001 §4.2 delay: put it
+    /// in force now when it narrows the roster in force (see
+    /// [`crate::admin_roster_diff`]) or the active policy sets no delay, or
+    /// hold it until `now + delay` when it widens. A newer roster replaces a
+    /// scheduled one; repeating the scheduled one returns its schedule.
+    pub fn propose_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<PolicyChangeOutcome> {
+        let h = self.check_admin_roster(roster)?;
+        let delay = self.state.borrow().policy.as_ref().map_or(0, |p| p.privilege_expansion_delay_seconds);
+        let widening = crate::admin_roster_diff(&self.roster(), roster).direction == crate::ChangeDirection::Widening;
+        if delay == 0 || !widening {
+            return Ok(PolicyChangeOutcome::Activated { commit_sequence: self.put_roster_in_force(roster, h)? });
+        }
+        if let Some(s) = self.state.borrow().scheduled_admin_roster.as_ref().filter(|s| s.roster_hash == h) {
+            return Ok(PolicyChangeOutcome::Scheduled { activates_at: s.activates_at, commit_sequence: s.commit_sequence });
+        }
+        let activates_at = UnixSeconds(self.now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("privilege expansion delay overflows"))?);
+        let (seq, replaced) = self.tx(|st, now| {
+            let seq = Self::commit(st);
+            let replaced = st.scheduled_admin_roster.replace(crate::ScheduledAdminRoster { roster: roster.clone(), roster_hash: h, scheduled_at: now, activates_at, commit_sequence: seq });
+            Ok((seq, replaced))
+        })?;
+        if let Some(d) = replaced {
+            self.emit(AuthorityEvent::AdminRosterScheduleDiscarded { roster_epoch: d.roster.roster_epoch, roster_hash: d.roster_hash, commit_sequence: seq });
+        }
+        self.emit(AuthorityEvent::AdminRosterScheduled { roster_epoch: roster.roster_epoch, roster_hash: h, activates_at, commit_sequence: seq });
+        Ok(PolicyChangeOutcome::Scheduled { activates_at, commit_sequence: seq })
+    }
+
+    /// Put the scheduled roster in force once its delay has passed: `NotFound`
+    /// when nothing is scheduled, `PolicyDenied` before `activates_at`. Its
+    /// signatures and succession are checked again against the roster in force.
+    pub fn activate_scheduled_admin_roster(&self) -> OicResult<u64> {
+        let scheduled = self.state.borrow().scheduled_admin_roster.clone().ok_or_else(|| err(ErrorCode::NotFound, "no scheduled admin roster"))?;
+        if self.now < scheduled.activates_at {
+            return Err(OicError::policy_denied(format!("scheduled admin roster activates at {}", scheduled.activates_at.0)));
+        }
+        let h = self.check_admin_roster(&scheduled.roster)?;
+        self.put_roster_in_force(&scheduled.roster, h)
     }
 
     // -----------------------------------------------------------------------
@@ -1011,9 +1108,10 @@ impl Transition<'_> {
             let proposal =
                 UnfreezeProposal::new(self.config.institution_id.clone(), self.config.environment_id.clone(), scope.clone(), record.at_commit_sequence);
             let h = proposal.hash()?;
-            let n = count_quorum_signatures(&h.0, signatures, &self.config.admin_keys);
-            if n < usize::from(self.config.admin_quorum) {
-                return Err(OicError::invalid_signature(format!("unfreeze quorum not met: {n} of {}", self.config.admin_quorum)));
+            let roster = admin_roster_in_force(self.config, st);
+            let n = count_quorum_signatures(&h.0, signatures, &roster.admin_keys);
+            if n < usize::from(roster.admin_quorum) {
+                return Err(OicError::invalid_signature(format!("unfreeze quorum not met: {n} of {}", roster.admin_quorum)));
             }
             match &scope {
                 FreezeScope::Global => st.freeze.global_freeze = None,

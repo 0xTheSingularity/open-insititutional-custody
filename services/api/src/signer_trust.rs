@@ -1,6 +1,7 @@
 //! Signer trust and signer governance proposals over the API (RFC 0001
-//! §4.2): the admin keys and quorum, D1 authority key, approvers, verifier
-//! builds, chain profiles and expansion delay every signer accepts.
+//! §4.2): the D1 authority key, approvers, verifier builds, chain profiles
+//! and expansion delay every signer accepts. The administrators who sign it
+//! are the institution's admin roster (`admin_roster.rs`).
 //!
 //! How to use: the deployment installs the configuration its signers opened
 //! with at every start ([`Api::install_signer_trust`]). An `administer`
@@ -10,10 +11,8 @@
 //! records the before/after diff, with governance changes under
 //! `governance.*`. Administrators sign `signed_hash` (`signer_trust_hash`)
 //! through `POST /v1/configuration-proposals/{id}/approvals`; a signature
-//! counts when it verifies under an administrator in force or one the
-//! proposed governance names. The quorum is met when a quorum of the
-//! administrators in force and a quorum of the proposal's own
-//! administrators signed, the same checks a signer makes. A narrowing change
+//! counts when it verifies under the admin roster in force, and the quorum
+//! is that roster's, the same check a signer makes. A narrowing change
 //! then goes in force at once; a widening one is scheduled for the
 //! configuration in force's `privilege_expansion_delay_seconds` and goes in
 //! force through `POST /v1/configuration-proposals/{id}/activate` when due.
@@ -73,9 +72,8 @@ impl<S: AuthorityStore> Api<S> {
     /// one for another institution or environment, or without its own
     /// administrative quorum (`InvalidRequest`, `InvalidSignature`).
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
-        let authority = self.coordinator.authority().config();
-        verify_signer_trust_config(config, &authority.institution_id, &authority.environment_id)?;
-        self.check_admin_ids(config)?;
+        let authority = self.coordinator.authority();
+        verify_signer_trust_config(config, &authority.admin_roster()?, &authority.config().institution_id, &authority.config().environment_id)?;
         let _serial = crate::governance::GOVERNANCE_WRITES.lock();
         loop {
             match self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)? {
@@ -138,10 +136,7 @@ impl<S: AuthorityStore> Api<S> {
     /// environment, pass the signers' content checks, and follow the
     /// configuration in force: exactly one epoch above it and naming its hash
     /// (`Conflict` otherwise), and an administrator it keeps keeps its key
-    /// (`InvalidRequest`; rotate a key under a new credential id). The material enrollment in force must carry a
-    /// quorum of the proposed administrators, as signers require
-    /// (`InvalidSignature`; have the remaining administrators sign a newer
-    /// enrollment first). Administrators sign `signer_trust_hash`. The diff
+    /// Administrators of the roster in force sign `signer_trust_hash`. The diff
     /// is `signer_trust_diff` against the configuration in force.
     pub fn propose_signer_trust(&self, principal: &ApiCredential, config: SignerTrustConfig) -> OicResult<ConfigurationProposal> {
         self.authorize_institution(principal, Scope::Administer)?;
@@ -152,110 +147,14 @@ impl<S: AuthorityStore> Api<S> {
         check_signer_trust_shape(&config, &authority.institution_id, &authority.environment_id)?;
         let current = self.current_signer_trust()?;
         check_signer_trust_order(&current, &config)?;
-        self.check_admin_ids(&config)?;
-        self.check_enrollment_under(&config)?;
         let diff = signer_trust_diff(Some(&current), &config);
         let hash = signer_trust_hash(&config)?;
         self.new_proposal(principal, ConfigurationChange::SignerTrust { config: Box::new(config) }, hash, diff)
     }
 
-    /// The administrators whose signatures count toward a signer trust
-    /// proposal: those in force and those the proposal names.
-    pub(crate) fn signer_trust_admin_keys(&self, config: &SignerTrustConfig) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
-        let mut keys = self.current_signer_trust()?.governance.admin_keys;
-        keys.extend(config.governance.admin_keys.iter().filter(|k| !keys.contains(k)).cloned().collect::<Vec<_>>());
-        Ok(keys)
-    }
-
-    /// Refuse (`InvalidSignature`) governance under which the installed
-    /// material enrollment or the active policy lacks an administrative
-    /// quorum: signers check both against the governance they hold, so they
-    /// would refuse every envelope under it. (A scheduled policy is checked
-    /// again when it falls due.) Else a guard that
-    /// the enrollment checked is still the one stored, for the write that
-    /// relies on the check (proposal steps hold `GOVERNANCE_WRITES`, so no
-    /// policy goes in force meanwhile). Other errors, such as a storage
-    /// failure, are returned as they are.
-    fn check_enrollment_under(&self, config: &SignerTrustConfig) -> OicResult<Guard> {
-        let (keys, quorum) = (&config.governance.admin_keys, config.governance.admin_quorum);
-        if let Some(policy) = self.coordinator.authority().active_policy()? {
-            oic_policy_kernel::verify_policy_admin_signatures(&policy, keys, quorum).map_err(|e| {
-                OicError::invalid_signature(format!("policy epoch {} lacks this governance's administrative quorum; sign a policy with more administrators first: {}", policy.policy_epoch.0, e.detail))
-            })?;
-        }
-        let enrollment = self.store.material_enrollment()?;
-        if let Some(e) = &enrollment {
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(e, keys, quorum)?;
-        }
-        Guard::new(ENROLLMENT.0, ENROLLMENT.1, enrollment.as_ref())
-    }
-
-    /// Refuse (`InvalidRequest`) governance naming an administrator
-    /// credential id the authority holds under another key, or the reverse:
-    /// a policy or destination needs both quorums, and one credential's
-    /// single signature cannot verify under both keys.
-    fn check_admin_ids(&self, config: &SignerTrustConfig) -> OicResult<()> {
-        let authority = self.coordinator.authority().config();
-        for (id, key) in &config.governance.admin_keys {
-            if authority.admin_keys.iter().any(|(a, k)| a == id && k != key) {
-                return Err(OicError::invalid_request(format!("administrator {id} is the authority's under another key; use another credential id")));
-            }
-        }
-        Ok(())
-    }
-
-    /// The administrators of the signer governance in force and of every
-    /// scheduled signer trust configuration: whose signatures an enrollment
-    /// needs besides the authority's (empty before a configuration is
-    /// installed).
-    pub(crate) fn signer_admin_keys(&self) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
-        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
-        let proposals = self.signer_trust_proposal_records()?;
-        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. })).filter_map(|p| match &p.change {
-            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
-            _ => None,
-        });
-        let mut keys = Vec::new();
-        for c in current.iter().chain(scheduled) {
-            keys.extend(c.governance.admin_keys.iter().filter(|k| !keys.contains(*k)).cloned().collect::<Vec<_>>());
-        }
-        Ok(keys)
-    }
-
-    /// Every administrator whose signature counts toward an enrollment,
-    /// policy or destination: the authority's and the signers' (in force
-    /// and scheduled).
-    pub(crate) fn enrollment_signers(&self) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
-        let mut keys = self.coordinator.authority().config().admin_keys.clone();
-        for k in self.signer_admin_keys()? {
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
-        }
-        Ok(keys)
-    }
-
-    /// Whether `signatures` over `hash` carry a quorum of the signer
-    /// administrators in force and of every scheduled signer trust
-    /// configuration: signers verify policies and destinations against their
-    /// own governance (true before a configuration is installed).
-    pub(crate) fn signer_quorums_met(&self, hash: &Hash32, signatures: &[CredentialSignature]) -> OicResult<bool> {
-        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
-        let proposals = self.signer_trust_proposal_records()?;
-        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. })).filter_map(|p| match &p.change {
-            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
-            _ => None,
-        });
-        Ok(current.iter().chain(scheduled).all(|c| {
-            oic_policy_kernel::count_quorum_signatures(&hash.0, signatures, &c.governance.admin_keys) >= usize::from(c.governance.admin_quorum)
-        }))
-    }
-
     /// Move a signer trust proposal collecting signatures forward and
-    /// persist it: unchanged below either quorum, rejected once the
-    /// configuration in force moved past its predecessor or when the
-    /// material enrollment in force lacks a quorum of its administrators,
-    /// else in force now (narrowing or no delay) or scheduled. A signer keeps
+    /// persist it: unchanged below the roster's quorum, rejected once the
+    /// configuration in force moved past its predecessor, else in force now (narrowing or no delay) or scheduled. A signer keeps
     /// only the newest scheduled configuration, so scheduling one rejects
     /// every other scheduled signer trust proposal in the same transaction:
     /// two proposals reaching quorum together leave one scheduled.
@@ -267,8 +166,10 @@ impl<S: AuthorityStore> Api<S> {
         if current == signed {
             return self.settle(proposal, ProposalState::Active { at: now, commit_sequence: None });
         }
-        let authority = self.coordinator.authority().config();
-        for check in [verify_signer_trust_succession(&current, &signed), verify_signer_trust_config(&signed, &authority.institution_id, &authority.environment_id)] {
+        let authority = self.coordinator.authority();
+        let roster = authority.admin_roster()?;
+        let (inst, env) = (&authority.config().institution_id, &authority.config().environment_id);
+        for check in [verify_signer_trust_succession(&current, &signed, &roster), verify_signer_trust_config(&signed, &roster, inst, env)] {
             match check {
                 Ok(()) => {}
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(proposal),
@@ -286,15 +187,8 @@ impl<S: AuthorityStore> Api<S> {
         // The predecessor is part of the transaction: a proposal validated
         // against a configuration since replaced must not supersede schedules
         // built on the newer one.
-        // So is the enrollment checked above: one activated meanwhile is
-        // checked against this configuration again.
-        let enrollment = match self.check_enrollment_under(&signed) {
-            Ok(guard) => guard,
-            Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
-            Err(e) => return Err(e),
-        };
         let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &scheduled);
-        let guards = [Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, Some(&current))?, enrollment];
+        let guards = [Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, Some(&current))?];
         let result = self.store.replace_record_and_update_others(swap, &guards, |other: ConfigurationProposal| {
             (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
                 .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
@@ -321,9 +215,9 @@ impl<S: AuthorityStore> Api<S> {
     /// competing one was scheduled) never goes in force, and an installed
     /// configuration always has an `Active` proposal that local stacks hand
     /// to signers. Rejected instead when the configuration in force moved
-    /// past its predecessor, or when the material enrollment in force no
-    /// longer carries a quorum of its administrators (it may have changed
-    /// during a delay; signers would refuse it). A repeat after a lost
+    /// past its predecessor, or when its signatures no longer meet the quorum
+    /// of the admin roster in force (a roster change during the delay may
+    /// have removed a signer; signers would refuse it). A repeat after a lost
     /// acknowledgement finds it in force and completes.
     pub(crate) fn apply_signer_trust(&self, proposal: ConfigurationProposal, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
         let ConfigurationChange::SignerTrust { config } = &proposal.change else {
@@ -340,22 +234,19 @@ impl<S: AuthorityStore> Api<S> {
             let reason = format!("signer trust configuration epoch {} went in force first", current.config_epoch.0);
             return self.settle(proposal, ProposalState::Rejected { reason });
         }
-        let enrollment = match self.check_enrollment_under(&signed) {
-            Ok(guard) => guard,
-            Err(e) if e.code == ErrorCode::InvalidSignature => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
-            Err(e) => return Err(e),
-        };
+        if let Err(e) = verify_signer_trust_succession(&current, &signed, &self.coordinator.authority().admin_roster()?) {
+            return self.settle(proposal, ProposalState::Rejected { reason: e.detail });
+        }
         let settled = ConfigurationProposal { state: active, ..proposal.clone() };
-        // The enrollment checked is part of the transaction too, and so is
-        // rejecting every other scheduled configuration: built on the
-        // predecessor this one replaces, it can never go in force, and its
-        // quorum would keep gating policies, destinations and enrollments.
+        // Rejecting every other scheduled configuration is part of the
+        // transaction: built on the predecessor this one replaces, it can
+        // never go in force, and its quorum would keep gating other changes.
         let reason = format!("signer trust proposal {} went in force first", proposal.proposal_id);
         let displaced = |other: ConfigurationProposal| {
             (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
                 .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
         };
-        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed), &[enrollment], displaced) {
+        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed), &[], displaced) {
             Ok(()) => Ok(settled),
             // The proposal or the configuration moved: decide again from
             // what is stored now.
@@ -378,41 +269,5 @@ impl ApiStore {
             self.records::<ConfigurationProposal>("proposal")?.into_iter().filter(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. })).collect();
         out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
         Ok(out)
-    }
-
-    /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
-    /// signer administrators in force, and of every scheduled signer trust
-    /// configuration, signed it: the signers would refuse it, or later put
-    /// a configuration in force that the API rejects against it. Else the
-    /// guards (the configuration in force and every signer trust proposal,
-    /// as read) for the write that puts it in force, so a configuration
-    /// installed or scheduled meanwhile sends that write back to check again.
-    pub(crate) fn check_signer_quorums_for(&self, enrollment: &MaterialEnrollment) -> OicResult<Vec<Guard>> {
-        let current: Option<SignerTrustConfig> = self.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
-        let proposals = self.signer_trust_proposal_records()?;
-        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. }));
-        let configs = current.iter().chain(scheduled.filter_map(|p| match &p.change {
-            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
-            _ => None,
-        }));
-        for c in configs {
-            oic_policy_kernel::verify_material_enrollment_admin_signatures(enrollment, &c.governance.admin_keys, c.governance.admin_quorum).map_err(|e| {
-                OicError::invalid_signature(format!("signer trust configuration epoch {} needs its own administrative quorum on the enrollment: {}", c.config_epoch.0, e.detail))
-            })?;
-        }
-        fn signer_trust_proposal(body: &str) -> bool {
-            serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))
-        }
-        let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
-        Ok(vec![Guard::new(SIGNER_TRUST.0, SIGNER_TRUST.1, current.as_ref())?, Guard::matching("proposal", signer_trust_proposal, &records)?])
-    }
-
-    /// `InvalidSignature` when `enrollment`'s signatures lack the
-    /// administrative quorum of the signer trust configuration in force or
-    /// of one scheduled; stores nothing. A caller checks before steps that
-    /// would be left half done if [`ApiStore::advance_signed_material_enrollment`]
-    /// refused later.
-    pub fn check_signer_quorums(&self, enrollment: &MaterialEnrollment) -> OicResult<()> {
-        self.check_signer_quorums_for(enrollment).map(|_| ())
     }
 }

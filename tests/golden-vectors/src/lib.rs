@@ -334,6 +334,31 @@ fn signer_trust_view(c: &oic_signer::SignerTrustConfig) -> SignerTrustConfigUnsi
     }
 }
 
+/// Every field of `oic_policy_kernel::AdminRoster` except
+/// `administrative_signatures` (owned mirror of
+/// `oic_policy_kernel::AdminRosterUnsigned`). [`decode`] returns this form
+/// for `AdminRosterUnsigned`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRosterUnsignedOwned {
+    pub institution_id: InstitutionId,
+    pub environment_id: EnvironmentId,
+    pub roster_epoch: Epoch,
+    pub previous_roster_hash: Option<Hash32>,
+    pub admin_keys: Vec<(CredentialId, ed25519_dalek::VerifyingKey)>,
+    pub admin_quorum: u8,
+}
+
+fn admin_roster_view(r: &oic_policy_kernel::AdminRoster) -> AdminRosterUnsignedOwned {
+    AdminRosterUnsignedOwned {
+        institution_id: r.institution_id.clone(),
+        environment_id: r.environment_id.clone(),
+        roster_epoch: r.roster_epoch,
+        previous_roster_hash: r.previous_roster_hash,
+        admin_keys: r.admin_keys.clone(),
+        admin_quorum: r.admin_quorum,
+    }
+}
+
 /// Owned mirror of `oic_policy_kernel::PreviewCommitment`, the preimage of
 /// the preview hash. [`decode`] returns this form for `PreviewCommitment`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +568,13 @@ pub fn compute(domain: &str, type_name: &str, input: &Value) -> OicResult<Comput
             ensure_eq(&borrowed, &out.canonical, "SignerTrustConfigUnsigned mirror")?;
             (out, "oic_signer::signer_trust_hash", "SignerTrustConfigUnsigned")
         }
+        (d::ADMIN_ROSTER, "AdminRoster") => {
+            let r: oic_policy_kernel::AdminRoster = parse(input)?;
+            let borrowed = canonical_bytes(&oic_policy_kernel::AdminRosterUnsigned::from(&r))?;
+            let out = view(&r, &admin_roster_view(&r), oic_policy_kernel::admin_roster_hash)?;
+            ensure_eq(&borrowed, &out.canonical, "AdminRosterUnsigned mirror")?;
+            (out, "oic_policy_kernel::admin_roster_hash", "AdminRosterUnsigned")
+        }
         (d::JOURNAL, "JournalEntryBody") => {
             (whole(&parse::<JournalEntryBody>(input)?, generic(d::JOURNAL))?, "oic_canonical_encoding::domain_hash (no dedicated producer)", "JournalEntryBody")
         }
@@ -667,6 +699,7 @@ pub fn decode(encoded_type: &str, canonical: &[u8]) -> OicResult<Value> {
         "UnfreezeProposal" => dec::<UnfreezeProposal>(canonical),
         "DestinationUnsigned" => dec::<DestinationUnsignedOwned>(canonical),
         "SignerTrustConfigUnsigned" => dec::<SignerTrustConfigUnsignedOwned>(canonical),
+        "AdminRosterUnsigned" => dec::<AdminRosterUnsignedOwned>(canonical),
         "JournalEntryBody" => dec::<JournalEntryBody>(canonical),
         "ObservedMovement" => dec::<ObservedMovement>(canonical),
         "ReconciliationCheckpointBody" => dec::<ReconciliationCheckpointBody>(canonical),

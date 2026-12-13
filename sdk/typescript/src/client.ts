@@ -32,6 +32,8 @@ import {
   type Balances,
   type ChainWallet,
   type ConfigurationProposal,
+  type AdminRoster,
+  type AdminRosterStatus,
   type CredentialSignature,
   type Intent,
   type IntentRecord,
@@ -292,6 +294,36 @@ export class OicClient {
    */
   async proposeSignerTrust(config: SignerTrustConfig): Promise<ConfigurationProposal> {
     return this.request("POST", "/v1/signer-trust/proposals", config);
+  }
+
+  /** `GET /v1/admin-roster` (read on every vault): the admin roster in force, any scheduled roster, and pending proposals. */
+  async getAdminRoster(): Promise<AdminRosterStatus> {
+    return this.request("GET", "/v1/admin-roster");
+  }
+
+  /** `GET /v1/admin-roster/proposals` (read on every vault): every admin roster proposal, oldest first. */
+  async listAdminRosterProposals(): Promise<ConfigurationProposal[]> {
+    return this.request("GET", "/v1/admin-roster/proposals");
+  }
+
+  /**
+   * `POST /v1/admin-roster/proposals` (administer on every vault): propose the
+   * next admin roster, unsigned, one epoch above the one in force and naming
+   * its hash. Adding an administrator or lowering the quorum widens and waits
+   * for the policy's delay; removing one or raising the quorum narrows and
+   * applies at quorum.
+   */
+  async proposeAdminRoster(roster: AdminRoster): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/admin-roster/proposals", roster);
+  }
+
+  /**
+   * `POST /v1/material-enrollment/proposals` (administer on every vault):
+   * re-sign the material enrollment in force one epoch up, pending until
+   * `minSignatures` administrators signed, so a higher roster quorum can follow.
+   */
+  async proposeEnrollmentResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/material-enrollment/proposals", { min_signatures: minSignatures });
   }
 }
 

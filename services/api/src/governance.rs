@@ -112,6 +112,10 @@ pub enum ConfigurationChange {
     /// Enrollment or revocation of a governed API credential (see
     /// `credentials.rs`); administrators sign the change's hash.
     ApiCredential { change: ApiCredentialChange },
+    /// The next administrative roster, shared by the authority and the
+    /// signers; administrators sign `admin_roster_hash` (see
+    /// `admin_roster.rs`).
+    AdminRoster { roster: Box<oic_signer::AdminRoster> },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -604,7 +608,8 @@ impl<S: AuthorityStore> Api<S> {
             | ConfigurationChange::Asset { .. }
             | ConfigurationChange::Enrollment { .. }
             | ConfigurationChange::SignerTrust { .. }
-            | ConfigurationChange::ApiCredential { .. } => None,
+            | ConfigurationChange::ApiCredential { .. }
+            | ConfigurationChange::AdminRoster { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
         })
@@ -654,10 +659,9 @@ impl<S: AuthorityStore> Api<S> {
     /// (`POST /v1/configuration-proposals/{id}/approvals`), requiring
     /// `administer` on the governed vaults, then advance the proposal.
     ///
-    /// The signature must verify under one of the authority's admin keys,
-    /// or for a signer trust proposal under an administrator of the signer
-    /// governance in force or of the proposed one (`InvalidSignature`
-    /// otherwise). The same signature again is idempotent;
+    /// The signature must verify under an administrator of the admin roster
+    /// in force, or for a roster proposal also under one the proposed roster
+    /// names (`InvalidSignature` otherwise). The same signature again is idempotent;
     /// a different signature from a credential that already signed is
     /// `Conflict`. Once the quorum is met the change activates or is
     /// scheduled, as returned in `state`.
@@ -669,14 +673,15 @@ impl<S: AuthorityStore> Api<S> {
         let old = self.configuration_proposal(principal, id)?;
         self.authorize_proposal(principal, &old, Scope::Administer)?;
         let admin_keys = match &old.change {
-            ConfigurationChange::SignerTrust { config } => self.signer_trust_admin_keys(config)?,
+            ConfigurationChange::AdminRoster { roster } => self.admin_roster_signers(roster)?,
             // Signers check enrollments, policies and destinations against
-            // their own administrators, so theirs count too; the authority's
-            // quorum is still counted over its own keys alone.
+            // the roster they will hold too, so a scheduled roster's
+            // administrators count; the quorum in force is still counted
+            // over the roster in force alone.
             ConfigurationChange::Asset { .. } | ConfigurationChange::Enrollment { .. } | ConfigurationChange::Policy { .. } | ConfigurationChange::Destination { .. } => {
                 self.enrollment_signers()?
             }
-            _ => self.coordinator.authority().config().admin_keys.clone(),
+            _ => self.coordinator.authority().admin_roster()?.admin_keys,
         };
         if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &admin_keys) != 1 {
             return Err(OicError::invalid_signature("not a valid administrator signature over this proposal"));
@@ -729,6 +734,19 @@ impl<S: AuthorityStore> Api<S> {
         Ok(())
     }
 
+    /// Put in force every scheduled admin roster proposal whose delay has
+    /// passed, without an access check, as [`Self::activate_due_signer_trust`]
+    /// does for signer trust: call it before handing rosters to signers.
+    pub fn activate_due_admin_roster(&self) -> OicResult<()> {
+        let now = self.clock.now();
+        for p in self.admin_roster_proposal_records()? {
+            if matches!(p.state, ProposalState::Scheduled { activates_at } if activates_at <= now) {
+                self.advance(p)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move a proposal forward as far as it can go now and persist each step.
     ///
     /// Holds [`GOVERNANCE_WRITES`] throughout: a policy or destination is
@@ -747,15 +765,17 @@ impl<S: AuthorityStore> Api<S> {
     /// read `proposal` under it.
     fn advance_locked(&self, proposal: ConfigurationProposal) -> OicResult<ConfigurationProposal> {
         let authority = self.coordinator.authority();
-        let config = authority.config();
         let now = self.clock.now();
         let next = match &proposal.state {
             ProposalState::PendingApprovals => {
-                // Signer trust: the signers' own governance, quorum and delay.
-                if let ConfigurationChange::SignerTrust { config } = &proposal.change {
-                    return self.advance_signer_trust(proposal.clone(), config, now);
+                // Signer trust: the signers' delay. Roster: both quorums.
+                match &proposal.change {
+                    ConfigurationChange::SignerTrust { config } => return self.advance_signer_trust(proposal.clone(), config, now),
+                    ConfigurationChange::AdminRoster { roster } => return self.advance_admin_roster(proposal.clone(), roster, now),
+                    _ => {}
                 }
-                if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &config.admin_keys) < usize::from(config.admin_quorum) {
+                let roster = authority.admin_roster()?;
+                if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(roster.admin_quorum) {
                     return Ok(proposal);
                 }
                 // Signers verify policies and destinations against their own
@@ -797,7 +817,7 @@ impl<S: AuthorityStore> Api<S> {
                         signed.administrative_signatures = proposal.signatures.clone();
                         // A storage error is returned, never taken as
                         // a met quorum.
-                        match self.store.check_signer_quorums_for(&signed) {
+                        match self.check_signer_quorums_for(&signed) {
                             Ok(_) => false,
                             Err(e) if e.code == ErrorCode::InvalidSignature => true,
                             Err(e) => return Err(e),
@@ -842,10 +862,9 @@ impl<S: AuthorityStore> Api<S> {
                 }
                 // Persists the proposal itself, with the configuration.
                 ConfigurationChange::SignerTrust { .. } => return self.apply_signer_trust(proposal, now),
-                // Signer governance may have changed during the delay: the
-                // signers verify a destination against the governance they hold.
-                ConfigurationChange::Destination { .. } if !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)? => {
-                    ProposalState::Rejected { reason: "the signer governance in force no longer carries a quorum of this destination's signatures".into() }
+                ConfigurationChange::AdminRoster { roster } => {
+                    let roster = oic_signer::AdminRoster::clone(roster);
+                    return self.activate_admin_roster(proposal, &roster, now);
                 }
                 _ => self.apply(&proposal, now)?,
             },
@@ -897,6 +916,7 @@ impl<S: AuthorityStore> Api<S> {
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
             ConfigurationChange::Enrollment { .. } => return Err(OicError::internal("enrollment re-signings are put in force by activate_enrollment")),
             ConfigurationChange::SignerTrust { .. } => return Err(OicError::internal("signer trust proposals are put in force by apply_signer_trust")),
+            ConfigurationChange::AdminRoster { .. } => return Err(OicError::internal("admin roster proposals are put in force by the authority")),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already
@@ -1026,6 +1046,6 @@ impl<S: AuthorityStore> Api<S> {
 }
 
 /// Errors that mean a quorum-signed change can never apply as proposed.
-fn is_final(e: &OicError) -> bool {
+pub(crate) fn is_final(e: &OicError) -> bool {
     matches!(e.code, ErrorCode::StalePolicy | ErrorCode::InvalidSignature | ErrorCode::ScopeMismatch | ErrorCode::InvalidRequest | ErrorCode::PolicyDenied)
 }

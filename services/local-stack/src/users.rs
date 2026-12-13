@@ -123,9 +123,18 @@ pub(crate) struct LocalUsers {
     /// backup and an escrow completion) cannot interleave validator by
     /// validator and leave them at different user points.
     lifecycle: Mutex<()>,
+    /// The API this registry serves, set once by [`LocalUsers::bind`]
+    /// after the stack builds it; weak, as the API holds this registry.
+    api: std::sync::OnceLock<std::sync::Weak<oic_service_api::Api<oic_authorization_state::FileAuthorityStore>>>,
 }
 
 impl LocalUsers {
+    /// Bind the API whose admin roster checks each enrollment this
+    /// registry signs. Call once, right after the API is built.
+    pub(crate) fn bind(&self, api: &Arc<oic_service_api::Api<oic_authorization_state::FileAuthorityStore>>) {
+        let _ = self.api.set(Arc::downgrade(api));
+    }
+
     /// Introduce the validators to each other and load every registered
     /// user key into its signer (after `Signer::load_key`).
     pub(crate) fn open(
@@ -158,6 +167,7 @@ impl LocalUsers {
             enrollment: Mutex::new(enrollment),
             admins: crate::dev_admin::DevelopmentAdminKeys::load(state, p)?,
             lifecycle: Mutex::new(()),
+            api: std::sync::OnceLock::new(),
         }))
     }
 
@@ -176,8 +186,8 @@ impl LocalUsers {
     /// earlier call finishes the file write and the signer hand-off.
     /// `Conflict` when an asset proposal moved it at the same moment; repeat
     /// the call. `InvalidSignature`, with nothing stored, when the
-    /// development admins do not make up the quorum of the signer governance
-    /// in force or scheduled.
+    /// development admins do not make up the quorum of the admin roster in
+    /// force or a scheduled one.
     fn enroll(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<(MaterialEnrollment, Option<UnixSeconds>)> {
         let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
         self.catch_up(&mut current)?;
@@ -188,23 +198,28 @@ impl LocalUsers {
             return Ok((current.clone(), pending));
         };
         // The checked write refuses, before anything is stored, an
-        // enrollment the signer quorums in force or scheduled lack.
-        self.store.advance_signed_material_enrollment(&next)?;
+        // enrollment the roster in force or a scheduled one lacks.
+        self.api()?.advance_signed_material_enrollment(&next)?;
         let pending = self.hand_off(&next)?;
         *current = next.clone();
         Ok((next, pending))
     }
 
     /// `InvalidSignature` when the development admins could not sign the
-    /// enrollment that adds `keys` and `wallets` with the signer quorums in
-    /// force or scheduled; stores nothing.
+    /// enrollment that adds `keys` and `wallets` with the quorums of the
+    /// admin roster in force and of a scheduled one; stores nothing.
     fn check_enrollable(&self, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<()> {
         let mut current = self.enrollment.lock().map_err(|_| OicError::internal("material enrollment lock poisoned"))?;
         self.catch_up(&mut current)?;
         match self.signed_next(&current, keys, wallets)? {
-            Some(next) => self.store.check_signer_quorums(&next),
+            Some(next) => self.api()?.check_signer_quorums(&next),
             None => Ok(()),
         }
+    }
+
+    /// The API this registry is bound to.
+    fn api(&self) -> OicResult<Arc<oic_service_api::Api<oic_authorization_state::FileAuthorityStore>>> {
+        self.api.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| OicError::internal("super wallet users are not bound to the API"))
     }
 
     /// Move `current` up to the API store's enrollment when that is newer.
@@ -218,8 +233,8 @@ impl LocalUsers {
     }
 
     /// `current` with `keys` and `wallets` added, one epoch higher and
-    /// signed by every development admin (the signers count those in their
-    /// governance); `None` when `current` holds them all.
+    /// signed by every development admin (the signers count those on the
+    /// roster they hold); `None` when `current` holds them all.
     fn signed_next(&self, current: &MaterialEnrollment, keys: &[KeyDescriptor], wallets: &[ChainWallet]) -> OicResult<Option<MaterialEnrollment>> {
         let mut next = current.clone();
         for k in keys {
