@@ -20,7 +20,13 @@
 //!   detection, `verify_signature_share`) and returns
 //!   `ErrorCode::MisbehavingParticipant` with `OicError::culprits` naming
 //!   every participant whose share fails, and no signature. User-share
-//!   sessions do the same against their ad-hoc package.
+//!   sessions do the same against their ad-hoc package. A provider with an
+//!   identity key (`set_identity_key`) releases each share wrapped in the
+//!   sender's Ed25519 signature over the session, key, epoch, sender and
+//!   share hash ([`signed_share`]), and its `aggregate` accepts only signed
+//!   shares from validators, so a culprit is a proven sender and a relayer
+//!   cannot frame anyone. The user party has no identity key; its share is
+//!   plain.
 //! * **Message binding:** before producing a share a participant checks that
 //!   the coordinator's `SigningPackage` signs exactly the authorized session
 //!   payload, contains exactly the session's participant set, and carries this

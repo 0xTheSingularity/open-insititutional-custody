@@ -158,13 +158,16 @@
 
 mod finalized;
 mod generation;
+mod trust;
 mod verify;
 
 pub use finalized::*;
 pub use generation::*;
+pub use trust::*;
 
 use ed25519_dalek::VerifyingKey;
-use oic_adapter_api::{ChainAdapter, ChainProfile};
+use oic_adapter_api::ChainAdapter;
+use oic_authorization_state::{ChangeDirection, ConfigDiff};
 use oic_approval_verifier::ApproverCredential;
 use oic_canonical_encoding::{domain_hash, sha256};
 use oic_crypto_provider::{
@@ -218,18 +221,19 @@ fn floor_at_most(ledger: &dyn OneTimeStateLedger, key: &KeyId, value: u64, sessi
 /// refuse any different hash at the same epoch afterwards. The ledger floor
 /// only rises, so each of four floors pins 63 bits of the hash exactly: a
 /// floor equals `v` when allocation at `v` succeeds and at `v - 1` fails.
-fn bind_epoch_hash(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, generation: Epoch, epoch: Epoch, hash: &Hash32) -> OicResult<()> {
+fn bind_epoch_hash(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, generation: Epoch, label: &str, epoch: Epoch, hash: &Hash32) -> OicResult<()> {
     let conflict = || {
         OicError::new(
             ErrorCode::RecoveryRequired,
-            format!("material enrollment epoch {epoch} was already accepted with a different manifest; a changed manifest needs a higher epoch"),
+            format!("{label} {epoch} was already accepted with a different content; a changed one needs a higher epoch"),
         )
     };
+    let slug = label.replace(' ', "-");
     for part in 0..4 {
-        let key = floor_key(participant, &format!("material enrollment epoch {} hash part {part}", epoch.0))?;
+        let key = floor_key(participant, &format!("{label} {} hash part {part}", epoch.0))?;
         let bytes: [u8; 8] = hash.0[part * 8..part * 8 + 8].try_into().map_err(|_| OicError::internal("hash part"))?;
         let value = (u64::from_be_bytes(bytes) >> 1) + 1;
-        let session = SigningSessionId::unchecked(format!("oic-floor-enrollment-hash-{}-{part}-generation-{}", epoch.0, generation.0));
+        let session = SigningSessionId::unchecked(format!("oic-floor-{slug}-hash-{}-{part}-generation-{}", epoch.0, generation.0));
         if floor_at_most(ledger, &key, value - 1, &session)? {
             // Floor below `value`: unclaimed (0) or another manifest's smaller part.
             if !floor_at_most(ledger, &key, 0, &session)? {
@@ -262,6 +266,32 @@ fn ratchet_floor(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, g
     }
     ledger.tombstone_generations_before(&key, Epoch(value))?;
     Ok(())
+}
+
+/// Floor names of the two ordered trust objects.
+const TRUST_EPOCH: &str = "signer trust epoch";
+const ENROLLMENT_EPOCH: &str = "material enrollment epoch";
+
+/// How `value` compares with the floor named `name`: `None` when no value
+/// was ever ratcheted, else `value.cmp(floor)`. Probes leave unconsumed
+/// records, like [`floor_at_most`].
+fn floor_vs(ledger: &dyn OneTimeStateLedger, participant: &ParticipantId, generation: Epoch, name: &str, value: u64) -> OicResult<Option<std::cmp::Ordering>> {
+    use std::cmp::Ordering;
+    let key = floor_key(participant, name)?;
+    let session = SigningSessionId::unchecked(format!("oic-floor-probe-{}-{value}-generation-{}", name.replace(' ', "-"), generation.0));
+    if !floor_at_most(ledger, &key, value, &session)? {
+        return Ok(Some(Ordering::Less));
+    }
+    if value > 0 && !floor_at_most(ledger, &key, value - 1, &session)? {
+        return Ok(Some(Ordering::Equal));
+    }
+    Ok(if floor_at_most(ledger, &key, 0, &session)? { None } else { Some(Ordering::Greater) })
+}
+
+/// A scheduled trust change and what was reported for it.
+struct PendingTrustChange {
+    change: TrustChange,
+    outcome: TrustChangeOutcome,
 }
 
 fn fence_key(participant: &ParticipantId) -> OicResult<KeyId> {
@@ -332,10 +362,11 @@ pub struct TrustRoots {
     pub admin_quorum: u8,
     /// Approver credentials grants are verified against (the D1 profile).
     pub approvers: Vec<ApproverCredential>,
-    /// adapter id -> accepted verifier build hashes (the signer's own adapter must be one of them)
-    pub accepted_verifier_builds: BTreeMap<AdapterId, Vec<Hash32>>,
-    /// Enrolled profiles; `envelope.chain_profile_hash` must match one.
-    pub chain_profiles: Vec<ChainProfile>,
+    /// The admin-quorum-signed verifier builds, chain profiles and
+    /// privilege-expansion delay in force. [`Signer::open`] verifies its
+    /// quorum and refuses one newer than the configuration this signer last
+    /// put in force; change it with [`Signer::propose_trust_change`].
+    pub trust_config: SignerTrustConfig,
     /// The institution's admin-quorum-signed enrollment of asset, wallet,
     /// vault, and key descriptor hashes. The envelope's `asset_hash`,
     /// `wallet_hash`, `vault_hash`, and `key_descriptor_hash` must each be in
@@ -345,7 +376,9 @@ pub struct TrustRoots {
     /// add a forged record. Its trust anchor is `admin_keys`, the same keys
     /// that sign destinations and policy: whoever can replace `admin_keys`
     /// can also sign a new enrollment. [`Signer::open`] verifies the quorum.
-    /// `None` fails closed.
+    /// `None` fails closed. A newer one reaches a running signer through
+    /// [`Signer::propose_trust_change`], which applies the
+    /// `trust_config` delay to an enrollment that adds records.
     pub enrolled_materials: Option<MaterialEnrollment>,
     /// Tolerated clock difference when checking receipt `issued_at` and
     /// finalized log timestamps.
@@ -385,6 +418,7 @@ fn check_roots(
     if roots.admin_quorum == 0 || roots.admin_keys.len() < usize::from(roots.admin_quorum) {
         return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
     }
+    verify_signer_trust_config(&roots.trust_config, institution_id, environment_id, &roots.admin_keys, roots.admin_quorum)?;
     if let Some(e) = &roots.enrolled_materials {
         if &e.institution_id != institution_id || &e.environment_id != environment_id {
             return Err(OicError::invalid_request("material enrollment belongs to another institution or environment"));
@@ -517,6 +551,14 @@ pub fn payload_session_id(envelope_session: &SigningSessionId, payload_index: u1
 pub enum SignerEvent {
     /// The instance opened under `generation`.
     Opened { generation: SignerGeneration },
+    /// A widening trust change passed its quorum check and waits until
+    /// `activates_at`; `widening` lists the diff paths that widen.
+    TrustChangeScheduled { kind: TrustChangeKind, epoch: Epoch, hash: Hash32, activates_at: UnixSeconds, widening: Vec<String> },
+    /// A trust change is in force from now on.
+    TrustChangeActivated { kind: TrustChangeKind, epoch: Epoch, hash: Hash32 },
+    /// A scheduled trust change was dropped: a newer proposal of the same
+    /// kind replaced it, or it no longer applies to the trust in force.
+    TrustChangeDiscarded { kind: TrustChangeKind, epoch: Epoch, hash: Hash32, reason: String },
     /// An envelope passed every check for `session`.
     EnvelopeVerified { envelope_body_hash: Hash32, session: SigningSessionId },
     /// An envelope failed a check; `code` is the stable error code.
@@ -606,8 +648,11 @@ impl OneTimeStateLedger for CapturingLedger<'_> {
 /// in `tests/evm_threshold.rs`.
 pub struct Signer {
     identity: SignerIdentity,
-    /// Replaced only by [`Signer::advance_material_enrollment`].
+    /// Replaced only by an activated trust change
+    /// ([`Signer::propose_trust_change`], [`Signer::activate_due_trust_changes`]).
     roots: RwLock<Arc<TrustRoots>>,
+    /// Widening trust changes waiting for their delay, one per kind.
+    pending_trust: Mutex<BTreeMap<TrustChangeKind, PendingTrustChange>>,
     adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
     provider: Arc<dyn CryptoProvider>,
     backend: BackendDescriptor,
@@ -655,21 +700,47 @@ impl Signer {
             }
         }
         ledger.tombstone_generations_before(&fence, generation)?;
+        let participant = &identity.participant_id;
+        // The trust configuration in force: an open may start the sequence
+        // or reload the configuration the signer last put in force, never
+        // skip ahead (that would bypass the widening delay).
+        let tc = &roots.trust_config;
+        match floor_vs(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch.0)? {
+            Some(std::cmp::Ordering::Greater) => {
+                return Err(OicError::new(
+                    ErrorCode::RecoveryRequired,
+                    format!(
+                        "signer trust configuration epoch {} is newer than the one this signer put in force; open with the configuration in force and propose this one with propose_trust_change",
+                        tc.config_epoch
+                    ),
+                ))
+            }
+            _ => ratchet_floor(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch.0)?,
+        }
+        bind_epoch_hash(ledger.as_ref(), participant, generation, TRUST_EPOCH, tc.config_epoch, &signer_trust_hash(tc)?)?;
         if let Some(e) = &roots.enrolled_materials {
+            // A newer enrollment at open skips the delay, so it is accepted
+            // only when the trust in force sets none.
+            if tc.privilege_expansion_delay_seconds > 0
+                && floor_vs(ledger.as_ref(), participant, generation, ENROLLMENT_EPOCH, e.enrollment_epoch.0)? == Some(std::cmp::Ordering::Greater)
+            {
+                return Err(OicError::new(
+                    ErrorCode::RecoveryRequired,
+                    format!(
+                        "material enrollment epoch {} is newer than the one this signer put in force and a privilege-expansion delay is set; open with the enrollment in force and propose this one with propose_trust_change",
+                        e.enrollment_epoch
+                    ),
+                ));
+            }
             // An older, still validly signed enrollment would re-enroll records a newer one revoked.
-            ratchet_floor(ledger.as_ref(), &identity.participant_id, generation, "material enrollment epoch", e.enrollment_epoch.0)?;
-            bind_epoch_hash(
-                ledger.as_ref(),
-                &identity.participant_id,
-                generation,
-                e.enrollment_epoch,
-                &oic_policy_kernel::material_enrollment_hash(e)?,
-            )?;
+            ratchet_floor(ledger.as_ref(), participant, generation, ENROLLMENT_EPOCH, e.enrollment_epoch.0)?;
+            bind_epoch_hash(ledger.as_ref(), participant, generation, ENROLLMENT_EPOCH, e.enrollment_epoch, &oic_policy_kernel::material_enrollment_hash(e)?)?;
         }
         generation_store.store(generation)?;
         Ok(Signer {
             identity,
             roots: RwLock::new(Arc::new(roots)),
+            pending_trust: Mutex::new(BTreeMap::new()),
             adapters,
             provider,
             backend,
@@ -747,47 +818,178 @@ impl Signer {
         &self.identity
     }
 
-    /// The trust roots in force (as opened, with the latest material
-    /// enrollment from [`Signer::advance_material_enrollment`]).
+    /// The trust roots in force (as opened, with every activated trust
+    /// change applied).
     pub(crate) fn roots(&self) -> Arc<TrustRoots> {
         self.roots.read().clone()
     }
 
-    /// Replace the material enrollment with a newer one the administrative
-    /// quorum signed, without reopening the signer.
+    /// The signer trust configuration in force. Store it where the next
+    /// [`Signer::open`] reads its [`TrustRoots`]: an open with an older one
+    /// is refused, and so is one with a newer one this signer has not put in
+    /// force.
+    pub fn trust_config(&self) -> SignerTrustConfig {
+        self.roots.read().trust_config.clone()
+    }
+
+    /// The material enrollment in force, if the signer has one. Store it
+    /// with [`Signer::trust_config`].
+    pub fn material_enrollment(&self) -> Option<MaterialEnrollment> {
+        self.roots.read().enrolled_materials.clone()
+    }
+
+    /// Widening trust changes waiting for their delay.
+    pub fn scheduled_trust_changes(&self) -> Vec<TrustChangeOutcome> {
+        self.pending_trust.lock().values().map(|p| p.outcome.clone()).collect()
+    }
+
+    /// Propose a newer admin-signed [`SignerTrustConfig`] or
+    /// [`MaterialEnrollment`] to this running signer (RFC 0001 §4.2).
     ///
-    /// How to use: after the admins enroll another key descriptor or wallet
-    /// (for example a super wallet user key and its wallet), sign an
-    /// enrollment with a higher `enrollment_epoch` and call this on every
-    /// signer; also keep it where the next [`Signer::open`] reads its
-    /// [`TrustRoots`], because a restart with the older one is refused. The
-    /// checks are those of `open`: the quorum signatures verify under
-    /// `admin_keys`, the enrollment names this institution and environment,
-    /// its epoch is raised as a rollback-protected floor in the one-time
-    /// ledger and its hash is bound to that epoch. Sessions already verified
-    /// keep running. Repeating the enrollment in force is a no-op. Refuses
-    /// an epoch that is not newer than the one in force (`Conflict`) and a
-    /// signer opened without a material enrollment (`InvalidRequest`).
+    /// The signer checks the administrative quorum under its own
+    /// `admin_keys`, the institution and environment, and the order: a
+    /// trust configuration must be exactly one epoch above the one in force
+    /// and name its hash as `previous_config_hash` (`Conflict` otherwise),
+    /// an enrollment must have a higher epoch (`Conflict`). It then diffs
+    /// the change against the object in force. A narrowing change applies
+    /// at once. A widening one is scheduled for the in-force configuration's
+    /// `privilege_expansion_delay_seconds` after `now` and applied by
+    /// [`Signer::activate_due_trust_changes`]; with no delay it applies at
+    /// once. A new proposal of the same kind replaces a scheduled one, and
+    /// repeating the scheduled one keeps its activation time. Repeating the
+    /// object in force is a no-op reported as active.
     ///
-    /// Verify: `cargo test -p oic-signer advance_material_enrollment`
-    pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<()> {
+    /// `now` is the signer host's clock, never a time a peer or coordinator
+    /// supplies. Scheduled changes live in memory: after a restart, propose
+    /// them again and the delay starts over. Activation raises a
+    /// rollback-protected floor for the epoch in the one-time ledger and
+    /// binds the hash to it, so an older or different object at that epoch
+    /// is refused later. Sessions already verified keep running.
+    ///
+    /// Verify: `cargo test -p oic-signer --test trust_changes`
+    pub fn propose_trust_change(&self, change: TrustChange, now: UnixSeconds) -> OicResult<TrustChangeOutcome> {
         let mut roots = self.roots.write();
-        let current = roots.enrolled_materials.as_ref().ok_or_else(|| OicError::invalid_request("this signer was opened without a material enrollment"))?;
-        if *current == enrollment {
-            return Ok(());
+        let hash = change.hash()?;
+        let kind = change.kind();
+        let in_force = match &change {
+            TrustChange::SignerTrust(c) => *c == roots.trust_config,
+            TrustChange::MaterialEnrollment(e) => roots.enrolled_materials.as_ref() == Some(e),
+        };
+        if in_force {
+            return Ok(TrustChangeOutcome { kind, epoch: change.epoch(), hash, diff: ConfigDiff::from_entries(vec![]), state: TrustChangeState::Active { at: now } });
         }
-        if enrollment.enrollment_epoch <= current.enrollment_epoch {
-            return Err(OicError::new(
-                ErrorCode::Conflict,
-                format!("material enrollment epoch {} is not newer than the epoch {} in force", enrollment.enrollment_epoch, current.enrollment_epoch),
-            ));
+        let (next, diff) = self.check_trust_change(&roots, &change)?;
+        let mut pending = self.pending_trust.lock();
+        if let Some(p) = pending.get(&kind) {
+            if p.outcome.hash == hash {
+                return Ok(p.outcome.clone());
+            }
         }
-        let mut next = TrustRoots::clone(&roots);
-        next.enrolled_materials = Some(enrollment.clone());
+        let mut events = Vec::new();
+        if let Some(old) = pending.remove(&kind) {
+            events.push(SignerEvent::TrustChangeDiscarded {
+                kind,
+                epoch: old.outcome.epoch,
+                hash: old.outcome.hash,
+                reason: format!("replaced by the proposal of epoch {}", change.epoch()),
+            });
+        }
+        let delay = roots.trust_config.privilege_expansion_delay_seconds;
+        let outcome = if diff.direction == ChangeDirection::Widening && delay > 0 {
+            let activates_at = UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?);
+            let outcome = TrustChangeOutcome { kind, epoch: change.epoch(), hash, diff, state: TrustChangeState::Scheduled { activates_at } };
+            events.push(SignerEvent::TrustChangeScheduled {
+                kind,
+                epoch: change.epoch(),
+                hash,
+                activates_at,
+                widening: outcome.diff.entries.iter().filter(|e| e.widens).map(|e| e.path.clone()).collect(),
+            });
+            pending.insert(kind, PendingTrustChange { change, outcome: outcome.clone() });
+            outcome
+        } else {
+            self.put_in_force(&mut roots, &change, next)?;
+            events.push(SignerEvent::TrustChangeActivated { kind, epoch: change.epoch(), hash });
+            TrustChangeOutcome { kind, epoch: change.epoch(), hash, diff, state: TrustChangeState::Active { at: now } }
+        };
+        drop(pending);
+        drop(roots);
+        self.emit(events);
+        Ok(outcome)
+    }
+
+    /// Apply every scheduled trust change whose `activates_at` is at or
+    /// before `now` (the signer host's clock) and return them. A scheduled
+    /// change that no longer applies to the trust in force (for example a
+    /// newer enrollment went in force first) is discarded with a
+    /// `TrustChangeDiscarded` event instead.
+    pub fn activate_due_trust_changes(&self, now: UnixSeconds) -> OicResult<Vec<TrustChangeOutcome>> {
+        let mut roots = self.roots.write();
+        let mut pending = self.pending_trust.lock();
+        let due: Vec<TrustChangeKind> =
+            pending.iter().filter(|(_, p)| matches!(p.outcome.state, TrustChangeState::Scheduled { activates_at } if activates_at <= now)).map(|(k, _)| *k).collect();
+        let mut events = Vec::new();
+        let mut activated = Vec::new();
+        for kind in due {
+            let Some(p) = pending.remove(&kind) else { continue };
+            let (epoch, hash) = (p.outcome.epoch, p.outcome.hash);
+            match self.check_trust_change(&roots, &p.change) {
+                Ok((next, _)) => {
+                    self.put_in_force(&mut roots, &p.change, next)?;
+                    events.push(SignerEvent::TrustChangeActivated { kind, epoch, hash });
+                    activated.push(TrustChangeOutcome { state: TrustChangeState::Active { at: now }, ..p.outcome });
+                }
+                Err(e) => events.push(SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: e.detail }),
+            }
+        }
+        drop(pending);
+        drop(roots);
+        self.emit(events);
+        Ok(activated)
+    }
+
+    /// Validate `change` against `roots` and return the roots it would
+    /// produce and its diff against the object in force.
+    fn check_trust_change(&self, roots: &TrustRoots, change: &TrustChange) -> OicResult<(TrustRoots, ConfigDiff)> {
+        let mut next = TrustRoots::clone(roots);
+        let diff = match change {
+            TrustChange::SignerTrust(c) => {
+                let current = &roots.trust_config;
+                if c.config_epoch.0 != current.config_epoch.0.saturating_add(1) || c.previous_config_hash != Some(signer_trust_hash(current)?) {
+                    return Err(OicError::new(
+                        ErrorCode::Conflict,
+                        format!("signer trust configuration epoch {} does not follow the configuration {} in force", c.config_epoch, current.config_epoch),
+                    ));
+                }
+                next.trust_config = c.clone();
+                signer_trust_diff(Some(current), c)
+            }
+            TrustChange::MaterialEnrollment(e) => {
+                let current =
+                    roots.enrolled_materials.as_ref().ok_or_else(|| OicError::invalid_request("this signer was opened without a material enrollment"))?;
+                if e.enrollment_epoch <= current.enrollment_epoch {
+                    return Err(OicError::new(
+                        ErrorCode::Conflict,
+                        format!("material enrollment epoch {} is not newer than the epoch {} in force", e.enrollment_epoch, current.enrollment_epoch),
+                    ));
+                }
+                next.enrolled_materials = Some(e.clone());
+                oic_authorization_state::material_enrollment_diff(current, e)
+            }
+        };
         check_roots(&self.identity.institution_id, &self.identity.environment_id, &next, &self.adapters)?;
+        Ok((next, diff))
+    }
+
+    /// Ratchet the change's epoch floor, bind its hash, and swap the roots.
+    fn put_in_force(&self, roots: &mut Arc<TrustRoots>, change: &TrustChange, next: TrustRoots) -> OicResult<()> {
+        let label = match change.kind() {
+            TrustChangeKind::SignerTrust => TRUST_EPOCH,
+            TrustChangeKind::MaterialEnrollment => ENROLLMENT_EPOCH,
+        };
         let participant = &self.identity.participant_id;
-        ratchet_floor(self.ledger.as_ref(), participant, self.generation, "material enrollment epoch", enrollment.enrollment_epoch.0)?;
-        bind_epoch_hash(self.ledger.as_ref(), participant, self.generation, enrollment.enrollment_epoch, &oic_policy_kernel::material_enrollment_hash(&enrollment)?)?;
+        ratchet_floor(self.ledger.as_ref(), participant, self.generation, label, change.epoch().0)?;
+        bind_epoch_hash(self.ledger.as_ref(), participant, self.generation, label, change.epoch(), &change.hash()?)?;
         *roots = Arc::new(next);
         Ok(())
     }

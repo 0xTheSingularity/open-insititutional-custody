@@ -545,6 +545,17 @@ impl SignerCore {
         if matches!(session.outcome, Some(SessionResult::Aborted)) {
             return Ok(());
         }
+        // At the signed deadline, name the peers this core never heard from:
+        // a finding about silence (weaker than misbehaviour), read from the
+        // session the issuance deadline of the signed envelope bounds. Only
+        // for a session that never prepared; the user party is local to the
+        // coordinator and is not a peer of this core.
+        let silent = if reason == "deadline" && session.outcome.is_none() && session.package.is_none() && !session.buffered_package {
+            self.silent_peers(session)
+        } else {
+            Vec::new()
+        };
+        let detail = if silent.is_empty() { format!("reason={reason}") } else { format!("reason={reason} silent={silent:?}") };
         session.outcome = Some(SessionResult::Aborted);
         *aborted += 1;
         self.config
@@ -554,10 +565,21 @@ impl SignerCore {
                 "signer.session_aborted",
                 BTreeMap::from([("envelope".into(), session.envelope_hash), ("session".into(), sha256(id.as_str().as_bytes()))]),
                 session.policy_epoch,
-                &format!("reason={reason}"),
+                &detail,
             )
             .map(|_| ())
             .map_err(|_| rejected(ErrorCode::RecoveryRequired))
+    }
+
+    /// The session's other validators this core received no message from.
+    fn silent_peers(&self, session: &NetworkSession) -> Vec<String> {
+        let me = &self.signer.identity().participant_id;
+        session
+            .participants
+            .iter()
+            .filter(|p| *p != me && !is_user_participant(p) && !session.received.keys().any(|(from, _)| from == *p))
+            .map(|p| p.as_str().to_string())
+            .collect()
     }
 
     fn journal(&self, action: &str, commitments: BTreeMap<String, Hash32>, epoch: Epoch) -> OicResult<()> {

@@ -444,7 +444,13 @@ impl Executor {
         }
         check_evidence_scope(profile, &p.evidence, Some(now))?;
         let context = VerifyContext { profile, wallet: &p.wallet, key: &p.key, asset: &p.asset, destination: &p.destination, evidence: &p.evidence };
-        let verified = adapter.verify_candidate(&p.candidate, &AuthorizationTarget::Intent(&p.intent), &context)?;
+        // Bytes that decode to a cancellation are verified only as one.
+        let target = if adapter.decode_candidate(&p.candidate, &context)?.is_cancellation() {
+            AuthorizationTarget::Cancellation(&p.intent)
+        } else {
+            AuthorizationTarget::Intent(&p.intent)
+        };
+        let verified = adapter.verify_candidate(&p.candidate, &target, &context)?;
         if decoded_operation_hash(&verified.decoded)? != verified.decoded_operation_hash
             || verified.signing_payloads != p.candidate.signing_payloads
         {

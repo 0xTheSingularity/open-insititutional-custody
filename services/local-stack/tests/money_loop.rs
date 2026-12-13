@@ -1103,8 +1103,7 @@ fn device_verifier(install: &Installation, catalog: &Value, enrollment: &Materia
             verifying_key: install.key.verifying_key().into(),
             role: ApprovalRole::TreasuryApprover,
         }],
-        accepted_verifier_builds: serde_json::from_value(t["accepted_verifier_builds"].clone()).unwrap(),
-        chain_profiles: serde_json::from_value(t["chain_profiles"].clone()).unwrap(),
+        trust_config: serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap(),
         enrolled_materials: Some(enrollment.clone()),
         max_clock_skew_seconds: 30,
     };

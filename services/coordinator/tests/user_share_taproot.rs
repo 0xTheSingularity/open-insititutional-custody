@@ -159,7 +159,9 @@ fn user_chain(world: &World, utxos: &[u64]) -> UserChain {
     let display = script_to_address(&dest, AddressNetwork::Regtest).unwrap();
     let destination = world.sign_destination(destination(&profile, "dest-btc", dest, display));
     let mut roots = world.trust_roots(vec![profile.clone()]);
-    roots.accepted_verifier_builds.insert(profile.adapter_id.clone(), vec![adapter.manifest().verifier_build_hash]);
+    world.resign_trust(&mut roots, |t| {
+        t.accepted_verifier_builds.insert(profile.adapter_id.clone(), [adapter.manifest().verifier_build_hash].into());
+    });
     roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
     let mut chain = Chain { profile, adapter, source: Arc::new(BitcoinSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes: vec![] };
     for p in &providers {

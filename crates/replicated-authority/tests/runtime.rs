@@ -6,11 +6,12 @@ mod common;
 use common::{Chain, Committee, Fixture, NOW};
 use commonware_cryptography::{Signer as _, certificate::Scheme as _, ed25519::PublicKey};
 use commonware_p2p::simulated;
-use commonware_runtime::{Clock as _, Metrics as _, Quota, Runner as _, Supervisor as _, deterministic, telemetry::metrics::count_running_tasks};
+use commonware_runtime::{Blob as _, Clock as _, Metrics as _, Quota, ReadOptions, Runner as _, Storage, Supervisor as _, WriteOptions, deterministic, telemetry::metrics::count_running_tasks};
 use commonware_utils::{NZU32, NZUsize, probability};
 use oic_replicated_authority::{
     Command, FinalizedFloor, Follower, FollowerConfig, ReplicatedState,
     runtime::{self, Networks, Running, RuntimeConfig},
+    sealed_storage::{self, SealedContext},
 };
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -37,7 +38,7 @@ fn follower_config(
         genesis_state: ReplicatedState::default(),
         minimum_floor: floor,
         local_now: oic_domain_types::UnixSeconds(context.current().duration_since(UNIX_EPOCH).unwrap().as_secs()),
-        storage_key: None,
+        storage_key: oic_at_rest::AtRestKey::from_bytes(KEY),
     }
 }
 
@@ -232,7 +233,84 @@ fn four_real_engines_halt_below_quorum_then_finalize_release_and_recover() {
         assert_eq!(recovered.state().hash().unwrap(), expected);
         recovered.verified_log().unwrap().authorize(&fixture.proof().envelope).unwrap();
         println!("durable reopen: real 3-signature certificate verified, issuance retained, all runtime descendants stopped");
+
+        // Class C at rest (RFC 0003 §8.1, audit 0003-12): no blob of any
+        // replica partition holds the intent id in clear, while the same
+        // blobs read through the sealed context do hold it.
+        let marker = fixture.built.package.intent.intent_id.as_str().as_bytes().to_vec();
+        let key = oic_at_rest::AtRestKey::from_bytes(KEY);
+        let epoch = committee.trust.epoch();
+        let contains = |files: &[Vec<u8>]| files.iter().any(|bytes| bytes.windows(marker.len()).any(|w| w == marker));
+        for index in 0..4 {
+            let mut raw = Vec::new();
+            let mut opened = Vec::new();
+            let admission = sealed_storage::admit(&context, &key, &format!("replica-{index}"), epoch).await.unwrap();
+            let sealed = SealedContext::new(context.child("inspect"), &admission);
+            for partition in partitions(&format!("replica-{index}"), epoch) {
+                raw.extend(blobs(&context, &partition).await);
+                if partition.contains("-blocks-") || partition.contains("-marshal-") {
+                    opened.extend(blobs(&sealed, &partition).await);
+                }
+            }
+            assert!(!contains(&raw), "replica-{index} stores the intent id in plaintext");
+            assert!(contains(&opened), "control: replica-{index}'s sealed block storage holds the intent");
+        }
+        println!("every replica partition is free of Class C plaintext; the sealed archives decrypt to the blocks");
+
+        // Opening that storage under another key, or D2 storage written in
+        // plaintext before its archives were sealed, is refused unchanged.
+        let other = oic_at_rest::AtRestKey::from_bytes([0x5b; 32]);
+        assert_eq!(sealed_storage::admit(&context, &other, "replica-2", epoch).await.unwrap_err().code, oic_domain_types::ErrorCode::RecoveryRequired);
+        let (blob, _) = context.open("legacy-blocks-values", b"0").await.unwrap();
+        blob.write_at(0, b"plaintext block".to_vec(), WriteOptions::SYNC).await.unwrap();
+        let refused = sealed_storage::admit(&context, &key, "legacy", epoch).await.unwrap_err();
+        assert_eq!(refused.code, oic_domain_types::ErrorCode::RecoveryRequired);
+        // Scan for the marker by name: `blobs` skips empty blobs, and an
+        // empty marker would be a write too.
+        assert!(
+            matches!(context.scan("legacy-at-rest").await, Err(commonware_runtime::Error::PartitionMissing(_))),
+            "a refused admission created its marker partition"
+        );
     });
+}
+
+const KEY: [u8; 32] = [0x5a; 32];
+
+/// Every storage partition one replica runtime writes under `prefix`.
+fn partitions(prefix: &str, epoch: commonware_consensus::types::Epoch) -> Vec<String> {
+    let mut names = vec![prefix.to_string(), format!("{prefix}-votes"), format!("{prefix}-equivocations"), format!("{prefix}-at-rest")];
+    for archive in ["blocks", "certificates"] {
+        for part in ["metadata", "table", "keys", "values", "ordinal"] {
+            names.push(format!("{prefix}-{archive}-{part}"));
+        }
+    }
+    names.push(format!("{prefix}-marshal-application-metadata"));
+    names.push(format!("{prefix}-marshal-cache-metadata"));
+    for cache in ["verified", "notarized", "certified", "notarizations", "finalizations"] {
+        for part in ["metadata", "key", "value"] {
+            names.push(format!("{prefix}-marshal-cache-cache-{epoch}-{cache}-{part}"));
+        }
+    }
+    names
+}
+
+/// The content of every non-empty blob in `partition`; none when the
+/// partition does not exist. Any other scan failure fails the test, so a
+/// partition that could not be read never passes a plaintext check.
+async fn blobs<S: Storage>(storage: &S, partition: &str) -> Vec<Vec<u8>> {
+    let names = match storage.scan(partition).await {
+        Ok(names) => names,
+        Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
+        Err(error) => panic!("scanning {partition}: {error}"),
+    };
+    let mut out = Vec::new();
+    for name in names {
+        let (blob, len) = storage.open(partition, &name).await.unwrap();
+        if len > 0 {
+            out.push(blob.read_at(0, len as usize, ReadOptions::default()).await.unwrap().coalesce().as_ref().to_vec());
+        }
+    }
+    out
 }
 
 /// N15 (RFC 0003 §6.3, §9; audit 0003-04): a D2 replica equivocates. The

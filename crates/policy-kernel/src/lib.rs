@@ -414,15 +414,19 @@ fn check_hard_denials(input: &PolicyInput) -> Vec<ReasonCode> {
     if &input.destination.destination_id != destination_id {
         r.push(ReasonCode::DestinationIdMismatch);
     }
-    if p.denied_destinations.iter().any(|d| d == destination_id || d == &input.destination.destination_id) {
+    // A cancellation pays no one (RFC 0001 §12.2): the deny-lists and
+    // screening that stop money reaching a destination do not stop the
+    // transaction that keeps it from moving.
+    let cancellation = decoded.is_cancellation();
+    if !cancellation && p.denied_destinations.iter().any(|d| d == destination_id || d == &input.destination.destination_id) {
         r.push(ReasonCode::DeniedDestination);
     }
-    if p.denied_assets.iter().any(|a| a == asset_id || a == &input.asset.asset_id) {
+    if !cancellation && p.denied_assets.iter().any(|a| a == asset_id || a == &input.asset.asset_id) {
         r.push(ReasonCode::DeniedAsset);
     }
     // Screening deny-list: chain-native bytes on the destination's network,
     // checked against both the registry record and the decoded recipient.
-    if let Some(screening) = p.screening_for(&input.intent.vault_id) {
+    if let Some(screening) = p.screening_for(&input.intent.vault_id).filter(|_| !cancellation) {
         let denied = |address: &Bytes| screening.denied_addresses.iter().any(|d| &d.network_id == network && &d.address == address);
         if denied(&input.destination.address) || denied(decoded.recipient()) {
             r.push(ReasonCode::ScreeningDeniedAddress);
@@ -463,6 +467,17 @@ fn check_hard_denials(input: &PolicyInput) -> Vec<ReasonCode> {
         r.push(ReasonCode::EvidenceTrustInsufficient);
     }
 
+    if decoded.max_native_fee() > input.intent.constraints.max_network_fee_base_units {
+        r.push(ReasonCode::FeeExceedsIntentConstraint);
+    }
+    // A cancellation moves nothing: it must not claim any outflow, and the
+    // transfer-matching checks below do not apply to it.
+    if cancellation {
+        if input.verified.claims.asset_outflows.iter().any(|o| !o.amount_base_units.is_zero()) {
+            r.push(ReasonCode::AmountMismatch);
+        }
+        return r;
+    }
     // The verified operation must be exactly the intent.
     if decoded.recipient() != &input.destination.address {
         r.push(ReasonCode::RecipientMismatch);
@@ -473,7 +488,10 @@ fn check_hard_denials(input: &PolicyInput) -> Vec<ReasonCode> {
     if decoded.asset() != &input.asset.asset {
         r.push(ReasonCode::AssetKindMismatch);
     }
-    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = decoded;
+    let DecodedOperation::DirectTransfer { native_value_base_units, .. } = decoded else {
+        r.push(ReasonCode::UnsupportedOperation);
+        return r;
+    };
     let native_ok = match decoded.asset() {
         AssetKind::Native => *native_value_base_units == decoded.amount(),
         AssetKind::Erc20 { .. } => native_value_base_units.is_zero(),
@@ -482,9 +500,6 @@ fn check_hard_denials(input: &PolicyInput) -> Vec<ReasonCode> {
     };
     if !native_ok {
         r.push(ReasonCode::NativeValueMismatch);
-    }
-    if decoded.max_native_fee() > input.intent.constraints.max_network_fee_base_units {
-        r.push(ReasonCode::FeeExceedsIntentConstraint);
     }
     r
 }
@@ -574,7 +589,9 @@ fn operation_native_fees(input: &PolicyInput) -> std::collections::BTreeMap<Netw
 fn check_rule(input: &PolicyInput, rule: &PolicyRule) -> Vec<ReasonCode> {
     let mut r = Vec::new();
     let (asset_id, amount, _, _) = intent_transfer(input.intent);
-    if amount > rule.max_amount_per_operation {
+    // A cancellation is held to the rule's fee, window and approval terms;
+    // it moves none of the intent's amount.
+    if amount > rule.max_amount_per_operation && !input.verified.decoded.is_cancellation() {
         r.push(ReasonCode::AmountExceedsRule);
     }
     if input.verified.decoded.max_native_fee() > rule.max_native_fee_per_operation {
@@ -643,10 +660,15 @@ fn check_grant(input: &PolicyInput, rule: &PolicyRule, g: &ApprovalGrantBody, co
         return Err(ReasonCode::GrantExpired);
     }
     let decoded = &input.verified.decoded;
+    // A cancellation is approved only by an exact grant over its own
+    // preview, in either approval mode: a bounded transfer template never
+    // covers it (RFC 0001 §9.4).
+    let exact_mode = intent.constraints.approval_mode == ApprovalMode::ExactCandidate || decoded.is_cancellation();
     let scope_ok = match (&g.scope, intent.constraints.approval_mode) {
-        (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, ApprovalMode::ExactCandidate) => {
+        (GrantScope::ExactCandidate { candidate_id, candidate_revision, preview_hash }, _) if exact_mode => {
             candidate_id == input.candidate_id && *candidate_revision == input.candidate_revision && *preview_hash == input.preview_hash
         }
+        (GrantScope::BoundedDirectTransfer { .. }, _) if decoded.is_cancellation() => false,
         (GrantScope::BoundedDirectTransfer { template: t }, ApprovalMode::BoundedDirectTransfer) => {
             t.chain_wallet_id == intent.chain_wallet_id
                 && &t.network_id == decoded.network_id()

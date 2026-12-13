@@ -1,0 +1,142 @@
+[
+  {
+    "name": "signer-trust-genesis",
+    "domain": "OIC/SIGNER_TRUST/v1",
+    "type": "SignerTrustConfig",
+    "encoded_type": "SignerTrustConfigUnsigned",
+    "producer": "oic_signer::signer_trust_hash",
+    "input": {
+      "accepted_verifier_builds": {
+        "evm": [
+          "767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a"
+        ],
+        "solana": [
+          "36a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d"
+        ]
+      },
+      "administrative_signatures": [
+        {
+          "credential_id": "admin-1",
+          "signature": {
+            "bytes": "0xc1ae25864b55e7ff4663f03971c29ffcc0cbc9d380b47f6caa60fb30978d290e62aafc5cea1c193c9c1eedca7942e14840682b8176a7a75693e38cc6a211760b",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-2",
+          "signature": {
+            "bytes": "0x47e66271abaa05859849e3d2423d598d6bcc43d0a1bcf47237838c369ac1810e397ec9f097a90e561558ee5b0d519e03b421de00ed3f9c57b30aa54d22c9230c",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-3",
+          "signature": {
+            "bytes": "0xda339cc7f4f80b3f956c1fedb6418a30da6c3ffff8029e2290919ef4b1abad248d5c0be3b178dbc6e8f107e3fbef74c63e0b3da1b35f456e9aeb7147aa1f280c",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "chain_profiles": [
+        {
+          "accepted_trust_levels": [
+            "development_simulator"
+          ],
+          "accepted_versions": [
+            "eip1559-type2"
+          ],
+          "adapter_id": "evm",
+          "chain_profile_id": "evm-sepolia-v1",
+          "display_name": "Sepolia",
+          "finality_commitment": "finalized",
+          "finality_depth": 2,
+          "max_evidence_age_seconds": 120,
+          "network_binding": "0xa368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f6861736858202525252525252525252525252525252525252525252525252525252525252525",
+          "network_id": "evm-11155111"
+        }
+      ],
+      "config_epoch": 1,
+      "environment_id": "dev",
+      "institution_id": "inst",
+      "previous_config_hash": null,
+      "privilege_expansion_delay_seconds": 0
+    },
+    "canonical_cbor_hex": "a76c636f6e6669675f65706f6368016e636861696e5f70726f66696c657381aa6a616461707465725f69646365766d6a6e6574776f726b5f69646c65766d2d31313135353131316c646973706c61795f6e616d65675365706f6c69616e66696e616c6974795f6465707468026f6e6574776f726b5f62696e64696e67584ba368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f686173685820252525252525252525252525252525252525252525252525252525252525252570636861696e5f70726f66696c655f69646e65766d2d7365706f6c69612d76317161636365707465645f76657273696f6e73816d656970313535392d74797065327366696e616c6974795f636f6d6d69746d656e746966696e616c697a65647561636365707465645f74727573745f6c6576656c738175646576656c6f706d656e745f73696d756c61746f7278186d61785f65766964656e63655f6167655f7365636f6e647318786e656e7669726f6e6d656e745f6964636465766e696e737469747574696f6e5f696464696e73747470726576696f75735f636f6e6669675f68617368f6781861636365707465645f76657269666965725f6275696c6473a26365766d815820767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a66736f6c616e6181582036a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d782170726976696c6567655f657870616e73696f6e5f64656c61795f7365636f6e647300",
+    "hash_hex": "c3b11839d95d9af0c37d483faacb0ca0c34bd1a348df609ebf1b13e8c21e55f8"
+  },
+  {
+    "name": "signer-trust-successor-widening",
+    "domain": "OIC/SIGNER_TRUST/v1",
+    "type": "SignerTrustConfig",
+    "encoded_type": "SignerTrustConfigUnsigned",
+    "producer": "oic_signer::signer_trust_hash",
+    "input": {
+      "accepted_verifier_builds": {
+        "evm": [
+          "767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a"
+        ],
+        "solana": [
+          "36a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d"
+        ]
+      },
+      "administrative_signatures": [
+        {
+          "credential_id": "admin-1",
+          "signature": {
+            "bytes": "0x5c13ff1d634ec2ae534c28bbc1188e9f95170468d5d453a27600667b311bf5985db104f1834a7d836c840d3ee40b0b2e7f3c0e65d1912f1e643ea797722b540b",
+            "scheme": "ed25519_pure"
+          }
+        },
+        {
+          "credential_id": "admin-2",
+          "signature": {
+            "bytes": "0x9ad6f8093efd596841014241d92f0eb282a5ec3e492b6e36806324ebb8623a371ca6b4c057fe5759955581b5564d566f6fde5ba2defa75d7663d0177e447e40e",
+            "scheme": "ed25519_pure"
+          }
+        }
+      ],
+      "chain_profiles": [
+        {
+          "accepted_trust_levels": [
+            "development_simulator"
+          ],
+          "accepted_versions": [
+            "eip1559-type2"
+          ],
+          "adapter_id": "evm",
+          "chain_profile_id": "evm-sepolia-v1",
+          "display_name": "Sepolia",
+          "finality_commitment": "finalized",
+          "finality_depth": 2,
+          "max_evidence_age_seconds": 120,
+          "network_binding": "0xa368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f6861736858202525252525252525252525252525252525252525252525252525252525252525",
+          "network_id": "evm-11155111"
+        },
+        {
+          "accepted_trust_levels": [
+            "development_simulator"
+          ],
+          "accepted_versions": [
+            "legacy",
+            "v0"
+          ],
+          "adapter_id": "solana",
+          "chain_profile_id": "solana-devnet-v1",
+          "display_name": "Solana devnet",
+          "finality_commitment": "finalized",
+          "finality_depth": 32,
+          "max_evidence_age_seconds": 120,
+          "network_binding": "0x6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e",
+          "network_id": "solana-devnet"
+        }
+      ],
+      "config_epoch": 2,
+      "environment_id": "dev",
+      "institution_id": "inst",
+      "previous_config_hash": "c3b11839d95d9af0c37d483faacb0ca0c34bd1a348df609ebf1b13e8c21e55f8",
+      "privilege_expansion_delay_seconds": 86400
+    },
+    "canonical_cbor_hex": "a76c636f6e6669675f65706f6368026e636861696e5f70726f66696c657382aa6a616461707465725f69646365766d6a6e6574776f726b5f69646c65766d2d31313135353131316c646973706c61795f6e616d65675365706f6c69616e66696e616c6974795f6465707468026f6e6574776f726b5f62696e64696e67584ba368636861696e5f69641a00aa36a7696665655f6d6f64656c624c316c67656e657369735f686173685820252525252525252525252525252525252525252525252525252525252525252570636861696e5f70726f66696c655f69646e65766d2d7365706f6c69612d76317161636365707465645f76657273696f6e73816d656970313535392d74797065327366696e616c6974795f636f6d6d69746d656e746966696e616c697a65647561636365707465645f74727573745f6c6576656c738175646576656c6f706d656e745f73696d756c61746f7278186d61785f65766964656e63655f6167655f7365636f6e64731878aa6a616461707465725f696466736f6c616e616a6e6574776f726b5f69646d736f6c616e612d6465766e65746c646973706c61795f6e616d656d536f6c616e61206465766e65746e66696e616c6974795f646570746818206f6e6574776f726b5f62696e64696e6758206e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e70636861696e5f70726f66696c655f696470736f6c616e612d6465766e65742d76317161636365707465645f76657273696f6e7382666c65676163796276307366696e616c6974795f636f6d6d69746d656e746966696e616c697a65647561636365707465645f74727573745f6c6576656c738175646576656c6f706d656e745f73696d756c61746f7278186d61785f65766964656e63655f6167655f7365636f6e647318786e656e7669726f6e6d656e745f6964636465766e696e737469747574696f6e5f696464696e73747470726576696f75735f636f6e6669675f686173685820c3b11839d95d9af0c37d483faacb0ca0c34bd1a348df609ebf1b13e8c21e55f8781861636365707465645f76657269666965725f6275696c6473a26365766d815820767baea125c9a39e35654216ef7eb0cc9020f1fb305e6af453e7860060dc1b0a66736f6c616e6181582036a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d782170726976696c6567655f657870616e73696f6e5f64656c61795f7365636f6e64731a00015180",
+    "hash_hex": "dc88f4f97a525a40929a3c0fd7e0df16525aa19805d2f09b06b252f2fd65db3a"
+  }
+]

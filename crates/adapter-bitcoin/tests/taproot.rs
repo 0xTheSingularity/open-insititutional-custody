@@ -46,7 +46,7 @@ fn p2tr_spend_matches_rust_bitcoin_and_passes_consensus_script_verification() {
     let c = fx.build();
     let v = fx.verify(&c).unwrap();
     assert!(c.signing_payloads.iter().all(|p| p.scheme_id == SCHEME_TAPROOT && p.native_signing_context == SIGNING_CONTEXT_P2TR));
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     let detail: BitcoinNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     assert_eq!(detail.sighash_type, "SIGHASH_DEFAULT");
     assert!(detail.descriptor.starts_with("rawtr("));

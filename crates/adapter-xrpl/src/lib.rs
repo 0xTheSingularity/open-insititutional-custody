@@ -519,6 +519,9 @@ impl ChainAdapter for XrplAdapter {
             AuthorizationTarget::Template(_) => {
                 return Err(OicError::unsupported("bounded templates are not defined for XRPL; approve the exact candidate"))
             }
+            AuthorizationTarget::Cancellation(_) => {
+                return Err(OicError::unsupported("XRPL has no on-chain cancellation candidate"))
+            }
         };
         if intent.chain_profile_id != profile.chain_profile_id || candidate.intent_id != intent.intent_id {
             return Err(OicError::scope("candidate/intent/profile binding mismatch"));

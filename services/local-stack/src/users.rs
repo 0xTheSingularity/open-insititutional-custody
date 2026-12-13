@@ -198,8 +198,11 @@ impl LocalUsers {
             return Err(OicError::new(ErrorCode::Conflict, "the material enrollment moved while this one was signed; repeat the request"));
         }
         replace(&self.state.join(ENROLLMENT_FILE), &next)?;
+        // The install's trust sets no expansion delay, so each signer puts
+        // the wider enrollment in force at once.
+        let now = oic_authorization_state::Clock::now(&oic_authorization_state::SystemClock);
         for signer in &self.signers {
-            signer.advance_material_enrollment(next.clone())?;
+            signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(next.clone()), now)?;
         }
         *current = next.clone();
         Ok(next)

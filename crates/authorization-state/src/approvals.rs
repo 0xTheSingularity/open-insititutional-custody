@@ -181,8 +181,13 @@ pub(crate) fn approve(
     if state.freeze.blocking(&intent.vault_id).is_some() {
         return Err(OicError::new(ErrorCode::Frozen, "approval scope is frozen"));
     }
-    // Screening runs before approvals count; a failed check is final.
-    crate::checks::require_checks(state, policy, &intent.intent_id, &intent.vault_id)?;
+    // Screening runs before approvals count; a failed check is final. Once
+    // a candidate of the family may be signed, a later grant may approve a
+    // cancellation, which pays no one: screening is then left to the
+    // reservation, which still requires it for every candidate that moves
+    // an asset.
+    let issued = state.families.get(&registered.operation_family_id).is_some_and(|f| f.candidates.iter().any(|c| c.possibly_issued));
+    crate::checks::require_checks(state, policy, &intent.intent_id, &intent.vault_id, !issued)?;
     let credentials: Vec<_> = approvals.credentials.values().filter_map(|r| r.credential.clone()).collect();
     let sign_count = verify_grant_counter(&grant, &credentials, now)?;
     let record = &approvals.credentials[&body.approver_credential_id];
@@ -219,11 +224,13 @@ pub(crate) fn approve(
         }
     }
     let previous = approvals.grants.get(&intent.intent_id);
-    // RFC 0001 §3.4, §9.4: a replacement candidate needs fresh exact
-    // approval, so a credential's exact grant for a later revision of the
-    // intent's candidate takes the place of its grant for an earlier one.
-    // The earlier revision was already released or is abandoned; its own
-    // release now fails closed on the missing recorded grant.
+    // RFC 0001 §3.4, §9.4: a replacement or cancellation candidate needs
+    // fresh exact approval, so a credential's exact grant for a later
+    // revision of the intent's candidate takes the place of its grant for
+    // an earlier one. A bounded grant covers revision 1 onward, so an exact
+    // grant above revision 1 also takes its place (a cancellation is never
+    // covered by a template). The earlier candidate was already released or
+    // is abandoned; its own release now fails closed on the missing grant.
     let earlier = previous.and_then(|grants| grants.get(&body.approver_credential_id));
     if let Some(earlier) = earlier {
         let supersedes = match (&earlier.grant.body.scope, &body.scope) {
@@ -231,6 +238,7 @@ pub(crate) fn approve(
                 GrantScope::ExactCandidate { candidate_id: old_id, candidate_revision: old_rev, .. },
                 GrantScope::ExactCandidate { candidate_id, candidate_revision, .. },
             ) => candidate_revision > old_rev && candidate_id != old_id,
+            (GrantScope::BoundedDirectTransfer { .. }, GrantScope::ExactCandidate { candidate_revision, .. }) => *candidate_revision > 1,
             _ => false,
         };
         if !supersedes {

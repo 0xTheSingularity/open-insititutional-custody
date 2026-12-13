@@ -179,7 +179,11 @@ impl IndependentVerifier {
         // 6. Decode from bytes; compare to the registry destination.
         let registry_ctx = VerifyContext { profile, wallet, key, asset, destination, evidence };
         let decoded = adapter.decode_candidate(candidate, &registry_ctx)?;
-        let destination_matches_registry = destination.network_id == profile.network_id && decoded.recipient() == &destination.address;
+        // A cancellation pays no one, so there is no destination to match:
+        // it is verified against the cancellation target instead.
+        let cancellation = decoded.is_cancellation();
+        let destination_matches_registry =
+            cancellation || (destination.network_id == profile.network_id && decoded.recipient() == &destination.address);
 
         // 7. Full verification against the intent, from bytes.
         let shadow;
@@ -190,13 +194,16 @@ impl IndependentVerifier {
             &shadow
         };
         let verify_ctx = VerifyContext { destination: verify_dest, ..registry_ctx.clone() };
-        let verified = adapter.verify_candidate(candidate, &AuthorizationTarget::Intent(intent), &verify_ctx)?;
+        let target = if cancellation { AuthorizationTarget::Cancellation(intent) } else { AuthorizationTarget::Intent(intent) };
+        let verified = adapter.verify_candidate(candidate, &target, &verify_ctx)?;
         if verified.decoded != decoded {
             return Err(OicError::unverifiable("adapter decode and verify disagree about the candidate"));
         }
 
         // 8. Bounded template, verified to admit this candidate.
+        // A cancellation is always approved as an exact candidate.
         let template = match intent.constraints.approval_mode {
+            _ if cancellation => None,
             ApprovalMode::ExactCandidate => None,
             ApprovalMode::BoundedDirectTransfer => {
                 let t = BoundedTransferTemplate {
@@ -233,6 +240,12 @@ impl IndependentVerifier {
                 destination.destination_id,
                 destination.version,
                 format_profile_address(profile, destination.address.as_slice()).unwrap_or_else(|_| format!("0x{}", destination.address.to_hex())),
+            ));
+        }
+        if cancellation {
+            warnings.push(format!(
+                "CANCELLATION: moves no funds; spends up to {} in fees so this intent's pending transaction can never execute, if it lands first",
+                decoded.max_native_fee()
             ));
         }
         // Nonstandard assets need no warning here: both pinned adapters refuse
@@ -274,6 +287,7 @@ impl IndependentVerifier {
             wallet_address_display,
             operation_kind: match &decoded {
                 DecodedOperation::DirectTransfer { .. } => "direct_transfer".to_string(),
+                DecodedOperation::Cancellation { .. } => "cancellation".to_string(),
             },
             asset_identity: format_asset_identity(decoded.asset())?,
             asset_symbol_from_registry: asset.symbol.clone(),

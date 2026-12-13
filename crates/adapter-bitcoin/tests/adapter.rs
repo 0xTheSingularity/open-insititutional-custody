@@ -68,7 +68,7 @@ fn build_verify_sign_round_trip() {
         vec![NativeResource::BitcoinUtxo { network_id: fx.profile.network_id.clone(), txid: Bytes(outpoint_a().txid.to_vec()), vout: 0 }]
     );
     assert_eq!(v.verifier_build_hash, oic_canonical_encoding::sha256(VERIFIER_BUILD_ID.as_bytes()));
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     let d: BitcoinNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     assert_eq!(d.outputs.iter().map(|o| o.role.as_str()).collect::<Vec<_>>(), ["destination", "change"]);
     assert_eq!(d.inputs[0].value_sats, UTXO_A);
@@ -498,7 +498,7 @@ fn rate_rises_for_any_signatures(old_fee: u64, old: &Candidate, new_fee: u64, ne
 
 fn fee_and_vsize(fx: &Fx, c: &Candidate) -> (u64, u64) {
     let v = fx.verify(c).unwrap();
-    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded;
+    let DecodedOperation::DirectTransfer { native_detail, .. } = &v.decoded else { panic!("a transfer") };
     let d: BitcoinNativeDetail = oic_canonical_encoding::from_canonical_bytes(native_detail.as_slice()).unwrap();
     (d.fee_sats, d.max_vsize)
 }

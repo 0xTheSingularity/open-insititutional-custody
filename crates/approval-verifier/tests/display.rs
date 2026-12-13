@@ -396,3 +396,28 @@ fn card_rendering_is_fixed_width_ascii_and_sanitized() {
     let back: ApprovalDisplay = serde_json::from_str(&json).unwrap();
     assert_eq!(back, d);
 }
+
+/// RFC 0001 §12.2: an approver sees a same-nonce cancellation as what it
+/// is (no amount, paid to the wallet itself, a warning naming the replaced
+/// transfer's fate) and can grant it only exactly.
+#[test]
+fn evm_cancellation_display_and_exact_grant() {
+    let mut w = evm::world(evm::native_asset(), 1_250_000_000_000_000_000, ApprovalMode::ExactCandidate, None);
+    let mut ctx = w.build_ctx(&w.destination);
+    ctx.candidate_id = CandidateId::unchecked("cand-2");
+    ctx.candidate_revision = 2;
+    w.candidate = EvmAdapter.build_cancellation(&ctx, &w.candidate).unwrap();
+    let d = verifier().render(&w.inputs(), now()).unwrap();
+    let decoded = EvmAdapter.decode_candidate(&w.candidate, &w.vctx()).unwrap();
+    assert_eq!(d.operation_kind, "cancellation");
+    assert_eq!(d.amount_base_units, "0");
+    assert_eq!(d.recipient_address_display, eip55(&evm::sender()));
+    assert_eq!(d.max_native_fee_base_units, decoded.max_native_fee().to_string());
+    assert_eq!(d.template, None);
+    assert!(d.warnings.iter().any(|w| w.starts_with("CANCELLATION:")), "{:?}", d.warnings);
+    let g = approve(&w, &d, now()).unwrap();
+    assert_eq!(
+        g.body.scope,
+        GrantScope::ExactCandidate { candidate_id: CandidateId::unchecked("cand-2"), candidate_revision: 2, preview_hash: expected_preview(&w, &decoded) }
+    );
+}

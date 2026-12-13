@@ -91,6 +91,8 @@ pub struct Stack {
     /// Asset hashes in the material enrollment the signers loaded at open.
     /// A token enrolled later reaches the signers only after a restart.
     signer_assets: std::collections::BTreeSet<Hash32>,
+    /// The admin-signed signer trust configuration the signers opened with.
+    signer_trust: oic_signer::SignerTrustConfig,
     _lock: File,
 }
 
@@ -316,8 +318,17 @@ impl Stack {
             admin_keys: admins(&p)?,
             admin_quorum: 2,
             approvers: approver_credentials(&p)?,
-            accepted_verifier_builds: builds(),
-            chain_profiles: p.profiles.clone(),
+            trust_config: match &p.trust_config {
+                Some(c) => c.clone(),
+                None => {
+                    let admin = dev_admin.as_ref().ok_or_else(|| {
+                        OicError::invalid_request("this install predates signer trust configurations and has no development admin keys to sign one; bootstrap a new install")
+                    })?;
+                    let mut c = provision::genesis_trust(&environment_id, &p.profiles);
+                    c.administrative_signatures = admin.quorum_sign(&oic_signer::signer_trust_hash(&c)?)?;
+                    c
+                }
+            },
             enrolled_materials: Some(enrolled.clone()),
             max_clock_skew_seconds: 30,
         };
@@ -636,6 +647,7 @@ impl Stack {
             dev_admin,
             users,
             signer_assets,
+            signer_trust: roots.trust_config.clone(),
             _lock: lock,
         });
         if live && !initial {
@@ -659,7 +671,9 @@ impl Stack {
     /// lists the asset IDs the running signers can sign for: the signers
     /// load the material enrollment once at open, so a token enrolled since
     /// then is missing until the stack restarts, and a console shows it as
-    /// needing a restart instead of offering a send.
+    /// needing a restart instead of offering a send. `signer_trust_config`
+    /// is the admin-signed verifier builds and chain profiles the signers
+    /// accept (`oic_signer::SignerTrustConfig`).
     ///
     /// Verify: `cargo test -p oic-service-local-stack --test money_loop`
     pub fn catalog(&self) -> OicResult<Value> {
@@ -692,7 +706,7 @@ impl Stack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
+        Ok(json!({"signer_assets":signer_assets,"schema_version":1,"profile":profile_label(p.network),"network":p.network,"mainnet":p.network == NetworkKind::Mainnet,"audit_notice":AUDIT_NOTICE,"institution_id":inst(),"environment_id":p.environment_id,"proposer_credential_id":proposer(),"approver_credential_id":approver(),"vaults":[vault_in(&p.environment_id)],"wallets":wallets,"assets":p.assets,"destinations":p.destinations,"profiles":p.profiles,"signer_trust_config":self.signer_trust,"keys":p.keys,"policy":policy,"event_verifying_key":hex::encode(self.events_public_key),"authority_verifying_key":hex::encode(self.api.coordinator.authority().verifying_key().to_bytes()),"backend_limits":backend_limits}))
     }
     fn enroll(&self) -> OicResult<()> {
         for wallet in &self.provisioned.wallets {

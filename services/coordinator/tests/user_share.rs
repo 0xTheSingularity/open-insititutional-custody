@@ -315,6 +315,19 @@ fn ac04_user_plus_five_of_seven_validators_sign_a_solana_transfer_in_process() {
 /// AC5 (coordinator route): a user-key job whose participant set lacks the
 /// user party is refused before anything is reserved, even with every
 /// validator in the set.
+/// A retry set for a user key keeps validators first: the first participant
+/// aggregates, and the user party (a device endpoint) cannot.
+#[test]
+fn retry_participants_put_the_user_party_after_the_validators() {
+    let world = World::new();
+    let uc = user_chain(&world, 5, 3, None);
+    let coord = coordinator_with(&world, &uc, user_endpoint(&uc, &passkey(), Arc::new(oic_one_time_state_ledger::InMemoryLedger::new()), None), mem_store());
+    let family = OperationFamilyId::unchecked("retry-order");
+    let candidates = [user_pid(), pid(5), pid(4), pid(3), pid(2), pid(1)];
+    let set = coord.retry_participants(&family, &uc.chain.key, &candidates).unwrap();
+    assert_eq!(set, vec![pid(5), pid(4), pid(3), user_pid()]);
+}
+
 #[test]
 fn ac05_coordinator_refuses_a_user_key_job_without_the_user_party() {
     let world = World::new();

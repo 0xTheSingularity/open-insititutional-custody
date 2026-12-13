@@ -200,19 +200,25 @@ impl World {
 
     pub fn trust_roots(&self, profiles: Vec<ChainProfile>) -> TrustRoots {
         let mut builds = BTreeMap::new();
-        builds.insert(AdapterId::unchecked("evm"), vec![oic_adapter_evm::verifier_build_hash()]);
-        builds.insert(AdapterId::unchecked("solana"), vec![oic_adapter_solana::verifier_build_hash()]);
+        builds.insert(AdapterId::unchecked("evm"), std::collections::BTreeSet::from([oic_adapter_evm::verifier_build_hash()]));
+        builds.insert(AdapterId::unchecked("solana"), std::collections::BTreeSet::from([oic_adapter_solana::verifier_build_hash()]));
         TrustRoots {
             authority_key_id: authority_key_id(),
             authority_pubkey: self.authority_sk.verifying_key(),
             admin_keys: self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(),
             admin_quorum: 2,
             approvers: self.approver_credentials(),
-            accepted_verifier_builds: builds,
-            chain_profiles: profiles,
+            trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,
         }
+    }
+
+    /// Change `roots.trust_config` with `f` and re-sign it with the admins
+    /// (a signer opened fresh accepts any first configuration).
+    pub fn resign_trust(&self, roots: &mut TrustRoots, f: impl FnOnce(&mut SignerTrustConfig)) {
+        f(&mut roots.trust_config);
+        roots.trust_config = sign_signer_trust_config(roots.trust_config.clone(), &self.admins).unwrap();
     }
 }
 
@@ -1259,6 +1265,16 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
     out.push(v("destination-evm-admin-signed", d::DESTINATION, "CounterpartyDestination", &f.m.destination, f.envelope.body.destination_hash));
     out.push(v("destination-solana-admin-signed", d::DESTINATION, "CounterpartyDestination", &sol.destination, destination_hash(&sol.destination).unwrap()));
 
+    // SIGNER_TRUST: the genesis configuration the signer opened with, and
+    // its successor accepting the Solana profile with a one-day delay.
+    let genesis = w.trust_roots(vec![f.profile.clone()]).trust_config;
+    out.push(v("signer-trust-genesis", d::SIGNER_TRUST, "SignerTrustConfig", &genesis, oic_signer::signer_trust_hash(&genesis).unwrap()));
+    let mut next = genesis.successor().unwrap();
+    next.chain_profiles.push(sol_profile());
+    next.privilege_expansion_delay_seconds = DAY;
+    let next = oic_signer::sign_signer_trust_config(next, &w.admins[..2]).unwrap();
+    out.push(v("signer-trust-successor-widening", d::SIGNER_TRUST, "SignerTrustConfig", &next, oic_signer::signer_trust_hash(&next).unwrap()));
+
     // JOURNAL / OBSERVED_MOVEMENT / RECONCILIATION / WORKFLOW_TRIGGER / WEBHOOK
     let je1 = journal_entry_body();
     out.push(v("journal-entry-accepted-receipt", d::JOURNAL, "JournalEntryBody", &je1, domain_hash_of(d::JOURNAL, &je1)));
@@ -1764,4 +1780,61 @@ pub fn build_super_wallet_vectors() -> BTreeMap<String, Vec<SuperWalletVector>> 
         })
         .collect();
     BTreeMap::from([("super-wallet.json".to_string(), vectors)])
+}
+
+/// Identity-signed FROST share vectors (`vectors/frost-signed-share.json`).
+pub fn build_signed_share_vectors() -> BTreeMap<String, Vec<SignedShareVector>> {
+    use oic_crypto_provider_frost_ed25519::signed_share::{sign_share, ShareHeader, SHARE_SIGNATURE_DOMAIN};
+    let cases: [(&str, u8, &str, &str, u64, &str, [u8; 32]); 2] = [
+        ("alice-session-1", 0x42, "session-0001", "frost-key-1", 1, "alice", [7; 32]),
+        ("bob-epoch-2", 0x43, "session-0002", "frost-key-1", 2, "bob", (0u8..32).collect::<Vec<_>>().try_into().unwrap()),
+    ];
+    let vectors = cases
+        .into_iter()
+        .map(|(name, seed, session, key, epoch, from, share)| {
+            let identity = SigningKey::from_bytes(&[seed; 32]);
+            let (session_id, key_id, from) = (SigningSessionId::unchecked(session), KeyId::unchecked(key), ParticipantId::unchecked(from));
+            let header = ShareHeader { session_id: &session_id, key_id: &key_id, key_epoch: Epoch(epoch), from: &from };
+            let envelope = sign_share(&identity, &header, &share).unwrap();
+            let statement = {
+                #[derive(serde::Serialize)]
+                struct Statement<'a> {
+                    backend_id: &'a str,
+                    session_id: &'a SigningSessionId,
+                    key_id: &'a KeyId,
+                    key_epoch: Epoch,
+                    from: &'a ParticipantId,
+                    to: Option<&'a ParticipantId>,
+                    round: u16,
+                    message_hash: Hash32,
+                }
+                oic_canonical_encoding::domain_hash(
+                    SHARE_SIGNATURE_DOMAIN,
+                    &Statement { backend_id: oic_crypto_provider_frost_ed25519::BACKEND_ID, session_id: &session_id, key_id: &key_id, key_epoch: Epoch(epoch), from: &from, to: None, round: 2, message_hash: oic_canonical_encoding::sha256(&share) },
+                )
+                .unwrap()
+            };
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                #[allow(dead_code)]
+                message: Bytes,
+                signature: Bytes,
+            }
+            let parsed: Envelope = oic_canonical_encoding::from_canonical_bytes(envelope.as_slice()).unwrap();
+            SignedShareVector {
+                name: name.into(),
+                backend_id: oic_crypto_provider_frost_ed25519::BACKEND_ID.into(),
+                identity_public_key_hex: hex::encode(identity.verifying_key().to_bytes()),
+                session_id: session.into(),
+                key_id: key.into(),
+                key_epoch: epoch,
+                from: from.as_str().into(),
+                share_hex: hex::encode(share),
+                statement_hex: hex::encode(statement.as_ref()),
+                signature_hex: hex::encode(parsed.signature.as_slice()),
+                envelope_hex: hex::encode(envelope.as_slice()),
+            }
+        })
+        .collect();
+    BTreeMap::from([("frost-signed-share.json".to_string(), vectors)])
 }
