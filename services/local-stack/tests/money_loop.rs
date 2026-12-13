@@ -971,6 +971,62 @@ async fn signer_trust_proposals_reach_the_signers_and_survive_a_restart() {
     assert_eq!(held.enrollment_epoch, Epoch(1));
 }
 
+/// Codex finding on PR #113: when proposal B supersedes scheduled proposal
+/// A in the API and the process stops before B reaches the signers, their
+/// stores still hold A. After both are due, a restart must put B in force
+/// on the signers, never A.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop superseded_schedule`
+#[tokio::test]
+async fn superseded_schedule_never_reaches_the_signers_after_a_restart() {
+    let install = Installation::new();
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let s = Server::start(&install, false).await;
+    let in_force = |catalog: &Value| serde_json::from_value::<oic_signer::SignerTrustConfig>(catalog["signer_trust_config"].clone()).unwrap();
+    async fn adopt(s: &Server, admin: &str, config: &oic_signer::SignerTrustConfig) -> Value {
+        let proposal = s.ok("POST", "/v1/signer-trust/proposals", admin, Some(serde_json::to_value(config).unwrap())).await;
+        let approve = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        s.ok("POST", &approve, admin, Some(json!({"credential_id": "local-admin-2"}))).await
+    }
+    const DELAY: u64 = 2;
+    let mut slower = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await).successor().unwrap();
+    slower.privilege_expansion_delay_seconds = DELAY;
+    assert!(adopt(&s, &admin, &slower).await["state"]["active"].is_object(), "a longer delay narrows");
+    let held = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    let with_approver = |id: &str, seed: u8| {
+        let mut c = held.successor().unwrap();
+        c.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+            credential_id: CredentialId::unchecked(id),
+            person_id: CredentialId::unchecked(id),
+            verifying_key: SigningKey::from_bytes(&[seed; 32]).verifying_key().into(),
+            role: ApprovalRole::TreasuryApprover,
+        });
+        c
+    };
+    assert!(adopt(&s, &admin, &with_approver("approver-a", 6)).await["state"]["scheduled"].is_object());
+    let stores: Vec<PathBuf> = (0..8).map(|i| install.state.join(format!("trust-changes-{i}.cbor"))).filter(|p| p.exists()).collect();
+    assert!(!stores.is_empty());
+    let before_b: Vec<Vec<u8>> = stores.iter().map(|p| fs::read(p).unwrap()).collect();
+    assert!(adopt(&s, &admin, &with_approver("approver-b", 7)).await["state"]["scheduled"].is_object());
+    drop(s);
+    // The stop came before B reached the signers: their stores hold A.
+    for (p, bytes) in stores.iter().zip(&before_b) {
+        fs::write(p, bytes).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(DELAY + 1)).await;
+
+    let s = Server::start(&install, false).await;
+    let names = |c: &oic_signer::SignerTrustConfig| c.governance.approvers.iter().map(|a| a.credential_id.to_string()).collect::<Vec<_>>();
+    let now = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert!(!names(&now).contains(&"approver-a".to_string()), "the API rejected A: {:?}", names(&now));
+    // B now waits its delay on the signers' own clock, then goes in force.
+    tokio::time::sleep(Duration::from_secs(DELAY + 1)).await;
+    s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    let now = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
+    assert_eq!(now.config_epoch, Epoch(held.config_epoch.0 + 1));
+    assert!(names(&now).contains(&"approver-b".to_string()) && !names(&now).contains(&"approver-a".to_string()), "{:?}", names(&now));
+}
+
 async fn assert_open_rejected(install: &Installation) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"))
         .arg("start")

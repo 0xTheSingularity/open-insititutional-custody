@@ -931,6 +931,26 @@ impl Signer {
         Ok(activated)
     }
 
+    /// Drop the scheduled change of `kind` if its hash is `hash`, with a
+    /// `TrustChangeDiscarded` event giving `reason`; returns whether one was
+    /// dropped. For a deployment whose administrators' proposal record
+    /// superseded or rejected a change this signer still holds scheduled
+    /// (say the process stopped before the replacement reached it). Dropping
+    /// a scheduled widening change grants nothing: proposed again, it waits
+    /// the full delay.
+    ///
+    /// Verify: `cargo test -p oic-signer --test trust_changes discard`
+    pub fn discard_scheduled_trust_change(&self, kind: TrustChangeKind, hash: Hash32, reason: &str) -> OicResult<bool> {
+        let mut pending = self.pending_trust.lock();
+        let Some(p) = pending.get(&kind).filter(|p| p.outcome.hash == hash) else { return Ok(false) };
+        let epoch = p.outcome.epoch;
+        pending.remove(&kind);
+        self.persist_scheduled(&pending)?;
+        drop(pending);
+        self.emit(vec![SignerEvent::TrustChangeDiscarded { kind, epoch, hash, reason: reason.into() }]);
+        Ok(true)
+    }
+
     /// Validate `change` against `roots` and return the roots it would
     /// produce and its diff against the object in force.
     fn check_trust_change(&self, roots: &TrustRoots, change: &TrustChange) -> OicResult<(TrustRoots, ConfigDiff)> {

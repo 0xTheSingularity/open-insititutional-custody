@@ -960,6 +960,40 @@ async fn enrollment_waits_for_a_scheduled_signer_quorum() {
         .expect("the signers accept the enrollment under the configuration they put in force");
 }
 
+/// Codex finding on PR #113: a signer administrator outside the
+/// authority's admin keys can co-sign an asset enrollment, since signers
+/// check the enrollment against their own governance; the authority's
+/// quorum still counts only its own administrators.
+///
+/// Verify: `cargo test -p oic-service-api --test governance signer_admin_cosigns`
+#[tokio::test]
+async fn signer_admin_cosigns_an_enrollment() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let outsider = (CredentialId::unchecked("signer-admin-4"), SigningKey::from_bytes(&[64; 32]));
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.governance.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &[world.admins[0].clone(), world.admins[1].clone(), outsider.clone()]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    let body = json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" });
+    let (_, asset) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(body)).await;
+    let hash: Hash32 = serde_json::from_value(asset["signed_hash"].clone()).unwrap();
+    let approvals = format!("/v1/configuration-proposals/{}/approvals", asset["proposal_id"].as_str().unwrap());
+    let (status, one) = call(&app, "POST", &approvals, "admin", Some(serde_json::to_value(sign(&outsider.1, &outsider.0, &hash)).unwrap())).await;
+    assert_eq!((status, state(&one)), (StatusCode::OK, "pending_approvals".into()), "accepted, but not an authority administrator: {one}");
+    let (_, two) = admin_approves(&app, &world, &asset, 0).await;
+    assert_eq!(state(&two), "pending_approvals", "one authority administrator is not the authority's quorum: {two}");
+    let (_, three) = admin_approves(&app, &world, &asset, 1).await;
+    assert_eq!(state(&three), "active", "{three}");
+}
+
 /// A proposal whose configuration went in force but whose state write was
 /// lost completes as active on the next approval, rather than being
 /// rejected as out of order.

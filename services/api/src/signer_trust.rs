@@ -179,6 +179,24 @@ impl<S: AuthorityStore> Api<S> {
         Guard::new(ENROLLMENT.0, ENROLLMENT.1, enrollment.as_ref())
     }
 
+    /// The administrators of the signer governance in force and of every
+    /// scheduled signer trust configuration: whose signatures an enrollment
+    /// needs besides the authority's (empty before a configuration is
+    /// installed).
+    pub(crate) fn signer_admin_keys(&self) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+        let current: Option<SignerTrustConfig> = self.store.record(SIGNER_TRUST.0, SIGNER_TRUST.1)?;
+        let proposals = self.signer_trust_proposal_records()?;
+        let scheduled = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. })).filter_map(|p| match &p.change {
+            ConfigurationChange::SignerTrust { config } => Some(config.as_ref()),
+            _ => None,
+        });
+        let mut keys = Vec::new();
+        for c in current.iter().chain(scheduled) {
+            keys.extend(c.governance.admin_keys.iter().filter(|k| !keys.contains(*k)).cloned().collect::<Vec<_>>());
+        }
+        Ok(keys)
+    }
+
     /// Refuse (`InvalidSignature`) `enrollment` unless a quorum of the
     /// signer administrators in force, and of every scheduled signer trust
     /// configuration, signed it: the signers would refuse it, or later put

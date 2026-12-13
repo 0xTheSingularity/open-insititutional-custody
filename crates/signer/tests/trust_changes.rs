@@ -523,3 +523,26 @@ fn repeating_a_scheduled_change_retries_a_failed_store_write() {
     assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
     assert_eq!(store.load().unwrap().iter().map(|c| c.change.clone()).collect::<Vec<_>>(), vec![wider], "the repeat stored it");
 }
+
+/// A deployment can drop a scheduled change its administrators' record
+/// rejected; only the change with that hash goes, and it never activates.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes discard`
+#[test]
+fn discard_drops_only_the_named_scheduled_change() {
+    let d = delayed();
+    let s = &d.node.signer;
+    let t0 = now();
+    let held = s.trust_config();
+    let mut wider = held.successor().unwrap();
+    wider.privilege_expansion_delay_seconds = DELAY - 1;
+    let wider = sign(&d.c.world, wider);
+    let out = s.propose_trust_change(TrustChange::SignerTrust(wider), t0).unwrap();
+    assert!(matches!(out.state, TrustChangeState::Scheduled { .. }));
+    assert!(!s.discard_scheduled_trust_change(out.kind, Hash32([0; 32]), "another hash").unwrap());
+    assert_eq!(s.scheduled_trust_changes().len(), 1);
+    assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
+    assert!(s.scheduled_trust_changes().is_empty());
+    assert!(s.activate_due_trust_changes(UnixSeconds(t0.0 + DELAY)).unwrap().is_empty());
+    assert_eq!(s.trust_config(), held);
+}

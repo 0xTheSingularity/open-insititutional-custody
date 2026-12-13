@@ -628,6 +628,18 @@ impl<S: AuthorityStore> Api<S> {
         self.authorize_proposal(principal, &old, Scope::Administer)?;
         let admin_keys = match &old.change {
             ConfigurationChange::SignerTrust { config } => self.signer_trust_admin_keys(config)?,
+            // Signers check an enrollment against their own administrators
+            // (`check_signer_quorums_for`), so theirs count too; the
+            // authority's quorum is still counted over its own keys alone.
+            ConfigurationChange::Asset { .. } => {
+                let mut keys = self.coordinator.authority().config().admin_keys.clone();
+                for k in self.signer_admin_keys()? {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                keys
+            }
             _ => self.coordinator.authority().config().admin_keys.clone(),
         };
         if count_quorum_signatures(&old.signed_hash.0, std::slice::from_ref(&signature), &admin_keys) != 1 {

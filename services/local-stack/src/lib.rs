@@ -715,19 +715,36 @@ impl Stack {
                 first_error.get_or_insert(e);
             }
         };
-        for signer in &self.signers {
-            note(signer.activate_due_trust_changes(now).map(|_| ()));
-            if let Some(e) = &enrollment {
-                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
-                    note(signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now).map(|_| ()));
-                }
-            }
+        let selected = signed.iter().map(oic_signer::signer_trust_hash).collect::<OicResult<std::collections::BTreeSet<Hash32>>>()?;
+        let deliver = |signer: &Signer, note: &mut dyn FnMut(OicResult<()>)| {
             for config in &signed {
                 let in_force = signer.trust_config().config_epoch;
                 if config.config_epoch.0 == in_force.0 + 1 {
                     note(signer.propose_trust_change(oic_signer::TrustChange::SignerTrust(config.clone()), now).map(|_| ()));
                 }
             }
+        };
+        for signer in &self.signers {
+            if let Some(e) = &enrollment {
+                if signer.material_enrollment().is_some_and(|held| held.enrollment_epoch < e.enrollment_epoch) {
+                    note(signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(e.clone()), now).map(|_| ()));
+                }
+            }
+            // The API's proposals first: one the API selected at the same
+            // epoch replaces a schedule it superseded (say the process
+            // stopped between the API's commit and this hand-off).
+            deliver(signer, &mut note);
+            // A schedule the API rejected (superseded, or refused against
+            // a newer enrollment) must never go in force: drop it before
+            // activating due changes.
+            for o in signer.scheduled_trust_changes() {
+                if o.kind == oic_signer::TrustChangeKind::SignerTrust && !selected.contains(&o.hash) {
+                    note(signer.discard_scheduled_trust_change(o.kind, o.hash, "the API rejected this signer trust proposal").map(|_| ()));
+                }
+            }
+            note(signer.activate_due_trust_changes(now).map(|_| ()));
+            // The next epoch, after one went in force above.
+            deliver(signer, &mut note);
         }
         let in_force = self.signer_trust_config();
         if trust_saved.as_ref() != Some(&in_force) {
