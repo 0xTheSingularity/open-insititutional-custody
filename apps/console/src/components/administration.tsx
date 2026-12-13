@@ -1799,10 +1799,19 @@ function FreezeSection({ principal }: { principal: Principal }) {
   const [reason, setReason] = useState("");
   const [understood, setUnderstood] = useState(false);
   const [outstanding, setOutstanding] = useState<{ intent_id: string; vault_id: string; lifecycle: string }[] | null>(null);
+  /** Why the exposure is unknown; an unread inventory is never shown as empty. */
+  const [exposureError, setExposureError] = useState("");
   // Operations whose signature may exist and that are not final: a freeze
   // stops new releases only. In-flight or lost dispatches count too.
   useEffect(() => {
     let live = true;
+    setOutstanding(null);
+    setExposureError("");
+    if (custody.loading) return;
+    if (custody.error) {
+      setExposureError(custody.error);
+      return;
+    }
     (async () => {
       const out: { intent_id: string; vault_id: string; lifecycle: string }[] = [];
       for (const r of custody.records.filter(signatureMayExist)) {
@@ -1812,11 +1821,11 @@ function FreezeSection({ principal }: { principal: Principal }) {
         out.push({ intent_id: r.intent.intent_id, vault_id: r.intent.vault_id, lifecycle });
       }
       if (live) setOutstanding(out);
-    })().catch(() => live && setOutstanding(null));
+    })().catch((e) => live && setExposureError(message(e)));
     return () => {
       live = false;
     };
-  }, [custody.records]);
+  }, [custody.records, custody.loading, custody.error]);
   const vaults = custody.catalog?.vaults ?? [];
   const frozen = new Set((freezes.data ?? []).map(freezeKey));
   const scopeLabel = (key: string) => (key === "global" ? "every vault (global halt)" : `vault ${vaults.find((v) => v.vault_id === key)?.display_name ?? key}`);
@@ -1947,7 +1956,9 @@ function FreezeSection({ principal }: { principal: Principal }) {
             {target && (
               <div className="space-y-2 text-sm">
                 <p>
-                  {outstanding === null
+                  {exposureError
+                    ? `Unknown: the operations could not be read (${exposureError}). Assume operations in ${scopeLabel(target)} may already be signed and can still settle; the freeze can still be placed.`
+                    : outstanding === null
                     ? "Reading operations whose signature may already exist…"
                     : affected.length === 0
                       ? `No operation in ${scopeLabel(target)} has a signature that may already exist.`
