@@ -222,12 +222,18 @@ export function needsApproval(
   lifecycle: string,
 ): boolean {
   const required = requiredApprovals(record);
+  return awaitingDispatch(record, lifecycle) && required !== null && required > 0;
+}
+
+/** Whether the record's current candidate is unsigned and may still be
+ * approved, submitted or cancelled. A fee replacement waiting for approval
+ * qualifies whatever its lifecycle says: the operation lifecycle still
+ * describes the earlier signed transaction it replaces. */
+export function awaitingDispatch(record: CustodyIntentRecord, lifecycle: string): boolean {
   return (
     record.dispatch === "ready" &&
     record.issuance === null &&
-    preDispatchStates.has(lifecycle) &&
-    required !== null &&
-    required > 0
+    (preDispatchStates.has(lifecycle) || (record.superseded ?? []).length > 0)
   );
 }
 

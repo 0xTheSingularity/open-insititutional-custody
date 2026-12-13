@@ -443,6 +443,16 @@ test("read models reject rounded sequences, invalid holdings, unsupported lifecy
   assert.equal(liveApprovals(recorded, now), 2);
   assert.equal(needsApproval(recorded, "AWAITING_APPROVAL"), true);
   assert.equal(needsApproval(two, "SIGNING"), false, "after dispatch");
+  // A fee replacement awaiting approval is queued although the lifecycle
+  // still describes the earlier signed transaction.
+  const replacement = { ...two, superseded: [{}] };
+  assert.equal(needsApproval(replacement, "SUBMITTED"), true, "unsigned replacement");
+  assert.equal(needsApproval(replacement, "SUBMISSION_UNKNOWN"), true);
+  assert.equal(
+    needsApproval({ ...replacement, issuance: { signed: { signed: { chain_tx_id: "0x02" } } } }, "SUBMITTED"),
+    false,
+    "signed replacement",
+  );
   assert.equal(needsApproval({ ...two, dispatch: "dispatching" }, "AWAITING_APPROVAL"), false);
   assert.equal(needsApproval(withRules([]), "AWAITING_APPROVAL"), false, "no rule: denied, not queued");
   assert.equal(needsApproval(withRules([rule([], 0)]), "AWAITING_APPROVAL"), false, "no approvals required");
