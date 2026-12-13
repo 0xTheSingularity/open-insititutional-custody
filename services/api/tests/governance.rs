@@ -961,6 +961,64 @@ async fn enrollment_waits_for_a_scheduled_signer_quorum() {
         .expect("the signers accept the enrollment under the configuration they put in force");
 }
 
+/// Codex finding on PR #113: a narrowing configuration that goes in force
+/// at once rejects the widening one scheduled against the same
+/// predecessor in the same transaction. Otherwise the scheduled one, which
+/// can never activate, keeps its higher quorum gating other changes: here
+/// an asset enrollment with two signatures.
+///
+/// Verify: `cargo test -p oic-service-api --test governance immediate_signer_trust`
+#[tokio::test]
+async fn immediate_signer_trust_rejects_the_schedule_it_displaces() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let mut genesis = world.trust_roots(vec![c.profile.clone()]).trust_config;
+    genesis.privilege_expansion_delay_seconds = DELAY;
+    let genesis = oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let provisioned = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&provisioned).unwrap();
+
+    let mut wider = genesis.successor().unwrap();
+    wider.governance.admin_quorum = 3;
+    wider.governance.approvers.push(oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("approver-3"),
+        person_id: CredentialId::unchecked("approver-3"),
+        verifying_key: SigningKey::from_bytes(&[63; 32]).verifying_key().into(),
+        role: ApprovalRole::TreasuryApprover,
+    });
+    let (_, scheduled) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &scheduled, n).await;
+    }
+    let scheduled_id = scheduled["proposal_id"].as_str().unwrap();
+    let (_, read) = call(&app, "GET", &format!("/v1/configuration-proposals/{scheduled_id}"), "only-read", None).await;
+    assert_eq!(state(&read), "scheduled", "{read}");
+
+    let mut narrower = genesis.successor().unwrap();
+    let removed = narrower.governance.admin_keys.pop().unwrap().0;
+    let (status, immediate) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&narrower).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{immediate}");
+    assert_eq!(immediate["diff"]["direction"], "narrowing", "{immediate}");
+    admin_approves(&app, &world, &immediate, 0).await;
+    let (_, done) = admin_approves(&app, &world, &immediate, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let (_, read) = call(&app, "GET", &format!("/v1/configuration-proposals/{scheduled_id}"), "only-read", None).await;
+    assert_eq!(state(&read), "rejected", "the displaced schedule can never activate: {read}");
+
+    // Two signatures from administrators still in force now suffice.
+    assert!(world.admins[..2].iter().all(|(id, _)| *id != removed));
+    let body = json!({ "network_id": c.asset.network_id, "address": "0xmeme", "asset_id": "meme" });
+    let (_, asset) = call(&app, "POST", "/v1/assets/proposals", "admin", Some(body)).await;
+    admin_approves(&app, &world, &asset, 0).await;
+    let (_, two) = admin_approves(&app, &world, &asset, 1).await;
+    assert_eq!(state(&two), "active", "{two}");
+}
+
 /// Codex finding on PR #113: a deployment that signs its own enrollment
 /// (the local stack's super wallet users) goes through the signer quorum
 /// check before anything is stored. Two signatures under a signer quorum

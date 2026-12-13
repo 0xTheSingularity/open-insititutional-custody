@@ -317,8 +317,16 @@ impl<S: AuthorityStore> Api<S> {
             Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
         };
         let settled = ConfigurationProposal { state: active, ..proposal.clone() };
-        // The enrollment checked is part of the transaction too.
-        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed), &[enrollment]) {
+        // The enrollment checked is part of the transaction too, and so is
+        // rejecting every other scheduled configuration: built on the
+        // predecessor this one replaces, it can never go in force, and its
+        // quorum would keep gating policies, destinations and enrollments.
+        let reason = format!("signer trust proposal {} went in force first", proposal.proposal_id);
+        let displaced = |other: ConfigurationProposal| {
+            (matches!(other.change, ConfigurationChange::SignerTrust { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
+                .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
+        };
+        match self.store.replace_two(("proposal", &proposal.proposal_id, &proposal, &settled), (SIGNER_TRUST.0, SIGNER_TRUST.1, &current, &signed), &[enrollment], displaced) {
             Ok(()) => Ok(settled),
             // The proposal or the configuration moved: decide again from
             // what is stored now.

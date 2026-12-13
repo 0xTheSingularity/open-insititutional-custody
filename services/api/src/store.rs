@@ -266,15 +266,34 @@ impl ApiStore {
     }
 
     /// In one SQLite transaction: compare-and-swap both `a = (kind, id, old,
-    /// new)` and `b`, provided every guard holds. Returns `Conflict` and
-    /// writes nothing when either stored body is no longer its `old` or a
-    /// guard fails.
-    pub(crate) fn replace_two<A: serde::Serialize, B: serde::Serialize>(&self, a: (&str, &str, &A, &A), b: (&str, &str, &B, &B), guards: &[Guard]) -> OicResult<()> {
+    /// new)` and `b`, and replace every other record of `a`'s kind for which
+    /// `update_others` returns a new value, provided every guard holds.
+    /// Returns `Conflict` and writes nothing when either stored body is no
+    /// longer its `old` or a guard fails.
+    pub(crate) fn replace_two<A: serde::Serialize + serde::de::DeserializeOwned, B: serde::Serialize>(
+        &self,
+        a: (&str, &str, &A, &A),
+        b: (&str, &str, &B, &B),
+        guards: &[Guard],
+        update_others: impl Fn(A) -> Option<A>,
+    ) -> OicResult<()> {
         let (a_old, a_new) = (serde_json::to_string(a.2).map_err(storage)?, serde_json::to_string(a.3).map_err(storage)?);
         let (b_old, b_new) = (serde_json::to_string(b.2).map_err(storage)?, serde_json::to_string(b.3).map_err(storage)?);
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
         check_guards(&tx, guards)?;
+        let others: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, body FROM api_records WHERE kind=?1 AND id<>?2").map_err(storage)?;
+            let rows = stmt.query_map(params![a.0, a.1], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage)?;
+            rows.collect::<Result<_, _>>().map_err(storage)?
+        };
+        for (other_id, body) in others {
+            let value: A = serde_json::from_str(&body).map_err(|_| OicError::new(ErrorCode::RecoveryRequired, format!("API {} record is corrupt", a.0)))?;
+            if let Some(updated) = update_others(value) {
+                let updated = serde_json::to_string(&updated).map_err(storage)?;
+                tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3", params![updated, a.0, other_id]).map_err(storage)?;
+            }
+        }
         for (kind, id, old, new) in [(a.0, a.1, &a_old, &a_new), (b.0, b.1, &b_old, &b_new)] {
             if tx.execute("UPDATE api_records SET body=?1 WHERE kind=?2 AND id=?3 AND body=?4", params![new, kind, id, old]).map_err(storage)? != 1 {
                 return Err(OicError::new(ErrorCode::Conflict, format!("{kind} {id} changed concurrently; read its current state")));
