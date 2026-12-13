@@ -47,6 +47,7 @@ use oic_signer::{admin_roster_hash, check_admin_roster_order, check_admin_roster
 /// would be too late). It also keeps the authority's scheduled roster and
 /// the store's scheduled proposal the same. The authority is a single fenced
 /// writer in this process, so a process-wide lock covers every writer.
+/// Whoever holds both takes [`crate::governance::GOVERNANCE_WRITES`] first.
 pub(crate) static ROSTER_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Body of `GET /v1/admin-roster`.

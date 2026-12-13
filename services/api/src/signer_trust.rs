@@ -72,10 +72,12 @@ impl<S: AuthorityStore> Api<S> {
     /// one for another institution or environment, or without its own
     /// administrative quorum (`InvalidRequest`, `InvalidSignature`).
     pub fn install_signer_trust(&self, config: &SignerTrustConfig) -> OicResult<SignerTrustConfig> {
-        let _serial = crate::admin_roster::ROSTER_WRITES.lock();
+        // Taken in this order everywhere: a proposal step holds the first
+        // when it writes under the second.
+        let _governance = crate::governance::GOVERNANCE_WRITES.lock();
+        let _roster = crate::admin_roster::ROSTER_WRITES.lock();
         let authority = self.coordinator.authority();
         verify_signer_trust_config(config, &authority.admin_roster()?, &authority.config().institution_id, &authority.config().environment_id)?;
-        let _serial = crate::governance::GOVERNANCE_WRITES.lock();
         loop {
             match self.store.record::<SignerTrustConfig>(SIGNER_TRUST.0, SIGNER_TRUST.1)? {
                 None => {
