@@ -789,6 +789,18 @@ impl Cggmp24Secp256k1Provider {
         self
     }
 
+    /// The newest epoch of `key_id` this instance installed: the higher of
+    /// the durable floor and the in-memory one; `Epoch(0)` when none was.
+    /// A read failure of the durable floor is returned.
+    pub fn installed_epoch_floor(&self, key_id: &KeyId) -> OicResult<Epoch> {
+        let memory = self.floors.lock().get(key_id).map_or(Epoch(0), |(e, _)| *e);
+        let durable = match &self.epoch_floor {
+            Some(store) => store.load(key_id)?,
+            None => Epoch(0),
+        };
+        Ok(memory.max(durable))
+    }
+
     /// Refuse an epoch below the durable floor, then raise the floor to it.
     /// Called under the floors lock, after [`check_epoch_floor`].
     fn advance_durable_floor(&self, descriptor: &KeyDescriptor) -> OicResult<()> {
@@ -1060,8 +1072,11 @@ impl Cggmp24Secp256k1Provider {
         let i = self.validate_ceremony(ceremony)?;
         let n = ceremony.participants.len() as u16;
         let t = ceremony.threshold;
-        self.refuse_key_id_reuse(&ceremony.key_id)?;
+        // Under `ceremonies`, which a finishing ceremony holds while it
+        // installs its key, so a key installed after this check cannot slip
+        // past it. Every path takes `ceremonies` before the locks this takes.
         let mut ceremonies = self.ceremonies.lock();
+        self.refuse_key_id_reuse(&ceremony.key_id)?;
         if ceremonies.contains_key(&ceremony.key_id) {
             return Err(OicError::resource_conflict(format!("a ceremony for {} is already running", ceremony.key_id)));
         }

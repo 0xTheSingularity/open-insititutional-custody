@@ -631,7 +631,11 @@ impl SignerCore {
     /// changes live in memory, so keep the enrollment where the next start
     /// reads its trust roots too. Returns where the enrollment stands.
     pub fn advance_material_enrollment(&self, enrollment: MaterialEnrollment) -> OicResult<oic_signer::TrustChangeState> {
-        if self.state.lock().halt.halted {
+        // Held until the journal entry is written: the outbound sweep, which
+        // activates scheduled changes, takes this lock too, so it cannot
+        // journal the activation before this entry.
+        let mut state = self.state.lock();
+        if state.halt.halted {
             return Err(rejected(ErrorCode::NodeHalted));
         }
         let outcome = self.signer.propose_trust_change(oic_signer::TrustChange::MaterialEnrollment(enrollment), self.clock.now())?;
@@ -639,7 +643,15 @@ impl SignerCore {
             oic_signer::TrustChangeState::Active { .. } => "signer.enrollment_advanced",
             oic_signer::TrustChangeState::Scheduled { .. } => "signer.enrollment_scheduled",
         };
-        self.journal(action, BTreeMap::from([("enrollment".into(), outcome.hash)]), outcome.epoch)?;
+        if self.journal(action, BTreeMap::from([("enrollment".into(), outcome.hash)]), outcome.epoch).is_err() {
+            // The change is accepted but unrecorded: stop serving, as the
+            // sweep does when it cannot journal an activation.
+            state.halt.halted = true;
+            return Err(OicError::new(
+                ErrorCode::RecoveryRequired,
+                format!("material enrollment {} at epoch {} was accepted but {action} could not be journaled; the core halted", outcome.hash, outcome.epoch.0),
+            ));
+        }
         Ok(outcome.state)
     }
 

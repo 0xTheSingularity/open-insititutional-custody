@@ -705,6 +705,10 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // Adding a new participant is a reshare, which signer cores do not run.
     let (_, done) = approve(ceremony("share_replacement", json!([key.participants[0].clone(), pid(9)]), None, "new hardware")).await;
     assert_eq!(state(&done), "rejected", "{done}");
+    let mut widened = key.participants.clone();
+    widened[0] = pid(9);
+    let (_, done) = approve(ceremony("rotation", json!(widened), None, "rotate onto new hardware")).await;
+    assert_eq!(state(&done), "rejected", "a rotation never adds a member: {done}");
     assert_eq!(runner.opened.lock().len(), 3);
 
     // A core's refusal (a ceremony on this key is already running) rejects.
@@ -716,6 +720,24 @@ async fn an_active_recovery_proposal_opens_its_signer_core_ceremony() {
     // `replaced` belongs only to a share replacement among the new participants.
     let (status, _) = call(&app, "POST", "/v1/recovery-ceremonies/proposals", "recover-all", Some(ceremony("rotation", json!(key.participants), Some(key.participants[0].clone()), "x"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // An enrollment activates only while the signer cores still hold the
+    // ceremony's share set: here a later refresh (run outside the API)
+    // replaced epoch 3 before the quorum approved it.
+    *runner.refuse.lock() = None;
+    let (id, done) = approve(ceremony("rotation", json!(key.participants), None, "rotation to epoch 3")).await;
+    assert_eq!(state(&done), "active", "{done}");
+    let epoch3 = KeyDescriptor { key_epoch: Epoch(key.key_epoch.0 + 1), ..key.clone() };
+    runner.completed.lock().insert(format!("recovery-{id}"), epoch3.clone());
+    let (status, proposal) = call(&app, "POST", &format!("/v1/recovery-ceremonies/{id}/enrollment"), "recover-all", None).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    runner.completed.lock().remove(&format!("recovery-{id}"));
+    *runner.swept.lock() = true;
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, done) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert!(done["state"]["rejected"]["reason"].as_str().is_some_and(|r| r.contains("no longer hold")), "{done}");
+    assert_eq!(api.wallet(&c.wallet.chain_wallet_id).unwrap().1, *key, "the wallet stays at the epoch the cores last confirmed");
 }
 
 /// Records each POST; answers 500 once for `fail_sequence`.

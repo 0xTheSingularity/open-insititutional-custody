@@ -362,7 +362,7 @@ impl<S: AuthorityStore> Api<S> {
             direction: if widens { ChangeDirection::Widening } else { ChangeDirection::Narrowing },
         };
         let hash = material_enrollment_hash(&next)?;
-        self.new_proposal(principal, ConfigurationChange::KeyEnrollment { key: Box::new(key), enrollment: next }, hash, diff)
+        self.new_proposal(principal, ConfigurationChange::KeyEnrollment { key: Box::new(key), enrollment: next, ceremony_id }, hash, diff)
     }
 
     /// Put an activated key-enrollment proposal in force: in one store
@@ -371,7 +371,14 @@ impl<S: AuthorityStore> Api<S> {
     /// A repeat after a lost acknowledgement completes; a proposal built on
     /// an enrollment that has since moved, or superseded by a newer epoch,
     /// is rejected. The caller persists the returned state.
-    pub(crate) fn activate_key(&self, proposal: &ConfigurationProposal, key: &KeyDescriptor, enrollment: &MaterialEnrollment, now: UnixSeconds) -> OicResult<ProposalState> {
+    pub(crate) fn activate_key(
+        &self,
+        proposal: &ConfigurationProposal,
+        key: &KeyDescriptor,
+        enrollment: &MaterialEnrollment,
+        ceremony_id: &oic_domain_types::SigningSessionId,
+        now: UnixSeconds,
+    ) -> OicResult<ProposalState> {
         let mut signed = enrollment.clone();
         signed.administrative_signatures = proposal.signatures.clone();
         let record_id = format!("{}@{}", key.key_id, key.key_epoch.0);
@@ -384,6 +391,19 @@ impl<S: AuthorityStore> Api<S> {
             } else {
                 ProposalState::Rejected { reason: "another proposal enrolled this key epoch".into() }
             });
+        }
+        // The signer cores must still hold the share set the ceremony
+        // produced: they answer by ceremony id only while they do, so an
+        // epoch a later refresh or repair replaced is not enrolled. An
+        // unreachable core is an error to retry, not a rejection.
+        let runner = self.ceremonies.as_ref().ok_or_else(|| OicError::unsupported("this API runs no signer cores"))?;
+        match runner.completed(ceremony_id) {
+            Ok(Some(held)) if held == *key => {}
+            Ok(_) => return Ok(ProposalState::Rejected { reason: "the signer cores no longer hold this key epoch".into() }),
+            Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::SessionRejected) => {
+                return Ok(ProposalState::Rejected { reason: "the signer cores no longer hold this key epoch".into() });
+            }
+            Err(e) => return Err(e),
         }
         // The enrolled user keys on the network key, at its new epoch (a
         // repeat finds them there already). One still enrolled at the
@@ -399,6 +419,12 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         let record = EnrolledKey { key: key.clone(), users, proposal_id: proposal.proposal_id.clone() };
+        // Whether this proposal's record is committed: a concurrent
+        // activation of the same proposal may commit it between this
+        // request's reads, which then see the epochs it moved.
+        let committed = || -> OicResult<bool> {
+            Ok(self.store.record::<EnrolledKey>("key", &record_id)?.is_some_and(|done| done.proposal_id == proposal.proposal_id && done.key == *key))
+        };
         loop {
             match self.store.record::<EnrolledKey>("key", &record_id)? {
                 Some(done) if done == record => break,
@@ -406,10 +432,16 @@ impl<S: AuthorityStore> Api<S> {
                 None => {}
             }
             if self.key(&key.key_id)?.key_epoch >= key.key_epoch {
+                if committed()? {
+                    break;
+                }
                 return Ok(ProposalState::Rejected { reason: "a newer epoch of this key is enrolled".into() });
             }
             let current = self.material_enrollment()?;
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) {
+                if committed()? {
+                    break;
+                }
                 return Ok(ProposalState::Rejected { reason: format!("the material enrollment moved to epoch {} after this proposal; propose the key again", current.enrollment_epoch.0) });
             }
             match self.store.replace_and_insert((ENROLLMENT.0, ENROLLMENT.1, &current, &signed), ("key", &record_id, &record)) {

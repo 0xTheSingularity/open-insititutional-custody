@@ -632,20 +632,33 @@ impl SignerCore {
                 .map(|d| CeremonyStatus::Complete(Box::new(d)))
                 .ok_or_else(|| rejected(ErrorCode::NotFound))
         };
+        // An aborted ceremony whose staged share `resume_refresh` installed
+        // is `Complete` from its durable record, as after the sweep.
         if let Some(keys) = &self.ecdsa_ceremonies {
+            let durable = || recorded(&keys.key_store, &|k| Ok(sha256(&canonical_bytes(&keys.provider.network_public(k)?)?)));
             return match self.ecdsa_ceremony_status(ceremony_id) {
+                Some(CeremonyStatus::Aborted) => Ok(durable().unwrap_or(CeremonyStatus::Aborted)),
                 Some(status) => Ok(status),
-                None => recorded(&keys.key_store, &|k| Ok(sha256(&canonical_bytes(&keys.provider.network_public(k)?)?))),
+                None => durable(),
             };
         }
+        let keys = self.ceremonies.as_ref();
+        let durable = || match keys {
+            Some(keys) => recorded(&keys.key_store, &|k| Ok(sha256(keys.provider.network_public_package(k)?.as_slice()))),
+            None => Err(rejected(ErrorCode::NotFound)),
+        };
         let mut state = self.state.lock();
         if let Some(ceremony) = state.ceremonies.get_mut(ceremony_id) {
             self.check_ceremony_deadline(ceremony);
-            return Ok(ceremony.status.clone());
+            let status = ceremony.status.clone();
+            drop(state);
+            return Ok(match status {
+                CeremonyStatus::Aborted => durable().unwrap_or(CeremonyStatus::Aborted),
+                status => status,
+            });
         }
         drop(state);
-        let keys = self.ceremonies.as_ref().ok_or_else(|| rejected(ErrorCode::NotFound))?;
-        recorded(&keys.key_store, &|k| Ok(sha256(keys.provider.network_public_package(k)?.as_slice())))
+        durable()
     }
 
     /// Accept one `mpc.ceremony` frame that the net process received on
@@ -945,14 +958,17 @@ impl SignerCore {
                     };
                     ceremony.secret.clear();
                     let result = CeremonyResult { descriptor, public_key_package: sha256(package.as_slice()) };
+                    // Set before the record is written, so if the write
+                    // fails the abort knows what this core derived: a DKG's
+                    // unconfirmed key is erased, a staged refresh is kept.
+                    ceremony.derived = Some(Derived { result: result.clone(), sealed: Some(sealed) });
                     record_ceremony(&keys.key_store, &ceremony.open.ceremony_id, &result)?;
                     let bytes = Bytes(canonical_bytes(&result)?);
                     for peer in ceremony.open.ceremony.participants.clone().iter().filter(|p| **p != me) {
                         let frame = self.ceremony_frame(&ceremony.open, peer, CEREMONY_RESULT, bytes.clone())?;
                         ceremony.outbound.push(frame);
                     }
-                    ceremony.results.insert(me, result.clone());
-                    ceremony.derived = Some(Derived { result, sealed: Some(sealed) });
+                    ceremony.results.insert(me, result);
                     self.finish_ceremony(keys, ceremony)?;
                 }
             }

@@ -190,6 +190,7 @@ fn roster(f: &Fixture, members: &[Member]) -> (SignedRoster, AdminTrust) {
             committee(3),
             committee(4),
             committee(5),
+            committee(6),
             Committee { committee_id: CommitteeId::unchecked("authority"), kind: CommitteeKind::AuthorityD1, members: vec![node_id(4)], threshold: 1 },
         ],
         channel_acl: vec![ChannelSpec { channel: 21, sender_roles: vec![Role::Signer], receiver_roles: vec![Role::Signer], max_message_size: 65536, quota: 100 }],
@@ -503,6 +504,10 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     // validators-only signature just as its peers do.
     let second = member(dir.path(), &f, 1, false);
     let second_core = core(dir.path(), &f, &roster, &admins, 1, &second, "d");
+    // Its node's durable floor is epoch 4: a stale open of the finished
+    // epoch-3 repair is refused rather than holding the key.
+    let stale = open(&f, "repair-1", 3, CeremonyProcedure::Repair { helpers: vec![pid(1), pid(3)], target: pid(2) });
+    assert_eq!(second_core.core.open_ceremony(stale).unwrap_err().code, ErrorCode::ScopeMismatch);
     // The earlier ceremonies' deadlines pass first, so their queued frames
     // are swept: a stale open of the epoch-3 repair would otherwise reach
     // the share-less replacement, which would join it.
@@ -530,4 +535,64 @@ fn cggmp24_refresh_and_repair_run_as_ceremonies_and_retire_old_shares() {
     for gone in [&refresh.ceremony_id, &refresh4.ceremony_id, &SigningSessionId::unchecked("never-ran")] {
         assert_eq!(reopened.core.ceremony_status(gone).unwrap_err().code, ErrorCode::NotFound, "{gone}");
     }
+
+    // --- node-0 installs epoch 6 but cannot store it. ----------------------
+    // Its key store turns read-only after it staged its share, so the
+    // provider installs the new epoch and the store of the result fails.
+    // Once storage is writable again, the same process resumes it.
+    let mut refresh6 = open(&f, "refresh-6", 6, CeremonyProcedure::Refresh);
+    refresh6.deadline = UnixSeconds(NOW + 601 + 600);
+    reopened.core.open_ceremony(refresh6.clone()).unwrap();
+    let parties = [&reopened, &second_core, &restarted_core];
+    let staged6 = staged_key_dir(&members[0].keys, &old.key_id, Epoch(6));
+    let mut relayed = std::collections::HashSet::new();
+    let mut refused6: BTreeMap<usize, String> = BTreeMap::new();
+    let settled = |c: &Core| !matches!(c.core.ceremony_status(&refresh6.ceremony_id), Ok(CeremonyStatus::Running));
+    for sweep in 0.. {
+        let statuses: Vec<_> = parties.iter().map(|c| c.core.ceremony_status(&refresh6.ceremony_id).map_err(|e| e.code)).collect();
+        assert!(sweep < 400, "the refresh to epoch 6 did not settle: {statuses:?}; refusals {refused6:?}");
+        if parties.iter().all(|c| settled(c)) {
+            break;
+        }
+        // node-2 derives last (as in `run`), so node-0's result has reached
+        // its peers before node-0 installs, fails to store and aborts.
+        let mut frames = Vec::new();
+        for (from, c) in parties.iter().enumerate() {
+            let mut offset = 0;
+            while let Some(m) = c.core.outbound_at(offset) {
+                offset += 1;
+                if !relayed.contains(&m.frame) {
+                    frames.push((node_id(from), m));
+                }
+            }
+        }
+        if frames.iter().any(|(_, m)| m.to != node_id(2)) {
+            frames.retain(|(_, m)| m.to != node_id(2));
+        }
+        for (from, m) in frames {
+            relayed.insert(m.frame.clone());
+            let to = (0..3).find(|i| node_id(*i) == m.to).unwrap();
+            if let Err(e) = parties[to].core.deliver_ceremony(&from, &m.frame) {
+                refused6.insert(to, format!("{:?}: {}", e.code, e.detail));
+            }
+            if staged6.exists() {
+                std::fs::set_permissions(&members[0].keys, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        }
+    }
+    std::fs::set_permissions(&members[0].keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Ok(CeremonyStatus::Complete(epoch6)) = second_core.core.ceremony_status(&refresh6.ceremony_id) else { panic!("node-1 did not complete epoch 6") };
+    let epoch6 = *epoch6;
+    assert_eq!(reopened.core.ceremony_status(&refresh6.ceremony_id).unwrap(), CeremonyStatus::Aborted, "node-0's store of epoch 6 failed");
+    assert_eq!(members[0].provider.network_public(&old.key_id).unwrap().descriptor, epoch6, "node-0's provider installed epoch 6");
+    assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap().key_epoch, Epoch(5), "node-0's signer still serves epoch 5");
+    let resumed6 = reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap();
+    assert_eq!(resumed6, epoch6);
+    assert_eq!(members[0].signer.loaded_key(&old.key_id).unwrap(), epoch6);
+    assert_eq!(members[0].signer.loaded_key(&user.key_id()).unwrap(), user_at(&epoch6), "the resumed core serves the user at epoch 6");
+    let (stored6, _) = ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(6));
+    assert_eq!(from_canonical_bytes::<KeyDescriptor>(&std::fs::read(stored6).unwrap()).unwrap(), epoch6);
+    assert!(!ceremony_key_paths(&members[0].keys, &old.key_id, Epoch(5)).0.exists() && !staged6.exists(), "the retired and staged copies are gone");
+    assert_eq!(reopened.core.ceremony_status(&refresh6.ceremony_id).unwrap(), CeremonyStatus::Complete(Box::new(epoch6.clone())), "the resumed ceremony reads complete");
+    assert_eq!(reopened.core.resume_refresh(&old.key_id, Epoch(6)).unwrap_err().code, ErrorCode::NotFound, "nothing is left to resume");
 }

@@ -107,6 +107,9 @@ const MAX_HELD: usize = 4096;
 /// checked before each append so a peer cannot make this core buffer more
 /// than it could ever decode.
 const MAX_ITEM: usize = oic_canonical_encoding::value::MAX_TOTAL_LEN;
+/// cggmp24 messages one sender may have buffered before this core starts
+/// its reshare; together they hold at most `MAX_ITEM` bytes.
+const MAX_EARLY: usize = 64;
 
 pub(crate) struct EcdsaCeremonyKeys {
     pub(crate) provider: Arc<Cggmp24Secp256k1Provider>,
@@ -366,6 +369,10 @@ impl SignerCore {
             (Some(_), true) => return Err(rejected(ErrorCode::Conflict)),
             (None, false) => return Err(rejected(ErrorCode::NotFound)),
             (Some(old), false) if old.descriptor.key_epoch >= c.key_epoch => return Err(rejected(ErrorCode::ScopeMismatch)),
+            // A share-less target refuses a repair at or below the epoch its
+            // node already installed: a relayed open of a finished repair
+            // would otherwise hold the key and block the intended one.
+            (None, true) if keys.provider.installed_epoch_floor(&c.key_id)? >= c.key_epoch => return Err(rejected(ErrorCode::ScopeMismatch)),
             _ => {}
         }
         let mut ceremony = EcdsaCeremony {
@@ -578,6 +585,12 @@ impl SignerCore {
                 if ceremony.started {
                     self.feed_ecdsa(keys, ceremony, message)
                 } else {
+                    // A peer cannot get past its first round before this
+                    // core starts, so it has few early messages: cap them.
+                    let (count, bytes) = ceremony.early.iter().filter(|m| m.from == *sender).fold((0, 0), |(n, b), m| (n + 1, b + m.payload.0.len()));
+                    if count >= MAX_EARLY || bytes + message.payload.0.len() > MAX_ITEM {
+                        return Err(rejected(ErrorCode::SessionRejected));
+                    }
                     ceremony.early.push(message);
                     Ok(())
                 }
@@ -718,6 +731,39 @@ impl SignerCore {
             return Err(rejected(ErrorCode::Conflict));
         }
         let loaded = self.signer.loaded_key(key_id).map(|d| d.key_epoch);
+        let older_stored = || {
+            self.config.roster.body.committees.iter().filter_map(|c| match &c.kind {
+                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch && ceremony_key_paths(&keys.key_store, key_id, *e).0.exists() => Some(*e),
+                _ => None,
+            })
+        };
+        if loaded == Some(key_epoch) {
+            // Installed and loaded, but an earlier attempt failed to erase the
+            // retired copies: finish that, and nothing else.
+            let staged = staged_key_dir(&keys.key_store, key_id, key_epoch);
+            let retired: Vec<Epoch> = older_stored().collect();
+            if retired.is_empty() && !staged.exists() {
+                return Err(rejected(ErrorCode::NotFound));
+            }
+            for epoch in retired {
+                erase_stored_key(&keys.key_store, key_id, epoch)?;
+            }
+            if staged.exists() {
+                std::fs::remove_dir_all(&staged).map_err(|_| rejected(ErrorCode::RecoveryRequired))?;
+                sync_dir(&keys.key_store)?;
+            }
+            let descriptor = self.signer.loaded_key(key_id).ok_or_else(|| rejected(ErrorCode::Internal))?;
+            let public = keys.provider.network_public(key_id)?;
+            self.journal(
+                "signer.refresh_resumed",
+                BTreeMap::from([
+                    ("public_key".into(), oic_signer::public_key_hash(&descriptor.public_key)?),
+                    ("public_key_package".into(), sha256(&canonical_bytes(&public)?)),
+                ]),
+                key_epoch,
+            )?;
+            return Ok(descriptor);
+        }
         if loaded.is_some_and(|e| e >= key_epoch) {
             return Err(rejected(ErrorCode::NotFound));
         }
@@ -742,6 +788,11 @@ impl SignerCore {
         let blob = Bytes(blob);
         let sealed = if published {
             blob
+        } else if keys.provider.network_public(key_id).is_ok_and(|held| held.descriptor == descriptor) {
+            // `install_refresh` succeeded but storing its output failed: the
+            // provider already holds this epoch, and installing again would
+            // find the source epoch gone.
+            keys.provider.sealed_share(key_id, key_epoch)?
         } else {
             if keys.provider.staged_refresh(key_id).as_ref() != Some(&descriptor) {
                 keys.provider.resume_refresh(&descriptor, &blob)?;
@@ -751,13 +802,7 @@ impl SignerCore {
         // A core resuming at start (`oic-node` after a stop between
         // installing and publishing) has nothing loaded: it retires the
         // newest older epoch still stored.
-        let retired = loaded.or_else(|| {
-            let older = |c: &oic_membership::Committee| match &c.kind {
-                CommitteeKind::Key { key_id: k, key_epoch: e, .. } if k == key_id && *e < key_epoch => Some(*e),
-                _ => None,
-            };
-            self.config.roster.body.committees.iter().filter_map(older).filter(|e| ceremony_key_paths(&keys.key_store, key_id, *e).0.exists()).max()
-        });
+        let retired = loaded.or_else(|| older_stored().max());
         self.store_installed(keys, &descriptor, &sealed, retired)?;
         let public = keys.provider.network_public(key_id)?;
         self.journal(
@@ -804,9 +849,14 @@ impl SignerCore {
             }
             ceremony.status = CeremonyStatus::Aborted;
         }
+        // A core that derived (and durably recorded) its result still sends
+        // it: this core can resume its staged share, and peers still waiting
+        // for the result can complete instead of waiting out the deadline.
+        if ceremony.derived.is_none() {
+            ceremony.outbound.clear();
+        }
         ceremony.derived = None;
         ceremony.wipe();
-        ceremony.outbound.clear();
     }
 
     pub(crate) fn check_ecdsa_deadline(&self, ceremony: &mut EcdsaCeremony) {

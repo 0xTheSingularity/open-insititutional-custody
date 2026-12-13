@@ -122,7 +122,9 @@ impl CeremonyRunner for oic_service_signer_core::ipc::Client {
 /// names no ceremony the signer cores run.
 pub fn recovery_ceremony_open(proposal_id: &str, key: &KeyDescriptor, ceremony: &RecoveryCeremony, now: UnixSeconds) -> OicResult<CeremonyOpen> {
     let procedure = match (ceremony.kind, &ceremony.replaced) {
-        (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) => CeremonyProcedure::Refresh,
+        (RecoveryCeremonyKind::Rotation | RecoveryCeremonyKind::Recovery, None) if ceremony.new_participants.iter().all(|p| key.participants.contains(p)) => {
+            CeremonyProcedure::Refresh
+        }
         (RecoveryCeremonyKind::ShareReplacement, Some(target)) if ceremony.new_participants == key.participants && key.participants.contains(target) => {
             CeremonyProcedure::Repair { helpers: key.participants.iter().filter(|p| *p != target).cloned().collect(), target: target.clone() }
         }
@@ -192,8 +194,11 @@ pub enum ConfigurationChange {
     Asset { asset: Asset, enrollment: MaterialEnrollment },
     /// The key descriptor a completed recovery ceremony produced (a new
     /// epoch of an enrolled key) and the next material enrollment that
-    /// lists it; administrators sign the enrollment's hash.
-    KeyEnrollment { key: Box<KeyDescriptor>, enrollment: MaterialEnrollment },
+    /// lists it; administrators sign the enrollment's hash. `ceremony_id`
+    /// is the signer-core ceremony that produced `key`: activation asks the
+    /// cores for it again and enrolls only while they still hold that share
+    /// set.
+    KeyEnrollment { key: Box<KeyDescriptor>, enrollment: MaterialEnrollment, ceremony_id: SigningSessionId },
     /// Enrollment or revocation of a governed API credential (see
     /// `credentials.rs`); administrators sign the change's hash.
     ApiCredential { change: ApiCredentialChange },
@@ -916,7 +921,7 @@ impl<S: AuthorityStore> Api<S> {
             }
             ConfigurationChange::ApiCredential { change } => return self.apply_api_credential(proposal, change, now),
             ConfigurationChange::Asset { asset, enrollment } => return self.activate_asset(proposal, asset, enrollment, now),
-            ConfigurationChange::KeyEnrollment { key, enrollment } => return self.activate_key(proposal, key, enrollment, now),
+            ConfigurationChange::KeyEnrollment { key, enrollment, ceremony_id } => return self.activate_key(proposal, key, enrollment, ceremony_id, now),
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already
