@@ -602,7 +602,7 @@ export function CaseDetail({ data, caseRef }: { data: PanelData; caseRef: string
                 </div>
                 <div className="min-w-64 flex-1 space-y-2">
                   <Label htmlFor="case-note">Handover note</Label>
-                  <Input id="case-note" maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
+                  <Input id="case-note" className="h-11" maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
                 </div>
                 <Button className="h-11" disabled={!(owner || assignment)} onClick={() => void assign()}>
                   {assignment ? "Reassign owner" : "Assign owner"}
@@ -630,7 +630,7 @@ type SourceReport = {
     source: string;
     observed:
       | { status: "not_visible" }
-      | { status: "included" | "finalized"; state: { height: number; hash: string; commitment: string }; execution_success: boolean }
+      | { status: "included" | "finalized"; state: { height: number; hash: string; commitment: string }; execution_success: boolean; fee_paid: string; effects_hash?: string }
       | { status: "unavailable"; code: string; detail: string };
   }[];
 };
@@ -657,7 +657,7 @@ function attemptOutcome(outcome: SubmissionView["attempts"][number]["outcome"]):
 function sourceReading(o: SourceReport["sources"][number]["observed"]): string {
   if (o.status === "not_visible") return "Not on its canonical chain";
   if (o.status === "unavailable") return `No usable answer (${o.code})`;
-  return `${o.status === "finalized" ? "Finalized" : "Included"} at height ${o.state.height}${o.execution_success ? "" : ", execution failed"}`;
+  return `${o.status === "finalized" ? "Finalized" : "Included"} at height ${o.state.height}${o.execution_success ? "" : ", execution failed"}, fee ${o.fee_paid} base units`;
 }
 
 /**

@@ -311,6 +311,35 @@ fn source_views_report_each_source_without_feeding() {
     assert!(!f.auth.family(&fam).unwrap().quarantined);
     assert_eq!(b.record(&fam).unwrap().unwrap(), before);
 
+    // Same block and result, different fee: `poll` would quarantine on this,
+    // so the report must not call it agreement, and it shows both fees.
+    let SourceObservation::Included { state, fee_paid, .. } = report.sources[0].observed.clone() else { unreachable!() };
+    let fee_lie = TxObservation {
+        included: true,
+        block_height: state.height,
+        block_hash: state.hash.clone(),
+        success: true,
+        gas_used: 21_000,
+        effective_gas_price: Amount(fee_paid.0 / 21_000 + 1),
+        l1_fee: Amount::ZERO,
+        operator_fee: Amount::ZERO,
+        confirmations: 1,
+        nonce_consumed_by: None,
+    };
+    f.sim.set_lie(&liar, hash, fee_lie).unwrap();
+    let report = b.source_views(&fam).unwrap();
+    let fees: Vec<_> = report
+        .sources
+        .iter()
+        .map(|s| match &s.observed {
+            SourceObservation::Included { state: at, fee_paid, .. } => (at.height, *fee_paid),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(fees[0].0, fees[1].0, "same block");
+    assert_ne!(fees[0].1, fees[1].1, "the differing fee is shown");
+    assert!(!report.agree, "a fee difference is a disagreement");
+
     f.sim.clear_lies(&liar);
     assert!(b.source_views(&fam).unwrap().agree);
     assert_eq!(b.source_views(&OperationFamilyId::unchecked("fam-none")).unwrap_err().code, ErrorCode::NotFound);

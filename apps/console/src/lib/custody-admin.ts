@@ -403,7 +403,8 @@ async function liftFreeze(principal: Principal, r: Route, origin: string, admin:
   } catch {
     return fail(500, "Console audit storage is unavailable. Nothing was sent.");
   }
-  const got = await upstream(origin, admin, r.upstream, "POST").catch(() => null);
+  // The helper signs only the freeze these approvals name, never whichever is current.
+  const got = await upstream(origin, admin, r.upstream, "POST", { at_commit_sequence: freeze.at_commit_sequence }).catch(() => null);
   if (!got) return fail(502, "The custody service did not confirm the lift. Read the freezes in force before lifting again.");
   if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused to lift the freeze.");
   withDb(env, (db) => audit(db, principal.username, "freeze.lifted", scope, `authority commit ${String(got.value)}`));

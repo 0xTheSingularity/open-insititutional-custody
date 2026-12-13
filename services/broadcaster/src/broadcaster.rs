@@ -27,10 +27,12 @@ enum Seen {
 pub enum SourceObservation {
     /// Not on this source's canonical chain.
     NotVisible,
-    /// Included at `state`, not yet final under the profile's commitment.
-    Included { state: StateReference, execution_success: bool },
-    /// Final at `state` under the profile's finality commitment.
-    Finalized { state: StateReference, execution_success: bool },
+    /// Included at `state`, not yet final under the profile's commitment,
+    /// with the fee this source reports.
+    Included { state: StateReference, execution_success: bool, fee_paid: Amount },
+    /// Final at `state` under the profile's finality commitment, with the fee
+    /// and the hash of the decoded effects this source reports.
+    Finalized { state: StateReference, execution_success: bool, fee_paid: Amount, effects_hash: Hash32 },
     /// The source gave no usable answer; `code` and `detail` say why.
     Unavailable { code: ErrorCode, detail: String },
 }
@@ -545,22 +547,32 @@ impl<A: LifecycleEndpoint + ?Sized> ChainBroadcaster<A> {
         let rec = self.load(family)?;
         let net = self.network(&rec.chain_profile_id)?;
         let tx_id = rec.signed.chain_tx_id.clone();
-        let sources: Vec<SourceView> = net
+        let (sources, seen_all): (Vec<SourceView>, Vec<Option<Seen>>) = net
             .client
             .sources()
             .into_iter()
             .map(|source| {
-                let observed = match self.observe_source(&net, &source, &tx_id) {
+                let seen = self.observe_source(&net, &source, &tx_id);
+                let observed = match &seen {
                     Ok(Seen::NotVisible) => SourceObservation::NotVisible,
-                    Ok(Seen::Included { state, execution_success, .. }) => SourceObservation::Included { state, execution_success },
-                    Ok(Seen::Finalized(ChainObservation::Finalized { state, execution_success, .. })) => SourceObservation::Finalized { state, execution_success },
+                    Ok(Seen::Included { state, execution_success, fee_paid }) => {
+                        SourceObservation::Included { state: state.clone(), execution_success: *execution_success, fee_paid: *fee_paid }
+                    }
+                    Ok(Seen::Finalized(ChainObservation::Finalized { state, execution_success, fee_paid, effects_hash, .. })) => SourceObservation::Finalized {
+                        state: state.clone(),
+                        execution_success: *execution_success,
+                        fee_paid: *fee_paid,
+                        effects_hash: *effects_hash,
+                    },
                     Ok(Seen::Finalized(other)) => SourceObservation::Unavailable { code: ErrorCode::UnverifiableTransaction, detail: format!("unexpected observation {other:?}") },
-                    Err(e) => SourceObservation::Unavailable { code: e.code, detail: e.detail },
+                    Err(e) => SourceObservation::Unavailable { code: e.code, detail: e.detail.clone() },
                 };
-                SourceView { source, observed }
+                (SourceView { source, observed }, seen.ok())
             })
-            .collect();
-        let agree = sources.iter().all(|s| !matches!(s.observed, SourceObservation::Unavailable { .. }) && s.observed == sources[0].observed);
+            .unzip();
+        // Agreement compares the complete observations, exactly as `poll`
+        // does before it quarantines, not the projection shown above.
+        let agree = seen_all.iter().all(|s| s.is_some() && *s == seen_all[0]);
         Ok(SourceReport { operation_family_id: family.clone(), chain_profile_id: rec.chain_profile_id, chain_tx_id: tx_id, read_at: self.clock.now(), sources, agree })
     }
 

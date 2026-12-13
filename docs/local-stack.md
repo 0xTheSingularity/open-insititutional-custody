@@ -155,7 +155,7 @@ object they submit with those keys, then apply the same checks as the public
 | `POST /local/v1/vaults` (body: vault) | Provisions the caller's credential for the new vault id, then `POST /v1/vaults` |
 | `POST /local/v1/configuration-proposals/{id}/approve` (body: `{"credential_id":"local-admin-1"}`) | That admin signs `signed_hash`; same as `POST /v1/configuration-proposals/{id}/approvals` |
 | `POST /local/v1/vaults/{id}/freeze`, `POST /local/v1/halt` (body: `{"reason":"..."}`) | The responder signs the `FreezeProposal`; same as the `/v1` freeze and halt |
-| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` | `local-admin-1` and `local-admin-2` sign the current freeze's `UnfreezeProposal` |
+| `POST /local/v1/vaults/{id}/unfreeze`, `POST /local/v1/halt/lift` (body: `{"at_commit_sequence":n}`) | `local-admin-1` and `local-admin-2` sign the `UnfreezeProposal` of the freeze committed at `n`; a freeze with another commit point is refused with 409 |
 
 A proposal needs two approvals (`local-admin-1`, `-2`, or `-3`). The local
 policy has no privilege-expansion delay, so the second approval activates it;

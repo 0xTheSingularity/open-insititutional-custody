@@ -12,6 +12,7 @@ import {
   readExport,
   rebroadcastAllowed,
   receiveTargets,
+  signatureMayExist,
   workflowView,
   type Workflow,
 } from "../src/lib/operations-model";
@@ -347,6 +348,13 @@ test("cases: an uncertain operation opens a case that says a signature may exist
   assert.ok(disagreement.safe_actions.some((a) => /^Do not rebroadcast/.test(a)));
   // Quarantine opens a case even when the lifecycle itself looks settled.
   assert.equal(at("CONFIRMED", quarantined)?.kind, "rpc_disagreement");
+
+  // A signature may exist without an issuance record while dispatch is in flight or was lost.
+  const may = (over: Record<string, unknown>) => signatureMayExist({ ...record, issuance: null, ...over } as never);
+  assert.deepEqual(
+    [may({}), may({ dispatch: "dispatching" }), may({ dispatch: "ready", last_error: { code: "ISSUANCE_UNCERTAIN", detail: "" } }), may({ dispatch: "ready", last_error: { code: "POLICY_DENIED", detail: "" } })],
+    [false, true, true, false],
+  );
 });
 
 test("migration: canary gaps and receipt matching reject near misses", () => {

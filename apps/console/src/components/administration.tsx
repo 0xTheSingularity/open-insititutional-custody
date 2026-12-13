@@ -70,7 +70,7 @@ import {
   type CustodyIntentRecord,
   type LocalCatalog,
 } from "@/lib/custody-model";
-import { readExport, receiveTargets, type OperationsExport } from "@/lib/operations-model";
+import { readExport, receiveTargets, signatureMayExist, type OperationsExport } from "@/lib/operations-model";
 import { sequenceGaps } from "@/lib/events";
 import {
   contentOf,
@@ -99,7 +99,7 @@ import {
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
 import type { AdminChange } from "@/lib/admin-changes";
-import { CustodyProposalDetails, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
+import { CustodyProposalDetails, activeReceipt, rejectedReason, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 import type { PolicyDraft } from "@/lib/console-routes";
 
@@ -696,7 +696,7 @@ function AdminChanges({
             {recent.filter((c) => !liftsDue.includes(c)).map((c) => (
               <li key={c.change_id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>
-                  {c.summary}: {c.status}
+                  {c.summary}: {c.status === "applied" ? "approved by the console admins" : c.status}
                   {c.decided_at ? ` ${time(c.decided_at)}` : ""}
                   {c.reason ? ` (${c.reason})` : ""}
                 </span>
@@ -1237,6 +1237,28 @@ type DraftRecord = PolicyDraft & { revision: number };
 
 function PoliciesSection({ principal }: { principal: Principal }) {
   const drafts = useConsole<DraftRecord[]>("policy-drafts");
+  // The custody state of every proposed draft, so the list says what happened to it.
+  const [outcomes, setOutcomes] = useState<Record<string, unknown>>({});
+  useEffect(() => {
+    let live = true;
+    for (const d of drafts.data ?? [])
+      if (d.status === "proposed" && d.proposal_id)
+        custodyRequest(`configuration-proposals/${encodeURIComponent(d.proposal_id)}`)
+          .then((p) => live && setOutcomes((all) => ({ ...all, [d.draft_id]: (p as CustodyProposal).state })))
+          .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [drafts.data]);
+  const draftStatus = (d: DraftRecord): [string, string] => {
+    if (d.status === "draft") return ["Draft, not active", tone.attention];
+    if (d.status === "withdrawn") return ["Withdrawn", ""];
+    const state = outcomes[d.draft_id];
+    if (activeReceipt(state)) return ["In force", tone.success];
+    if (rejectedReason(state) !== null) return ["Rejected by the custody service", tone.danger];
+    if (scheduledAt(state) !== null) return ["Signed, scheduled", tone.attention];
+    return ["Proposed, awaiting signatures", ""];
+  };
   const custody = useCustody(principal, { intents: true });
   const action = useAction();
   const author = can(principal, "config.request");
@@ -1377,13 +1399,13 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                     </TableCell>
                     <TableCell className="whitespace-normal text-sm">
                       {d.base_policy_id} epoch {d.base_policy_epoch}
-                      {active && active.policy_epoch !== d.base_policy_epoch && (
+                      {d.status === "draft" && active && active.policy_epoch !== d.base_policy_epoch && (
                         <Badge variant="outline" className={`ml-2 ${tone.danger}`}>Stale base</Badge>
                       )}
                     </TableCell>
                     <TableCell className="whitespace-normal">
-                      <Badge variant="outline" className={d.status === "draft" ? tone.attention : ""}>
-                        {d.status === "draft" ? "Draft, not active" : d.status === "proposed" ? "Proposed to the quorum" : "Withdrawn"}
+                      <Badge variant="outline" className={draftStatus(d)[1]}>
+                        {draftStatus(d)[0]}
                       </Badge>
                     </TableCell>
                     <TableCell className="whitespace-normal text-sm">{time(d.updated_at)}</TableCell>
@@ -1426,14 +1448,27 @@ function PoliciesSection({ principal }: { principal: Principal }) {
           <CardHeader>
             <CardTitle className="text-base">{open.title}</CardTitle>
             <CardDescription>
-              Edit the restricted policy content. Validation runs here and
-              again on the server; the diff and simulation compare against the
-              active epoch {active?.policy_epoch ?? "(unavailable)"}.
+              {open.status === "draft" && author
+                ? "Edit the restricted policy content. Validation runs here and again on the server. "
+                : "Read-only. "}
+              The diff and simulation compare against the active epoch{" "}
+              {active?.policy_epoch ?? "(unavailable)"}.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
+            {open.status !== "draft" && (
+              <Alert>
+                <LockKeyhole aria-hidden="true" />
+                <AlertTitle>{open.status === "proposed" ? "Locked: proposed to the administrative quorum" : "Locked: withdrawn"}</AlertTitle>
+                <AlertDescription>
+                  {open.status === "proposed"
+                    ? `This content was sent as custody proposal ${open.proposal_id} and can no longer be edited, withdrawn or proposed again. To change it, start a new draft from the active policy.`
+                    : "A withdrawn draft can no longer be edited or proposed. Start a new draft from the active policy."}
+                </AlertDescription>
+              </Alert>
+            )}
             <div className="space-y-2">
-              <Label htmlFor="draft-content">Draft content (JSON)</Label>
+              <Label htmlFor="draft-content">Draft content (JSON{open.status !== "draft" ? ", read-only" : ""})</Label>
               <Textarea
                 id="draft-content"
                 className="min-h-64 font-mono text-xs"
@@ -1764,14 +1799,17 @@ function FreezeSection({ principal }: { principal: Principal }) {
   const [reason, setReason] = useState("");
   const [understood, setUnderstood] = useState(false);
   const [outstanding, setOutstanding] = useState<{ intent_id: string; vault_id: string; lifecycle: string }[] | null>(null);
-  // Signed operations that are not final: a freeze stops new releases only.
+  // Operations whose signature may exist and that are not final: a freeze
+  // stops new releases only. In-flight or lost dispatches count too.
   useEffect(() => {
     let live = true;
     (async () => {
       const out: { intent_id: string; vault_id: string; lifecycle: string }[] = [];
-      for (const r of custody.records.filter((r) => r.issuance)) {
+      for (const r of custody.records.filter(signatureMayExist)) {
         const op = (await custodyRequest(`operations/${encodeURIComponent(r.built.candidate.operation_family_id)}`)) as { lifecycle: string };
-        if (!finalStates.has(op.lifecycle)) out.push({ intent_id: r.intent.intent_id, vault_id: r.intent.vault_id, lifecycle: op.lifecycle });
+        if (finalStates.has(op.lifecycle)) continue;
+        const lifecycle = r.issuance ? op.lifecycle : `dispatch ${r.last_error?.code === "ISSUANCE_UNCERTAIN" ? "outcome unknown" : "in flight"}, no issuance recorded`;
+        out.push({ intent_id: r.intent.intent_id, vault_id: r.intent.vault_id, lifecycle });
       }
       if (live) setOutstanding(out);
     })().catch(() => live && setOutstanding(null));

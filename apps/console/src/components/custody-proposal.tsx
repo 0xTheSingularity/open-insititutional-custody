@@ -153,8 +153,20 @@ export function CustodyProposalDetails({
         <p className="text-success">
           In force since {new Date(receipt.at * 1000).toLocaleString()}
           {receipt.commit_sequence !== null ? ` · authority commit ${receipt.commit_sequence} (activation receipt)` : ""}
-          {proposal.signatures?.length ? ` · ${proposal.signatures.length} administrator signatures` : ""}.
+.
         </p>
+      )}
+      {!!proposal.signatures?.length && (
+        <div>
+          <p className="text-muted-foreground">Administrator signatures over the hash below, as the custody service verified them:</p>
+          <ul className="list-disc pl-5">
+            {proposal.signatures.map((s) => (
+              <li key={s.credential_id} className="font-mono text-xs">
+                {s.credential_id}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {rejected && <p className="text-destructive">Rejected by the custody service: {rejected}. The active configuration did not change.</p>}
       {proposal.signed_hash && (

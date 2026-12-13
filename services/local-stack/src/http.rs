@@ -173,6 +173,12 @@ struct ApproveAs {
 struct Reason {
     reason: String,
 }
+/// The freeze a lift was approved for: its ordered commit point.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiftOf {
+    at_commit_sequence: u64,
+}
 
 /// `POST /local/v1/vaults` (administer on every vault): provision the
 /// caller's credential for the new vault id, then create it with
@@ -220,9 +226,18 @@ fn freeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminK
     }
 }
 
-fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope) -> OicResult<u64> {
+/// Sign and apply the lift of exactly the freeze committed at `approved`.
+/// A freeze renewed since the approval has another commit point and is
+/// refused, so approvals for an older freeze never lift a newer one.
+fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope, approved: u64) -> OicResult<u64> {
     let authority = s.api.coordinator.authority();
     let record = authority.freeze_record(&scope)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "scope is not frozen"))?;
+    if record.at_commit_sequence != approved {
+        return Err(OicError::new(
+            ErrorCode::Conflict,
+            format!("the freeze in force was committed at {}, not at the approved {approved}", record.at_commit_sequence),
+        ));
+    }
     let hash = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence).hash()?;
     s.api.unfreeze(p, scope, keys.quorum_sign(&hash)?)
 }
@@ -248,13 +263,25 @@ async fn halt(
     governed(s, &h, move |s, p, keys| freeze_with(s, p, keys, FreezeScope::Global, reason)).await
 }
 
-/// `POST /local/v1/vaults/{id}/unfreeze` (administer on the vault): the
-/// development admin quorum signs the current freeze's `UnfreezeProposal`.
-async fn unfreeze_vault(State(s): State<Arc<Stack>>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<u64>, HttpError> {
-    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Vault { vault_id: VaultId::unchecked(id) })).await
+/// `POST /local/v1/vaults/{id}/unfreeze` with `{"at_commit_sequence":n}`
+/// (administer on the vault): the development admin quorum signs the
+/// `UnfreezeProposal` of the freeze committed at `n`, and nothing else.
+async fn unfreeze_vault(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<LiftOf>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<u64>, HttpError> {
+    let LiftOf { at_commit_sequence } = body(b)?;
+    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Vault { vault_id: VaultId::unchecked(id) }, at_commit_sequence)).await
 }
 
-/// `POST /local/v1/halt/lift` (administer on every vault).
-async fn lift_halt(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<u64>, HttpError> {
-    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Global)).await
+/// `POST /local/v1/halt/lift` with `{"at_commit_sequence":n}` (administer on every vault).
+async fn lift_halt(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    b: Result<Json<LiftOf>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<u64>, HttpError> {
+    let LiftOf { at_commit_sequence } = body(b)?;
+    governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Global, at_commit_sequence)).await
 }

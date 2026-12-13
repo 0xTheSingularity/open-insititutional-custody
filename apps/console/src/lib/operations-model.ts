@@ -614,6 +614,16 @@ export function rebroadcastAllowed(op: CustodyOperation): boolean {
   );
 }
 
+/**
+ * Whether a signature for `record` may already exist: it was issued, its
+ * dispatch to the signers is still in flight, or the issuance outcome was
+ * lost. The custody service persists `dispatching` before it calls the
+ * signers and keeps it on error, so no issuance record is not proof.
+ */
+export function signatureMayExist(record: CustodyIntentRecord): boolean {
+  return !!record.issuance || record.dispatch === "dispatching" || record.last_error?.code === "ISSUANCE_UNCERTAIN";
+}
+
 const uncertain = new Set([
   "ISSUANCE_UNKNOWN",
   "SUBMISSION_UNKNOWN",

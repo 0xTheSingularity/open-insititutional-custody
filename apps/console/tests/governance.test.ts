@@ -150,6 +150,8 @@ test("a freeze applies at once for an admin; lifting needs a second admin's pass
   fake.freezes = [{ scope: { vault: { vault_id: vault } }, at_commit_sequence: 40, by: "local-freeze-responder", reason: "key compromise suspected", unfreeze_hash: "ee".repeat(32) }];
   const lifted = await custody(`freezes/vaults/${vault}/lift`, priya, "POST");
   assert.deepEqual([lifted.status, lifted.body.commit_sequence], [200, 51], JSON.stringify(lifted.body));
+  // The signing helper is told which freeze was approved, so it cannot sign a renewed one.
+  assert.deepEqual(seen.find((s) => s.url.endsWith("/unfreeze"))!.body, { at_commit_sequence: 40 });
   const actions = ((await consoleCall("audit?action=freeze", naman)).body.records as { action: string }[]).map((r) => r.action);
   for (const action of ["freeze.vault", "freeze.committed", "freeze.lift_quorum", "freeze.lift", "freeze.lifted"]) assert.ok(actions.includes(action), `${action} in ${actions}`);
 });
