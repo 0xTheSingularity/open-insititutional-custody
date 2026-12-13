@@ -1394,6 +1394,116 @@ fn frost_signed_shares_are_checked_by_the_coordinator_against_the_public_package
     }
 }
 
+/// A Bitcoin chain whose P2TR wallet is a FROST BIP-340 2-of-3 network key
+/// (`frost-secp256k1-tr`), with identity-signed shares
+/// ([`frost_identity_seed`]); also returns the key's public package.
+fn bitcoin_taproot_chain_with_identities(world: &World) -> (Chain, Bytes) {
+    use oic_crypto_provider_frost_secp256k1_tr::{run_dkg, FrostTaprootProvider};
+    use rand::{rngs::StdRng, SeedableRng};
+    let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig { accept_taproot: true, ..BitcoinSimConfig::with_seed([7; 32]) }, SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    let ids: Vec<ParticipantId> = (1..=3).map(pid).collect();
+    let providers: Vec<Arc<FrostTaprootProvider>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let provider = FrostTaprootProvider::new(p.clone(), [0x90 + i as u8; 32], Box::new(StdRng::seed_from_u64(70 + i as u64))).unwrap();
+            provider.set_identity_key(frost_identity_seed(i));
+            Arc::new(provider)
+        })
+        .collect();
+    for a in &providers {
+        for b in &providers {
+            if a.participant() != b.participant() {
+                a.set_peer_identity(b.participant(), b.identity_public_key().unwrap()).unwrap();
+            }
+        }
+    }
+    let refs: Vec<&FrostTaprootProvider> = providers.iter().map(|p| p.as_ref()).collect();
+    let ceremony = KeygenCeremony {
+        key_id: KeyId::unchecked("key-btc-tr"),
+        key_epoch: Epoch(1),
+        institution_id: inst(),
+        environment_id: env_id(),
+        participants: ids.clone(),
+        threshold: 2,
+        networks: vec![profile.network_id.clone()],
+        recovery_profile: "dkg".into(),
+    };
+    let dkg = run_dkg(&refs, &ceremony).unwrap();
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-tr");
+    sim.fund(wallet.address.as_slice(), 400_000).unwrap();
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-btc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 8,
+        symbol: "BTC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = btc_dest_script();
+    let display = oic_adapter_bitcoin::address::script_to_address(&dest, oic_adapter_bitcoin::address::AddressNetwork::Regtest).unwrap();
+    let destination = world.sign_destination(destination(&profile, "dest-btc", dest, display));
+    let mut roots = world.trust_roots(vec![profile.clone()]);
+    world.resign_trust(&mut roots, |t| {
+        t.accepted_verifier_builds.insert(profile.adapter_id.clone(), [adapter.manifest().verifier_build_hash].into());
+    });
+    roots.enrolled_materials = Some(world.enroll(&asset, &wallet, &key, &destination));
+    let mut nodes = Vec::new();
+    for p in &providers {
+        let node = open_node(p.participant(), roots.clone(), adapter.clone(), p.clone());
+        node.signer.load_key(&key, &dkg.sealed_shares.iter().find(|(q, _)| q == p.participant()).unwrap().1).unwrap();
+        nodes.push(node);
+    }
+    for a in &nodes {
+        for b in &nodes {
+            if a.id != b.id {
+                a.signer.set_peer_generation(&b.id, b.signer.generation()).unwrap();
+            }
+        }
+    }
+    let package = providers[0].network_public_package(&key.key_id).unwrap();
+    (Chain { profile, adapter, source: Arc::new(BitcoinSimulatorEvidence(sim)), key, wallet, asset, destination, nodes }, package)
+}
+
+/// Gap 0001-15 (a) on a Taproot network key: the coordinator checks the
+/// identity-signed BIP-340 shares with the Taproot backend's own packages,
+/// so a bad share is confirmed against its sender, not blamed on the
+/// aggregator.
+#[test]
+fn taproot_signed_shares_are_checked_by_the_coordinator_against_the_public_package() {
+    let world = World::new();
+    let (c, package) = bitcoin_taproot_chain_with_identities(&world);
+    assert_eq!(c.key.scheme, SchemeId::SchnorrBip340);
+    let pol = signed_policy(&world, &c.asset, 1, 10_000_000);
+    let intent = c.intent("intent-tr-signed", 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let mut eps = in_process(&c.nodes);
+    let (key_id, key_epoch) = (c.key.key_id.clone(), c.key.key_epoch);
+    let cheat: ShareRewrite = Box::new(move |session, _| {
+        use oic_crypto_provider_frost_secp256k1_tr::signed_share::{sign_share, ShareHeader};
+        let identity = SigningKey::from_bytes(&frost_identity_seed(1));
+        sign_share(&identity, &ShareHeader { session_id: session, key_id: &key_id, key_epoch, from: &pid(2) }, &[1; 32]).unwrap()
+    });
+    eps[1] = Arc::new(Cheating { inner: eps[1].clone(), share: Some(cheat), frame: None });
+    let store = mem_store();
+    let coord = coordinator(&world, &c, eps, store.clone()).with_participant_identities(frost_identities(3)).with_frost_public_package(c.key.key_id.clone(), package);
+    let j = job(&world, &c, &pol, &intent, "cand-tr-signed", 1, vec![pid(1), pid(2), pid(3)]);
+    let family = j.built.candidate.operation_family_id.clone();
+
+    let e = coord.execute(j).unwrap_err();
+    assert_eq!(e.code, ErrorCode::IssuanceUncertain, "{}", e.detail);
+    let (state, recorded, _) = recorded_abort(&store, &family);
+    assert_eq!(state, LifecycleState::IssuanceUnknown);
+    assert_eq!(e.culprits, vec![pid(2)], "{}", recorded.detail);
+    assert!(e.culprits_confirmed && recorded.culprits_confirmed, "{}", recorded.detail);
+    assert!(recorded.detail.contains("the coordinator confirmed signer-2 from the signed transcript"), "{}", recorded.detail);
+    assert_eq!(coord.retry_participants(&family, &c.key, &[pid(1), pid(2), pid(3)]).unwrap(), vec![pid(1), pid(3)]);
+}
+
 /// An endpoint that answers `open_session` as the signer network does for a
 /// peer it cannot reach.
 struct Unreachable(Arc<dyn SignerEndpoint>);

@@ -214,6 +214,32 @@ impl FrostSuite {
         }
     }
 
+    fn is_signed_share(self, share: &[u8]) -> bool {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::signed_share::is_signed_share(share),
+            FrostSuite::Taproot => frost_taproot::signed_share::is_signed_share(share),
+        }
+    }
+
+    /// The suite's own check of identity-signed shares against its public
+    /// and signing packages (each suite serializes its own group elements).
+    #[allow(clippy::too_many_arguments)]
+    fn attribute_signed_shares(
+        self,
+        public_package: &[u8],
+        signing_package: &[u8],
+        session_id: &SigningSessionId,
+        key_id: &KeyId,
+        key_epoch: Epoch,
+        identities: &BTreeMap<ParticipantId, [u8; 32]>,
+        shares: &[(ParticipantId, Bytes)],
+    ) -> OicResult<Vec<ParticipantId>> {
+        match self {
+            FrostSuite::Ed25519 => frost_ed25519::attribute_signed_shares(public_package, signing_package, session_id, key_id, key_epoch, identities, shares),
+            FrostSuite::Taproot => frost_taproot::attribute_signed_shares(public_package, signing_package, session_id, key_id, key_epoch, identities, shares),
+        }
+    }
+
     fn check_key(self, key: &KeyDescriptor) -> OicResult<()> {
         if key.backend_id != self.backend_id() || key.scheme != self.scheme() {
             return Err(OicError::unsupported(format!("this FROST driver requires a {:?} key of the {} backend", self.scheme(), self.backend_id())));
@@ -332,7 +358,7 @@ impl BackendDriver for FrostDriver {
         public_package: Option<&Bytes>,
     ) -> OicResult<Vec<ParticipantId>> {
         let public = public_package.ok_or_else(|| OicError::unsupported(format!("no FROST public key package configured for key {}", ctx.key.key_id)))?;
-        if !shares.iter().any(|(_, b)| oic_crypto_provider_frost_ed25519::signed_share::is_signed_share(b.as_slice())) {
+        if !shares.iter().any(|(_, b)| self.suite.is_signed_share(b.as_slice())) {
             return Err(OicError::unsupported("the signers released plain shares (no identity keys), so a share's sender cannot be proven"));
         }
         let mut packages = transcript.iter().filter(|m| m.round == 2 && m.session_id == *ctx.session_id).map(|m| &m.payload);
@@ -340,7 +366,7 @@ impl BackendDriver for FrostDriver {
         if packages.any(|other| other != package) {
             return Err(OicError::invalid_request("the relayed signing packages differ"));
         }
-        oic_crypto_provider_frost_ed25519::attribute_signed_shares(public.as_slice(), package.as_slice(), ctx.session_id, &ctx.key.key_id, ctx.key.key_epoch, identities, shares)
+        self.suite.attribute_signed_shares(public.as_slice(), package.as_slice(), ctx.session_id, &ctx.key.key_id, ctx.key.key_epoch, identities, shares)
     }
 }
 
