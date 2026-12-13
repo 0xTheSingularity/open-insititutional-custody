@@ -922,7 +922,8 @@ impl Signer {
         }
         let delay = roots.trust_config.privilege_expansion_delay_seconds;
         let outcome = if diff.direction == ChangeDirection::Widening && delay > 0 {
-            let activates_at = UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?);
+            let earliest = UnixSeconds(now.0.checked_add(delay).ok_or_else(|| OicError::invalid_request("delay overflows"))?);
+            let activates_at = self.after_discarded(&change, earliest)?;
             let outcome = TrustChangeOutcome { kind, epoch: change.epoch(), hash, diff, state: TrustChangeState::Scheduled { activates_at } };
             events.push(SignerEvent::TrustChangeScheduled {
                 kind,
@@ -1073,6 +1074,33 @@ impl Signer {
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => Ok(()),
             _ => ratchet_floor(self.ledger.as_ref(), participant, self.generation, &name, activates_at.0),
         }
+    }
+
+    /// `earliest`, or one second after the latest activation time this
+    /// signer discarded for `change` when that is not earlier: a reload
+    /// drops a stored copy scheduled at or before the discarded time, so a
+    /// new schedule of the same change must activate strictly after it.
+    fn after_discarded(&self, change: &TrustChange, earliest: UnixSeconds) -> OicResult<UnixSeconds> {
+        use std::cmp::Ordering;
+        let (ledger, participant, name) = (self.ledger.as_ref(), &self.identity.participant_id, discarded_floor(change)?);
+        let floor = match floor_vs(ledger, participant, self.generation, &name, earliest.0)? {
+            Some(Ordering::Equal) => earliest.0,
+            // The floor is above `earliest`: find it (it only rises, so
+            // `lo` stays at or below it and `hi` above it).
+            Some(Ordering::Less) => {
+                let (mut lo, mut hi) = (earliest.0 + 1, u64::MAX);
+                loop {
+                    let mid = lo + (hi - lo) / 2;
+                    match floor_vs(ledger, participant, self.generation, &name, mid)? {
+                        Some(Ordering::Equal) => break mid,
+                        Some(Ordering::Less) => lo = mid + 1,
+                        _ => hi = mid - 1,
+                    }
+                }
+            }
+            _ => return Ok(earliest),
+        };
+        Ok(UnixSeconds(floor.checked_add(1).ok_or_else(|| OicError::invalid_request("activation time overflows"))?))
     }
 
     /// Raise a rollback-protected floor for `change`'s activation time, so a

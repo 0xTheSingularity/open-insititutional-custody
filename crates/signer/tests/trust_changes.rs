@@ -604,6 +604,35 @@ fn discard_survives_a_restored_store_file() {
     assert_eq!(s.scheduled_trust_changes().len(), 1, "the new schedule survives a restart");
 }
 
+/// Codex finding on PR #113: a change discarded and proposed again in the
+/// same second is scheduled after the discarded time, so the new schedule
+/// survives a restart instead of being dropped as the discarded copy.
+///
+/// Verify: `cargo test -p oic-signer --test trust_changes same_second`
+#[test]
+fn rescheduling_in_the_same_second_as_a_discard_survives_a_restart() {
+    let d = delayed();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust-changes.cbor");
+    let t0 = now();
+    let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    let mut wider = s.trust_config().successor().unwrap();
+    wider.chain_profiles.push(sol_profile());
+    let wider = TrustChange::SignerTrust(sign(&d.c.world, wider));
+    let out = s.propose_trust_change(wider.clone(), t0).unwrap();
+    assert!(s.discard_scheduled_trust_change(out.kind, out.hash, "rejected").unwrap());
+    let again = s.propose_trust_change(wider.clone(), t0).unwrap();
+    assert_eq!(again.state, TrustChangeState::Scheduled { activates_at: UnixSeconds(t0.0 + DELAY + 1) }, "after the discarded time");
+    // Discarded again, then proposed with a clock five seconds behind: the
+    // discarded time is above now + delay.
+    assert!(s.discard_scheduled_trust_change(again.kind, again.hash, "rejected").unwrap());
+    let again = s.propose_trust_change(wider, UnixSeconds(t0.0 - 5)).unwrap();
+    assert_eq!(again.state, TrustChangeState::Scheduled { activates_at: UnixSeconds(t0.0 + DELAY + 2) });
+    drop(s);
+    let s = reopen_with_store(&d, d.roots.clone(), Arc::new(FileTrustChangeStore::new(&path))).unwrap();
+    assert_eq!(s.scheduled_trust_changes(), vec![again], "the acknowledged schedule survives a restart");
+}
+
 /// CodeRabbit finding on PR #113: a due change whose activation fails in
 /// the ledger stays scheduled, so the next call puts it in force.
 ///
