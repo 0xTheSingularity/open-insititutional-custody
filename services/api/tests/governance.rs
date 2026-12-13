@@ -1065,6 +1065,37 @@ async fn policy_waits_for_the_signer_quorum() {
         .expect("the signers accept the policy the API activated");
 }
 
+/// Codex finding on PR #113: a policy scheduled with two signatures is
+/// rejected when it falls due after the signer quorum rose to three, since
+/// the signers would refuse it; the policy in force stays.
+///
+/// Verify: `cargo test -p oic-service-api --test governance scheduled_policy_rechecks`
+#[tokio::test]
+async fn scheduled_policy_rechecks_the_signer_quorum_when_due() {
+    let (world, evm, _dir, api, app) = setup(DELAY);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let wider = policy(2, vec![rule(&c.asset.asset_id, 1, 20_000_000)]);
+    let (_, proposal) = call(&app, "POST", "/v1/policies/proposals", "admin", Some(serde_json::to_value(&wider).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, scheduled) = admin_approves(&app, &world, &proposal, 1).await;
+    assert_eq!(state(&scheduled), "scheduled", "{scheduled}");
+
+    let mut higher = genesis.successor().unwrap();
+    higher.governance.admin_quorum = 3;
+    let (_, trust) = call(&app, "POST", "/v1/signer-trust/proposals", "admin", Some(serde_json::to_value(&higher).unwrap())).await;
+    for n in 0..3 {
+        admin_approves(&app, &world, &trust, n).await;
+    }
+    assert_eq!(api.current_signer_trust().unwrap().governance.admin_quorum, 3);
+
+    world.clock.advance(DELAY);
+    let (_, done) = call(&app, "POST", &format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap()), "admin", None).await;
+    assert_eq!(state(&done), "rejected", "{done}");
+    assert_eq!(world.authority.active_policy().unwrap().unwrap().policy_epoch, Epoch(1));
+}
+
 /// Codex finding on PR #113: administrators can raise the signer quorum
 /// from two to three through the API. They first re-sign the enrollment in
 /// force with all three (`POST /v1/material-enrollment/proposals`), which

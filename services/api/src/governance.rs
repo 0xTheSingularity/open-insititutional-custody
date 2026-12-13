@@ -764,6 +764,10 @@ impl<S: AuthorityStore> Api<S> {
                     let scheduled = authority.scheduled_policy()?;
                     if scheduled.as_ref().map(|s| s.policy_hash) != Some(proposal.signed_hash) {
                         ProposalState::Rejected { reason: "a newer policy superseded this scheduled change".into() }
+                    } else if !self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)? {
+                        // Signer governance changed during the delay: the
+                        // signers would refuse this policy.
+                        ProposalState::Rejected { reason: "the signer governance in force no longer carries a quorum of this policy's signatures".into() }
                     } else {
                         match authority.activate_scheduled_policy() {
                             Ok(seq) => {
