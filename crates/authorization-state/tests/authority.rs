@@ -1841,3 +1841,52 @@ fn admin_roster_widening_waits_narrowing_is_immediate_and_both_survive_reopen() 
     assert_eq!(a.admin_roster().unwrap(), narrower, "the roster in force survives a restart");
     assert_eq!(a.scheduled_admin_roster().unwrap(), None);
 }
+
+/// Codex finding on PR #117: administrators stay separate from approval
+/// credentials whichever is enrolled first. A roster naming an enrolled
+/// approver's id or key is refused, so is a credential matching a scheduled
+/// roster's administrator, and so is a roster holding the authority's own
+/// receipt key.
+///
+/// Verify: `cargo test -p oic-authorization-state --test authority admin_roster_keeps`
+#[test]
+fn admin_roster_keeps_administrators_separate_from_approvers() {
+    use oic_policy_kernel::{sign_admin_roster, ApproverCredential, ApproverKey};
+    let e = setup();
+    let mut delayed = policy(2, &[]);
+    delayed.privilege_expansion_delay_seconds = DAY;
+    e.auth.set_policy(&resign(delayed, &[1, 2])).unwrap();
+    let approver = SigningKey::from_bytes(&[90; 32]);
+    let enroll = |id: &str, key: &SigningKey| {
+        let change = CredentialChange {
+            institution_id: inst(),
+            environment_id: env(),
+            credential_id: CredentialId::unchecked(id),
+            previous_change: 0,
+            credential: Some(ApproverCredential {
+                credential_id: CredentialId::unchecked(id),
+                person_id: CredentialId::unchecked(id),
+                verifying_key: ApproverKey::Ed25519(key.verifying_key()),
+                role: ApprovalRole::TreasuryApprover,
+            }),
+        };
+        let h = change.hash().unwrap();
+        e.auth.change_credential(change, vec![sign_cred(&admin(1), &h), sign_cred(&admin(2), &h)])
+    };
+    enroll("approver-1", &approver).unwrap();
+    let genesis = e.auth.admin_roster().unwrap();
+    let with = |id: &str, key: &SigningKey| {
+        let mut r = genesis.successor().unwrap();
+        r.admin_keys.push((CredentialId::unchecked(id), key.verifying_key()));
+        sign_admin_roster(r, &[admin(1), admin(2)]).unwrap()
+    };
+    assert_eq!(code(e.auth.propose_admin_roster(&with("approver-1", &SigningKey::from_bytes(&[91; 32])))), ErrorCode::InvalidRequest, "an approver's id");
+    assert_eq!(code(e.auth.propose_admin_roster(&with("admin-9", &approver))), ErrorCode::InvalidRequest, "an approver's key");
+    assert_eq!(code(e.auth.propose_admin_roster(&with("admin-9", &authority_key()))), ErrorCode::InvalidRequest, "the receipt key");
+
+    // admin-4 waits out the delay; meanwhile its key cannot become an approver.
+    let admin4 = SigningKey::from_bytes(&[4; 32]);
+    assert!(matches!(e.auth.propose_admin_roster(&with("admin-4", &admin4)).unwrap(), PolicyChangeOutcome::Scheduled { .. }));
+    assert_eq!(code(enroll("approver-2", &admin4)), ErrorCode::InvalidRequest);
+    assert_eq!(code(enroll("admin-4", &SigningKey::from_bytes(&[92; 32]))), ErrorCode::InvalidRequest);
+}

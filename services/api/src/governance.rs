@@ -108,7 +108,13 @@ pub enum ConfigurationChange {
     Enrollment { enrollment: MaterialEnrollment, min_signatures: u8 },
     /// The next signer trust configuration, signer governance included;
     /// administrators sign `signer_trust_hash` (see `signer_trust.rs`).
-    SignerTrust { config: Box<oic_signer::SignerTrustConfig> },
+    /// `min_signatures` is set by a re-signing (`POST /v1/signer-trust/resign`):
+    /// the proposal waits for that many administrator signatures.
+    SignerTrust {
+        config: Box<oic_signer::SignerTrustConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_signatures: Option<u8>,
+    },
     /// Enrollment or revocation of a governed API credential (see
     /// `credentials.rs`); administrators sign the change's hash.
     ApiCredential { change: ApiCredentialChange },
@@ -770,7 +776,7 @@ impl<S: AuthorityStore> Api<S> {
             ProposalState::PendingApprovals => {
                 // Signer trust: the signers' delay. Roster: both quorums.
                 match &proposal.change {
-                    ConfigurationChange::SignerTrust { config } => return self.advance_signer_trust(proposal.clone(), config, now),
+                    ConfigurationChange::SignerTrust { config, min_signatures } => return self.advance_signer_trust(proposal.clone(), config, *min_signatures, now),
                     ConfigurationChange::AdminRoster { roster } => return self.advance_admin_roster(proposal.clone(), roster, now),
                     _ => {}
                 }
@@ -866,7 +872,18 @@ impl<S: AuthorityStore> Api<S> {
                     let roster = oic_signer::AdminRoster::clone(roster);
                     return self.activate_admin_roster(proposal, &roster, now);
                 }
-                _ => self.apply(&proposal, now)?,
+                // A roster change during the delay may have removed a signer
+                // or raised the quorum: recheck against the roster in force,
+                // as the signers will.
+                _ => {
+                    let roster = authority.admin_roster()?;
+                    let signer_side = !matches!(proposal.change, ConfigurationChange::Destination { .. }) || self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)?;
+                    if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(roster.admin_quorum) || !signer_side {
+                        ProposalState::Rejected { reason: format!("the admin roster in force (epoch {}) no longer carries a quorum of this change's signatures", roster.roster_epoch.0) }
+                    } else {
+                        self.apply(&proposal, now)?
+                    }
+                }
             },
             _ => return Ok(proposal),
         };

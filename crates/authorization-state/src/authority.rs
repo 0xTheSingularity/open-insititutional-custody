@@ -193,6 +193,9 @@ impl<S: AuthorityStore> Authority<S> {
     /// once; a widening one is scheduled for the policy's
     /// `privilege_expansion_delay_seconds`.
     pub fn propose_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<PolicyChangeOutcome> {
+        if roster.admin_keys.iter().any(|(_, k)| *k == self.verifying_key()) {
+            return Err(OicError::invalid_request("administrative and authority signing keys must be separate"));
+        }
         let AuthorityOutput::PolicyChange(outcome) = self.execute(AuthorityCommand::ProposeAdminRoster { roster: roster.clone() })? else { unreachable!() };
         Ok(outcome)
     }

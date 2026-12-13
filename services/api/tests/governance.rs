@@ -1400,3 +1400,82 @@ async fn governed_api_credential_activates_after_quorum_and_delay_then_revokes()
     let (status, error) = call(&app, "GET", "/v1/signers", "only-read", None).await;
     assert_eq!((status, error["code"].as_str()), (StatusCode::BAD_REQUEST, Some("UNSUPPORTED_CAPABILITY")));
 }
+
+/// Codex finding on PR #117: a destination scheduled under one roster is
+/// checked again when due, so removing one of its signers during the delay
+/// rejects it rather than activating it on a quorum the signers refuse.
+///
+/// Verify: `cargo test -p oic-service-api --test governance scheduled_destination`
+#[tokio::test]
+async fn scheduled_destination_is_rechecked_against_the_roster_in_force() {
+    let (world, evm, _dir, api, app) = setup(DELAY);
+    let c = &evm.chain;
+    let mut proposed = c.destination.clone();
+    proposed.version += 1;
+    proposed.administrative_signatures.clear();
+    proposed.address = c.wallet.address.clone();
+    proposed.address_display = c.wallet.address_display.clone();
+    let (_, proposal) = call(&app, "POST", "/v1/destinations/proposals", "admin", Some(serde_json::to_value(&proposed).unwrap())).await;
+    admin_approves(&app, &world, &proposal, 0).await;
+    let (_, two) = admin_approves(&app, &world, &proposal, 1).await;
+    assert!(two["state"]["scheduled"].is_object(), "{two}");
+
+    // Removing admin-2 narrows and applies at once.
+    let mut removed = world.authority.admin_roster().unwrap().successor().unwrap();
+    removed.admin_keys.retain(|(id, _)| id.as_str() != "admin-2");
+    let (_, roster) = propose_roster(&app, &removed).await;
+    admin_approves(&app, &world, &roster, 0).await;
+    let (_, done) = admin_approves(&app, &world, &roster, 2).await;
+    assert_eq!(state(&done), "active", "{done}");
+
+    world.clock.advance(DELAY);
+    let activate = format!("/v1/configuration-proposals/{}/activate", proposal["proposal_id"].as_str().unwrap());
+    let (status, after) = call(&app, "POST", &activate, "admin", None).await;
+    assert_eq!((status, state(&after)), (StatusCode::OK, "rejected".into()), "{after}");
+    assert_eq!(api.destination_versions(&c.destination.destination_id).unwrap().len(), 1, "never in force");
+}
+
+/// Codex finding on PR #117: signers check the signer trust configuration
+/// they hold against a new roster, so a roster under which it lacks a quorum
+/// is refused. Raising the quorum from two to three first re-signs it with
+/// three (`POST /v1/signer-trust/resign`), alongside the enrollment.
+///
+/// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
+#[tokio::test]
+async fn roster_quorum_rise_needs_a_resigned_signer_trust_config() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let c = &evm.chain;
+    let genesis = oic_signer::sign_signer_trust_config(world.trust_roots(vec![c.profile.clone()]).trust_config, &world.admins[..2]).unwrap();
+    api.install_signer_trust(&genesis).unwrap();
+    let enrollment = oic_policy_kernel::sign_material_enrollment(
+        oic_policy_kernel::material_enrollment(inst(), env_id(), Epoch(1), [&c.asset], [&c.wallet], [&vault()], [&c.key], [&c.destination]).unwrap(),
+        &world.admins,
+    )
+    .unwrap();
+    api.install_material_enrollment(&enrollment).unwrap();
+    let mut higher = world.authority.admin_roster().unwrap().successor().unwrap();
+    higher.admin_quorum = 3;
+    let (status, refused) = propose_roster(&app, &higher).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the configuration carries only two: {refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("signer trust configuration"), "{refused}");
+
+    assert_eq!(call(&app, "POST", "/v1/signer-trust/resign", "admin", Some(json!({ "min_signatures": 4 }))).await.0, StatusCode::BAD_REQUEST);
+    let (status, resign) = call(&app, "POST", "/v1/signer-trust/resign", "admin", Some(json!({ "min_signatures": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{resign}");
+    assert_eq!(resign["diff"]["direction"], "narrowing");
+    admin_approves(&app, &world, &resign, 0).await;
+    let (_, two) = admin_approves(&app, &world, &resign, 1).await;
+    assert_eq!(state(&two), "pending_approvals", "asked for three: {two}");
+    let (_, three) = admin_approves(&app, &world, &resign, 2).await;
+    assert_eq!(state(&three), "active", "{three}");
+    let installed = api.current_signer_trust().unwrap();
+    assert_eq!((installed.config_epoch, installed.administrative_signatures.len()), (Epoch(2), 3));
+    assert_eq!(installed.chain_profiles, genesis.chain_profiles, "nothing else changed");
+
+    let (status, proposal) = propose_roster(&app, &higher).await;
+    assert_eq!(status, StatusCode::OK, "{proposal}");
+    for n in 0..3 {
+        admin_approves(&app, &world, &proposal, n).await;
+    }
+    assert_eq!(world.authority.admin_roster().unwrap().admin_quorum, 3);
+}

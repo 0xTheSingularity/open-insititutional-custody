@@ -665,6 +665,20 @@ impl Transition<'_> {
     fn check_admin_roster(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<Hash32> {
         oic_policy_kernel::verify_admin_roster(roster, &self.config.institution_id, &self.config.environment_id)?;
         oic_policy_kernel::verify_admin_roster_succession(&self.roster(), roster)?;
+        // Administrators stay separate from approval credentials (any id ever
+        // enrolled, any key in force) and freeze responders, whichever was
+        // enrolled first.
+        let st = self.state.borrow();
+        for (id, key) in &roster.admin_keys {
+            let approver = st.ordered_approvals.as_ref().is_some_and(|a| {
+                a.credentials.contains_key(id)
+                    || a.credentials.values().any(|r| r.credential.as_ref().is_some_and(|c| c.verifying_key == oic_policy_kernel::ApproverKey::Ed25519(*key)))
+            });
+            if approver || self.config.freeze_responders.iter().any(|(rid, rk)| rid == id || rk == key) {
+                return Err(OicError::invalid_request(format!("administrator {id} must be separate from approval credentials and freeze responders")));
+            }
+        }
+        drop(st);
         oic_policy_kernel::admin_roster_hash(roster)
     }
 

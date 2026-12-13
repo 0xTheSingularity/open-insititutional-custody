@@ -39,6 +39,14 @@ use crate::governance::is_final;
 use oic_authorization_state::{admin_roster_diff, PolicyChangeOutcome, ScheduledAdminRoster};
 use oic_signer::{admin_roster_hash, check_admin_roster_order, check_admin_roster_shape, verify_admin_roster, verify_admin_roster_succession, AdminRoster};
 
+/// Serializes the authority's roster scheduling with the API store's record
+/// of it. The authority keeps one scheduled roster and the store marks one
+/// proposal scheduled; two approvals racing between those two writes could
+/// otherwise leave the authority holding one roster and the store the other.
+/// The authority is a single fenced writer in this process, so a process-wide
+/// lock covers every writer.
+static ROSTER_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Body of `GET /v1/admin-roster`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRosterStatus {
@@ -119,7 +127,7 @@ impl<S: AuthorityStore> Api<S> {
         check_admin_roster_shape(&roster, &authority.config().institution_id, &authority.config().environment_id)?;
         let current = authority.admin_roster()?;
         check_admin_roster_order(&current, &roster)?;
-        self.check_enrollment_under(&roster)?;
+        self.check_trust_under(&roster)?;
         let diff = admin_roster_diff(&current, &roster);
         let hash = admin_roster_hash(&roster)?;
         self.new_proposal(principal, ConfigurationChange::AdminRoster { roster: Box::new(roster) }, hash, diff)
@@ -134,15 +142,39 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Refuse (`InvalidSignature`) a roster under which the installed
-    /// material enrollment lacks an administrative quorum; else a guard that
-    /// the enrollment checked is still the one stored, for the write that
-    /// relies on the check.
-    fn check_enrollment_under(&self, roster: &AdminRoster) -> OicResult<Guard> {
+    /// material enrollment, the signer trust configuration in force or a
+    /// scheduled one lacks an administrative quorum: signers check each
+    /// against the roster they hold and would refuse it, leaving them on
+    /// another roster than the authority. Else guards that what was checked
+    /// is still stored, for the write that relies on the check. Prepare a
+    /// higher quorum by re-signing first (`POST /v1/material-enrollment/proposals`,
+    /// `POST /v1/signer-trust/resign`).
+    fn check_trust_under(&self, roster: &AdminRoster) -> OicResult<Vec<Guard>> {
         let enrollment = self.store.material_enrollment()?;
         if let Some(e) = &enrollment {
             oic_policy_kernel::verify_material_enrollment_admin_signatures(e, &roster.admin_keys, roster.admin_quorum)?;
         }
-        Guard::new(crate::assets::ENROLLMENT.0, crate::assets::ENROLLMENT.1, enrollment.as_ref())
+        let current: Option<oic_signer::SignerTrustConfig> = self.store.record(crate::signer_trust::SIGNER_TRUST.0, crate::signer_trust::SIGNER_TRUST.1)?;
+        let proposals = self.signer_trust_proposal_records()?;
+        let scheduled: Vec<_> = proposals.iter().filter(|p| matches!(p.state, ProposalState::Scheduled { .. })).filter_map(ConfigurationProposal::signed_signer_trust).collect();
+        for c in current.iter().chain(&scheduled) {
+            let n = oic_policy_kernel::count_quorum_signatures(&oic_signer::signer_trust_hash(c)?.0, &c.administrative_signatures, &roster.admin_keys);
+            if n < usize::from(roster.admin_quorum) {
+                return Err(OicError::invalid_signature(format!(
+                    "signer trust configuration epoch {} carries {n} of the {} signatures the proposed roster needs; re-sign it first",
+                    c.config_epoch.0, roster.admin_quorum
+                )));
+            }
+        }
+        fn signer_trust_proposal(body: &str) -> bool {
+            serde_json::from_str::<ConfigurationProposal>(body).is_ok_and(|p| matches!(p.change, ConfigurationChange::SignerTrust { .. }))
+        }
+        let records: Vec<(&str, &ConfigurationProposal)> = proposals.iter().map(|p| (p.proposal_id.as_str(), p)).collect();
+        Ok(vec![
+            Guard::new(crate::assets::ENROLLMENT.0, crate::assets::ENROLLMENT.1, enrollment.as_ref())?,
+            Guard::new(crate::signer_trust::SIGNER_TRUST.0, crate::signer_trust::SIGNER_TRUST.1, current.as_ref())?,
+            Guard::matching("proposal", signer_trust_proposal, &records)?,
+        ])
     }
 
     /// The administrators whose signatures count toward an enrollment: the
@@ -224,8 +256,9 @@ impl<S: AuthorityStore> Api<S> {
                 Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
             }
         }
-        let enrollment = match self.check_enrollment_under(&signed) {
-            Ok(guard) => guard,
+        let _serial = ROSTER_WRITES.lock();
+        let guards = match self.check_trust_under(&signed) {
+            Ok(guards) => guards,
             Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
         };
         let state = match authority.propose_admin_roster(&signed) {
@@ -237,7 +270,7 @@ impl<S: AuthorityStore> Api<S> {
                 // An enrollment activated since the check fails the guard;
                 // the next approval or activation decides again.
                 let swap = ("proposal", proposal.proposal_id.as_str(), &proposal, &scheduled);
-                self.store.replace_record_and_update_others(swap, &[enrollment], |other: ConfigurationProposal| {
+                self.store.replace_record_and_update_others(swap, &guards, |other: ConfigurationProposal| {
                     (matches!(other.change, ConfigurationChange::AdminRoster { .. }) && matches!(other.state, ProposalState::Scheduled { .. }))
                         .then(|| ConfigurationProposal { state: ProposalState::Rejected { reason: reason.clone() }, ..other })
                 })?;
@@ -253,13 +286,14 @@ impl<S: AuthorityStore> Api<S> {
     /// rejected when the authority now schedules another roster or the
     /// enrollment in force lacks a quorum of its administrators.
     pub(crate) fn activate_admin_roster(&self, proposal: ConfigurationProposal, roster: &AdminRoster, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
+        let _serial = ROSTER_WRITES.lock();
         let authority = self.coordinator.authority();
         let state = if admin_roster_hash(&authority.admin_roster()?)? == proposal.signed_hash {
             // Put in force by an earlier attempt whose state write was lost.
             ProposalState::Active { at: now, commit_sequence: None }
         } else if authority.scheduled_admin_roster()?.map(|s| s.roster_hash) != Some(proposal.signed_hash) {
             ProposalState::Rejected { reason: "a newer admin roster superseded this scheduled change".into() }
-        } else if let Err(e) = self.check_enrollment_under(roster) {
+        } else if let Err(e) = self.check_trust_under(roster) {
             ProposalState::Rejected { reason: e.detail }
         } else {
             match authority.activate_scheduled_admin_roster() {

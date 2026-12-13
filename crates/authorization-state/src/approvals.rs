@@ -110,11 +110,15 @@ pub(crate) fn change_credential(
             if state.ordered_approvals.as_ref().is_some_and(|a| a.credentials.len() >= MAX_APPROVER_CREDENTIALS) {
                 return Err(OicError::invalid_request("approval credential capacity reached"));
             }
-            if roster.admin_keys.iter().chain(&config.freeze_responders).any(|(id, _)| id == &credential.credential_id) {
+            // The roster in force and a scheduled one: an approver must not
+            // become an administrator when a scheduled roster activates.
+            let scheduled = state.scheduled_admin_roster.as_ref().map_or(&[][..], |s| &s.roster.admin_keys[..]);
+            let administrative = || roster.admin_keys.iter().chain(scheduled).chain(&config.freeze_responders);
+            if administrative().any(|(id, _)| id == &credential.credential_id) {
                 return Err(OicError::invalid_request("approval and administrative credential identities must be separate"));
             }
             if let ApproverKey::Ed25519(key) = &credential.verifying_key {
-                if roster.admin_keys.iter().chain(&config.freeze_responders).any(|(_, k)| k == key) {
+                if administrative().any(|(_, k)| k == key) {
                     return Err(OicError::invalid_request("approval and administrative credentials must be separate"));
                 }
             }

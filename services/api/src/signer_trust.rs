@@ -32,10 +32,10 @@
 //! Verify: `cargo test -p oic-service-api --test governance signer_trust`
 
 use crate::*;
-use oic_authorization_state::ChangeDirection;
+use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
 use oic_signer::{check_signer_trust_order, check_signer_trust_shape, signer_trust_diff, signer_trust_hash, verify_signer_trust_config, verify_signer_trust_succession, SignerTrustConfig};
 
-const SIGNER_TRUST: (&str, &str) = ("signer_trust", "current");
+pub(crate) const SIGNER_TRUST: (&str, &str) = ("signer_trust", "current");
 
 /// Body of `GET /v1/signer-trust`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +54,7 @@ impl ConfigurationProposal {
     /// proposals and before the quorum.
     pub fn signed_signer_trust(&self) -> Option<SignerTrustConfig> {
         match (&self.change, &self.state) {
-            (ConfigurationChange::SignerTrust { config }, ProposalState::Scheduled { .. } | ProposalState::Active { .. }) => {
+            (ConfigurationChange::SignerTrust { config, .. }, ProposalState::Scheduled { .. } | ProposalState::Active { .. }) => {
                 let mut signed = SignerTrustConfig::clone(config);
                 signed.administrative_signatures = self.signatures.clone();
                 Some(signed)
@@ -149,7 +149,36 @@ impl<S: AuthorityStore> Api<S> {
         check_signer_trust_order(&current, &config)?;
         let diff = signer_trust_diff(Some(&current), &config);
         let hash = signer_trust_hash(&config)?;
-        self.new_proposal(principal, ConfigurationChange::SignerTrust { config: Box::new(config) }, hash, diff)
+        self.new_proposal(principal, ConfigurationChange::SignerTrust { config: Box::new(config), min_signatures: None }, hash, diff)
+    }
+
+    /// Propose signing the signer trust configuration in force again, one
+    /// epoch up and otherwise unchanged (`POST /v1/signer-trust/resign`, body
+    /// `{"min_signatures": n}`), requiring `administer` on every vault. It
+    /// collects administrator signatures through approvals and stays
+    /// `pending_approvals` until at least `min_signatures` of the roster in
+    /// force count, then goes in force at once: nothing widens. Use it, with
+    /// the enrollment re-signing, before raising the roster's quorum, which
+    /// signers accept only when the configuration they hold carries it.
+    /// `InvalidRequest` for `min_signatures` 0 or above the roster's size.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance roster_quorum_rise`
+    pub fn propose_signer_trust_resign(&self, principal: &ApiCredential, request: crate::assets::EnrollmentResign) -> OicResult<ConfigurationProposal> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        let admins = self.coordinator.authority().admin_roster()?.admin_keys.len();
+        if request.min_signatures == 0 || usize::from(request.min_signatures) > admins {
+            return Err(OicError::invalid_request(format!("min_signatures must be between 1 and the {admins} administrators in force")));
+        }
+        let current = self.current_signer_trust()?;
+        let next = current.successor()?;
+        let diff = ConfigDiff::from_entries(vec![DiffEntry {
+            path: "administrative_signatures".into(),
+            before: Some(format!("{} signatures", current.administrative_signatures.len())),
+            after: Some(format!("at least {} signatures", request.min_signatures)),
+            widens: false,
+        }]);
+        let hash = signer_trust_hash(&next)?;
+        self.new_proposal(principal, ConfigurationChange::SignerTrust { config: Box::new(next), min_signatures: Some(request.min_signatures) }, hash, diff)
     }
 
     /// Move a signer trust proposal collecting signatures forward and
@@ -158,7 +187,7 @@ impl<S: AuthorityStore> Api<S> {
     /// only the newest scheduled configuration, so scheduling one rejects
     /// every other scheduled signer trust proposal in the same transaction:
     /// two proposals reaching quorum together leave one scheduled.
-    pub(crate) fn advance_signer_trust(&self, proposal: ConfigurationProposal, config: &SignerTrustConfig, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
+    pub(crate) fn advance_signer_trust(&self, proposal: ConfigurationProposal, config: &SignerTrustConfig, min_signatures: Option<u8>, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
         let current = self.current_signer_trust()?;
         let mut signed = config.clone();
         signed.administrative_signatures = proposal.signatures.clone();
@@ -175,6 +204,10 @@ impl<S: AuthorityStore> Api<S> {
                 Err(e) if e.code == ErrorCode::InvalidSignature => return Ok(proposal),
                 Err(e) => return self.settle(proposal, ProposalState::Rejected { reason: e.detail }),
             }
+        }
+        // A re-signing waits for every signature it asked for.
+        if min_signatures.is_some_and(|n| oic_policy_kernel::count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(n)) {
+            return Ok(proposal);
         }
         let delay = current.privilege_expansion_delay_seconds;
         if proposal.diff.direction == ChangeDirection::Narrowing || delay == 0 {
@@ -202,7 +235,7 @@ impl<S: AuthorityStore> Api<S> {
                 if stored != proposal {
                     return Ok(stored);
                 }
-                self.advance_signer_trust(stored, config, now)
+                self.advance_signer_trust(stored, config, min_signatures, now)
             }
             Err(e) => Err(e),
         }
@@ -220,7 +253,7 @@ impl<S: AuthorityStore> Api<S> {
     /// have removed a signer; signers would refuse it). A repeat after a lost
     /// acknowledgement finds it in force and completes.
     pub(crate) fn apply_signer_trust(&self, proposal: ConfigurationProposal, now: UnixSeconds) -> OicResult<ConfigurationProposal> {
-        let ConfigurationChange::SignerTrust { config } = &proposal.change else {
+        let ConfigurationChange::SignerTrust { config, .. } = &proposal.change else {
             return Err(OicError::internal("not a signer trust proposal"));
         };
         let mut signed = SignerTrustConfig::clone(config);

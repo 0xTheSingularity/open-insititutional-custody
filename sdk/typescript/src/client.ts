@@ -325,6 +325,16 @@ export class OicClient {
   async proposeEnrollmentResign(minSignatures: number): Promise<ConfigurationProposal> {
     return this.request("POST", "/v1/material-enrollment/proposals", { min_signatures: minSignatures });
   }
+
+  /**
+   * `POST /v1/signer-trust/resign` (administer on every vault): re-sign the
+   * signer trust configuration in force one epoch up, pending until
+   * `minSignatures` administrators signed. Do this and
+   * {@link proposeEnrollmentResign} before raising the roster's quorum.
+   */
+  async proposeSignerTrustResign(minSignatures: number): Promise<ConfigurationProposal> {
+    return this.request("POST", "/v1/signer-trust/resign", { min_signatures: minSignatures });
+  }
 }
 
 export interface TransferParams {

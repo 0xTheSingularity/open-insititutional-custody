@@ -184,7 +184,7 @@ impl<'a, S: AuthorityStore> AuthorityRpcServer<'a, S> {
             reuses_receipt_key(&node.transport_key)
                 || node.participant_keys.values().any(reuses_receipt_key)
                 || node.attestation_key.as_ref().is_some_and(reuses_receipt_key)
-        }) || authority.config().admin_keys.iter().chain(&authority.config().freeze_responders).any(|(_, key)| key == &receipt_key)
+        }) || authority.admin_roster()?.admin_keys.iter().chain(&authority.config().freeze_responders).any(|(_, key)| key == &receipt_key)
         {
             return Err(OicError::invalid_request("authority receipt key must be distinct from node and administrative keys"));
         }
