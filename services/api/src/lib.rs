@@ -1266,7 +1266,11 @@ impl<S: AuthorityStore> Api<S> {
         // instead of the replacement on top of the still-active originals.
         let family = &record.built.candidate.operation_family_id;
         let replacing = (!record.superseded.is_empty()).then_some(family);
-        if replacing.is_some() {
+        // A cancellation only pays its own fee: raising it to the unwanted
+        // transfer's outflow would refuse the cancel for lack of the very
+        // funds it exists to stop moving. The family is still left out of
+        // the reservations, so its earlier candidates are not counted twice.
+        if replacing.is_some() && !record.built.decoded.is_cancellation() {
             let siblings: Vec<ResourceClaims> = self.coordinator.authority().store().read(|s| {
                 s.reservations
                     .values()
