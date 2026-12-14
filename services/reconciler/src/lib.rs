@@ -48,8 +48,21 @@ pub struct AllowancePairs {
     pub as_of_height: u64,
     /// Hash of that block.
     pub as_of_hash: Bytes,
-    /// `(token, spender, permit2)`, sorted, each 20/20 bytes.
-    pub pairs: Vec<(Bytes, Bytes, bool)>,
+    /// Sorted by `(token, spender, permit2)`.
+    pub pairs: Vec<AllowancePair>,
+}
+
+/// One `(token, spender, permit2)` an owner's indexed logs named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowancePair {
+    /// Contract that emitted the log (20 bytes); for Permit2 pairs, the token.
+    pub token: Bytes,
+    /// Spender the log named (20 bytes).
+    pub spender: Bytes,
+    /// Named by a Permit2 log, not a token `Approval`.
+    pub permit2: bool,
+    /// The value the last such log set, 32 bytes; zero after a revocation.
+    pub last_logged: Bytes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -728,13 +741,14 @@ impl Reconciler {
 
     /// Every `(token, spender, permit2)` an indexed log of `owner` ever
     /// named on `chain_profile_id`, revoked ones included, sorted, with the
-    /// last scanned block. These are the pairs whose live allowance a node
+    /// value the last log set and the last scanned block. These are the pairs whose live allowance a node
     /// can be asked for (`EvmRpcClient::live_allowance_inventory`): a pair
     /// revoked by its last log may have been raised again without one.
     /// Errors as [`Self::allowance_inventory`].
     pub fn allowance_pairs(&self, chain_profile_id: &ChainProfileId, owner: &[u8; 20]) -> OicResult<AllowancePairs> {
         let (height, hash, last) = self.indexed_allowances(chain_profile_id, owner)?;
-        Ok(AllowancePairs { as_of_height: height, as_of_hash: hash, pairs: last.into_keys().collect() })
+        let pairs = last.into_iter().map(|((token, spender, permit2), last_logged)| AllowancePair { token, spender, permit2, last_logged }).collect();
+        Ok(AllowancePairs { as_of_height: height, as_of_hash: hash, pairs })
     }
 
     /// The last indexed allowance value per `(token, spender, permit2)` of

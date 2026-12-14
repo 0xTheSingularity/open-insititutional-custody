@@ -53,6 +53,7 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     tool("cast", &["rpc", "--rpc-url", &url, "anvil_setCode", &hex_addr(&PERMIT2_ADDRESS), &runtime]).unwrap();
     let facet_arg = tool("cast", &["abi-encode", "constructor(address)", &hex_addr(&token)]).unwrap();
     let diamond = deploy(&url, &artifact("AllowanceFixtures.sol", "MiniDiamond"), &facet_arg);
+    let spoofer = deploy(&url, &artifact("AllowanceFixtures.sol", "ApprovalSpoofer"), "");
 
     let dir = tempfile::tempdir().unwrap();
     let reconciler = Reconciler::open(
@@ -105,6 +106,9 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     // B: a Permit2 allowance; D: an allowance no log ever named.
     send(&url, &PERMIT2_ADDRESS, "approve(address,address,uint160,uint48)", &[&hex_addr(&token), &hex_addr(&b), "5", "1"]);
     send(&url, &token, "approveSilently(address,uint256)", &[&hex_addr(&d), "9"]);
+    // A contract with no allowance() names the wallet in a zero-value log: it
+    // cannot be read and must not block evidence.
+    send(&url, &spoofer, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
 
     let inventory = |reconciler: &Reconciler| {
         let bundle = client.build_evidence(&[owner], &[], None, Commitment::Latest).unwrap();
@@ -134,10 +138,16 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     let (inv, bundle) = inventory(&reconciler);
     assert_eq!(inv.entries, vec![], "{inv:?}");
     oic_adapter_evm::check_allowances(&bundle, &owner).unwrap();
+    // An unreadable pair keeps the value its last log set: a non-zero spoof
+    // is refused exactly as the logs alone would refuse it.
+    send(&url, &spoofer, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "3"]);
+    let (inv, bundle) = inventory(&reconciler);
+    assert_eq!(inv.entries, vec![AllowanceEntry { token: Bytes(spoofer.to_vec()), spender: Bytes(a.to_vec()), amount: word(3), permit2: false }]);
+    assert_eq!(oic_adapter_evm::check_allowances(&bundle, &owner).unwrap_err().code, ErrorCode::UnsupportedCapability);
 
     // The loupe probe reveals the diamond and nothing about the plain token.
     let ev = client.build_evidence(&[], &[diamond, token], None, Commitment::Latest).unwrap();
     assert_eq!(diamond_facets(ev.items[&loupe_key(&diamond)].as_slice()).unwrap(), Some(vec![token]));
     assert_eq!(diamond_facets(ev.items[&loupe_key(&token)].as_slice()).unwrap(), None);
-    println!("live allowances: silent raise and silent spend read from state, Permit2 refused then locked down, diamond detected");
+    println!("live allowances: silent raise and silent spend read from state, Permit2 refused then locked down, spoofed logs fall back to their value, diamond detected");
 }

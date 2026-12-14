@@ -85,3 +85,14 @@ contract MiniDiamond {
         }
     }
 }
+
+/// Emits `Approval`-shaped logs naming any owner and has no `allowance`
+/// (every call to it reverts): what any contract can do to an enrolled
+/// wallet. Such logs must not block evidence.
+contract ApprovalSpoofer {
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+
+    function spoof(address owner, address spender, uint256 value) external {
+        emit Approval(owner, spender, value);
+    }
+}

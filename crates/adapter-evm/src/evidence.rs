@@ -103,31 +103,52 @@ pub fn loupe_key(contract: &Address) -> String {
     format!("loupe:{}", hex::encode(contract))
 }
 
-/// Creation code that, run by `eth_call` without a `to` at the evidence
-/// block, `STATICCALL`s `contract.facetAddresses()` and returns a 32-byte
-/// success word (0 or 1) followed by whatever the call returned.
+/// Creation code that, run by `eth_call` without a `to`, `STATICCALL`s
+/// `target` with `calldata` and returns a 32-byte success word (0 or 1)
+/// followed by whatever the call returned; decode it with [`probe_result`].
 ///
-/// Why a probe and not a plain `eth_call` to the contract: a plain call
-/// that reverts comes back as a node error, which cannot be told apart from
-/// a failing node without parsing error text. Inside the probe a revert is
+/// Why a probe and not a plain `eth_call` to `target`: a plain call that
+/// reverts comes back as a node error, which cannot be told apart from a
+/// failing node without parsing error text. Inside the probe a revert is
 /// data, so any node error remains an error and the source fails closed.
 ///
 /// ```
-/// use oic_adapter_evm::evidence::loupe_probe;
-/// let probe = loupe_probe(&[0xaa; 20]);
-/// assert!(probe.windows(20).any(|w| w == [0xaa; 20]));
+/// use oic_adapter_evm::evidence::call_probe;
+/// let probe = call_probe(&[0xaa; 20], &[1, 2, 3, 4]);
+/// assert!(probe.windows(20).any(|w| w == [0xaa; 20]) && probe.ends_with(&[1, 2, 3, 4]));
 /// ```
-pub fn loupe_probe(contract: &Address) -> Vec<u8> {
-    let mut code = vec![0x63];
-    code.extend_from_slice(&FACET_ADDRESSES_SELECTOR); // PUSH4 selector
-    code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]); // SHL 224; MSTORE at 0
-    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00, 0x73]); // retSize, retOffset, argsSize 4, argsOffset, PUSH20
-    code.extend_from_slice(contract);
+pub fn call_probe(target: &Address, calldata: &[u8]) -> Vec<u8> {
+    const PREFIX_LEN: u16 = 57;
+    let len = u16::try_from(calldata.len()).expect("probe calldata fits in 64 KiB").to_be_bytes();
+    let mut code = vec![0x61, len[0], len[1], 0x61];
+    code.extend_from_slice(&PREFIX_LEN.to_be_bytes());
+    code.extend_from_slice(&[0x60, 0x00, 0x39]); // CODECOPY the calldata to memory 0
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x61, len[0], len[1], 0x60, 0x00, 0x73]); // retSize, retOffset, argsSize, argsOffset, PUSH20
+    code.extend_from_slice(target);
     code.extend_from_slice(&[0x5a, 0xfa]); // GAS; STATICCALL
     code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE success at 0
     code.extend_from_slice(&[0x3d, 0x60, 0x00, 0x60, 0x20, 0x3e]); // RETURNDATACOPY to 32
     code.extend_from_slice(&[0x3d, 0x60, 0x20, 0x01, 0x60, 0x00, 0xf3]); // RETURN 0..32+size
+    debug_assert_eq!(code.len(), usize::from(PREFIX_LEN));
+    code.extend_from_slice(calldata);
     code
+}
+
+/// What a [`call_probe`] run reports: `Some(returned data)` when the call
+/// succeeded, `None` when it reverted. `UnverifiableTransaction` when the
+/// output is shorter than one word, its first word is neither 0 nor 1, or
+/// it exceeds [`MAX_CODE_BYTES`].
+pub fn probe_result(probe_output: &[u8]) -> OicResult<Option<&[u8]>> {
+    if probe_output.len() < 32 || probe_output.len() > MAX_CODE_BYTES || probe_output[..31].iter().any(|b| *b != 0) || probe_output[31] > 1 {
+        return Err(OicError::unverifiable("call probe output must start with a 0 or 1 success word"));
+    }
+    Ok((probe_output[31] == 1).then(|| &probe_output[32..]))
+}
+
+/// [`call_probe`] of `contract.facetAddresses()`, the EIP-2535 loupe; its
+/// output is the `loupe:` item.
+pub fn loupe_probe(contract: &Address) -> Vec<u8> {
+    call_probe(contract, &FACET_ADDRESSES_SELECTOR)
 }
 
 /// The facets an EIP-2535 diamond reports, decoded from a [`loupe_probe`]
@@ -137,9 +158,7 @@ pub fn loupe_probe(contract: &Address) -> Vec<u8> {
 /// A plain contract has no `facetAddresses()` and reverts, or answers with
 /// something that is not a non-empty address list; both are `None`.
 /// EIP-2535 requires every diamond to implement the loupe, and a diamond
-/// with no facets cannot run any function. `UnverifiableTransaction` when
-/// the output is shorter than one word, its first word is neither 0 nor 1,
-/// or it exceeds [`MAX_CODE_BYTES`].
+/// with no facets cannot run any function. Errors as [`probe_result`].
 ///
 /// ```
 /// use oic_adapter_evm::evidence::diamond_facets;
@@ -151,13 +170,7 @@ pub fn loupe_probe(contract: &Address) -> Vec<u8> {
 /// assert_eq!(diamond_facets(&out).unwrap(), Some(vec![[0xfa; 20]]));
 /// ```
 pub fn diamond_facets(probe_output: &[u8]) -> OicResult<Option<Vec<Address>>> {
-    if probe_output.len() < 32 || probe_output.len() > MAX_CODE_BYTES || probe_output[..31].iter().any(|b| *b != 0) || probe_output[31] > 1 {
-        return Err(OicError::unverifiable("loupe probe output must start with a 0 or 1 success word"));
-    }
-    if probe_output[31] == 0 {
-        return Ok(None);
-    }
-    let ret = &probe_output[32..];
+    let Some(ret) = probe_result(probe_output)? else { return Ok(None) };
     let word = |i: usize| ret.get(32 * i..32 * (i + 1));
     let small = |w: &[u8]| -> Option<usize> { w[..24].iter().all(|b| *b == 0).then(|| u64::from_be_bytes(w[24..].try_into().expect("8 bytes")) as usize) };
     let (Some(offset), Some(n)) = (word(0).and_then(small), word(1).and_then(small)) else { return Ok(None) };
@@ -344,7 +357,8 @@ pub struct AllowanceEntry {
 /// `(token, spender, permit2)`, drop zeros, sort the entries, and record the
 /// indexed head as `as_of_height`/`as_of_hash`. A live source then replaces
 /// each value with the one the chain reports at the evidence block for
-/// every pair any log ever named, zero or not
+/// every pair any log ever named, zero or not (a pair whose contract
+/// cannot answer `allowance` keeps its logged value)
 /// (`EvmRpcClient::live_allowance_inventory` in `services/chain-rpc`), so
 /// an allowance raised, lowered or spent without an `Approval` log is seen
 /// for those pairs. Insert it under [`allowances_key`] of the owner. The

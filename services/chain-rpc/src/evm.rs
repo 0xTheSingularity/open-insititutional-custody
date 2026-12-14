@@ -19,7 +19,7 @@ use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_evm::address::{keccak256, Address};
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, loupe_key, loupe_probe, AllowanceEntry, AllowanceInventory, PERMIT2_ADDRESS, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, loupe_key, loupe_probe, call_probe, probe_result, AllowanceEntry, AllowanceInventory, PERMIT2_ADDRESS, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
 use oic_adapter_evm::{gas_limit_for_estimate, network_binding, recover_address, EvmFeeModel, ADAPTER_ID, VERSION_TYPE2};
@@ -564,11 +564,17 @@ impl EvmRpcClient {
     /// that does not emit `Approval`) is then the chain's own. A Permit2
     /// amount counts even after its expiration: an expired allowance is
     /// revoked only by `Lockdown` or a new approval, and the refusal stays
-    /// conservative. Errors: `StaleEvidence` when the pairs do not cover
-    /// the state or a node call fails (a token that reverts on `allowance`
-    /// fails closed), `UnverifiableTransaction` for an answer that is not
-    /// the ABI shape. Pairs no log ever named cannot be read; see
-    /// `oic_adapter_evm::evidence::AllowanceInventory`. Test:
+    /// conservative.
+    ///
+    /// Each read runs through `oic_adapter_evm::evidence::call_probe`, so a
+    /// contract that reverts on `allowance` or answers in another shape is
+    /// data, not an error: the pair keeps the value its last log set. Any
+    /// contract can emit an `Approval`-shaped log naming the wallet, and
+    /// such a log must not block evidence; the result is never less than
+    /// the logs alone show. Errors: `StaleEvidence` when the pairs do not
+    /// cover the state or a node call fails, `InvalidRequest` for a pair
+    /// that is not 20/20/32 bytes. Pairs no log ever named cannot be read;
+    /// see `oic_adapter_evm::evidence::AllowanceInventory`. Test:
     /// `live_allowances_follow_the_chain_not_the_logs` (tests/evm_allowances.rs).
     pub fn live_allowance_inventory(&self, owner: &Address, pairs: &oic_service_reconciler::AllowancePairs, state: &StateReference) -> OicResult<AllowanceInventory> {
         if pairs.as_of_height < state.height || (pairs.as_of_height == state.height && pairs.as_of_hash != state.hash) {
@@ -580,30 +586,29 @@ impl EvmRpcClient {
         let at = json!({ "blockHash": to_hex(state.hash.as_slice()), "requireCanonical": true });
         let word = |w: &[u8]| -> Vec<u8> { [&[0u8; 12][..], w].concat() };
         let mut entries = Vec::new();
-        for (token, spender, permit2) in &pairs.pairs {
-            if token.len() != 20 || spender.len() != 20 {
+        for p in &pairs.pairs {
+            let (Ok(token), Ok(spender)) = (<Address>::try_from(p.token.as_slice()), <Address>::try_from(p.spender.as_slice())) else {
                 return Err(OicError::invalid_request("allowance pairs must name 20-byte token and spender addresses"));
+            };
+            if p.last_logged.len() != 32 {
+                return Err(OicError::invalid_request("allowance pair's logged value must be 32 bytes"));
             }
-            let (to, data, out_len) = if *permit2 {
+            let (target, data, out_len) = if p.permit2 {
                 // allowance(address,address,address) -> (uint160, uint48, uint48)
-                (PERMIT2_ADDRESS.to_vec(), [&[0x92, 0x7d, 0xa1, 0x05][..], &word(owner), &word(token.as_slice()), &word(spender.as_slice())].concat(), 96)
+                (PERMIT2_ADDRESS, [&[0x92, 0x7d, 0xa1, 0x05][..], &word(owner), &word(&token), &word(&spender)].concat(), 96)
             } else {
                 // allowance(address,address) -> uint256
-                (token.0.clone(), [&[0xdd, 0x62, 0xed, 0x3e][..], &word(owner), &word(spender.as_slice())].concat(), 32)
+                (token, [&[0xdd, 0x62, 0xed, 0x3e][..], &word(owner), &word(&spender)].concat(), 32)
             };
-            let call = json!({ "to": to_hex(&to), "data": to_hex(&data) });
-            let out = data_bytes(&self.rpc.call_value("eth_call", json!([call, at.clone()]))?, "allowance")?;
-            if out.len() != out_len || (*permit2 && out[..12].iter().any(|b| *b != 0)) {
-                return Err(OicError::unverifiable(format!(
-                    "allowance of 0x{} for spender 0x{} returned {} bytes, not the ABI shape",
-                    hex::encode(&token.0),
-                    hex::encode(&spender.0),
-                    out.len()
-                )));
-            }
-            let amount = out[..32].to_vec();
+            let call = json!({ "data": to_hex(&call_probe(&target, &data)) });
+            let out = data_bytes(&self.rpc.call_value("eth_call", json!([call, at.clone()]))?, "allowance probe")?;
+            let amount = match probe_result(&out)? {
+                Some(ret) if ret.len() == out_len && !(p.permit2 && ret[..12].iter().any(|b| *b != 0)) => ret[..32].to_vec(),
+                // Reverted or not the ABI shape: not readable, keep the logged value.
+                _ => p.last_logged.0.clone(),
+            };
             if amount.iter().any(|b| *b != 0) {
-                entries.push(AllowanceEntry { token: token.clone(), spender: spender.clone(), amount: Bytes(amount), permit2: *permit2 });
+                entries.push(AllowanceEntry { token: p.token.clone(), spender: p.spender.clone(), amount: Bytes(amount), permit2: p.permit2 });
             }
         }
         Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: state.height, as_of_hash: state.hash.clone(), entries })
