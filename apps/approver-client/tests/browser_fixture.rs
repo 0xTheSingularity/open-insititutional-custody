@@ -3,8 +3,8 @@
 //! `tests/browser.mjs` runs it as the `browser-fixture` example:
 //!
 //! ```text
-//! cargo run -p oic-approver-client --example browser-fixture -- generate evm|solana <dir>
-//! cargo run -p oic-approver-client --example browser-fixture -- order evm|solana <command.json> <out.json>
+//! cargo run -p oic-approver-client --example browser-fixture -- generate evm|solana|bitcoin|xrpl <dir>
+//! cargo run -p oic-approver-client --example browser-fixture -- order evm|solana|bitcoin|xrpl <command.json> <out.json>
 //! ```
 //!
 //! `generate` writes `provision.json`, `initial.json`, `package.json`, and
@@ -22,11 +22,7 @@ fn write(path: impl AsRef<Path>, value: &impl serde::Serialize) {
 }
 fn main() {
     let args: Vec<_> = env::args().collect();
-    let chain = if args.get(2).is_some_and(|s| s == "solana") {
-        d2::Chain::Solana
-    } else {
-        d2::Chain::Evm
-    };
+    let chain = args.get(2).map_or(d2::Chain::Evm, |name| d2::Chain::parse(name).unwrap_or_else(|| panic!("unknown chain {name}; use evm, solana, bitcoin or xrpl")));
     let mut scenario = Scenario::new(chain);
     match args.get(1).map(String::as_str) {
         Some("generate") => {
@@ -60,6 +56,6 @@ fn main() {
             checkpoint.ancestors = vec![approval.block, middle.block];
             write(&args[4], &checkpoint);
         }
-        _ => panic!("generate|order evm|solana directory-or-command [output]"),
+        _ => panic!("generate|order evm|solana|bitcoin|xrpl directory-or-command [output]"),
     }
 }

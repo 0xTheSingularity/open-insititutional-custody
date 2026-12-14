@@ -259,8 +259,11 @@ async fn run(context: runtime::Context, dir: PathBuf, chain: d2::Chain) {
 }
 fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().expect("approver_network OUTPUT_DIR [evm|solana]"));
-    let chain = if args.next().as_deref() == Some("solana") { d2::Chain::Solana } else { d2::Chain::Evm };
+    let dir = PathBuf::from(args.next().expect("approver_network OUTPUT_DIR [evm|solana|bitcoin|xrpl]"));
+    let chain = match args.next() {
+        None => d2::Chain::Evm,
+        Some(name) => d2::Chain::parse(&name).unwrap_or_else(|| panic!("unknown chain {name}; use evm, solana, bitcoin or xrpl")),
+    };
     fs::create_dir_all(&dir).unwrap();
     assert!(!dir.join("journal").exists(), "use a fresh run directory");
     runtime::Runner::new(runtime::Config::new().with_storage_directory(dir.join("journal"))).start(|context| run(context, dir, chain));

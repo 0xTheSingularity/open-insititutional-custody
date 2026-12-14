@@ -39,6 +39,20 @@ pub enum Chain {
     Xrpl,
 }
 
+impl Chain {
+    /// The chain a D2 run names on its command line: `evm`, `solana`,
+    /// `bitcoin` or `xrpl`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "evm" => Some(Self::Evm),
+            "solana" => Some(Self::Solana),
+            "bitcoin" => Some(Self::Bitcoin),
+            "xrpl" => Some(Self::Xrpl),
+            _ => None,
+        }
+    }
+}
+
 /// The P2WPKH script the Bitcoin fixture pays (witness program `5e` x 20).
 pub fn bitcoin_destination_script() -> Vec<u8> {
     let mut script = vec![0x00, 0x14];

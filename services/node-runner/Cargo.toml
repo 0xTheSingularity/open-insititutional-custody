@@ -28,6 +28,8 @@ oic-one-time-state-ledger = { workspace = true }
 oic-adapter-api = { workspace = true }
 oic-adapter-solana = { workspace = true }
 oic-adapter-evm = { workspace = true }
+oic-adapter-bitcoin = { workspace = true }
+oic-adapter-xrpl = { workspace = true }
 oic-peer-wire = { workspace = true }
 oic-service-signer-net = { workspace = true }
 oic-service-witness = { workspace = true }
