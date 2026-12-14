@@ -93,7 +93,8 @@ pub fn run(dir: &Path, halt_floor: &Path) -> OicResult<()> {
 
 /// Open the signer core of `dir` without serving it: everything [`run`]
 /// does before it binds `core.sock`. Returns the core, its signer and, in a
-/// Solana topology, its FROST provider (`None` in an EVM topology).
+/// FROST (Solana or XRPL) topology, its FROST provider (`None` in a
+/// cggmp24 EVM or Bitcoin topology).
 pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>, Arc<Signer>, Option<Arc<FrostEd25519Provider>>)> {
     let config = files::read_config(dir)?;
     if config.role != Role::Signer {
@@ -112,9 +113,10 @@ pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>,
     let minimum_halt_sequence = crate::halt::read_floor(halt_floor)?;
 
     let clock = Arc::new(SystemClock);
-    let (frost, ecdsa): (Option<Arc<FrostEd25519Provider>>, Option<Arc<Cggmp24Secp256k1Provider>>) = match config.chain {
-        files::Chain::Solana => (Some(Arc::new(provider(dir, &config, &roster)?)), None),
-        files::Chain::Evm => (None, Some(Arc::new(ecdsa_provider(dir, &config, &roster)?))),
+    let (frost, ecdsa): (Option<Arc<FrostEd25519Provider>>, Option<Arc<Cggmp24Secp256k1Provider>>) = if config.chain.frost() {
+        (Some(Arc::new(provider(dir, &config, &roster)?)), None)
+    } else {
+        (None, Some(Arc::new(ecdsa_provider(dir, &config, &roster)?)))
     };
     let crypto: Arc<dyn oic_crypto_provider::CryptoProvider> = match (&frost, &ecdsa) {
         (Some(p), _) => p.clone(),
@@ -126,10 +128,7 @@ pub(crate) fn open(dir: &Path, halt_floor: &Path) -> OicResult<(Arc<SignerCore>,
     })?;
     let ledger = Arc::new(FileLedger::open_fenced(dir.join("ledger"), Arc::new(FileHighWater::new(witness)))?);
     let key_store = dir.join("keys");
-    let adapter: Arc<dyn ChainAdapter> = match config.chain {
-        files::Chain::Solana => Arc::new(oic_adapter_solana::SolanaAdapter),
-        files::Chain::Evm => Arc::new(oic_adapter_evm::EvmAdapter),
-    };
+    let adapter: Arc<dyn ChainAdapter> = config.chain.adapter();
     let signer = Arc::new(Signer::open(
         SignerIdentity {
             participant_id: files::participant(index),
@@ -238,14 +237,15 @@ fn epoch_floor(config: &files::NodeConfig) -> OicResult<Arc<FileKeyEpochFloor>> 
     Ok(Arc::new(FileKeyEpochFloor::new(witness.with_extension("epochs"))))
 }
 
-/// This signer's cggmp24 provider (EVM topologies; not audited, never use
-/// with real funds): the share-sealing key from the token or `sealing.key`,
+/// This signer's cggmp24 provider (EVM and Bitcoin topologies, for the
+/// chain's scheme; not audited, never use with real funds): the
+/// share-sealing key from the token or `sealing.key`,
 /// the durable epoch floor, and the identity key that signs its round
 /// messages, which is this signer's `peer.key`; each peer's identity is the
 /// participant key the roster lists for it.
 pub(crate) fn ecdsa_provider(dir: &Path, config: &files::NodeConfig, roster: &SignedRoster) -> OicResult<Cggmp24Secp256k1Provider> {
     let me = files::participant(config.index);
-    let scheme = SchemeId::EcdsaSecp256k1Keccak256Prehashed;
+    let scheme = config.chain.ecdsa_scheme().ok_or_else(|| OicError::invalid_request("this topology's chain key is not a cggmp24 key"))?;
     let provider = match &config.key_protection {
         Some(settings) => Cggmp24Secp256k1Provider::for_scheme_with_key_protection(scheme, me.clone(), Arc::new(settings.open()?), Box::new(rand::rngs::OsRng))?,
         None => Cggmp24Secp256k1Provider::for_scheme(scheme, me.clone(), files::read_key32(dir, "sealing.key")?, Box::new(rand::rngs::OsRng))?,

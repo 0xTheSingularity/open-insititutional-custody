@@ -183,6 +183,22 @@ impl SignerEndpoint for RemoteSigner {
         }
     }
 
+    /// Send one `SessionControl::Open` for an envelope with several payloads
+    /// for the key (a multi-input Bitcoin spend). The core verifies it once
+    /// and opens one session per payload, exchanging each one's rounds with
+    /// its peers; the ids returned are `oic_signer::payload_session_id` of
+    /// each payload the envelope carries for the key and scheme (the
+    /// signer's own selection), each `Waiting` until
+    /// [`SignerEndpoint::await_prepared`] for it succeeds.
+    fn open_payload_sessions(&self, envelope: &AuthorizationEnvelope, materials: &SigningMaterials, now: UnixSeconds) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        let body = &envelope.body;
+        let mine: Vec<&NativeSigningPayload> =
+            body.native_signing_payloads.iter().filter(|p| p.required_key_id == body.key_id && p.scheme_id == materials.key.scheme).collect();
+        let ids = mine.iter().map(|p| oic_signer::payload_session_id(&body.signer_session_id, p.payload_index, mine.len())).collect::<OicResult<Vec<_>>>()?;
+        self.open_session(envelope, materials, now)?;
+        Ok(ids.into_iter().map(|id| (id, ProtocolStep::Waiting)).collect())
+    }
+
     /// Send `SessionControl::OpenUser` with the user's round-1 payload and
     /// return this core's own round-1 message (from `SessionResult::Round1`),
     /// rebuilt with the network key id the user expects. The core refuses a
@@ -201,7 +217,11 @@ impl SignerEndpoint for RemoteSigner {
                 to: None,
                 round: 1,
                 sequence: 1,
-                protocol_version: oic_crypto_provider_frost_ed25519::user_share::USER_PROTOCOL_VERSION.into(),
+                protocol_version: match materials.key.backend_id.as_str() {
+                    oic_crypto_provider_frost_secp256k1_tr::BACKEND_ID => oic_crypto_provider_frost_secp256k1_tr::user_share::USER_PROTOCOL_VERSION,
+                    _ => oic_crypto_provider_frost_ed25519::user_share::USER_PROTOCOL_VERSION,
+                }
+                .into(),
                 payload,
             }),
             _ => Err(OicError::new(ErrorCode::SessionRejected, "unexpected signer user-session open result")),

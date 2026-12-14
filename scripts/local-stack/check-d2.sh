@@ -3,7 +3,8 @@
 set -euo pipefail
 umask 077
 usage() {
-  echo 'Usage: bash scripts/local-stack/check-d2.sh NEW_PRIVATE_RUN_DIRECTORY [both|evm|solana]'
+  echo 'Usage: bash scripts/local-stack/check-d2.sh NEW_PRIVATE_RUN_DIRECTORY [both|all|evm|solana|bitcoin|xrpl]'
+  echo 'both runs evm and solana; all also runs bitcoin and xrpl.'
   echo 'Requires cached Cargo dependencies, Rust 1.95.0 + wasm32 target, mold, wasm-bindgen 0.2.117, Node and Playwright Chromium.'
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
@@ -11,7 +12,7 @@ if (( $# < 1 || $# > 2 )); then usage >&2; exit 2; fi
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../..")
 base=$(realpath -m -- "$1")
 mode=${2:-both}
-case "$mode" in both) chains=(evm solana);; evm|solana) chains=("$mode");; *) usage >&2; exit 2;; esac
+case "$mode" in both) chains=(evm solana);; all) chains=(evm solana bitcoin xrpl);; evm|solana|bitcoin|xrpl) chains=("$mode");; *) usage >&2; exit 2;; esac
 [[ ! -e "$base" && ! -L "$base" ]] || { echo 'Run directory already exists; refusing to replace keys, journals or evidence.' >&2; exit 1; }
 for tool in cargo rustup mold wasm-bindgen node sha256sum; do
   command -v "$tool" >/dev/null || { echo "Missing prerequisite: $tool" >&2; exit 1; }

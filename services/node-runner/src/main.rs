@@ -23,8 +23,8 @@
 //!    witness); `oic-node run --check` on the gateway exits 0 once the
 //!    topology converges.
 //! 3. Run `oic-node ceremony --base <dir>` once to generate the chain key
-//!    (`provision --chain evm` instead generates a cggmp24 EVM key while
-//!    provisioning). `oic-node refresh --base <dir>` refreshes its shares and
+//!    (`provision --chain evm` or `--chain bitcoin` instead generates a
+//!    cggmp24 key while provisioning; `--chain xrpl` keeps the ceremony). `oic-node refresh --base <dir>` refreshes its shares and
 //!    `oic-node repair --base <dir> --target N` rebuilds signer N's lost
 //!    share; both run as signer-core ceremonies for either chain (not
 //!    audited; never use with real funds).
@@ -114,9 +114,10 @@ enum Cmd {
         /// The oldest attestation document a signer core accepts, in seconds.
         #[arg(long, default_value_t = 600, requires = "tee_measurement")]
         tee_max_age: u64,
-        /// The chain the signers hold a key for: `solana` (FROST Ed25519,
-        /// generated later by `oic-node ceremony`) or `evm` (cggmp24
-        /// threshold ECDSA, generated now on this machine; generating each
+        /// The chain the signers hold a key for: `solana` or `xrpl` (FROST
+        /// Ed25519, generated later by `oic-node ceremony`), or `evm` or
+        /// `bitcoin` (cggmp24 threshold ECDSA for Keccak-256 or BIP-143
+        /// P2WPKH digests, generated now on this machine; generating each
         /// signer's Paillier primes takes about a minute). Not audited;
         /// never use with real funds.
         #[arg(long, value_enum, default_value_t = files::Chain::Solana)]
