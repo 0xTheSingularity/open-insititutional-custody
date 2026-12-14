@@ -88,16 +88,32 @@ pub fn hex_addr(address: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(address))
 }
 
-/// Compile QuorumVault from source and deploy it with the given owners from
-/// anvil's unlocked relayer account; the vault address comes back.
-pub fn deploy_vault(url: &str, owner_addrs: &[[u8; 20]; 3]) -> [u8; 20] {
+/// Compile `contracts/` (sources and test fixtures) and return the forge
+/// artifact of `contract` from `file` (such as `QuorumVault.sol`).
+pub fn artifact(file: &str, contract: &str) -> serde_json::Value {
     let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
     let out = tempfile::tempdir().unwrap();
     tool("forge", &["build", "--root", contracts.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).unwrap();
-    let artifact: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(out.path().join("QuorumVault.sol/QuorumVault.json")).unwrap())
-            .unwrap();
-    let bytecode = artifact["bytecode"]["object"].as_str().unwrap().to_string();
+    serde_json::from_str(&std::fs::read_to_string(out.path().join(file).join(format!("{contract}.json"))).unwrap()).unwrap()
+}
+
+/// Deploy `artifact` with ABI-encoded constructor `args` (hex, may be
+/// empty) from anvil's unlocked relayer account; the address comes back.
+pub fn deploy(url: &str, artifact: &serde_json::Value, args: &str) -> [u8; 20] {
+    let bytecode = artifact["bytecode"]["object"].as_str().unwrap();
+    let deployment = format!("{bytecode}{}", args.trim_start_matches("0x"));
+    let receipt = tool(
+        "cast",
+        &["send", "--rpc-url", url, "--unlocked", "--from", RELAYER_ADDRESS, "--json", "--create", &deployment],
+    )
+    .unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    hex::decode(receipt["contractAddress"].as_str().unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap()
+}
+
+/// Compile QuorumVault from source and deploy it with the given owners from
+/// anvil's unlocked relayer account; the vault address comes back.
+pub fn deploy_vault(url: &str, owner_addrs: &[[u8; 20]; 3]) -> [u8; 20] {
     let args = tool(
         "cast",
         &[
@@ -109,16 +125,7 @@ pub fn deploy_vault(url: &str, owner_addrs: &[[u8; 20]; 3]) -> [u8; 20] {
         ],
     )
     .unwrap();
-    let deployment = format!("{bytecode}{}", args.trim_start_matches("0x"));
-    let receipt = tool(
-        "cast",
-        &["send", "--rpc-url", url, "--unlocked", "--from", RELAYER_ADDRESS, "--json", "--create", &deployment],
-    )
-    .unwrap();
-    let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
-    let mut vault = [0u8; 20];
-    vault.copy_from_slice(&hex::decode(receipt["contractAddress"].as_str().unwrap().trim_start_matches("0x")).unwrap());
-    vault
+    deploy(url, &artifact("QuorumVault.sol", "QuorumVault"), &args)
 }
 
 /// Sign with the relayer key at its live nonce, submit through the client,
