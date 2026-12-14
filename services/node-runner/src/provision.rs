@@ -8,7 +8,6 @@
 
 use crate::files::{self, NodeConfig, ProvisionedRoots, Role};
 use ed25519_dalek::SigningKey;
-use oic_adapter_api::ChainAdapter;
 use oic_crypto_provider::CryptoProvider as _;
 use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes};
 use oic_crypto_provider_frost_ed25519::FrostEd25519Provider;
@@ -139,10 +138,11 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
     // Each signer's sealing key. The chain key itself is generated later,
     // over the network, by the running signer cores (`oic-node ceremony`).
     let sealing: Vec<[u8; 32]> = (0..SIGNERS).map(|_| random_secret()).collect();
-    let (backend, adapter): (_, Box<dyn ChainAdapter>) = match options.chain {
-        files::Chain::Solana => (FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities(), Box::new(oic_adapter_solana::SolanaAdapter)),
-        files::Chain::Evm => (Cggmp24Secp256k1Provider::with_os_rng(files::participant(0), random_secret()).capabilities(), Box::new(oic_adapter_evm::EvmAdapter)),
+    let backend = match options.chain.ecdsa_scheme() {
+        None => FrostEd25519Provider::with_os_rng(files::participant(0), random_secret())?.capabilities(),
+        Some(scheme) => Cggmp24Secp256k1Provider::for_scheme(scheme, files::participant(0), random_secret(), Box::new(OsRng))?.capabilities(),
     };
+    let adapter = options.chain.adapter();
     let build_hash = adapter.manifest().verifier_build_hash;
     let nodes: Vec<Node> = (0..NODES)
         .map(|i| Node {
@@ -391,22 +391,23 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
         files::at_rest_key(&authority_dir, &files::read_config(&authority_dir)?)?,
     )?;
     files::write_canonical(&retained.join("authority-checkpoint"), &authority.checkpoint()?)?;
-    if options.chain == files::Chain::Evm {
-        evm_key(out, &roster)?;
+    if !options.chain.frost() {
+        ecdsa_key(out, &roster)?;
     }
     println!("DEVELOPMENT ONLY: provisioned {NODES} node directories under {}", out.display());
     println!("roster hash {}", hash.to_hex());
     Ok(())
 }
 
-/// DEVELOPMENT ONLY (not audited; never use with real funds): generate an
-/// EVM topology's cggmp24 2-of-3 chain key on this machine, store each
+/// DEVELOPMENT ONLY (not audited; never use with real funds): generate a
+/// cggmp24 (EVM or Bitcoin) topology's 2-of-3 chain key, for the chain's
+/// scheme, on this machine, store each
 /// signer's sealed share in its `keys/` store as a completed ceremony would,
 /// and enroll the key. Each signer's provider comes from its own directory
 /// (sealing key or token, identity `peer.key`, durable epoch floor), so the
 /// cores load exactly these shares. Every signer's Paillier primes are
 /// generated on its own thread (about a minute each).
-fn evm_key(out: &Path, roster: &SignedRoster) -> OicResult<()> {
+fn ecdsa_key(out: &Path, roster: &SignedRoster) -> OicResult<()> {
     let dirs: Vec<std::path::PathBuf> = (0..SIGNERS).map(|i| out.join(format!("node-{i}"))).collect();
     let providers = dirs
         .iter()
@@ -441,7 +442,7 @@ fn evm_key(out: &Path, roster: &SignedRoster) -> OicResult<()> {
         files::write_canonical(&descriptor_path, &result.descriptor)?;
     }
     crate::ceremony::enroll(out, &result.descriptor)?;
-    println!("DEVELOPMENT ONLY: generated the cggmp24 EVM chain key; group key {}", oic_signer::public_key_hash(&result.descriptor.public_key)?.to_hex());
+    println!("DEVELOPMENT ONLY: generated the cggmp24 {:?} chain key; group key {}", result.descriptor.scheme, oic_signer::public_key_hash(&result.descriptor.public_key)?.to_hex());
     Ok(())
 }
 

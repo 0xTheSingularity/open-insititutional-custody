@@ -124,6 +124,22 @@ impl Signer {
         Ok(opened.remove(0).1)
     }
 
+    /// [`Self::open_finalized_session`] for an envelope with one or more
+    /// payloads for this key: starts one backend session per payload, as
+    /// [`Self::open_payload_sessions`] does for a D1 envelope, and returns
+    /// each payload session's id and first step in payload order.
+    /// [`Self::release_finalized`] takes each payload session id.
+    pub fn open_finalized_payload_sessions(
+        &self,
+        body: &AuthorizationEnvelopeBody,
+        materials: &SigningMaterials,
+        log: &VerifiedLog,
+        now: UnixSeconds,
+    ) -> OicResult<Vec<(SigningSessionId, ProtocolStep)>> {
+        let verified = self.verify_finalized_envelope(body, materials, log, now)?;
+        self.open_verified_sessions(body, materials, verified, SessionAuthorization::D2(Box::new(body.clone())))
+    }
+
     /// Recheck the latest local finalized history before releasing any buffered
     /// share-producing round. A D1 receipt cannot release this session.
     pub fn release_finalized(&self, session: &SigningSessionId, log: &VerifiedLog, now: UnixSeconds) -> OicResult<Vec<ProtocolStep>> {

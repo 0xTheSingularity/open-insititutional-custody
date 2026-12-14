@@ -146,6 +146,20 @@ struct ChildFixture {
     /// A threshold ECDSA (cggmp24) super wallet user enrolled under `key`:
     /// the core runs the cggmp24 provider and the EVM adapter instead.
     ecdsa_user: Option<EcdsaCoreUser>,
+    /// The chain adapter the core's signer verifies envelopes with
+    /// ([`core_adapter`]); its provider follows `key`'s backend and scheme.
+    adapter: AdapterId,
+}
+
+/// The adapter a child core runs for `id`: Solana, EVM, Bitcoin or XRPL.
+fn core_adapter(id: &AdapterId) -> Arc<dyn ChainAdapter> {
+    let adapters: [Arc<dyn ChainAdapter>; 4] = [
+        Arc::new(oic_adapter_solana::SolanaAdapter),
+        Arc::new(oic_adapter_evm::EvmAdapter),
+        Arc::new(oic_adapter_bitcoin::BitcoinAdapter),
+        Arc::new(oic_adapter_xrpl::XrplAdapter),
+    ];
+    adapters.into_iter().find(|a| a.manifest().adapter_id == *id).unwrap_or_else(|| panic!("no child core adapter {id}"))
 }
 
 /// One core's enrolled cggmp24 super wallet user: the user's root, the
@@ -192,6 +206,11 @@ fn signer_core_process() {
     if let Some(user) = fixture.ecdsa_user.clone() {
         return ecdsa_core_process(dir, user, fixture, clock);
     }
+    match fixture.key.backend_id.as_str() {
+        oic_crypto_provider_cggmp24_secp256k1::BACKEND_ID => return cggmp24_core_process(dir, fixture, clock),
+        oic_crypto_provider_frost_secp256k1_tr::BACKEND_ID => return taproot_core_process(dir, fixture, clock),
+        _ => {}
+    }
     let mut provider = FrostEd25519Provider::with_os_rng(
         pid(fixture.index as u8 + 1),
         [0x50 + fixture.index as u8; 32],
@@ -215,7 +234,7 @@ fn signer_core_process() {
     let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0)).unwrap());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_solana::SolanaAdapter);
+    let adapter = core_adapter(&fixture.adapter);
     let signer = Arc::new(
         Signer::open(
             SignerIdentity {
@@ -369,6 +388,62 @@ fn ecdsa_core_process(dir: PathBuf, user: EcdsaCoreUser, fixture: ChildFixture, 
     signer.load_key(&fixture.key, &fixture.sealed).unwrap();
     signer.load_user_key(&fixture.key.key_id, &UserKeyId::new(user.root_id.clone(), SchemeId::EcdsaSecp256k1Keccak256Prehashed)).unwrap();
     serve_core(&dir, fixture, signer, clock, ledger, events, |core| core);
+}
+
+/// A child core for a validator-only cggmp24 network key of any of the
+/// backend's schemes (`EcdsaSecp256k1Sha256dPrehashed` for Bitcoin P2WPKH):
+/// identity keys set and pinned, the share loaded. Its rounds travel
+/// core-to-core on `mpc.sign`.
+fn cggmp24_core_process(dir: PathBuf, fixture: ChildFixture, clock: Arc<ManualClock>) {
+    use oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider;
+    let index = fixture.index;
+    let provider = Cggmp24Secp256k1Provider::for_scheme(fixture.key.scheme, pid(index as u8 + 1), ecdsa_provider_seed(index), Box::new(rand::rngs::OsRng)).unwrap();
+    provider.set_identity_key(identity_seed(index));
+    for peer in (0..fixture.key.participants.len()).filter(|peer| *peer != index) {
+        provider.set_peer_identity(&pid(peer as u8 + 1), SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes()).unwrap();
+    }
+    serve_signer(dir, fixture, clock, Arc::new(provider));
+}
+
+/// A child core for a FROST BIP-340 Taproot network key
+/// (`frost-secp256k1-tr`): identity keys set and pinned, the share loaded.
+fn taproot_core_process(dir: PathBuf, fixture: ChildFixture, clock: Arc<ManualClock>) {
+    let index = fixture.index;
+    let provider = oic_crypto_provider_frost_secp256k1_tr::FrostTaprootProvider::new(pid(index as u8 + 1), taproot_provider_seed(index), Box::new(rand::rngs::OsRng)).unwrap();
+    provider.set_identity_key(identity_seed(index));
+    for peer in (0..fixture.key.participants.len()).filter(|peer| *peer != index) {
+        provider.set_peer_identity(&pid(peer as u8 + 1), SigningKey::from_bytes(&identity_seed(peer)).verifying_key().to_bytes()).unwrap();
+    }
+    serve_signer(dir, fixture, clock, Arc::new(provider));
+}
+
+/// Open the signer of a validator-only child core over `provider`, with
+/// the fixture's adapter, load its share and serve it.
+fn serve_signer(dir: PathBuf, fixture: ChildFixture, clock: Arc<ManualClock>, provider: Arc<dyn CryptoProvider>) {
+    let ledger = Arc::new(FileLedger::open(dir.join("ledger"), Some(0)).unwrap());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let adapter = core_adapter(&fixture.adapter);
+    let signer = Arc::new(
+        Signer::open(
+            SignerIdentity { participant_id: pid(fixture.index as u8 + 1), institution_id: inst(), environment_id: env_id() },
+            fixture.roots.clone().into_roots(),
+            BTreeMap::from([(adapter.manifest().adapter_id, adapter)]),
+            provider,
+            ledger.clone(),
+            Arc::new(FileGenerationStore::new(dir.join("generation"))),
+        )
+        .unwrap()
+        .with_event_sink(Arc::new(move |event| sink.lock().unwrap().push(event))),
+    );
+    signer.load_key(&fixture.key, &fixture.sealed).unwrap();
+    serve_core(&dir, fixture, signer, clock, ledger, events, |core| core);
+}
+
+/// Seed of Taproot validator `index`'s provider (it derives the key that
+/// seals the validator's network key share).
+fn taproot_provider_seed(index: usize) -> [u8; 32] {
+    [0x90 + index as u8; 32]
 }
 
 /// Seed of cggmp24 validator `index`'s provider (it derives the key that
@@ -974,6 +1049,14 @@ impl Harness {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let (roster, admins, placeholders) = roster(world, chain, sealed.len());
         let mut roots = world.trust_roots(vec![chain.profile.clone()]);
+        // The genesis trust accepts the EVM and Solana verifier builds; a
+        // Bitcoin or XRPL chain adds its own, as its local signers did.
+        let build = chain.adapter.manifest().verifier_build_hash;
+        if !roots.trust_config.accepted_verifier_builds.get(&chain.profile.adapter_id).is_some_and(|b| b.contains(&build)) {
+            world.resign_trust(&mut roots, |t| {
+                t.accepted_verifier_builds.insert(chain.profile.adapter_id.clone(), [build].into());
+            });
+        }
         roots.enrolled_materials = Some(world.enroll(&chain.asset, &chain.wallet, &chain.key, &chain.destination));
         chain.nodes.clear(); // No live participant provider in the network process.
         let cores = sealed
@@ -992,6 +1075,7 @@ impl Harness {
                         roots: PublicRoots::from(roots.clone()),
                         user: user.clone(),
                         ecdsa_user: ecdsa.as_ref().map(|users| users[index].clone()),
+                        adapter: chain.adapter.manifest().adapter_id,
                     },
                 )
             })
@@ -2200,4 +2284,226 @@ fn ac04_ecdsa_user_plus_two_signer_core_processes_sign_for_the_user_evm_address(
 
     let reports = harness.finish();
     assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [1, 1, 0]);
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin and XRPL over signer-core processes (gap 0001-14). Not audited;
+// never use with real funds.
+// ---------------------------------------------------------------------------
+
+/// One cggmp24 2-of-3 Bitcoin P2WPKH key (`EcdsaSecp256k1Sha256dPrehashed`)
+/// per test binary; each validator's provider is seeded as its child core
+/// seeds it ([`ecdsa_provider_seed`]), so the core unseals its share.
+fn bitcoin_cggmp24_key(network: &NetworkId) -> &'static oic_crypto_provider::DistributedKeyResult {
+    use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes, run_dkg};
+    static KEY: std::sync::OnceLock<oic_crypto_provider::DistributedKeyResult> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let primes: Vec<Primes> = serde_json::from_str(include_str!("../../../crates/crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-128.json")).unwrap();
+        let providers: Vec<Cggmp24Secp256k1Provider> = (0..3)
+            .map(|i| Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(i as u8 + 1), ecdsa_provider_seed(i), Box::new(rand::rngs::OsRng)).unwrap())
+            .collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = providers.iter().collect();
+        run_dkg(&refs, &ceremony("key-btc-net", network), primes).unwrap()
+    })
+}
+
+/// A 2-of-3 key ceremony of participants `pid(1)..pid(3)` for `network`.
+fn ceremony(key_id: &str, network: &NetworkId) -> KeygenCeremony {
+    KeygenCeremony {
+        key_id: KeyId::unchecked(key_id),
+        key_epoch: Epoch(1),
+        institution_id: inst(),
+        environment_id: env_id(),
+        participants: (1..=3).map(pid).collect(),
+        threshold: 2,
+        networks: vec![network.clone()],
+        recovery_profile: "dkg".into(),
+    }
+}
+
+fn btc_dest_script() -> Vec<u8> {
+    oic_chain_simulator::bitcoin::script_of(&k256::ecdsa::SigningKey::from_bytes(&[0x44u8; 32].into()).unwrap())
+}
+
+/// A Bitcoin wallet of `key` on `sim` holding one UTXO per entry of
+/// `utxos`. `backend` is an in-process provider of the key's backend whose
+/// descriptor the roster names; the harness drops it before any network
+/// reactor starts.
+fn bitcoin_chain(world: &World, sim: &Arc<oic_chain_simulator::bitcoin::BitcoinSimulator>, key: KeyDescriptor, backend: Arc<dyn CryptoProvider>, utxos: &[u64]) -> Chain {
+    let profile = sim.profile();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_bitcoin::BitcoinAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-btc-net");
+    for (i, value) in utxos.iter().enumerate() {
+        if i > 0 && i % oic_chain_simulator::bitcoin::FAUCET_OUTPUTS as usize == 0 {
+            sim.mine().unwrap();
+        }
+        sim.fund(wallet.address.as_slice(), *value).unwrap();
+    }
+    sim.mine().unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-btc"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 8,
+        symbol: "BTC".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest = btc_dest_script();
+    let display = oic_adapter_bitcoin::address::script_to_address(&dest, oic_adapter_bitcoin::address::AddressNetwork::Regtest).unwrap();
+    let destination = world.sign_destination(destination(&profile, "dest-btc", dest, display));
+    let node = open_node(&pid(1), world.trust_roots(vec![profile.clone()]), adapter.clone(), backend);
+    Chain { profile, adapter, source: Arc::new(oic_service_builder::BitcoinSimulatorEvidence(sim.clone())), key, wallet, asset, destination, nodes: vec![node] }
+}
+
+/// Run one 150 000-sat Bitcoin spend of `chain` over the harness's cores
+/// with signers 1 and 2; return the signed transaction, after checking the
+/// lifecycle, the authority calls, and that every payload session's
+/// one-time record at both signers is consumed and bound to its sighash.
+fn spend_over_cores(world: &World, harness: Harness, chain: &Chain, name: &str) -> (Vec<u8>, AuthorizationEnvelope) {
+    let pol = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 10_000_000)]));
+    let intent = chain.intent(name, 150_000, 10_000, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let job = job(world, chain, &pol, &intent, &format!("candidate-{name}"), 1, vec![pid(1), pid(2)]);
+    let family = job.built.candidate.operation_family_id.clone();
+    let store = Arc::new(InMemoryOperationStore::new());
+    let issued = harness.coordinator(world, chain, store.clone()).execute(job).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
+    let reports = harness.finish();
+    let payloads = &issued.envelope.body.native_signing_payloads;
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [payloads.len(), payloads.len(), 0], "{name}: one share per payload at each signer");
+    for report in &reports[..2] {
+        for payload in payloads {
+            let session = oic_signer::payload_session_id(&issued.envelope.body.signer_session_id, payload.payload_index, payloads.len()).unwrap();
+            let expected = sha256(payload.message_or_digest.as_slice());
+            assert!(
+                report.records.iter().any(|r| r.session_id.as_ref() == Some(&session) && r.consumed && r.bound_message_hash == Some(expected)),
+                "{name}: no consumed record for {session}"
+            );
+        }
+    }
+    (issued.signed.signed.signed_bytes.0.clone(), issued.envelope)
+}
+
+/// Bitcoin P2WPKH over three signer-core processes: cggmp24 2-of-3 under
+/// `EcdsaSecp256k1Sha256dPrehashed`, its rounds exchanged core-to-core on
+/// `mpc.sign`. A one-input spend, and a two-input spend whose envelope
+/// carries one BIP-143 payload per input (RFC 0001 §3.3): each core opens
+/// one session per input from the one `Open`, and the coordinator waits on
+/// and releases each. libbitcoinconsensus accepts every input and the
+/// simulator mines the payment.
+#[test]
+fn real_process_cggmp24_bitcoin_p2wpkh_spends_one_and_two_inputs() {
+    use oic_chain_simulator::bitcoin::{BitcoinSimConfig, BitcoinSimulator};
+    for utxos in [&[400_000u64][..], &[100_000, 100_000]] {
+        let world = World::new();
+        let sim = Arc::new(BitcoinSimulator::new(BitcoinSimConfig::with_seed([6; 32]), oic_chain_simulator::SimClock::new(UnixSeconds(T0))).unwrap());
+        let dkg = bitcoin_cggmp24_key(&sim.profile().network_id);
+        assert_eq!(dkg.descriptor.scheme, SchemeId::EcdsaSecp256k1Sha256dPrehashed);
+        let backend = Arc::new(
+            oic_crypto_provider_cggmp24_secp256k1::Cggmp24Secp256k1Provider::for_scheme(SchemeId::EcdsaSecp256k1Sha256dPrehashed, pid(1), [0x5f; 32], Box::new(rand::rngs::OsRng)).unwrap(),
+        );
+        let mut chain = bitcoin_chain(&world, &sim, dkg.descriptor.clone(), backend, utxos);
+        let harness = Harness::start_with(&world, &mut chain, dkg.sealed_shares.clone(), Fault::None, dkg.descriptor.clone(), None, None);
+        let name = format!("btc-net-{}-inputs", utxos.len());
+        let (signed, envelope) = spend_over_cores(&world, harness, &chain, &name);
+        assert_eq!(envelope.body.native_signing_payloads.len(), utxos.len(), "the spend needs every UTXO");
+        for (input, value) in utxos.iter().enumerate() {
+            bitcoinconsensus::verify(chain.wallet.address.as_slice(), *value, &signed, None, input).unwrap_or_else(|e| panic!("{name} input {input}: libbitcoinconsensus {e:?}"));
+        }
+        sim.submit(&signed).unwrap();
+        sim.mine().unwrap();
+        assert_eq!(sim.balance_at(&sim.head(), &btc_dest_script(), &AssetKind::Native).unwrap(), Amount(150_000), "{name}");
+    }
+}
+
+/// Bitcoin Taproot (P2TR key path) over three signer-core processes: FROST
+/// BIP-340 2-of-3 (`frost-secp256k1-tr`), round 1 and the signing package
+/// exchanged core-to-core, for a one-input and a two-input spend.
+/// libbitcoinconsensus with the taproot flags accepts every input.
+#[test]
+fn real_process_frost_taproot_p2tr_spends_one_and_two_inputs() {
+    use oic_chain_simulator::bitcoin::{BitcoinSimConfig, BitcoinSimulator};
+    use oic_crypto_provider_frost_secp256k1_tr::{FrostTaprootProvider, run_dkg};
+    for utxos in [&[400_000u64][..], &[100_000, 100_000]] {
+        let world = World::new();
+        let config = BitcoinSimConfig { accept_taproot: true, ..BitcoinSimConfig::with_seed([7; 32]) };
+        let sim = Arc::new(BitcoinSimulator::new(config, oic_chain_simulator::SimClock::new(UnixSeconds(T0))).unwrap());
+        let providers: Vec<FrostTaprootProvider> =
+            (0..3).map(|i| FrostTaprootProvider::new(pid(i as u8 + 1), taproot_provider_seed(i), Box::new(rand::rngs::OsRng)).unwrap()).collect();
+        let refs: Vec<&FrostTaprootProvider> = providers.iter().collect();
+        let dkg = run_dkg(&refs, &ceremony("key-btc-tr-net", &sim.profile().network_id)).unwrap();
+        drop(refs);
+        assert_eq!(dkg.descriptor.scheme, SchemeId::SchnorrBip340);
+        let backend = Arc::new(FrostTaprootProvider::new(pid(1), [0x5e; 32], Box::new(rand::rngs::OsRng)).unwrap());
+        let mut chain = bitcoin_chain(&world, &sim, dkg.descriptor.clone(), backend, utxos);
+        let harness = Harness::start_with(&world, &mut chain, dkg.sealed_shares.clone(), Fault::None, dkg.descriptor.clone(), None, None);
+        let name = format!("btc-tr-net-{}-inputs", utxos.len());
+        let (signed, envelope) = spend_over_cores(&world, harness, &chain, &name);
+        assert_eq!(envelope.body.native_signing_payloads.len(), utxos.len(), "the spend needs every UTXO");
+        let script = chain.wallet.address.as_slice();
+        let spent: Vec<bitcoinconsensus::Utxo> =
+            utxos.iter().map(|v| bitcoinconsensus::Utxo { script_pubkey: script.as_ptr(), script_pubkey_len: script.len() as u32, value: *v as i64 }).collect();
+        for (input, value) in utxos.iter().enumerate() {
+            bitcoinconsensus::verify_with_flags(script, *value, &signed, Some(&spent), input, bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT | bitcoinconsensus::VERIFY_TAPROOT)
+                .unwrap_or_else(|e| panic!("{name} input {input}: libbitcoinconsensus {e:?}"));
+        }
+        sim.submit(&signed).unwrap();
+        sim.mine().unwrap();
+        assert_eq!(sim.balance_at(&sim.head(), &btc_dest_script(), &AssetKind::Native).unwrap(), Amount(150_000), "{name}");
+    }
+}
+
+/// XRPL over three signer-core processes: FROST Ed25519 2-of-3 signs the
+/// Payment's signing blob core-to-core, the adapter inserts `TxnSignature`,
+/// and the simulated ledger validates and applies it.
+#[test]
+fn real_process_frost_2_of_3_xrpl_payment() {
+    use oic_adapter_xrpl::address::{destination_bytes, destination_display};
+    use oic_chain_simulator::xrpl::{XrplSimConfig, XrplSimulator, account_of};
+    let world = World::new();
+    let sim = Arc::new(XrplSimulator::new(XrplSimConfig::with_seed([8; 32]), oic_chain_simulator::SimClock::new(UnixSeconds(T0))).unwrap());
+    let profile = sim.profile();
+    // Seeded as `signer_core_process` seeds each core's provider.
+    let providers: Vec<Arc<FrostEd25519Provider>> = (0..3).map(|i| Arc::new(FrostEd25519Provider::with_os_rng(pid(i as u8 + 1), [0x50 + i as u8; 32]).unwrap())).collect();
+    let refs: Vec<&FrostEd25519Provider> = providers.iter().map(|p| p.as_ref()).collect();
+    let dkg = oic_crypto_provider_frost_ed25519::run_dkg(&refs, &ceremony("key-xrpl-net", &profile.network_id)).unwrap();
+    drop(refs);
+    let key = dkg.descriptor.clone();
+    let adapter: Arc<dyn ChainAdapter> = Arc::new(oic_adapter_xrpl::XrplAdapter);
+    let wallet = wallet_for(adapter.as_ref(), &profile, &key, "wallet-xrpl-net");
+    let account: [u8; 20] = wallet.address.as_slice()[..20].try_into().unwrap();
+    sim.fund(account, 50_000_000).unwrap();
+    sim.close_ledgers(2).unwrap();
+    let asset = Asset {
+        asset_id: AssetId::unchecked("devsim-xrp"),
+        network_id: profile.network_id.clone(),
+        asset: AssetKind::Native,
+        decimals: 6,
+        symbol: "XRP".into(),
+        behavior: AssetBehaviorProfile::Standard,
+    };
+    let dest_account = account_of(&SigningKey::from_bytes(&[0x77; 32]));
+    let dest = destination_bytes(&dest_account, Some(12));
+    let destination = world.sign_destination(destination(&profile, "dest-xrpl", dest.clone(), destination_display(&dest).unwrap()));
+    let node = open_node(&pid(1), world.trust_roots(vec![profile.clone()]), adapter.clone(), providers[0].clone());
+    drop(providers);
+    let mut chain = Chain { profile, adapter, source: Arc::new(oic_service_builder::XrplSimulatorEvidence(sim.clone())), key: key.clone(), wallet, asset, destination, nodes: vec![node] };
+    let harness = Harness::start_with(&world, &mut chain, dkg.sealed_shares.clone(), Fault::None, key, None, None);
+    let pol = world.sign_policy(policy(1, vec![rule(&chain.asset.asset_id, 1, 100_000_000)]));
+    let intent = chain.intent("xrpl-net", 2_000_000, 100, ApprovalMode::ExactCandidate);
+    world.register(&pol, &intent);
+    let job = job(&world, &chain, &pol, &intent, "candidate-xrpl-net", 1, vec![pid(2), pid(3)]);
+    let family = job.built.candidate.operation_family_id.clone();
+    let store = Arc::new(InMemoryOperationStore::new());
+    let issued = harness.coordinator(&world, &chain, store.clone()).execute(job).unwrap();
+    assert_eq!(sim.submit(issued.signed.signed.signed_bytes.as_slice()).unwrap(), issued.signed.signed.chain_tx_id);
+    let ledger = sim.close_ledger().unwrap();
+    assert_eq!(ledger.transactions.len(), 1);
+    assert_eq!(ledger.transactions[0].result, "tesSUCCESS");
+    assert_eq!(sim.account(&dest_account).balance, 2_000_000);
+    assert_eq!(store.lifecycle(&family), LifecycleState::SignatureObserved);
+    assert_eq!(*harness.calls.lock().unwrap(), ["reserve", "release", "record_signature"]);
+    let reports = harness.finish();
+    assert_eq!(reports.iter().map(shares).collect::<Vec<_>>(), [0, 1, 1]);
 }

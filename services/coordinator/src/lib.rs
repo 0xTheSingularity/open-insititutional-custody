@@ -725,17 +725,14 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             if endpoints.iter().any(|(p, e)| Some(p) == user.as_ref() && e.exchanges_peer_messages()) {
                 return Err(OicError::unsupported("the user party must be a local endpoint"));
             }
-            if key.backend_id == oic_crypto_provider_frost_secp256k1_tr::suite::BACKEND_ID && endpoints.iter().any(|(_, e)| e.exchanges_peer_messages()) {
-                return Err(OicError::unsupported("Taproot (frost-secp256k1-tr) keys sign with local validator endpoints only; networked cores do not run that backend yet"));
-            }
             let session_id = SigningSessionId::new(format!("sess-{}", uuid::Uuid::new_v4())).ok_or_else(|| OicError::internal("session id"))?;
             let body = envelope_body(built, adapter.as_ref(), &job.profile, job.grants.clone(), session_id, job.participant_set.clone(), job.issuance_deadline)?;
             let payloads: Vec<NativeSigningPayload> = body.native_signing_payloads.iter().filter(|p| p.required_key_id == key.key_id && p.scheme_id == key.scheme).cloned().collect();
             if payloads.is_empty() {
                 return Err(OicError::unsupported("the candidate carries no signing payload for the key"));
             }
-            if payloads.len() > 1 && (user.is_some() || endpoints.iter().any(|(_, e)| e.exchanges_peer_messages())) {
-                return Err(OicError::unsupported("several signing payloads per envelope run only with local validator endpoints and a non-user key"));
+            if payloads.len() > 1 && user.is_some() {
+                return Err(OicError::unsupported("several signing payloads per envelope run only with a non-user key; a super wallet user key co-signs exactly one payload per operation"));
             }
             // Every payload session of the envelope is live at once; a
             // cggmp24 provider aborts its oldest running session beyond
@@ -962,9 +959,10 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
     /// spend): every local validator verifies the envelope once and opens
     /// one payload session per payload
     /// ([`SignerEndpoint::open_payload_sessions`]); each payload session
-    /// then runs its rounds like a single-payload session. Only local
-    /// validator endpoints and non-user keys reach here (checked before
-    /// reservation).
+    /// then runs its rounds like a single-payload session: through the
+    /// coordinator for local endpoints, among the cores themselves for
+    /// networked ones, which the coordinator then waits on per payload
+    /// session. Only non-user keys reach here (checked before reservation).
     #[allow(clippy::too_many_arguments)]
     fn pre_release_payloads(
         &self,
@@ -982,6 +980,7 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
             .collect::<OicResult<Vec<_>>>()?;
         let now = self.clock.now();
         let deadline = envelope.body.issuance_deadline;
+        let networked = endpoints.iter().any(|(_, e)| e.exchanges_peer_messages());
         let mut round1: Vec<Round1> = vec![Round1::new(); payloads.len()];
         for (p, ep) in endpoints {
             // Sessions that opened are aborted even when the answer was late.
@@ -1006,6 +1005,20 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
                 };
                 slot.insert(p.clone(), msgs);
             }
+        }
+        if networked {
+            // The cores run every payload session's rounds among themselves;
+            // each must have buffered every payload's share round before
+            // release. As for one payload, only an unreachable core is named.
+            if round1.iter().flat_map(|r| r.values()).any(|messages| !messages.is_empty()) {
+                return Err(OicError::internal("network endpoint exposed an MPC round"));
+            }
+            for (p, ep) in endpoints {
+                for session_id in &ids {
+                    self.timed(None, p, false, || ep.await_prepared(session_id))?;
+                }
+            }
+            return Ok(ids.into_iter().zip(payloads).map(|(session_id, payload)| PayloadRun { session_id, payload: payload.clone(), transcript: Vec::new() }).collect());
         }
         let mut runs = Vec::with_capacity(payloads.len());
         for ((session_id, payload), round1) in ids.into_iter().zip(payloads).zip(round1) {
@@ -1050,7 +1063,11 @@ impl<A: AuthorityEndpoint + ?Sized> SigningCoordinator<A> {
         for (p, ep) in endpoints.iter().filter(|(p, _)| *p != party.participant) {
             let message = self.timed(Some(deadline), p, false, || ep.open_user_session(envelope, materials, now, &user_round1))?;
             opened.push(ep.clone());
-            if message.from != *p || message.key_id != *network || message.protocol_version != USER_PROTOCOL_VERSION {
+            let protocol = match materials.key.backend_id.as_str() {
+                oic_crypto_provider_frost_secp256k1_tr::suite::BACKEND_ID => oic_crypto_provider_frost_secp256k1_tr::user_share::USER_PROTOCOL_VERSION,
+                _ => USER_PROTOCOL_VERSION,
+            };
+            if message.from != *p || message.key_id != *network || message.protocol_version != protocol {
                 return Err(OicError::internal(format!("{p} returned a round-1 message that is not its own user-session commitment")));
             }
             round1.insert(p.clone(), vec![message]);
