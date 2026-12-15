@@ -3,7 +3,7 @@
     "name": "solana-legacy-sol-transfer-built",
     "adapter_id": "solana",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "36a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d",
+    "verifier_build_hash_hex": "0fb1c6f13d9a50e27efaac2dd57e599b5886dc82a3b4f0805d39980f336066c2",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"
@@ -58,7 +58,7 @@
     "name": "solana-v0-sol-transfer-lookup-table",
     "adapter_id": "solana",
     "adapter_version": "0.1.0",
-    "verifier_build_hash_hex": "36a782e11585539ab0adf91cf1c646aef4dc35873acb865ee59cf3ead46fe48d",
+    "verifier_build_hash_hex": "0fb1c6f13d9a50e27efaac2dd57e599b5886dc82a3b4f0805d39980f336066c2",
     "chain_profile": {
       "accepted_trust_levels": [
         "development_simulator"
