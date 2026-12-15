@@ -1094,3 +1094,128 @@ fn solana_expiry_compares_block_height_not_slot() {
     no_item.evidence = missing;
     assert_eq!(no_item.verify(&c).unwrap_err().code, ErrorCode::StaleEvidence);
 }
+
+// --- durable nonces ----------------------------------------------------------
+
+fn advance_nonce(account: Pubkey, authority: Pubkey) -> InstructionSpec {
+    InstructionSpec {
+        program_id: SYSTEM_PROGRAM_ID,
+        accounts: vec![(account, false, true), (SYSVAR_RECENT_BLOCKHASHES_ID, false, false), (authority, true, false)],
+        data: advance_nonce_account_data(),
+    }
+}
+
+fn durable_bytes(fx: &Fx, first: InstructionSpec, rest: Vec<InstructionSpec>, blockhash: [u8; 32]) -> Vec<u8> {
+    let mut specs = vec![first];
+    specs.extend(rest);
+    compile_legacy_message(&fx.wallet_addr, &specs, blockhash).unwrap().encode()
+}
+
+/// protects=a durable-nonce transfer builds, verifies and claims the (nonce account, stored
+/// value) slot instead of a blockhash; fails_when=the builder ignores the nonce account, the
+/// message is not signed against the stored value, or the claim names a blockhash.
+#[test]
+fn a_durable_nonce_transfer_claims_the_nonce_account_and_value() {
+    let fx = durable_fixture();
+    let c = fx.build();
+    let msg = Message::decode(c.native_unsigned_bytes.as_slice()).unwrap();
+    assert_eq!(msg.recent_blockhash, NONCE_VALUE, "a durable-nonce message carries the stored nonce value");
+    let v = fx.verify(&c).unwrap();
+    assert_eq!(
+        v.claims.resources,
+        vec![NativeResource::SolanaDurableNonce {
+            network_id: fx.profile.network_id.clone(),
+            nonce_account: Bytes(NONCE_ACCOUNT.to_vec()),
+            nonce_value: Bytes(NONCE_VALUE.to_vec()),
+        }]
+    );
+    assert_eq!(v.decoded.amount(), Amount(AMOUNT));
+    assert_eq!(v.decoded.recipient().as_slice(), dest_owner());
+    let d = detail(&fx, &c);
+    assert_eq!(d.instructions[0], format!("system.advance_nonce_account({})", to_base58(&NONCE_ACCOUNT)));
+    // The fee is one signature: advancing a nonce costs nothing more.
+    assert_eq!(v.decoded.max_native_fee(), Amount(LAMPORTS_PER_SIGNATURE as u128));
+    // A durable nonce does not expire with a blockhash, so no expiry height.
+    assert_eq!(SolanaAdapter.validity_constraints(&c, &fx.evidence).unwrap().expires_at_height, None);
+    let signed = SolanaAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
+    SolanaAdapter.verify_signed_transaction(&signed, &c, &fx.key).unwrap();
+    // An expired recent blockhash in the evidence does not matter to a durable-nonce message.
+    let mut late = durable_fixture();
+    late.evidence.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + 1_000));
+    late.verify(&c).unwrap();
+}
+
+/// protects=durable nonces stay off unless the profile enables them; fails_when=a profile
+/// without the feature builds or verifies an AdvanceNonceAccount message.
+#[test]
+fn durable_nonces_need_the_profile_feature() {
+    let fx = durable_fixture();
+    let c = fx.build();
+    let mut off = durable_fixture();
+    off.profile.accepted_versions.retain(|v| v != FEATURE_DURABLE_NONCE);
+    let e = off.verify(&c).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnsupportedCapability, "{e:?}");
+    assert!(e.detail.contains("AdvanceNonceAccount"), "{}", e.detail);
+    // Without the feature the builder keeps using the recent blockhash.
+    let built = off.build();
+    assert_eq!(Message::decode(built.native_unsigned_bytes.as_slice()).unwrap().recent_blockhash, BLOCKHASH);
+}
+
+/// protects=every binding of a durable-nonce message to chain state: the stored value, the
+/// nonce authority, the sysvar, the position of the advance and the evidence of the account;
+/// fails_when=any of them is accepted when wrong, which would let a message spend another
+/// slot than the one it claims.
+#[test]
+fn a_durable_nonce_message_that_does_not_match_its_account_is_refused() {
+    let fx = durable_fixture();
+    let t = || sol_transfer(fx.wallet_addr, dest_owner(), AMOUNT as u64);
+    let check = |bytes: Vec<u8>, rev: u32, want: ErrorCode, what: &str| {
+        let c = fx.candidate_for(bytes, rev);
+        let e = fx.verify(&c).unwrap_err();
+        assert_eq!(e.code, want, "{what}: {e:?}");
+    };
+    // Control: the right message verifies.
+    let good = durable_bytes(&fx, advance_nonce(NONCE_ACCOUNT, fx.wallet_addr), vec![t()], NONCE_VALUE);
+    fx.verify(&fx.candidate_for(good, 2)).unwrap();
+    // Signed against a value the account does not store (a recent blockhash, say).
+    check(durable_bytes(&fx, advance_nonce(NONCE_ACCOUNT, fx.wallet_addr), vec![t()], BLOCKHASH), 3, ErrorCode::UnverifiableTransaction, "stale value");
+    // Another nonce account than the evidence describes.
+    check(durable_bytes(&fx, advance_nonce([0x71; 32], fx.wallet_addr), vec![t()], NONCE_VALUE), 4, ErrorCode::StaleEvidence, "unknown account");
+    // The advance must come first.
+    let late = compile_legacy_message(&fx.wallet_addr, &[t(), advance_nonce(NONCE_ACCOUNT, fx.wallet_addr)], NONCE_VALUE).unwrap().encode();
+    check(late, 5, ErrorCode::UnsupportedCapability, "advance not first");
+    // A wrong sysvar account.
+    let mut bad_sysvar = advance_nonce(NONCE_ACCOUNT, fx.wallet_addr);
+    bad_sysvar.accounts[1].0 = [0x72; 32];
+    check(durable_bytes(&fx, bad_sysvar, vec![t()], NONCE_VALUE), 6, ErrorCode::UnverifiableTransaction, "sysvar");
+    // Two advances.
+    check(
+        durable_bytes(&fx, advance_nonce(NONCE_ACCOUNT, fx.wallet_addr), vec![advance_nonce(NONCE_ACCOUNT, fx.wallet_addr), t()], NONCE_VALUE),
+        7,
+        ErrorCode::UnsupportedCapability,
+        "two advances",
+    );
+    // An account whose authority is not the wallet.
+    let mut other = durable_fixture();
+    other.evidence.items.insert(
+        nonce_account_key(&NONCE_ACCOUNT),
+        canon(&NonceAccountEvidence { authority: Bytes(vec![0x73; 32]), durable_nonce: Bytes(NONCE_VALUE.to_vec()) }),
+    );
+    let c = fx.build();
+    assert_eq!(other.verify(&c).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+    assert_eq!(SolanaAdapter.build_candidate(&other.build_ctx()).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+}
+
+/// protects=a durable-nonce candidate is never proved invalid by blockhash expiry: it stays
+/// valid until its nonce advances; fails_when=prove_invalidation returns Definitive for it.
+#[test]
+fn a_durable_nonce_candidate_is_not_invalidated_by_blockhash_expiry() {
+    let fx = durable_fixture();
+    let c = fx.build();
+    let signed = SolanaAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
+    let mut ev = fx.evidence.clone();
+    ev.items.insert(signed_tx_key(c.candidate_id.as_str(), c.candidate_revision), signed.signed_bytes.clone());
+    ev.items.insert(KEY_BLOCK_HEIGHT.into(), le64(LAST_VALID_HEIGHT + FINALITY_DEPTH + 10_000));
+    let fam = c.operation_family_id.clone();
+    assert_eq!(SolanaAdapter.prove_invalidation(&fam, &[c], &fx.profile, &ev).unwrap(), InvalidationEvidence::Unknown);
+}

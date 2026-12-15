@@ -15,9 +15,10 @@ pub const DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT: u32 = 200_000;
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 
 /// System Program `Transfer` tag (4-byte LE), the only System instruction
-/// accepted.
+/// that moves value.
 pub const SYSTEM_IX_TRANSFER: u32 = 2;
-/// System Program `AdvanceNonceAccount` tag: durable nonces are refused.
+/// System Program `AdvanceNonceAccount` tag. Accepted only as the first
+/// instruction of a profile that enables `crate::FEATURE_DURABLE_NONCE`.
 pub const SYSTEM_IX_ADVANCE_NONCE: u32 = 4;
 /// Compute Budget `SetComputeUnitLimit` tag.
 pub const COMPUTE_BUDGET_IX_SET_LIMIT: u8 = 2;
@@ -37,6 +38,11 @@ pub const ATA_IX_CREATE_IDEMPOTENT: u8 = 1;
 pub enum SolanaInstruction {
     /// System `Transfer` of `lamports` from `from` (a signer) to `to`.
     SystemTransfer { from: Pubkey, to: Pubkey, lamports: u64 },
+    /// System `AdvanceNonceAccount` of `nonce_account`, signed by
+    /// `authority`. `sysvar` is the account named in the sysvar position;
+    /// the caller checks it and the profile. A malformed advance is refused
+    /// here, before the profile check.
+    AdvanceNonceAccount { nonce_account: Pubkey, sysvar: Pubkey, authority: Pubkey },
     /// Compute Budget `SetComputeUnitLimit`.
     SetComputeUnitLimit { units: u32 },
     /// Compute Budget `SetComputeUnitPrice`.
@@ -54,6 +60,7 @@ impl SolanaInstruction {
     pub fn label(&self) -> String {
         match self {
             SolanaInstruction::SystemTransfer { lamports, .. } => format!("system.transfer({lamports})"),
+            SolanaInstruction::AdvanceNonceAccount { nonce_account, .. } => format!("system.advance_nonce_account({})", to_base58(nonce_account)),
             SolanaInstruction::SetComputeUnitLimit { units } => format!("compute_budget.set_compute_unit_limit({units})"),
             SolanaInstruction::SetComputeUnitPrice { micro_lamports } => format!("compute_budget.set_compute_unit_price({micro_lamports})"),
             SolanaInstruction::TokenTransferChecked { amount, decimals, .. } => format!("spl_token.transfer_checked({amount},{decimals})"),
@@ -72,6 +79,11 @@ pub fn system_transfer_data(lamports: u64) -> Vec<u8> {
     let mut d = SYSTEM_IX_TRANSFER.to_le_bytes().to_vec();
     d.extend_from_slice(&lamports.to_le_bytes());
     d
+}
+
+/// Instruction data of System `AdvanceNonceAccount`.
+pub fn advance_nonce_account_data() -> Vec<u8> {
+    SYSTEM_IX_ADVANCE_NONCE.to_le_bytes().to_vec()
 }
 
 /// Instruction data of `SetComputeUnitLimit`.
@@ -221,9 +233,18 @@ pub fn decode_instruction(msg: &Message, keys: &[Pubkey], ix: &CompiledInstructi
             let Some(tag) = tag else {
                 return Err(OicError::unverifiable("System Program instruction data shorter than its 4-byte tag"));
             };
+            if tag == SYSTEM_IX_ADVANCE_NONCE {
+                exact::<4>(data, "System Program AdvanceNonceAccount")?;
+                let a = Accounts { msg, keys, ix, what: "System Program AdvanceNonceAccount" };
+                a.expect_count(3)?;
+                let nonce_account = a.get(0, "nonce_account", false, true)?;
+                let sysvar = a.get(1, "recent_blockhashes_sysvar", false, false)?;
+                let authority = a.get(2, "nonce_authority", true, false)?;
+                return Ok(SolanaInstruction::AdvanceNonceAccount { nonce_account, sysvar, authority });
+            }
             if tag != SYSTEM_IX_TRANSFER {
                 return Err(OicError::unsupported(format!(
-                    "System Program instruction {tag} `{}` is not supported; only Transfer",
+                    "System Program instruction {tag} `{}` is not supported; only Transfer and AdvanceNonceAccount",
                     system_instruction_name(tag)
                 )));
             }

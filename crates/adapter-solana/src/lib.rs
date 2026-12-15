@@ -8,7 +8,10 @@
 //! (System Program `Transfer`) or one original SPL Token `TransferChecked` of a
 //! registered mint, optionally preceded by `SetComputeUnitLimit` /
 //! `SetComputeUnitPrice` and, for SPL, one strictly verified associated token
-//! account creation for the destination. Everything else fails with
+//! account creation for the destination. When the profile enables
+//! `"durable-nonce"`, the transfer may instead be signed against a durable
+//! nonce: a first `AdvanceNonceAccount` of a wallet-authorized nonce account
+//! whose stored value the message carries. Everything else fails with
 //! `UnsupportedCapability`.
 //!
 //! The adapter is pure: no I/O, no clock, no Solana SDK code in production.
@@ -31,7 +34,10 @@
 //!    `assemble_signed_transaction` with one 64-byte Ed25519 signature.
 //! 4. A message expires with its blockhash. Before releasing a rebuild with a
 //!    fresh blockhash, get [`oic_adapter_api::InvalidationEvidence::Definitive`]
-//!    from `prove_invalidation` for the earlier candidates.
+//!    from `prove_invalidation` for the earlier candidates. A durable-nonce
+//!    message has no height expiry, and `prove_invalidation` answers
+//!    `Unknown` for it: it stays exposed until it lands or its nonce is
+//!    advanced, which this adapter does not prove yet.
 //!
 //! `tests/adapter.rs` covers each step and each refusal by name;
 //! `tests/differential.rs` checks the codec, instruction encoders, PDA
@@ -59,7 +65,7 @@ pub const ADAPTER_ID: &str = "solana";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-solana/", env!("CARGO_PKG_VERSION"), "/verifier/strict-legacy-v0-sol-transfer-spl-transferchecked-ata-mint-evidence-v2");
+    concat!("oic-adapter-solana/", env!("CARGO_PKG_VERSION"), "/verifier/strict-legacy-v0-sol-transfer-spl-transferchecked-ata-mint-evidence-durable-nonce-v3");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 ///
@@ -71,6 +77,15 @@ pub const VERSION_LEGACY: &str = "legacy";
 /// evidence resolves; the builder never produces v0. Test:
 /// `a21_lookup_tables_fully_resolved`.
 pub const VERSION_V0: &str = "v0";
+/// A `ChainProfile.accepted_versions` entry that is a feature, not a message
+/// version: it lets the wallet sign against a System Program durable nonce.
+/// The message then starts with `AdvanceNonceAccount` (authority: the
+/// wallet), carries the nonce account's stored value in place of a recent
+/// blockhash, and claims `NativeResource::SolanaDurableNonce`. Such a
+/// message never expires with a blockhash; it is spent once its nonce
+/// advances. Without the entry every `AdvanceNonceAccount` is refused. Test:
+/// `a_durable_nonce_transfer_claims_the_nonce_account_and_value`.
+pub const FEATURE_DURABLE_NONCE: &str = "durable-nonce";
 
 /// `NativeSigningPayload` context for the bytes of a legacy message.
 pub const SIGNING_CONTEXT_LEGACY: &str = "solana-message-legacy";
@@ -84,7 +99,8 @@ pub const SIGNING_CONTEXT_V0: &str = "solana-message-v0";
 /// `a23_fresh_blockhash_retry_needs_invalidation_evidence`.
 pub const REPLACEMENT_RULE: &str = "Solana messages expire when their recent blockhash passes its last valid block height; a fresh-blockhash \
      rebuild is a new candidate and NOT mutually exclusive with the original; exposure retained until every family blockhash is \
-     past last_valid_height + finality_depth at finality commitment and no family signature succeeded";
+     past last_valid_height + finality_depth at finality commitment and no family signature succeeded; a durable-nonce message \
+     does not expire, and its exposure is retained";
 
 /// `SHA256(VERIFIER_BUILD_ID)`.
 pub fn verifier_build_hash() -> Hash32 {
@@ -154,7 +170,8 @@ pub struct SolanaNativeDetail {
 /// be Ed25519.
 ///
 /// It builds one SOL transfer or one SPL Token `TransferChecked` (with an
-/// optional associated token account creation) and refuses durable nonces,
+/// optional associated token account creation) and, when the profile enables
+/// [`FEATURE_DURABLE_NONCE`], signs against a durable nonce. It refuses
 /// Token-2022, extra signers, delegates and any other instruction with
 /// `UnsupportedCapability` or `UnverifiableTransaction`. Tests:
 /// `sol_build_verify_sign_round_trip` and `spl_build_with_ata_creation` in
@@ -191,11 +208,11 @@ fn check_profile(profile: &ChainProfile) -> OicResult<[u8; 32]> {
     if profile.adapter_id.as_str() != ADAPTER_ID {
         return Err(OicError::scope(format!("profile adapter_id `{}` is not `{ADAPTER_ID}`", profile.adapter_id)));
     }
-    if profile.accepted_versions.is_empty() {
+    if !profile.accepted_versions.iter().any(|v| v == VERSION_LEGACY || v == VERSION_V0) {
         return Err(OicError::unsupported("profile enables no Solana message versions"));
     }
     for v in &profile.accepted_versions {
-        if v != VERSION_LEGACY && v != VERSION_V0 {
+        if v != VERSION_LEGACY && v != VERSION_V0 && v != FEATURE_DURABLE_NONCE {
             return Err(OicError::unsupported(format!("profile accepted version `{v}` is not supported by this adapter")));
         }
     }
@@ -357,6 +374,29 @@ struct Decoded {
     version: MessageVersion,
     fee_payer: Pubkey,
     recent_blockhash: [u8; 32],
+    /// The nonce account, when the message starts with `AdvanceNonceAccount`;
+    /// `recent_blockhash` is then its stored value, checked against evidence.
+    durable_nonce: Option<Pubkey>,
+}
+
+/// Whether `msg` is a durable-nonce message: its first instruction is
+/// System `AdvanceNonceAccount`. Only the shape is read; `decode_message`
+/// checks the rest.
+fn starts_with_advance_nonce(msg: &Message) -> bool {
+    msg.instructions.first().is_some_and(|ix| {
+        msg.account_keys.get(ix.program_id_index as usize) == Some(&SYSTEM_PROGRAM_ID)
+            && ix.data.get(..4) == Some(&SYSTEM_IX_ADVANCE_NONCE.to_le_bytes()[..])
+    })
+}
+
+/// The nonce account `account`, checked against evidence: the wallet is its
+/// authority. Returns its stored value.
+fn check_nonce_account(ev: &EvidenceBundle, account: &Pubkey, wallet: &Pubkey) -> OicResult<[u8; 32]> {
+    let (authority, value) = get_nonce_account(ev, account)?;
+    if &authority != wallet {
+        return Err(OicError::unverifiable("durable nonce account authority is not the wallet"));
+    }
+    Ok(value)
 }
 
 fn to_amount(x: u64) -> Amount {
@@ -436,8 +476,36 @@ fn decode_message(msg: &Message, message_bytes: &[u8], ctx: &VerifyContext<'_>, 
     let mut value_moving: Option<(usize, SolanaInstruction)> = None;
     let mut ata_create: Option<(usize, SolanaInstruction)> = None;
     let mut non_budget = 0u32;
+    let mut durable_nonce = None;
     for (i, d) in decoded_ixs.iter().enumerate() {
         match d {
+            SolanaInstruction::AdvanceNonceAccount { nonce_account, sysvar, authority } => {
+                if !version_enabled(ctx.profile, FEATURE_DURABLE_NONCE) {
+                    return Err(OicError::unsupported(format!(
+                        "System Program AdvanceNonceAccount (durable nonce) is not enabled by the chain profile; add `{FEATURE_DURABLE_NONCE}`"
+                    )));
+                }
+                if i != 0 || durable_nonce.is_some() {
+                    return Err(OicError::unsupported("AdvanceNonceAccount must be the first instruction, and only once"));
+                }
+                // The runtime reads the nonce only from a static account key;
+                // a nonce account loaded from a lookup table makes the message
+                // a blockhash message, which never lands.
+                if msg.instructions[i].accounts.first().is_none_or(|a| usize::from(*a) >= msg.account_keys.len()) {
+                    return Err(OicError::unverifiable("AdvanceNonceAccount nonce account must be a static account key"));
+                }
+                if *sysvar != SYSVAR_RECENT_BLOCKHASHES_ID {
+                    return Err(OicError::unverifiable("AdvanceNonceAccount sysvar account is not SysvarRecentB1ockHashes"));
+                }
+                if authority != wallet {
+                    return Err(OicError::unverifiable("AdvanceNonceAccount authority is not the wallet"));
+                }
+                if check_nonce_account(ev, nonce_account, wallet)? != msg.recent_blockhash {
+                    return Err(OicError::unverifiable("message is not signed against the durable nonce its account stores"));
+                }
+                non_budget += 1;
+                durable_nonce = Some(*nonce_account);
+            }
             SolanaInstruction::SetComputeUnitLimit { units } => {
                 if cu_limit.replace(*units).is_some() {
                     return Err(OicError::unsupported("duplicate SetComputeUnitLimit instruction"));
@@ -633,7 +701,7 @@ fn decode_message(msg: &Message, message_bytes: &[u8], ctx: &VerifyContext<'_>, 
         max_native_fee_base_units: Amount(max_fee),
         native_detail: Bytes(oic_canonical_encoding::canonical_bytes(&detail)?),
     };
-    Ok(Decoded { op, version: msg.version, fee_payer, recent_blockhash: msg.recent_blockhash })
+    Ok(Decoded { op, version: msg.version, fee_payer, recent_blockhash: msg.recent_blockhash, durable_nonce })
 }
 
 /// Bounded-template rule for Solana: only the recent blockhash may be filled by
@@ -773,6 +841,7 @@ impl ChainAdapter for SolanaAdapter {
                 "spl_token.transfer_checked (original SPL Token program)".to_string(),
                 "associated_token_account.create / create_idempotent (destination ATA only, PDA-verified)".to_string(),
                 "compute_budget.set_compute_unit_limit / set_compute_unit_price (at most one each)".to_string(),
+                "system_program.advance_nonce_account (first instruction, wallet authority; profile feature `durable-nonce`)".to_string(),
             ],
             supported_asset_standards: vec![
                 "native SOL".to_string(),
@@ -782,10 +851,12 @@ impl ChainAdapter for SolanaAdapter {
                 via profile network_binding and evidence `genesis_hash` (the message itself carries no network id)"
                 .to_string(),
             expiry_behavior: "a message expires once the chain passes the blockhash's last valid block height (evidence \
-                `blockhash_last_valid_height`, committed as expires_at_height); durable nonces are not supported"
+                `blockhash_last_valid_height`, committed as expires_at_height); a durable-nonce message (profile feature `durable-nonce`) has no expiry height and is \
+                spent when its nonce advances"
                 .to_string(),
             resource_lock_rules: "reserve SolanaBlockhash{network_id, fee_payer, blockhash}; a fresh blockhash is a new resource and \
-                does not conflict with the earlier candidate"
+                does not conflict with the earlier candidate; a durable-nonce message reserves SolanaDurableNonce{network_id, \
+                nonce_account, nonce_value}, which every message signed against that stored value shares"
                 .to_string(),
             fee_accounting: "max fee = num_signatures * lamports_per_signature + ceil(cu_limit * cu_price / 1e6) + token-account rent \
                 when an ATA is created; cu_limit defaults to 200000 per non-compute-budget instruction capped at 1400000; checked u128"
@@ -844,10 +915,27 @@ impl ChainAdapter for SolanaAdapter {
             return Err(OicError::invalid_request("destination is the wallet itself"));
         }
         let amount = u64::try_from(amount_base_units.0).map_err(|_| OicError::invalid_request("amount exceeds u64 lamports/base units"))?;
-        let blockhash = get_hash(&ctx.evidence, KEY_RECENT_BLOCKHASH)?;
-        get_u64(&ctx.evidence, KEY_BLOCKHASH_LAST_VALID_HEIGHT)?;
-
-        let mut specs = compute_budget_specs(&ctx.evidence)?;
+        // A durable nonce when the profile enables it and evidence names an
+        // account; otherwise the recent blockhash.
+        let mut specs = Vec::new();
+        let blockhash = match ctx.evidence.items.get(KEY_DURABLE_NONCE_ACCOUNT) {
+            Some(_) if version_enabled(profile, FEATURE_DURABLE_NONCE) => {
+                let account = get_hash(&ctx.evidence, KEY_DURABLE_NONCE_ACCOUNT)?;
+                let value = check_nonce_account(&ctx.evidence, &account, &wallet)?;
+                specs.push(InstructionSpec {
+                    program_id: SYSTEM_PROGRAM_ID,
+                    accounts: vec![(account, false, true), (SYSVAR_RECENT_BLOCKHASHES_ID, false, false), (wallet, true, false)],
+                    data: advance_nonce_account_data(),
+                });
+                value
+            }
+            _ => {
+                let blockhash = get_hash(&ctx.evidence, KEY_RECENT_BLOCKHASH)?;
+                get_u64(&ctx.evidence, KEY_BLOCKHASH_LAST_VALID_HEIGHT)?;
+                blockhash
+            }
+        };
+        specs.extend(compute_budget_specs(&ctx.evidence)?);
         match &ctx.asset.asset {
             AssetKind::Native => {
                 specs.push(InstructionSpec {
@@ -1014,15 +1102,27 @@ impl ChainAdapter for SolanaAdapter {
             return Err(OicError::budget(format!("worst-case native fee {} exceeds authorized maximum {max_fee}", decoded.max_native_fee())));
         }
 
-        // The blockhash is always bound to evidence and reserved as a resource.
-        check_blockhash_evidence(&d.recent_blockhash, ctx.evidence)?;
+        // A durable nonce (bound to its account's evidence in
+        // `decode_message`) or a blockhash bound to evidence is the one
+        // resource the message spends.
+        let resource = match d.durable_nonce {
+            Some(account) => NativeResource::SolanaDurableNonce {
+                network_id: profile.network_id.clone(),
+                nonce_account: Bytes(account.to_vec()),
+                nonce_value: Bytes(d.recent_blockhash.to_vec()),
+            },
+            None => {
+                check_blockhash_evidence(&d.recent_blockhash, ctx.evidence)?;
+                NativeResource::SolanaBlockhash {
+                    network_id: profile.network_id.clone(),
+                    fee_payer: Bytes(d.fee_payer.to_vec()),
+                    blockhash: Bytes(d.recent_blockhash.to_vec()),
+                }
+            }
+        };
 
         let claims = ResourceClaims {
-            resources: vec![NativeResource::SolanaBlockhash {
-                network_id: profile.network_id.clone(),
-                fee_payer: Bytes(d.fee_payer.to_vec()),
-                blockhash: Bytes(d.recent_blockhash.to_vec()),
-            }],
+            resources: vec![resource],
             asset_outflows: vec![AssetOutflow { asset_id: ctx.asset.asset_id.clone(), amount_base_units: decoded.amount() }],
             native_fees: vec![NativeFee { network_id: profile.network_id.clone(), amount_base_units: decoded.max_native_fee() }],
         };
@@ -1148,6 +1248,11 @@ impl ChainAdapter for SolanaAdapter {
         let mut expired = Vec::with_capacity(candidates.len());
         for c in candidates {
             let msg = Message::decode(c.native_unsigned_bytes.as_slice())?;
+            // A durable-nonce message does not expire with a blockhash: it
+            // stays valid until its nonce advances, so expiry proves nothing.
+            if starts_with_advance_nonce(&msg) {
+                return Ok(InvalidationEvidence::Unknown);
+            }
             let bh = msg.recent_blockhash;
             let last_valid = if let Some(v) = evidence.items.get(&last_valid_height_key(&bh)) {
                 let b: [u8; 8] = v.as_slice().try_into().map_err(|_| OicError::stale_evidence("last valid height item must be 8 bytes"))?;
@@ -1191,6 +1296,9 @@ impl ChainAdapter for SolanaAdapter {
 
     fn validity_constraints(&self, candidate: &Candidate, evidence: &EvidenceBundle) -> OicResult<ChainValidityConstraints> {
         let msg = Message::decode(candidate.native_unsigned_bytes.as_slice())?;
+        if starts_with_advance_nonce(&msg) {
+            return Ok(ChainValidityConstraints { expires_at_height: None, replacement_rule: REPLACEMENT_RULE.to_string() });
+        }
         let last_valid = if get_hash(evidence, KEY_RECENT_BLOCKHASH)? == msg.recent_blockhash {
             get_u64(evidence, KEY_BLOCKHASH_LAST_VALID_HEIGHT)?
         } else {

@@ -91,7 +91,9 @@ field is a `ScopeMismatch`. If the evidence height is past `blockhash_last_valid
 
 * any other program, including Memo, Stake, Vote, the Address Lookup Table program, loaders, and unknown programs
 * System Program `CreateAccount`, `Assign`, `Allocate`, `*WithSeed`, `TransferWithSeed`, and all nonce operations
-  (`AdvanceNonceAccount`, so durable nonces are unsupported, plus `Withdraw`, `Initialize`, `Authorize`, and `Upgrade`)
+  (`Withdraw`, `Initialize`, `Authorize`, `Upgrade`, and `AdvanceNonceAccount` unless the profile enables
+  `durable-nonce`; then one advance of a static, wallet-authorized nonce account, first in the message, whose stored
+  value from evidence the message carries as its blockhash)
 * Compute Budget `RequestHeapFrame`, `SetLoadedAccountsDataSizeLimit`, and deprecated `RequestUnits`
 * SPL Token instructions other than `TransferChecked`, including:
   * plain `Transfer` (tag 3), because only checked transfers are allowed

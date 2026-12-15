@@ -6,6 +6,17 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Solana durable nonces (not audited).** A profile that lists
+`durable-nonce` in `accepted_versions` builds and verifies transfers signed
+against a durable nonce: the message starts with one `AdvanceNonceAccount` of
+a static nonce account the wallet authorizes, and carries the value its
+evidence (`durable_nonce_account`, `nonce_account:<base58>`) stores.
+`verify_candidate` claims `SolanaDurableNonce`, so `oic-cosign` binds the
+operation to `(nonce account, value)`. Such a message has no height expiry;
+`prove_invalidation` answers `Unknown` for it, so its exposure is retained
+until it lands. The Solana verifier build id changed
+(`...-durable-nonce-v3`), so golden vector hashes changed.
+
 **Super wallet co-sign engine, `oic-cosign` (ETO R9; not audited).** A
 validator co-signs for a super wallet user key only for a finalized ETO
 reservation. `CosignValidator::open` reads the reservation through its own
